@@ -6558,6 +6558,8 @@ fn external_pty_relay_recorder_config(
         // (like the MITM/trace-shim injection above, it doesn't own the
         // agent's environment here), so no link-resolver root.
         link_resolver_root: None,
+        // A relay records nothing, so it has no session spans to export.
+        telemetry: None,
         // Best-effort finalization, the value every other production
         // construction site takes via `Default`; the one exception is ACP
         // `terminal/create` in `ah-agents`, which spawns and owns its command
@@ -9095,6 +9097,10 @@ mod tests {
         assert!(
             config.link_resolver_root.is_none(),
             "link resolution belongs to the spawn path"
+        );
+        assert!(
+            config.telemetry.is_none(),
+            "a relay records no session, so it exports no session spans"
         );
 
         // Session-socket transport only; no `.ahr` file is produced here.

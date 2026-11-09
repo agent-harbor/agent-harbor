@@ -136,6 +136,9 @@ default = []
 acp-raw-log = []
 
 [dev-dependencies]
+# The in-process OTLP collector the passthrough recorder's span export test
+# exports to.
+ah-otel = { workspace = true, features = ["test-support"] }
 ah-rest-mock-client = { workspace = true }
 ah-rest-server = { workspace = true }
 ah-server = { workspace = true, features = ["test-support"] }

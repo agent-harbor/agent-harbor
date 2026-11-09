@@ -4,13 +4,15 @@ status: Draft
 last_updated: 2026-11-08
 ---
 
-<!-- cspell:ignore forwardable rehydrator Langfuse llmobs Datadog Honeycomb OTLP otlp traceparent tracestate Mimir Arize datadoghq langfuse exemplars microdollar microdollars -->
+<!-- cspell:ignore semconv forwardable rehydrator Langfuse llmobs Datadog Honeycomb OTLP otlp traceparent tracestate Mimir Arize datadoghq langfuse exemplars microdollar microdollars -->
 
 # Native OpenTelemetry (OTel) Span & Metric Export Bridge
 
 > **Status:** ◐ In progress — M1 (exporter core, W3C trace context
-> propagation, telemetry secret shield) and M2 (LLM generation, wait and
-> Active Proxy transaction spans) implemented; M3–M5 planned. Milestones M0–M5 in
+> propagation, telemetry secret shield), M2 (LLM generation, wait and
+> Active Proxy transaction spans) and M3 (recorder session/turn/command
+> spans with snapshot association, the turn hand-off to the proxy, OTLP
+> metrics and the analytics bridge) implemented; M4–M5 planned. Milestones M0–M5 in
 > [2026-10-22-OpenTelemetry-Observability-Export.milestones.org](../milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org).
 
 ## Overview
@@ -171,10 +173,20 @@ ah.campaign (ah-server / loop-driver)
    `AH_TRACEPARENT` when the request carries none. A native turn's context is a child
    of the session span whose `span_id` is derived from the session span and the turn
    index (`SessionTrace::turn`), so the recorder and the proxy name the same `ah.turn`
-   span; delivering the current turn to the proxy (over the recorder IPC / proxy
-   notification socket, as the `ah-traceparent` value) lands with the recorder's turn
-   spans in M3. The agent's own `traceparent`, if it sends one, belongs to the agent's
-   tracing and is never used as a parent.
+   span. The recorder delivers its current turn to the proxy over the proxy
+   notification socket: on every notification connection (the capture's socket, or
+   the recorder's sink a sandboxed capture connects to) it writes an
+   `ExpectedEventResponse::TurnContext` frame — the turn's `traceparent`, the value an
+   `ah-traceparent` header would carry — when the connection attaches and again
+   whenever a turn opens (`ah_recorder::telemetry::deliver_turns`). The proxy reads the
+   client's frames beside its notification stream and keeps the latest valid context
+   (`llm_api_proxy::otel::RecorderTurn`); an invalid value is logged and never adopted,
+   and an oversized or undecodable frame ends the reading of that client's frames, not
+   its notifications. A request's span parents under, first match wins: its
+   `ah-traceparent` header, the recorder's current turn, the session context. The
+   turn is delivered whether or not the recorder exports, so the proxy's spans name
+   the same `ah.turn` either way. The agent's own `traceparent`, if it sends one,
+   belongs to the agent's tracing and is never used as a parent.
 3. **Trace Context Isolation from Upstream LLM Providers**:
    Every trace-context request header — the internal `ah-traceparent` /
    `ah-tracestate` pair and the standard `traceparent` / `tracestate` pair — is
@@ -305,21 +317,145 @@ common resource and session context attributes:
 | `ah.snapshot.pre_id` / `post_id` | `string` | Pre-command and post-command snapshot identifiers on `ah.command_exec` spans                                                                       |
 | `ah.snapshot.reclaimable_bytes`  | `int64`  | Reclaimable CoW bytes reported by `SnapshotUsage`                                                                                                  |
 
+##### Recorder spans (`crates/ah-recorder`, `telemetry.rs`)
+
+The recorder (`ah agent record`) emits three span kinds through its session's
+`TelemetryEmitter` (`ah_recorder::telemetry::RecorderTelemetry`), all `SpanKind::Internal`:
+
+- **`ah.session`**: the recorded session, from recorder start to session end. Its
+  context is the session context of `AH_TRACEPARENT` (a recorder handed an exporter
+  without one starts its own trace). Its parent is the `ah.campaign` span when the
+  launcher supplies the campaign key (the root session of the spawn DAG) and that key
+  derives this trace's id; otherwise it has no parent. At session end it carries the
+  cumulative `ah.anti_halting.recoveries`.
+- **`ah.turn`**: one native turn, a child of the session span with the derived turn
+  context (`SessionTrace::turn`) and `ah.turn.index` (from 1). The turn model is
+  [Session-Analytics.md](Session-Analytics.md) § "Session Activity Model", applied as
+  the events are recorded: turn 1 opens at recorder start; a
+  `SessionAwaitingInput` parks the turn; a `SessionResumed` by the Manager or the
+  system un-parks it (the session never went idle); a `SessionResumed` by a person
+  (or an unknown deliverer) after a park closes the turn at the park and opens the
+  next one. The last turn ends at session end (at its park, if parked). A prevented
+  halt counted during a turn adds an `ah.anti_halting.recovery_confirmed` event with
+  `ah.recovery.source`.
+- **`ah.command_exec`**: one of the agent's direct child commands (the unit the shim
+  snapshot trigger works on), from its command-trace `CommandStart` to its
+  `CommandEnd`, a child of the turn it started in (`ah_recorder::CommandExecution`).
+  Attributes: `process.executable.name` / `.path`, `process.pid`,
+  `process.parent_pid`, `process.working_directory`, `process.exit_code`,
+  `ah.command.signal`, `ah.command.execution_id`, `ah.command.env_keys` (environment
+  variable **names** only, when the source reports an environment — a remote
+  `SpawnRequest` does, the local shim's `CommandStart` event does not),
+  `process.command_args` (content: exported only with `include_command_args`) and the
+  snapshot attributes below. A non-zero exit or a signal sets an error status.
+
+Snapshot association happens in the event fusion buffer
+(`EventFusionBuffer::attach_telemetry`), which sees every snapshot the recorder
+registers (and in `RecordingSession` for a snapshot registered without one): a
+command's `ah.snapshot.pre_id` is the session's latest snapshot when it started, and
+its `ah.snapshot.post_id` the first snapshot registered after it ended, at which point
+its span is emitted. A command that gets no post snapshot within the fusion
+correlation timeout (snapshot-less launches), or is still pending when its turn
+closes, is emitted without one. A snapshot the recorder numbers is named by its
+`RecSnapshot` id in decimal. A snapshot the snapshot service takes (`ah agent fs
+snapshot`, the hook-driven path) reaches the recorder over its IPC socket as
+`ipc::Request::SnapshotTaken` — label, the provider's snapshot id
+(`SnapshotRef::id`) and its reclaimable bytes — and is recorded as a pending
+snapshot (id 0, which names nothing), so it is associated under the provider's
+snapshot id instead (`RecorderTelemetry::snapshot_taken`); a pending snapshot that
+names no provider id (a legacy `Request::Snapshot`) is not associated.
+`ah.snapshot.reclaimable_bytes` is set only when the snapshot's producer reported its
+exclusive bytes: the snapshot service reports `SnapshotUsage::used_bytes` of a
+snapshot that captures content and nothing otherwise (never a false `0`).
+`SnapshotTaken` is appended after every earlier IPC request variant, so an older
+sender's `Snapshot` still parses; a sender facing a recorder that cannot decode it
+falls back to the legacy `Snapshot`. The headless passthrough recorder declines snapshot-service
+notifications (its snapshots arrive on its own snapshot-moment channel, which carries
+no usage), so its command spans never carry `ah.snapshot.reclaimable_bytes`.
+
+How the common attributes are sourced on recorder spans (each omitted when unknown,
+never invented): `ah.session_id` from `--session-id`, `ah.agent.harness` from
+`--agent-software`, `ah.snapshot_provider` from the `--fs-snapshots` selector when it
+names a provider (`disable` is `none`, `auto` names none); `ah.org_id`, `ah.team_id`,
+`ah.campaign_id`, `ah.milestone_id` (only inside a milestone campaign), `ah.role`,
+`ah.parent_session_id` and `ah.sandbox_type` come from the launcher that hands the
+recorder its exporter (`RecordArgs::otel`, `RecorderOtelSetup`), which knows the
+session record; the recorder cannot observe them.
+
+The recorder's telemetry shield (`recorder_telemetry_shield`) runs the shared
+credential detectors (`ah_credentials::secret_patterns::find_assigned_secret_spans`:
+signatures, high-entropy tokens, and secret-naming assignments such as `password=…`),
+its own match for environment-variable assignments on a command line (an upper-case
+name ending in `_TOKEN`, `_SECRET`, `_PASSWORD`, `_API_KEY` and the like, such as
+`GITHUB_TOKEN=…`; a number, `true` / `false` or a `$` expansion is not a secret) and
+the URL credential stripper; the recorder holds no session secret values. The
+environment-variable match stays out of the shared detector, which also masks
+conversation history, captured traffic and agent activity, where a qualified key
+(`next_token=`, `max_token:`) is ordinary text. Building and emitting spans
+takes one short mutex and never waits on the exporter, so neither the PTY loop nor
+the recorder IPC does. Without an exporter no span is built and no command is
+tracked; only the turn model runs, for the hand-off to the proxy. Both recorders feed
+the bridge the same way: the foreground recorder (`ah_tui::record::execute`) and the
+headless passthrough recorder (`execute_with_passthrough_api`, which records every
+REST-launched session) build it from `AH_TRACEPARENT` and `RecordArgs::otel`, show it
+every event they record, the agent's direct children from the command trace (on the
+passthrough path, the trace of the command-trace bridge the live Anti-Halting
+Monitor brings; without the monitor that path traces no commands) and every snapshot
+they register, deliver its turns on their notification connection, and finish it
+when the recording ends, on every exit path.
+
 ### OpenTelemetry Metrics
 
 `crates/ah-analytics` and `crates/llm-api-proxy` export the following OTel metrics
 over OTLP (and optional Prometheus `/metrics` scrape on the daemon/server):
 
-| Metric Name                        | Instrument              | Unit         | Attributes                                                                                                                                                      |
-| ---------------------------------- | ----------------------- | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `gen_ai.client.token.usage`        | `Histogram` / `Counter` | `{token}`    | `gen_ai.system`, `gen_ai.request.model`, `gen_ai.token.type` (`input`, `output`, `cache_read`, `cache_write_5m`, `cache_write_1h`), `ah.role`, `ah.campaign_id` |
-| `gen_ai.client.operation.duration` | `Histogram`             | `s`          | `gen_ai.system`, `gen_ai.request.model`, `ah.wait_phase` (`model`, `proxy_credential`, `proxy_rate_limit`)                                                      |
-| `ah.llm.cost.usd`                  | `Counter`               | `By` / `USD` | `gen_ai.system`, `gen_ai.request.model`, `ah.role`, `ah.campaign_id`, `ah.team_id`                                                                              |
-| `ah.prevented_halts.count`         | `Counter`               | `{recovery}` | `ah.recovery.source` (`proxy_credential_rotation`, `proxy_rate_limit_absorb`, `anti_halting_resume`, `dispatcher_restart`, `manager_reply`), `ah.role`          |
-| `ah.spend.budget.utilization`      | `Gauge`                 | `1` (ratio)  | `ah.spend.scope`, `ah.spend.window`, `ah.spend.unit`                                                                                                            |
-| `ah.session.cpu.utilization`       | `Gauge`                 | `1`          | `ah.session_id`, `ah.role`, `ah.sandbox_type`                                                                                                                   |
-| `ah.session.io.bytes`              | `Counter`               | `By`         | `ah.session_id`, `ah.io.direction` (`read`, `write`)                                                                                                            |
-| `ah.otel.exporter.dropped_items`   | `Counter`               | `{item}`     | `ah.otel.signal` (`spans`, `metrics`), `ah.otel.reason` (`queue_full`, `timeout`, `upstream_error`)                                                             |
+| Metric Name                        | Instrument  | Unit         | Attributes                                                                                                                                                                             |
+| ---------------------------------- | ----------- | ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `gen_ai.client.token.usage`        | `Histogram` | `{token}`    | `gen_ai.system`, `gen_ai.request.model`, `gen_ai.token.type` (`input`, `output`, `cache_read`, `cache_write_5m`, `cache_write_1h`, `cache_write_default`), `ah.role`, `ah.campaign_id` |
+| `gen_ai.client.operation.duration` | `Histogram` | `s`          | `gen_ai.system`, `gen_ai.request.model`, `ah.wait_phase` (`model`, `proxy_credential`, `proxy_rate_limit`)                                                                             |
+| `ah.llm.cost.usd`                  | `Counter`   | `USD`        | `gen_ai.system`, `gen_ai.request.model`, `ah.role`, `ah.campaign_id`, `ah.team_id`                                                                                                     |
+| `ah.prevented_halts.count`         | `Counter`   | `{recovery}` | `ah.recovery.source` (`proxy_credential_rotation`, `proxy_rate_limit_absorb`, `anti_halting_resume`, `dispatcher_restart`, `manager_reply`), `ah.role`                                 |
+| `ah.spend.budget.utilization`      | `Gauge`     | `1` (ratio)  | `ah.spend.scope`, `ah.spend.window`, `ah.spend.unit`                                                                                                                                   |
+| `ah.session.cpu.utilization`       | `Gauge`     | `1`          | `ah.session_id`, `ah.role`, `ah.sandbox_type`                                                                                                                                          |
+| `ah.session.io.bytes`              | `Counter`   | `By`         | `ah.session_id`, `ah.io.direction` (`read`, `write`)                                                                                                                                   |
+| `ah.otel.exporter.dropped_items`   | `Counter`   | `{item}`     | `ah.otel.signal` (`spans`, `metrics`), `ah.otel.reason` (`queue_full`, `timeout`, `upstream_error`)                                                                                    |
+
+How the metrics are derived (`crates/ah-analytics/src/otel.rs`,
+`SessionMetricsBridge`, behind the crate's optional `otel` feature — which the
+recorder enables, so readers of the analytics store such as the commercial platform
+do not take the exporter stack — and fed by the recorder with every event it
+records):
+
+- Points are cumulative from the exporter's start; a counter is a monotonic OTLP
+  `Sum`, a gauge an OTLP `Gauge`, a histogram an explicit-bucket OTLP `Histogram`.
+- `ah.prevented_halts.count` counts the episodes `PreventedHaltsDerivation` counts —
+  each dedup key of the [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)
+  Counted-Events table once, through the same `first_sighting` rule the Analytics
+  store uses — with `ah.recovery.source` mapped from the derivation's source kind
+  (`proxy_rotation` → `proxy_credential_rotation`, `proxy_rate_limit` →
+  `proxy_rate_limit_absorb`, `anti_halting` → `anti_halting_resume`,
+  `dispatcher_restart`, `manager_resume` → `manager_reply`) and `ah.role` when known.
+  The same count is the session span's `ah.anti_halting.recoveries`.
+- `gen_ai.client.token.usage` records each `LlmRequest`'s tokens per type from the
+  dialect-independent split the token derivation stores
+  (`ah_analytics::processor::llm_request_tokens`): `input` is the uncached input, so
+  the input types partition the request's input; `input` and `output` are recorded
+  whenever usage was reported, cache types only when non-zero. Buckets are the GenAI
+  conventions' recommended boundaries. `gen_ai.system` comes from the captured
+  provider host (shared mapping, `ah_otel::semconv`), omitted when unknown.
+- `ah.llm.cost.usd` prices the same tokens with the built-in price table on the
+  request's date; an unpriced model adds nothing (never a false `0.0`).
+- `ah.session.cpu.utilization` is the CPU time over the wall-clock time of one
+  sampling window (two cumulative `ah_analytics::ResourceSample`s; `1.0` is one core
+  busy throughout) and `ah.session.io.bytes` adds the window's bytes read and written,
+  each under its `ah.io.direction` (Linux `/proc/<pid>/io` `read_bytes` /
+  `write_bytes`). No production sampler feeds windows to the bridge: which component
+  samples a session's CPU and I/O is not specified (Session-Analytics names the
+  anti-halting sampler, which samples only a command suspected of stalling), so the
+  metrics have no producer yet (`issues/2026-11-09-no-component-samples-a-sessions-cpu-and-io-so-its-otel-resource-metrics-have-no-producer.org`).
+- Metric attributes are scrubbed like span strings (content attributes removed,
+  secrets and URL credentials replaced) by `TelemetryEmitter::record_metric`; the
+  emitter's common span attributes are not added to metrics.
 
 ---
 
@@ -475,6 +611,17 @@ exponentially (from `scheduled_delay_ms`, capped at 60 s) while the queue keeps
 absorbing and dropping; the next accepted export ends the back-off.
 `ah.otel.exporter.dropped_items` is exported as a cumulative, monotonic OTLP `Sum`
 whenever it changed.
+
+Metrics take the same worker and transport. A measurement is folded into its series
+under a short mutex; at most `max_queue_size` series (instrument plus attribute set)
+are kept, and a measurement that would open another is dropped and counted
+(`ah.otel.signal = "metrics"`, `queue_full`). Each cycle exports every series that
+changed since its last accepted export, in requests of at most
+`max_export_batch_size` points. A refused or timed-out request counts its points as
+dropped (`upstream_error` / `timeout`) and leaves its series marked changed, so the
+next accepted export carries their cumulative values: a failure loses an export,
+not a total. An instrument name is bound to its first declaration; a measurement
+under the same name with another kind or unit is rejected.
 
 ### Preset Behavior Matrix
 

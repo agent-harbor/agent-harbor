@@ -5,8 +5,12 @@
 
 use std::sync::Arc;
 
+use crate::metrics::{Instrument, RecordOutcome};
 use crate::pipeline::ExportPipeline;
-use crate::shield::{ContentPolicy, ScrubReport, TelemetryShield, scrub_telemetry_attributes};
+use crate::shield::{
+    ContentPolicy, ScrubReport, TelemetryShield, scrub_metric_attributes,
+    scrub_telemetry_attributes,
+};
 use crate::span::{Attribute, AttributeValue, SpanRecord};
 
 /// A component's (or a session's) handle on the shared [`ExportPipeline`],
@@ -77,5 +81,24 @@ impl TelemetryEmitter {
         self.pipeline.record_redactions(report.redactions);
         self.pipeline.enqueue(span);
         report
+    }
+
+    /// Scrub `attributes` and fold one measurement of `instrument` into its
+    /// metric series: an increment for a counter, the new value for a gauge,
+    /// an observation for a histogram. Never blocks on I/O.
+    ///
+    /// The emitter's common span attributes are deliberately **not** added:
+    /// a per-session attribute on every metric point would multiply series
+    /// cardinality, so each metric names exactly the attributes the spec's
+    /// metrics table lists.
+    pub fn record_metric(
+        &self,
+        instrument: &Instrument,
+        value: f64,
+        mut attributes: Vec<Attribute>,
+    ) -> RecordOutcome {
+        let redactions = scrub_metric_attributes(&mut attributes, &self.shield);
+        self.pipeline.record_redactions(redactions);
+        self.pipeline.record_metric(instrument, value, attributes)
     }
 }

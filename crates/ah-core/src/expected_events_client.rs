@@ -40,7 +40,7 @@ use ssz::{Decode, Encode};
 use ssz_derive::{Decode as SszDecode, Encode as SszEncode};
 use std::io;
 use std::path::Path;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
 
 /// Error type for expected events client operations.
 #[derive(Debug, thiserror::Error)]
@@ -625,6 +625,15 @@ pub enum ExpectedEventResponse {
     Ack(u32),
     /// Error response.
     Error(Vec<u8>),
+    /// The recorder's current `ah.turn` context, as a W3C `traceparent`
+    /// value (UTF-8) — the value an `ah-traceparent` request header would
+    /// carry (`specs/OpenTelemetry-Observability-Export.md` § "W3C Trace
+    /// Context Propagation Across Process Boundaries", item 2). The capture
+    /// parents the `gen_ai.*` span of a request that names no
+    /// `ah-traceparent` under it. Sent whenever a turn opens. Appended last,
+    /// so the earlier variants keep their union indices; a capture that
+    /// predates it never reads client frames at all.
+    TurnContext(Vec<u8>),
 }
 
 /// The environment variable naming the recorder's notification sink: a
@@ -638,8 +647,55 @@ pub const NOTIFICATION_SINK_ENV: &str = "AH_NOTIFICATION_SINK_SOCKET";
 /// The client connects to the notification socket and receives events as they
 /// are extracted from LLM responses. Events are sent in length-prefixed SSZ format.
 pub struct ExpectedEventsClient {
-    /// Buffered reader over the platform IPC stream
-    reader: BufReader<BoxedIpcStream>,
+    /// Buffered reader over the read half of the platform IPC stream
+    reader: BufReader<ReadHalf<BoxedIpcStream>>,
+    /// The write half, shared with [`ExpectedEventsResponder`]s so another
+    /// task can answer the capture while a read is in flight.
+    responder: ExpectedEventsResponder,
+}
+
+/// A handle that writes [`ExpectedEventResponse`] frames to the capture over
+/// an [`ExpectedEventsClient`]'s connection, independently of its reads
+/// (`recv_request` is not cancel-safe, so the reading task cannot also be
+/// the one that writes). Cheap to clone; frames from clones never
+/// interleave.
+#[derive(Clone)]
+pub struct ExpectedEventsResponder {
+    writer: std::sync::Arc<tokio::sync::Mutex<WriteHalf<BoxedIpcStream>>>,
+}
+
+impl std::fmt::Debug for ExpectedEventsResponder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ExpectedEventsResponder(..)")
+    }
+}
+
+impl ExpectedEventsResponder {
+    /// Write one length-prefixed SSZ response frame.
+    pub async fn send(
+        &self,
+        response: &ExpectedEventResponse,
+    ) -> Result<(), ExpectedEventsClientError> {
+        let bytes = response.as_ssz_bytes();
+        let mut frame = (bytes.len() as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(&bytes);
+        let mut writer = self.writer.lock().await;
+        writer.write_all(&frame).await?;
+        writer.flush().await?;
+        Ok(())
+    }
+
+    /// Tell the capture which `ah.turn` is current
+    /// ([`ExpectedEventResponse::TurnContext`]).
+    pub async fn send_turn_context(
+        &self,
+        traceparent: &str,
+    ) -> Result<(), ExpectedEventsClientError> {
+        self.send(&ExpectedEventResponse::TurnContext(
+            traceparent.as_bytes().to_vec(),
+        ))
+        .await
+    }
 }
 
 impl ExpectedEventsClient {
@@ -660,8 +716,7 @@ impl ExpectedEventsClient {
     /// ```
     pub async fn connect(socket_path: &Path) -> Result<Self, ExpectedEventsClientError> {
         let stream = ah_ipc::connect(socket_path).await?;
-        let reader = BufReader::new(stream);
-        Ok(Self { reader })
+        Ok(Self::from_stream(stream))
     }
 
     /// A client over a connection the capture made to a listener the
@@ -670,9 +725,18 @@ impl ExpectedEventsClient {
     /// (`specs/LLM-Request-Capture.md` § "The notification sink"). The stream
     /// carries the same frames as a connection to the capture's own socket.
     pub fn from_stream(stream: BoxedIpcStream) -> Self {
+        let (read, write) = tokio::io::split(stream);
         Self {
-            reader: BufReader::new(stream),
+            reader: BufReader::new(read),
+            responder: ExpectedEventsResponder {
+                writer: std::sync::Arc::new(tokio::sync::Mutex::new(write)),
+            },
         }
+    }
+
+    /// A handle that writes responses over this connection from another task.
+    pub fn responder(&self) -> ExpectedEventsResponder {
+        self.responder.clone()
     }
 
     /// Receive the next expected event.
@@ -782,15 +846,7 @@ impl ExpectedEventsClient {
         &mut self,
         response: ExpectedEventResponse,
     ) -> Result<(), ExpectedEventsClientError> {
-        let response_bytes = response.as_ssz_bytes();
-        let response_len = response_bytes.len() as u32;
-
-        let stream = self.reader.get_mut();
-        stream.write_all(&response_len.to_le_bytes()).await?;
-        stream.write_all(&response_bytes).await?;
-        stream.flush().await?;
-
-        Ok(())
+        self.responder.send(&response).await
     }
 
     /// Check if the connection is still alive.

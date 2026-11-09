@@ -1094,6 +1094,9 @@ pub struct RecordingSession {
     /// When present, snapshot notifications are routed through the buffer
     /// for correlation with session watcher events before being written.
     fusion_buffer: Option<EventFusionBuffer>,
+    /// The session's OpenTelemetry span bridge, when attached
+    /// ([`Self::attach_telemetry`]).
+    telemetry: Option<crate::telemetry::RecorderTelemetry>,
     /// Executor-side eager file-link scanner (M4). When present, PTY output is
     /// scanned for path tokens and resolved link spans are appended to the AHR
     /// alongside the `RecData` (as `RecAgentEvent` link-span records), so replay
@@ -1146,6 +1149,7 @@ impl RecordingSession {
             writer: writer_arc,
             recording_terminal_state,
             fusion_buffer: None,
+            telemetry: None,
             link_scanner: None,
             link_event_idx: 0,
         };
@@ -1234,7 +1238,28 @@ impl RecordingSession {
     /// records that link snapshots to the agent events that triggered them.
     pub fn enable_fusion_buffer(&mut self, config: FusionConfig) {
         debug!("Enabling event fusion buffer");
-        self.fusion_buffer = Some(EventFusionBuffer::new(config));
+        let mut buffer = EventFusionBuffer::new(config);
+        if let Some(telemetry) = &self.telemetry {
+            buffer.attach_telemetry(telemetry.clone());
+        }
+        self.fusion_buffer = Some(buffer);
+    }
+
+    /// Attach the session's OpenTelemetry span bridge
+    /// (`specs/OpenTelemetry-Observability-Export.md`): the fusion buffer
+    /// (now or once enabled) reports every registered snapshot to it, and
+    /// [`Self::telemetry`] hands it to the code that records session and
+    /// command-trace events.
+    pub fn attach_telemetry(&mut self, telemetry: crate::telemetry::RecorderTelemetry) {
+        if let Some(buffer) = self.fusion_buffer.as_mut() {
+            buffer.attach_telemetry(telemetry.clone());
+        }
+        self.telemetry = Some(telemetry);
+    }
+
+    /// The session's span bridge, when attached.
+    pub fn telemetry(&self) -> Option<&crate::telemetry::RecorderTelemetry> {
+        self.telemetry.as_ref()
     }
 
     /// Feed a session event into the fusion buffer from an external source
@@ -1277,6 +1302,9 @@ impl RecordingSession {
         if let Some(ref mut buf) = self.fusion_buffer {
             let output = buf.flush_timed_out();
             self.write_fusion_output(output)?;
+        } else if let Some(telemetry) = &self.telemetry {
+            // The fusion buffer expires commands with its own timeout.
+            telemetry.expire_commands(FusionConfig::default().correlation_timeout);
         }
         Ok(())
     }
@@ -1582,6 +1610,15 @@ impl RecordingSession {
                 "Recorded snapshot through event fusion buffer"
             );
             return Ok(());
+        }
+
+        // Without a fusion buffer (whose registration does it otherwise),
+        // the snapshot still brackets the traced commands' spans. Id 0 is a
+        // pending snapshot whose id is not known yet.
+        if snapshot_id != 0 {
+            if let Some(telemetry) = &self.telemetry {
+                telemetry.snapshot_registered(snapshot_id);
+            }
         }
 
         // Write snapshot record to AHR file with event correlation

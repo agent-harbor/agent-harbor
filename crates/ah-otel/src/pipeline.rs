@@ -26,6 +26,15 @@
 //!   <endpoint>/v1/traces`, `/v1/metrics`) and OTLP/gRPC
 //!   (`opentelemetry.proto.collector.{trace,metrics}.v1`), per
 //!   <https://opentelemetry.io/docs/specs/otlp/>.
+//! - **Metrics.** Measurements recorded through
+//!   [`crate::TelemetryEmitter::record_metric`] are aggregated in a bounded
+//!   [`MetricStore`] (at most `max_queue_size` series; a measurement that
+//!   would open another is dropped as `queue_full` on the `metrics` signal)
+//!   and every changed series is exported each cycle as a cumulative point,
+//!   in requests of at most `max_export_batch_size` points. A failed metrics
+//!   request counts its points as dropped (`upstream_error` / `timeout`);
+//!   the series stay marked changed, so the next accepted export carries
+//!   their cumulative values. See [`crate::metrics`].
 //! - **Drop counter.** `ah.otel.exporter.dropped_items` is kept per
 //!   (`ah.otel.signal`, `ah.otel.reason`), readable through
 //!   [`ExportPipeline::stats`], and exported as a cumulative monotonic OTLP
@@ -52,7 +61,8 @@ use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans};
 use prost::Message;
 use tokio::sync::{Notify, oneshot};
 
-use crate::span::{SpanRecord, now_unix_nanos};
+use crate::metrics::{Instrument, MetricStore, RecordOutcome, point_count};
+use crate::span::{Attribute, SpanRecord, now_unix_nanos};
 
 /// Metric name of the drop counter.
 pub const DROPPED_ITEMS_METRIC: &str = "ah.otel.exporter.dropped_items";
@@ -219,6 +229,10 @@ pub struct PipelineStats {
     pub queue_depth: usize,
     /// Spans the collector accepted.
     pub exported_spans: u64,
+    /// Metric data points the collector accepted.
+    pub exported_metric_points: u64,
+    /// Distinct metric series held for export.
+    pub metric_series: usize,
     /// `ah.otel.exporter.dropped_items` per (signal, reason).
     pub dropped: BTreeMap<(Signal, DropReason), u64>,
     /// Secret occurrences the scrubber replaced before queueing.
@@ -235,6 +249,7 @@ impl PipelineStats {
 struct Counters {
     dropped: [[AtomicU64; 3]; 2],
     exported_spans: AtomicU64,
+    exported_metric_points: AtomicU64,
     redactions: AtomicU64,
 }
 
@@ -243,6 +258,7 @@ impl Counters {
         Self {
             dropped: Default::default(),
             exported_spans: AtomicU64::new(0),
+            exported_metric_points: AtomicU64::new(0),
             redactions: AtomicU64::new(0),
         }
     }
@@ -273,6 +289,7 @@ enum Control {
 
 struct Shared {
     queue: Mutex<VecDeque<SpanRecord>>,
+    metrics: Mutex<MetricStore>,
     counters: Counters,
     wake: Notify,
     control: Mutex<Vec<Control>>,
@@ -323,6 +340,7 @@ impl ExportPipeline {
     fn build(settings: ExporterSettings) -> Result<(Arc<Self>, Worker), StartError> {
         let shared = Arc::new(Shared {
             queue: Mutex::new(VecDeque::with_capacity(settings.max_queue_size.min(1024))),
+            metrics: Mutex::new(MetricStore::new(settings.max_queue_size)),
             counters: Counters::new(),
             wake: Notify::new(),
             control: Mutex::new(Vec::new()),
@@ -364,11 +382,48 @@ impl ExportPipeline {
         }
     }
 
+    /// Fold one (already scrubbed) measurement into its metric series.
+    /// Never blocks on I/O; a measurement past the series bound is dropped
+    /// and counted (`metrics` / `queue_full`).
+    pub(crate) fn record_metric(
+        &self,
+        instrument: &Instrument,
+        value: f64,
+        attributes: Vec<Attribute>,
+    ) -> RecordOutcome {
+        let outcome = self.shared.metrics.lock().unwrap_or_else(|p| p.into_inner()).record(
+            instrument,
+            value,
+            attributes,
+            now_unix_nanos(),
+        );
+        match outcome {
+            RecordOutcome::DroppedSeriesLimit => {
+                self.shared.counters.drop_items(Signal::Metrics, DropReason::QueueFull, 1)
+            }
+            RecordOutcome::Rejected => {
+                tracing::debug!(
+                    metric = instrument.name,
+                    value,
+                    "rejected metric measurement"
+                )
+            }
+            RecordOutcome::Recorded => {}
+        }
+        outcome
+    }
+
     /// Current queue depth, export and drop counters.
     pub fn stats(&self) -> PipelineStats {
         PipelineStats {
             queue_depth: self.shared.queue.lock().map(|q| q.len()).unwrap_or(0),
             exported_spans: self.shared.counters.exported_spans.load(Ordering::Relaxed),
+            exported_metric_points: self
+                .shared
+                .counters
+                .exported_metric_points
+                .load(Ordering::Relaxed),
+            metric_series: self.shared.metrics.lock().map(|m| m.len()).unwrap_or(0),
             dropped: self.shared.counters.snapshot(),
             redactions_applied: self.shared.counters.redactions.load(Ordering::Relaxed),
         }
@@ -620,8 +675,10 @@ impl Worker {
             if !forced && tokio::time::Instant::now() < retry_at {
                 continue;
             }
-            let ok = self.export_queued().await;
+            let spans_ok = self.export_queued().await;
+            let metrics_ok = self.export_instruments().await;
             self.export_drop_metric().await;
+            let ok = spans_ok && metrics_ok;
             if ok {
                 backoff = None;
             } else {
@@ -693,6 +750,67 @@ impl Worker {
         }
     }
 
+    /// Export every metric series that changed since its last accepted
+    /// export, in requests of at most `max_export_batch_size` points.
+    /// Returns `false` when a request failed: its points are counted as
+    /// dropped and its series are marked changed again, so the next accepted
+    /// export carries their cumulative values.
+    async fn export_instruments(&mut self) -> bool {
+        loop {
+            let (metrics, keys) = self
+                .shared
+                .metrics
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take_changed(self.start_unix_nanos, self.shared.batch);
+            if keys.is_empty() {
+                return true;
+            }
+            let points = point_count(&metrics);
+            let request = self.metrics_request(metrics);
+            let result =
+                tokio::time::timeout(self.export_timeout, self.transport.export_metrics(request))
+                    .await;
+            let reason = match result {
+                Ok(Ok(())) => {
+                    self.shared
+                        .counters
+                        .exported_metric_points
+                        .fetch_add(points, Ordering::Relaxed);
+                    continue;
+                }
+                Ok(Err(ExportFailure::Upstream(detail))) => {
+                    tracing::debug!(%detail, "OTLP metrics export failed");
+                    DropReason::UpstreamError
+                }
+                Ok(Err(ExportFailure::Timeout)) | Err(_) => DropReason::Timeout,
+            };
+            self.shared.counters.drop_items(Signal::Metrics, reason, points);
+            self.shared
+                .metrics
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .mark_changed(&keys);
+            return false;
+        }
+    }
+
+    /// One OTLP metrics export request carrying `metrics` under this
+    /// pipeline's resource and scope.
+    fn metrics_request(&self, metrics: Vec<metrics_proto::Metric>) -> ExportMetricsServiceRequest {
+        ExportMetricsServiceRequest {
+            resource_metrics: vec![metrics_proto::ResourceMetrics {
+                resource: Some(self.resource.clone()),
+                scope_metrics: vec![metrics_proto::ScopeMetrics {
+                    scope: Some(scope()),
+                    metrics,
+                    schema_url: String::new(),
+                }],
+                schema_url: String::new(),
+            }],
+        }
+    }
+
     /// Export `ah.otel.exporter.dropped_items` when it changed since the last
     /// successful metric export.
     async fn export_drop_metric(&mut self) {
@@ -716,28 +834,17 @@ impl Worker {
                 ..Default::default()
             })
             .collect();
-        let request = ExportMetricsServiceRequest {
-            resource_metrics: vec![metrics_proto::ResourceMetrics {
-                resource: Some(self.resource.clone()),
-                scope_metrics: vec![metrics_proto::ScopeMetrics {
-                    scope: Some(scope()),
-                    metrics: vec![metrics_proto::Metric {
-                        name: DROPPED_ITEMS_METRIC.to_string(),
-                        description: "Telemetry items the OTLP exporter dropped".to_string(),
-                        unit: "{item}".to_string(),
-                        data: Some(metrics_proto::metric::Data::Sum(metrics_proto::Sum {
-                            data_points,
-                            aggregation_temporality:
-                                metrics_proto::AggregationTemporality::Cumulative as i32,
-                            is_monotonic: true,
-                        })),
-                        ..Default::default()
-                    }],
-                    schema_url: String::new(),
-                }],
-                schema_url: String::new(),
-            }],
-        };
+        let request = self.metrics_request(vec![metrics_proto::Metric {
+            name: DROPPED_ITEMS_METRIC.to_string(),
+            description: "Telemetry items the OTLP exporter dropped".to_string(),
+            unit: "{item}".to_string(),
+            data: Some(metrics_proto::metric::Data::Sum(metrics_proto::Sum {
+                data_points,
+                aggregation_temporality: metrics_proto::AggregationTemporality::Cumulative as i32,
+                is_monotonic: true,
+            })),
+            ..Default::default()
+        }]);
         let result =
             tokio::time::timeout(self.export_timeout, self.transport.export_metrics(request)).await;
         match result {

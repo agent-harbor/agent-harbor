@@ -9,10 +9,12 @@
 //! context, and builds the LLM generation span both capture paths emit:
 //! `proxy.rs` (explicit base URL) and `mitm.rs` (transparent TLS MITM).
 //!
-//! Parentage (§ "W3C Trace Context Propagation"): a request's internal
-//! `ah-traceparent` header names the current `ah.turn` span when the
-//! recorder supplies one; otherwise the span parents under the session
-//! context the proxy was launched with (`AH_TRACEPARENT`). The agent's own
+//! Parentage (§ "W3C Trace Context Propagation"), first match wins:
+//! a request's internal `ah-traceparent` header; else the recorder's current
+//! `ah.turn`, which the recorder delivers over the notification socket
+//! ([`RecorderTurn`], fed by
+//! [`crate::notification_socket::ExpectedEventResponse::TurnContext`]);
+//! else the session context the proxy was launched with (`AH_TRACEPARENT`). The agent's own
 //! `traceparent` is never used as a parent — it belongs to the agent's
 //! tracing, not to Agent Harbor's tree — and every trace-context header is
 //! stripped before the request leaves for the provider
@@ -62,12 +64,32 @@ pub enum InstallError {
     Start(#[from] ah_otel::pipeline::StartError),
 }
 
+/// The recorder's current `ah.turn` context, as the recorder last reported
+/// it on a notification-socket connection. Shared (cheap clones) between the
+/// [`crate::notification_socket::NotificationSocketServer`] that receives it
+/// and the [`ProxyTelemetry`] that parents LLM spans under it.
+#[derive(Debug, Clone, Default)]
+pub struct RecorderTurn(std::sync::Arc<std::sync::Mutex<Option<TraceContext>>>);
+
+impl RecorderTurn {
+    /// Record `context` as the current turn.
+    pub fn set(&self, context: TraceContext) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(context);
+    }
+
+    /// The current turn, when a recorder reported one.
+    pub fn get(&self) -> Option<TraceContext> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
 /// A proxy session's telemetry: the emitter, the session trace context, and
 /// the cost state its LLM spans are computed with.
 #[derive(Debug, Clone)]
 pub struct ProxyTelemetry {
     emitter: TelemetryEmitter,
     session_context: Option<TraceContext>,
+    recorder_turn: RecorderTurn,
     accounting: std::sync::Arc<crate::metrics::GenAiAccounting>,
     hash_account_names: bool,
 }
@@ -78,9 +100,23 @@ impl ProxyTelemetry {
         Self {
             emitter,
             session_context,
+            recorder_turn: RecorderTurn::default(),
             accounting: std::sync::Arc::new(crate::metrics::GenAiAccounting::new()),
             hash_account_names: false,
         }
+    }
+
+    /// Parent requests that carry no `ah-traceparent` under the recorder
+    /// turn `turn` holds (the notification server's
+    /// [`crate::notification_socket::NotificationSocketServer::recorder_turn`]).
+    pub fn with_recorder_turn(mut self, turn: RecorderTurn) -> Self {
+        self.recorder_turn = turn;
+        self
+    }
+
+    /// The recorder turn cell.
+    pub fn recorder_turn(&self) -> &RecorderTurn {
+        &self.recorder_turn
     }
 
     /// Export `ah.proxy.credential_account` as a stable hash rather than the
@@ -158,12 +194,15 @@ impl ProxyTelemetry {
     /// [`Self::install_from_env`] for a proxy entry point: a refused table is
     /// logged and the proxy runs without export (telemetry must never stop an
     /// agent's traffic), and an installed exporter is logged with its
-    /// endpoint.
+    /// endpoint. `recorder_turn` is the entry point's notification server's
+    /// turn cell ([`Self::with_recorder_turn`]).
     pub fn install_from_env_or_log(
         shield: ah_otel::TelemetryShield,
+        recorder_turn: RecorderTurn,
     ) -> Option<std::sync::Arc<Self>> {
         match Self::install_from_env(shield) {
             Ok(Some(telemetry)) => {
+                let telemetry = telemetry.with_recorder_turn(recorder_turn);
                 tracing::info!(
                     endpoint = %telemetry.emitter.pipeline().settings().endpoint,
                     "OpenTelemetry export of LLM spans enabled"
@@ -209,18 +248,19 @@ impl ProxyTelemetry {
     }
 
     /// The parent of a request's LLM span: its valid `ah-traceparent`
-    /// header, else the session context.
+    /// header, else the recorder's current turn, else the session context.
     pub fn parent_for<'a>(
         &self,
         headers: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Option<TraceContext> {
+        let fallback = || self.recorder_turn.get().or_else(|| self.session_context.clone());
         match TraceContext::from_internal_headers(headers) {
             Some(Ok(context)) => Some(context),
             Some(Err(error)) => {
                 tracing::debug!(%error, "ignoring invalid ah-traceparent request header");
-                self.session_context.clone()
+                fallback()
             }
-            None => self.session_context.clone(),
+            None => fallback(),
         }
     }
 
@@ -397,5 +437,129 @@ mod tests {
             ProxyTelemetry::install_from_lookup(lookup(&garbage), shield()),
             Err(InstallError::Parse(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod recorder_turn_handoff {
+    //! OpenTelemetry M3: the recorder delivers its current `ah.turn` to the
+    //! capture over the notification socket, and the proxy parents the LLM
+    //! span of a request without `ah-traceparent` under it.
+    //!
+    //! Mock, and why: `ah_otel::test_support::OtlpHttpReceiver`, an in-process
+    //! OTLP/HTTP collector, because the assertion is about the parent of the
+    //! span a collector receives and no collector is reachable from tests.
+    //! Everything else is real: the proxy's `NotificationSocketServer` on a
+    //! real Unix socket, the recorder's `ExpectedEventsClient` connection, the
+    //! recorder's `RecorderTelemetry` turn model and its `deliver_turns`
+    //! loop, and `ProxyTelemetry`'s span parentage.
+    use super::*;
+    use crate::notification_socket::NotificationSocketServer;
+    use ah_core::expected_events_client::ExpectedEventsClient;
+    use ah_otel::test_support::{OtlpHttpReceiver, TestLog};
+    use ah_recorder::telemetry::{RecorderTelemetry, SessionAttributes, deliver_turns};
+    use ah_recorder::trace_context::SessionTrace;
+    use ah_rest_api_contract::{AwaitingInputKind, SessionDeliverer, SessionEvent};
+    use std::time::Duration;
+
+    async fn wait_for(turn: &RecorderTurn, expected: &TraceContext) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while turn.get().as_ref() != Some(expected) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "turn {expected:?} never reached the proxy (has {:?})",
+                turn.get()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn recorder_turn_reaches_the_proxy_and_parents_its_llm_spans() {
+        let mut log = TestLog::new("otel-recorder-turn-handoff");
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("events.sock");
+        let mut server = NotificationSocketServer::bind(&socket).await.unwrap();
+        let turn = RecorderTurn::default();
+        server.set_recorder_turn(turn.clone());
+        let shutdown = server.shutdown_flag();
+        tokio::spawn(server.run());
+
+        // The recorder side: its turn model, connected as the recorder's
+        // notification listener connects.
+        let ids = ah_otel::SessionTraceIds::derive("root-session", "sess-handoff");
+        let trace = SessionTrace::new(ids.session.clone());
+        let recorder = RecorderTelemetry::new(None, trace.clone(), SessionAttributes::default());
+        let client = ExpectedEventsClient::connect(&socket).await.unwrap();
+        let responder = client.responder();
+        let delivery = tokio::spawn(deliver_turns(recorder.subscribe_turns(), responder.clone()));
+
+        // Turn 1 is delivered on connect; turn 2 when a person resumes the
+        // parked session.
+        wait_for(&turn, &trace.turn(1)).await;
+        for event in SessionEvent::awaiting_input_pair("hook", AwaitingInputKind::TurnEnded, 1) {
+            recorder.observe_session_event(&event);
+        }
+        recorder.observe_session_event(&SessionEvent::session_resumed(SessionDeliverer::Human, 2));
+        wait_for(&turn, &trace.turn(2)).await;
+        // A Manager continuation is the same turn: nothing new is delivered.
+        recorder
+            .observe_session_event(&SessionEvent::session_resumed(SessionDeliverer::Manager, 3));
+        assert_eq!(recorder.current_turn(), trace.turn(2));
+
+        // An invalid context is never adopted; the next valid one is.
+        responder.send_turn_context("not-a-traceparent").await.unwrap();
+        let sentinel = trace.turn(99);
+        responder.send_turn_context(&sentinel.to_traceparent()).await.unwrap();
+        wait_for(&turn, &sentinel).await;
+        responder.send_turn_context(&trace.turn(2).to_traceparent()).await.unwrap();
+        wait_for(&turn, &trace.turn(2)).await;
+
+        // The proxy side: a request without `ah-traceparent` parents under
+        // the delivered turn; a request header still wins.
+        let receiver = OtlpHttpReceiver::start().await;
+        let config: ah_config_types::telemetry::OtelConfig =
+            serde_json::from_value(serde_json::json!({
+                "enabled": true,
+                "endpoint": receiver.endpoint(),
+                "scheduled_delay_ms": 50,
+            }))
+            .unwrap();
+        let emitter = TelemetryEmitter::new(
+            ah_otel::ExportPipeline::start(
+                ah_otel::ExporterSettings::from_config(&config, |_| None).unwrap(),
+            )
+            .unwrap(),
+            crate::secret_shielding::telemetry_shield(None),
+            ah_otel::ContentPolicy::default(),
+        );
+        let telemetry = ProxyTelemetry::new(emitter, Some(ids.session.clone()))
+            .with_recorder_turn(turn.clone());
+        let parent = telemetry.parent_for(std::iter::empty());
+        assert_eq!(parent.as_ref(), Some(&trace.turn(2)));
+        let header = ids.session.child();
+        let traceparent = header.to_traceparent();
+        assert_eq!(
+            telemetry.parent_for([("ah-traceparent", traceparent.as_str())]),
+            Some(header)
+        );
+        telemetry.emit(telemetry.start_llm_span(
+            parent.as_ref(),
+            "chat",
+            Some("claude-sonnet-4-5"),
+        ));
+        assert!(telemetry.flush(Duration::from_secs(10)).await);
+        let spans = receiver.spans();
+        log.record("spans", &spans);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].trace_id, ids.session.trace_id.to_bytes().to_vec());
+        assert_eq!(
+            spans[0].parent_span_id,
+            trace.turn(2).span_id.to_bytes().to_vec()
+        );
+
+        delivery.abort();
+        drop(client);
+        shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }

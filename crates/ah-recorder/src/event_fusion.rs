@@ -29,6 +29,17 @@
 //! - When `hooks_available` is true, only `Hook` triggers create snapshots.
 //!   `Shim` triggers are recorded for output capture but do not create snapshots.
 //! - When `hooks_available` is false, `Shim` triggers create snapshots.
+//!
+//! # OpenTelemetry spans
+//!
+//! The buffer sees every snapshot the recorder registers, so it is where a
+//! traced command is bracketed by its CoW snapshots: with a
+//! [`RecorderTelemetry`] attached ([`EventFusionBuffer::attach_telemetry`]),
+//! each registered snapshot becomes the post-command snapshot of the
+//! commands that ended since the previous one (whose `ah.command_exec` spans
+//! are then emitted) and the pre-command snapshot of the commands that start
+//! after it (`specs/OpenTelemetry-Observability-Export.md` § "Session,
+//! Campaign, Command, and Snapshot Spans").
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -37,6 +48,7 @@ use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
 use crate::format::{EVENT_TAG_TOOL_EXECUTION, RecAgentEvent, RecSnapshot, Record};
+use crate::telemetry::RecorderTelemetry;
 use crate::writer::now_ns;
 
 /// Source of a snapshot trigger.
@@ -183,6 +195,10 @@ pub struct EventFusionBuffer {
     /// Next snapshot ID for auto-triggered snapshots.
     #[allow(dead_code)]
     next_snapshot_id: u64,
+
+    /// The session's span bridge, when attached: told of every registered
+    /// snapshot so command spans carry their pre/post snapshot ids.
+    telemetry: Option<RecorderTelemetry>,
 }
 
 impl EventFusionBuffer {
@@ -195,7 +211,17 @@ impl EventFusionBuffer {
             pending_session_events: HashMap::new(),
             next_event_idx: 0,
             next_snapshot_id: 0,
+            telemetry: None,
         }
+    }
+
+    /// Attach the session's span bridge: from now on every snapshot this
+    /// buffer registers brackets the traced commands
+    /// ([`RecorderTelemetry::snapshot_registered`]), and timed-out flushes
+    /// also emit commands whose post snapshot never came
+    /// ([`RecorderTelemetry::expire_commands`]).
+    pub fn attach_telemetry(&mut self, telemetry: RecorderTelemetry) {
+        self.telemetry = Some(telemetry);
     }
 
     /// Allocate the next event index.
@@ -356,6 +382,15 @@ impl EventFusionBuffer {
                 "Ignoring shim snapshot trigger (hooks available)"
             );
             return FusionOutput::empty();
+        }
+
+        // Snapshot association for the command spans: this snapshot exists
+        // now, whichever session event it is later paired with. Id 0 is a
+        // pending snapshot whose id is not known yet, and names nothing.
+        if snapshot_id != 0 {
+            if let Some(telemetry) = &self.telemetry {
+                telemetry.snapshot_registered(snapshot_id);
+            }
         }
 
         let snapshot = PendingSnapshot {
@@ -556,6 +591,13 @@ impl EventFusionBuffer {
         // Emit a tool-use event for every proxy expected event that has waited
         // past the correlation timeout without a session watcher consuming it.
         records.extend(self.drain_unconsumed_expected_events(true));
+
+        // A command that ended a correlation timeout ago without a snapshot
+        // will not get one (hook-driven or snapshot-less launches): emit its
+        // span without a post-command snapshot.
+        if let Some(telemetry) = &self.telemetry {
+            telemetry.expire_commands(timeout);
+        }
 
         FusionOutput { records }
     }
@@ -1343,5 +1385,371 @@ mod tests {
             ],
             "synthetic tool-use events must follow proxy event_index order"
         );
+    }
+}
+
+#[cfg(test)]
+mod otel_verification {
+    //! OpenTelemetry-Observability-Export M3 verification: the recorder's
+    //! `ah.session` → `ah.turn` → `ah.command_exec` trace with its snapshot
+    //! association, as an OTLP collector receives it.
+    //!
+    //! Mocks, and why: the only stand-in is the in-process OTLP/HTTP
+    //! collector (`ah_otel::test_support::OtlpHttpReceiver`). The assertions
+    //! are about what a collector actually receives — the decoded spans and
+    //! the raw request bytes the real exporter sent over a real socket (the
+    //! secret's byte sequence must appear zero times there) — and tests have
+    //! no network or vendor account. The recorder side is real: the session
+    //! events and command-trace events are the types the recorder records
+    //! and receives from the shim, the snapshots go through the real
+    //! [`EventFusionBuffer`], and the spans through the real scrubbing
+    //! emitter and exporter.
+
+    use super::*;
+    use crate::format::{EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_TOOL_EXECUTION};
+    use crate::telemetry::{RecorderTelemetry, SessionAttributes, recorder_telemetry_shield};
+    use crate::trace_context::SessionTrace;
+    use ah_otel::test_support::{
+        OtlpHttpReceiver, TestLog, span_attribute, span_int_attribute, span_string_attribute,
+    };
+    use ah_otel::{ContentPolicy, ExportPipeline, TelemetryEmitter};
+    use ah_rest_api_contract::{AwaitingInputKind, SessionDeliverer, SessionEvent};
+
+    const SECRET: &str = "ghp_secret123";
+
+    fn emitter(receiver: &OtlpHttpReceiver) -> TelemetryEmitter {
+        let config: ah_config_types::telemetry::OtelConfig =
+            serde_json::from_value(serde_json::json!({
+                "enabled": true,
+                "endpoint": receiver.endpoint(),
+                "protocol": "otlp-http",
+                "scheduled_delay_ms": 50,
+                "export_timeout_ms": 5000,
+                "include_command_args": true,
+            }))
+            .expect("valid [telemetry.otel]");
+        let settings = ah_otel::ExporterSettings::from_config(&config, |_| None).expect("settings");
+        TelemetryEmitter::new(
+            ExportPipeline::start(settings).expect("pipeline"),
+            recorder_telemetry_shield(),
+            ContentPolicy::from_config(&config),
+        )
+    }
+
+    fn command_start(execution_id: &str, pid: u32) -> ah_domain_types::SessionEvent {
+        ah_domain_types::SessionEvent::CommandStart {
+            execution_id: execution_id.to_string(),
+            executable: "/usr/bin/bash".to_string(),
+            args: vec![
+                "bash".to_string(),
+                "-c".to_string(),
+                format!("GITHUB_TOKEN={SECRET} gh pr list"),
+            ],
+            pid,
+            parent_pid: Some(4242),
+            cwd: Some("/workspace/repo".to_string()),
+            ts: chrono::Utc::now(),
+        }
+    }
+
+    fn command_end(execution_id: &str, exit_code: i32) -> ah_domain_types::SessionEvent {
+        ah_domain_types::SessionEvent::CommandEnd {
+            execution_id: execution_id.to_string(),
+            exit_code: Some(exit_code),
+            signal: None,
+            ts: chrono::Utc::now(),
+        }
+    }
+
+    /// The snapshot service's report reaches `ah.command_exec`: over the
+    /// real recorder IPC socket, a `SnapshotTaken` notification carries the
+    /// provider's snapshot id and reclaimable bytes; the recorder records it
+    /// as a pending snapshot (id 0), so the bridge names it by the provider's
+    /// id (`RecorderTelemetry::snapshot_taken`, what the foreground
+    /// recorder's IPC handler calls), and the command it closes carries both.
+    /// A legacy notification without usage still closes a command, with no
+    /// reclaimable bytes rather than an invented zero.
+    #[tokio::test]
+    async fn snapshot_service_usage_reaches_the_command_span_over_recorder_ipc() {
+        use crate::ipc::{IpcClient, IpcCommand, IpcServer, IpcServerConfig, Response};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU64;
+
+        let mut log = TestLog::new("recorder-snapshot-usage-over-ipc");
+        let receiver = OtlpHttpReceiver::start().await;
+        let ids = ah_otel::SessionTraceIds::derive("root-session", "sess-usage");
+        let telemetry = RecorderTelemetry::new(
+            Some(emitter(&receiver)),
+            SessionTrace::new(ids.session.clone()),
+            SessionAttributes::from_recorder(Some("sess-usage"), Some("Claude"), Some("zfs")),
+        );
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let socket = tmp.path().join("recorder.sock");
+        let (server, mut commands) = IpcServer::start(
+            IpcServerConfig {
+                socket_path: socket.clone(),
+                daemon_spawner: None,
+            },
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await
+        .expect("start the recorder IPC server");
+        // The recorder's side: each snapshot notification, as the foreground
+        // recorder's IPC handler takes it.
+        let recorder_side = telemetry.clone();
+        let recorder = tokio::spawn(async move {
+            while let Some(command) = commands.recv().await {
+                if let IpcCommand::Snapshot {
+                    snapshot_id,
+                    provider_snapshot_id,
+                    reclaimable_bytes,
+                    response_tx,
+                    ..
+                } = command
+                {
+                    recorder_side.snapshot_taken(
+                        snapshot_id,
+                        provider_snapshot_id.as_deref(),
+                        reclaimable_bytes,
+                    );
+                    let _ = response_tx.send(Response::success(snapshot_id, 0, 0));
+                }
+            }
+        });
+        let client = IpcClient::new(socket);
+
+        // The pre snapshot, a command, its post snapshot with usage.
+        assert!(
+            client
+                .notify_snapshot_taken("pre-tool".into(), "tank/ws@ah-6".into(), None)
+                .await
+                .expect("notify")
+                .is_success()
+        );
+        telemetry.observe_command_event(&command_start("5001", 5001));
+        telemetry.observe_command_event(&command_end("5001", 0));
+        assert!(
+            client
+                .notify_snapshot_taken("post-tool".into(), "tank/ws@ah-7".into(), Some(8192))
+                .await
+                .expect("notify")
+                .is_success()
+        );
+        // A second command, closed by a snapshot reported without usage.
+        telemetry.observe_command_event(&command_start("5002", 5002));
+        telemetry.observe_command_event(&command_end("5002", 0));
+        assert!(
+            client
+                .notify_snapshot_taken("post-tool".into(), "tank/ws@ah-8".into(), None)
+                .await
+                .expect("notify")
+                .is_success()
+        );
+
+        telemetry.finish();
+        let pipeline = telemetry.emitter().expect("exporting").pipeline().clone();
+        assert!(pipeline.flush(Duration::from_secs(20)).await, "flush");
+        server.shutdown().await;
+        recorder.abort();
+
+        let spans = receiver.spans();
+        log.record("spans", &spans);
+        let command = |pid: i64| {
+            spans
+                .iter()
+                .find(|s| {
+                    s.name == "ah.command_exec" && span_int_attribute(s, "process.pid") == Some(pid)
+                })
+                .unwrap_or_else(|| panic!("command {pid}: {spans:?}"))
+        };
+        let first = command(5001);
+        assert_eq!(
+            span_string_attribute(first, "ah.snapshot.pre_id"),
+            Some("tank/ws@ah-6")
+        );
+        assert_eq!(
+            span_string_attribute(first, "ah.snapshot.post_id"),
+            Some("tank/ws@ah-7")
+        );
+        assert_eq!(
+            span_int_attribute(first, "ah.snapshot.reclaimable_bytes"),
+            Some(8192)
+        );
+        let second = command(5002);
+        assert_eq!(
+            span_string_attribute(second, "ah.snapshot.pre_id"),
+            Some("tank/ws@ah-7")
+        );
+        assert_eq!(
+            span_string_attribute(second, "ah.snapshot.post_id"),
+            Some("tank/ws@ah-8")
+        );
+        assert_eq!(
+            span_int_attribute(second, "ah.snapshot.reclaimable_bytes"),
+            None,
+            "no usage reported, none invented"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_recorder_event_fusion_emits_turn_command_and_snapshot_spans() {
+        let mut log = TestLog::new("recorder-turn-command-snapshot-spans");
+        let receiver = OtlpHttpReceiver::start().await;
+        let ids = ah_otel::SessionTraceIds::derive("root-session", "sess-m3");
+        let trace = SessionTrace::new(ids.session.clone());
+        let telemetry = RecorderTelemetry::new(
+            Some(emitter(&receiver)),
+            trace.clone(),
+            SessionAttributes {
+                campaign_id: Some("campaign-42".into()),
+                milestone_id: Some("M3".into()),
+                role: Some("implementer".into()),
+                sandbox_type: Some("linux-sandbox".into()),
+                campaign_key: Some("root-session".into()),
+                ..SessionAttributes::from_recorder(Some("sess-m3"), Some("Claude"), Some("zfs"))
+            },
+        );
+        let mut fusion = EventFusionBuffer::new(FusionConfig {
+            correlation_timeout: Duration::from_secs(60),
+            ..FusionConfig::default()
+        });
+        fusion.attach_telemetry(telemetry.clone());
+
+        // Turn 1: a CoW snapshot, a shell command, the post-command snapshot
+        // (correlated with the tool's session event, as fusion does).
+        fusion.register_snapshot("tool-before", 101, 10, SnapshotTriggerSource::Hook);
+        telemetry.observe_command_event(&command_start("4243", 4243));
+        telemetry.observe_command_event(&command_end("4243", 0));
+        telemetry.snapshot_usage(102, 8192);
+        fusion.register_session_event(
+            Some("tool-1"),
+            EVENT_TAG_TOOL_EXECUTION,
+            b"bash".to_vec(),
+            true,
+        );
+        let correlated = fusion.register_snapshot("tool-1", 102, 20, SnapshotTriggerSource::Hook);
+        assert_eq!(
+            correlated.records.len(),
+            2,
+            "fusion still pairs the snapshot"
+        );
+
+        // The turn ends awaiting input; a person resumes: turn 2 opens.
+        let turn_one = telemetry.current_turn();
+        for event in
+            SessionEvent::awaiting_input_pair("claude-stop-hook", AwaitingInputKind::TurnEnded, 1)
+        {
+            telemetry.observe_session_event(&event);
+        }
+        telemetry.observe_session_event(&SessionEvent::session_resumed(SessionDeliverer::Human, 2));
+        let turn_two = telemetry.current_turn();
+        assert_eq!(turn_two, trace.turn(2));
+        fusion.register_session_event(None, EVENT_TAG_AGENT_MESSAGE, b"hi".to_vec(), false);
+        telemetry.finish();
+        let pipeline = telemetry.emitter().expect("exporting").pipeline().clone();
+        assert!(pipeline.flush(Duration::from_secs(20)).await, "flush");
+
+        // --- What the collector received -----------------------------------
+        let spans = receiver.spans();
+        log.record("spans", &spans);
+        let named = |name: &str| spans.iter().filter(|s| s.name == name).collect::<Vec<_>>();
+        let session = named("ah.session");
+        let turns = named("ah.turn");
+        let commands = named("ah.command_exec");
+        assert_eq!(
+            (session.len(), turns.len(), commands.len()),
+            (1, 2, 1),
+            "{spans:?}"
+        );
+        let (session, command) = (session[0], commands[0]);
+        let turn = turns
+            .iter()
+            .find(|t| span_int_attribute(t, "ah.turn.index") == Some(1))
+            .expect("turn 1");
+
+        // Hierarchy: campaign → session → turn → command, one trace.
+        let trace_id = ids.session.trace_id.to_bytes().to_vec();
+        assert!(spans.iter().all(|s| s.trace_id == trace_id));
+        assert_eq!(session.span_id, ids.session.span_id.to_bytes().to_vec());
+        assert_eq!(
+            session.parent_span_id,
+            ids.campaign.span_id.to_bytes().to_vec()
+        );
+        assert_eq!(turn.span_id, turn_one.span_id.to_bytes().to_vec());
+        assert_eq!(turn.parent_span_id, session.span_id);
+        assert_eq!(
+            command.parent_span_id, turn.span_id,
+            "command parented under ah.turn"
+        );
+
+        // Vacuity guard: the command span's snapshot, isolation and exit
+        // attributes.
+        assert_eq!(
+            span_string_attribute(command, "ah.snapshot.pre_id"),
+            Some("101")
+        );
+        assert_eq!(
+            span_string_attribute(command, "ah.snapshot.post_id"),
+            Some("102")
+        );
+        assert_eq!(
+            span_int_attribute(command, "ah.snapshot.reclaimable_bytes"),
+            Some(8192)
+        );
+        assert_eq!(
+            span_string_attribute(command, "ah.sandbox_type"),
+            Some("linux-sandbox")
+        );
+        assert_eq!(
+            span_string_attribute(command, "ah.snapshot_provider"),
+            Some("zfs")
+        );
+        assert_eq!(span_int_attribute(command, "process.exit_code"), Some(0));
+        assert_eq!(
+            span_string_attribute(command, "process.executable.name"),
+            Some("bash")
+        );
+        for span in [session, *turn, command] {
+            assert_eq!(
+                span_string_attribute(span, "ah.campaign_id"),
+                Some("campaign-42")
+            );
+            assert_eq!(span_string_attribute(span, "ah.milestone_id"), Some("M3"));
+            assert_eq!(span_string_attribute(span, "ah.role"), Some("implementer"));
+            assert_eq!(
+                span_string_attribute(span, "ah.session_id"),
+                Some("sess-m3")
+            );
+        }
+        assert_eq!(
+            span_int_attribute(session, "ah.anti_halting.recoveries"),
+            Some(0)
+        );
+
+        // Negative control: the argv is exported (`include_command_args`),
+        // with the token scrubbed by the shield before it was queued — the
+        // secret's bytes appear nowhere in what the collector received.
+        let Some(ah_otel::proto::tonic::common::v1::any_value::Value::ArrayValue(argv)) =
+            span_attribute(command, ah_otel::shield::ATTR_COMMAND_ARGS)
+        else {
+            panic!("argv exported as a string array: {command:?}");
+        };
+        let argv: Vec<String> = argv
+            .values
+            .iter()
+            .filter_map(|v| match &v.value {
+                Some(ah_otel::proto::tonic::common::v1::any_value::Value::StringValue(s)) => {
+                    Some(s.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(argv[2], "GITHUB_TOKEN=[REDACTED] gh pr list");
+        assert_eq!(
+            span_int_attribute(command, "ah.secret_shield.redactions_applied"),
+            Some(1)
+        );
+        let raw = receiver.raw_trace_bodies().concat();
+        assert!(!raw.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()));
     }
 }

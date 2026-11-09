@@ -118,6 +118,20 @@ impl MetricProcessor {
     }
 }
 
+/// The tokens of one captured LLM request in disjoint billing categories
+/// (`ah_llm_cost::UsageBreakdown`, dialect-independent), or `None` when the
+/// request reported no usage. The cache categories `TokenAndModelDerivation`
+/// stores and the OpenTelemetry bridge's `gen_ai.client.token.usage`
+/// (`crate::otel`) both come from here, so they cannot disagree.
+pub fn llm_request_tokens(
+    request: &ah_rest_api_contract::SessionLlmRequestEvent,
+) -> Option<ah_llm_cost::UsageBreakdown> {
+    let usage = request.usage.as_ref()?;
+    Some(ah_llm_cost::UsageBreakdown::from_usage(
+        &ah_domain_types::TokenUsage::from(usage.as_ref()),
+    ))
+}
+
 /// Derives token totals (by direction) and per-model request counts from
 /// `LlmRequest` and `TurnComplete` events. Tokens and models-used are the
 /// "Ready" metrics in the feasibility table.
@@ -161,9 +175,7 @@ impl Derivation for TokenAndModelDerivation {
                     // provider's convention. `cached` above stays as it was (the
                     // OpenAI-style read count) for existing readers; these are
                     // the dialect-independent billing categories.
-                    let breakdown = ah_llm_cost::UsageBreakdown::from_usage(
-                        &ah_domain_types::TokenUsage::from(usage.as_ref()),
-                    );
+                    let breakdown = llm_request_tokens(e).unwrap_or_default();
                     for (bucket, tokens) in [
                         ("cache_read", breakdown.cache_read),
                         ("cache_write_5m", breakdown.cache_write_5m),
