@@ -21416,6 +21416,38 @@ mod passthrough_otel_tests {
         }
     }
 
+    /// A POSIX shell to record as the agent that the recorder will give the
+    /// command-trace shim, so the live Anti-Halting Monitor starts its
+    /// command-trace bridge and exports `AH_CMDTRACE_SOCKET` to it.
+    ///
+    /// The recorder starts no bridge for an agent it may not inject the shim
+    /// into (`execute_with_passthrough_api`, `passthrough_image_blocker`), and
+    /// on macOS whether that holds for Apple's own shells is the kernel's
+    /// per-version decision: `/bin/sh` is an `arm64e` image, and since macOS
+    /// 26.5.1 the kernel runs it with pointer authentication enabled, so dyld
+    /// would terminate it with the `arm64` shim inserted
+    /// (`specs/Command-Execution-Tracing.md` § 7; measured in
+    /// `exec_image_compat`'s system-tools test). So the shell is chosen by the
+    /// recorder's own verdict ([`ah_agents::recorded_image_blocker`]) rather
+    /// than hardcoded: `/bin/sh` wherever it can take the shim (always off
+    /// macOS), else the development shell's `sh` or `bash` from `PATH`.
+    fn shim_injectable_shell() -> PathBuf {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        std::iter::once(PathBuf::from("/bin/sh"))
+            .chain(std::env::split_paths(&path).flat_map(|dir| [dir.join("sh"), dir.join("bash")]))
+            .find(|shell| {
+                shell.is_file()
+                    && ah_agents::recorded_image_blocker(&shell.to_string_lossy()).is_none()
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "no shell the command-trace shim can be injected into: /bin/sh cannot take \
+                     it here, and no other sh or bash is on PATH; run inside the development \
+                     shell"
+                )
+            })
+    }
+
     fn emitter(receiver: &OtlpHttpReceiver) -> ah_otel::TelemetryEmitter {
         let config: ah_config_types::telemetry::OtelConfig =
             serde_json::from_value(serde_json::json!({
@@ -21502,7 +21534,7 @@ mod passthrough_otel_tests {
 
         let telemetry_emitter = emitter(&receiver);
         let mut args = super::session_metadata_tests::minimal_record_args();
-        args.command = "/bin/sh".to_string();
+        args.command = shim_injectable_shell().to_string_lossy().into_owned();
         args.args = vec!["-c".to_string(), script];
         args.headless = true;
         args.passthrough = true;
