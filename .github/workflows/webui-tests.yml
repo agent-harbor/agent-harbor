@@ -65,7 +65,7 @@ jobs:
 
       - name: Checkout code (with platform submodule)
         if: matrix.platform == 'present'
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
@@ -73,7 +73,7 @@ jobs:
 
       - name: Checkout code (without platform submodule)
         if: matrix.platform == 'absent'
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           submodules: false
 
@@ -125,7 +125,7 @@ jobs:
           permission-contents: read
 
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
@@ -152,7 +152,7 @@ jobs:
       - name: Upload test results
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: unit-test-results
           path: |
@@ -167,7 +167,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
@@ -186,7 +186,7 @@ jobs:
 
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: scenario-test-results
           path: webui/app/test-results/
@@ -218,7 +218,7 @@ jobs:
           permission-contents: read
 
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
@@ -247,7 +247,7 @@ jobs:
       - name: Upload test results
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: storybook-test-results
           path: webui/app/test-results/
@@ -280,7 +280,7 @@ jobs:
           permission-contents: read
 
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
@@ -330,7 +330,7 @@ jobs:
       - name: Upload test results
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-test-results
           path: |
@@ -341,7 +341,7 @@ jobs:
       - name: Upload Playwright traces
         if: failure()
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: playwright-traces
           path: webui/e2e-tests/test-results/**/trace.zip
@@ -382,7 +382,7 @@ jobs:
           permission-contents: read
 
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
@@ -419,7 +419,7 @@ jobs:
         # not turn a passing test red when the repository artifact quota is
         # temporarily exhausted or still being recalculated by GitHub.
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: performance-metrics
           path: webui/e2e-tests/test-results/
