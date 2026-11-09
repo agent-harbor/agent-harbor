@@ -32,8 +32,13 @@ extern "C" {
     ) -> *mut u8;
 }
 
-const NSLOOKUPSYMBOLINIMAGE_OPTION_BIND: u32 = 0x00000001;
-const NSLOOKUPSYMBOLINIMAGE_OPTION_RETURN_ON_ERROR: u32 = 0x00000008;
+// `NSLookupSymbolInImage` options, as `<mach-o/dyld.h>` defines them
+// (`BIND` 0, `BIND_NOW` 1, `BIND_FULLY` 2, `RETURN_ON_ERROR` 4). Every lookup
+// here asks for `RETURN_ON_ERROR`: it looks for symbols an image may lack
+// (most images export no registry; an older copy exports no role), and a
+// missing one must come back as null rather than end the process.
+const NSLOOKUPSYMBOLINIMAGE_OPTION_BIND_NOW: u32 = 0x1;
+const NSLOOKUPSYMBOLINIMAGE_OPTION_RETURN_ON_ERROR: u32 = 0x4;
 
 /// `MH_DYLIB` (`<mach-o/loader.h>`): the file type of a dynamic library.
 const MH_DYLIB: u32 = 0x6;
@@ -259,7 +264,7 @@ unsafe fn resolve_by_scanning(mach_symbol: &'static str, dispatch: *const c_void
         let symbol = NSLookupSymbolInImage(
             header,
             mach_symbol.as_ptr() as *const c_char,
-            NSLOOKUPSYMBOLINIMAGE_OPTION_BIND | NSLOOKUPSYMBOLINIMAGE_OPTION_RETURN_ON_ERROR,
+            NSLOOKUPSYMBOLINIMAGE_OPTION_BIND_NOW | NSLOOKUPSYMBOLINIMAGE_OPTION_RETURN_ON_ERROR,
         );
         if symbol.is_null() {
             continue;
@@ -330,31 +335,47 @@ pub enum CopyRole {
     /// One of several, and the one whose hooks run: the copy loaded last,
     /// which dyld makes every other image's calls reach first.
     Active,
-    /// One of several, and not the last loaded: its hooks are not
-    /// registered, and its dispatchers pass every call to the real function.
+    /// One of several, and not the one whose hooks run (not the last loaded,
+    /// or loaded with `dlopen` beside a copy already running its hooks): its
+    /// hooks are not registered, and its dispatchers pass every call to the
+    /// real function.
     Inactive,
 }
 
-/// [`copy_role`]'s answer: 0 not decided, then 1 + the role's index.
-static COPY_ROLE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+/// [`copy_role`]'s answer: [`ROLE_UNDECIDED`], then 1 + the role's index.
+///
+/// Exported under the same name by every copy, so that a copy loaded after
+/// the others decided (one loaded with `dlopen`) can read their decisions
+/// ([`decide_copy_role`]). Each copy's is looked up in its own image
+/// (`NSLookupSymbolInImage`), and a data symbol is not interposed, so each
+/// names that copy's own value; this copy's own code reads its own.
+#[no_mangle]
+static __STACKABLE_COPY_ROLE: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(ROLE_UNDECIDED);
+
+const ROLE_UNDECIDED: u8 = 0;
+const ROLE_ALONE: u8 = 1;
+const ROLE_ACTIVE: u8 = 2;
+const ROLE_INACTIVE: u8 = 3;
 
 /// This copy's [`CopyRole`]. Decided once, by this library's constructor
 /// (or by a hooked call or a registration that runs before it), from the
-/// images dyld loaded with the process. A copy loaded later by `dlopen` is
-/// not seen.
+/// images loaded at that moment and the decisions the other copies among
+/// them have exported.
 pub fn copy_role() -> CopyRole {
-    match COPY_ROLE.load(Ordering::Acquire) {
-        1 => CopyRole::Alone,
-        2 => CopyRole::Active,
-        3 => CopyRole::Inactive,
+    match __STACKABLE_COPY_ROLE.load(Ordering::Acquire) {
+        ROLE_ALONE => CopyRole::Alone,
+        ROLE_ACTIVE => CopyRole::Active,
+        ROLE_INACTIVE => CopyRole::Inactive,
         _ => {
-            // SAFETY: reads dyld's image list and the images' own headers.
+            // SAFETY: reads dyld's image list, the images' own headers and
+            // their exported roles.
             let role = unsafe { decide_copy_role() };
-            COPY_ROLE.store(
+            __STACKABLE_COPY_ROLE.store(
                 match role {
-                    CopyRole::Alone => 1,
-                    CopyRole::Active => 2,
-                    CopyRole::Inactive => 3,
+                    CopyRole::Alone => ROLE_ALONE,
+                    CopyRole::Active => ROLE_ACTIVE,
+                    CopyRole::Inactive => ROLE_INACTIVE,
                 },
                 Ordering::Release,
             );
@@ -480,9 +501,31 @@ unsafe fn this_image() -> *const MachHeader {
     image_of(this_image as *const c_void)
 }
 
+/// Whether `image` (another copy) has decided to run its hooks: its exported
+/// [`__STACKABLE_COPY_ROLE`] says `Alone` or `Active`. False for an undecided
+/// copy and for one built before the role was exported.
+unsafe fn copy_runs_hooks(image: *const MachHeader) -> bool {
+    let symbol = NSLookupSymbolInImage(
+        image,
+        c"___STACKABLE_COPY_ROLE".as_ptr(),
+        NSLOOKUPSYMBOLINIMAGE_OPTION_RETURN_ON_ERROR,
+    );
+    if symbol.is_null() {
+        return false;
+    }
+    let role = NSAddressOfSymbol(symbol) as *const core::sync::atomic::AtomicU8;
+    !role.is_null() && matches!((*role).load(Ordering::Acquire), ROLE_ALONE | ROLE_ACTIVE)
+}
+
 /// Several **copies of one library** are what this guards: two different
 /// libraries built on stackable-hooks (the command-trace shim and the
 /// AgentHarborFS interpose shim) each keep their hooks, as before.
+///
+/// A copy that finds another copy already running its hooks is inactive,
+/// whatever the load order: the copies loaded with the process are all in
+/// dyld's image list before any of them decides, so such a copy was loaded
+/// later (with `dlopen`), and the one already active keeps its hooks. Among
+/// the copies loaded with the process the last loaded is active.
 unsafe fn decide_copy_role() -> CopyRole {
     let this_copy = this_image();
     if this_copy.is_null() {
@@ -495,6 +538,9 @@ unsafe fn decide_copy_role() -> CopyRole {
     let mut last = core::ptr::null();
     for image in loaded_images() {
         if is_copy_of(image, name) {
+            if image != this_copy && copy_runs_hooks(image) {
+                return CopyRole::Inactive;
+            }
             copies += 1;
             last = image;
         }

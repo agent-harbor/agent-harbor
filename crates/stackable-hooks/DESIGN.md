@@ -148,7 +148,18 @@ So exactly one copy is active:
    and nothing below applies. Otherwise the last loaded one is `Active`
    (it is where every other image's calls arrive) and the others are
    `Inactive`. Another library built on stackable-hooks has a different
-   install name and keeps its hooks.
+   install name and keeps its hooks. Each copy exports its decision
+   (`__STACKABLE_COPY_ROLE`, read in each image with
+   `NSLookupSymbolInImage`), and a copy that finds another copy already
+   decided `Alone` or `Active` is `Inactive` whatever the load order: that
+   is a copy loaded with `dlopen` after the process started. The copies
+   loaded with the process are all in dyld's image list before any of them
+   decides, so among them the rule is the load order alone; a copy loaded
+   later finds the active one already decided and defers to it, rather than
+   making a second active copy as the image list alone would. Whatever
+   calls dyld routes to the late copy reach the real function past the
+   copies, as an inactive copy's do (3), so the active copy's hooks run once
+   per call and their own libc calls never re-enter them.
 2. **Inactive copies pass calls through**: they register no hook nodes and no
    propagation node, and their dispatchers call the real function at once
    (resolved as in 3, cached in the copy itself). The active copy's own
@@ -162,19 +173,21 @@ So exactly one copy is active:
    replacement it is (`resolve_past_copies`). With one copy it scans as
    before.
 
-**Limitations:** a copy loaded later with `dlopen` is not counted (both it
-and the earlier copy then consider themselves the active one, and a hooked
-`posix_spawn` overflows the stack as it did before this guard); copies older
-than this guard do not take part (an older copy beside a current one still
-runs its hooks: loaded after the current one it is harmless, since the
-current one is then an inactive pass-through, but loaded before it the two
-still overflow the stack); and the role is per library, not per symbol, so a
-symbol hooked only by an inactive copy (a different build that hooks more)
-is not hooked. Both crashes were measured on macOS 26 with a C program
-spawning `/bin/zsh` (2026-11-08); neither arises from Agent Harbor's own
+**Limitations:** copies older than this guard do not take part (an older
+copy beside a current one still runs its hooks: loaded after the current one
+it is harmless, since the current one is then an inactive pass-through, but
+loaded before it the two still overflow the stack); a copy built before the
+role was exported (`__STACKABLE_COPY_ROLE`) is not seen as decided, so a
+current copy loaded beside it with `dlopen` is elected by load order and both run
+their hooks, as before; only code in the older copy could change either.
+The role is per library, not per symbol, so a symbol hooked only by an
+inactive copy (a different build that hooks more) is not hooked. The crash
+with an older copy loaded first was measured on macOS 26 with a C program
+spawning `/bin/zsh` (2026-11-08); it does not arise from Agent Harbor's own
 launches, which never `dlopen` the shim and, by the launcher rule in
 `specs/Command-Execution-Tracing.md`, hand a child the shim its parent
-already runs.
+already runs. `ah-command-trace-shim/tests/stacked_shim_copies_macos.rs`
+covers two inserted copies in either order and a copy loaded with `dlopen`.
 
 #### Linux (`ld_preload.rs`)
 
