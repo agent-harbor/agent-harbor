@@ -32,7 +32,8 @@ use vt100;
 /// `default_bg` is the theme background color used when a cell has `vt100::Color::Default`
 /// as its background. This prevents cells from falling back to `Color::Reset` (terminal
 /// native background, usually black) which would create dark patches in themed viewports.
-fn ansi_bytes_to_spans(bytes: &[u8], default_bg: Color) -> Vec<Span<'static>> {
+/// `row_cols` is the column count of the agent's terminal the line comes from.
+fn ansi_bytes_to_spans(bytes: &[u8], row_cols: u16, default_bg: Color) -> Vec<Span<'static>> {
     if bytes.is_empty() {
         return vec![Span::raw("")];
     }
@@ -41,14 +42,16 @@ fn ansi_bytes_to_spans(bytes: &[u8], default_bg: Color) -> Vec<Span<'static>> {
     let s = String::from_utf8_lossy(bytes).into_owned();
 
     // Use the existing manual ANSI parsing
-    ansi_content_to_spans(&s, default_bg)
+    ansi_content_to_spans(&s, row_cols, default_bg)
 }
 
 /// Convert VT100 ANSI content to Ratatui spans with proper styling.
 ///
 /// `default_bg` is substituted for `vt100::Color::Default` on background colors so that
 /// cells without an explicit background inherit the TUI theme rather than `Color::Reset`.
-fn ansi_content_to_spans(content: &str, default_bg: Color) -> Vec<Span<'static>> {
+/// `row_cols` is the column count of the agent's terminal the line comes from: the
+/// line is parsed wider than that, so its last column is not the last one here.
+fn ansi_content_to_spans(content: &str, row_cols: u16, default_bg: Color) -> Vec<Span<'static>> {
     if content.is_empty() {
         return vec![Span::raw(String::new())];
     }
@@ -78,6 +81,25 @@ fn ansi_content_to_spans(content: &str, default_bg: Color) -> Vec<Span<'static>>
             let contents = cell.contents();
             let mut chars = contents.chars();
             let symbol = match chars.next() {
+                // A character the parser made a wide cell with VARIATION
+                // SELECTOR-16 (`specs/ah-agent-record.md` § 7.2, "Where the
+                // parser follows xterm") is drawn with its selector, which
+                // ratatui lays out two columns wide over the cell and its
+                // continuation. Without the selector ratatui would draw it
+                // one column wide and the rest of the line would shift left.
+                // When the program writes over the continuation, the parser
+                // clears the character, and it is drawn as a blank below.
+                // In the last column of the agent's row the recorder's parser
+                // kept the character one column wide; this wider parser
+                // widened it again from the formatted line, so it is drawn
+                // one column wide without its selector, as it is there.
+                Some(c) if !c.is_control() && cell.is_wide() && contents.ends_with('\u{fe0f}') => {
+                    if col + 1 < row_cols {
+                        contents
+                    } else {
+                        &contents[..c.len_utf8()]
+                    }
+                }
                 // A character with VARIATION SELECTOR-16 that the recorder
                 // made two columns wide (`specs/ah-agent-record.md` § 7.2,
                 // "Where the parser follows xterm") is drawn with its
@@ -509,7 +531,8 @@ fn render_terminal_lines_span(
 
             // Convert ANSI bytes to spans using manual ANSI parsing.
             // Pass theme.bg so cells with default background use the TUI theme color.
-            let spans = ansi_bytes_to_spans(&line_content_formatted, theme.bg);
+            let (_, row_cols) = recording_state.parser().screen().size();
+            let spans = ansi_bytes_to_spans(&line_content_formatted, row_cols, theme.bg);
             let mut line = Line::from(spans);
 
             // Dim lines after the branch point

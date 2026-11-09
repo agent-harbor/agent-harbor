@@ -1035,8 +1035,10 @@ agy's signed-in session in the viewer (Host-Home Launch Composition HL19).
 run in, and the cell-diff renderers (Claude Code's fullscreen renderer
 writes only the cells that changed since its last frame) leave any cell the
 model places differently on the viewer's screen until that cell changes.
-Where the recorder's vt100 parser behaves differently from xterm and tmux,
-TerminalState corrects it:
+The recorder's vt100 parser (the `agent-harbor` branch of the
+blocksense-network/vt100-rust fork) follows xterm and tmux here, rather than
+upstream vt100, so TerminalState feeds it the program's bytes unchanged,
+and every other user of the fork follows them too:
 
 - **A vertical move ends a pending wrap.** After a character in the last
   column, the cursor waits there for the next one. A cursor up or down
@@ -1049,15 +1051,20 @@ TerminalState corrects it:
   width the viewer lays out the line with (`unicode-width`): two columns for
   an emoji base such as `⚠️`, `✔️` or `©️`, one for a character with no emoji
   presentation. tmux and Claude Code also count the emoji bases two columns
-  wide. TerminalState gives the character its second column by printing a
-  blank there, with the character's attributes and over whatever the cell
-  held, and the viewer draws the character with its selector over both.
-  When the program later writes over that second column, the viewer blanks
-  the character, as tmux does with any wide character whose second column
-  is written over. A character in the last column has no second column: it
-  stays one column wide, drawn without its selector, and, as in tmux, the
-  cursor stays on it instead of waiting to wrap, so the next character is
-  printed over it.
+  wide. When the selector makes the character two columns wide, the parser
+  makes its cell a real wide cell, as for any other wide character: the
+  next cell becomes its wide continuation, over whatever it held (the other
+  half of a wide character that started there is cleared), and the cursor
+  moves past it. Text taken from the screen has the character once, with no
+  blank after it, and the viewer draws it with its selector over both
+  columns. When the program later writes over the second column, the
+  parser clears the character, as it does any wide character whose second
+  column is written over and as tmux does, and the viewer draws a blank for
+  it. A character in the last column has no second column: it stays one
+  column wide, drawn without its selector, and, as in tmux, the cursor
+  stays on it instead of waiting to wrap, so the next character is printed
+  over it. A selector that reaches it from the first column of the row
+  below, after that row wrapped, leaves the cursor where it is.
 
 **Alternate screen in the headless mirror.** With `--no-viewer` the
 recorder mirrors the agent's output to its own terminal (normally a tmux

@@ -362,9 +362,6 @@ pub struct TerminalState {
     /// Finds each full reset (`ESC c`) in the bytes the parser is fed, so the
     /// held lines can be kept across it ([`Self::keep_held_lines_across_full_reset`]).
     full_reset_scan: FullResetScan,
-    /// Finds where the parser's model of the cursor differs from xterm's
-    /// and tmux's, in the bytes the parser is fed ([`Self::feed_parser`]).
-    divergence_scan: DivergenceScan,
     /// The start of an alternate-screen switch at the end of the last PTY
     /// read, held back until the next read completes it or shows it is
     /// something else ([`Self::process_data`]).
@@ -415,144 +412,6 @@ impl FullResetScan {
                 false
             }
         }
-    }
-}
-
-/// Finds, in the bytes the parser is fed, the two places where the vt100
-/// parser's model of the cursor differs from xterm and tmux
-/// (`specs/ah-agent-record.md` § 7.2, "Where the parser follows xterm"), so
-/// [`TerminalState::feed_parser`] can correct the parser right after them:
-///
-/// - the end of a plain cursor up or down (`CSI Ps A`, `CSI Ps B`, with only
-///   digits and `;` as parameters), which in the parser keeps a pending wrap;
-/// - a VARIATION SELECTOR-16 (U+FE0F, UTF-8 `EF B8 8F`) printed as text,
-///   which the parser appends to the character before it without widening it.
-///
-/// It follows the parser's states closely enough to tell text from the
-/// contents of escape sequences and strings (OSC, DCS, APC, PM, SOS), across
-/// the PTY reads that split them (<https://vt100.net/emu/dec_ansi_parser>).
-#[derive(Debug, Clone, Default)]
-struct DivergenceScan {
-    state: DivergenceScanState,
-    /// The CSI sequence being scanned has no private marker and no
-    /// intermediate bytes.
-    plain_csi: bool,
-    /// How many bytes of U+FE0F's UTF-8 encoding have been seen as text.
-    selector_bytes: u8,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum DivergenceScanState {
-    #[default]
-    Ground,
-    Escape,
-    EscapeIntermediate,
-    Csi,
-    /// An OSC, DCS, APC, PM or SOS string.
-    String,
-    /// An `ESC` in a string: `ESC \\` ends it, anything else ends it and
-    /// starts an escape sequence.
-    StringEscape,
-}
-
-/// Where [`DivergenceScan`] asks for a correction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Divergence {
-    /// A plain `CSI A` or `CSI B` ended.
-    VerticalMove,
-    /// A U+FE0F was printed.
-    VariationSelector16,
-}
-
-impl DivergenceScan {
-    /// Scan one byte the parser is about to be fed; `Some` when the parser
-    /// needs a correction once it has processed this byte.
-    fn scan(&mut self, byte: u8) -> Option<Divergence> {
-        use DivergenceScanState as S;
-        match self.state {
-            S::Ground => {
-                if byte == 0x1b {
-                    self.selector_bytes = 0;
-                    self.state = S::Escape;
-                    return None;
-                }
-                self.selector_bytes = match (self.selector_bytes, byte) {
-                    (_, 0xef) => 1,
-                    (1, 0xb8) => 2,
-                    (2, 0x8f) => {
-                        self.selector_bytes = 0;
-                        return Some(Divergence::VariationSelector16);
-                    }
-                    _ => 0,
-                };
-                None
-            }
-            S::Escape => {
-                self.escape(byte);
-                None
-            }
-            S::EscapeIntermediate => {
-                match byte {
-                    0x1b => self.state = S::Escape,
-                    0x18 | 0x1a | 0x30..=0x7e => self.state = S::Ground,
-                    _ => {}
-                }
-                None
-            }
-            S::Csi => match byte {
-                b'0'..=b'9' | b';' => None,
-                0x3a..=0x3f | 0x20..=0x2f => {
-                    self.plain_csi = false;
-                    None
-                }
-                0x40..=0x7e => {
-                    self.state = S::Ground;
-                    (self.plain_csi && matches!(byte, b'A' | b'B'))
-                        .then_some(Divergence::VerticalMove)
-                }
-                0x1b => {
-                    self.state = S::Escape;
-                    None
-                }
-                0x18 | 0x1a => {
-                    self.state = S::Ground;
-                    None
-                }
-                _ => None,
-            },
-            S::String => {
-                match byte {
-                    0x07 | 0x18 | 0x1a => self.state = S::Ground,
-                    0x1b => self.state = S::StringEscape,
-                    _ => {}
-                }
-                None
-            }
-            S::StringEscape => {
-                if byte == b'\\' {
-                    self.state = S::Ground;
-                } else {
-                    self.escape(byte);
-                }
-                None
-            }
-        }
-    }
-
-    /// The byte after an `ESC`.
-    fn escape(&mut self, byte: u8) {
-        use DivergenceScanState as S;
-        self.state = match byte {
-            b'[' => {
-                self.plain_csi = true;
-                S::Csi
-            }
-            b']' | b'P' | b'_' | b'^' | b'X' => S::String,
-            0x1b => S::Escape,
-            0x20..=0x2f => S::EscapeIntermediate,
-            0x00..=0x1f | 0x7f..=0xff if byte != 0x18 && byte != 0x1a => S::Escape,
-            _ => S::Ground,
-        };
     }
 }
 
@@ -727,7 +586,6 @@ impl TerminalState {
             scrollback_cap: scrollback,
             frame_lines_dropped: 0,
             full_reset_scan: FullResetScan::default(),
-            divergence_scan: DivergenceScan::default(),
             alternate_screen_pending: Vec::new(),
         }
     }
@@ -901,13 +759,10 @@ impl TerminalState {
             self.capture_frame_to_scrollback();
         }
         let redraw = saved.redraw(self.parser.screen());
-        // The redraw draws cells already corrected, so it bypasses
-        // `feed_parser`.
         self.parser.process(&redraw);
         // The redraw ends with a complete sequence, so whatever escape the
         // program's last bytes left open is over: a `c` next is printed.
         self.full_reset_scan = FullResetScan::default();
-        self.divergence_scan = DivergenceScan::default();
         self.indicator_lines_computed = false;
         for snapshot in &mut self.snapshots {
             snapshot.indicator_line = None;
@@ -945,7 +800,7 @@ impl TerminalState {
                 // Process any data before the first boundary (e.g. trailing bytes
                 // from a previous incomplete write).
                 if positions[0] > 0 {
-                    self.feed_parser(&filtered[..positions[0]]);
+                    self.parser.process(&filtered[..positions[0]]);
                 }
 
                 for (i, &pos) in positions.iter().enumerate() {
@@ -960,7 +815,7 @@ impl TerminalState {
                     }
 
                     let segment_end = positions.get(i + 1).copied().unwrap_or(filtered.len());
-                    self.feed_parser(&filtered[pos..segment_end]);
+                    self.parser.process(&filtered[pos..segment_end]);
                 }
                 return;
             }
@@ -971,75 +826,7 @@ impl TerminalState {
             }
         }
 
-        self.feed_parser(filtered);
-    }
-
-    /// Feed the program's bytes to the parser, correcting it where it
-    /// differs from xterm and tmux ([`DivergenceScan`];
-    /// `specs/ah-agent-record.md` § 7.2, "Where the parser follows xterm").
-    /// A cell-diff renderer (Claude Code's fullscreen one) writes only the
-    /// cells that changed since its last frame, so every cell the parser
-    /// places differently from the agent's terminal would stay wrong on the
-    /// viewer's screen until that cell changed again.
-    fn feed_parser(&mut self, data: &[u8]) {
-        let mut start = 0;
-        for (i, &byte) in data.iter().enumerate() {
-            if let Some(divergence) = self.divergence_scan.scan(byte) {
-                self.parser.process(&data[start..=i]);
-                start = i + 1;
-                self.correct_divergence(divergence);
-            }
-        }
-        if start < data.len() {
-            self.parser.process(&data[start..]);
-        }
-    }
-
-    /// Correct the parser right after `divergence`.
-    fn correct_divergence(&mut self, divergence: Divergence) {
-        let screen = self.parser.screen();
-        let (_, cols) = screen.size();
-        let (row, col) = screen.cursor_position();
-        match divergence {
-            // A character in the last column leaves the cursor past it, a
-            // pending wrap, and the parser's cursor up and down keep it
-            // there. xterm and tmux end the wait in the last column of the
-            // row moved to (CHA to the last column).
-            Divergence::VerticalMove => {
-                if col >= cols {
-                    self.parser.process(format!("\x1b[{cols}G").as_bytes());
-                }
-            }
-            // The parser appends U+FE0F to the character before it and
-            // keeps that character's width; `unicode-width`, tmux and the
-            // agents count an emoji base with it two columns. Print a space
-            // into its second column, over whatever was there, with the
-            // character's attributes, so the next character goes where the
-            // agent's terminal puts it. A character in the last column has
-            // no second column: it stays one column wide and, as in tmux,
-            // the pending wrap ends with the cursor on it (CHA to the last
-            // column), so the next character is printed over it.
-            Divergence::VariationSelector16 => {
-                if col == 0 {
-                    return;
-                }
-                let Some(cell) = screen.cell(row, col.min(cols) - 1) else {
-                    return;
-                };
-                let widened = !cell.is_wide()
-                    && !cell.is_wide_continuation()
-                    && cell.contents().ends_with('\u{fe0f}')
-                    && unicode_width::UnicodeWidthStr::width(cell.contents()) == 2;
-                if !widened {
-                    return;
-                }
-                if col >= cols {
-                    self.parser.process(format!("\x1b[{cols}G").as_bytes());
-                } else {
-                    self.parser.process(b" ");
-                }
-            }
-        }
+        self.parser.process(filtered);
     }
 
     /// Set callbacks with a write_reply function for PTY interaction
@@ -8456,9 +8243,10 @@ mod tests {
     /// `specs/ah-agent-record.md` § 7.2, "Where the parser follows xterm":
     /// an emoji base with VARIATION SELECTOR-16 is two columns wide, as in
     /// tmux 3.6, Claude Code and `unicode-width`: the text after it starts
-    /// two columns on. A character that is already wide, or one without an
-    /// emoji presentation, keeps its width, and so does a character in the
-    /// last column.
+    /// two columns on. The parser makes it a wide cell, so text taken from
+    /// the screen has it once, with no blank after it. A character that is
+    /// already wide, or one without an emoji presentation, keeps its width,
+    /// and so does a character in the last column.
     #[test]
     fn a_character_with_vs16_takes_two_columns() {
         let mut log = TestLog::new("a_character_with_vs16_takes_two_columns");
@@ -8468,8 +8256,10 @@ mod tests {
         state.process_data("\u{26a0}\u{fe0f}X".as_bytes());
         let row = cells(&state, 0, 4);
         log.record(&format!("warning sign: {row:?}"));
-        assert_eq!(row, ["\u{26a0}\u{fe0f}", " ", "X", "Z"]);
+        assert_eq!(row, ["\u{26a0}\u{fe0f}", "<wide>", "X", "Z"]);
+        assert!(state.parser().screen().cell(0, 0).expect("cell").is_wide());
         assert_eq!(state.parser().screen().cursor_position(), (0, 3));
+        assert_eq!(visible_rows(&state)[0], "\u{26a0}\u{fe0f}XZZZ");
 
         // The selector cut from its base between two reads, and cut inside
         // its own UTF-8 bytes.
@@ -8480,7 +8270,7 @@ mod tests {
         state.process_data(&bytes[5..]);
         let row = cells(&state, 0, 3);
         log.record(&format!("check mark, cut: {row:?}"));
-        assert_eq!(row, ["\u{2714}\u{fe0f}", " ", "X"]);
+        assert_eq!(row, ["\u{2714}\u{fe0f}", "<wide>", "X"]);
 
         // Already wide: no extra column.
         let mut state = TerminalState::new_with_scrollback(6, 20, 100);
@@ -8515,7 +8305,7 @@ mod tests {
         // In an OSC string (a window title), the selector draws nothing.
         let mut state = TerminalState::new_with_scrollback(6, 20, 100);
         state.process_data("\u{26a0}\u{fe0f}\x1b]0;t\u{26a0}\u{fe0f}\x07X".as_bytes());
-        assert_eq!(cells(&state, 0, 3), ["\u{26a0}\u{fe0f}", " ", "X"]);
+        assert_eq!(cells(&state, 0, 3), ["\u{26a0}\u{fe0f}", "<wide>", "X"]);
     }
 
     /// `specs/ah-agent-record.md` § 7.2, "Alternate screen": a switch is

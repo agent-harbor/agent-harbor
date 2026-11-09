@@ -701,6 +701,23 @@ fn the_viewer_draws_a_character_with_vs16_two_columns_wide() {
         [" ", "Z", "X"].map(String::from),
         "the character written into the second column is shown: {row:?}"
     );
+    // In the agent's last column the character has no second column: the
+    // recorder keeps it one column wide, and the viewer draws it there
+    // without its selector, inside the pane, and the row is otherwise
+    // unchanged.
+    rig.agent_writes("\x1b[4;1Habc\x1b[4;40H\u{26a0}\u{fe0f}".as_bytes());
+    rig.frame();
+    let row = rig.buffer_symbols(3, 37, 3);
+    assert_eq!(
+        row,
+        [" ", " ", "\u{26a0}"].map(String::from),
+        "the sign in the last column is drawn one column wide: {row:?}"
+    );
+    assert_eq!(
+        rig.outer.screen().cell(3, 39).map(|c| c.contents().to_string()).as_deref(),
+        Some("\u{26a0}"),
+        "the outer pane shows the sign in its last column"
+    );
 }
 
 // ---------------------------------------------------------------------------
