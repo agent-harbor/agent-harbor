@@ -344,6 +344,33 @@ pub fn preserve_alternate_screen_on_cleanup() {
     ALTERNATE_SCREEN_ACTIVE.store(false, Ordering::SeqCst);
 }
 
+/// Handle the outer terminal's resize event (`Event::Resize`): adopt the
+/// terminal's current size, clear the screen and make the next frame draw
+/// every cell, whatever the size is now.
+///
+/// `Terminal::autoresize` alone is not enough. It clears only when the size
+/// differs from the one the last frame was drawn at, and the frame after it
+/// is a diff that writes only the cells ratatui believes changed. A
+/// multiplexer changes the pane's contents on a resize, even one that ends at
+/// the size it started from: tmux 3.6 deletes the rows below the cursor when
+/// a pane on the primary screen gets shorter and adds blank ones when it
+/// grows back, and on the alternate screen it moves the remaining rows up. A
+/// pane that bounces A -> B -> A before the loop reads the event (or while it
+/// is stalled) therefore reports size A, the size ratatui already has, over a
+/// screen that no longer shows ratatui's last frame. One clear per resize
+/// event costs a full redraw, never more (`specs/ah-agent-record.md` §6,
+/// "Every resize repaints the whole screen").
+///
+/// For a fullscreen viewport (every caller's): [`ratatui::Terminal::resize`]
+/// sets the size and clears unconditionally, so a changed size is cleared
+/// once, not twice.
+pub fn redraw_in_full_after_resize<B: ratatui::backend::Backend>(
+    terminal: &mut ratatui::Terminal<B>,
+) -> io::Result<()> {
+    let size = terminal.size()?;
+    terminal.resize(ratatui::layout::Rect::new(0, 0, size.width, size.height))
+}
+
 /// Quick setup for minimal terminal configuration (raw mode + alternate screen)
 pub fn setup_terminal_minimal() -> Result<(), Box<dyn std::error::Error>> {
     setup_terminal(TerminalConfig::minimal())

@@ -1,0 +1,60 @@
+#+TITLE: The snapshot-indicator tests for the Codex TUI, the Cursor TUI and Goose record too few snapshots on unchanged code
+* Issue
+  :PROPERTIES:
+  :status: filed (UX hunt, 2026-11-09; found while checking the g37 resize fix's package run)
+  :recorded: 2026-11-09
+  :observed_in: agent-harbor ea52cc1ec (origin/agents 1f44e8061 plus two issue/notes commits), Linux, a loaded shared host
+  :area: crates/ah-tui/tests/snapshot_indicator_integration.rs (run_snapshot_indicator_test, codex_tui_config, cursor_tui_config, goose_config), the recorder's snapshot triggers
+  :related: issues/2026-10-08-cursor-transparent-capture-produces-no-tool-events.md, issues/2026-11-01-the-live-recorder-takes-the-wheel-question-mark-and-f4-from-the-agent.org
+  :END:
+
+* Observed
+
+  Three tests in =ah-tui='s =snapshot_indicator_integration= fail with
+  every =crates/= file at =ea52cc1ec= (the g37 change reverted). They failed
+  the same way with that change applied, in a full =ah-tui= package run:
+
+  - =snapshot_indicator_codex_tui= (about 150 s):
+    =Expected at least one snapshot in the changes-recorded counter for
+    codex_tui.=
+  - =snapshot_indicator_cursor_tui= (about 150 s): the same message for
+    =cursor_tui=.
+  - =snapshot_indicator_goose= (about 75 s): =AHR replay for headless goose
+    recording ... should contain at least 5 snapshots, found 1=.
+
+  Each test drives its agent against the mock LLM with a scenario that runs
+  tools. It expects the recorder to take a snapshot for each completed tool
+  call.
+
+* Expected
+
+  Each completed tool call records a snapshot. The status bar's
+  =◳ N changes recorded= counter counts them
+  (=specs/Session-Viewer-Status-Bar.md=, the Changes row), and the replay
+  contains them. The three tests pass, as =snapshot_indicator_cursor_tui=
+  did when =2026-10-08-cursor-transparent-capture-produces-no-tool-events.md=
+  was written.
+
+* Not yet known
+
+  - When each test started failing. No recorded history covers these
+    nextest runs.
+  - Whether the cause is in the recorder's tool-completion triggers, in the
+    agents' current versions, or in the agents not reaching the mock LLM.
+    The failure message lists all of these, and the logs of the runs were
+    not kept.
+  - =2026-11-01-the-live-recorder-takes-the-wheel-question-mark-and-f4-from-the-agent.org=
+    lists =snapshot_indicator_goose= with the transparent-capture issues.
+    This run of it uses no transparent capture, so those issues do not
+    explain it.
+
+  The transparent-capture variants
+  (=snapshot_indicator_*_transparent_request_capture=) fail too, and their
+  issues already cover them. They are out of scope here.
+
+* Reproduce
+
+  #+begin_src sh
+  just test-rust-package-focused ah-tui -E \
+    'binary(snapshot_indicator_integration) & (test(=snapshot_indicator_codex_tui) | test(=snapshot_indicator_cursor_tui) | test(=snapshot_indicator_goose))'
+  #+end_src
