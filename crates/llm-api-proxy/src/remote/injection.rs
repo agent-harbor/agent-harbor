@@ -2582,6 +2582,10 @@ pub(crate) struct RemoteAccounts {
     /// What the admin surface reports of the exchanges served
     /// (`super::observability`).
     pub(crate) traffic: super::observability::TrafficCounters,
+    /// Where the usage record of every inference request goes
+    /// (`super::usage_feed`, LRC-AREQ1): the server, when the proxy verifies
+    /// tokens with one. Set once; unset, no record is emitted.
+    pub(crate) usage: std::sync::OnceLock<Arc<dyn super::usage_feed::UsageSink>>,
 }
 
 impl RemoteAccounts {
@@ -3794,6 +3798,43 @@ impl UpstreamRequestHooks for ConnectionInjection {
         self.session
             .record_exchange(capture, self.attempt_credential(detour).account_name());
     }
+
+    /// LRC-AREQ1: the request's usage record, with no body, for the hub to
+    /// forward on the session's event stream; attributed to the account its
+    /// last attempt was presented as, like the log line above.
+    fn record_usage(
+        &self,
+        capture: &MitmCapture,
+        request_body: &[u8],
+        response_body: &[u8],
+        detour: Option<&str>,
+    ) {
+        let Some(sink) = self.accounts.usage.get() else {
+            return;
+        };
+        let record = self.session.record();
+        let account = self.attempt_credential(detour).account_name().to_string();
+        let call = crate::mitm::llm_api_call_data_with(capture, request_body, response_body, None);
+        let event = ah_llm_usage::usage_event(
+            &ah_llm_usage::CapturedUsage {
+                request_id: &call.usage_facts.request_id,
+                role: &call.usage_facts.role,
+                model: &call.model,
+                raw_usage_json: &call.raw_usage_json,
+                input_tokens: call.input_tokens,
+                output_tokens: call.output_tokens,
+                estimated: call.usage_facts.estimated,
+                account: account.as_bytes(),
+                window_headers_json: &call.usage_facts.window_headers_json,
+                session_id: record.ah_session_id.as_bytes(),
+                provider_host: &call.provider_host,
+                started_at_ns: call.request_started_at_ns,
+                completed_at_ns: call.received_at_ns,
+            },
+            ah_llm_usage::UsageSource::RemoteProxy,
+        );
+        sink.emit(super::usage_feed::usage_item(&record, Some(event)));
+    }
 }
 
 /// Anthropic's aggregate unified-limit reset (Unix seconds). Claude Code
@@ -4636,6 +4677,7 @@ mod tests {
             selection_turn: tokio::sync::Mutex::new(()),
             coordinator: SwitchCoordinator::default(),
             traffic: Default::default(),
+            usage: std::sync::OnceLock::new(),
         });
         let credential = |name: &str, account_id: &str| {
             let mut credential = UpstreamCredential::new(

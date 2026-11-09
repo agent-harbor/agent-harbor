@@ -303,6 +303,13 @@ fn summary_is_whole_body(body_bytes: usize, summary: &[u8]) -> bool {
 
 /// `(name, value)` pairs of a response header map, skipping values that are
 /// not visible ASCII (no limit header is).
+/// [`header_pairs`], owned.
+fn owned_header_pairs(headers: &http::HeaderMap) -> Vec<(String, String)> {
+    header_pairs(headers)
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
+}
+
 fn header_pairs(headers: &http::HeaderMap) -> impl Iterator<Item = (&str, &str)> {
     headers
         .iter()
@@ -520,6 +527,64 @@ pub struct MitmCapture {
     /// capture). See [`RequestTiming`]. Defaults to all-zero for construction
     /// sites without a live request context (e.g. WebSocket summaries).
     pub timing: RequestTiming,
+    /// The request and response headers the exchange's usage record reads
+    /// (LRC-AREQ1): the role hints and the request id, the usage windows.
+    /// Empty where no live exchange was seen.
+    pub usage_headers: UsageHeaders,
+}
+
+/// The headers of one exchange its usage record needs
+/// (`specs/LLM-Request-Capture.md` LRC-AREQ1), kept apart from the rest so
+/// the capture holds no credential header: on the request, the agent's own
+/// word on the request's role (`ah_llm_cost::live_usage::classify_request_role`);
+/// on the response, the provider's request id and the usage-window headers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageHeaders {
+    /// The role hints the agent sent.
+    pub request: Vec<(String, String)>,
+    /// The request id and usage-window headers the provider answered with.
+    pub response: Vec<(String, String)>,
+}
+
+impl UsageHeaders {
+    /// Keep, of a request's and its response's headers, only those a usage
+    /// record reads.
+    pub fn keep(request: &[(String, String)], response: &[(String, String)]) -> Self {
+        use ah_llm_cost::live_usage::{
+            CLAUDE_AGENT_ID_HEADER, CLAUDE_CODE_APP_HEADER, CLAUDE_REQUEST_CLASS_HEADER,
+            CODEX_SUBAGENT_HEADER,
+        };
+        let request = request
+            .iter()
+            .filter(|(name, _)| {
+                [
+                    CLAUDE_REQUEST_CLASS_HEADER,
+                    CLAUDE_AGENT_ID_HEADER,
+                    CODEX_SUBAGENT_HEADER,
+                    // Which agent sent it: Claude Code's tool-less requests
+                    // are its side calls (`classify_request_role`).
+                    "user-agent",
+                    CLAUDE_CODE_APP_HEADER,
+                ]
+                .iter()
+                .any(|kept| name.eq_ignore_ascii_case(kept))
+            })
+            .cloned()
+            .collect();
+        let response = response
+            .iter()
+            .filter(|(name, _)| {
+                let name = name.to_ascii_lowercase();
+                matches!(
+                    name.as_str(),
+                    "request-id" | "x-request-id" | "openai-request-id"
+                ) || name.starts_with("anthropic-ratelimit-unified-")
+                    || name.starts_with("x-codex-")
+            })
+            .cloned()
+            .collect();
+        Self { request, response }
+    }
 }
 
 /// A reachable credential broker, as the MITM request path sees it.
@@ -1539,6 +1604,22 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
     /// is the account its last attempt was sent on when that was a detour
     /// ([`ReplayDecision::Detour`]), not the connection's own account.
     fn record_exchange(&self, capture: &MitmCapture, detour: Option<&str>);
+
+    /// Observe one finished inference exchange with its bodies, for its usage
+    /// record (`specs/LLM-Request-Capture.md` LRC-AREQ1): the remote proxy
+    /// emits a record with no body for each request of a capture session.
+    /// `response_body` is the response's summary (its head and its end,
+    /// where the usage events are). Called after
+    /// [`UpstreamRequestHooks::record_exchange`]; must not block. The default
+    /// records nothing.
+    fn record_usage(
+        &self,
+        _capture: &MitmCapture,
+        _request_body: &[u8],
+        _response_body: &[u8],
+        _detour: Option<&str>,
+    ) {
+    }
 }
 
 /// What one request's attempts so far did, for
@@ -2537,6 +2618,24 @@ fn publish_capture(context: &MitmProxyContext, capture: &MitmCapture, detour: Op
     }
 }
 
+/// Hand a finished inference exchange to the connection's upstream hooks for
+/// its usage record (LRC-AREQ1); nothing for any other request.
+fn publish_usage(
+    context: &MitmProxyContext,
+    inference_endpoint: bool,
+    capture: &MitmCapture,
+    request_body: &[u8],
+    response_body: &[u8],
+    detour: Option<&str>,
+) {
+    if !inference_endpoint {
+        return;
+    }
+    if let Some(hooks) = &context.upstream_hooks {
+        hooks.record_usage(capture, request_body, response_body, detour);
+    }
+}
+
 /// Whether a request for `origin_host` may be served on this connection
 /// (see [`MitmProxyContext::tunnel_host`]). A request for another host is
 /// answered `421 Misdirected Request`, which tells a client that coalesced
@@ -2990,6 +3089,7 @@ where
             credential_wait_ms: 0,
             rate_limit_wait_ms: overload.waited.as_millis() as u64,
         },
+        usage_headers: UsageHeaders::keep(&request.headers, &owned_header_pairs(&headers)),
     };
     emit_overload_absorbed(&context, &capture, &overload);
     // Account Limits Dashboard AL8: an agent's own usage call.
@@ -3001,6 +3101,14 @@ where
         &response_summary,
     );
     publish_capture(&context, &capture, detour.as_deref());
+    publish_usage(
+        &context,
+        inference_endpoint,
+        &capture,
+        &request_body,
+        &response_summary,
+        detour.as_deref(),
+    );
     if let Some(tx) = context.event_tx.as_ref().filter(|_| inference_endpoint) {
         emit_mitm_events_with_state(
             tx,
@@ -3355,6 +3463,7 @@ async fn handle_h2_request(
             credential_wait_ms: 0,
             rate_limit_wait_ms: overload.waited.as_millis() as u64,
         },
+        usage_headers: UsageHeaders::keep(&request_headers, &owned_header_pairs(&headers)),
     };
     emit_overload_absorbed(&context, &capture, &overload);
     // Account Limits Dashboard AL8: an agent's own usage call.
@@ -3366,6 +3475,14 @@ async fn handle_h2_request(
         &response_summary,
     );
     publish_capture(&context, &capture, detour.as_deref());
+    publish_usage(
+        &context,
+        inference_endpoint,
+        &capture,
+        &request_body,
+        &response_summary,
+        detour.as_deref(),
+    );
     if let Some(tx) = context.event_tx.as_ref().filter(|_| inference_endpoint) {
         emit_mitm_events_with_state(
             tx,
@@ -3858,6 +3975,7 @@ where
                                         request_body_bytes: turn_request.len(),
                                         response_body_bytes: completed_payload.len(),
                                         timing: RequestTiming::default(),
+        usage_headers: UsageHeaders::default(),
                                     },
                                     active: active_credential.as_ref(),
                                     forwarded_headers: &forwarded_headers,
@@ -3909,6 +4027,7 @@ where
         // Long-lived WebSocket tunnel: no discrete request/response latency
         // window, so timing defaults to zero.
         timing: RequestTiming::default(),
+        usage_headers: UsageHeaders::default(),
     };
     publish_capture(&context, &capture, None);
     Ok(())
@@ -4178,6 +4297,7 @@ fn emit_websocket_llm_api_call(
         // WebSocket summary emit: no discrete live-forward timing window here
         // (the exchange is a long-lived stream), so timing defaults to zero.
         timing: RequestTiming::default(),
+        usage_headers: UsageHeaders::default(),
     };
     let mut call =
         llm_api_call_data_with(&capture, request_summary, response_summary, cost_capture);
@@ -5982,7 +6102,7 @@ fn llm_api_call_data(
 /// lands in a typed field (EP14). With `cost_capture` the record is also
 /// attributed to its Agent Harbor session, task and credentials account and
 /// carries the request's cache observation.
-fn llm_api_call_data_with(
+pub(crate) fn llm_api_call_data_with(
     capture: &MitmCapture,
     request_body: &[u8],
     response_body: &[u8],
@@ -6046,7 +6166,15 @@ fn llm_api_call_data_with(
     let dialect = ah_llm_cost::UsageDialect::from_path(&capture.path);
     // The usage object, with a streamed response's pieces deep-merged (the
     // Anthropic `message_start` cache counts and the `message_delta` output).
-    let usage = ah_llm_cost::response_usage(response_body);
+    // A stream cut before its final usage is counted from `message_start`
+    // plus output estimated from the streamed text, and marked estimated
+    // (LRC-AREQ1).
+    let streamed = ah_llm_cost::live_usage::stream_usage(response_body);
+    let usage_estimated = streamed.as_ref().is_some_and(|(_, estimated)| *estimated);
+    let usage = match streamed {
+        Some((usage, true)) => Some(usage),
+        _ => ah_llm_cost::response_usage(response_body),
+    };
     let typed = usage.as_ref().map(|usage| {
         ah_llm_cost::normalize_usage(
             dialect,
@@ -6125,6 +6253,29 @@ fn llm_api_call_data_with(
             .unwrap_or_default(),
         // Set by the caller when the exchange was captured (HD-AREQ5).
         exchange_id: Vec::new(),
+        // LRC-AREQ1: what the exchange's usage record needs beyond the usage.
+        usage_facts: std::sync::Arc::new(crate::notification_socket::LlmUsageFacts {
+            request_id: ah_llm_cost::live_usage::provider_request_id(
+                &capture.usage_headers.response,
+                response_body,
+            )
+            .unwrap_or_default()
+            .into_bytes(),
+            role: ah_llm_cost::live_usage::classify_request_role(
+                &capture.usage_headers.request,
+                &capture.path,
+                request_json.as_ref(),
+            )
+            .as_str()
+            .as_bytes()
+            .to_vec(),
+            window_headers_json: ah_llm_cost::live_usage::window_headers(
+                &capture.usage_headers.response,
+            )
+            .and_then(|windows| serde_json::to_vec(&windows).ok())
+            .unwrap_or_default(),
+            estimated: usage_estimated,
+        }),
     }
 }
 
@@ -6150,6 +6301,7 @@ pub(crate) fn llm_api_call_for_exchange(
         request_body_bytes: request_body.len(),
         response_body_bytes: response_body.len(),
         timing: RequestTiming::default(),
+        usage_headers: UsageHeaders::default(),
     };
     llm_api_call_data_with(&capture, request_body, response_body, None)
 }
@@ -9641,7 +9793,55 @@ mod tests {
             request_body_bytes: 0,
             response_body_bytes: 0,
             timing: RequestTiming::default(),
+            usage_headers: UsageHeaders::default(),
         }
+    }
+
+    /// LRC-AREQ1: a call's record carries the provider's request id, the
+    /// role the request's headers and body give it, the usage-window headers
+    /// and, for a stream cut before its final usage, the estimate. Only the
+    /// headers a usage record reads are kept from the exchange.
+    #[test]
+    fn calls_carry_what_their_usage_record_needs() {
+        let request_headers = vec![
+            ("x-api-key".to_string(), "sk-ant-not-kept".to_string()),
+            ("x-claude-code-agent-id".to_string(), "agent-1".to_string()),
+        ];
+        let response_headers = vec![
+            ("request-id".to_string(), "req_cut".to_string()),
+            (
+                "anthropic-ratelimit-unified-5h-utilization".to_string(),
+                "0.4".to_string(),
+            ),
+            ("set-cookie".to_string(), "not-kept".to_string()),
+        ];
+        let capture = MitmCapture {
+            usage_headers: UsageHeaders::keep(&request_headers, &response_headers),
+            ..test_capture()
+        };
+        assert_eq!(capture.usage_headers.request.len(), 1);
+        assert_eq!(capture.usage_headers.response.len(), 2);
+        let request = br#"{"model":"claude-sonnet-4-5","tools":[{"name":"Bash"}],"messages":[{"role":"user","content":"go"}]}"#;
+        // Cut after its text: no `message_delta` usage.
+        let response = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":9,\"cache_read_input_tokens\":50,\"output_tokens\":1}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"0123456789abcdef\"}}\n\n",
+        );
+        let call = llm_api_call_data(&capture, request, response.as_bytes());
+        assert_eq!(call.usage_facts.request_id, b"req_cut");
+        assert_eq!(call.usage_facts.role, b"subagent");
+        assert!(call.usage_facts.estimated);
+        assert_eq!(call.input_tokens, 9);
+        assert_eq!(call.output_tokens, 4, "16 streamed characters");
+        assert_eq!(call.cache_read_tokens, 50);
+        let windows: serde_json::Value =
+            serde_json::from_slice(&call.usage_facts.window_headers_json).expect("windows");
+        assert_eq!(
+            windows,
+            serde_json::json!({"anthropic-ratelimit-unified-5h-utilization": "0.4"})
+        );
     }
 
     /// EP16: the MITM routes Codex's remote compaction endpoint like any

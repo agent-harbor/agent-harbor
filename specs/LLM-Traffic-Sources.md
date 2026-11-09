@@ -142,6 +142,14 @@ The cost: records reach the hub only while the device can read the proxy. The
 device reads them while the agent runs and once more after it exits. A read
 that fails is itself recorded, so the hub can say so (LTS-AREQ1).
 
+The one exception is the usage record of
+[LLM-Request-Capture.md LRC-AREQ1](LLM-Request-Capture.md#lrc-areq1) (approved by
+the operator on 2026-11-05, which says it reaches the device "through the hub's
+session event stream"): the proxy that verifies tokens with a server posts it to
+that server with its service token (scope `llm-usage:write`), and the device reads
+it from the session's event stream there. It carries no body and no path, only
+usage, and it does not replace the `proxy-capture` source above.
+
 ### The sources declaration
 
 Every launch records which sources the session uses, once, at launch. It is

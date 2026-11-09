@@ -4252,6 +4252,9 @@ fn llm_proxy_routes() -> Router<AppState> {
             "/llm-proxy/registration",
             get(handlers::llm_proxy::get_registration).put(handlers::llm_proxy::put_registration),
         )
+        // LRC-AREQ1: the remote proxy's usage records, forwarded on the
+        // sessions' event streams.
+        .route("/llm-proxy/usage", post(handlers::llm_proxy::post_usage))
 }
 
 /// The account limits dashboard's routes, relative to `/api/v1`

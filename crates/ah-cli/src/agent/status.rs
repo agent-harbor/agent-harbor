@@ -637,6 +637,17 @@ impl AgentStatusArgs {
                     e.test_count_label()
                 );
             }
+            SessionEvent::LlmUsage(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] LLM USAGE: {} {} {}{}",
+                    timestamp,
+                    String::from_utf8_lossy(&e.model),
+                    String::from_utf8_lossy(&e.role),
+                    e.request_id_str(),
+                    if e.estimated { " (estimated)" } else { "" }
+                );
+            }
             SessionEvent::SessionDeepResearchCompleted(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!(

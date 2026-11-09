@@ -1,0 +1,22 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-llm-usage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Live LLM usage records: the wire usage record of every request (specs/LLM-Request-Capture.md LRC-AREQ1), built and read for the recorder, the proxies and the session viewer"
+
+[dependencies]
+ah-domain-types = { workspace = true }
+# The role classifier, the response readers, the typed record and the ledger,
+# which hold no wire type (`ah-llm-cost` is shared with the platform
+# workspace, which this crate's contract dependency must not reach).
+ah-llm-cost = { workspace = true }
+# The wire form of the record (`SessionLlmUsageEvent`).
+ah-rest-api-contract = { workspace = true }
+chrono = { workspace = true }
+serde_json = { workspace = true }

@@ -2112,6 +2112,55 @@ The `mountPath` field in the `ready` event provides the actual filesystem path w
 
 - `isSessionTied`: `true` for requests that are part of the conversation flow (contain tool results, match the main system prompt). `false` for auxiliary requests (summarization, context compression, title generation) that don't produce session file entries.
 
+**Usage records** (`specs/LLM-Request-Capture.md` LRC-AREQ1): one per LLM request the
+session made, whichever proxy served it, with no request or response body
+(`ah_rest_api_contract::SessionLlmUsageEvent`):
+
+```json
+{
+  "type": "llm_usage",
+  "requestId": "req_011CV...",
+  "role": "main",
+  "model": "claude-sonnet-4-5-20250929",
+  "usage": { "input_tokens": 3, "cache_read_input_tokens": 21054, "output_tokens": 287 },
+  "estimated": false,
+  "source": "remote-proxy",
+  "account": "work",
+  "windowHeaders": { "anthropic-ratelimit-unified-5h-utilization": "0.12" },
+  "sessionId": "ses-...",
+  "providerHost": "api.anthropic.com",
+  "startedAtMs": 1762500000000,
+  "completedAtMs": 1762500004200,
+  "timestamp": 1762500004
+}
+```
+
+- `role`: `main`, `subagent`, `compaction` or `auxiliary`; a reader treats any other
+  value as `auxiliary`.
+- `source`: `local-proxy` (the device's own capture), `remote-proxy` (the remote
+  proxy, forwarded by the hub) or `transcript` (the agent's transcript, the fallback;
+  figures built on such records are partial). `gap` is not a record but a marker
+  from the hub: records may have been lost on the way to this reader. It carries
+  no `requestId` and no `usage`, counts no request, and marks the figures partial.
+- `estimated`: the response stream was cut before its final usage.
+- Readers count each `requestId` once.
+- On a session's owner stream (not `?view=shared`), the hub also sends the usage
+  records its remote proxy posted (`POST /api/v1/llm-proxy/usage`) as they arrive,
+  as `session` frames without an `id`, so `Last-Event-ID` keeps naming the timeline
+  cursor; a reconnecting client gets the hub's in-memory backlog of them again, and
+  a client that fell behind gets a `gap` marker and the backlog again. A session the
+  hub holds no row for is served these records alone, and only to the user its
+  records are bound to (`POST /api/v1/llm-proxy/usage`); another caller gets `404`.
+  A session with a row is served under its ordinary team and ownership rules, and
+  only with the records of its launcher on record. Each stream is pinned to the
+  owner it was opened for, live and in any backlog it is sent again: when that
+  owner's binding goes (its quota, its expiry, or the launcher's takeover), the stream gets a `gap` marker
+  and never another owner's records, and a stream of a session with no row then
+  ends. A
+  stream that would end with the session's history (no live tail and no recording
+  to follow) follows them only when a proxy bound the session, and otherwise ends
+  as before.
+
 **Sub-Agent Events** (when an agent uses the `Task` tool or similar sub-agent dispatch):
 
 ```json
@@ -5959,10 +6008,12 @@ SHA-256 of a token; its value appears once, in the issue response.
   again; its revoked tokens stay revoked.
 - `POST /api/v1/llm-proxy/service-tokens` (owner/operator) → `201`
   `IssuedLlmProxyToken`. Body `{ "name": "...", "expires_in_seconds"?: ...,
-"scopes"?: ["account-limits:write"] }` (no expiry and no scope by default;
+"scopes"?: ["account-limits:write", "llm-usage:write"] }` (no expiry and no scope by default;
   an unknown scope is `400`). `account-limits:write` lets the proxy post its
   limit observations to `POST /api/v1/account-limits/observations:batch`
-  (Account Limits Dashboard AL15; used from AL17). Token listings carry the
+  (Account Limits Dashboard AL15; used from AL17). `llm-usage:write` lets it post the
+  usage records of the requests it serves to `POST /api/v1/llm-proxy/usage`
+  (LRC-AREQ1). Token listings carry the
   `scopes`. The proxy reads it from a file only it can read
   (`--server-service-token-file`, mode `0600`).
 - `POST /api/v1/llm-proxy/tokens/introspect` (**proxy service token only**:
@@ -6009,6 +6060,49 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   `LlmProxyRegistration` (the pushed fields plus `updated_at`), `404` when no
   proxy registered. This is the authenticated fingerprint report a device
   verifies the CA the proxy serves against.
+- `POST /api/v1/llm-proxy/usage` (**proxy service token with the `llm-usage:write`
+  scope**; tenant-exempt, the handler authenticates) → `200` `{ "accepted": N,
+"refused": M }`. Body `{ "items": [{ "capture_session_id", "ah_session_id",
+"device_id", "token_sha256", "record"?: SessionLlmUsageEvent }] }` (at most 500
+  items, unknown fields refused): the usage record of one request the proxy served
+  under a capture session, or, without `record`, the notice that the capture
+  session was opened. `token_sha256` is the SHA-256 of the device proxy token the
+  capture session is bound to, as the proxy authenticated it; the item's owner is
+  that token's issuing user (or, for a token issued without a user, its device).
+  For a session the hub holds a row for, only an item of the session's launcher
+  on record (the creator of its task) is taken; it replaces a binding anyone else
+  made before the row existed, and that binding's records are dropped. A session
+  with no row is bound
+  to the owner of its first item, for a day after that owner's last item. Not
+  attached, and counted in `refused`:
+  - an item whose token is not a device token of the proxy's organization for its
+    `device_id`;
+  - an item for a session another user launched or another owner is bound to;
+  - an item the hub's bounds have no room for.
+
+  The hub keeps each session's records in memory: at most 4096 records and 4 MiB
+  per session. Each owner may hold at most 1024 sessions and 16 MiB per
+  organization, its records and the live channel's buffered copies of them
+  counted; an owner over that drops its own least recently used session, never
+  anyone else's. Each organization may hold at most 64 MiB, its live channel's
+  buffer included, and the hub 512 MiB in all; past either cap, new items are
+  refused. This leaves a denial of service within one organization, chosen over
+  eviction: several of its users together (four at the per-owner limit) can fill
+  its 64 MiB, after which every new item of that organization is refused until
+  their sessions expire (a day after each owner's last item). No organization
+  can fill another's share, and no user can evict or take over another's
+  records. It forwards them on
+  `GET /api/v1/sessions/{ah_session_id}/events` ([Logs and Events](#logs-and-events),
+  "Usage records"). A token without the scope is `403`. A malformed item refuses
+  the whole batch (`400`): an empty or over-long id, a malformed `token_sha256`, a
+  record naming another session, a record with an empty `requestId`, or a record
+  field over its bound (`requestId`,
+  `role`, `source`, `model`, `account` and `providerHost` at most 256 bytes;
+  `windowHeaders` a JSON object of at most 64 string values in 8 KiB;
+  `usage.raw_provider_usage_json` at most 16 KiB; the record at most 32 KiB). The
+  proxy posts them when it verifies tokens with this server
+  (`--token-verifier server:URL`)
+  ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)).
 
 #### Account Limits
 

@@ -3366,6 +3366,10 @@ impl AgentLaunch {
             self.common.account.as_deref(),
         )
         .await?;
+        let (llm_proxy, remote_usage) = match llm_proxy {
+            Some(prepared) => (Some(prepared.env_value), prepared.usage_feed),
+            None => (None, None),
+        };
         if let Some(value) = &llm_proxy {
             env_vars.push(format!(
                 "{}={value}",
@@ -3471,6 +3475,8 @@ impl AgentLaunch {
                 .unwrap_or(false),
             remote_starting_point,
             llm_proxy,
+            // LRC-AREQ1: the hub's feed of the remote proxy's usage records.
+            remote_usage,
             // `prepare_recorded_launch` above resolved the route: `llm_proxy`
             // is set exactly when this is a remote-relay launch.
             llm_route_resolved: true,

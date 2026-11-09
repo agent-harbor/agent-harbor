@@ -1041,7 +1041,7 @@ ah servers proxy [--server <NAME|URL>] devices revoke <DEVICE_ID> [--reason <TEX
 ah servers proxy [--server <NAME|URL>] devices allow <DEVICE_ID>
 ah servers proxy [--server <NAME|URL>] service-token mint --name <NAME> [--output <FILE>]
                                                           [--ttl <DURATION>]
-                                                          [--scope account-limits:write]...
+                                                          [--scope account-limits:write|llm-usage:write]...
 
 DESCRIPTION
   The remote LLM proxy's authority on an Agent Harbor server
@@ -1094,12 +1094,15 @@ DESCRIPTION
                   `llm-api-proxy serve-remote --token-verifier server:<URL>
                   --server-service-token-file <FILE>` (owner/operator).
                   --scope (repeatable) grants more than introspection and
-                  registration; the one scope is `account-limits:write`, with
-                  which the proxy reports the limit windows of the responses
-                  it serves to the server
-                  ([Account-Limits-Dashboard.md § Multi-device synchronization](../Account-Limits-Dashboard.md#multi-device-synchronization));
-                  without it the server refuses them (403) and the proxy
-                  logs one warning. Any other value is refused.
+                  registration. `account-limits:write`: the proxy reports the
+                  limit windows of the responses it serves to the server
+                  ([Account-Limits-Dashboard.md § Multi-device synchronization](../Account-Limits-Dashboard.md#multi-device-synchronization)).
+                  `llm-usage:write`: it posts the usage record of every
+                  request it serves, which the server forwards on the
+                  session's event stream
+                  ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)).
+                  Without a scope the server refuses those posts (403) and
+                  the proxy logs one warning. Any other value is refused.
 
   A token value is in the server's issue response only (the server keeps its
   SHA-256). With --output it is written to a new file with mode 0600 and not

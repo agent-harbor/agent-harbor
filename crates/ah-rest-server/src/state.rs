@@ -2449,6 +2449,9 @@ pub struct AppState {
     /// database's learned-lifetime samples and account plan states; the
     /// default tracker estimates only from what list and detail reads hand it.
     pub cache_warmth: crate::cache_warmth::CacheWarmthTracker,
+    /// The remote proxy's usage records, per session, for the sessions'
+    /// event streams (`crate::proxy_usage`, LRC-AREQ1).
+    pub proxy_usage: Arc<crate::proxy_usage::ProxyUsageBus>,
     /// What each session waits on, for `GET /api/v1/inbox`
     /// ([`crate::inbox::InboxTracker`]), with the selector's settings. The
     /// production dependencies wire it to the session store's events; the

@@ -1089,3 +1089,45 @@ fn live_record_session_status_row_names_the_leader() {
         }
     }
 }
+
+/// LRC-AREQ1: the live view takes the recorder's usage records into its
+/// usage ledger (what the status row's cost and context figures read), each
+/// provider request once however many times the feed repeats it, and keeps
+/// them off the Activity timeline.
+#[test]
+fn live_view_counts_each_usage_record_once() {
+    use ah_llm_usage::{RequestRole, UsageSource};
+    let mut session = make_session(ActiveUi::Native);
+    let record = |id: &str, role: RequestRole| {
+        ah_rest_api_contract::SessionEvent::LlmUsage(ah_rest_api_contract::SessionLlmUsageEvent {
+            request_id: id.as_bytes().to_vec(),
+            role: role.as_str().as_bytes().to_vec(),
+            source: UsageSource::RemoteProxy.as_str().as_bytes().to_vec(),
+            ..Default::default()
+        })
+    };
+    let rows_before = session.activity_rows().len();
+    assert!(session.feed_contract_session_event(record("req_1", RequestRole::Main)));
+    assert!(session.feed_contract_session_event(record("req_2", RequestRole::Subagent)));
+    // A replay of a request already counted changes nothing.
+    assert!(!session.feed_contract_session_event(record("req_1", RequestRole::Main)));
+    let ledger = session.usage_ledger();
+    let counted: Vec<(&str, RequestRole)> = ledger
+        .records()
+        .iter()
+        .map(|record| (record.request_id.as_str(), record.role))
+        .collect();
+    assert_eq!(
+        counted,
+        vec![
+            ("req_1", RequestRole::Main),
+            ("req_2", RequestRole::Subagent)
+        ]
+    );
+    assert!(!ledger.figures_partial());
+    assert_eq!(
+        session.activity_rows().len(),
+        rows_before,
+        "no timeline row for a usage record"
+    );
+}

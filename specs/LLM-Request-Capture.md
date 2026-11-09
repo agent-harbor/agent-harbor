@@ -1826,6 +1826,113 @@ occupancy figures must not depend on the agent or on the proxy mode.
 _Observed_: a remote-proxy Claude Code session with one subagent call and one
 compaction delivers each record once, live.
 
+**As implemented (M2 of the status-row campaign, 2026-11-07).**
+
+- **The record** is the session event `llm_usage`
+  (`ah_rest_api_contract::SessionLlmUsageEvent`, appended last to `SessionEvent`
+  so the SSZ union stays compatible with the previous fleet pin): `requestId`,
+  `role`, `model`, `usage` (the typed `TokenUsage` of EP14's normalizer, every
+  `UsageBreakdown` category derivable from it), `estimated`, `source`
+  (`local-proxy`, `remote-proxy`, `transcript`), `account`, `windowHeaders` (the
+  response's `anthropic-ratelimit-unified-*` and `x-codex-*` headers), `sessionId`,
+  `providerHost`, `startedAtMs`, `completedAtMs` and `timestamp`. The local capture
+  writes it beside the call's `LlmRequest`, which is unchanged. The `ah-llm-usage`
+  crate builds and reads it; consumers read records through its `UsageLedger`
+  (from `ah_llm_cost::live_usage`), which counts each request
+  id once (a proxy's record replaces the transcript's, an exact one an estimated
+  one) and says whether the figures are partial (some record is the transcript's)
+  or estimated.
+- **The request id** is the response's `request-id` header (Anthropic; Claude Code
+  records the same value as `requestId`), else `x-request-id` / `openai-request-id`,
+  else the response message's own id.
+- **How a request's role is decided** (`ah_llm_cost::live_usage::classify_request_role`,
+  by the proxy holding the plaintext): the agent's own word first — Claude Code's
+  `x-claude-code-request-class` (`main`, `subagent` and `workflow` as `subagent`,
+  `compaction`, `auxiliary` and `side_reply` as `auxiliary`; Claude Code 2.1.312
+  sends it when its gateway hint headers are on), Codex's `x-openai-subagent`
+  (`compact` is `compaction`, `memory_consolidation` and `guardian` `auxiliary`,
+  any other value `subagent`); then a compaction body (the agents' summarization
+  prompts, a Codex remote compaction); then Claude Code's `x-claude-code-agent-id`,
+  which it sends on every sub-agent request, as `subagent`; then a Claude Code
+  request (by its `User-Agent: claude-cli/…` or `x-app: cli`) that offers no tools
+  as `auxiliary` (its titles, summaries and probes are its only tool-less
+  requests); otherwise `main`. A request of any other agent that its agent does
+  not label is `main`, so an agent whose main turns offer no tools (aider) is
+  counted right. This requirement defines an auxiliary call by its purpose but
+  gives no way to recognise an unlabelled one, so such a call is counted as
+  `main` (issues/2026-11-08-lrc-areq1-gives-no-way-to-tell-an-unlabelled-auxiliary-call-from-a-tool-less-main-turn.org).
+- **Remote proxy**: `serve-remote` with `--token-verifier server:URL` posts each
+  record, and a notice for each capture session it opens, to that server (the hub)
+  at `POST /api/v1/llm-proxy/usage` with its service token, which needs the
+  `llm-usage:write` scope ([REST API § Remote LLM Proxy](REST-Service/API.md#remote-llm-proxy)).
+  The posting never delays a request: a bounded queue drops and counts what does
+  not fit. Each item names the
+  digest of the device proxy token its capture session runs on, which the proxy
+  authenticated; its owner is the user who issued that token (or, for a token
+  issued without a user, the device).
+  - For a session the hub holds a row for, it takes items only from the
+    session's launcher on record (the user who created its task) and refuses
+    every other owner's, without binding them. The launcher's item replaces a
+    binding anyone else made before the row existed, and drops that binding's
+    records.
+  - A session with no row is bound to the owner of its first item, and items of
+    any other owner are refused. The binding lasts until its owner has posted
+    nothing for a day; only the owner's items refresh it.
+  - Each owner has its own quota of sessions and bytes per organization (its
+    records and the live channel's buffered copies of them). An owner over it
+    drops only its own least recently used session, so no owner's traffic
+    evicts or replaces another owner's binding. Past an organization's or the
+    store's byte cap (live buffer included), new items are refused.
+  - Every record needs a request id; a capture without a provider id derives a
+    stable one from the exchange.
+
+  The hub sends the records on the session's owner event stream as they
+  arrive. A session with no row is served them alone, and only to the user it
+  is bound to. A session with a row is served them under that row's ordinary
+  team and ownership rules, and only its launcher's. Each stream is pinned to
+  the owner it was opened for, its records live and in any backlog it is sent
+  again, so a stream open when its session's binding goes (its owner's quota,
+  the day's expiry, or the launcher's takeover) never carries a later
+  owner's records. It gets a gap marker instead, and a stream of a session
+  with no row then ends: the client reconnects and is admitted again, or
+  refused. A reader
+  whose stream fell behind, or whose session's backlog was cut, gets a gap
+  marker (`source: gap`, which marks its figures partial), then the backlog
+  again. A recorded remote-mode launch
+  reads that stream with its own credential for the hub, reconnecting with a
+  backoff, and passes only `remote-proxy` records on: a direct launcher
+  (`ah <agent>`) hands its in-process recorder the feed, and `ah agent record` (the
+  REST executor's recorder) resolves it from the same configuration its recorded
+  agent launch reads; a configuration it cannot resolve, or a launch routed by an
+  explicit `--llm-api-proxy-url` it cannot see, gives no feed, and the transcript
+  fallback applies. This is the one place
+  the proxy pushes to the hub; the traffic-source records of
+  [LLM-Traffic-Sources.md](LLM-Traffic-Sources.md#sources) are still delivered by
+  the device.
+
+- **One feed in the recorder** (`ah_tui::live_usage_feed`): every record, whatever
+  its feed, passes through it before the live view, the recording and the daemon,
+  and only what changes the ledger is passed on, so the hub's replay after a
+  reconnect, or a request two feeds saw, is written once. The headless passthrough
+  recorder (the REST executor's) runs the same feed, with the same three inputs,
+  and sends what it passes on to the recording and the session's event sink (the
+  daemon or the REST task manager); it has no live view. The live viewer exists
+  only while the agent runs: a record that arrives after the agent exited reaches
+  the recording and the daemon, not a live view.
+- **Transcript fallback**: the recorder's Claude Code session watcher reads each
+  `assistant` entry's `requestId` and `message.usage` (a sidechain entry or a
+  sub-agent transcript is `subagent`, any other `main`). A transcript record waits
+  10 seconds for a proxy's record of the same request and is dropped when one
+  arrives; otherwise it is passed on with `source: transcript`, so a session with a
+  working proxy feed never carries transcript figures. Records still waiting when
+  the session ends are passed on after the hub's last records (read until the feed
+  is quiet for 1.5 seconds, at most 10).
+- **A cut stream** (`ah_llm_cost::live_usage::stream_usage`): an Anthropic stream
+  with a `message_start` and no `message_delta` usage keeps `message_start`'s counts
+  and takes as output the larger of its output count and ⌈characters / 4⌉ of the
+  text, thinking and tool input it streamed, until the local tokenizer of
+  LRC-AREQ4 exists; it is marked `estimated`.
+
 <a id="lrc-areq2"></a>
 
 #### LRC-AREQ2: The session cost counts every request once, across resets

@@ -611,6 +611,24 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
                 timestamp: 1000,
             }),
         ),
+        (
+            "LlmUsage",
+            SessionEvent::LlmUsage(SessionLlmUsageEvent {
+                request_id: b"request_id".to_vec(),
+                role: b"role".to_vec(),
+                model: b"model".to_vec(),
+                usage: Some(std::sync::Arc::new(token_usage())),
+                estimated: true,
+                source: b"source".to_vec(),
+                account: Some(b"account".to_vec()),
+                window_headers: Some(b"{\"window\":\"1\"}".to_vec()),
+                session_id: Some(b"session_id".to_vec()),
+                provider_host: Some(b"provider_host".to_vec()),
+                started_at_ms: 1001,
+                completed_at_ms: 1002,
+                timestamp: 1003,
+            }),
+        ),
     ]
 }
 

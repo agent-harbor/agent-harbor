@@ -18811,6 +18811,29 @@
               }
             ],
             "description": "Badge attribution: the patch id of the commit the preceding\n`SessionGitCommitAttributed` named. Appended last so every earlier SSZ\nunion index is unchanged; a reader that does not know it drops it and\nkeeps the commit."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionLlmUsageEvent",
+                "description": "One usage record: the provider's usage of one LLM request, in every\nproxy mode (`specs/LLM-Request-Capture.md` LRC-AREQ1). Appended last\nso every earlier SSZ union index is unchanged; a reader that does not\nknow it drops it."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "llm_usage"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "One usage record: the provider's usage of one LLM request, in every\nproxy mode (`specs/LLM-Request-Capture.md` LRC-AREQ1). Appended last\nso every earlier SSZ union index is unchanged; a reader that does not\nknow it drops it."
           }
         ]
       },
@@ -20100,6 +20123,134 @@
             "format": "int64",
             "description": "Unix timestamp.",
             "minimum": 0
+          }
+        }
+      },
+      "SessionLlmUsageEvent": {
+        "type": "object",
+        "description": "One usage record: the provider's usage of exactly one LLM request a\nsession made (`specs/LLM-Request-Capture.md` LRC-AREQ1, § \"Live Usage,\nSession Cost and Context Occupancy\").\n\nIt carries no request or response body, so the remote proxy can emit it\nto the hub for a session whose plaintext it alone holds. Consumers (the\nsession viewer's cost and context figures, the account-limits\ncalibration) read it through `ah_llm_cost::live_usage`, which\nde-duplicates records by [`Self::request_id`].\n\nAppended to [`SessionEvent`] as its own variant rather than as fields of\n[`SessionLlmRequestEvent`]: a field added to a shipped variant would\nbreak the SSZ wire compatibility with the previous fleet pin\n(`specs/Live-Upgrades.md` LU-AREQ7), while a new last variant is dropped\nby an older reader.",
+        "required": [
+          "requestId",
+          "role",
+          "model",
+          "estimated",
+          "source",
+          "startedAtMs",
+          "completedAtMs",
+          "timestamp"
+        ],
+        "properties": {
+          "account": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The credentials account that served the request, when known. UTF-8."
+          },
+          "completedAtMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When its response completed (or was cut), Unix milliseconds.",
+            "minimum": 0
+          },
+          "estimated": {
+            "type": "boolean",
+            "description": "Whether [`Self::usage`] is partly estimated: a stream cut before its\nfinal usage event, counted from its first one (Anthropic\n`message_start`) plus output estimated from the streamed text."
+          },
+          "model": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The model the request named (the response's when the request named\nnone). UTF-8."
+          },
+          "providerHost": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The provider host that served it (`api.anthropic.com`). UTF-8."
+          },
+          "requestId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The provider's id of the request (Anthropic's `request-id` response\nheader, which Claude Code's transcript records as `requestId`;\nOpenAI's `x-request-id`), else the response's message id. The\nde-duplication key: a held, replayed or retried request, and a\nrequest seen by two feeds, is counted once. Empty when neither is\nknown; such a record is never de-duplicated. UTF-8."
+          },
+          "role": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Who made the request: [`LLM_USAGE_ROLE_MAIN`],\n[`LLM_USAGE_ROLE_SUBAGENT`], [`LLM_USAGE_ROLE_COMPACTION`] or\n[`LLM_USAGE_ROLE_AUXILIARY`]. UTF-8; a reader treats any other value\nas auxiliary."
+          },
+          "sessionId": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The Agent Harbor session that made the request. UTF-8."
+          },
+          "source": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Where the record came from: [`LLM_USAGE_SOURCE_LOCAL_PROXY`],\n[`LLM_USAGE_SOURCE_REMOTE_PROXY`] or [`LLM_USAGE_SOURCE_TRANSCRIPT`].\nUTF-8."
+          },
+          "startedAtMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the request was sent, Unix milliseconds; 0 when unknown.",
+            "minimum": 0
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp (seconds) of [`Self::completed_at_ms`].",
+            "minimum": 0
+          },
+          "usage": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TokenUsage",
+                "description": "The provider's usage, every category typed (EP14's normaliser);\n`None` when the response reported none and nothing could be\nestimated. Behind an `Arc`, like [`SessionLlmRequestEvent::usage`],\nso this variant does not size every `SessionEvent`."
+              }
+            ]
+          },
+          "windowHeaders": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The provider's usage-window headers of the response\n(`anthropic-ratelimit-unified-*`, `x-codex-*`), as a JSON object of\nlower-case name to value; `None` when the response had none."
           }
         }
       },

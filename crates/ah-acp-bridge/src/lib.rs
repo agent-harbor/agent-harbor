@@ -117,6 +117,18 @@ pub fn session_event_to_notification(
                 evt.is_session_tied,
             ))
         }
+        ApiSessionEvent::LlmUsage(evt) => agent_chunk(&format!(
+            "[llm_usage] {} {} ({})",
+            bytes_to_string(&evt.model),
+            bytes_to_string(&evt.role),
+            evt.usage
+                .as_ref()
+                .and_then(|usage| usage.input_tokens.zip(usage.output_tokens))
+                .map(|(input_tokens, output_tokens)| format!(
+                    "{input_tokens}/{output_tokens} tokens"
+                ))
+                .unwrap_or_else(|| "tokens unavailable".to_string()),
+        )),
         ApiSessionEvent::ContextFiles(evt) => agent_chunk(&format!(
             "[context] {}: {} files",
             bytes_to_string(&evt.kind),
@@ -1209,6 +1221,16 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "hasToolCalls": evt.has_tool_calls,
             "usage": evt.usage.as_ref(),
             "isSessionTied": evt.is_session_tied,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::LlmUsage(evt) => json!({
+            "type": "llm_usage",
+            "requestId": bytes_to_string(&evt.request_id),
+            "role": bytes_to_string(&evt.role),
+            "model": bytes_to_string(&evt.model),
+            "usage": evt.usage.as_ref(),
+            "estimated": evt.estimated,
+            "source": bytes_to_string(&evt.source),
             "timestamp": evt.timestamp,
         }),
         ApiSessionEvent::ContextFiles(evt) => json!({

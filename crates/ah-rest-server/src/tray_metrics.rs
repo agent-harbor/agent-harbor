@@ -552,7 +552,13 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         | SessionEvent::SessionPullRequestAttributed(_)
         | SessionEvent::SessionRepoInventorySample(_)
         | SessionEvent::SessionGitCommitPatchId(_)
-        | SessionEvent::SessionDeepResearchCompleted(_) => 0,
+        | SessionEvent::SessionDeepResearchCompleted(_)
+        // A usage record (LRC-AREQ1) restates the usage of the `LlmRequest` the
+        // same capture writes beside it (local capture), or of a request whose
+        // `LlmRequest` is absent (remote proxy, transcript). Counting it here
+        // would count the local requests twice; the live usage ledger, which
+        // de-duplicates by request id, is where usage records are summed.
+        | SessionEvent::LlmUsage(_) => 0,
     }
 }
 

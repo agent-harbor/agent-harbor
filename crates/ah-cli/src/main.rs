@@ -824,6 +824,23 @@ async fn run() -> Result<()> {
                 )
                 .await
                 .map(Box::new);
+                // LRC-AREQ1: a recorded agent in remote-proxy mode has its
+                // usage records from the hub that vouches for the proxy. A
+                // direct launcher that runs the recorder in-process hands it
+                // the feed itself; this recorder resolves it from the same
+                // configuration the recorded launch reads.
+                if args.remote_usage.is_none() && args.session_id.is_some() {
+                    if let Some(agent) = args
+                        .agent_software
+                        .as_deref()
+                        .and_then(|value| value.parse::<ah_domain_types::AgentSoftware>().ok())
+                    {
+                        args.remote_usage = ah_cli::agent::remote_llm_proxy::recorder_usage_feed(
+                            args.repo.as_deref().map(std::path::Path::new),
+                            agent,
+                        );
+                    }
+                }
                 // For headless passthrough mode, skip expensive TuiDependencies initialization
                 // since execute_with_passthrough_api doesn't use them. This avoids blocking
                 // operations like VcsRepo::new() and DatabaseManager::new() that can fail

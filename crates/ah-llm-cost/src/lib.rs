@@ -21,10 +21,13 @@
 //! - [`quota`]: the plan-quota line of a subscription report;
 //! - [`surfaces`]: the versioned prompt-cache surface catalog (one row per
 //!   row of the lifetime table in `specs/3rd-Party-Agents/Prompt-Caching.md`);
+//! - [`live_usage`]: the live usage records of every request, their roles and
+//!   the de-duplicating ledger consumers read them through (LRC-AREQ1);
 //! - [`warmth`]: a stopped session's cache-warmth estimate
 //!   (`specs/Inbox-Prioritization.md` § "Cache Warmth").
 
 pub mod classify;
+pub mod live_usage;
 pub mod observation;
 pub mod prices;
 pub mod prompt;

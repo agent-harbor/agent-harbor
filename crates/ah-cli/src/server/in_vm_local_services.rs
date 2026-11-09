@@ -4837,6 +4837,7 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::Thought(_)
         | RestSessionEvent::Plan(_)
         | RestSessionEvent::LlmRequest(_)
+        | RestSessionEvent::LlmUsage(_)
         | RestSessionEvent::ContextFiles(_) => EVENT_TAG_AGENT_MESSAGE,
     }
 }

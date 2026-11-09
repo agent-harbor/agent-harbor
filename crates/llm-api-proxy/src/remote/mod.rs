@@ -63,6 +63,7 @@ pub(crate) mod switch_coordinator;
 pub(crate) mod test_process;
 pub mod traffic_report;
 pub mod transient;
+pub mod usage_feed;
 
 pub use auth::{
     AuthenticatedDevice, DeviceIdentity, DeviceToken, DeviceTokenVerifier, StaticTokenVerifier,
@@ -90,3 +91,4 @@ pub use state::{
     CaCustody, CaMetadata, CaStateDir, CredentialEvidence, KeyLocation, KeySource, KeySourceRecord,
     ProxyCa,
 };
+pub use usage_feed::{UsageForwarder, UsagePoster, UsageSink};
