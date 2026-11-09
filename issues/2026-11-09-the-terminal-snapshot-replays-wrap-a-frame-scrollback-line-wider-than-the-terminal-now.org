@@ -1,0 +1,34 @@
+#+TITLE: The terminal snapshot replays wrap a frame-scrollback line wider than the terminal now
+* Issue
+  :PROPERTIES:
+  :status: filed (UX hunt, 2026-11-09; found by the adversarial review of the viewer's 1000-column line parser fix, not reproduced by a test)
+  :recorded: 2026-11-09
+  :observed_in: agent-harbor origin/agents edbc59dea plus the 1000-column fix (TerminalState::line_formatted_cols)
+  :area: crates/ah-tui/src/agent_session_loop.rs (dump_terminal_state_bytes), crates/ah-tui/src/switchable.rs (native_terminal_snapshot_bytes)
+  :related: issues/2026-11-09-the-session-viewers-line-parser-panics-on-a-row-wider-than-1000-columns.org
+  :END:
+
+* Observed
+
+  Both functions snapshot the recorder's =TerminalState= into one byte
+  stream that "recreates the same visible grid when replayed into a fresh
+  parser": every held line's =line_content_formatted=, joined with =CR LF=.
+  A line of the frame scrollback keeps the width the agent's terminal had
+  when it was captured (=TerminalState::line_formatted_cols=), which can be
+  wider than the terminal is now. Read from the code: in a parser as wide
+  as the terminal now, such a line wraps into an extra row, and every row
+  after it moves down one. Not reproduced by a test.
+
+* Expected
+
+  The replay rebuilds one row per held line, each as the viewer draws it
+  (=specs/ah-agent-record.md= §7.2, "A screen one row high wraps into its
+  scrollback": the viewer parses each line at least as wide as it was
+  formatted at). For example, a line wider than the parser is cut to it.
+
+* Not yet known
+
+  - Whether a frame line wider than the terminal reaches these snapshots in
+    practice: it needs a resize to a narrower terminal after a frame was
+    captured, then a switch between the session viewer and the agent
+    activity view (or a follower attach).

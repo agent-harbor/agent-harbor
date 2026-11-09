@@ -280,6 +280,28 @@ impl vt100::Callbacks for TermCallbacks {
     }
 }
 
+/// A line of the frame scrollback as the vt100 formatter wrote it, with the
+/// column count of the screen it was formatted from. The terminal can be
+/// resized after the line was captured, and the line keeps its own width: a
+/// consumer that parses it again needs a parser at least that wide, or the
+/// line wraps there and its start is lost
+/// (`issues/2026-11-09-the-session-viewers-line-parser-panics-on-a-row-wider-than-1000-columns.org`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FormattedLine {
+    bytes: Vec<u8>,
+    cols: u16,
+}
+
+impl FormattedLine {
+    /// Row `row` (a global index: scrollback, then visible rows) of `screen`.
+    fn of_row(screen: &vt100::Screen, row: usize) -> Self {
+        Self {
+            bytes: screen.row_by_global_index_formatted(row),
+            cols: screen.size().1,
+        }
+    }
+}
+
 /// TerminalState maintains accurate terminal state by processing events chronologically
 ///
 /// This state machine processes PTY data and snapshot events in the exact order they
@@ -323,7 +345,7 @@ pub struct TerminalState {
     /// precede the parser's scrollback, in the absolute numbering as in time, and count
     /// toward the same cap ([`Self::scrollback_cap`]): the oldest frame lines are
     /// discarded first (`specs/ah-agent-record.md` section 7.7).
-    frame_scrollback_formatted: Vec<Vec<u8>>,
+    frame_scrollback_formatted: Vec<FormattedLine>,
     /// Plain-text version of frame_scrollback for text-mode callers.
     frame_scrollback_plain: Vec<String>,
     /// Last captured (trimmed) screen frame, stored for overlap detection.
@@ -334,7 +356,7 @@ pub struct TerminalState {
     /// append the non-overlapping "new" lines to avoid massive duplication.
     last_captured_frame_plain: Option<Vec<String>>,
     /// Formatted (ANSI) version of `last_captured_frame_plain`.
-    last_captured_frame_formatted: Option<Vec<Vec<u8>>>,
+    last_captured_frame_formatted: Option<Vec<FormattedLine>>,
     /// The main screen as it was when the program switched to the alternate
     /// screen, as bytes that redraw it (its visible contents, then its cursor
     /// position), or `None` while the program is on the main screen.
@@ -719,7 +741,7 @@ impl TerminalState {
         let parser_lines = screen.used_scrollback_lines() + screen.size().0 as usize;
         for row in 0..parser_lines {
             self.frame_scrollback_plain.push(screen.row_by_global_index(row));
-            self.frame_scrollback_formatted.push(screen.row_by_global_index_formatted(row));
+            self.frame_scrollback_formatted.push(FormattedLine::of_row(screen, row));
         }
         self.frame_lines_dropped += screen.dropped_off_scrollback_lines();
         self.last_captured_frame_plain = None;
@@ -978,10 +1000,10 @@ impl TerminalState {
         // This is reasonably small (<= terminal rows), so O(n^2) overlap checks
         // are fine and keep the logic simple and robust.
         let mut new_plain: Vec<String> = Vec::with_capacity(rows);
-        let mut new_formatted: Vec<Vec<u8>> = Vec::with_capacity(rows);
+        let mut new_formatted: Vec<FormattedLine> = Vec::with_capacity(rows);
         for r in 0..rows {
             new_plain.push(screen.row_by_global_index(r));
-            new_formatted.push(screen.row_by_global_index_formatted(r));
+            new_formatted.push(FormattedLine::of_row(screen, r));
         }
 
         // Trim trailing blank rows — cursor-addressed TUI apps often leave the
@@ -1114,9 +1136,8 @@ impl TerminalState {
                                     for (idx, line) in new_plain.iter().enumerate() {
                                         self.frame_scrollback_plain[start + idx] = line.clone();
                                     }
-                                    for (idx, bytes) in new_formatted.iter().enumerate() {
-                                        self.frame_scrollback_formatted[start + idx] =
-                                            bytes.clone();
+                                    for (idx, line) in new_formatted.iter().enumerate() {
+                                        self.frame_scrollback_formatted[start + idx] = line.clone();
                                     }
                                 } else {
                                     // Defensive fallback: if the doc is shorter than the frame,
@@ -1221,9 +1242,21 @@ impl TerminalState {
         let idx = line_idx.as_usize();
         let fs_len = self.frame_scrollback_formatted.len();
         if idx < fs_len {
-            return self.frame_scrollback_formatted[idx].clone();
+            return self.frame_scrollback_formatted[idx].bytes.clone();
         }
         self.parser.screen().row_by_global_index_formatted(idx - fs_len)
+    }
+
+    /// The column count [`Self::line_content_formatted`] wrote the line at.
+    ///
+    /// A line of the frame scrollback keeps the width the terminal had when
+    /// it was captured, which can differ from the width now; every other
+    /// line has the terminal's current width (the parser cuts its own
+    /// scrollback to it on a resize).
+    pub fn line_formatted_cols(&self, line_idx: InMemoryLineIndex) -> u16 {
+        self.frame_scrollback_formatted
+            .get(line_idx.as_usize())
+            .map_or_else(|| self.parser.screen().size().1, |line| line.cols)
     }
 
     /// Convert an absolute LineIndex to an InMemoryLineIndex if the line is still in memory
@@ -1263,6 +1296,13 @@ impl TerminalState {
     pub fn line_content_by_line_index_formatted(&self, line_idx: LineIndex) -> Option<Vec<u8>> {
         self.line_index_to_in_memory(line_idx)
             .map(|in_memory_idx| self.line_content_formatted(in_memory_idx))
+    }
+
+    /// [`Self::line_formatted_cols`] by absolute LineIndex. Returns None if
+    /// the line is no longer in memory.
+    pub fn line_formatted_cols_by_line_index(&self, line_idx: LineIndex) -> Option<u16> {
+        self.line_index_to_in_memory(line_idx)
+            .map(|in_memory_idx| self.line_formatted_cols(in_memory_idx))
     }
 
     /// Add a snapshot associated with a specific position (for live recording)
@@ -8475,5 +8515,52 @@ mod tests {
         state.process_data(b"ab\x1b[");
         state.process_data(b"Kc");
         assert_eq!(visible_rows(&state)[0], "abc");
+    }
+
+    /// An agent's terminal can be one row high (a tmux pane shrunk to its
+    /// last row). A line that wraps there scrolls the row it wrapped from
+    /// into the scrollback, as tmux 3.6a does, and the next character is
+    /// printed in the first column. The vt100 fork panicked on that wrap, in
+    /// release builds too (`issues/2026-11-09-the-session-viewers-line-parser-panics-on-a-row-wider-than-1000-columns.org`).
+    #[test]
+    fn a_line_wraps_in_a_terminal_one_row_high() {
+        let mut log = TestLog::new("a_line_wraps_in_a_terminal_one_row_high");
+        let mut state = TerminalState::new_with_scrollback(1, 10, 100);
+        state.process_data(b"abcdefghijKLMNOPQRSTuv");
+        let rows = visible_rows(&state);
+        log.record(&format!("rows: {rows:?}"));
+        assert_eq!(rows, ["uv"]);
+        assert_eq!(state.parser().screen().cursor_position(), (0, 2));
+        let lines: Vec<String> = (0..3).map(|i| state.line_content(InMemoryLineIndex(i))).collect();
+        log.record(&format!("lines: {lines:?}"));
+        assert_eq!(lines, ["abcdefghij", "KLMNOPQRST", "uv"]);
+    }
+
+    /// A line of the frame scrollback keeps the width the terminal had when
+    /// it was captured: a consumer that parses it again (the session viewer)
+    /// needs a parser that wide, or the line wraps and its start is lost.
+    /// After a full reset (`ESC c`) keeps a 1400-column line formatted 1500
+    /// columns wide, and the terminal narrows to 1200, the line is still
+    /// 1500 columns wide, and the parser rebuilds it whole.
+    #[test]
+    fn a_frame_scrollback_line_keeps_the_width_it_was_formatted_at() {
+        let mut log = TestLog::new("a_frame_scrollback_line_keeps_the_width_it_was_formatted_at");
+        let mut state = TerminalState::new_with_scrollback(3, 1500, 100);
+        let line: String = (0..1400).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        state.process_data(line.as_bytes());
+        state.process_data(b"\x1bc");
+        state.resize(1200, 3);
+        let held = InMemoryLineIndex(0);
+        assert_eq!(state.line_content(held), line);
+        assert_eq!(state.line_formatted_cols(held), 1500);
+        let formatted = state.line_content_formatted(held);
+        let mut parser = vt100::Parser::new(1, state.line_formatted_cols(held), 0);
+        parser.process(&formatted);
+        let rebuilt = parser.screen().contents();
+        log.record(&format!("rebuilt {} chars", rebuilt.len()));
+        assert_eq!(rebuilt, line);
+        // A line on the screen has the terminal's width now.
+        let first_on_screen = InMemoryLineIndex(state.total_output_lines_in_memory() - 3);
+        assert_eq!(state.line_formatted_cols(first_on_screen), 1200);
     }
 }

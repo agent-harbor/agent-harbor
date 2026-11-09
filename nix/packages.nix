@@ -102,8 +102,8 @@
           hash = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
         };
         "vt100-0.16.2" = {
-          rev = "449605dd24e8901fdc6dafa868c1ad9db0ae56ad";
-          hash = "sha256-SEjOSqBX4CZ8Pvso1dQ+VQLjYuThuV9PKjhb76jumrQ=";
+          rev = "fb1bf6565840deabbef62f042e5c33baf359a3db";
+          hash = "sha256-LrfogmXihmcVGjeD+6OhQjIwHDpgScVHLlRWU2hMLGc=";
         };
         "agent-client-protocol-0.4.7" = {
           rev = "ec9818e93ec9421709c178bbb8cd0526c96d7d3c";

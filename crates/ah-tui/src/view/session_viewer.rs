@@ -32,7 +32,8 @@ use vt100;
 /// `default_bg` is the theme background color used when a cell has `vt100::Color::Default`
 /// as its background. This prevents cells from falling back to `Color::Reset` (terminal
 /// native background, usually black) which would create dark patches in themed viewports.
-/// `row_cols` is the column count of the agent's terminal the line comes from.
+/// `row_cols` is the column count the recorder formatted the line at
+/// ([`TerminalState::line_formatted_cols`]).
 fn ansi_bytes_to_spans(bytes: &[u8], row_cols: u16, default_bg: Color) -> Vec<Span<'static>> {
     if bytes.is_empty() {
         return vec![Span::raw("")];
@@ -45,19 +46,28 @@ fn ansi_bytes_to_spans(bytes: &[u8], row_cols: u16, default_bg: Color) -> Vec<Sp
     ansi_content_to_spans(&s, row_cols, default_bg)
 }
 
+/// The fewest columns [`ansi_content_to_spans`] parses a line in.
+const LINE_PARSER_MIN_COLS: u16 = 1000;
+
 /// Convert VT100 ANSI content to Ratatui spans with proper styling.
 ///
 /// `default_bg` is substituted for `vt100::Color::Default` on background colors so that
 /// cells without an explicit background inherit the TUI theme rather than `Color::Reset`.
-/// `row_cols` is the column count of the agent's terminal the line comes from: the
-/// line is parsed wider than that, so its last column is not the last one here.
+/// `row_cols` is the column count the recorder formatted the line at: the line is
+/// parsed at least that wide, and below [`LINE_PARSER_MIN_COLS`] wider, so its last
+/// column need not be the last one here.
 fn ansi_content_to_spans(content: &str, row_cols: u16, default_bg: Color) -> Vec<Span<'static>> {
     if content.is_empty() {
         return vec![Span::raw(String::new())];
     }
 
-    // Parse the ANSI content to recreate VT100 styling
-    let mut parser = vt100::Parser::new(1, 1000, 0); // 1 row, wide enough for content
+    // Parse the ANSI content to recreate VT100 styling, in one row at least
+    // as wide as the line was formatted at, so the line does not wrap in it:
+    // a wrap would scroll the line's start out of the row
+    // (`issues/2026-11-09-the-session-viewers-line-parser-panics-on-a-row-wider-than-1000-columns.org`).
+    // A line of the frame scrollback keeps the width the agent's terminal
+    // had when it was captured, which can be wider than now.
+    let mut parser = vt100::Parser::new(1, row_cols.max(LINE_PARSER_MIN_COLS), 0);
     parser.process(content.as_bytes());
 
     let screen = parser.screen();
@@ -520,9 +530,12 @@ fn render_terminal_lines_span(
                 .line_content_by_line_index_formatted(LineIndex(current_line_idx))
                 .unwrap_or_default();
 
-            // Convert ANSI bytes to spans using manual ANSI parsing.
+            // Convert ANSI bytes to spans using manual ANSI parsing, at the
+            // width the line was formatted at.
             // Pass theme.bg so cells with default background use the TUI theme color.
-            let (_, row_cols) = recording_state.parser().screen().size();
+            let row_cols = recording_state
+                .line_formatted_cols_by_line_index(LineIndex(current_line_idx))
+                .unwrap_or_else(|| recording_state.parser().screen().size().1);
             let spans = ansi_bytes_to_spans(&line_content_formatted, row_cols, theme.bg);
             let mut line = Line::from(spans);
 
