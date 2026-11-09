@@ -14,7 +14,9 @@
 //! to gather process metrics:
 //!
 //! - `/proc/[pid]/stat` - CPU time (utime + stime)
-//! - `/proc/[pid]/io` - I/O bytes (read_bytes + write_bytes)
+//! - `/proc/[pid]/io` - I/O bytes (read_bytes + write_bytes), plus tmpfs file
+//!   writes, which `write_bytes` never charges, from `/proc/[pid]/fdinfo`
+//!   ([`super::linux::TmpfsWriteTracker`])
 //! - `/proc/[pid]/syscall` - Current syscall state
 //!
 //! On macOS it delegates to [`super::MacosProgressSampler`] (libproc task
@@ -68,6 +70,10 @@ pub struct RealSampler {
     /// get the actual syscall count without ptrace.
     #[cfg(target_os = "linux")]
     syscall_change_count: std::sync::Mutex<std::collections::HashMap<u32, u64>>,
+
+    /// Writes to tmpfs files, which `write_bytes` misses.
+    #[cfg(target_os = "linux")]
+    tmpfs_writes: super::linux::TmpfsWriteTracker,
 }
 
 impl RealSampler {
@@ -80,6 +86,8 @@ impl RealSampler {
             last_syscall: std::sync::Mutex::new(std::collections::HashMap::new()),
             #[cfg(target_os = "linux")]
             syscall_change_count: std::sync::Mutex::new(std::collections::HashMap::new()),
+            #[cfg(target_os = "linux")]
+            tmpfs_writes: super::linux::TmpfsWriteTracker::new(),
         }
     }
 }
@@ -130,7 +138,10 @@ impl RealSampler {
         let cpu_time_us = self.read_cpu_time(pid)?;
 
         // Collect I/O bytes from /proc/[pid]/io (may fail due to permissions)
-        let io_bytes = self.read_io_bytes(pid).unwrap_or(0);
+        let io_bytes = self
+            .read_io_bytes(pid)
+            .unwrap_or(0)
+            .saturating_add(self.tmpfs_writes.sample(pid).unwrap_or(0));
 
         // Track syscall changes as a proxy for syscall count
         let syscall_count = self.track_syscall_changes(pid);
@@ -175,7 +186,10 @@ impl RealSampler {
 
     /// Reads I/O bytes from /proc/[pid]/io.
     ///
-    /// Returns the total bytes read and written by the process.
+    /// Returns the total bytes read and written by the process to storage.
+    /// `rchar`/`wchar` are deliberately not used: they also count pipes,
+    /// terminals and sockets, which are not file I/O; tmpfs file writes,
+    /// which `write_bytes` misses, are added by the caller.
     /// This may fail due to permissions (requires CAP_SYS_PTRACE or same UID).
     fn read_io_bytes(&self, pid: u32) -> Result<u64, SamplerError> {
         let path = format!("/proc/{}/io", pid);

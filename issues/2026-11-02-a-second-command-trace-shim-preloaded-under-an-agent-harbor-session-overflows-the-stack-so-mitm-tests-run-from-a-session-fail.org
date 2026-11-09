@@ -1,165 +1,100 @@
-#+TITLE: A second command-trace shim preloaded under an Agent Harbor session overflows the stack, so the MITM tests fail when an agent runs them from its session
+#+TITLE: Launchers other than the ACP client still give a child a second command-trace shim, so on Linux its hooks run twice
 
 * Issue
   :PROPERTIES:
-  :status: fixed (stackable-hooks: resolve_original skips other copies, 2026-11-03; the propagation node is private, 2026-11-04)
+  :status: open (narrowed 2026-11-09: the stack overflow and the propagation loop are fixed; reuse of the loaded shim is built only in the ACP client)
   :recorded: 2026-11-02
-  :observed_in: agent-harbor agents @ 14e0ad51c (shim built from it) under an outer ah 0.6.16 session on xps-nixos (Linux, NixOS)
-  :area: crates/ah-command-trace-shim, crates/llm-api-proxy (raw-tls-mitm-launch, Redirector::Native)
+  :observed_in: agent-harbor agents @ 5b7edb0c48, aarch64 NixOS (the m3 Linux builder), 2026-11-09
+  :area: crates/llm-api-proxy/src/main.rs (resolve_command_trace_shim), crates/ah-cli/src/agent_launchers.rs (find_native_command_trace_shim_for_proxy), crates/ah-cli/src/agent/start.rs, crates/ah-cli/src/sandbox.rs, crates/ah-tui/src/record.rs, crates/ah-agents/src/pty_running_agent.rs (find_command_trace_shim)
   :END:
 
 * Observed
 
-  Run from an agent's shell inside an =ah= session, the twelve
-  =llm-api-proxy::codex_overload_absorption non_transient_*_unchanged= tests
-  fail. The same 25 tests of that binary pass when the outer session's
-  preload is removed:
+  Run under an outer command-trace shim (an =ah= session's preload), the
+  MITM launcher =llm-api-proxy raw-tls-mitm-launch= gives its child a
+  second copy of the shim, whether the copy is named explicitly or found
+  by the launcher's own fallback. The child then loads both copies. It no
+  longer crashes: the stack overflow first recorded here (2026-11-02) and
+  the propagation loop its first fix exposed are fixed (0d108c7e86, and
+  0523301f81 for an older copy loaded first; =crates/stackable-hooks/DESIGN.md=,
+  Linux). But on Linux every copy keeps its hooks, so each hook runs once
+  per copy: a command is reported twice, a redirected =connect= is
+  rewritten twice (=specs/Command-Execution-Tracing.md=, "Several copies of
+  the shim", Linux).
+
+  The operator decided on 2026-11-05 that a nested launch reuses the shim
+  already loaded. 59900c94a6 built that for =ah tui acp-client= only. The
+  MITM launcher's fallback (=resolve_command_trace_shim=: =--shim=,
+  =AH_COMMAND_TRACE_SHIM=, then the executable's =deps/=) and the
+  launchers in =ah-cli= (the MITM wrapper's =--shim= from
+  =find_native_command_trace_shim_for_proxy=, =agent/start.rs=,
+  =sandbox.rs=), =ah-tui= (=record.rs=) and =ah-agents=
+  (=pty_running_agent.rs=) search the build and install paths and never
+  look at the images loaded into their own process.
+
+* Expected
+
+  =specs/Command-Execution-Tracing.md=, "Several copies of the shim": a
+  launcher that injects the shim into a child first looks for a
+  command-trace shim loaded into its own process and gives the child that
+  file, so propagation adds nothing and the child loads one copy (an
+  explicit =AH_COMMAND_TRACE_SHIM= still wins). The Linux bullet there
+  relies on this rule "for the launches Agent Harbor makes".
+
+* Evidence
+
+  On the m3 Linux builder (aarch64 NixOS), 2026-11-09, agents at
+  5b7edb0c48, a debug =llm-api-proxy= and shim built from it, and an
+  "older" shim built from 0d108c7e86^. The issue's reduction, with no
+  command-trace socket:
 
   #+begin_example
-  # inside the session (LD_PRELOAD=…/agent-harbor-cli-0.6.16/lib/libah_command_trace_shim.so)
-  just test-rust-package llm-api-proxy non_transient_bio_policy_unchanged
-    1 test run: 0 passed, 1 failed
-  # same tree, same host, outer preload removed
-  env -u LD_PRELOAD -u AH_CMDTRACE_SOCKET just test-rust-package llm-api-proxy --test codex_overload_absorption
-    25 tests run: 25 passed, 0 skipped
-  #+end_example
-
-  The failure message points elsewhere. The test compares the turn failure
-  Codex reports directly with the one it reports through
-  =raw-tls-mitm-launch=; the proxied run has none (=path=mitm-http
-  upstream_requests=0 absorbed=[] events=[]=). The direct run's events start
-  with Codex's harmless =Model metadata for `gpt-5.1-codex` not found= warning
-  item, which reads like the cause and is not.
-
-  What happens to the proxied run: the launcher preloads the repository's
-  shim into Codex (=Redirector::Native=, =AH_COMMAND_TRACE_SHIM=), on top of
-  the outer session's shim already in =LD_PRELOAD=. The child dies with
-  =SIGSEGV= before writing anything (empty =child.stdout.log=,
-  =child.stderr.log= and =captures.ndjson=), and the launcher exits =139=.
-  The kernel log places the fault in the shim, one word below the stack
-  pointer, the signature of a stack overflow:
-
-  #+begin_example
-  codex[384685]: segfault at 7fffff7fefd8 ip 00007ffff7e0cdb9 sp 00007fffff7fefe0 error 6 in libah_command_trace_shim.so[20bdb9,7ffff7cb1000+160000]
-  sh[395717]: segfault at 7ffc5b6b3fd8 ip 0000780d212106db sp 00007ffc5b6b3fe0 error 6 in libah_command_trace_shim.so[20f6db,780d210b1000+160000]
-  #+end_example
-
-  Reduced to the launcher and a trivial child, on the same host:
-
-  #+begin_example
-  AH_COMMAND_TRACE_SHIM=target/debug/deps/libah_command_trace_shim.so \
+  LD_PRELOAD=<outer> [AH_COMMAND_TRACE_SHIM=<explicit>] \
     llm-api-proxy raw-tls-mitm-launch --origin 127.0.0.1:9 --out-dir D \
       --route 'api.openai.com=http://127.0.0.1:1,backend=http://127.0.0.1:1' \
-      -- /bin/sh -c 'echo child-started'
-  # with the outer session's LD_PRELOAD and AH_CMDTRACE_SOCKET:  exit 139, no child output
-  # with both removed (env -u LD_PRELOAD -u AH_CMDTRACE_SOCKET):  exit 0, "child-started"
+      -- /bin/sh -c 'echo child-started; <the shim files in /proc/$$/maps>'
   #+end_example
 
-  Any two copies of the shim overflow, without the launcher: two copies of
-  the same build preloaded into =/bin/sh= (=env -u AH_CMDTRACE_SOCKET
-  LD_PRELOAD=A.so:B.so /bin/sh -c true=) exit =139= in either order, and so
-  do the build and 0.6.16 together. An earlier note here that two shims ran
-  normally without the launcher's configuration was wrong: run from inside
-  a session, the session's shim re-injects itself into the children of the
-  process that starts them, so those children never had the two copies.
+  | outer preload                  | explicit shim          | exit | child's shim files                         |
+  |--------------------------------+------------------------+------+--------------------------------------------|
+  | none                           | cur/target/debug       |    0 | cur/target/debug                           |
+  | old (0d108c7e86^)              | cur/target/debug       |    0 | cur/target/debug, old                      |
+  | a copy of the current shim     | cur/target/debug       |    0 | the copy, cur/target/debug                 |
+  | a copy of the current shim     | none (fallback)        |    0 | the copy, cur/target/debug/deps            |
+  | old (0d108c7e86^)              | none (fallback)        |    0 | cur/target/debug/deps, old                 |
 
-* Why it matters
+  Every run printed =child-started= (when this issue was recorded, the
+  outer-preload rows exited 139 with no child output). In the last row the outer shim
+  is named as the shim's artifact (=libah_command_trace_shim.so=), so the
+  reuse rule would have handed it to the child; the launcher added its
+  =deps/= copy instead.
 
-  - Fleet agents run tests from inside their =ah= sessions, so every MITM
-    test that preloads the shim fails there, with a message that blames
-    Codex. This one was first taken for a pre-existing failure on =agents=.
-  - The same stacking happens to any agent an agent launches through =ah=
-    from inside an =ah= session (a nested =ah codex=, a fleet tool that runs
-    =ah= from a session): the nested agent would crash at its first hooked
-    call.
+  The crash itself, preloading into =/bin/sh= running an external program
+  (1 GiB address space, 20 s): two current copies in either order, the
+  older copy first or last beside a current one, all exit 0;
+  =cargo test -p ah-command-trace-e2e-tests --test stacked_shims= passes
+  (2 tests). Two copies older than 0d108c7e86 still fail together, which
+  only code in those copies could change (DESIGN.md, Linux, limitations).
 
-* Cause
+* Suggested direction
 
-  =stackable-hooks= (=crates/stackable-hooks/src/ld_preload.rs=). Every copy
-  exports the hooked symbol (=getpid=, =fork=, =write=, …), whose body calls
-  =__stackable_dispatch_<symbol>=; that dispatcher and the shared registry
-  live in =.gnu.linkonce= sections and are exported, so the dynamic linker
-  binds every copy's call to the *first* copy's. The registry caches one
-  pointer to the real function, resolved with =dlsym(RTLD_NEXT)= from the
-  first copy: with a second copy loaded that is the second copy's exported
-  hook, which calls the first copy's dispatcher again. The core dumps show
-  =__stackable_call_real_getpid= and =__stackable_dispatch_getpid=
-  alternating until the stack ends.
+  Move the loaded-shim lookup of =ah-tui/src/acp_client.rs=
+  (=loaded_command_trace_shim=, =loaded_image_paths=) where every launcher
+  can share it, and consult it first in each launcher listed under
+  =:area:=, after an explicit =--shim= or =AH_COMMAND_TRACE_SHIM=. Tests
+  that set =AH_COMMAND_TRACE_SHIM= themselves keep two copies by that
+  rule when run from a session; they pass, with each hook run twice.
 
-* Fix
+* Related
 
-  =resolve_original= skips every object that defines the symbol's registry
-  (=__STACKABLE_SHARED_<symbol>=) and takes the first definition loaded
-  after the *last* copy, walking glibc's link map (=dladdr1= with
-  =RTLD_DL_LINKMAP=, then =dlsym= on each later object's
-  =dlopen(RTLD_NOLOAD)= handle; a preloaded object's =link_map= is not a
-  usable =dlsym= handle, its search list being empty, which a first attempt
-  at the fix showed). Whether a second copy is loaded at all is decided once
-  in a constructor, so a process with one shim resolves exactly as before.
-  Test: =crates/ah-command-trace-e2e-tests/tests/stacked_shims.rs= (two
-  copies of the same build, both orders; it fails with =139= before the
-  fix).
-
-  The fixed shim must be the *first* copy, because the first copy's resolver
-  is the one used. The MITM launcher puts its own shim first
-  (=llm-api-proxy= =raw-tls-mitm-launch=), and child processes keep that
-  order. With the fixed launcher shim first and this session's 0.6.16 shim
-  second, the reduction above printed =child-started= and exited =0= on
-  xps-nixos (2026-11-03, checked by hand; the test covers same-build copies
-  only). Two older copies together stay broken until both are upgraded.
-
-* The second defect the first fix exposed
-
-  With the recursion gone, two copies reached their first =execve= and
-  looped forever there, growing without bound: the hook walks the shared
-  propagation registry (=stackable_hooks::auto_propagation=), and the
-  per-library =__STACKABLE_PROPAGATION_NODE= was exported, so the second
-  copy registered the *first* copy's node again and linked it to itself.
-  This took down xps-nixos twice (2026-11-03 14:08 and 2026-11-04 16:16:
-  global out-of-memory, a =zsh= started by Codex in
-  =codex_overload_absorption= under the session's shim at 5-6 GB resident,
-  17 GB virtual, and the tmux scope of the session running the test killed
-  with it). A core of such a =zsh= showed =get_libraries_to_propagate=
-  pushing to its vector inside =propagate_execve=, under both copies'
-  =my_execve=.
-
-  Fix: the node is private to each copy (no =#[no_mangle]=), registration
-  skips a node already in the list (an older copy still exports its node),
-  and every walk of the registry stops after 64 nodes. The test now runs an
-  external program in the shell (=true= was a builtin, so the old test never
-  reached =execve=) and holds each shell to a 4 GiB address space and 20 s:
-  before this fix it hung and was killed after 20 s, after it it passes.
-  The launcher reduction with =zsh -f -c '...; /run/current-system/sw/bin/true'=
-  as the child, the fixed shim first and the session's 0.6.16 shim second,
-  exits =0= under a 1.5 GB memory cap; before the fix the =zsh= reached the
-  cap (1.5 GB) in seconds.
-
-  Until this lands, run nothing that stacks two shims except under a
-  memory-capped scope.
-
-* Follow-up
-
-  With two copies loaded every hook runs once per copy: two command-trace
-  shims report each command twice and rewrite a redirected =connect= twice.
-  The operator decided on 2026-11-05 that a nested launch *reuses the shim
-  already loaded*: a launch that finds a command-trace shim in its process
-  (the propagation registry, =__STACKABLE_PROPAGATION_REGISTRY=) adds no
-  copy of its own and configures the loaded one instead, accepting that the
-  nested launch then runs the outer session's shim version. Not built yet;
-  the fix above stays as the guard for any process that still ends up with
-  two copies.
-
-* Verification
-
-  The reduction above exits =0= with the child's output under an outer
-  session's preload, and
-  =just test-rust-package llm-api-proxy --test codex_overload_absorption=
-  passes when run from inside an =ah= session.
-
-  Observed 2026-11-06 on nixos-ci-bare-002, on =agents= at =aa9e538c8f=:
-  =just test-rust-package llm-api-proxy -E 'binary(codex_overload_absorption)'=,
-  run in a =systemd-run --user= unit capped at 16 GB with an =ah= session's
-  =LD_PRELOAD= and =AH_*= environment passed in (the unit does not inherit
-  them by itself), ran 25 tests, 25 passed. The unit's memory peaked at
-  8.5 GB, the build included, against 5-6 GB resident for the test alone
-  before the fix.
+  - =specs/Command-Execution-Tracing.md=, "Several copies of the shim".
+  - =crates/stackable-hooks/DESIGN.md=, Linux and "macOS: several copies
+    of one library" (on macOS only one copy of current builds is active, so
+    the hooks run once there).
+  - =specs/3rd-Party-Agents/Credential-Switching.md= cites this issue for
+    the reuse decision.
+  - History: the stack overflow (2026-11-02, every copy's call reaching the
+    first copy's dispatcher, whose =dlsym(RTLD_NEXT)= real function was the
+    next copy's hook) and the propagation-registry cycle that took
+    xps-nixos down twice are described in this file's git history before
+    2026-11-09 and in the commit messages of 0d108c7e86 and 0523301f81.
