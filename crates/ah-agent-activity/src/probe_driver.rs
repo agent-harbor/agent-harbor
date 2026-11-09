@@ -47,6 +47,9 @@ impl LabScreenDriver {
             .map_err(|error| unavailable(format!("no scratch space: {error}")))?;
         let port = free_port().map_err(|error| unavailable(format!("no port: {error}")))?;
         let lab = prepare_agent_lab(declaration, executable, root.path(), port)?;
+        // Ends what the agent left running (and waits for it) however this
+        // function returns, a panic included, before the scratch home goes.
+        let _leftovers = Leftovers(lab.leftover_marker.clone());
         let _mock = ScenarioMock::start(
             &self.mock_binary,
             port,
@@ -56,12 +59,20 @@ impl LabScreenDriver {
             &root.path().join("mock.log"),
         )
         .map_err(|error| unavailable(format!("could not start the scenario mock: {error}")))?;
-        let observed = run_screen_checks(&lab.session)
-            .map_err(|error| unavailable(format!("the terminal failed: {error}")));
-        // What the agent left running holds files in the scratch home.
-        if let Some(marker) = &lab.leftover_marker {
+        run_screen_checks(&lab.session)
+            .map_err(|error| unavailable(format!("the terminal failed: {error}")))
+    }
+}
+
+/// Ends the processes an agent left behind when dropped. It is declared after
+/// the scratch home, so on every exit (a panic included) the leftovers, which hold
+/// files in the home, are ended and waited for before the home is removed.
+struct Leftovers(Option<String>);
+
+impl Drop for Leftovers {
+    fn drop(&mut self) {
+        if let Some(marker) = &self.0 {
             end_leftovers(marker);
         }
-        observed
     }
 }

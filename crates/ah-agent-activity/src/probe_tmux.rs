@@ -32,8 +32,9 @@ pub struct PrivateTmux {
 
 impl PrivateTmux {
     /// Starts `argv` in `cwd` with exactly `env` (plus `TERM` and `LANG` when
-    /// absent) as its environment. The pane stays after the program exits, so
-    /// its last screen and exit status can still be read.
+    /// absent) as its environment; tmux itself sets `TERM` and `TMUX` inside the
+    /// pane, as it did for the lab's measurements. The pane stays after the
+    /// program exits, so its last screen and exit status can still be read.
     pub fn start(cwd: &Path, env: &[(String, String)], argv: &[String]) -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         if argv.is_empty() {
@@ -93,8 +94,13 @@ impl PrivateTmux {
             ])
             .arg("-c")
             .arg(cwd)
-            .arg("--")
-            .args(argv);
+            .arg("--");
+        // tmux runs a single word through `sh -c`, where a path with a space or
+        // a `$` would be taken apart; two or more words are executed directly.
+        if argv.len() == 1 {
+            command.args(["env", "--"]);
+        }
+        command.args(argv);
         let output = command.output()?;
         if !output.status.success() {
             return Err(failed("start the terminal", &output));
@@ -114,7 +120,8 @@ impl PrivateTmux {
 
     /// The screen with everything that scrolled off it above.
     pub fn scrollback(&self) -> io::Result<String> {
-        self.capture(&["-p", "-S", "-"])
+        // `-J` joins the rows the terminal wrapped, so a long line is one line.
+        self.capture(&["-p", "-J", "-S", "-"])
     }
 
     /// Types `text` literally (no key names).

@@ -9,8 +9,9 @@
 //! `resume-behavior.md`), for the versions the declarations name; the mock keys
 //! its tables on the version, so a release outside them may need more.
 //!
-//! Every endpoint is loopback and every credential a dummy: the agent cannot
-//! reach a provider from here.
+//! Every model endpoint is loopback and every credential a dummy, so no real
+//! provider can answer or be billed. The agents' own side requests (opencode's
+//! model catalogue, update checks) are not blocked.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -234,35 +235,128 @@ fn json_escape(path: &Path) -> String {
     quoted[1..quoted.len() - 1].to_string()
 }
 
-/// Ends every process of the caller's own that carries `marker` (`NAME=value`)
-/// in its environment: what an agent left behind that the terminal's end did not
-/// take with it. Only exact pids found this way are signalled. Linux only; no
-/// other platform lists another process's environment.
-pub fn end_leftovers(marker: &str) {
+/// Ends the processes an agent left behind: the caller's own processes that
+/// carry `marker` (`NAME=value`, which names this probe's scratch home, so a
+/// process of another run or another user's never has it) in their environment.
+/// Codex's app-server daemon outlives its TUI and holds files in the scratch
+/// home, and being reparented it is no descendant of anything the probe started,
+/// so its environment is how it is told apart.
+///
+/// Each exact pid found is sent SIGTERM and waited for, and SIGKILL if it is still
+/// there after `GRACE`, so the scratch home can be removed afterwards. Linux
+/// only: no other platform lists another process's environment.
+pub(crate) fn end_leftovers(marker: &str) {
     #[cfg(target_os = "linux")]
     {
-        let own = std::process::id();
-        let Ok(entries) = std::fs::read_dir("/proc") else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
-                continue;
-            };
-            let Ok(environ) = std::fs::read(entry.path().join("environ")) else {
-                continue;
-            };
-            if pid != own && environ.split(|b| *b == 0).any(|entry| entry == marker.as_bytes()) {
-                if let Ok(pid) = i32::try_from(pid) {
-                    // SAFETY: SIGTERM to a pid just found carrying this lab's
-                    // marker, which only processes the lab started have.
-                    unsafe {
-                        libc::kill(pid, libc::SIGTERM);
-                    }
-                }
-            }
+        const GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+        let found = pids_with_environment(marker);
+        for pid in &found {
+            signal(*pid, libc::SIGTERM);
+        }
+        let deadline = std::time::Instant::now() + GRACE;
+        while found.iter().any(|pid| alive(*pid)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        for pid in found.iter().filter(|pid| alive(**pid)) {
+            signal(*pid, libc::SIGKILL);
         }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = marker;
+}
+
+/// The pids (other than this process) whose environment holds `marker`.
+#[cfg(target_os = "linux")]
+fn pids_with_environment(marker: &str) -> Vec<i32> {
+    let own = std::process::id();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+            // `environ` of another user's process is unreadable, which is the
+            // "own processes only" rule.
+            let environ = std::fs::read(entry.path().join("environ")).ok()?;
+            let holds = environ.split(|b| *b == 0).any(|entry| entry == marker.as_bytes());
+            (pid != own && holds).then(|| i32::try_from(pid).ok()).flatten()
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn signal(pid: i32, signal: i32) {
+    // SAFETY: a signal to one pid that was just found carrying this probe's
+    // marker; pid 0 and negative pids (groups) never reach here.
+    if pid > 1 {
+        unsafe {
+            libc::kill(pid, signal);
+        }
+    }
+}
+
+/// Whether `pid` is still running (a zombie counts as gone once reaped by its
+/// parent; one that is not yet reaped is waited for within the grace period).
+#[cfg(target_os = "linux")]
+fn alive(pid: i32) -> bool {
+    // Signal 0 tests for the pid; a zombie answers, so read its state too.
+    // SAFETY: signal 0 sends nothing.
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
+    }
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map(|stat| !stat.rsplit(") ").next().unwrap_or("").starts_with('Z'))
+        .unwrap_or(false)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    /// A real process with the marker in its environment is ended, and one
+    /// without it (started the same way) is not.
+    #[test]
+    fn only_the_processes_carrying_the_marker_are_ended() {
+        let marker = format!("AH_PROBE_TEST_MARKER={}", std::process::id());
+        let sleeper = |extra: Option<&str>| {
+            let mut command = Command::new("sleep");
+            command.arg("600").stdout(Stdio::null());
+            if let Some(extra) = extra {
+                let (name, value) = extra.split_once('=').unwrap();
+                command.env(name, value);
+            }
+            command.spawn().unwrap()
+        };
+        let mut marked = sleeper(Some(&marker));
+        let mut bystander = sleeper(None);
+        end_leftovers(&marker);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let ended = loop {
+            if marked.try_wait().unwrap().is_some() {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        if !ended {
+            marked.kill().unwrap();
+            marked.wait().unwrap();
+        }
+        assert!(ended, "the marked process was ended");
+        assert!(
+            bystander.try_wait().unwrap().is_none(),
+            "a process without the marker is untouched"
+        );
+        bystander.kill().unwrap();
+        bystander.wait().unwrap();
+    }
+
+    #[test]
+    fn a_marker_nobody_carries_ends_nothing() {
+        end_leftovers("AH_PROBE_TEST_MARKER=nobody-has-this-0123456789");
+    }
 }

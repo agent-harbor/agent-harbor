@@ -28,11 +28,22 @@ use ah_agent_activity::{
 /// `QUIT_WORD` quits with a resume hint. `MODE` makes it misbehave in one way.
 const FAKE_AGENT: &str = r#"#!/bin/sh
 # usage: fake-agent [--resume ID]
+# The conversation id is made on the first run and must be given back to resume.
 state="$FAKE_HOME/history"
+[ -f "$FAKE_HOME/id" ] || echo "conv-$$-0123456789" > "$FAKE_HOME/id"
+id=$(cat "$FAKE_HOME/id")
+hint() {
+  echo "Resume this session with:"
+  echo "fake --resume $id"
+}
 echo "fake agent v1"
+[ "$MODE" = "tip" ] && echo "tip: use --resume to continue a conversation"
 if [ "$1" = "--resume" ]; then
+  echo "$2" >> "$FAKE_HOME/resumed"
+  if [ "$2" != "$id" ]; then echo "no such conversation: $2"; exit 1; fi
   [ "$MODE" = "forget" ] || cat "$state" 2>/dev/null
 fi
+[ "$MODE" = "sigint" ] && trap 'hint; exit 0' INT
 while :; do
   printf '\n────────\n❯ '
   read -r line || exit 0
@@ -48,8 +59,8 @@ while :; do
     ;;
   "$QUIT_WORD")
     [ "$MODE" = "stay" ] && continue
-    echo "Resume this session with:"
-    echo "fake --resume 0a86e383-e0d0-49ac-a792-752d57f07c94"
+    [ "$MODE" = "tip" ] || hint
+    [ "$MODE" = "crash" ] && exit 1
     exit 0
     ;;
   esac
@@ -103,6 +114,69 @@ fn a_healthy_agent_passes_every_screen_check() {
             resume_shows_reply: true,
         }
     );
+    // The resume was made with the id the first run printed, and only once.
+    let id = std::fs::read_to_string(fixture.dir.path().join("id")).unwrap();
+    let resumed = std::fs::read_to_string(fixture.dir.path().join("resumed")).unwrap();
+    assert_eq!(resumed.trim(), id.trim());
+}
+
+#[test]
+fn an_agent_that_exits_with_an_error_on_quit_fails_quit_exits_at_once() {
+    let fixture = fixture();
+    let started = std::time::Instant::now();
+    let observed = run_screen_checks(&session(&fixture, "crash")).expect("tmux runs");
+    assert!(observed.turn_ends_at_idle);
+    assert!(!observed.quit_exits, "status 1 is not a clean quit");
+    assert!(!observed.resume_shows_reply);
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "a crash does not wait for the quit timeout"
+    );
+}
+
+/// A resume is made with the id the quit printed: the fake refuses any other,
+/// so a driver that took the wrong text (a tip that mentions `--resume`) fails.
+#[test]
+fn a_tip_that_mentions_the_resume_flag_is_not_a_conversation_id() {
+    let fixture = fixture();
+    let observed = run_screen_checks(&session(&fixture, "tip")).expect("tmux runs");
+    assert!(observed.quit_exits);
+    assert!(!observed.resume_shows_reply);
+    assert!(
+        !fixture.dir.path().join("resumed").exists(),
+        "no resume was attempted: the quit printed no id"
+    );
+}
+
+/// The agent that quits on keys (`C-c`, as agy does) rather than a command.
+#[test]
+fn a_quit_by_keys_is_driven_and_its_resume_hint_read() {
+    let fixture = fixture();
+    let session = LabSession {
+        quit: QuitSteps::Keys(vec!["C-c".into()]),
+        ..session(&fixture, "sigint")
+    };
+    let observed = run_screen_checks(&session).expect("tmux runs");
+    assert!(observed.quit_exits);
+    assert!(observed.resume_shows_reply);
+}
+
+/// A path with a space and a `$` reaches the program intact: tmux would
+/// otherwise run a one-word command through a shell.
+#[test]
+fn an_executable_in_an_awkward_path_is_started_as_given() {
+    let fixture = fixture();
+    let awkward = fixture.dir.path().join("a dir with $HOME");
+    std::fs::create_dir(&awkward).unwrap();
+    let copy = awkward.join("fake-agent");
+    std::fs::copy(&fixture.agent, &copy).unwrap();
+    let session = LabSession {
+        launch: vec![copy.display().to_string()],
+        executable: copy,
+        ..session(&fixture, "ok")
+    };
+    let observed = run_screen_checks(&session).expect("tmux runs");
+    assert!(observed.turn_ends_at_idle && observed.quit_exits && observed.resume_shows_reply);
 }
 
 #[test]
@@ -168,6 +242,26 @@ fn the_terminal_shows_what_the_program_draws_and_reports_its_exit() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(terminal.exit_status().unwrap(), Some(3));
+}
+
+#[test]
+fn a_program_ended_by_a_signal_reports_minus_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = vec![(
+        "PATH".to_string(),
+        std::env::var("PATH").unwrap_or_default(),
+    )];
+    let terminal = PrivateTmux::start(
+        dir.path(),
+        &env,
+        &["sh".into(), "-c".into(), "kill -9 $$".into()],
+    )
+    .expect("tmux starts");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while terminal.exit_status().unwrap().is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(terminal.exit_status().unwrap(), Some(-1));
 }
 
 #[test]

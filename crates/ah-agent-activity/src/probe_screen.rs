@@ -32,6 +32,16 @@ const ENTER_DELAY: Duration = Duration::from_secs(1);
 /// How often the screen is read while waiting for it to change.
 const POLL: Duration = Duration::from_millis(100);
 
+/// How long a screen must keep showing what is waited for. The agents draw the
+/// composer while a turn still runs and again once it is done, so one sighting
+/// of the prompt with the reply is not yet the end of the turn.
+const SETTLE: Duration = Duration::from_millis(1000);
+
+/// The shortest conversation id taken from a quit message: every agent's is a
+/// UUID or `ses_…` token, and a shorter word after the marker (`--resume to …`
+/// in a tip) is not one.
+const MIN_ID_LEN: usize = 8;
+
 /// What ends the agent at its idle prompt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuitSteps {
@@ -114,9 +124,14 @@ pub fn run_screen_checks(session: &LabSession) -> io::Result<ScreenObservation> 
             }
         }
     }
-    observed.quit_exits = wait_until(session.ready_timeout, || {
-        Ok(terminal.exit_status()? == Some(0))
+    // Any exit ends the wait, so an agent that crashes on quit fails at once
+    // instead of after the full timeout; only status 0 is a clean quit.
+    let mut status = None;
+    wait_until(session.ready_timeout, || {
+        status = terminal.exit_status()?;
+        Ok(status.is_some())
     })?;
+    observed.quit_exits = status == Some(0);
     if !observed.quit_exits {
         return Ok(observed);
     }
@@ -144,7 +159,14 @@ fn wait_for_screen(
     session: &LabSession,
     mut wanted: impl FnMut(&str) -> bool,
 ) -> io::Result<bool> {
-    wait_until(session.ready_timeout, || Ok(wanted(&terminal.screen()?)))
+    let mut holding_since: Option<Instant> = None;
+    wait_until(session.ready_timeout, || {
+        if !wanted(&terminal.screen()?) {
+            holding_since = None;
+            return Ok(false);
+        }
+        Ok(holding_since.get_or_insert_with(Instant::now).elapsed() >= SETTLE)
+    })
 }
 
 /// Polls `done` until it holds or `timeout` passes.
@@ -162,7 +184,8 @@ fn wait_until(timeout: Duration, mut done: impl FnMut() -> io::Result<bool>) -> 
 }
 
 /// The conversation id the agent printed when it quit: the token after the
-/// last `after`. An id is one word of letters, digits, `-` and `_`.
+/// last `after`. An id is one word of letters, digits, `-` and `_`, at least
+/// [`MIN_ID_LEN`] long.
 fn conversation_id(screen: &str, after: &str) -> Option<String> {
     if after.is_empty() {
         return None;
@@ -172,7 +195,7 @@ fn conversation_id(screen: &str, after: &str) -> Option<String> {
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
         .collect();
-    (!id.is_empty()).then_some(id)
+    (id.len() >= MIN_ID_LEN).then_some(id)
 }
 
 /// The resume command line: the template with the executable and the id.

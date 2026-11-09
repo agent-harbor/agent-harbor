@@ -47,12 +47,13 @@ impl ScenarioMock {
             .spawn()?;
         let deadline = Instant::now() + START_TIMEOUT;
         loop {
-            if healthy(port) {
-                return Ok(Self { child, port });
-            }
-            // A mock that already exited will never answer.
+            // A mock that already exited will never answer, and a server that
+            // took its port in the meantime is not it: check the child first.
             if let Some(status) = child.try_wait()? {
                 return Err(io::Error::other(format!("the mock exited: {status}")));
+            }
+            if healthy(port) {
+                return Ok(Self { child, port });
             }
             if Instant::now() >= deadline {
                 let _ = child.kill();

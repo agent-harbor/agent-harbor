@@ -81,7 +81,7 @@ pub use probe::{
     ProbeCache, ProbeCheck, ProbeObservation, ProbeOutcome, ProbeRunner, ProbeUnavailable, evaluate,
 };
 #[cfg(unix)]
-pub use probe_agents::{LAB_REPLY, PreparedLab, end_leftovers, prepare_agent_lab};
+pub use probe_agents::{LAB_REPLY, PreparedLab, prepare_agent_lab};
 #[cfg(unix)]
 pub use probe_driver::LabScreenDriver;
 pub use probe_exec::{
