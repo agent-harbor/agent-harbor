@@ -949,6 +949,20 @@
         file and the final manifest (slice 2), the old runner's exit leaving the
         agent file alone, the frame sequence continuing
         (=last_emitted_frame_seq= is read, nothing emits one yet, slice 3).
+      - [X] Slice 2a (2026-11-09): resuming the pinned Claude conversation
+        pins and forks nothing (=ah_agents::passthrough_args::claude_in_place_resume_id=,
+        =claude.rs=, =monitor_bootstrap_for_launch=): =ah claude -- --resume <id>=
+        continues the session under its id and the bootstrap names it (one
+        decision for the flags and the pin: the last =--resume= id, in its
+        canonical spelling, and none with =--fork-session=). An operator's own
+        resume of an id now continues that session, so two concurrent resumes
+        of one id share a transcript (they used to fork). The
+        spec's step 4 is amended (the runner's argv never holds the injected
+        =--session-id=; the inner launch does). Native id source for the
+        transition: =$AH_HOME/recorded-native-sessions.jsonl= by session id
+        (=RecordedNativeSessionsLedger=); prompt stripping must parse the
+        =ah <agent>= argv with its clap definition (positional prompt,
+        =--prompt-file=, =--prompt=), not by hand.
     - [ ] From LU-M4: viewers wait while the session reports
       =RunnerReplacing= before they upgrade (=viewer_and_agent_upgrade_at_once=),
       and the agent rollback starts the older agent outside the newer
@@ -997,6 +1011,14 @@
     - test_name: what_the_hand_off_names_must_be_what_the_predecessor_served
       file: crates/ah-agents/src/runner_handoff.rs
       description: Relative paths, a bad variable name, another session's or socket's manifest, pid 0, a non-socket at the socket path and a linked recording are refused.
+      status: passing (2026-11-09)
+    - test_name: test_prepare_launch_monitor_bootstrap_allows_exactly_the_bound_command
+      file: crates/ah-agents/src/claude.rs
+      description: Includes the resume of the pinned conversation itself, which adds neither --session-id nor --fork-session and names the id once; a resume of another session still forks.
+      status: passing (failed with the pinned-conversation check disabled, 2026-11-09)
+    - test_name: a_resumed_conversation_keeps_its_id_in_the_monitor_bootstrap
+      file: crates/ah-cli/src/agent/start_tests.rs
+      description: A launch resuming a conversation names that id in its monitor bootstrap spec instead of a fresh one.
       status: passing (2026-11-09)
     - test_name: an_agent_launch_claims_its_runners_record
       file: crates/ah-cli/tests/agent_record_launch.rs

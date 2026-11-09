@@ -573,6 +573,7 @@ pub(crate) async fn monitor_bootstrap_for_launch(
     binding: Option<&ah_agents::notification_capability::HookBinding>,
     proxied: bool,
     probed_version: Option<Option<String>>,
+    resumed_conversation: Option<String>,
 ) -> Option<(
     ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec,
     ah_agents::notification_capability::MonitorBootstrapLaunch,
@@ -613,7 +614,10 @@ pub(crate) async fn monitor_bootstrap_for_launch(
             ..
         }
     )
-    .then(|| uuid::Uuid::new_v4().to_string());
+    // A launch that resumes a conversation in place (a live agent upgrade)
+    // keeps that conversation's id: the proxy tells the session's own
+    // conversation by it, and the launcher pins no new one over it.
+    .then(|| resumed_conversation.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()));
     let Some(spec) = monitor_bootstrap_spec(
         &capability,
         &ah_binary,
@@ -8848,6 +8852,11 @@ impl AgentStartArgs {
             session_binding.as_ref(),
             turn_delivery,
             config.notification_hook.as_ref().map(|hook| hook.agent_version.clone()),
+            (agent_software == AgentSoftware::Claude)
+                .then(|| {
+                    ah_agents::passthrough_args::claude_in_place_resume_id(&config.passthrough_args)
+                })
+                .flatten(),
         )
         .await
         {

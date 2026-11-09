@@ -1367,9 +1367,17 @@ from, to }`. From this frame on, viewers draw the placeholder
    **adopt** (not provision again), the PTY size, the account selection, and
    the resume argv. The resume argv is the agent's resume command plus the
    launch's agent flags with **initial-prompt arguments removed** (a
-   positional prompt or `-p`), so nothing is submitted twice, and with the
-   identity flags Agent Harbor injected at launch removed (Claude Code's
-   `--session-id`), which would conflict with the resume command.
+   positional prompt or `-p`), so nothing is submitted twice. The runner's
+   command is usually an inner `ah <agent>` launch, which injects the
+   agent's identity flag itself (Claude Code's `--session-id`, pinned for the
+   proxy's session correlation), so the runner's argv never holds it. The
+   resume therefore passes the agent's own resume option to that launch
+   (`ah claude … -- --resume <id>`), and a launch that resumes the
+   conversation it pins adds neither `--session-id` nor `--fork-session`:
+   Claude Code continues the session under its own id, and the launch's
+   monitor bootstrap names that id. _Amendment (LU-M6 slice 2): the original
+   text had the runner remove the identity flag from its own argv, which does
+   not hold for the inner-launch shape._
 5. **Hand over the files.** The old runner flushes and closes the `.ahr`,
    writes its manifest's final state, and releases the session socket by
    closing its listener without unlinking the path (the

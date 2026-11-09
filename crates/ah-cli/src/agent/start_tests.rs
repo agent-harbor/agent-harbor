@@ -13547,9 +13547,17 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
 
     for (agent, proxied) in [(AgentSoftware::Claude, false), (AgentSoftware::Codex, true)] {
         assert!(
-            monitor_bootstrap_for_launch(agent, &claude, ah.clone(), Some(&binding), proxied, None)
-                .await
-                .is_none(),
+            monitor_bootstrap_for_launch(
+                agent,
+                &claude,
+                ah.clone(),
+                Some(&binding),
+                proxied,
+                None,
+                None,
+            )
+            .await
+            .is_none(),
             "{agent:?} proxied={proxied} gets no bootstrap"
         );
     }
@@ -13565,6 +13573,7 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
         ah.clone(),
         Some(&binding),
         true,
+        None,
         None,
     )
     .await
@@ -13622,6 +13631,7 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
         Some(&binding),
         true,
         Some(Some("2.1.272".to_string())),
+        None,
     )
     .await
     .expect("reused");
@@ -13644,6 +13654,7 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
                 ah.clone(),
                 Some(&binding),
                 true,
+                None,
                 None
             )
             .await
@@ -13652,7 +13663,7 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
         );
     }
     assert!(
-        monitor_bootstrap_for_launch(AgentSoftware::Claude, &claude, ah, None, true, None)
+        monitor_bootstrap_for_launch(AgentSoftware::Claude, &claude, ah, None, true, None, None)
             .await
             .is_none(),
         "without a session binding the command could not name its session"
@@ -17168,4 +17179,29 @@ async fn only_a_named_provider_hands_any_agent_a_snapshot_command() {
             );
         }
     }
+}
+
+/// A launch that resumes a conversation in place (a live agent upgrade) keeps
+/// that conversation's id in the bootstrap spec, instead of a fresh one: the
+/// proxy tells the session's own conversation by it.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_resumed_conversation_keeps_its_id_in_the_monitor_bootstrap() {
+    let ah = Some(PathBuf::from("/opt/ah/bin/ah"));
+    let binding = notification_hook_binding(Some("ses_m9"), Ok(fixture_daemon_database()), "org_a")
+        .expect("bindable");
+    let claude = VersionProbeAgent::new(VersionProbeBehaviour::Reports("2.1.272"));
+    let resumed = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f".to_string();
+    let (_, launch) = monitor_bootstrap_for_launch(
+        AgentSoftware::Claude,
+        &claude,
+        ah,
+        Some(&binding),
+        true,
+        None,
+        Some(resumed.clone()),
+    )
+    .await
+    .expect("bootstrapped");
+    assert_eq!(launch.conversation_id.as_deref(), Some(resumed.as_str()));
 }

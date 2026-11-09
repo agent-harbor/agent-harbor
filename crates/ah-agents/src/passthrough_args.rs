@@ -259,6 +259,28 @@ pub fn claude_resumes_or_continues(args: &[String]) -> bool {
     contains_option(args, &CLAUDE_RESUME) || contains_option(args, &CLAUDE_CONTINUE)
 }
 
+/// The session id a Claude Code launch resumes **in place**: the id its last
+/// `--resume <id>` / `--resume=<id>` / `-r <id>` names (as Claude Code reads a
+/// repeated option), spelled as a session id, when the launch does not also
+/// ask for `--fork-session`. A bare `--resume` (Claude Code's picker) and a
+/// resume whose value is a search term name none. The id is returned in its
+/// canonical lowercase hyphenated spelling, the one the session's requests
+/// carry.
+///
+/// A launch that resumes a native session in place (a live agent upgrade,
+/// `specs/Live-Upgrades.md` § Stop and resume) pins no new `--session-id` and
+/// adds no `--fork-session`: the conversation continues under the id it has,
+/// and the launcher's session correlation names that id. A fork continues
+/// under a new id, so it has no id to keep. The flags and the pinned id are
+/// both decided from this one answer.
+pub fn claude_in_place_resume_id(args: &[String]) -> Option<String> {
+    if contains_option(args, &CLAUDE_FORK_SESSION) {
+        return None;
+    }
+    let last = option_values(args, &CLAUDE_RESUME).into_iter().next_back()?;
+    uuid::Uuid::parse_str(last).ok().map(|id| id.hyphenated().to_string())
+}
+
 pub const DANGEROUSLY_BYPASS_APPROVALS_AND_SANDBOX: OptionSpelling = OptionSpelling {
     long: "dangerously-bypass-approvals-and-sandbox",
     short: None,
@@ -703,5 +725,54 @@ mod tests {
             AgentSoftware::Claude,
             &args(&["--", "--dangerously-skip-permissions"])
         ));
+    }
+
+    #[test]
+    fn an_in_place_claude_resume_names_its_session_id() {
+        let id = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+        let other = "5b1f3c1e-0000-4000-8000-000000000001";
+        let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            claude_in_place_resume_id(&args(&["--resume", id])).as_deref(),
+            Some(id)
+        );
+        assert_eq!(
+            claude_in_place_resume_id(&args(&["-r", id])).as_deref(),
+            Some(id)
+        );
+        assert_eq!(
+            claude_in_place_resume_id(&args(&[&format!("--resume={id}")])).as_deref(),
+            Some(id)
+        );
+        // Claude Code reads the last of a repeated option; the id is the
+        // canonical spelling its requests carry.
+        assert_eq!(
+            claude_in_place_resume_id(&args(&["--resume", other, "--resume", id])).as_deref(),
+            Some(id)
+        );
+        assert_eq!(
+            claude_in_place_resume_id(&args(&["--resume", &id.to_uppercase()])).as_deref(),
+            Some(id)
+        );
+        // The picker, a search term, a continue, anything after `--`, a last
+        // value that is not an id, and a fork (which gets a new id).
+        assert_eq!(claude_in_place_resume_id(&args(&["--resume"])), None);
+        assert_eq!(
+            claude_in_place_resume_id(&args(&["--resume", "my feature"])),
+            None
+        );
+        assert_eq!(claude_in_place_resume_id(&args(&["--continue"])), None);
+        assert_eq!(
+            claude_in_place_resume_id(&args(&["--", "--resume", id])),
+            None
+        );
+        assert_eq!(
+            claude_in_place_resume_id(&args(&["--resume", id, "--resume", "x"])),
+            None
+        );
+        assert_eq!(
+            claude_in_place_resume_id(&args(&["--resume", id, "--fork-session"])),
+            None
+        );
     }
 }
