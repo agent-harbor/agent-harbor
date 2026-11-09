@@ -1038,7 +1038,14 @@ model places differently on the viewer's screen until that cell changes.
 The recorder's vt100 parser (the `agent-harbor` branch of the
 blocksense-network/vt100-rust fork) follows xterm and tmux here, rather than
 upstream vt100, so TerminalState feeds it the program's bytes unchanged,
-and every other user of the fork follows them too:
+and every other user of the fork follows them too. That includes each model
+that repaints a user's terminal: the headless mirror's model of the pane
+(its redraw at an alternate-screen leave), the terminal model a screen
+follower is painted from (`ScreenModel`: the session socket's and the REST
+server's) and the `ah session attach` viewer's model. None of them rewrites
+the bytes of the cases below before the parser or changes the cells' widths
+after it (the headless mirror strips only DEC private modes, its
+alternate-screen switches among them, before its model):
 
 - **A vertical move ends a pending wrap.** After a character in the last
   column, the cursor waits there for the next one. A cursor up or down
