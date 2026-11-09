@@ -433,6 +433,18 @@ build that already holds it defers the profile to the next run. The holder
 scan runs after that lock is taken, just before deleting. One run per target
 dir (`<target>/.unit-prune/lock`, skipped when busy).
 
+**Linux only.** Held is read from `/proc`, so on macOS no unit can be proved
+not held and the spec puts it out of scope (CTL-AREQ3 wins over the cap). The
+script does not pretend otherwise: on any host but Linux it refuses before it
+writes anything (no stamp, record or state dir, no detached worker), prints
+the reason and the alternatives below, and exits 78. `run-test-suite.sh` does
+not call it there, and the dev shell's detached launch discards its output and
+ignores its status. On macOS, free target space with the tools that need no
+`/proc`, in this order: `just reap-orphan-test-binaries`,
+`just sweep-cargo-deps` (it reports) then `--apply`,
+`just sweep-cargo-target --free-floor-gb=N`, and as a last resort
+`just free-disk-space` (this checkout's target only).
+
 **Defaults, and the numbers behind them.**
 
 | knob                                  | default             | why                                                                                                                                                                                                                                                                                                                                                                                                                |
@@ -532,7 +544,8 @@ just sweep-cargo-target-lru --dry-run
 cat ~/.cache/ah/cargo-target/.lru-sweep/sweep.log
 
 # Units inside this shell's target dir, LRU, under the per-profile cap
-# (run-test-suite.sh runs this around every suite)
+# (run-test-suite.sh runs this around every suite). Linux only: on macOS it
+# exits 78 and names the sweeps above and below that work there.
 just prune-cargo-target-units --dry-run
 cat "$CARGO_TARGET_DIR/.unit-prune/prune.log"
 

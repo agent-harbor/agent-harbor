@@ -9,6 +9,11 @@
 #
 #   ah_holders_unavailable          print why holders cannot be seen here, or
 #                                   nothing (and return 1) when they can
+#   ah_refuse_off_linux NAME UNIT WHAT
+#                                   on any host but Linux, say NAME is Linux
+#                                   only and what to run instead, and return
+#                                   AH_EXIT_NO_PROC_HOST (78)
+#   ah_no_proc_alternatives         list the sweeps that need no /proc
 #   ah_holder_scan PREFIX...        list every live process path under PREFIX
 #   ah_mount_points_under PREFIX... list mount points under PREFIX
 #   ah_flock_is_held FILE           true when someone holds an flock on FILE
@@ -65,6 +70,45 @@ ah_holders_unavailable() {
     return 0
   fi
   return 1
+}
+
+# The exit status of a sweep that refuses a host without /proc: EX_CONFIG
+# (sysexits(3)), this repo's "the host cannot supply what this run needs".
+# Non-zero on purpose, so a caller that asked for space to be reclaimed learns
+# that it was not, instead of seeing a quiet success.
+AH_EXIT_NO_PROC_HOST=78
+
+# Print what reclaims Cargo target space on a host without /proc (macOS), in
+# the order to try them. None of these reads /proc;
+# docs/contributors/Cargo-Target-Disk-Policy.md says what each one removes.
+ah_no_proc_alternatives() {
+  cat <<'ALTERNATIVES'
+On macOS, reclaim space with the tools that need no /proc, in this order
+(docs/contributors/Cargo-Target-Disk-Policy.md):
+  just reap-orphan-test-binaries              # strays first; reports only
+  just sweep-cargo-deps                       # reports; then --apply
+  just sweep-cargo-target --free-floor-gb=N   # incremental sessions
+  just free-disk-space                        # last resort: this checkout only
+ALTERNATIVES
+}
+
+# On Linux, return 0 and print nothing. On any other host, print on stderr
+# that NAME is Linux only, that no UNIT can be proved unheld there, that WHAT
+# did not happen, and the alternatives; then return AH_EXIT_NO_PROC_HOST, which
+# the caller exits with. Call it before the script locates, creates or launches
+# anything. A Linux host whose /proc is unreadable or namespaced is not refused
+# here: ah_holders_unavailable reports it, and the caller decides.
+ah_refuse_off_linux() {
+  local name="$1" unit="$2" what="$3" kernel
+  kernel="$(uname -s 2>/dev/null)" || kernel=""
+  [[ "$kernel" == Linux ]] && return 0
+  {
+    echo "$name: Linux only. This host is ${kernel:-unknown}, which has no /proc,"
+    echo "so no $unit can be proved unheld (specs/Cargo-Target-Lifetime.md, \"Out of scope\")."
+    echo "$what"
+    ah_no_proc_alternatives
+  } >&2
+  return "$AH_EXIT_NO_PROC_HOST"
 }
 
 # True when PID is the calling script ($$, which a sourced function and every
