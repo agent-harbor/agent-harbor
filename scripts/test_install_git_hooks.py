@@ -2793,7 +2793,16 @@ class RealPrekStrandedShimTests(HookFixture):
         for name in ("pre-commit", "pre-push"):
             text = self.hook(name).read_text(encoding="utf-8")
             self.assertIn(WRAPPER_MARKER, text, self.log.hint())
-            self.assertIn(f'PREK="{prek}"', text, self.log.hint())
+            # Compared after resolving, because the line is prek's own
+            # `current_exe()` and the two platforms spell that differently: on
+            # Linux it comes from /proc/self/exe and is already the real path,
+            # while on macOS it is the path prek was invoked by -- and this
+            # fixture puts a symlink to prek on PATH (`real-bin/prek`). What is
+            # being pinned is that the line names prek itself and not the
+            # scratch hooks directory, which either spelling satisfies.
+            named = re.search(r'^PREK="([^"]*)"$', text, re.M)
+            self.assertIsNotNone(named, self.log.hint())
+            self.assertEqual(os.path.realpath(named.group(1)), prek, self.log.hint())
             self.assertIn("# ID: 182c10f181da4464a3eec51b83331688", text, self.log.hint())
             self.assertIn(f'hook-impl --hook-dir "$HERE" --script-version 4 --hook-type={name} -- "$@"', text, self.log.hint())
             self.assertNotIn(".ah-install", text, self.log.hint())
