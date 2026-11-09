@@ -43,15 +43,11 @@ async fn passthrough_follow_mode() -> Result<()> {
         }
     });
 
-    // Resolve the ah binary from the workspace build directory. `ah-test-paths`
-    // honors CARGO_TARGET_DIR, which the devshell relocates out of the worktree;
-    // a literal `../../target/debug` join always misses there, which would make
-    // the skip below unconditional and silently void this smoke test.
-    let Some(ah_path) = ah_test_paths::find_executable("ah") else {
-        // `just test-rust` may not build the workspace `ah` binary on all targets.
-        // Skip this smoke test when the follower CLI is unavailable.
-        return Ok(());
-    };
+    // The follower CLI under test is another package's binary (`ah-cli`),
+    // built for this run by the nextest setup script: a lookup in the target
+    // directory could find an older build, or none, which used to skip this
+    // smoke test silently.
+    let ah_path = ah_test_paths::require_workspace_binary("ah");
 
     // Launch follower CLI against the fake session socket.
     let mut child = Command::new(ah_path)

@@ -242,13 +242,9 @@ impl World {
             );
         }
 
-        let fake_agent_cli =
-            ah_test_paths::find_executable("fake_agent_cli").unwrap_or_else(|| {
-                panic!(
-                    "`fake_agent_cli` not found. Build it with: cargo build -p ah-agents \
-                 (`just test-rust-package ah-command-trace-e2e-tests` pre-builds it)"
-                )
-            });
+        // Another package's binary: built for this run by the nextest setup
+        // script, so it is never an older build left in the target directory.
+        let fake_agent_cli = ah_test_paths::require_workspace_binary("fake_agent_cli");
         let env_log = temp.path().join("env.log");
         let cwd_log = temp.path().join("cwd.log");
         let argv_log = temp.path().join("argv.log");

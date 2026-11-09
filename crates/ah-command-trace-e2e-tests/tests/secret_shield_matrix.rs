@@ -705,12 +705,20 @@ fn file_size(path: &Path) -> u64 {
     std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0)
 }
 
+/// Built for this run by the nextest setup script
+/// (`scripts/build-workspace-binaries-for-tests.sh`): the binary belongs to
+/// another package, which `cargo nextest run -p` of this crate would not
+/// rebuild, so a target-directory lookup could hand back a stale build.
 fn ah_path() -> PathBuf {
-    workspace_binary_path("ah", "ah-cli")
+    ah_test_paths::require_workspace_binary("ah")
 }
 
+/// Built for this run by the nextest setup script
+/// (`scripts/build-workspace-binaries-for-tests.sh`): the binary belongs to
+/// another package, which `cargo nextest run -p` of this crate would not
+/// rebuild, so a target-directory lookup could hand back a stale build.
 fn llm_api_proxy_path() -> PathBuf {
-    workspace_binary_path("llm-api-proxy", "llm-api-proxy")
+    ah_test_paths::require_workspace_binary("llm-api-proxy")
 }
 
 fn https_origin_client_path() -> PathBuf {
@@ -725,31 +733,4 @@ fn https_origin_client_path() -> PathBuf {
     } else {
         "https_origin_client"
     })
-}
-
-fn workspace_binary_path(bin: &str, package: &str) -> PathBuf {
-    let env_key = format!("CARGO_BIN_EXE_{bin}");
-    if let Some(path) = std::env::var_os(&env_key) {
-        return PathBuf::from(path);
-    }
-
-    let exe = std::env::current_exe().expect("current test executable");
-    let deps_dir = exe.parent().expect("test executable parent");
-    let profile_dir = deps_dir.parent().expect("profile directory");
-    let path = profile_dir.join(if cfg!(windows) {
-        format!("{bin}.exe")
-    } else {
-        bin.to_string()
-    });
-    if path.is_file() {
-        return path;
-    }
-
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    let status = std::process::Command::new(cargo)
-        .args(["build", "-p", package, "--bin", bin])
-        .status()
-        .unwrap_or_else(|error| panic!("invoke cargo build for {bin}: {error}"));
-    assert!(status.success(), "failed to build {bin}");
-    path
 }
