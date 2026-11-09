@@ -93,9 +93,9 @@
 //! The real-TUI tests need the binaries (`AH_CLAUDE_BINARY` /
 //! `AH_CODEX_BINARY`, else `claude` / `codex` on `PATH`) and skip with a
 //! message naming the missing one. They never log in: HOME (and
-//! `_AH_TEST_HOME`, `AH_HOME`, `XDG_RUNTIME_DIR`) are temporary directories
-//! with no real credential; Claude Code gets an onboarding-complete
-//! `.claude.json` and no login, Codex a dummy API key in its `auth.json`. No
+//! `_AH_TEST_HOME`, `AH_HOME`, `XDG_RUNTIME_DIR` and the XDG base
+//! directories) are temporary directories with no real credential; Claude
+//! Code gets an onboarding-complete `.claude.json` and no login, Codex a dummy API key in its `auth.json`. No
 //! prompt is submitted except in the turn-interrupt test, whose endpoint is a
 //! local listener; the placeholder test's endpoint is one too.
 //!
@@ -343,6 +343,18 @@ impl World {
             ),
             ("TERM".into(), "xterm-256color".into()),
         ];
+        // The XDG base directories inside the scratch HOME: the runner's own
+        // values would otherwise point the launch's configuration, data (its
+        // log, on Linux) and caches at the developer's home whatever HOME
+        // says. A test's own `env` is exported after these and overrides them.
+        for (key, dir) in [
+            ("XDG_CONFIG_HOME", ".config"),
+            ("XDG_DATA_HOME", ".local/share"),
+            ("XDG_STATE_HOME", ".local/state"),
+            ("XDG_CACHE_HOME", ".cache"),
+        ] {
+            vars.push((key.into(), self.home().join(dir).display().to_string()));
+        }
         if let Some(proxy) = ah_test_paths::find_executable("llm-api-proxy") {
             vars.push(("AH_LLM_API_PROXY_BIN".into(), proxy.display().to_string()));
         }
