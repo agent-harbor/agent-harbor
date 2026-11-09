@@ -32,13 +32,21 @@
 //! - A POST whose `(org_id, name)` collides with an existing row
 //!   returns `409 Conflict`.
 //!
-//! S.2 intentionally does **not** validate schedule expressions
-//! themselves -- the cron / interval / RRule parser lands in S.3 (the
-//! [`validate-schedule`][1] endpoint).  A malformed cron string passes
-//! through as an opaque string here and gets stored; it will fail at
-//! runtime when S.4's scheduler tries to consult it.  The trade-off is
-//! intentional: S.2 ships the CRUD slice without blocking on the
-//! parser crate.
+//! - A create or a `PATCH` whose schedule does not evaluate (a bad cron
+//!   expression, an unknown timezone, `jitter_secs` above the host cap of
+//!   [`DEFAULT_JITTER_CAP_SECS`]) answers `400` with
+//!   `{"error": "scheduled_task_schedule_invalid", "kind", "detail"}`, as
+//!   `validate-schedule` does.
+//!
+//! # `next_fire_at`
+//!
+//! Every write that can change when a task fires computes `next_fire_at`
+//! through [`scheduled_next_fire_at`] (anchored and jittered per task, the
+//! helper the manager-agent tools and the Runner share) from the server's
+//! scheduled-task clock ([`AppState::scheduled_tasks_clock`]): creation, a
+//! `PATCH` of `schedule`, `status` or `paused_until`, `pause` (which clears
+//! it) and `resume`. The Runner fires only rows whose `next_fire_at` is due
+//! (issue `2026-10-11-rest-created-scheduled-tasks-never-fire`).
 //!
 //! [1]: ../../../../../specs/Scheduled-Tasks.md
 
@@ -47,7 +55,10 @@ use ah_domain_types::scheduled_task::{
     ScheduledTaskRun, ScheduledTaskRunExtras, ScheduledTaskSpec, ScheduledTaskStatus,
 };
 use ah_local_db::{ScheduledTasksDbError, ScheduledTasksStore, TenantContext, WakeupKind};
-use ah_scheduled_tasks_parser::{ScheduleError, next_fire, preview_fires};
+use ah_scheduled_tasks_parser::{
+    DEFAULT_JITTER_CAP_SECS, ScheduleError, check_jitter, preview_fires, preview_fires_for_task,
+    scheduled_next_fire_at,
+};
 use axum::{
     Json,
     extract::{Extension, Path, Query, State},
@@ -66,6 +77,23 @@ use crate::state::AppState;
 
 fn store<'a>(state: &'a AppState, tenant_ctx: &'a TenantContext) -> ScheduledTasksStore<'a> {
     ScheduledTasksStore::for_database(state.db.as_ref(), tenant_ctx)
+}
+
+/// "Now" on the scheduled-task clock the Runner also reads.
+fn clock_now(state: &AppState) -> DateTime<Utc> {
+    state.scheduled_tasks_clock.now()
+}
+
+/// The `next_fire_at` `task` should carry at `now` (see the module docs),
+/// after checking its jitter against the host cap; a schedule that does not
+/// evaluate is the error the caller answers `400` with
+/// ([`schedule_error_response`]).
+fn computed_next_fire_at(
+    task: &ScheduledTask,
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>, ScheduleError> {
+    check_jitter(&task.schedule, DEFAULT_JITTER_CAP_SECS)?;
+    scheduled_next_fire_at(task, now)
 }
 
 fn db_error(err: ScheduledTasksDbError) -> axum::response::Response {
@@ -251,8 +279,8 @@ pub async fn create_scheduled_task(
     State(state): State<AppState>,
     Json(payload): Json<CreateScheduledTaskRequest>,
 ) -> impl IntoResponse {
-    let now = Utc::now();
-    let task = ScheduledTask {
+    let now = clock_now(&state);
+    let mut task = ScheduledTask {
         id: uuid::Uuid::now_v7().to_string(),
         org_id: tenant_ctx.org_id().as_str().to_string(),
         name: payload.name,
@@ -273,12 +301,21 @@ pub async fn create_scheduled_task(
         created_at: now,
         updated_at: now,
     };
+    task.next_fire_at = match computed_next_fire_at(&task, now) {
+        Ok(next) => next,
+        Err(error) => return schedule_error_response(error),
+    };
     match store(&state, &tenant_ctx).create_task(&task).await {
-        Ok(()) => (
-            StatusCode::CREATED,
-            Json(serde_json::to_value(task).unwrap()),
-        )
-            .into_response(),
+        Ok(()) => {
+            // The Runner's sleep horizon may lie past the new task's first
+            // fire.
+            wake_runner(&state);
+            (
+                StatusCode::CREATED,
+                Json(serde_json::to_value(task).unwrap()),
+            )
+                .into_response()
+        }
         Err(e) => {
             if is_duplicate_name(&e) {
                 conflict(&format!(
@@ -366,13 +403,16 @@ pub async fn patch_scheduled_task(
     if let Some(description) = payload.description {
         current.description = description;
     }
+    // A change to when the task may fire recomputes `next_fire_at` below.
+    let fire_time_changed = payload.schedule.is_some()
+        || payload.status.is_some_and(|status| status != current.status)
+        || payload.paused_until.is_some_and(|until| until != current.paused_until);
     if let Some(status) = payload.status {
         current.status = status;
     }
     if let Some(paused_until) = payload.paused_until {
         current.paused_until = paused_until;
     }
-    let schedule_changed = payload.schedule.is_some();
     if let Some(schedule) = payload.schedule {
         current.schedule = schedule;
     }
@@ -394,7 +434,14 @@ pub async fn patch_scheduled_task(
     if let Some(notify_on_failure) = payload.notify_on_failure {
         current.notify_on_failure = notify_on_failure;
     }
-    current.updated_at = Utc::now();
+    let now = clock_now(&state);
+    if fire_time_changed {
+        current.next_fire_at = match computed_next_fire_at(&current, now) {
+            Ok(next) => next,
+            Err(error) => return schedule_error_response(error),
+        };
+    }
+    current.updated_at = now;
     match store(&state, &tenant_ctx).update_task(&current).await {
         Ok(()) => {
             // Phase S.4 follow-on Wave B: cross-host wakeup.  Emit the
@@ -428,7 +475,6 @@ pub async fn patch_scheduled_task(
             if let Some(tx) = state.scheduled_tasks_wakeup_tx.as_ref() {
                 let _ = tx.send(());
             }
-            let _ = schedule_changed; // kept for future targeted wakeup gating.
             (
                 StatusCode::OK,
                 Json(serde_json::to_value(&current).unwrap()),
@@ -521,8 +567,11 @@ pub async fn validate_schedule(
     State(_state): State<AppState>,
     Json(payload): Json<ValidateScheduleRequest>,
 ) -> impl IntoResponse {
-    let after = payload.after.unwrap_or_else(Utc::now);
+    let after = payload.after.unwrap_or_else(|| clock_now(&_state));
     let count = payload.count.unwrap_or(5);
+    if let Err(e) = check_jitter(&payload.schedule, DEFAULT_JITTER_CAP_SECS) {
+        return schedule_error_response(e);
+    }
     match preview_fires(&payload.schedule, after, count) {
         Ok(next_fires) => {
             let body = ValidateScheduleResponse {
@@ -552,7 +601,7 @@ pub async fn next_fires(
         Err(e) => return db_error(e),
     };
     let count = params.count.unwrap_or(5);
-    match preview_fires(&task.schedule, Utc::now(), count) {
+    match preview_fires_for_task(&task, clock_now(&state), count) {
         Ok(fires) => (StatusCode::OK, Json(serde_json::to_value(fires).unwrap())).into_response(),
         Err(e) => schedule_error_response(e),
     }
@@ -767,7 +816,9 @@ pub async fn pause_scheduled_task(
         return (StatusCode::OK, Json(serde_json::to_value(&task).unwrap())).into_response();
     }
     task.status = ScheduledTaskStatus::Paused;
-    task.updated_at = Utc::now();
+    // A paused task has no next fire; `resume` computes a fresh one.
+    task.next_fire_at = None;
+    task.updated_at = clock_now(&state);
     match store(&state, &tenant_ctx).update_task(&task).await {
         Ok(()) => {
             emit_db_wakeup(&state, &tenant_ctx, &org_id, &task.id, WakeupKind::Pause).await;
@@ -811,8 +862,11 @@ pub async fn resume_scheduled_task(
     // schedule that no longer has any valid future fire is allowed --
     // we just leave `next_fire_at = None` and the Runner naturally
     // skips the row.
-    let now = Utc::now();
-    task.next_fire_at = next_fire(&task.schedule, now).ok();
+    let now = clock_now(&state);
+    task.next_fire_at = match computed_next_fire_at(&task, now) {
+        Ok(next) => next,
+        Err(error) => return schedule_error_response(error),
+    };
     task.updated_at = now;
     match store(&state, &tenant_ctx).update_task(&task).await {
         Ok(()) => {
@@ -858,11 +912,11 @@ pub struct TriggerScheduledTaskRequest {
 /// row's `metadata_json` is populated with
 /// `{"override_prompt_id": "<extras_id>"}` so a reader can JOIN.
 ///
-/// S.6 deliberately stops short of synchronously calling the
-/// `FireDispatcher`.  Instead the handler inserts a `Pending` run row
-/// at `fire_at = now`, pings the Runner's wake-up channel, and lets
-/// the next poll iteration dispatch via the same code path used by
-/// scheduled fires.  This keeps the trigger semantics identical to a
+/// The handler does not call the `FireDispatcher` itself.  It inserts a
+/// `Pending` run row at `fire_at = now`, pings the Runner's wake-up
+/// channel, and the Runner's next iteration dispatches it
+/// (`Runner::dispatch_pending_runs`) through the same code path used by
+/// scheduled fires, applying the extras.  This keeps the trigger semantics identical to a
 /// natural fire (concurrency-policy enforcement, misfire reconcile
 /// interplay, multi-host claim dedup all live in the Runner).
 pub async fn trigger_scheduled_task(
@@ -877,7 +931,7 @@ pub async fn trigger_scheduled_task(
         Ok(None) => return not_found(&id),
         Err(e) => return db_error(e),
     };
-    let now = Utc::now();
+    let now = clock_now(&state);
 
     // Enforce the concurrency policy BEFORE allocating a fire claim.
     let mut replaced_run_ids: Vec<String> = Vec::new();
@@ -929,22 +983,21 @@ pub async fn trigger_scheduled_task(
         ConcurrencyPolicy::Replace => {
             match store(&state, &tenant_ctx).list_in_flight_run_ids(&org_id, &task.id).await {
                 Ok(in_flight) => {
-                    for (old_run_id, _target_task_id) in &in_flight {
-                        // Flip the older in-flight run row to Replaced.
-                        // We deliberately do not call the dispatcher's
-                        // cancel hook from the REST surface -- the
-                        // Runner is the only component that owns the
-                        // `FireDispatcher` instance.  Best-effort
-                        // cancellation of the downstream task is left
-                        // to the Runner's natural concurrency-policy
-                        // handling on its next iteration (the wake-up
-                        // we send at the end of this handler triggers
-                        // that pass).
+                    for (old_run_id, target_task_id) in &in_flight {
+                        // Flip the older in-flight run row to Replaced,
+                        // then cancel its downstream task through the
+                        // task-cancel route's body, as the Runner's own
+                        // `Replace` does (a replaced run's task must stop:
+                        // nothing else cancels it once the row is
+                        // terminal).
                         if let Err(e) = store(&state, &tenant_ctx)
                             .mark_run_replaced(&org_id, old_run_id, now)
                             .await
                         {
                             return db_error(e);
+                        }
+                        if let Some(target_task_id) = target_task_id.as_deref() {
+                            try_cancel_workspace_task(&state, &tenant_ctx, target_task_id).await;
                         }
                         replaced_run_ids.push(old_run_id.clone());
                     }
@@ -954,37 +1007,30 @@ pub async fn trigger_scheduled_task(
         }
     }
 
-    // Allocate the new run row + insert it as Pending(fire_at = now).
+    // Allocate the new run row (Pending, fire_at = now) and, when the
+    // trigger carries an override prompt or labels, its extras row, and
+    // insert them in one transaction: the Runner dispatches a Pending run
+    // as soon as it sees it, so it must never see one whose extras are not
+    // there yet (it would dispatch the stored prompt).
     let run_id = uuid::Uuid::now_v7().to_string();
-    let extras_pointer = if payload.override_prompt.is_some() || !payload.labels.is_empty() {
-        let extras = ScheduledTaskRunExtras {
+    let extras = (payload.override_prompt.is_some() || !payload.labels.is_empty()).then(|| {
+        ScheduledTaskRunExtras {
             id: uuid::Uuid::now_v7().to_string(),
             run_id: run_id.clone(),
             org_id: org_id.clone(),
             override_prompt: payload.override_prompt.clone(),
             labels: payload.labels.clone(),
             created_at: now,
-        };
-        // The extras row is keyed on `run_id` which doesn't exist yet,
-        // so we must insert the run row FIRST then the extras row.  We
-        // defer the actual extras INSERT until after the run row lands;
-        // for now we just build the metadata pointer here.
-        Some((
-            extras,
-            json!({
-                "override_prompt_id": null,         // populated below
-                "labels": payload.labels,
-                "trigger_origin": "rest",
-            }),
-        ))
-    } else {
-        None
-    };
-
-    let metadata_json = match &extras_pointer {
-        Some((_extras, ptr)) => Some(ptr.clone()),
-        None => Some(json!({ "trigger_origin": "rest" })),
-    };
+        }
+    });
+    let metadata_json = Some(match &extras {
+        Some(extras) => json!({
+            "override_prompt_id": extras.id,
+            "labels": extras.labels,
+            "trigger_origin": "rest",
+        }),
+        None => json!({ "trigger_origin": "rest" }),
+    });
 
     let new_run = ScheduledTaskRun {
         id: run_id.clone(),
@@ -999,34 +1045,15 @@ pub async fn trigger_scheduled_task(
         error: None,
         skipped_reason: None,
         failure_reason: None,
-        metadata_json: metadata_json.clone(),
+        metadata_json,
         created_at: now,
     };
-    if let Err(e) = store(&state, &tenant_ctx).create_run(&new_run).await {
+    let inserted = match &extras {
+        Some(extras) => store(&state, &tenant_ctx).create_run_with_extras(&new_run, extras).await,
+        None => store(&state, &tenant_ctx).create_run(&new_run).await,
+    };
+    if let Err(e) = inserted {
         return db_error(e);
-    }
-
-    // Now persist the extras row + back-patch the run row's
-    // metadata_json with the override_prompt_id pointer.
-    let mut final_metadata = metadata_json;
-    if let Some((extras, _ptr)) = extras_pointer {
-        let extras_id = extras.id.clone();
-        if let Err(e) = store(&state, &tenant_ctx).create_run_extras(&extras).await {
-            return db_error(e);
-        }
-        // Update the run row's metadata_json to include the extras
-        // pointer + the labels echo for audit.
-        let new_meta = json!({
-            "override_prompt_id": extras_id,
-            "labels": extras.labels,
-            "trigger_origin": "rest",
-        });
-        if let Err(e) =
-            store(&state, &tenant_ctx).set_run_metadata(&org_id, &run_id, &new_meta).await
-        {
-            return db_error(e);
-        }
-        final_metadata = Some(new_meta);
     }
 
     // Wake the Runner so the pending row is dispatched on the next
@@ -1038,10 +1065,7 @@ pub async fn trigger_scheduled_task(
     emit_db_wakeup(&state, &tenant_ctx, &org_id, &task.id, WakeupKind::Trigger).await;
     wake_runner(&state);
 
-    let body_run = ScheduledTaskRun {
-        metadata_json: final_metadata,
-        ..new_run
-    };
+    let body_run = new_run;
 
     let status = StatusCode::OK;
     let body = match task.concurrency_policy {
@@ -1105,7 +1129,7 @@ pub async fn cancel_scheduled_task_run(
         try_cancel_workspace_task(&state, &tenant_ctx, target_task_id).await;
     }
 
-    let now = Utc::now();
+    let now = clock_now(&state);
     if let Err(e) = store(&state, &tenant_ctx)
         .update_run_state(&org_id, &run_id, RunState::Cancelled, Some(now), None)
         .await

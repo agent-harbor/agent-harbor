@@ -4013,6 +4013,7 @@ version = "0.6.16"
 dependencies = [
  "ah-domain-types",
  "ah-local-db",
+ "ah-rest-api-contract",
  "ah-scheduled-tasks-parser",
  "async-trait",
  "chrono",

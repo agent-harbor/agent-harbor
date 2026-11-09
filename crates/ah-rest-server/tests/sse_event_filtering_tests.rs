@@ -263,6 +263,7 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         grantee_sso_gate: None,
         switch_os: None,
         scheduled_tasks_wakeup_tx: None,
+        scheduled_tasks_clock: std::sync::Arc::new(ah_scheduled_tasks_runtime::SystemClock::new()),
         scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
         vm_session_launcher: ah_rest_server::vm_session_launcher::unconfigured_launcher(),
         sandbox_jobs: None,

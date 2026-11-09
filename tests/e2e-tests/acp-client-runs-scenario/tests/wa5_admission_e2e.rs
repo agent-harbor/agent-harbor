@@ -548,9 +548,8 @@ impl Driver<'_> {
         assert_eq!(status, StatusCode::CREATED, "{created}");
         let id = created["id"].as_str().expect("schedule id").to_string();
         // Make the schedule due now. The runner fires due rows by their
-        // `next_fire_at` (a REST-triggered run row is not dispatched by it),
-        // which is how a real occurrence reaches the dispatcher; it polls
-        // every few seconds.
+        // `next_fire_at`, which is how a real occurrence reaches the
+        // dispatcher; it polls every few seconds.
         let store = ah_local_db::ScheduledTasksStore::new(self.server.db().pool());
         let mut task = store.get_task(ORG, &id).await.expect("read").expect("the schedule");
         task.next_fire_at = Some(chrono::Utc::now());
@@ -2859,11 +2858,11 @@ async fn slow_schedule(server: &RunningServer, policy: &str, timeout_secs: Optio
 /// Record a `Running` run of `schedule`, started `age` ago, whose downstream
 /// task is `task_id`; its id.
 ///
-/// The runner itself leaves a run's in-flight states as soon as its task is
-/// created (`issues/2026-10-11-a-scheduled-run-leaves-the-in-flight-states-at-dispatch.org`),
-/// so no fire it makes is in flight when the next one comes; the row a run
-/// that stayed in flight would leave is written here, over a task that really
-/// runs.
+/// The row is written here, over a task that really runs, so the test chooses
+/// the run's age (a timeout one minute in the past) without waiting for it.
+/// The runner's own fires stay in flight the same way while their task runs
+/// (issue `2026-10-11-a-scheduled-run-leaves-the-in-flight-states-at-dispatch`,
+/// retired with its fix; `scheduler_defects_e2e.rs` drives that path).
 async fn seed_running_run(
     server: &RunningServer,
     schedule: &str,

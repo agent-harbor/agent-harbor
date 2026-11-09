@@ -592,9 +592,14 @@ impl Server {
         // reaper scheduled task before constructing the Runner so the
         // dispatcher's SystemTaskHandler short-circuit kicks in on the
         // first daily fire.  Idempotent on restart.
-        if let Err(err) = crate::scheduled_task_system_handlers::ensure_audit_log_reap_seeded(
-            state.background_db.pool(),
-            crate::scheduled_task_system_handlers::DEFAULT_RETENTION_DAYS,
+        // Boxed: this boot future is built on the caller's stack before it
+        // is boxed, and every byte an inline sub-future adds to it counts
+        // against a test thread's stack.
+        if let Err(err) = Box::pin(
+            crate::scheduled_task_system_handlers::ensure_audit_log_reap_seeded(
+                state.background_db.pool(),
+                crate::scheduled_task_system_handlers::DEFAULT_RETENTION_DAYS,
+            ),
         )
         .await
         {
@@ -624,7 +629,9 @@ impl Server {
             // spawned before the server binds, so it has no port to call.
             let dispatcher = crate::scheduled_launch::AdmittingFireDispatcher::new(state.clone())
                 .with_system_task_handler(system_task_handler);
-            let clock = ah_scheduled_tasks_runtime::SystemClock::new();
+            // The handlers' clock: `next_fire_at` they write and the
+            // Runner's due query read one "now".
+            let clock = std::sync::Arc::clone(&state.scheduled_tasks_clock);
             let cfg = ah_scheduled_tasks_runtime::RunnerConfig {
                 poll_interval: std::time::Duration::from_secs(5),
                 log_tag: Some("scheduled-tasks-runner".to_string()),

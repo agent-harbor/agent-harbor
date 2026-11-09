@@ -5229,6 +5229,9 @@ impl DefaultServerDependencies {
             // wake-up step when this is `None` so the Runner picks up
             // the change on its next poll instead.
             scheduled_tasks_wakeup_tx: None,
+            scheduled_tasks_clock: std::sync::Arc::new(
+                ah_scheduled_tasks_runtime::SystemClock::new(),
+            ),
             // Phase S.4 follow-on: shutdown channel for the
             // Scheduled Tasks runtime.  Wrapped in `Arc<Mutex<>>` so
             // `Server::shutdown` can `take()` the sender without
