@@ -612,6 +612,16 @@ stacks, `sock_diag`), and on other platforms one that answers `UnsupportedPlatfo
     (`sleep 600`'s `wchan` alone reads as a confident `WaitingForEvent` on Linux, and so does
     any command between two pieces of work). L1 is where the second sample is taken — the
     level the table above calls the one "a progressing command ends at".
+  - **The second sample is taken no earlier than the progress window after the first**
+    (`EngineConfig::progress_window`, 400 ms — macOS's L1 snapshot interval), clamped to L1's
+    budget. A rate over a window shorter than the command's own rhythm of work reads zero for a
+    command that is working: a download writing a chunk every 50 ms shows no growth in a 20 ms
+    slice between two chunks, and on Linux, where L1 is a single `/proc` read and L2 returns at
+    once when kernel stacks are unreadable, the levels alone spanned 25–45 ms. When the budget
+    cannot fit the window the bundle is marked degraded with how long the observation was, and
+    for the reason a progress-aware diagnosis never stops at L0 it does not stop at L1 on
+    confidence either: it goes on to L2, whose sample spans more, unless the incident's hard cap
+    is spent.
 - **Progress**: the engine samples the **whole tree's** CPU time, system calls and file I/O
   (accumulated per pid, so an exiting child is not negative progress) plus the command's
   output byte counter, and feeds them to the EWMA scorer (§ "Progress-Aware Timeouts"). Those

@@ -78,8 +78,8 @@ use ah_proc_inspect::{InspectError, ProcessInfo};
 
 pub use backend::{DiagnosticBackend, LevelFindings, LevelSession, StackPlan, classify_network};
 pub use config::{
-    DEFAULT_EARLY_STOP_CONFIDENCE, DEFAULT_MAX_TREE_PROCESSES, DEFAULT_STACK_SAMPLE_WINDOW,
-    DEFAULT_STACK_SAMPLES, DEFAULT_TOTAL_BUDGET, EngineConfig,
+    DEFAULT_EARLY_STOP_CONFIDENCE, DEFAULT_MAX_TREE_PROCESSES, DEFAULT_PROGRESS_WINDOW,
+    DEFAULT_STACK_SAMPLE_WINDOW, DEFAULT_STACK_SAMPLES, DEFAULT_TOTAL_BUDGET, EngineConfig,
 };
 #[cfg(target_os = "linux")]
 pub use linux_backend::LinuxBackend;
@@ -635,6 +635,12 @@ impl HangDiagnosticEngine {
                     false
                 }
             };
+            // The sample progress is judged on must be far enough from L0's
+            // for the command's work to have had a chance to show; see
+            // `await_progress_window`.
+            let window_cut_short = request.progress_aware
+                && !focus_exited
+                && self.await_progress_window(&mut report, &progress, &budget, cancel);
             self.refresh_tree_pids(root_pid, &mut tree_pids);
             progress.sample(self.backend.progress_sampler(), &tree_pids);
             self.apply_output_patterns(&mut report, request);
@@ -658,7 +664,12 @@ impl HangDiagnosticEngine {
             } else if focus_exited {
                 stopped_by = Some(format!("pid {focus} exited"));
             } else {
-                stopped_by = self.should_stop(&report, level, &total, cancel);
+                // A window cut short has not asked the progress question
+                // properly, any more than L0 has: however sure L1 is of what
+                // the command waits in, the ladder goes on to L2, whose
+                // sample is taken over a longer span, rather than conclude a
+                // stall on a sliver.
+                stopped_by = self.should_stop_on(&report, level, &total, cancel, !window_cut_short);
             }
         }
         self.record_skip(&mut report, level, &stopped_by);
@@ -774,6 +785,56 @@ impl HangDiagnosticEngine {
             bundle,
             elapsed: started.elapsed(),
         })
+    }
+
+    /// Wait until `config.progress_window` has passed since the first
+    /// progress sample, within `budget` and until `cancel` is set.
+    ///
+    /// Progress is a rate, and the verdict compares two samples: when they
+    /// are closer together than the gap between two pieces of the command's
+    /// work, the command shows no growth however hard it is working. The
+    /// levels between the samples took a few milliseconds on Linux (L1 is a
+    /// single `/proc` read), so a command writing every 50 ms was judged
+    /// stalled most of the time; macOS's L1 already spans 400 ms between its
+    /// snapshots and waits here for nothing. When the budget cannot fit the
+    /// window the bundle says how short the observation was, since a stall
+    /// verdict on it is weaker than one on the full window, and the result
+    /// is `true` so that the caller does not stop the ladder on it.
+    fn await_progress_window(
+        &self,
+        report: &mut Report,
+        progress: &TreeProgress,
+        budget: &DiagnosticBudget,
+        cancel: &AtomicBool,
+    ) -> bool {
+        /// How often the wait looks at the cancel flag, so a command that
+        /// stops is not held up by a diagnosis that no longer matters.
+        const CANCEL_POLL: Duration = Duration::from_millis(20);
+        let Some(observed) = progress.observed_for() else {
+            return false;
+        };
+        let wanted = self.config.progress_window.saturating_sub(observed);
+        let wait = wanted.min(budget.remaining_or_zero());
+        let until = Instant::now() + wait;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= until {
+                break;
+            }
+            std::thread::sleep((until - now).min(CANCEL_POLL));
+        }
+        if wait < wanted {
+            report.degrade([format!(
+                "progress observed over {} ms, short of the {} ms window (L1 budget)",
+                progress.observed_for().unwrap_or_default().as_millis(),
+                self.config.progress_window.as_millis()
+            )]);
+            return true;
+        }
+        false
     }
 
     /// The focus process exited mid-diagnosis: fatal only when it was the

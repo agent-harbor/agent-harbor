@@ -515,6 +515,166 @@ fn test_engine_reports_progressing_instead_of_concluding() {
     assert_eq!(backend.calls().len(), 4, "{log}");
 }
 
+/// A command that writes one 4 KiB chunk every 50 ms and does nothing in
+/// between, read off the wall clock: what `progress_download` does, and what
+/// any command whose work comes in bursts looks like to a sampler.
+struct PeriodicWriter {
+    origin: Instant,
+}
+
+impl PeriodicWriter {
+    const CHUNK: u64 = 4096;
+    const PERIOD: Duration = Duration::from_millis(50);
+
+    fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+        }
+    }
+}
+
+impl crate::progress::ProgressSampler for PeriodicWriter {
+    fn sample(&self, _pid: u32) -> Result<ProgressSample, crate::progress::SamplerError> {
+        let chunks = self.origin.elapsed().as_millis() / Self::PERIOD.as_millis();
+        Ok(ProgressSample::builder()
+            .io_bytes(Self::CHUNK * u64::try_from(chunks).unwrap_or(u64::MAX))
+            .build())
+    }
+}
+
+/// The progress verdict is taken over a window long enough for a command
+/// that works in bursts to show it. L1's mock reading returns at once, as
+/// Linux's does (one `/proc` read): without the window the engine compared
+/// two samples microseconds apart, saw no growth between two of the
+/// writer's chunks, and concluded a stall for a command writing 80 KiB/s
+/// (issue 2026-11-04, ~8 runs in 10 on a Linux aarch64 builder).
+#[test]
+fn test_a_command_working_in_bursts_is_judged_over_the_progress_window() {
+    let mut log =
+        TestLog::new("test_a_command_working_in_bursts_is_judged_over_the_progress_window");
+    let (engine, backend) = build_engine(
+        MockBackend::new()
+            .with_process(ROOT, 1, "curl")
+            .with_progress_sampler(PeriodicWriter::new()),
+        EngineConfig::default(),
+    );
+    let started = Instant::now();
+    let (outcome, _) = run(&engine, &DiagnosisRequest::new(ROOT));
+    let outcome = outcome.expect("diagnosis");
+    log.line(format!(
+        "{:?} after {:?}\n{:#?}\n{:?}",
+        outcome.verdict,
+        started.elapsed(),
+        outcome.bundle.progress,
+        outcome.bundle.degradation_reasons
+    ));
+    assert!(
+        matches!(outcome.verdict, Verdict::Progressing { .. }),
+        "{log}"
+    );
+    assert_eq!(
+        backend.calls(),
+        vec![(ROOT, DiagnosticLevel::L0), (ROOT, DiagnosticLevel::L1)],
+        "a progressing command still ends at L1: {log}"
+    );
+    let progress = outcome.bundle.progress.expect("progress evidence");
+    assert!(
+        progress.window_ms >= u64::try_from(DEFAULT_PROGRESS_WINDOW.as_millis()).unwrap_or(0),
+        "the verdict was taken over the whole window: {log}"
+    );
+    assert!(progress.io_bytes >= PeriodicWriter::CHUNK, "{log}");
+    assert!(
+        !outcome.bundle.degradation_reasons.iter().any(|r| r.contains("short of")),
+        "{log}"
+    );
+}
+
+/// A window the L1 budget cannot fit is cut to the budget, and the bundle
+/// says the observation was short rather than passing off a verdict on a
+/// sliver as one on the full window.
+#[test]
+fn test_a_progress_window_cut_short_by_the_budget_is_recorded() {
+    let mut log = TestLog::new("test_a_progress_window_cut_short_by_the_budget_is_recorded");
+    let quiet = MockSampler::constant(ProgressSample::builder().io_bytes(7).build());
+    let config = EngineConfig::default()
+        .with_level_budget(DiagnosticLevel::L1, Duration::from_millis(60))
+        .with_progress_window(Duration::from_secs(5));
+    let (engine, _) = build_engine(
+        MockBackend::new().with_process(ROOT, 1, "cc").with_progress_sampler(quiet),
+        config,
+    );
+    let started = Instant::now();
+    let (outcome, _) = run(&engine, &DiagnosisRequest::new(ROOT));
+    let outcome = outcome.expect("diagnosis");
+    let elapsed = started.elapsed();
+    log.line(format!(
+        "{:?} after {elapsed:?}: {:?}",
+        outcome.verdict, outcome.bundle.degradation_reasons
+    ));
+    assert!(outcome.is_stalled(), "{log}");
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "the window is clamped to L1's budget: {log}"
+    );
+    assert!(
+        outcome
+            .bundle
+            .degradation_reasons
+            .iter()
+            .any(|reason| reason.contains("short of the 5000 ms window")),
+        "{log}"
+    );
+}
+
+/// A confident L1 reading does not end a progress-aware diagnosis whose
+/// window was cut short: like L0's, it has not yet asked whether the
+/// command is working. The ladder goes on to L2, whose sample is the one that
+/// shows the command writing, instead of concluding a stall on a sliver.
+#[test]
+fn test_a_cut_short_window_does_not_stop_the_ladder_on_confidence() {
+    let mut log = TestLog::new("test_a_cut_short_window_does_not_stop_the_ladder_on_confidence");
+    // L0's and L1's samples see nothing; L2's sees the command's writes.
+    let late_writer = MockSampler::cycling(vec![
+        ProgressSample::builder().io_bytes(7).syscall_count(Some(10)).build(),
+        ProgressSample::builder().io_bytes(7).syscall_count(Some(10)).build(),
+        ProgressSample::builder()
+            .io_bytes(4_000_007)
+            .syscall_count(Some(10_010))
+            .build(),
+    ]);
+    let config = EngineConfig::default()
+        .with_level_budget(DiagnosticLevel::L1, Duration::from_millis(60))
+        .with_progress_window(Duration::from_secs(5));
+    let (engine, backend) = build_engine(
+        MockBackend::new()
+            .with_process(ROOT, 1, "curl")
+            .with_progress_sampler(late_writer)
+            .with_level(
+                ROOT,
+                DiagnosticLevel::L1,
+                finding(BlockedCategory::WaitingForEvent, 0.95),
+                Duration::ZERO,
+            ),
+        config,
+    );
+    let (outcome, _) = run(&engine, &DiagnosisRequest::new(ROOT));
+    let outcome = outcome.expect("diagnosis");
+    log.line(format!(
+        "{:?}\n{:?}\n{:?}",
+        outcome.verdict,
+        backend.calls(),
+        outcome.bundle.degradation_reasons
+    ));
+    assert!(
+        backend.calls().contains(&(ROOT, DiagnosticLevel::L2)),
+        "a confident L1 on a cut-short window escalates: {log}"
+    );
+    assert!(
+        matches!(outcome.verdict, Verdict::Progressing { .. }),
+        "{log}"
+    );
+}
+
 /// A command tree whose work is done by short-lived children: every read of
 /// the tree after L0's shows a new child (the one L0 saw has exited), and
 /// only the children write. The root itself does nothing.
