@@ -22,8 +22,8 @@
 #
 # Everything runs against a fixture root via --root, with the free space
 # injected through --assume-free-gb. No Cargo, no real target directory.
-# Linux only: the held test reads /proc, and the sweep refuses to evict without
-# it.
+# Linux only, but for case 0, which checks that the sweep refuses every other
+# host: the held test reads /proc, and the sweep refuses to evict without it.
 
 set -uo pipefail
 
@@ -50,9 +50,60 @@ check() {
   fi
 }
 
+# ── Case 0 (every host): off Linux the sweep refuses, and says so ─────────
+# The sweep is Linux only by design (specs/Cargo-Target-Lifetime.md, "Out of
+# scope": without /proc nothing can be proved unheld). What this pins is that
+# it refuses LOUDLY and touches nothing: exit 78 with the reason and the macOS
+# alternatives on stderr, no state dir and no detached worker, and every
+# target dir still there, in each of its modes. A `uname` on PATH that answers
+# Darwin runs the same case on Linux; on macOS the real one already does.
+off_linux_case() {
+  local scratch bin fixture_root mode out status ok=yes detail=""
+  scratch="$(mktemp -d "${TMPDIR:-/tmp}/sweep-cargo-target-lru-test-host.XXXXXX")" || {
+    check "off_linux_the_sweep_refuses_and_writes_nothing" no "could not create a work directory"
+    return
+  }
+  bin="$scratch/bin"
+  # Named `cargo-target`, so a sweep that got past the refusal would accept it.
+  fixture_root="$scratch/cargo-target"
+  mkdir -p "$bin" "$fixture_root/0000000000000000/debug"
+  printf '#!/bin/sh\necho Darwin\n' >"$bin/uname"
+  chmod +x "$bin/uname"
+  for mode in sweep dry-run background; do
+    # --cap=1K and no free space: on a host that could sweep, this evicts.
+    local args=("--root=$fixture_root" --cap=1K --assume-free-gb=0 --min-idle-hours=0)
+    case "$mode" in
+    dry-run) args+=(--dry-run) ;;
+    background) args+=(--background) ;;
+    esac
+    out="$(PATH="$bin:$PATH" "$sweeper" "${args[@]}" 2>&1 >/dev/null)"
+    status=$?
+    if ((status != 78)); then
+      ok=no
+      detail+="; $mode: exit $status, not 78"
+    fi
+    if [[ "$out" != *"Linux only"* || "$out" != *"just sweep-cargo-target"* ]]; then
+      ok=no
+      detail+="; $mode: stderr does not give the reason and the alternatives: $out"
+    fi
+    if [[ -e "$fixture_root/.lru-sweep" || ! -d "$fixture_root/0000000000000000/debug" ]]; then
+      ok=no
+      detail+="; $mode: the root changed: $(find "$fixture_root" -mindepth 1 -maxdepth 2 | tr '\n' ' ')"
+    fi
+  done
+  rm -rf "$scratch"
+  check "off_linux_the_sweep_refuses_and_writes_nothing" "$ok" "${detail#; }"
+}
+off_linux_case
+
 if [[ "$(uname -s)" != Linux ]]; then
-  echo "sweep-cargo-target-lru-test: skipped (Linux only: the held test reads /proc)"
-  exit 0
+  if ((failures == 0)); then
+    echo "sweep-cargo-target-lru-test: ${case_count} case(s) passed; the rest skipped (Linux only: the held test reads /proc)"
+    exit 0
+  fi
+  echo "sweep-cargo-target-lru-test: ${failures} of ${case_count} case(s) FAILED" >&2
+  grep '^FAIL ' "$log_file" >&2
+  exit 1
 fi
 
 workdir="$(mktemp -d "${TMPDIR:-/tmp}/sweep-cargo-target-lru-test.XXXXXX")" || {

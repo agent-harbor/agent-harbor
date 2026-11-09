@@ -276,7 +276,11 @@ that state half a second later, holds everything. There were none on that
 host. The second look is needed because a process that is exiting or
 exec'ing shows an empty argv for an instant. Two such processes stopped a
 test run before the second look was added. Without `/proc` (macOS) nothing can be proved
-not held, so the sweep evicts nothing. The same holds inside a PID namespace (a
+not held, so the sweep evicts nothing, and it says so: on any host but Linux it
+refuses before locating the root or launching a worker, prints the reason and
+the sweeps that work there (the list in § 7), and exits 78. The dev shell's
+detached launch discards its output and ignores its status, so entering the
+shell is unaffected. The same holds inside a PID namespace (a
 container, `unshare -p`, a sandbox): its `/proc` lists none of the host's
 processes, so the sweep refuses to run anywhere but the initial PID namespace.
 
@@ -539,7 +543,8 @@ du -sh ~/.cache/ah/cargo-target/*
 just sweep-cargo-target --dry-run
 just sweep-cargo-target --free-floor-gb=100
 
-# Whole target dirs, LRU, under the cap (the dev shell runs this hourly)
+# Whole target dirs, LRU, under the cap (the dev shell runs this hourly).
+# Linux only: on macOS it exits 78 and names the sweeps that work there.
 just sweep-cargo-target-lru --dry-run
 cat ~/.cache/ah/cargo-target/.lru-sweep/sweep.log
 
