@@ -1,0 +1,75 @@
+#+TITLE: The headless mirror and the terminal followers are not tested against tmux
+* Issue
+  :PROPERTIES:
+  :status: filed (UX hunt, 2026-11-09; g37 follow-up 5, decided (a) by the manager on 2026-11-09)
+  :recorded: 2026-11-09
+  :observed_in: agent-harbor fb2bbab00, vt100 fork blocksense-network/vt100-rust agent-harbor 449605d and 2a2fc6a, tmux 3.6a
+  :area: crates/ah-tui/src/record.rs (HeadlessPaneFilter), crates/ah-recorder/src/screen_snapshot.rs (ScreenModel) and passthrough_recorder.rs, crates/ah-cli/src/attach_screen.rs and session_attach_terminal.rs, specs/ah-agent-record.md §7.2
+  :related: issues/2026-11-07-the-recorders-terminal-emulator-still-differs-from-tmux-on-ind-emoji-clusters-and-the-headless-parsers.org
+  :END:
+
+* Observed
+
+  The umbrella issue's fifth question says the headless mirror
+  (=--no-viewer=, =--headless=) and the terminal followers keep their own
+  parsers and filters, and that none of the corrections applied to them.
+  The corrections now live in the vt100 fork, which every one of these
+  parsers uses; none of them rewrites bytes before the parser or fixes cell
+  widths after it. But nothing tested what they show, and three of them
+  repaint a user's terminal from their own model:
+
+  - the headless mirror's pane model (=HeadlessPaneFilter=) is written to
+    the pane as the saved main screen at an alternate-screen leave;
+  - the session-socket and REST terminal model (=ScreenModel=, held by
+    =SessionBacklog= and by the REST server) is the snapshot a screen
+    follower (=ah session attach=, the WebUI and Electron terminal panel)
+    is painted from, at its attach and again when it lags;
+  - the =ah session attach= viewer's model (=AttachScreen=) repaints the
+    agent's screen after the =Ctrl+^= palette or the AH TUI.
+
+  The =ah session view= follower feeds =TerminalState=, which the earlier
+  landings already test. The other parsers of the fork (predictive echo,
+  question recognizers, the agent-screen collector, =pty-snapshot=, the
+  mouse mirror) read text, the cursor or modes and draw no screen of their
+  own.
+
+  One 20x6 screen of the four cases, against tmux 3.6a (a detached 20x6
+  session, =tmux -L landing5 -f /dev/null new-session -d -x 20 -y 6=, bytes
+  written with =stty -opost=, read with =capture-pane -p= and
+  =#{cursor_x},#{cursor_y}=). Each path's output was read on a 20x6 (20x7
+  for the attach viewer, with its status row) vt100 screen; all three
+  paths gave the same cells. The redraw, snapshot and repaint built from
+  the fork at 449605d, fed to the same tmux, give tmux's own layout and
+  cursor (row 5, column 2).
+
+  | case                                   | bytes                                     | tmux 3.6a              | each path, fork 2a2fc6a          | each path, fork 449605d |
+  |----------------------------------------+-------------------------------------------+------------------------+----------------------------------+-------------------------|
+  | CUU after a last-column character      | =CSI 2;1H= =a=..=t= =CSI A= =X=           | =X= at r0 c19          | =X= wraps over =a= at r1 c0      | as tmux                 |
+  | a character with VS16                  | =CSI 3;1H= U+26A0 U+FE0F =Y=              | wide cell, =Y= at c2   | narrow cell, =Y= at c1           | as tmux                 |
+  | an emoji ZWJ sequence                  | =CSI 4;1H= U+2764 U+FE0F U+200D U+1F525 =W= | one wide cell, =W= at c2 | two cells, =W= at c3          | as tmux                 |
+  | IND                                    | =CSI 5;1H= =p= =ESC D= =q=                 | =q= at r5 c1           | IND ignored, =q= at r4 c1        | as tmux                 |
+
+* Expected
+
+  Each path that repaints a user's terminal from its own model shows what
+  tmux 3.6a shows for the same bytes. They follow the fork, which follows
+  tmux on these cases (§7.2, "Where the parser follows xterm"), so the fix
+  is the tests, and §7.2 names these parsers among the fork's users. If one
+  ever needs a correction, it goes into the fork, not into a filter of its
+  own.
+
+* Tests
+
+  Each feeds the four cases through the path's real code and reads the
+  output it sends a user on a vt100 screen of the user's size. Each fails
+  with the fork at 2a2fc6a and passes at 449605d.
+
+  - ah-recorder =passthrough_recorder= =a_screen_follower_is_painted_as_tmux_lays_out_the_screen=:
+    =publish_follower_frame=, then a follower's =RequestScreenBacklog=
+    through =serve_follower=.
+  - ah-tui =record= =headless_filter_redraws_the_main_screen_as_tmux_laid_it_out=:
+    =HeadlessPaneFilter::filter_chunk= of the cases, a switch to the
+    alternate screen, a banner and the leave.
+  - ah-cli =session_attach_terminal= =the_viewer_repaints_the_agents_screen_as_tmux_lays_it_out=:
+    the output through =ScreenWriter=, then =attach_chrome::repaint= of the
+    model's snapshot.
