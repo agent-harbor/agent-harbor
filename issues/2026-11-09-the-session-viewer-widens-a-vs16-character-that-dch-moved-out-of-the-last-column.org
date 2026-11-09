@@ -1,7 +1,7 @@
 #+TITLE: The session viewer widens a VS16 character that DCH moved out of the last column
 * Issue
   :PROPERTIES:
-  :status: filed (UX hunt, 2026-11-09; found while removing the viewer's narrow-VS16 heuristic, g37 follow-up 6)
+  :status: closed as matching tmux's own client (manager decision, 2026-11-10); filed in the UX hunt, 2026-11-09, while removing the viewer's narrow-VS16 heuristic (g37 follow-up 6)
   :recorded: 2026-11-09
   :observed_in: agent-harbor ba4547a9a, vt100 fork agent-harbor 449605d, tmux 3.6a
   :area: crates/ah-tui/src/view/session_viewer.rs (ansi_content_to_spans re-parses each formatted line), the vt100 fork's Row::write_contents_formatted
@@ -34,3 +34,18 @@
     replay keeps it narrow; the same family as the replayed-join issue) or
     in the viewer (drawing from the recorder's cells instead of re-parsing).
   - Whether any agent issues DCH over an emoji in its last column.
+
+* Resolution (2026-11-10)
+
+  Closed without a change, by the manager's decision. tmux 3.6a's model
+  keeps the sign one column wide, as the recorder does, but tmux's own
+  client writes the cell with its selector to the outer terminal, so on a
+  terminal that makes VS16 two columns wide the text after it lands one
+  column right. The viewer draws exactly that: it already does what tmux's
+  client does, and the rule here is to follow tmux. No agent is known to
+  issue a DCH over an emoji in its last column.
+
+  The only exact fix found would rewrite the fork's formatter to put such a
+  cell in the last column and move it back with DCH, and make the recorder
+  record the width each frame-scrollback line was formatted at so the
+  viewer parses it at exactly that width. That is not built for this case.
