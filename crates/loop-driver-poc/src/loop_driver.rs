@@ -247,6 +247,15 @@ impl LoopDriver {
                 // Could be extended via LoopConfig in future if needed
                 snapshot_provider: ah_fs_snapshots_traits::SnapshotProviderKind::Disable,
                 snapshot_min_interval_ms: 500,
+                // OpenTelemetry: the campaign this driver minted, the milestone
+                // it is working on, and the session's role.
+                telemetry: ah_otel::LaunchSessionAttributes {
+                    campaign_id: Some(self.campaign_id.clone()),
+                    milestone_id: Some(status_file.current_milestone.clone())
+                        .filter(|milestone| !milestone.trim().is_empty()),
+                    role: Some("implementer".to_string()),
+                    ..Default::default()
+                },
             };
 
             let mut session_runner = SessionRunner::new(session_config, evidence.clone());

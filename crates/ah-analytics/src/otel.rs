@@ -169,13 +169,29 @@ impl SessionMetricsBridge {
     /// records its tokens and cost. Returns the `ah.recovery.source` of a
     /// newly counted prevented halt.
     pub fn observe(&self, event: &SessionEvent) -> Option<&'static str> {
-        if let SessionEvent::LlmRequest(request) = event {
-            self.observe_llm_request(request);
-        }
-        self.prevented.observe(&self.ctx, event, Some(&self.emitter))
+        self.observe_in(event, None)
     }
 
-    fn observe_llm_request(&self, request: &SessionLlmRequestEvent) {
+    /// [`Self::observe`] for an event recorded inside the trace `context`
+    /// (the recorder's current turn): presets that ask for exemplars
+    /// (`grafana`) attach it to the token, cost and prevented-halts points,
+    /// so a metric panel links to the trace.
+    pub fn observe_in(
+        &self,
+        event: &SessionEvent,
+        context: Option<&ah_otel::TraceContext>,
+    ) -> Option<&'static str> {
+        if let SessionEvent::LlmRequest(request) = event {
+            self.observe_llm_request(request, context);
+        }
+        self.prevented.observe_in(&self.ctx, event, Some(&self.emitter), context)
+    }
+
+    fn observe_llm_request(
+        &self,
+        request: &SessionLlmRequestEvent,
+        context: Option<&ah_otel::TraceContext>,
+    ) {
         let Some(tokens) = crate::processor::llm_request_tokens(request) else {
             // No usage reported: nothing to count, and no cost to invent.
             return;
@@ -203,7 +219,7 @@ impl SessionMetricsBridge {
         for (token_type, count) in token_types(&tokens) {
             let mut attributes = base.clone();
             attributes.push(Attribute::new("gen_ai.token.type", token_type));
-            self.emitter.record_metric(&TOKEN_USAGE, count as f64, attributes);
+            self.emitter.record_metric_in(&TOKEN_USAGE, count as f64, attributes, context);
         }
         // Priced on the request's own date, as the session cost report does
         // (`crate::cost::session_cost_report`); an unpriced model exports no
@@ -221,7 +237,7 @@ impl SessionMetricsBridge {
             if let Some(team) = &self.labels.team_id {
                 attributes.push(Attribute::new("ah.team_id", team.as_str()));
             }
-            self.emitter.record_metric(&LLM_COST_USD, cost, attributes);
+            self.emitter.record_metric_in(&LLM_COST_USD, cost, attributes, context);
         }
     }
 

@@ -162,6 +162,7 @@ pub mod system;
 pub mod table_utils;
 pub mod task;
 pub mod team_cmd;
+pub mod telemetry;
 pub mod test_config;
 #[cfg(test)]
 pub(crate) mod test_env;
@@ -553,6 +554,8 @@ pub enum Commands {
     EditorMux(editor_mux::EditorMuxArgs),
     /// Garbage collection commands
     Gc(gc::GcArgs),
+    /// OpenTelemetry export: exporter status and an end-to-end self-test
+    Telemetry(telemetry::TelemetryArgs),
     /// Lint AH-specific files (.milestones.org, .status.org, .plan.org, issues/*.org)
     Lint(lint::LintArgs),
     /// Manager Agent communication channel commands
@@ -1012,6 +1015,7 @@ impl Cli {
             Some(Commands::Editor(_)) => {}
             Some(Commands::EditorMux(_)) => {}
             Some(Commands::Gc(_)) => {}
+            Some(Commands::Telemetry(_)) => {}
             Some(Commands::Lint(_)) => {}
             Some(Commands::Manager(_)) => {}
             Some(Commands::Messages(_)) => {}

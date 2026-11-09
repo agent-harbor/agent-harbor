@@ -680,7 +680,10 @@ a watchdog on its own OS thread (`crates/ah-cli/src/daemon/shutdown.rs`):
 `AH_DAEMON_SHUTDOWN_DEADLINE_SECS`, default 15 s (the 5 s drain, the
 recording uploader's 5 s flush, and slack). Each phase (`stop-accepting`,
 `fleet-goodbye`, `upstream-shutdown`, `background-workers-stop`,
-`recording-upload-flush`, `rest-stop`, `release-pid-file`,
+`recording-upload-flush`, `otel-flush` (the daemon's OpenTelemetry exporter,
+bounded at 2 s; see
+[OpenTelemetry-Observability-Export.md](OpenTelemetry-Observability-Export.md)),
+`rest-stop`, `release-pid-file`,
 `runtime-teardown`) is logged with its duration. Past the deadline the
 watchdog logs the phase that stalled, removes the PID files and sockets the
 daemon still owns (sockets only while the PID file still names it, since a

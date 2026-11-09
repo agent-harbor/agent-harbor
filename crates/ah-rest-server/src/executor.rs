@@ -1010,6 +1010,22 @@ fn uses_launcher_sandbox_semantics(session: &Session) -> bool {
         || session.agent.agent.software.has_direct_launcher()
 }
 
+/// The `ah.sandbox_type` of a session launched on this host: the host's
+/// local sandbox when the session asked for one, `unrestricted` otherwise
+/// (`specs/OpenTelemetry-Observability-Export.md`, the session context
+/// attribute table).
+fn session_sandbox_type(session: &Session) -> &'static str {
+    if session.sandbox.is_none() {
+        "unrestricted"
+    } else if cfg!(target_os = "macos") {
+        "macos-seatbelt"
+    } else if cfg!(windows) {
+        "windows-sandbox"
+    } else {
+        "linux-sandbox"
+    }
+}
+
 fn sandbox_extra_cli_args_for_session(session: &Session) -> Vec<String> {
     let Some(ref sandbox_config) = session.sandbox else {
         return Vec::new();
@@ -2324,6 +2340,13 @@ impl TaskExecutor {
         session_id: &str,
         parent_session_ids: &[String],
     ) -> Vec<(String, String)> {
+        let root = self.campaign_root(session_id, parent_session_ids).await;
+        ah_otel::SessionTraceIds::derive(&root, session_id).session.env_pairs()
+    }
+
+    /// The root of `session_id`'s spawn DAG (its campaign key), found by
+    /// following each session's first parent (see [`Self::session_trace_env`]).
+    async fn campaign_root(&self, session_id: &str, parent_session_ids: &[String]) -> String {
         /// Bound on the ancestor walk: spawn DAGs are shallow, and a corrupt
         /// parent chain must not stall a launch.
         const MAX_DEPTH: usize = 64;
@@ -2343,7 +2366,96 @@ impl TaskExecutor {
                 _ => break,
             }
         }
-        ah_otel::SessionTraceIds::derive(&root, session_id).session.env_pairs()
+        root
+    }
+
+    /// The OpenTelemetry launch environment of `session` (milestone M4,
+    /// `specs/OpenTelemetry-Observability-Export.md` § "Exporter Lifecycle"):
+    ///
+    /// - `AH_TELEMETRY_SESSION`: what this executor knows of the session and
+    ///   its recorder cannot observe — its organization and team, its campaign
+    ///   (the root of the spawn DAG, which is also the trace's campaign key),
+    ///   its parent session, its role (the `sdk.role` / `role` task label) and
+    ///   its sandbox type;
+    /// - `AH_TELEMETRY_OTEL`: the session's `[telemetry.otel]` table, when the
+    ///   session's own configuration — its organization's and team's database
+    ///   layers over the file layers of its workspace — sets one. Otherwise
+    ///   the launched process inherits the daemon's table (exported by the
+    ///   daemon at startup from its own layered configuration), if any.
+    ///
+    /// Telemetry never stops a launch: a configuration that cannot be read,
+    /// or a table that fails validation, is logged and left out.
+    async fn session_telemetry_env(&self, session: &Session) -> Vec<(String, String)> {
+        let root = self.campaign_root(&session.id, &session.parent_session_ids).await;
+        let org_id = session
+            .org_id
+            .clone()
+            .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
+        let scope = match crate::config::session_config_scope(&self.db, &org_id, &session.id).await
+        {
+            Ok(Some(scope)) => scope,
+            Ok(None) | Err(_) => ah_local_db::SessionConfigScope {
+                org_id: org_id.clone(),
+                team_id: None,
+                workspace_uid: None,
+                repo_key: None,
+            },
+        };
+        let attributes = ah_otel::LaunchSessionAttributes {
+            org_id: Some(org_id),
+            team_id: scope.team_id.clone(),
+            campaign_id: Some(root.clone()),
+            milestone_id: None,
+            role: session
+                .task
+                .labels
+                .get("sdk.role")
+                .or_else(|| session.task.labels.get("role"))
+                .map(|role| role.trim().to_string())
+                .filter(|role| !role.is_empty()),
+            parent_session_id: session.parent_session_ids.first().cloned(),
+            sandbox_type: Some(session_sandbox_type(session).to_string()),
+            campaign_key: Some(root),
+        };
+        let mut env: Vec<(String, String)> = attributes.env_pair().into_iter().collect();
+        let workspace = (!session.workspace.mount_path.is_empty())
+            .then(|| std::path::PathBuf::from(&session.workspace.mount_path));
+        let paths = config_core::paths::discover_paths(workspace.as_deref());
+        let table = crate::config::resolve_session_config(
+            &self.db,
+            &crate::config::DbLayerSelectors::for_session(&scope),
+            &paths,
+            None,
+        )
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|resolved| {
+            resolved
+                .json
+                .get("telemetry")
+                .and_then(|telemetry| telemetry.get("otel"))
+                .cloned()
+                .map(serde_json::from_value::<ah_config_types::telemetry::OtelConfig>)
+                .transpose()
+                .map_err(|error| error.to_string())
+        });
+        match table {
+            Ok(Some(table)) => match ah_otel::launch::launch_env(&table, None) {
+                Ok(pairs) => env.extend(pairs),
+                Err(error) => warn!(
+                    session_id = %session.id,
+                    %error,
+                    "the session's [telemetry.otel] table is refused; its processes export nothing of it"
+                ),
+            },
+            Ok(None) => {}
+            Err(error) => warn!(
+                session_id = %session.id,
+                %error,
+                "cannot resolve the session's [telemetry.otel] configuration"
+            ),
+        }
+        env
     }
 
     /// The session capability environment for `session_id`, appended after
@@ -3907,9 +4019,11 @@ impl TaskExecutor {
 
         let mut env_vars = self.agent_env_overrides.clone();
         apply_resume_launch_env(&mut env_vars, launch_config);
-        // A relaunch resumes the session's trace (see `session_trace_env`).
+        // A relaunch resumes the session's trace (see `session_trace_env`)
+        // and its telemetry (M4).
         env_vars
             .extend(self.session_trace_env(session_id, &session.session.parent_session_ids).await);
+        env_vars.extend(self.session_telemetry_env(&session.session).await);
         env_vars.push(("AH_TASK_MANAGER_DIRECT_SOCKET".to_string(), "1".to_string()));
 
         let envelope = envelope_launch(launch_context.plan.as_ref(), &agent_type, &mut env_vars);
@@ -5594,6 +5708,9 @@ impl TaskExecutor {
             self.session_trace_env(session_id, &internal_session.session.parent_session_ids)
                 .await,
         );
+        // OpenTelemetry (M4): the session's telemetry table and the session
+        // attributes its recorder exports with.
+        env_vars.extend(self.session_telemetry_env(&internal_session.session).await);
         env_vars.push((
             "AH_LAUNCH_REPORTING_CONTEXT".into(),
             serde_json::json!({

@@ -14721,3 +14721,123 @@ async fn running_session_count_skips_finished_and_panicked_owners() -> anyhow::R
     assert_eq!(executor.running_session_count().await, 0);
     Ok(())
 }
+
+/// OpenTelemetry M4: a launched sub-session's environment carries the
+/// session attributes this executor knows (`AH_TELEMETRY_SESSION`: its
+/// organization, campaign = the spawn DAG's root, parent, role label and
+/// sandbox type) and, when its workspace configuration sets one, its
+/// `[telemetry.otel]` table (`AH_TELEMETRY_OTEL`); a table with an inline
+/// credential is never handed over. Real database and session store; the
+/// workspace configuration is a real `.agents/config.toml`.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn the_launch_environment_carries_the_sessions_telemetry() -> anyhow::Result<()> {
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let request =
+        |parent: Option<String>, role: &str, sandbox: Option<SandboxConfig>| CreateTaskRequest {
+            execution_profile: None,
+            budget: None,
+            org_id: None,
+            project_id: None,
+            prompt: "telemetry environment".into(),
+            repo: RepoConfig {
+                mode: RepoMode::None,
+                url: None,
+                branch: None,
+                commit: None,
+            },
+            runtime: RuntimeConfig {
+                runtime_type: RuntimeType::Local,
+                devcontainer_path: None,
+                resources: None,
+            },
+            workspace: None,
+            workspace_path: None,
+            working_copy_mode: None,
+            sandbox,
+            secret_shielding: None,
+            sudo: None,
+            agents: vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".into(),
+                },
+                model: "sonnet".into(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+                tier: None,
+            }],
+            llm_provider: None,
+            statistics: None,
+            delivery: None,
+            output: ah_rest_api_contract::OutputConfig::default(),
+            task_executor: None,
+            extras: None,
+            manager: None,
+            labels: HashMap::from([("role".to_string(), role.to_string())]),
+            webhooks: vec![],
+            fleet: None,
+            from_snapshot: None,
+            context_files: None,
+            task_context_files: None,
+            with_desktop: None,
+            allow_desktop_sharing: false,
+            parent_session_id: parent,
+            requires: Vec::new(),
+            origin: None,
+            sub_session_launch: None,
+            priority: None,
+            allowed_tools: None,
+        };
+    let root = store.create_session(&request(None, "manager", None)).await?.pop().unwrap();
+    let child = store
+        .create_session(&request(
+            Some(root.clone()),
+            "reviewer",
+            Some(SandboxConfig::default()),
+        ))
+        .await?
+        .pop()
+        .unwrap();
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let mut session = store.get_session(&child).await?.expect("the child session").session;
+    assert_eq!(session.parent_session_ids, vec![root.clone()]);
+
+    let workspace = tempfile::tempdir()?;
+    std::fs::create_dir_all(workspace.path().join(".agents"))?;
+    let config = workspace.path().join(".agents").join("config.toml");
+    std::fs::write(
+        &config,
+        "[telemetry.otel]\nenabled = true\nendpoint = \"http://127.0.0.1:4318\"\n",
+    )?;
+    session.workspace.mount_path = workspace.path().to_string_lossy().into_owned();
+
+    let env: HashMap<String, String> =
+        executor.session_telemetry_env(&session).await.into_iter().collect();
+    let attributes: ah_otel::LaunchSessionAttributes =
+        serde_json::from_str(env.get(ah_otel::TELEMETRY_SESSION_ENV).expect("attributes"))?;
+    assert_eq!(attributes.campaign_key.as_deref(), Some(root.as_str()));
+    assert_eq!(attributes.campaign_id.as_deref(), Some(root.as_str()));
+    assert_eq!(attributes.parent_session_id.as_deref(), Some(root.as_str()));
+    assert_eq!(attributes.role.as_deref(), Some("reviewer"));
+    assert!(attributes.org_id.is_some());
+    assert_ne!(attributes.sandbox_type.as_deref(), Some("unrestricted"));
+    let table: ah_config_types::telemetry::OtelConfig =
+        serde_json::from_str(env.get(ah_otel::TELEMETRY_OTEL_ENV).expect("the table"))?;
+    assert!(table.enabled);
+    assert_eq!(table.endpoint.as_deref(), Some("http://127.0.0.1:4318"));
+
+    // An inline credential: the table is refused, not handed over.
+    std::fs::write(
+        &config,
+        "[telemetry.otel]\nenabled = true\nendpoint = \"http://127.0.0.1:4318\"\napi_key = \"inline\"\n",
+    )?;
+    let env: HashMap<String, String> =
+        executor.session_telemetry_env(&session).await.into_iter().collect();
+    assert!(!env.contains_key(ah_otel::TELEMETRY_OTEL_ENV));
+    assert!(env.contains_key(ah_otel::TELEMETRY_SESSION_ENV));
+    Ok(())
+}

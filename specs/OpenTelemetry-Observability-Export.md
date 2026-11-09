@@ -1,10 +1,10 @@
 ---
 title: Native OpenTelemetry (OTel) Span & Metric Export Bridge
 status: Draft
-last_updated: 2026-11-08
+last_updated: 2026-11-09
 ---
 
-<!-- cspell:ignore semconv forwardable rehydrator Langfuse llmobs Datadog Honeycomb OTLP otlp traceparent tracestate Mimir Arize datadoghq langfuse exemplars microdollar microdollars -->
+<!-- cspell:ignore semconv forwardable rehydrator Langfuse llmobs Datadog Honeycomb OTLP otlp traceparent tracestate Mimir Arize datadoghq langfuse exemplars microdollar microdollars orgid ahcanary glc XDG LOCALAPPDATA honeycombio -->
 
 # Native OpenTelemetry (OTel) Span & Metric Export Bridge
 
@@ -12,7 +12,11 @@ last_updated: 2026-11-08
 > propagation, telemetry secret shield), M2 (LLM generation, wait and
 > Active Proxy transaction spans) and M3 (recorder session/turn/command
 > spans with snapshot association, the turn hand-off to the proxy, OTLP
-> metrics and the analytics bridge) implemented; M4–M5 planned. Milestones M0–M5 in
+> metrics and the analytics bridge) and M4 (vendor presets, the
+> `ah telemetry status` and `test-export` commands, backpressure, and the
+> per-process exporter lifecycle loaded from layered configuration)
+> implemented; M5 planned.
+> Milestones M0–M5 in
 > [2026-10-22-OpenTelemetry-Observability-Export.milestones.org](../milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org).
 
 ## Overview
@@ -541,7 +545,10 @@ endpoint = "https://cloud.langfuse.com/api/public/otel"
 public_key_env = "LANGFUSE_PUBLIC_KEY"
 secret_key_env = "LANGFUSE_SECRET_KEY"
 # Also accepted: public_key_file / secret_key_file / api_key_env / api_key_file,
-# and headers_env = { "<header>" = "<ENV_VAR>" } for the custom preset.
+# and headers_env = { "<header>" = "<ENV_VAR>" } (any preset; never replaces a
+# preset header). Not credentials, so written inline:
+# tenant_id = "123456"     # grafana: X-Scope-OrgID / Grafana Cloud instance id
+# dataset = "agent-harbor" # honeycomb: x-honeycomb-dataset
 
 # Service and environment tags attached to OTel Resource.
 service_name = "agent-harbor"
@@ -572,10 +579,61 @@ it is enabled, starts its own exporter. The transparent-capture wrapper uses its
 session's secret shield as the telemetry scanner and flushes the exporter, bounded,
 when the agent exits. A table that fails validation or names an unset variable is
 logged and the proxy runs without export, because telemetry must never stop an
-agent's traffic. Loading the table from layered configuration in `ah-cli`,
-`ah-server` and the recorder, installing their exporters and exporting
-`AH_TELEMETRY_OTEL` to the processes they launch lands with the exporter lifecycle
-in M4.
+agent's traffic. The table reaches the proxies by environment inheritance from
+the process that resolved it (see "Exporter Lifecycle").
+
+### Exporter Lifecycle
+
+Every process that exports runs its own `ExportPipeline` and flushes it, bounded,
+when it ends: no process forwards another's spans, so no new channel or service
+exists between them.
+
+- **Which table a process uses** (`ah_otel::launch::effective_table`): an inherited
+  `AH_TELEMETRY_OTEL` wins; otherwise the process's own layered configuration.
+  The launcher is authoritative because it resolved layers its children may not
+  see (the daemon's organization and team database layers). `ah` resolves
+  `[telemetry.otel]` from its layered configuration (system, user, workspace file,
+  repository `.agents/config.toml`, repo-user, DB workspace layer, `AH_*`, CLI) at
+  startup and, unless it inherited a table, exports it — also a disabled one, so a
+  child does not fall back to a table of its own — as `AH_TELEMETRY_OTEL`, with
+  `AH_TELEMETRY_STATUS_DIR`, into its own environment
+  (`ah_cli::telemetry::export_launch_env`). Every process it launches inherits
+  both: the proxy entry points, `ah agent record`, a nested `ah`. A table that
+  fails validation is logged and never exported. `[telemetry]` is a section of the
+  configuration schema root (`config_core::schema::SchemaRoot`), so a file that
+  sets it still loads.
+- **Daemon** (`ah server start`): installs its exporter at startup
+  (`ah_cli::telemetry::DaemonTelemetry`, status component `ah-server`) and flushes
+  it in the `otel-flush` shutdown phase, bounded at 2 s (the shutdown watchdog of
+  [Auto-Daemonization.md](Auto-Daemonization.md)). The daemon itself emits no span
+  yet: the `ah.campaign` span is emitted from M5, whose end-to-end trace needs it.
+  Its REST executor (`TaskExecutor::session_telemetry_env`) adds to every session
+  launch and relaunch, beside `AH_TRACEPARENT`:
+  - `AH_TELEMETRY_SESSION` (`ah_otel::LaunchSessionAttributes`, JSON): the
+    session's organization, team (its configuration scope), campaign (the root of
+    the spawn DAG, which is also the campaign key of the trace), parent session,
+    role (the `sdk.role` / `role` task label) and sandbox type (the host's local
+    sandbox — `linux-sandbox`, `macos-seatbelt`, `windows-sandbox` — when the
+    session asked for one, else `unrestricted`). No milestone: the executor does
+    not know one;
+  - `AH_TELEMETRY_OTEL`, when the session's own configuration — its organization's
+    and team's database layers over the file layers of its workspace
+    (`resolve_session_config`) — sets a table; otherwise the session inherits the
+    daemon's.
+- **Recorder**: `ah agent record` (foreground and headless passthrough) and the
+  direct launchers' in-process recorder set `RecordArgs::otel`
+  (`ah_cli::telemetry::recorder_otel_setup`): an exporter of their own (component
+  `ah-recorder`), the recorder's telemetry shield, the table's content policy and
+  the attributes of `AH_TELEMETRY_SESSION`; the recorder fills in what it knows
+  itself. The exporter is flushed (5 s) when the recording ends. The loop driver
+  hands its campaign id, its current milestone and the role `implementer` to the
+  implementation sessions it launches the same way; its coordinator, reviewer and
+  supervisor launches carry no attributes yet. A foreground `ah <agent>` run started
+  from a shell has no launcher attributes, so its recorder exports only what it
+  knows itself.
+- **Proxies**: install from `AH_TELEMETRY_OTEL` as above (component
+  `llm-api-proxy`).
+- With no table, or `enabled = false`, no process starts an exporter.
 
 ### Configuration Validation (fail-closed)
 
@@ -588,14 +646,20 @@ in M4.
   (`<key>_env` / `<key>_file`, or `headers_env`);
 - `endpoint` carries URL user-info (`https://user:secret@host`), is not an `http` /
   `https` URL, or is missing for an enabled `custom` preset;
+- the `langfuse` preset is given `protocol = "otlp-grpc"` (Langfuse ingests OTLP
+  over HTTP only), or `tenant_id` / `dataset` is empty or not printable ASCII (each
+  is sent as a header value);
 - any other key is unknown (a misspelled `*_env` must not silently disable
   authentication), an `*_env` value is not an environment variable name, a
   `headers_env` key is not an HTTP header name, or a batch setting is out of range
   (`max_queue_size >= 1`, `1 <= max_export_batch_size <= max_queue_size`, positive
   delays).
 
-A referenced environment variable that is unset when the exporter starts is an error
-naming the variable.
+A credential the preset needs that is missing when the exporter starts is an error
+naming the variable that should hold it — the configured `*_env`, else the preset's
+default variable — and a referenced secret file that cannot be read or is empty is
+an error naming the key and the path (`ah_otel::vendor::resolve_preset`). The
+exporter is then not installed; `ah telemetry status` reports the error.
 
 ### Exporter Pipeline
 
@@ -610,7 +674,8 @@ thread with its own runtime, in batches of at most `max_export_batch_size` every
 exponentially (from `scheduled_delay_ms`, capped at 60 s) while the queue keeps
 absorbing and dropping; the next accepted export ends the back-off.
 `ah.otel.exporter.dropped_items` is exported as a cumulative, monotonic OTLP `Sum`
-whenever it changed.
+whenever it changed. The worker also wakes at least once a second to refresh the
+process's status file (see "CLI Diagnostic Surface"); the hot path never touches it.
 
 Metrics take the same worker and transport. A measurement is folded into its series
 under a short mutex; at most `max_queue_size` series (instrument plus attribute set)
@@ -621,7 +686,11 @@ changed since its last accepted export, in requests of at most
 dropped (`upstream_error` / `timeout`) and leaves its series marked changed, so the
 next accepted export carries their cumulative values: a failure loses an export,
 not a total. An instrument name is bound to its first declaration; a measurement
-under the same name with another kind or unit is rejected.
+under the same name with another kind or unit is rejected. A measurement recorded
+inside a trace (`TelemetryEmitter::record_metric_in`; the recorder passes its
+current turn) leaves that trace's `trace_id` and `span_id` as the OTLP `Exemplar`
+of its series' point (the latest per series) when the preset asks for exemplars
+(`grafana`).
 
 ### Preset Behavior Matrix
 
@@ -633,6 +702,31 @@ under the same name with another kind or unit is rejected.
 | **`honeycomb`** | `otlp-http` `https://api.honeycomb.io`                                                                 | `x-honeycomb-team` (from `api_key_env` / `HONEYCOMB_API_KEY`) and optional `x-honeycomb-dataset`  | Flattens high-cardinality bubble-up dimensions (`ah.campaign_id`, `ah.milestone_id`, `ah.session_id`, `ah.cost.miss_reason`, `ah.active_proxy.rule_id`, `ah.snapshot_provider`) for BubbleUp anomaly detection.                              |
 | **`custom`**    | User-specified `endpoint` and `protocol` (`otlp-grpc` or `otlp-http`)                                  | Custom `headers_env` map                                                                          | Pure OpenTelemetry `gen_ai.*` and `ah.*` semantic conventions with zero vendor aliases.                                                                                                                                                      |
 
+How the presets resolve (`ah_otel::vendor`; the emitter adds the aliases to a span
+before the scrubber runs, so every alias is shielded like the attribute it copies,
+and never overwrites an attribute the span set):
+
+- **`langfuse`**: the public and secret keys are required (`LANGFUSE_PUBLIC_KEY` /
+  `LANGFUSE_SECRET_KEY` by default); the endpoint is `endpoint`, else
+  `$LANGFUSE_HOST/api/public/otel` (validated like `endpoint`), else Langfuse Cloud.
+  `langfuse.trace.tags` is a string array; the Generation's input and output are
+  copied from the prompt and completion events into `langfuse.observation.input` /
+  `langfuse.observation.output`, which are content (`include_prompts`) like the
+  events.
+- **`datadog`**: the intake is direct — `https://otlp.<DD_SITE>` (`datadoghq.com`
+  by default) unless `endpoint` is set — when `api_key_env` / `api_key_file` is
+  configured; an explicit endpoint that is not loopback is direct intake too. Direct
+  intake requires the key (`DD_API_KEY` by default) and sends it as `dd-api-key`;
+  the local Agent gets no key.
+- **`grafana`**: the tenant is `tenant_id`, else `GRAFANA_INSTANCE_ID`. With an API
+  key configured (`api_key_env` / `api_key_file`; no default variable) the request
+  carries `Authorization: Basic base64(<tenant>:<key>)` (Grafana Cloud; the tenant is
+  then required); otherwise `X-Scope-OrgID: <tenant>` when a tenant is known.
+- **`honeycomb`**: the key is required (`HONEYCOMB_API_KEY` by default) and sent as
+  `x-honeycomb-team`; `dataset` as `x-honeycomb-dataset`. Each bubble-up dimension
+  the span carries is made a top-level string attribute and copied onto each of the
+  span's events, which Honeycomb stores as rows of their own.
+
 ### CLI Diagnostic Surface
 
 - `ah telemetry status [--json]`: Shows active OTel preset, resolved endpoint, queue
@@ -643,3 +737,31 @@ under the same name with another kind or unit is rejected.
   the full Outbound Secret Shielding + OTLP exporter pipeline, verifying both upstream
   connectivity (`200 OK`) and that the canary secret was replaced with its
   `[REDACTED]` placeholder before serialization.
+
+How `ah telemetry status` reaches the exporters of other processes: every
+exporter's worker writes a status file, `<dir>/<component>-<pid>-<n>.json`
+(`ah_otel::status`), atomically, when it starts, at least once a second, after each
+export cycle and, marked `stopped`, when it shuts down. It holds the component,
+pid, preset, protocol, endpoint (which carries no user-info), queue depth and
+capacity, exported spans and metric points, `ah.otel.exporter.dropped_items` per
+signal and reason, and redactions — never a header. The directory is
+`AH_TELEMETRY_STATUS_DIR`, else `$XDG_STATE_HOME/agent-harbor/telemetry`
+(`~/.local/state/…`) or `%LOCALAPPDATA%\agent-harbor\telemetry`, created
+owner-only. A file not refreshed within its own `stale_after_ms` (three export
+timeouts plus 11 s) belongs to a process that died: it is shown `stale` and left
+out of the totals; a file older than 24 h is removed by the reader. Status files
+were chosen over a query to the daemon because the proxies and recorders are not
+daemon clients and must not become ones for telemetry, and a file costs the hot
+path nothing. `ah telemetry status --json` prints `ah_otel::status::StatusDocument`:
+the `configured` exporter of this process (preset, protocol, resolved endpoint,
+source `inherited` / `configuration`, and the error that stops it, such as a missing
+credential variable), `processes` (each status file plus `active` / `stale`), and
+`totals` over the active ones.
+
+`ah telemetry test-export` starts a dedicated exporter (component `ah-cli`) for the
+effective table, forced enabled; generates a fresh canary in GitHub-token form;
+shields the trace with a scanner that knows the canary as a session secret
+(replacement `[REDACTED]`); exports the prompt event for this trace only, so the
+replacement is visible at the collector; records the token and cost metrics inside
+the LLM span; flushes; and succeeds when the shield replaced the canary and the
+collector accepted all three spans with nothing dropped.

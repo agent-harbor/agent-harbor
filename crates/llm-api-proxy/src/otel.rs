@@ -47,7 +47,7 @@ pub const MAX_PROMPT_CONTENT_BYTES: usize = crate::secret_shielding::DEFAULT_CON
 
 /// The environment variable carrying the `[telemetry.otel]` table, as JSON,
 /// into a proxy process (spec § "Turnkey Vendor Presets & Configuration").
-pub const TELEMETRY_OTEL_ENV: &str = "AH_TELEMETRY_OTEL";
+pub const TELEMETRY_OTEL_ENV: &str = ah_otel::TELEMETRY_OTEL_ENV;
 
 /// Why [`ProxyTelemetry::install_from_env`] installed no exporter although
 /// [`TELEMETRY_OTEL_ENV`] was set.
@@ -150,7 +150,11 @@ impl ProxyTelemetry {
         if !config.enabled {
             return Ok(None);
         }
-        let settings = ah_otel::ExporterSettings::from_config(config, &env)?;
+        // Status goes where the launcher's `ah telemetry status` reads it
+        // (`AH_TELEMETRY_STATUS_DIR`, else the per-user default).
+        let status = ah_otel::status::default_status_dir(|name| env(name).map(Into::into))
+            .map(|dir| ah_otel::StatusTarget::new(dir, ah_otel::launch::component::PROXY));
+        let settings = ah_otel::ExporterSettings::from_config(config, &env)?.with_status(status);
         let session_context = match TraceContext::from_env_lookup(&env) {
             Some(Ok(context)) => Some(context),
             Some(Err(error)) => {

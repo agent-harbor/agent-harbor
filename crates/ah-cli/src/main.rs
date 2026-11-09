@@ -600,6 +600,12 @@ async fn run() -> Result<()> {
     let _logging_guard =
         logging_args.init_with_default_level("agent-harbor", should_log_to_file, default_level)?;
 
+    // OpenTelemetry export (M4): hand this process's `[telemetry.otel]` table
+    // to every process it launches (`AH_TELEMETRY_OTEL`), unless a launcher
+    // already handed it one. After the logger, so a refused table is
+    // reported; before any agent, proxy or recorder is launched.
+    ah_cli::telemetry::export_launch_env(&config_result.resolved_json);
+
     // Reap what a crashed Agent Harbor left running, before this command does
     // anything of its own (`specs/Agent-Anti-Halting.md` § "Cleanup Safety
     // Guarantees" item 3). Bounded, because every `ah` invocation runs it: in
@@ -890,12 +896,28 @@ async fn run() -> Result<()> {
                 // since execute_with_passthrough_api doesn't use them. This avoids blocking
                 // operations like VcsRepo::new() and DatabaseManager::new() that can fail
                 // or hang when the recorder is spawned in non-standard environments.
-                if args.passthrough && args.headless {
-                    return ah_tui::record::execute_with_passthrough_api(args).await;
+                // OpenTelemetry M4: the recording's exporter, from the
+                // `[telemetry.otel]` table (inherited from the launcher, or
+                // this process's own) and the session attributes the launcher
+                // handed over; flushed when the recording ends.
+                let otel_export = ah_cli::telemetry::recorder_otel_setup();
+                if let Some(export) = &otel_export {
+                    args.otel = Some(export.setup.clone());
                 }
-                let deps =
-                    get_record_tui_dependencies(&cli, &config_result.config, args.headless).await?;
-                ah_tui::record::execute(deps, args).await
+                let result = if args.passthrough && args.headless {
+                    ah_tui::record::execute_with_passthrough_api(args).await
+                } else {
+                    match get_record_tui_dependencies(&cli, &config_result.config, args.headless)
+                        .await
+                    {
+                        Ok(deps) => ah_tui::record::execute(deps, args).await,
+                        Err(error) => Err(error),
+                    }
+                };
+                if let Some(export) = &otel_export {
+                    export.finish().await;
+                }
+                result
             }
             AgentCommands::Replay(args) => ah_tui::replay::execute(args.clone()).await,
             AgentCommands::BranchPoints(args) => {
@@ -1087,6 +1109,7 @@ async fn run() -> Result<()> {
         Some(Commands::Editor(args)) => args.run().await,
         Some(Commands::EditorMux(args)) => args.run().await,
         Some(Commands::Gc(args)) => args.run().await,
+        Some(Commands::Telemetry(args)) => args.run(&config_result.resolved_json, cli.json).await,
         Some(Commands::Lint(ref args)) => {
             let repo_root =
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
