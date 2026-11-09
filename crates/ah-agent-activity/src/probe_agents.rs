@@ -19,11 +19,13 @@ use std::time::Duration;
 
 use crate::declaration::LiveUpgradeDeclaration;
 use crate::probe::{ProbeCheck, ProbeUnavailable};
+use crate::probe_mock::RequestLog;
 use crate::probe_screen::{LabSession, QuitSteps};
 
-/// The one-turn scenario every agent runs: its first answer is the reply the
-/// checks look for on the screen.
+/// The scenario every agent runs: its first answer is the reply the checks look
+/// for on the screen, and the turn typed after the resume gets the second.
 pub const LAB_REPLY: &str = "Lab reply.";
+pub const LAB_REPLY_TWO: &str = "Lab reply two.";
 
 /// How long the slowest agent's first draw takes (opencode, about 15 s) with
 /// room for a loaded host.
@@ -198,7 +200,7 @@ pub fn prepare_agent_lab(
     write(
         scenario_file.clone(),
         format!(
-            "name: probe_{agent}\ntimeline:\n  - llmResponse:\n      - assistant:\n          - [300, '{LAB_REPLY}']\n",
+            "name: probe_{agent}\ntimeline:\n  - llmResponse:\n      - assistant:\n          - [300, '{LAB_REPLY}']\n  - llmResponse:\n      - assistant:\n          - [300, '{LAB_REPLY_TWO}']\n",
             agent = mock_agent_type
         ),
     )?;
@@ -221,6 +223,7 @@ pub fn prepare_agent_lab(
             prompt_frame: declaration.prompt_frame,
             quit,
             reply: LAB_REPLY.to_string(),
+            request_log: Some(RequestLog::new(root.join("requests.log"))),
             ready_timeout: READY_TIMEOUT,
         },
         mock_agent_type,

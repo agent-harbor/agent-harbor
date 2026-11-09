@@ -54,6 +54,7 @@ fn check(name: &str, agent: &str) {
             turn_ends_at_idle: true,
             quit_exits: true,
             resume_shows_reply: true,
+            resume_history_sent: Some(true),
         },
         "{agent} {version}"
     );

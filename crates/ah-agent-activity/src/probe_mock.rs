@@ -8,7 +8,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,9 @@ pub struct ScenarioMock {
 impl ScenarioMock {
     /// Starts `binary` (`llm-api-proxy`) on `port`, playing `scenario_file` for
     /// `agent_type` at `agent_version` (the mock keys its capability tables on
-    /// the version), and returns once it answers `/health`.
+    /// the version), and returns once it answers `/health`. With
+    /// `request_log`, every request's body is logged there, one JSON object
+    /// per line, for [`RequestLog`].
     pub fn start(
         binary: &Path,
         port: u16,
@@ -33,18 +35,22 @@ impl ScenarioMock {
         agent_type: &str,
         agent_version: &str,
         log: &Path,
+        request_log: Option<&Path>,
     ) -> io::Result<Self> {
         let log = std::fs::File::create(log)?;
-        let mut child = Command::new(binary)
+        let mut command = Command::new(binary);
+        command
             .arg("test-server")
             .args(["--port", &port.to_string()])
             .arg("--scenario-file")
             .arg(scenario_file)
-            .args(["--agent-type", agent_type, "--agent-version", agent_version])
-            .stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log)
-            .spawn()?;
+            .args(["--agent-type", agent_type, "--agent-version", agent_version]);
+        if let Some(request_log) = request_log {
+            command.arg("--request-log").arg(request_log);
+            command.args(["--log-body", "--minimize-logs"]);
+        }
+        let mut child =
+            command.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log).spawn()?;
         let deadline = Instant::now() + START_TIMEOUT;
         loop {
             // A mock that already exited will never answer, and a server that
@@ -103,4 +109,54 @@ fn healthy(port: u16) -> bool {
     let mut head = [0u8; 32];
     let read = stream.read(&mut head).unwrap_or(0);
     String::from_utf8_lossy(&head[..read]).contains(" 200")
+}
+
+/// The mock's request log (`--request-log <file> --log-body --minimize-logs`):
+/// one JSON object per line, a `request` with the agent's `body`. It is how the
+/// probe sees what a resumed agent sent the model.
+#[derive(Clone, Debug)]
+pub struct RequestLog {
+    path: PathBuf,
+}
+
+impl RequestLog {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The log's length now, which later reads can start from. A log the mock
+    /// has not written yet is empty.
+    pub fn mark(&self) -> u64 {
+        std::fs::metadata(&self.path).map_or(0, |metadata| metadata.len())
+    }
+
+    /// Whether one request logged after `mark` has every one of `needles` in
+    /// its body.
+    pub fn mentions_since(&self, mark: u64, needles: &[&str]) -> io::Result<bool> {
+        let mut file = match std::fs::File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(mark))?;
+        let mut tail = Vec::new();
+        file.read_to_end(&mut tail)?;
+        Ok(log_bodies_mention(&String::from_utf8_lossy(&tail), needles))
+    }
+}
+
+/// Whether one `request` line of `log` has every one of `needles` in its `body`.
+/// A line that is not complete JSON (the mock is still writing it) or not a
+/// request is skipped. The needles are plain text with no character JSON
+/// escapes, which is what the probe's prompts are.
+pub fn log_bodies_mention(log: &str, needles: &[&str]) -> bool {
+    log.lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|entry| entry.get("type").and_then(|kind| kind.as_str()) == Some("request"))
+        .filter_map(|entry| entry.get("body").map(ToString::to_string))
+        .any(|body| needles.iter().all(|needle| body.contains(needle)))
 }

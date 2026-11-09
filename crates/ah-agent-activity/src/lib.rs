@@ -89,7 +89,7 @@ pub use probe_exec::{
     VersionError, run_version,
 };
 #[cfg(unix)]
-pub use probe_mock::{ScenarioMock, free_port};
+pub use probe_mock::{RequestLog, ScenarioMock, free_port, log_bodies_mention};
 #[cfg(unix)]
 pub use probe_screen::{LabSession, QuitSteps, ScreenObservation, run_screen_checks};
 #[cfg(unix)]
