@@ -492,14 +492,29 @@
         (=ask_user_question=). Startup dialogs: Claude Code's trust folder and
         custom API key (unnumbered =❯ No …= rows, indented, so not prompts),
         agy's workspace trust.
-      - [ ] Not captured: codex's =request_user_input= (the mock drops the
-        question unless codex is in plan mode with a live tool list: the
-        scripted =enterPlanMode= did not reach it), opencode's =question=
-        panel (it resolved at once), agy's edit approval and question tool (the
-        mock's =write_to_file= call was rejected), codex's and grok's trust
-        and every update prompt. The recorder's question recognizer is not
-        shown to see any of the captured dialogs; the screen rules hold
-        without it.
+      - [ ] Not captured (retried by lu-m5d 2026-11-09, still not producible
+        on this lab; the recorder's question recognizer is still not shown to
+        see any of them, and the screen rules hold without it):
+        - codex's =request_user_input=: the mock drops the question unless codex
+          is in plan mode with a live tool list; the scripted =enterPlanMode=
+          does not reach it (unchanged from lu-m5c).
+        - opencode's =question= panel: with the mock at =--agent-version 1.2.27=
+          (the version whose question capability is recorded), the question as
+          the model's first answer and =OPENCODE_ENABLE_QUESTION_TOOL=1=, opencode
+          1.19.4 answers =Lab reply.= with no panel: the mock skips the step. Why
+          is not found: the =third-party/opencode= clone is from 2025 and shows
+          nothing of 1.19.4's gating. Lab modes added: =LAB_QUESTION_FIRST=1=,
+          =LAB_EXTRA_ENV=.
+        - agy's edit approval: a =write_to_file= with the required arguments
+          (=TargetFile=, =CodeContent=, =Description=, =EmptyFile=, =Overwrite=,
+          =toolSummary=, =toolAction=) is applied with no approval, in and
+          outside the trusted workspace; agy rewrites its =settings.json= on
+          start, so the lab's =toolPermission= is not honoured. agy's question
+          tool was not found.
+        - codex's and grok's trust dialogs and every update prompt: the update
+          prompts need the agent's own version check against the network, which
+          the lab blocks by design (opencode's =/update to install= hint is on
+          its home screen, in the idle fixtures).
       - [X] Review findings of lu-m5c (2026-11-09), closed by lu-m5d:
         a multi-line draft no longer blocks the checkpoint where the composer
         has an edge (Claude Code and agy between rules, grok's box, opencode's
@@ -675,6 +690,39 @@
       before any cargo run; =just test-rust-package= builds every helper
       binary first (tens of minutes on a fresh workspace), so use
       =test-rust-package-focused= while iterating.
+
+*** Update (2026-11-09, fleet session lu-m5d, launched by agent-upgrades)
+    - Landed on =agents=: 613363fc29c and f1600a9a44f (the probe's screen-only
+      checks on a private tmux, review fixes; five real agents pass), 97788b7718b
+      and 9c99eec77da (the composer follows its own edge, so a multi-line draft
+      does not block; opencode's window; Claude Code declared =Ruled=;
+      =read_screen_draft= finds an empty composer and reads a multi-row draft as
+      unreadable instead of truncating it; review fixes). Merge 2af3a7b2cea.
+      Each part had a separate adversarial review; the confirmed findings are
+      fixed with a test, each reverted and seen to fail.
+    - Spec amendment (Live-Upgrades.md § Safe checkpoint, "Capture"): a draft of
+      more than one row counts as not readable, and a draft of any height does not
+      block the checkpoint where the composer has an edge; codex stated as the
+      exception.
+    - Open, needs a product decision: codex's draft (see the "Negative screens"
+      item): restore the first row only (today), report every non-empty codex
+      draft as unreadable, or read codex's own draft store.
+    - Not done: the hook, relay and mock checks of the ScenarioDriver and its
+      =ScenarioDriver= impl. Scope found: =turn_end_report= can reuse the
+      installers of =ah-agents= (=notification_capability/tui.rs=,
+      =install_turn_hooks=: Grok, AntiGravity and the opencode plugin; Claude's
+      Stop hook in =claude.rs=; codex's =notify=) pointed at a script that writes
+      a marker, which needs =ah-agents= (or the hook JSON copied) on the
+      driver's side; the mock check can send a second turn after the resume and
+      read =--request-log= with =--log-body= for the first turn's text;
+      =tool_is_relay_child= needs the command relay under the supervisor, which
+      the lab does not run. A host that cannot exercise a declared check reports
+      =probe unavailable= for it.
+    - Lab notes: tmux's =send-keys C-q= does not reach grok (use =/exit=); every
+      agent prints its resume command when it quits (Claude =--resume=, codex
+      =resume=, grok =--resume=, opencode =-s=, agy =--conversation=), which the
+      driver reads; agy needs =C-c= twice; the mock's =LAB_REPLY_MS= delay does
+      not hold a turn open (a =tail -f /dev/null= tool call does).
 
 *** Hand-off (written 2026-11-08 by lu-cursor-m4, at its context limit)
     - Landed: 9997bd9096 (on =agents= through 7995b2aaed). The process-tree
