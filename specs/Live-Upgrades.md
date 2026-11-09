@@ -1397,6 +1397,15 @@ from, to }`. From this frame on, viewers draw the placeholder
    interrupted turn by itself, has started that turn), the runner restores
    the draft, if any (§ Safe checkpoint), and only then writes
    `session.upgrade.completed { from, to }` and sends `RunnerReplaced`.
+   `RunnerReplaced` reaches the old runner **through the new runner's
+   generation manifest** (`runners/{session_id}.{generation}.json`): the new
+   runner moves its manifest's `state` from `running` to `resumed`, and the
+   old runner, which watches for that file while it waits (step 5), exits on
+   seeing it. No new socket or wire frame carries it, because the old runner
+   has released the session socket and holds nothing else the new one could
+   reach. _Amendment (LU-M6 slice 3, approved by the manager agent-upgrades on
+   2026-11-10, under the operator's delegation):
+   the spec named the message but not its channel._
    The resume summary is delivered as § The resume summary says.
    Viewers drop the placeholder, take the screen snapshot and flush the
    keystrokes they buffered.
