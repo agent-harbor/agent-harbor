@@ -40,13 +40,13 @@ jobs:
     steps:
       - name: Generate token for internal submodules
         id: submodule-token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: agent-harbor
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
@@ -69,7 +69,7 @@ jobs:
 
       - name: Upload X11 test recordings
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: x11-test-recordings
           path: target/test-recordings/
@@ -86,13 +86,13 @@ jobs:
     steps:
       - name: Generate token for internal submodules
         id: submodule-token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: agent-harbor
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
@@ -115,7 +115,7 @@ jobs:
 
       - name: Upload Wayland test recordings
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: wayland-test-recordings
           path: target/test-recordings/
@@ -132,13 +132,13 @@ jobs:
     steps:
       - name: Generate token for internal submodules
         id: submodule-token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: agent-harbor
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}

@@ -72,14 +72,14 @@ jobs:
     runs-on: [self-hosted, linux, incus]
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
 
       # Cache the Incus image cache so the NixOS base images don't
       # get re-downloaded every run.
       - name: Cache Incus images
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: /var/lib/incus/images
           key: sc15-incus-images-${{ hashFiles('tests/sc15-incus/nixos-configs/**.nix') }}
@@ -89,7 +89,7 @@ jobs:
       # Cache the Rust target dir to keep build under 5 min on
       # warm runs.
       - name: Cache target/
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: target
           key: sc15-target-${{ hashFiles('**/Cargo.lock') }}
@@ -130,7 +130,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sc15-logs-${{ github.run_id }}
           path: sc15-logs/

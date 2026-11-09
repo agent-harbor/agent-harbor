@@ -67,7 +67,7 @@ jobs:
           permission-contents: read
 
       - name: Checkout code with internal submodules
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
@@ -120,7 +120,7 @@ jobs:
       # setup can leave a loader path for Bash steps, so keep host Node clean.
       - name: Upload failed Nix flake-output contract log
         if: ${{ failure() && steps.flake_output_contract.conclusion == 'failure' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         env:
           LD_LIBRARY_PATH: ''
         with:
@@ -148,7 +148,7 @@ jobs:
       # so clear it for the host Node artifact action.
       - name: Upload failed Cargo registry contract log
         if: ${{ failure() && steps.cargo_registry_contract.conclusion == 'failure' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         env:
           LD_LIBRARY_PATH: ''
         with:
@@ -311,7 +311,7 @@ jobs:
           permission-contents: read
 
       - name: Checkout code with internal submodules
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           clean: true
           submodules: recursive
@@ -399,7 +399,7 @@ jobs:
 
       - name: Upload skipped tests report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: skipped-tests-${{ matrix.name }}-${{ matrix.shard }}
           path: .ci-skipped-tests/
@@ -454,7 +454,7 @@ jobs:
           permission-contents: read
 
       - name: Checkout code with internal submodules
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
@@ -578,7 +578,7 @@ jobs:
             target: test-workflow-sdk
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
@@ -634,10 +634,10 @@ jobs:
       pull-requests: write
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Download all skipped test artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: skipped-tests-*
           path: .ci-skipped-tests
@@ -649,7 +649,7 @@ jobs:
 
       - name: Post skipped tests comment
         if: steps.report.outputs.has_skipped == 'true'
-        uses: marocchino/sticky-pull-request-comment@v2.9.4
+        uses: marocchino/sticky-pull-request-comment@v3.0.5
         with:
           header: 'skipped-tests-report'
           number: ${{ github.event.pull_request.number }}
@@ -657,7 +657,7 @@ jobs:
 
       - name: Remove skipped tests comment if none skipped
         if: steps.report.outputs.has_skipped == 'false'
-        uses: marocchino/sticky-pull-request-comment@v2.9.4
+        uses: marocchino/sticky-pull-request-comment@v3.0.5
         with:
           header: 'skipped-tests-report'
           number: ${{ github.event.pull_request.number }}
@@ -670,7 +670,7 @@ jobs:
     if: ${{ false }} # temporarily disabled
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
@@ -742,7 +742,7 @@ jobs:
       # Full history for the commitlint range below. Otherwise this is
       # `*private-submodules-checkout`.
       - name: Checkout code with internal submodules
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           submodules: recursive
@@ -773,7 +773,7 @@ jobs:
       - *private-submodules-token
       - &private-submodules-checkout
         name: Checkout code with internal submodules
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
@@ -854,7 +854,7 @@ jobs:
 
       - name: Upload editor benchmark artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: editor-support-benchmarks
           path: |
@@ -1067,7 +1067,7 @@ jobs:
           Get-ChildItem dist
 
       - name: Upload Windows Electron artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: electron-windows-x64
           path: dist/*
@@ -1240,7 +1240,7 @@ jobs:
         run: dev-exec node ./node_modules/playwright/cli.js install chromium firefox
 
       - name: Cache Cargo build artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~\.cargo\registry\index
@@ -1290,7 +1290,7 @@ jobs:
 
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-results-windows-x64-${{ matrix.shard }}
           path: |
@@ -1346,7 +1346,7 @@ jobs:
         run: just bundle-apk-all
 
       - name: Upload packages as artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: linux-packages
           path: |
@@ -1373,10 +1373,10 @@ jobs:
           - debian:11
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Download packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-packages
           # upload-artifact strips the dist/ prefix, so download to dist/
@@ -1420,10 +1420,10 @@ jobs:
           - almalinux:9
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Download packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-packages
           # upload-artifact strips the dist/ prefix, so download to dist/
@@ -1457,10 +1457,10 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Download packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-packages
           path: dist
@@ -1493,10 +1493,10 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Download packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-packages
           path: dist
@@ -1543,10 +1543,10 @@ jobs:
             port: 8084
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Download packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-packages
           path: dist

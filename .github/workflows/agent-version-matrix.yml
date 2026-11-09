@@ -66,7 +66,7 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
@@ -114,7 +114,7 @@ jobs:
           permission-contents: read
 
       - name: Checkout code with internal submodules
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
@@ -160,7 +160,7 @@ jobs:
 
       - name: Upload skipped tests report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: skipped-tests-agent-version-matrix
           path: .ci-skipped-tests/
