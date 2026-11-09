@@ -2471,21 +2471,45 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
     // The agent draws on the terminal this process shares with it: while it
     // runs, nothing of this process's goes to stderr (its log is a file; the
     // refused-tunnel summary below waits for the agent's exit as before).
-    // The relay does not pass stops on to the agent (issues
-    // 2026-11-08-the-linux-device-relay-does-not-pass-stop-signals-on-to-the-agent
-    // and, on macOS,
-    // 2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent):
-    // one ends it at once, so it always exits because of the stop, after
-    // the notices kept from the terminal are written to the log file.
     let stderr_reservation = inherit_child_stdio.then(ah_logging::reserve_stderr);
-    #[cfg(unix)]
-    let kept_notices_on_stop = crate::terminal_reservation::KeptNoticesOnStop::while_reserved(
-        stderr_reservation.is_some(),
-    );
-    let status = child.status().await;
-    #[cfg(unix)]
-    drop(kept_notices_on_stop);
-    drop(stderr_reservation);
+    // The relay's caller waits for it in the agent's place, as for the local
+    // launch, so a stop addressed to the relay must reach the agent, and the
+    // agent must not outlive it. On Linux the agent runs as this process's
+    // stand-in (`ah_proc_contain::forward_signals`): `SIGHUP`, `SIGINT` and
+    // `SIGTERM` are passed on, the agent dies with this process, the exit
+    // code is the agent's, and the reservation ends into the log file only
+    // when this process exits because of a stop
+    // (`terminal_reservation::run_agent_as_stand_in`). It blocks on a thread
+    // of its own that lives until the agent exits: the parent-death signal
+    // belongs to the thread that forked the agent. The clean-up below then
+    // runs after a stop too.
+    #[cfg(target_os = "linux")]
+    let exit_code: std::io::Result<i32> = {
+        let mut agent = child.into_std();
+        match tokio::task::spawn_blocking(move || {
+            crate::terminal_reservation::run_agent_as_stand_in(&mut agent, stderr_reservation)
+        })
+        .await
+        {
+            Ok(exit_code) => exit_code,
+            Err(join_error) => Err(std::io::Error::other(join_error)),
+        }
+    };
+    // Elsewhere a stop is not passed on and ends this process at once (issue
+    // 2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent),
+    // after the notices kept from the terminal are written to the log file.
+    #[cfg(not(target_os = "linux"))]
+    let exit_code: std::io::Result<i32> = {
+        #[cfg(unix)]
+        let kept_notices_on_stop = crate::terminal_reservation::KeptNoticesOnStop::while_reserved(
+            stderr_reservation.is_some(),
+        );
+        let status = child.status().await;
+        #[cfg(unix)]
+        drop(kept_notices_on_stop);
+        drop(stderr_reservation);
+        status.map(|status| status.code().unwrap_or(128))
+    };
     // The agent is gone: its shim goes with it, which closes its link, and
     // the proxy detaches the session's channel.
     if let Some(shim_task) = shim_task {
@@ -2509,7 +2533,7 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
             eprintln!("{line}");
         }
     }
-    Ok(status?.code().unwrap_or(128))
+    Ok(exit_code?)
 }
 
 #[cfg(test)]

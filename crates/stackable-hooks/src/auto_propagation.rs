@@ -188,6 +188,13 @@ unsafe fn registry_contains(
 ///
 /// Must be called during library initialization.
 unsafe fn register_propagation_node() {
+    // An inactive copy of a library (macOS: one of several copies, not the
+    // one whose hooks run) propagates nothing: the active copy does, and the
+    // copies would otherwise each add their own file to every child.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if !crate::dyld_insert_libraries::this_copy_is_active() {
+        return;
+    }
     // Get our library path using dladdr on a symbol from this library
     let mut dl_info: MaybeUninit<libc::Dl_info> = MaybeUninit::uninit();
     let node_ptr = core::ptr::addr_of_mut!(__STACKABLE_PROPAGATION_NODE);

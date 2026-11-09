@@ -210,6 +210,42 @@ fn relay_command(
     probe_args: &[String],
     relay_args: &[std::ffi::OsString],
 ) -> RelayCommand {
+    let report_path = work.join("agent-home").join("probe-report.json");
+    relay_command_for_agent(
+        work,
+        proxy,
+        port,
+        ca_path,
+        capture_session_id,
+        token,
+        relay_args,
+        |fifo| {
+            let mut agent: Vec<std::ffi::OsString> = vec![
+                env!("CARGO_BIN_EXE_remote-proxy-probe-agent").into(),
+                "--report".into(),
+                report_path.clone().into(),
+                "--check-path".into(),
+                fifo.into(),
+            ];
+            agent.extend(probe_args.iter().map(Into::into));
+            agent
+        },
+    )
+}
+
+/// [`relay_command`] with the agent's argv built by `agent` from the
+/// credential FIFO's path, in place of the probe agent.
+#[allow(clippy::too_many_arguments)]
+fn relay_command_for_agent(
+    work: &Path,
+    proxy: &ProxyProcess,
+    port: u16,
+    ca_path: &Path,
+    capture_session_id: &str,
+    token: &str,
+    relay_args: &[std::ffi::OsString],
+    agent: impl FnOnce(&Path) -> Vec<std::ffi::OsString>,
+) -> RelayCommand {
     let home = work.join("agent-home");
     let cwd = work.join("agent-cwd");
     let out_dir = work.join("relay-out");
@@ -234,12 +270,7 @@ fn relay_command(
         .args(["--inject-node-extra-ca", "--inject-curl-ca"])
         .args(relay_args)
         .arg("--")
-        .arg(env!("CARGO_BIN_EXE_remote-proxy-probe-agent"))
-        .arg("--report")
-        .arg(&report_path)
-        .arg("--check-path")
-        .arg(&fifo)
-        .args(probe_args)
+        .args(agent(&fifo))
         .current_dir(&cwd)
         .env("HOME", &home)
         // What `ah` leaves the agent: the placeholder, never a real key.
@@ -1520,4 +1551,121 @@ async fn device_relay_opens_one_new_session_for_tunnels_refused_together() {
         )),
         "B is declared as a proxy capture source",
     );
+}
+
+/// On Linux a stop sent to the device relay reaches the agent, as it does for
+/// the local launch: a launch that shares the agent's terminal
+/// (`--inherit-child-stdio`) must look to its caller like the uncaptured
+/// launch, in which the agent replaces the launcher, so a session stop ends
+/// the agent (`specs/LLM-Request-Capture.md` § "When capture runs").
+///
+/// The agent is a shell that traps `SIGTERM`, notes it in a file and exits 0.
+/// The test sends `SIGTERM` to the relay's PID only. The relay must pass it
+/// on, wait for the agent, and exit with the agent's code; and the agent must
+/// not outlive it.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_relay_passes_a_stop_on_to_the_agent_and_exits_with_its_code() {
+    let mut log =
+        TestLog::new("device_relay_passes_a_stop_on_to_the_agent_and_exits_with_its_code");
+    let work = tempfile::tempdir().expect("tempdir");
+    let provider = ProviderSim::start(work.path()).await;
+    let (_setup, proxy, ca_path, session) =
+        proxy_with_session(work.path(), &provider, &mut log).await;
+
+    let ready = work.path().join("agent.pid");
+    let stopped = work.path().join("agent-got-sigterm");
+    let script = format!(
+        "trap 'touch {stopped}; exit 0' TERM; echo $$ > {ready}.tmp; mv {ready}.tmp {ready}; \
+         while :; do sleep 0.05; done",
+        stopped = stopped.display(),
+        ready = ready.display(),
+    );
+    let RelayCommand { mut command, .. } = relay_command_for_agent(
+        work.path(),
+        &proxy,
+        proxy.addr().port(),
+        &ca_path,
+        &session,
+        VALID_TOKEN,
+        &["--inherit-child-stdio".into()],
+        |_| vec!["sh".into(), "-c".into(), script.into()],
+    );
+    // The relay that shares the agent's terminal logs to a file: keep it in
+    // the test's directory, not the user's standard log. Its stdio, which the
+    // agent shares, goes to files rather than pipes: an agent left behind
+    // would hold a pipe open, and reading it to the end would never return.
+    let stdout_path = work.path().join("relay.stdout");
+    let stderr_path = work.path().join("relay.stderr");
+    command
+        .env(ah_logging::AH_LOG_FILE_ENV, work.path().join("relay.log"))
+        .stdout(std::fs::File::create(&stdout_path).expect("stdout file"))
+        .stderr(std::fs::File::create(&stderr_path).expect("stderr file"));
+    let mut relay = command.spawn().expect("start the relay");
+    let relay_pid = relay.id() as libc::pid_t;
+
+    // The agent is running and has its trap set.
+    let deadline = std::time::Instant::now() + RELAY_DEADLINE;
+    let agent_pid: libc::pid_t = loop {
+        if let Some(pid) =
+            std::fs::read_to_string(&ready).ok().and_then(|text| text.trim().parse().ok())
+        {
+            break pid;
+        }
+        if std::time::Instant::now() > deadline {
+            // Nothing is left running: an agent started meanwhile dies with
+            // the relay (its parent-death signal).
+            let _ = relay.kill();
+            let _ = relay.wait();
+            log.fail("the agent never started");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    log.line(format!("relay {relay_pid}, agent {agent_pid}"));
+
+    // SAFETY: a plain signal to the relay this test started.
+    unsafe { libc::kill(relay_pid, libc::SIGTERM) };
+    // Polled rather than waited for on a blocking thread, so a relay that
+    // never exits fails the test at the deadline instead of holding the
+    // runtime's shutdown.
+    let status = loop {
+        if let Some(status) = relay.try_wait().expect("poll the relay") {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            // SAFETY: the agent and the relay this test started, by PID.
+            unsafe {
+                libc::kill(agent_pid, libc::SIGKILL);
+                libc::kill(relay_pid, libc::SIGKILL);
+            }
+            let _ = relay.wait();
+            log.fail("the relay did not exit after SIGTERM");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    log.line(format!(
+        "relay exited {status}; stdout:\n{}\nstderr:\n{}",
+        std::fs::read_to_string(&stdout_path).unwrap_or_default(),
+        std::fs::read_to_string(&stderr_path).unwrap_or_default(),
+    ));
+
+    // Whatever the outcome, no agent is left behind by this test.
+    // SAFETY: `kill(pid, 0)` only probes; the PID is the agent's own report.
+    let agent_alive = unsafe { libc::kill(agent_pid, 0) } == 0
+        && std::fs::read_to_string(format!("/proc/{agent_pid}/stat"))
+            .is_ok_and(|stat| !stat.contains(") Z "));
+    if agent_alive {
+        // SAFETY: the agent this test started, by the PID it reported.
+        unsafe { libc::kill(agent_pid, libc::SIGKILL) };
+    }
+
+    log.check(
+        stopped.exists(),
+        "the agent received the SIGTERM sent to the relay",
+    );
+    log.check(
+        status.code() == Some(0),
+        format!("the relay waited for the agent and exited with its code 0: {status}"),
+    );
+    log.check(!agent_alive, "the agent did not outlive the relay");
 }

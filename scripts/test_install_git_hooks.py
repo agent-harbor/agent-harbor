@@ -3148,6 +3148,80 @@ class SubmoduleRecurseConfigTests(HookFixture):
         result = self.run_ok(["scripts/install-git-hooks.sh"])
         self.assert_neither_key_is_set(result)
 
+    # The notice about the pair ac352e2c0e's installer wrote. A checkout whose
+    # dev shell ran that installer still has `submodule.recurse=true` with
+    # `push.recurseSubmodules=no` in its local configuration, and with it the
+    # `git reset --hard` cost the opt-in documents. The installer cannot tell
+    # that pair from a deliberate opt-in, so it only names the removal command
+    # and never changes the configuration. Anything other than exactly that
+    # pair in the local configuration is not what the old installer wrote, and
+    # gets no notice. Nor does the pair with the marker the documented opt-in
+    # writes (`ah.submoduleRecurseOptIn=true`): that is a deliberate opt-in,
+    # which must not be told about on every dev-shell entry.
+    NOTICE = "git config --unset submodule.recurse"
+
+    def notices(self, result: subprocess.CompletedProcess[str]) -> list[str]:
+        return [line for line in result.stderr.splitlines() if self.NOTICE in line]
+
+    def test_the_old_installers_pair_gets_one_notice_and_is_kept(self) -> None:
+        self.run_ok(["git", "config", "--local", "submodule.recurse", "true"])
+        self.run_ok(["git", "config", "--local", "push.recurseSubmodules", "no"])
+        result = self.assert_install_leaves_config_unchanged()
+        notices = self.notices(result)
+        self.assertEqual(len(notices), 1, f"expected one notice; {self.log.hint()}")
+        self.assertTrue(notices[0].startswith("install-git-hooks: "), notices[0])
+        self.assertIn("left over", notices[0])
+        self.assertNotIn(self.NOTICE, result.stdout, self.log.hint())
+        self.assertEqual(self.config("--local"), "true", self.log.hint())
+        self.assertEqual(self.config("--local", key="push.recurseSubmodules"), "no", self.log.hint())
+
+    def test_the_pair_with_the_opt_in_marker_gets_no_notice_and_is_kept(self) -> None:
+        self.run_ok(["git", "config", "--local", "submodule.recurse", "true"])
+        self.run_ok(["git", "config", "--local", "push.recurseSubmodules", "no"])
+        self.run_ok(["git", "config", "--local", "ah.submoduleRecurseOptIn", "true"])
+        result = self.assert_install_leaves_config_unchanged()
+        self.assertEqual(self.notices(result), [], self.log.hint())
+        self.assertEqual(self.config("--local"), "true", self.log.hint())
+        self.assertEqual(self.config("--local", key="push.recurseSubmodules"), "no", self.log.hint())
+        self.assertEqual(self.config("--local", key="ah.submoduleRecurseOptIn"), "true", self.log.hint())
+
+    def test_submodule_recurse_alone_gets_no_notice(self) -> None:
+        self.run_ok(["git", "config", "--local", "submodule.recurse", "true"])
+        result = self.assert_install_leaves_config_unchanged()
+        self.assertEqual(self.notices(result), [], self.log.hint())
+
+    def test_push_recurse_submodules_no_alone_gets_no_notice(self) -> None:
+        # What is left once the notice's command has been run.
+        self.run_ok(["git", "config", "--local", "push.recurseSubmodules", "no"])
+        result = self.assert_install_leaves_config_unchanged()
+        self.assertEqual(self.notices(result), [], self.log.hint())
+
+    def test_no_configuration_gets_no_notice(self) -> None:
+        result = self.assert_install_leaves_config_unchanged()
+        self.assertEqual(self.notices(result), [], self.log.hint())
+
+    def test_other_values_get_no_notice(self) -> None:
+        self.run_ok(["git", "config", "--local", "submodule.recurse", "true"])
+        self.run_ok(["git", "config", "--local", "push.recurseSubmodules", "check"])
+        result = self.assert_install_leaves_config_unchanged()
+        self.assertEqual(self.notices(result), [], self.log.hint())
+
+    def test_submodule_recurse_false_gets_no_notice(self) -> None:
+        # The other half of "other values": `false` is a choice, not the pair.
+        self.run_ok(["git", "config", "--local", "submodule.recurse", "false"])
+        self.run_ok(["git", "config", "--local", "push.recurseSubmodules", "no"])
+        result = self.assert_install_leaves_config_unchanged()
+        self.assertEqual(self.notices(result), [], self.log.hint())
+
+    def test_a_multi_valued_key_gets_no_notice(self) -> None:
+        # The old installer wrote one value of each key; two values were written
+        # by hand.
+        self.run_ok(["git", "config", "--local", "submodule.recurse", "true"])
+        self.run_ok(["git", "config", "--local", "--add", "submodule.recurse", "true"])
+        self.run_ok(["git", "config", "--local", "push.recurseSubmodules", "no"])
+        result = self.assert_install_leaves_config_unchanged()
+        self.assertEqual(self.notices(result), [], self.log.hint())
+
 
 class NestedCheckoutTests(HookFixture):
     """A submodule with its own hook configuration gets its own hooks.

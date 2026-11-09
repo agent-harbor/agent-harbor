@@ -489,6 +489,13 @@ def stale_submodule_lines(stale: list[StaleSubmodule]) -> list[str]:
         "from HEAD it lints the whole workspace and records no pass"
     )
     lines.append(f"to check out what HEAD pins: git submodule update --init {' '.join(s.path for s in stale)}")
+    # The opt-in that makes rebase and pull do it is documented with its costs
+    # (it also makes `git reset --hard` discard edits inside a submodule), so
+    # the warning points there rather than naming the setting as the fix.
+    lines.append(
+        "to make rebase and pull move submodule checkouts themselves, see \"Opting in to `submodule.recurse`\" in "
+        "docs/contributors/how-to-fix-pre-commit-issues.md"
+    )
     return lines
 
 

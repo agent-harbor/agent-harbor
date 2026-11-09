@@ -23,7 +23,16 @@ printed with the hook output.
 
 The installer does not set `submodule.recurse` or `push.recurseSubmodules`.
 `submodule.recurse=true` is an opt-in, described with its costs under
-"Pre-push: a submodule left at the old pin" below.
+"Opting in to `submodule.recurse`" below.
+
+The hooks need git 2.31 or later. The installer and the pre-push clippy gate
+(`scripts/hooks/clippy-push-gate.py`) find the repository's shared git
+directory with `git rev-parse --path-format=absolute --git-common-dir`, and
+`--path-format` first appeared in git 2.31; the `submodule.recurse` opt-in
+below uses it too. On Linux and macOS the dev shell puts a recent git first on
+PATH, so this matters for a git used outside it (the opt-in commands, typed in
+any terminal) and on native Windows, where the hooks run with Git for Windows.
+Check with `git --version`.
 
 If the dev shell cannot be entered, the hook fails with
 `could not enter the Agent Harbor dev shell` and the status of
@@ -333,9 +342,11 @@ clippy-push-gate: WARNING: the push is not linted against the submodules it pins
 clippy-push-gate: platform is checked out at 0123456789ab, but HEAD pins ba9876543210
 clippy-push-gate: a rebase or pull moves a submodule's pin but not its checkout unless submodule.recurse is set; ...
 clippy-push-gate: to check out what HEAD pins: git submodule update --init platform
+clippy-push-gate: to make rebase and pull move submodule checkouts themselves, see "Opting in to `submodule.recurse`" in docs/contributors/how-to-fix-pre-commit-issues.md
 ```
 
-Run the command it names and push again. The clippy hook's own output names
+Run the command it names and push again. The last line points at the opt-in
+below. The clippy hook's own output names
 the submodule the same way when a push fails. `scripts/test_clippy_push_gate.py`
 (`StalePlatformCheckoutTests`) moves the pin on a local remote, rebases onto it
 and pushes through the real hook.
@@ -353,20 +364,30 @@ does not come up. It is not set for you, because of what else it does:
 - `git push` also pushes the `platform` commits the pin needs, from its
   detached HEAD, unless `push.recurseSubmodules=no` is read after it.
 
-git reads both keys and the later one decides the push, and `git config`
-appends a new key to the last existing section of its name, so two plain `git
-config` commands give the wrong order whenever `.git/config` already has a
-`[push]` section; setting `push.recurseSubmodules=no` first does not keep a
-later local `submodule.recurse` from deciding the push either. These commands,
-run anywhere in the checkout or in one of its linked worktrees, write
-`push.recurseSubmodules` last in every case (in the repository's local
-configuration, which its linked worktrees share). They need git 2.31 or later
+There are two ways to opt in: for this checkout only, or for every
+repository you use.
+
+**This checkout only.** The setting itself is `git config submodule.recurse
+true` (inside a repository, `git config` writes its local configuration, which
+the linked worktrees share; the block below spells it `--local`). Run alone,
+it also makes every push push `platform`, so it needs
+`push.recurseSubmodules=no` read after it. git reads both keys and the later
+one decides the push, and `git config` appends a new key to the last existing
+section of its name, so two plain `git config` commands give the wrong order
+whenever `.git/config` already has a `[push]` section; setting
+`push.recurseSubmodules=no` first does not keep a later local
+`submodule.recurse` from deciding the push either. These commands, run
+anywhere in the checkout or in one of its linked worktrees, write
+`push.recurseSubmodules` last in every case. They need git 2.31 or later
 (`--path-format`), and they hold under `set -e`: `--unset-all` exits 5 when
 the key is not set, which the `|| true` absorbs, and the `printf` must not be
-skipped, or every push pushes `platform`.
+skipped, or every push pushes `platform`. The second line,
+`ah.submoduleRecurseOptIn=true`, changes nothing in git: it marks the opt-in
+as deliberate for the hook installer (see its notice, below).
 
 ```sh
 git config --local submodule.recurse true
+git config --local ah.submoduleRecurseOptIn true
 git config --local --unset-all push.recurseSubmodules || true
 printf '[push]\n\trecurseSubmodules = no\n' >>"$(git rev-parse --path-format=absolute --git-common-dir)/config"
 ```
@@ -375,13 +396,42 @@ printf '[push]\n\trecurseSubmodules = no\n' >>"$(git rev-parse --path-format=abs
 
 Check the order: the last line of
 `git config --get-regexp '^(submodule\.recurse|push\.recursesubmodules)$'`
-must be `push.recursesubmodules no`. To opt out again, unset both:
-`git config --local --unset-all submodule.recurse` and
-`git config --local --unset-all push.recurseSubmodules`.
+must be `push.recursesubmodules no`. To opt out again, unset all three:
+`git config --local --unset-all submodule.recurse`,
+`git config --local --unset-all push.recurseSubmodules` and
+`git config --local --unset-all ah.submoduleRecurseOptIn`.
+
 `StalePlatformCheckoutTests` runs the block above as written with `sh -eu`,
 including in a repository with an earlier `[push]` section and from a linked
 worktree's subdirectory, and checks that a push then does not push
 `platform`.
+
+**Every repository.** `git config --global submodule.recurse true` writes it
+to your global configuration instead. It then applies to every repository you
+use, not only this one: in each of them `git reset --hard` discards
+uncommitted edits inside its submodules, and every push pushes the submodule
+commits its pins need, unless that repository sets
+`push.recurseSubmodules=no` too. git reads the local configuration after the
+global one, so in this checkout a plain `git config --local
+push.recurseSubmodules no` is enough to keep the push as it was (no ordering
+trick is needed while `submodule.recurse` is set only globally). Opt out with
+`git config --global --unset-all submodule.recurse`.
+
+The hook installer never changes these keys. Its earlier version (between
+ac352e2c0e and 3365e7d7b2) set `submodule.recurse=true` with
+`push.recurseSubmodules=no` in each checkout's local configuration, and a
+checkout may still have that pair left over. So on every run the installer
+prints one notice to stderr when the local configuration has exactly that pair
+and `ah.submoduleRecurseOptIn` is not `true`: `install-git-hooks: this
+repository's git configuration has submodule.recurse=true with
+push.recurseSubmodules=no, probably left over from an older version of this
+installer ...`, naming the command that removes it,
+`git config --unset submodule.recurse`. Running that command leaves the
+harmless `push.recurseSubmodules=no` behind and stops the notice. If the pair
+is a deliberate opt-in instead, set the marker
+(`git config --local ah.submoduleRecurseOptIn true`, which the block above
+already does) and the notice stops. One key alone, other values, or a global
+opt-in get no notice.
 
 ### Pre-push: a retry reuses the pass it lost the race with
 

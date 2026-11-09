@@ -12452,7 +12452,9 @@ timeline:
     /// parent to check, from the file.
     fn init_tracing_if_a_child() {
         if let Some(log) = std::env::var_os(INIT_TRACING_CHILD_LOG) {
-            drop(super::init_tracing(LogDestination::File(PathBuf::from(log))));
+            drop(super::init_tracing(LogDestination::File(PathBuf::from(
+                log,
+            ))));
             std::process::exit(0);
         }
     }
@@ -12615,7 +12617,8 @@ timeline:
             report.display()
         );
         assert!(
-            lines[0].starts_with("llm-api-proxy: ") && lines[0].contains("cannot open the log file"),
+            lines[0].starts_with("llm-api-proxy: ")
+                && lines[0].contains("cannot open the log file"),
             "the log file's line is said first; see {}",
             report.display()
         );

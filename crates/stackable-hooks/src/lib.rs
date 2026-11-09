@@ -19,7 +19,8 @@ pub mod dyld_insert_libraries;
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use dyld_insert_libraries::{
-    HookGuard, disable_hooks, enable_hooks, hooks_allowed, with_reentrancy,
+    CopyRole, HookGuard, copy_role, disable_hooks, enable_hooks, hooks_allowed,
+    this_copy_is_active, with_reentrancy,
 };
 
 #[cfg(windows)]

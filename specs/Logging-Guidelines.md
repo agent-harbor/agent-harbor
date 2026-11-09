@@ -189,10 +189,12 @@ received while stderr was reserved is leaving a terminal that is being shut
 down or interrupted, so the kept notices go to the log file instead: a
 reservation ended with `StderrReservation::end_into_log_file` writes them
 there, and a process that the signal is about to end, whose reservation never
-ends, writes them with `ah_logging::write_kept_notices_to_log_file`. A stop the
-process outlives is not one: a Ctrl-C the program on the terminal handles,
-after which both carry on, leaves the notices for stderr when the reservation
-ends, as without a signal. Which exits count is the caller's to decide
+ends, writes them with `ah_logging::write_kept_notices_to_log_file`. A signal
+the process outlives need not be a stop: a Ctrl-C the program on the terminal
+handles, after which both carry on, leaves the notices for stderr when the
+reservation ends, as without a signal, while the capture wrapper counts a
+`SIGTERM` or `SIGHUP` as a stop even when it outlives it. Which exits count
+is the caller's to decide
 ([LLM-Request-Capture.md § The wrapper's own log](LLM-Request-Capture.md#the-wrappers-own-log)).
 Each notice becomes one WARN record of target `ah_logging` in the log's own
 format, written synchronously through the same writer rules as the panic
