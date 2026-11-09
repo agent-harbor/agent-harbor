@@ -9,6 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::record::Draft;
+use crate::screen::{PromptFrame, is_rule};
 
 /// Marks a paste the agent collapsed into a placeholder. The text behind it is
 /// not on the screen, so the draft cannot be restored whole (OD-4).
@@ -22,18 +23,35 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 /// Reads the draft from the input line of `screen`: the last line that starts
 /// with the declaration's `idle_prompt`. An empty line after the prompt is an
 /// empty draft; a collapsed paste, or no prompt at all, is not readable.
-pub fn read_screen_draft(screen: &[&str], idle_prompt: &str) -> Draft {
-    let Some(line) = screen.iter().rev().find(|line| line.starts_with(idle_prompt)) else {
+///
+/// A draft of more than one row is not readable either, in a composer the
+/// frame lets this tell (between two rules): the screen cannot say whether a
+/// row break is a newline the person typed or the agent's wrapping of a long
+/// line, so reading the first row alone would restore a truncated draft and
+/// joining the rows could restore a changed one (OD-4: a draft that cannot be
+/// read whole is reported, not restored).
+pub fn read_screen_draft(screen: &[&str], idle_prompt: &str, frame: PromptFrame) -> Draft {
+    let Some(index) = screen.iter().rposition(|line| line.starts_with(idle_prompt)) else {
         return Draft::Unreadable;
     };
-    let text = line[idle_prompt.len()..].trim_end();
+    let text = screen[index][idle_prompt.len()..].trim_end();
     if text.is_empty() {
         Draft::Empty
-    } else if text.contains(COLLAPSED_PASTE) {
+    } else if text.contains(COLLAPSED_PASTE) || continues_below(screen, index, frame) {
         Draft::Unreadable
     } else {
         Draft::Text(text.to_string())
     }
+}
+
+/// Whether the composer that starts at the input row `index` has rows below it
+/// before its closing rule. Only a composer between rules shows that: codex
+/// draws no edge, and its footer is indented like a draft's rows.
+fn continues_below(screen: &[&str], index: usize, frame: PromptFrame) -> bool {
+    matches!(frame, PromptFrame::Bare | PromptFrame::Ruled)
+        && index > 0
+        && is_rule(Some(screen[index - 1]))
+        && !screen.get(index + 1).is_some_and(|below| is_rule(Some(below)))
 }
 
 /// The bytes that type `text` back as one paste, without submitting it. An

@@ -6,7 +6,7 @@
 //! 0600 file outside the capture, and typed back after the resume without
 //! being submitted.
 
-use ah_agent_activity::{Draft, DraftStore, bracketed_paste, read_screen_draft};
+use ah_agent_activity::{Draft, DraftStore, PromptFrame, bracketed_paste, read_screen_draft};
 
 #[test]
 fn draft_is_read_from_the_input_line() {
@@ -17,7 +17,7 @@ fn draft_is_read_from_the_input_line() {
         "  ? for shortcuts",
     ];
     assert_eq!(
-        read_screen_draft(&screen, "> "),
+        read_screen_draft(&screen, "> ", PromptFrame::Bare),
         Draft::Text("fix the flaky test".into())
     );
 }
@@ -25,7 +25,10 @@ fn draft_is_read_from_the_input_line() {
 #[test]
 fn empty_input_line_is_an_empty_draft() {
     let screen = ["done", "> "];
-    assert_eq!(read_screen_draft(&screen, "> "), Draft::Empty);
+    assert_eq!(
+        read_screen_draft(&screen, "> ", PromptFrame::Bare),
+        Draft::Empty
+    );
 }
 
 /// A collapsed paste is not the text the person typed in full, so it cannot be
@@ -33,13 +36,52 @@ fn empty_input_line_is_an_empty_draft() {
 #[test]
 fn collapsed_paste_is_unreadable() {
     let screen = ["> [Pasted text #1 +40 lines]"];
-    assert_eq!(read_screen_draft(&screen, "> "), Draft::Unreadable);
+    assert_eq!(
+        read_screen_draft(&screen, "> ", PromptFrame::Bare),
+        Draft::Unreadable
+    );
 }
 
 #[test]
 fn no_idle_prompt_on_screen_is_unreadable() {
     let screen = ["a menu", "  1. Yes", "  2. No"];
-    assert_eq!(read_screen_draft(&screen, "> "), Draft::Unreadable);
+    assert_eq!(
+        read_screen_draft(&screen, "> ", PromptFrame::Bare),
+        Draft::Unreadable
+    );
+}
+
+const RULE: &str = "────────────────────────────────────────";
+
+/// A draft in a composer between rules is read whole when it is one row.
+#[test]
+fn a_one_row_draft_between_rules_is_read() {
+    for (prompt, frame) in [("❯ ", PromptFrame::Bare), ("> ", PromptFrame::Ruled)] {
+        let first = format!("{prompt}fix the flaky test");
+        let screen = [RULE, first.as_str(), RULE, "  ? for shortcuts"];
+        assert_eq!(
+            read_screen_draft(&screen, prompt, frame),
+            Draft::Text("fix the flaky test".into())
+        );
+    }
+}
+
+/// A draft of several rows could be typed newlines or the agent's wrapping, so
+/// it is not read: the first row alone would restore a truncated draft.
+#[test]
+fn a_multi_row_draft_between_rules_is_unreadable_not_truncated() {
+    for (prompt, frame) in [("❯ ", PromptFrame::Bare), ("> ", PromptFrame::Ruled)] {
+        let first = format!("{prompt}line one");
+        let screen = [
+            RULE,
+            first.as_str(),
+            "  line two",
+            "  line three",
+            RULE,
+            "  footer",
+        ];
+        assert_eq!(read_screen_draft(&screen, prompt, frame), Draft::Unreadable);
+    }
 }
 
 /// The paste markers make the restored text one paste, so a newline in it is

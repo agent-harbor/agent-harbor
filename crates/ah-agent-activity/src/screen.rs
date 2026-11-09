@@ -54,37 +54,102 @@ pub fn classify_screen(
     }
     let rows: Vec<&str> = screen.lines().collect();
     let idle = match frame {
-        PromptFrame::Bare => last_prompt_row(&rows, idle_prompt, false).is_some(),
+        PromptFrame::Bare => last_prompt_row(&rows, idle_prompt, false).is_some_and(|row| {
+            bare_composer_end(&rows, row).is_some_and(|end| window_holds(&rows, end))
+        }),
         PromptFrame::Ruled => last_prompt_row(&rows, idle_prompt, false).is_some_and(|row| {
-            is_rule(row.checked_sub(1).map(|r| rows[r])) && is_rule(rows.get(row + 1).copied())
+            ruled_composer_end(&rows, row).is_some_and(|end| window_holds(&rows, end))
         }),
         PromptFrame::Boxed => last_prompt_row(&rows, idle_prompt, true).is_some_and(|row| {
-            rows.get(row + 1).is_some_and(|below| below.trim_start().starts_with('╰'))
+            boxed_composer_end(&rows, row).is_some_and(|end| window_holds(&rows, end))
         }),
         PromptFrame::BarBlock => rows
             .iter()
             .rposition(|row| row.trim_start().starts_with("╹▀"))
-            .is_some_and(|edge| edge > 0 && rows[edge - 1].trim_start().starts_with(idle_prompt)),
+            .is_some_and(|edge| {
+                edge > 0
+                    && rows[edge - 1].trim_start().starts_with(idle_prompt)
+                    && window_holds(&rows, edge + 1)
+            }),
     };
     if idle { Ui::IdlePrompt } else { Ui::Unknown }
 }
 
-/// How many non-blank rows may sit below the input line. The measured idle
-/// screens have two (a rule and a status line, or the footer), and the stale
-/// echo of a submitted message (`❯ say hi`) that a dialog leaves above itself
-/// has nine or more rows of dialog below it (Claude Code's and codex's
-/// permission boxes, `tests/fixtures/dialogs/`). A multi-line draft pushes the
-/// real prompt past this too, which reads as unknown: the safe side.
+/// How many non-blank rows may sit below the composer. The measured idle
+/// screens have at most three (a status line and hints, or opencode's hint row
+/// and working directory), and the stale echo of a submitted message
+/// (`❯ say hi`) that a dialog leaves above itself has nine or more rows of dialog
+/// below it (Claude Code's and codex's permission boxes,
+/// `tests/fixtures/dialogs/`).
 const MAX_ROWS_BELOW_PROMPT: usize = 4;
+
+/// The tallest composer taken for one: a multi-line draft is a few rows, and the
+/// agents cap what they draw. Anything taller between two edges is something
+/// else (a dialog that happens to sit between rules).
+const MAX_COMPOSER_ROWS: usize = 20;
+
+/// Whether at most [`MAX_ROWS_BELOW_PROMPT`] non-blank rows follow `from`.
+fn window_holds(rows: &[&str], from: usize) -> bool {
+    rows.get(from..)
+        .unwrap_or_default()
+        .iter()
+        .filter(|row| !row.trim().is_empty())
+        .count()
+        <= MAX_ROWS_BELOW_PROMPT
+}
+
+/// Where the composer that starts at the input row `row` ends (the first row
+/// below it), when the prompt is bare. A composer between two rules (Claude
+/// Code's) ends after the closing rule, however many rows its draft takes; with
+/// no rule above it (codex draws none) it ends with the input row, and the rows
+/// below, a multi-line draft's included, are counted against the window.
+fn bare_composer_end(rows: &[&str], row: usize) -> Option<usize> {
+    if row > 0 && is_rule(Some(rows[row - 1])) {
+        ruled_composer_end(rows, row)
+    } else {
+        Some(row + 1)
+    }
+}
+
+/// A composer between two full-width rules: a rule directly above the input
+/// row, and the closing rule within [`MAX_COMPOSER_ROWS`] below it, with only
+/// the draft's continuation rows between. The end is the row after the closing
+/// rule. A draft taller than that, or a prompt with no closing rule (a dialog
+/// under a stale echo), is not a composer.
+fn ruled_composer_end(rows: &[&str], row: usize) -> Option<usize> {
+    if !(row > 0 && is_rule(Some(rows[row - 1]))) {
+        return None;
+    }
+    let limit = rows.len().min(row + 1 + MAX_COMPOSER_ROWS);
+    (row + 1..limit)
+        .find(|&below| is_rule(Some(rows[below])))
+        .map(|closing| closing + 1)
+}
+
+/// A composer in a box: every row from the input row to the closing `╰` row
+/// starts with the box's wall `│`. The end is the row after the `╰` row.
+fn boxed_composer_end(rows: &[&str], row: usize) -> Option<usize> {
+    let limit = rows.len().min(row + 1 + MAX_COMPOSER_ROWS);
+    for (offset, below) in rows[row + 1..limit].iter().enumerate() {
+        let text = below.trim_start();
+        if text.starts_with('╰') {
+            return Some(row + 1 + offset + 1);
+        }
+        if !text.starts_with('│') {
+            return None;
+        }
+    }
+    None
+}
 
 /// The index of the last row that is an input line: starts with the prompt
 /// (inside a `│` box when `boxed`), at a word boundary (the model drops the
 /// blank cells after an empty prompt, so `❯` alone is one), and is not a
 /// numbered menu option that uses the glyph as its cursor (`❯ 1. Yes`).
 /// `Some` only if that last candidate is itself an input line, since a later
-/// pointer row (a picker) decides against an earlier composer, and only if it
-/// is near the bottom of the screen ([`MAX_ROWS_BELOW_PROMPT`]): a dialog that
-/// hides the composer leaves the old echo as the last matching row.
+/// pointer row (a picker) decides against an earlier composer. Whether it is the
+/// composer, and not the stale echo a dialog leaves above itself, is the
+/// caller's question: the composer's own edges and the rows below it.
 fn last_prompt_row(rows: &[&str], prompt: &str, boxed: bool) -> Option<usize> {
     let bare = prompt.trim_end();
     let candidate = |row: &str| -> Option<bool> {
@@ -103,13 +168,10 @@ fn last_prompt_row(rows: &[&str], prompt: &str, boxed: bool) -> Option<usize> {
         Some(!(digits > 0 && (rest[digits..].starts_with('.') || rest[digits..].starts_with(')'))))
     };
     let index = rows.iter().rposition(|row| candidate(row).is_some())?;
-    let below = rows[index + 1..].iter().filter(|row| !row.trim().is_empty()).count();
-    candidate(rows[index])
-        .filter(|input| *input && below <= MAX_ROWS_BELOW_PROMPT)
-        .map(|_| index)
+    candidate(rows[index]).filter(|input| *input).map(|_| index)
 }
 
 /// Whether a row is a full-width horizontal rule (starts at the first column).
-fn is_rule(row: Option<&str>) -> bool {
+pub(crate) fn is_rule(row: Option<&str>) -> bool {
     row.is_some_and(|row| row.starts_with('─'))
 }

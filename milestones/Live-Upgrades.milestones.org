@@ -500,15 +500,26 @@
         and every update prompt. The recorder's question recognizer is not
         shown to see any of the captured dialogs; the screen rules hold
         without it.
-      - [ ] Review findings left open (2026-11-09): the window is the only
-        guard, so a dialog of four rows or fewer under a stale echo still reads
-        as idle (none captured; every real dialog has nine or more rows); a
-        multi-line draft of three or more continuation rows reads unknown and
-        so blocks the checkpoint, which Live-Upgrades.md § draft says a draft
-        does not (the screen draft itself is unchanged); idle screens with
-        five or more rows below the prompt (Claude tip and autocomplete rows,
-        codex queued messages or a slash popup) read unknown; opencode's
-        =BarBlock= is not covered by the window.
+      - [X] Review findings of lu-m5c (2026-11-09), closed by lu-m5d:
+        a multi-line draft no longer blocks the checkpoint where the composer
+        has an edge (Claude Code and agy between rules, grok's box, opencode's
+        =╹▀= edge): the composer, not its first row, is what the window below is
+        counted from (=crates/ah-agent-activity/tests/screen_composer.rs=, real
+        four-line drafts of all five agents in =tests/fixtures/drafts/=; the
+        tests fail with the edge search reverted). The capture reads a
+        multi-row draft as unreadable instead of its first row alone
+        (=read_screen_draft= takes the frame; Live-Upgrades.md § Safe checkpoint
+        amended). opencode's =BarBlock= now has the window (the command palette,
+        captured, reads unknown). "Idle screens with five or more rows below the
+        prompt": measured, none exist apart from drafts: Claude Code's and
+        agy's, codex's and grok's slash popups, =@= completion, codex's queued
+        messages all draw above the composer.
+      - [ ] Open: codex draws no edge and indents its footer like a draft's
+        rows, so a codex draft of more than three extra rows still reads
+        unknown (blocks the checkpoint), and the capture reads only the first
+        row of a codex draft of up to three extra rows. A dialog of four rows
+        or fewer under a stale echo still reads idle in the unframed layouts
+        (codex); none captured.
       - Lab: =idle-prompt-lab.sh= takes =LAB_TOOL=1= (the first answer is a
         tool call or question, =LAB_DIALOG=cmd|write|question=), =LAB_ASK=1=
         (each agent set to ask), =LAB_NOTRUST=1=, =LAB_CMD=, =LAB_MOCK_VER=
@@ -570,11 +581,23 @@
         environment, timeout, process group), the per-host 0600 result file,
         and =ProbeOutcome::Unavailable= for a host without a scenario driver
         (=crates/ah-agent-activity/tests/probe_exec.rs=).
-      - [ ] The scenario driver: the scenario files shipped with the payload,
+      - [-] The scenario driver: the scenario files shipped with the payload,
         and a =ScenarioDriver= that runs the executable through them against
-        the mock in a terminal (hooks, process tree, quit, resume). Lab-scale:
-        it needs a measured idle prompt per agent (the item above), and until
-        then every untested version reports =probe unavailable=.
+        the mock in a terminal (hooks, process tree, quit, resume).
+        - [X] The screen-only checks (lu-m5d, 613363fc29c, f1600a9a44f):
+          =PrivateTmux= (a tmux server on a private socket), the mock
+          launcher, each agent's scratch-home setup, and =run_screen_checks=:
+          a turn ends at the measured idle prompt with the reply on screen,
+          the agent quits with status 0 and prints its conversation id, and a
+          resume with that id shows the earlier reply at the idle prompt. The
+          five agents pass in the lab
+          (=crates/ah-agent-activity/tests/probe_lab_agents.rs=, ignored unless
+          =AH_PROBE_LAB_MOCK= names the mock).
+        - [ ] The hook, relay and mock checks (=turn_end_report=,
+          =tool_is_relay_child=, the mock receiving the earlier turns after the
+          resume), and the =ScenarioDriver= impl that joins them to the screen
+          checks. Until then a version outside =tested_versions= reports
+          =probe unavailable=.
 
 *** Verification
     - =checkpoint_waits_for_running_tool=, =checkpoint_waits_for_open_menu=,
