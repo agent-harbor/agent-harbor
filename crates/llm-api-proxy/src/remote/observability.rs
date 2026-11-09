@@ -885,6 +885,7 @@ mod tests {
                 rate_limit_wait_ms: 2,
                 ..Default::default()
             },
+            usage_headers: Default::default(),
         };
         counters.record_exchange(&capture(200, 10));
         counters.record_exchange(&capture(429, 30));

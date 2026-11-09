@@ -162,6 +162,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionSubAgentEvent,
             SessionDelegationEvent,
             SessionLlmRequestEvent,
+            SessionLlmUsageEvent,
             SessionContextFilesEvent,
             SessionOrchestrationEvent,
             SessionDeliverer,

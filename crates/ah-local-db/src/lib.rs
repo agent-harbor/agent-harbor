@@ -235,9 +235,9 @@ pub use prompt_snapshots::{PromptSnapshotStore, StoredPromptSnapshot};
 /// The remote LLM proxy's tokens, device revocations and fingerprint report
 /// (specs/Remote-LLM-Proxy.md).
 pub use llm_proxy::{
-    ACCOUNT_LIMITS_WRITE_SCOPE, DeviceTokenRefusal, LlmProxyStore, NewProxyToken,
-    ProxyRegistrationRow, ProxyTokenFilter, ProxyTokenKind, ProxyTokenRow, RevokedDeviceRow,
-    SERVICE_TOKEN_SCOPES,
+    ACCOUNT_LIMITS_WRITE_SCOPE, DeviceTokenRefusal, LLM_USAGE_WRITE_SCOPE, LlmProxyStore,
+    NewProxyToken, ProxyRegistrationRow, ProxyTokenFilter, ProxyTokenKind, ProxyTokenRow,
+    RevokedDeviceRow, SERVICE_TOKEN_SCOPES,
 };
 
 /// Delegated Agent audit-log row (re-exported from the domain-types

@@ -39,6 +39,7 @@ use std::sync::Arc;
 
 use ah_rest_server::ServerConfig;
 use ah_rest_server::config::{AcpConfig, DeploymentMode};
+use ah_rest_server::models::SessionStore as _;
 use ah_rest_server::test_harness::rest_harness::RestHarness;
 use ah_rest_server::test_harness::test_controller::TestTaskController;
 use reqwest::StatusCode;
@@ -828,9 +829,86 @@ struct TenantFixture {
     member_a: String,
     member_a2: String,
     owner_b: String,
+    /// The first organization's id.
+    org_a: String,
 }
 
 impl TenantFixture {
+    /// Record `user` as the launcher of `session`: the creator of its task
+    /// (`tasks.created_by_user_id`). The open server's task route writes that
+    /// task itself. The sessions these tests make through the session store
+    /// (to choose a team the caller is not in) have none, so the test writes
+    /// the task row the route would have written and links the session to it.
+    async fn set_launcher(&self, session: &str, user: &str) {
+        let pool = self.harness.db.pool();
+        let task = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO tasks (id, prompt, status, org_id, created_by_user_id) \
+             VALUES (?, 'usage test', 'running', ?, ?)",
+        )
+        .bind(&task)
+        .bind(&self.org_a)
+        .bind(user)
+        .execute(pool)
+        .await
+        .expect("record the session's task");
+        let linked = sqlx::query("UPDATE sessions SET task_id = ? WHERE id = ?")
+            .bind(&task)
+            .bind(session)
+            .execute(pool)
+            .await
+            .expect("link the session to its task");
+        assert_eq!(linked.rows_affected(), 1, "the session has a row");
+    }
+
+    /// The device token `authorization` issues for a fresh device: its id
+    /// and its value.
+    async fn device(&self, authorization: &str) -> (String, String) {
+        let device = device_id();
+        let token = self
+            .created(
+                "/device-tokens",
+                authorization,
+                json!({"device_id": device}),
+            )
+            .await["token"]
+            .as_str()
+            .expect("device token")
+            .to_string();
+        (device, token)
+    }
+
+    /// The text of `session`'s event stream as `authorization` reads it
+    /// within `wait` (its status, and what arrived).
+    async fn read_events(
+        &self,
+        session: &str,
+        authorization: &str,
+        wait: std::time::Duration,
+    ) -> (StatusCode, String) {
+        use futures::StreamExt as _;
+        let response = self
+            .client
+            .get(format!(
+                "{}/api/v1/sessions/{session}/events",
+                self.harness.rest_url
+            ))
+            .header("authorization", authorization)
+            .send()
+            .await
+            .expect("events request");
+        let status = response.status();
+        let mut text = String::new();
+        if status == StatusCode::OK {
+            let mut stream = response.bytes_stream();
+            let deadline = tokio::time::Instant::now() + wait;
+            while let Ok(Some(Ok(chunk))) = tokio::time::timeout_at(deadline, stream.next()).await {
+                text.push_str(&String::from_utf8_lossy(&chunk));
+            }
+        }
+        (status, text)
+    }
+
     async fn start() -> Self {
         let secret = random_secret("tenant-session-secret");
         let config = ServerConfig {
@@ -858,6 +936,7 @@ impl TenantFixture {
             member_a: bearer("member-a", &org_a, "user"),
             member_a2: bearer("member-a2", &org_a, "user"),
             owner_b: bearer("owner-b", &org_b, "owner"),
+            org_a,
             harness,
         }
     }
@@ -1216,4 +1295,773 @@ async fn llm_proxy_token_issue_refused_over_plain_http_from_another_host() {
     let lenient = Fixture::start_on(std::net::SocketAddr::new(ip, 0), true).await;
     lenient.issue_device_token(&lenient.owner_key, &device_id()).await;
     lenient.mint_service_token().await;
+}
+
+/// LRC-AREQ1 (`specs/LLM-Request-Capture.md`; `specs/REST-Service/API.md`
+/// `POST /api/v1/llm-proxy/usage`): the remote proxy posts the usage records
+/// of a capture session with a service token scoped `llm-usage:write`, naming
+/// the device token the capture session runs on. The hub binds the session to
+/// that token's user and serves the records, for a session it holds no row
+/// for, to that user alone. Another user's device cannot attach records to it
+/// (they are refused and never reach the owner's stream), and another user
+/// cannot read it (404). A token without the scope is refused (403), a
+/// malformed or oversized item refuses its whole batch (400), and a session no
+/// proxy announced stays unknown (404).
+#[tokio::test]
+async fn llm_proxy_usage_records_reach_the_sessions_event_stream() {
+    use futures::StreamExt as _;
+    let mut log = TestLog::new("llm_proxy_usage_records_reach_the_sessions_event_stream");
+    let fx = Fixture::start().await;
+    let mint = |scopes: Value| {
+        let fx = &fx;
+        async move {
+            let (status, body) = fx
+                .send(
+                    reqwest::Method::POST,
+                    "/service-tokens",
+                    Some(&format!("ApiKey {}", fx.owner_key)),
+                    Some(json!({"name": "proxy-usage", "scopes": scopes})),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "mint service token: {body}");
+            serde_json::from_str::<Value>(&body).expect("token JSON")["token"]
+                .as_str()
+                .expect("token")
+                .to_string()
+        }
+    };
+    let scoped = mint(json!(["llm-usage:write"])).await;
+    let unscoped = mint(json!([])).await;
+    // Alice's device runs the session; Bob's device is another user's.
+    let alice_device = device_id();
+    let alice_token = fx.issue_device_token(&fx.alice_key, &alice_device).await["token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+    let bob_device = device_id();
+    let bob_token = fx.issue_device_token(&fx.bob_key, &bob_device).await["token"]
+        .as_str()
+        .expect("token")
+        .to_string();
+    let session = "ses-usage-e2e-1";
+    let item = |device: &str, token: &str, record: Option<Value>| {
+        let mut item = json!({
+            "capture_session_id": "cs-1",
+            "ah_session_id": session,
+            "device_id": device,
+            "token_sha256": sha256_hex(token),
+        });
+        if let Some(record) = record {
+            item["record"] = record;
+        }
+        item
+    };
+    let record = |id: &str| {
+        json!({
+            "requestId": id, "role": "subagent", "model": "claude-sonnet-4-5",
+            "estimated": false, "source": "remote-proxy", "sessionId": session,
+            "startedAtMs": 1, "completedAtMs": 2, "timestamp": 0
+        })
+    };
+    let events_url = format!("{}/api/v1/sessions/{session}/events", fx.harness.rest_url);
+    let get_events = |key: String, query: &'static str| {
+        let fx = &fx;
+        let url = format!("{events_url}{query}");
+        async move {
+            fx.client
+                .get(url)
+                .header("authorization", format!("ApiKey {key}"))
+                .send()
+                .await
+                .expect("events request")
+        }
+    };
+    let post = |token: String, batch: Value| {
+        let fx = &fx;
+        async move {
+            fx.send(
+                reqwest::Method::POST,
+                "/usage",
+                Some(&format!("Bearer {token}")),
+                Some(batch),
+            )
+            .await
+        }
+    };
+
+    // Not yet announced: the hub does not know the session.
+    let unknown = get_events(fx.alice_key.clone(), "").await;
+    assert_eq!(
+        unknown.status(),
+        StatusCode::NOT_FOUND,
+        "unannounced session"
+    );
+
+    let batch = json!({"items": [
+        item(&alice_device, &alice_token, None),
+        item(&alice_device, &alice_token, Some(record("req_usage_1"))),
+    ]});
+    let (status, body) = post(unscoped.clone(), batch.clone()).await;
+    log.line(format!("unscoped: {status} {body}"));
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a token without the scope: {body}"
+    );
+    let mut malformed = batch.clone();
+    malformed["items"][0]["ah_session_id"] = json!("");
+    let (status, body) = post(scoped.clone(), malformed).await;
+    log.line(format!("malformed: {status} {body}"));
+    assert_eq!(status, StatusCode::BAD_REQUEST, "a malformed item: {body}");
+    let mut oversized = batch.clone();
+    oversized["items"][1]["record"]["model"] = json!("m".repeat(257));
+    let (status, body) = post(scoped.clone(), oversized).await;
+    log.line(format!("oversized: {status} {body}"));
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "an oversized model: {body}"
+    );
+    let unknown = get_events(fx.alice_key.clone(), "").await;
+    assert_eq!(
+        unknown.status(),
+        StatusCode::NOT_FOUND,
+        "nothing of a refused batch is taken"
+    );
+
+    let (status, body) = post(scoped.clone(), batch).await;
+    log.line(format!("scoped: {status} {body}"));
+    assert_eq!(status, StatusCode::OK, "the scoped token's batch: {body}");
+    let answer: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(
+        (answer["accepted"].clone(), answer["refused"].clone()),
+        (json!(2), json!(0))
+    );
+
+    // Bob's device names Alice's session: not attached.
+    let forged = json!({"items": [
+        item(&bob_device, &bob_token, None),
+        item(&bob_device, &bob_token, Some(record("req_forged"))),
+    ]});
+    let (status, body) = post(scoped.clone(), forged).await;
+    log.line(format!("forged: {status} {body}"));
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let answer: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(
+        (answer["accepted"].clone(), answer["refused"].clone()),
+        (json!(0), json!(2))
+    );
+    // A device naming another device's token is not attached either.
+    let mismatched = json!({"items": [item(&bob_device, &alice_token, Some(record("req_x")))]});
+    let (_, body) = post(scoped.clone(), mismatched).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).expect("json")["refused"],
+        json!(1)
+    );
+
+    // Bob cannot read Alice's session; a shared view gets none of it.
+    let bobs = get_events(fx.bob_key.clone(), "").await;
+    assert_eq!(bobs.status(), StatusCode::NOT_FOUND, "another user's read");
+    let shared = get_events(fx.alice_key.clone(), "?view=shared").await;
+    assert_eq!(
+        shared.status(),
+        StatusCode::NOT_FOUND,
+        "a shared view of the session"
+    );
+
+    // Alice's stream carries her record and not Bob's forgery.
+    let (status, body) = post(
+        scoped.clone(),
+        json!({"items": [item(&alice_device, &alice_token, Some(record("req_usage_2")))]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let response = get_events(fx.alice_key.clone(), "").await;
+    assert_eq!(response.status(), StatusCode::OK, "the owner's stream");
+    let mut stream = response.bytes_stream();
+    let mut text = String::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !(text.contains("req_usage_1") && text.contains("req_usage_2")) {
+        match tokio::time::timeout_at(deadline, stream.next()).await {
+            Ok(Some(Ok(chunk))) => text.push_str(&String::from_utf8_lossy(&chunk)),
+            other => panic!("the stream ended without the records: {other:?}; got {text}"),
+        }
+    }
+    log.line(format!("stream: {text}"));
+    assert!(
+        text.contains("\"llm_usage\"") && text.contains("subagent"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("req_forged") && !text.contains("req_x"),
+        "{text}"
+    );
+}
+
+/// LRC-AREQ1, the session-scope middleware: usage records that a remote
+/// proxy bound to the caller do not open a session the hub holds a row for
+/// and the caller may not address, on any route. A member launched a session
+/// owned by a team (a team-owned row, which no caller of this open server,
+/// with no team selected, may address), so its device's usage for it is
+/// accepted. Its JSON, event
+/// stream and terminal still answer 404. A session with no row that the same
+/// member's device bound is served to that member (200), so the 404s are not
+/// the usage path failing.
+#[tokio::test]
+async fn usage_bound_to_the_caller_does_not_open_a_session_it_may_not_address() {
+    let fx = TenantFixture::start().await;
+    let service = fx
+        .created(
+            "/service-tokens",
+            &fx.owner_a,
+            json!({"name": "usage-proxy", "scopes": ["llm-usage:write"]}),
+        )
+        .await["token"]
+        .as_str()
+        .expect("service token")
+        .to_string();
+    let device = device_id();
+    let device_token =
+        fx.created("/device-tokens", &fx.member_a, json!({"device_id": device})).await["token"]
+            .as_str()
+            .expect("device token")
+            .to_string();
+    let mut request = RestHarness::sample_task_request();
+    request.org_id = Some(fx.org_a.clone());
+    let team = ah_local_db::TeamId::new(uuid::Uuid::new_v4().to_string()).expect("team id");
+    let session = fx
+        .harness
+        .session_store
+        .create_session_for_team(&request, Some(&team))
+        .await
+        .expect("create the organization's session")
+        .into_iter()
+        .next()
+        .expect("a session");
+    // The member launched it (its task's creator), so its device may post its
+    // usage; the team it belongs to is still not the member's to address.
+    fx.set_launcher(&session, "member-a").await;
+    let rowless = format!("ses-rowless-{}", uuid::Uuid::new_v4());
+    let item = |session: &str| {
+        json!({
+            "capture_session_id": "cs-1",
+            "ah_session_id": session,
+            "device_id": device,
+            "token_sha256": sha256_hex(&device_token),
+            "record": {"requestId": format!("req-{session}"), "role": "main", "model": "m",
+                "estimated": false, "source": "remote-proxy", "sessionId": session,
+                "startedAtMs": 1, "completedAtMs": 2, "timestamp": 0}
+        })
+    };
+    let (status, body) = fx
+        .send(
+            reqwest::Method::POST,
+            "/usage",
+            &format!("Bearer {service}"),
+            Some(json!({"items": [item(&session), item(&rowless)]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["accepted"], json!(2), "bound to the member: {body}");
+    let get = |path: String, authorization: &str| {
+        fx.client
+            .get(format!(
+                "{}/api/v1/sessions/{session}{path}",
+                fx.harness.rest_url
+            ))
+            .header("authorization", authorization)
+            .send()
+    };
+    for (route, path) in [("JSON", String::new()), ("SSE", "/events".to_string())] {
+        let response = get(path, &fx.member_a).await.expect("request");
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "{route}: usage bound to the caller must not open a session it may not address"
+        );
+    }
+    let terminal = fx
+        .client
+        .get(fx.harness.terminal_ws_url(&session, ""))
+        .header("authorization", &fx.member_a)
+        .header("connection", "upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .send()
+        .await;
+    // `reqwest` does not speak `ws://`; the terminal route is the same path on http.
+    let terminal_status = match terminal {
+        Ok(response) => response.status(),
+        Err(_) => fx
+            .client
+            .get(format!(
+                "{}/api/v1/sessions/{session}/terminal",
+                fx.harness.rest_url
+            ))
+            .header("authorization", &fx.member_a)
+            .header("connection", "upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .send()
+            .await
+            .expect("terminal request")
+            .status(),
+    };
+    assert_eq!(
+        terminal_status,
+        StatusCode::NOT_FOUND,
+        "WS: no terminal either"
+    );
+    // The member's own session with no row is served to the member.
+    let own = fx
+        .client
+        .get(format!(
+            "{}/api/v1/sessions/{rowless}/events",
+            fx.harness.rest_url
+        ))
+        .header("authorization", &fx.member_a)
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(
+        own.status(),
+        StatusCode::OK,
+        "the member's own rowless session"
+    );
+}
+
+/// One usage item: `record_id` names the record, `None` the opening notice.
+fn usage_item(session: &str, device: &str, token: &str, record_id: Option<&str>) -> Value {
+    let mut item = json!({
+        "capture_session_id": format!("cs-{device}"),
+        "ah_session_id": session,
+        "device_id": device,
+        "token_sha256": sha256_hex(token),
+    });
+    if let Some(id) = record_id {
+        item["record"] = json!({"requestId": id, "role": "main", "model": "m",
+            "estimated": false, "source": "remote-proxy", "sessionId": session,
+            "startedAtMs": 1, "completedAtMs": 2, "timestamp": 0});
+    }
+    item
+}
+
+/// LRC-AREQ1, attack A (M2 re-review): a session the hub holds a row for takes
+/// usage only from its launcher's devices. Mallory, another member of the
+/// organization, posts first for the session her colleague launched. Her item
+/// is refused and never bound, the launcher's own record is accepted after
+/// it, and no reader's stream (the owner's, the launcher's) carries the
+/// forgery.
+#[tokio::test]
+async fn usage_for_a_session_with_a_row_is_taken_only_from_its_launcher() {
+    let fx = TenantFixture::start().await;
+    let service = fx
+        .created(
+            "/service-tokens",
+            &fx.owner_a,
+            json!({"name": "usage-proxy", "scopes": ["llm-usage:write"]}),
+        )
+        .await["token"]
+        .as_str()
+        .expect("service token")
+        .to_string();
+    let (victim_device, victim_token) = fx.device(&fx.member_a).await;
+    let (mallory_device, mallory_token) = fx.device(&fx.member_a2).await;
+    let mut request = RestHarness::sample_task_request();
+    request.org_id = Some(fx.org_a.clone());
+    let session = fx
+        .harness
+        .session_store
+        .create_session(&request)
+        .await
+        .expect("create the session")
+        .into_iter()
+        .next()
+        .expect("a session");
+    fx.set_launcher(&session, "member-a").await;
+    let post = |items: Vec<Value>| {
+        let fx = &fx;
+        let service = service.clone();
+        async move {
+            let (status, body) = fx
+                .send(
+                    reqwest::Method::POST,
+                    "/usage",
+                    &format!("Bearer {service}"),
+                    Some(json!({"items": items})),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            (body["accepted"].clone(), body["refused"].clone())
+        }
+    };
+    // Mallory first: refused, and nothing bound.
+    let forged = post(vec![
+        usage_item(&session, &mallory_device, &mallory_token, None),
+        usage_item(
+            &session,
+            &mallory_device,
+            &mallory_token,
+            Some("req_forged"),
+        ),
+    ])
+    .await;
+    assert_eq!(
+        forged,
+        (json!(0), json!(2)),
+        "another member's items for the row's session"
+    );
+    // The launcher's record is taken.
+    let real = post(vec![usage_item(
+        &session,
+        &victim_device,
+        &victim_token,
+        Some("req_real"),
+    )])
+    .await;
+    assert_eq!(real, (json!(1), json!(0)), "the launcher's record");
+    for (reader, authorization) in [("owner", &fx.owner_a), ("launcher", &fx.member_a)] {
+        let (status, text) =
+            fx.read_events(&session, authorization, std::time::Duration::from_secs(3)).await;
+        assert_eq!(status, StatusCode::OK, "{reader} reads the row's stream");
+        assert!(
+            text.contains("req_real"),
+            "{reader} sees the launcher's record: {text}"
+        );
+        assert!(
+            !text.contains("req_forged"),
+            "{reader} never sees the forgery: {text}"
+        );
+    }
+}
+
+/// LRC-AREQ1, attack B (M2 re-review): one user's traffic never evicts or
+/// replaces another user's binding. Mallory opens more capture sessions than
+/// an owner may keep (1,200 fresh ids), then posts for the session id her
+/// colleague's device bound. Her item is refused, the victim's later record is
+/// still accepted and read, and Mallory cannot read the session.
+#[tokio::test]
+async fn a_flood_of_bindings_cannot_evict_or_rebind_another_users_session() {
+    let fx = TenantFixture::start().await;
+    let service = fx
+        .created(
+            "/service-tokens",
+            &fx.owner_a,
+            json!({"name": "usage-proxy", "scopes": ["llm-usage:write"]}),
+        )
+        .await["token"]
+        .as_str()
+        .expect("service token")
+        .to_string();
+    let (victim_device, victim_token) = fx.device(&fx.member_a).await;
+    let (mallory_device, mallory_token) = fx.device(&fx.member_a2).await;
+    let session = format!("ses-victim-{}", uuid::Uuid::new_v4());
+    let post = |items: Vec<Value>| {
+        let fx = &fx;
+        let service = service.clone();
+        async move {
+            let (status, body) = fx
+                .send(
+                    reqwest::Method::POST,
+                    "/usage",
+                    &format!("Bearer {service}"),
+                    Some(json!({"items": items})),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            (body["accepted"].clone(), body["refused"].clone())
+        }
+    };
+    let bound = post(vec![usage_item(
+        &session,
+        &victim_device,
+        &victim_token,
+        Some("req_v1"),
+    )])
+    .await;
+    assert_eq!(bound, (json!(1), json!(0)));
+    // The flood: 1,200 fresh capture sessions of Mallory's, in batches.
+    for batch in 0..3 {
+        let items = (0..400)
+            .map(|index| {
+                usage_item(
+                    &format!("ses-flood-{batch}-{index}"),
+                    &mallory_device,
+                    &mallory_token,
+                    None,
+                )
+            })
+            .collect();
+        post(items).await;
+    }
+    let takeover = post(vec![
+        usage_item(&session, &mallory_device, &mallory_token, None),
+        usage_item(
+            &session,
+            &mallory_device,
+            &mallory_token,
+            Some("req_forged"),
+        ),
+    ])
+    .await;
+    assert_eq!(
+        takeover,
+        (json!(0), json!(2)),
+        "the victim's session is not Mallory's to take"
+    );
+    let later = post(vec![usage_item(
+        &session,
+        &victim_device,
+        &victim_token,
+        Some("req_v2"),
+    )])
+    .await;
+    assert_eq!(
+        later,
+        (json!(1), json!(0)),
+        "the victim's binding survived the flood"
+    );
+    let (status, text) =
+        fx.read_events(&session, &fx.member_a, std::time::Duration::from_secs(3)).await;
+    assert_eq!(status, StatusCode::OK, "the victim keeps reading");
+    assert!(text.contains("req_v1") && text.contains("req_v2"), "{text}");
+    assert!(!text.contains("req_forged"), "{text}");
+    let (mallorys, _) =
+        fx.read_events(&session, &fx.member_a2, std::time::Duration::from_secs(1)).await;
+    assert_eq!(mallorys, StatusCode::NOT_FOUND, "Mallory cannot read it");
+}
+
+/// Post `items` with `service`; `(accepted, refused)`.
+async fn usage_post(fx: &TenantFixture, service: &str, items: Vec<Value>) -> (Value, Value) {
+    let (status, body) = fx
+        .send(
+            reqwest::Method::POST,
+            "/usage",
+            &format!("Bearer {service}"),
+            Some(json!({"items": items})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    (body["accepted"].clone(), body["refused"].clone())
+}
+
+async fn usage_service(fx: &TenantFixture) -> String {
+    fx.created(
+        "/service-tokens",
+        &fx.owner_a,
+        json!({"name": "usage-proxy", "scopes": ["llm-usage:write"]}),
+    )
+    .await["token"]
+        .as_str()
+        .expect("service")
+        .to_string()
+}
+
+/// LRC-AREQ1, attack X1 (M2 review 3): Alice holds an open stream of her
+/// rowless session; her own traffic evicts its binding (her quota); Mallory
+/// binds the same id and posts. Alice's open stream must never carry
+/// Mallory's record: a stream is pinned to the owner it was admitted for, and
+/// a rowless session's stream ends when that binding goes.
+#[tokio::test]
+async fn an_open_stream_never_carries_a_rebound_sessions_forgery() {
+    use futures::StreamExt as _;
+    let fx = TenantFixture::start().await;
+    let service = usage_service(&fx).await;
+    let (alice_dev, alice_tok) = fx.device(&fx.member_a).await;
+    let (mal_dev, mal_tok) = fx.device(&fx.member_a2).await;
+    let session = format!("ses-victim-{}", uuid::Uuid::new_v4());
+    assert_eq!(
+        usage_post(
+            &fx,
+            &service,
+            vec![usage_item(&session, &alice_dev, &alice_tok, Some("req_a1"))]
+        )
+        .await,
+        (json!(1), json!(0))
+    );
+    let response = fx
+        .client
+        .get(format!(
+            "{}/api/v1/sessions/{session}/events",
+            fx.harness.rest_url
+        ))
+        .header("authorization", &fx.member_a)
+        .send()
+        .await
+        .expect("events");
+    assert_eq!(response.status(), StatusCode::OK);
+    let reader = tokio::spawn(async move {
+        let mut text = String::new();
+        let mut stream = response.bytes_stream();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        while let Ok(Some(Ok(chunk))) = tokio::time::timeout_at(deadline, stream.next()).await {
+            text.push_str(&String::from_utf8_lossy(&chunk));
+            if text.contains("req_forged") {
+                break;
+            }
+        }
+        text
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Alice's own traffic: more sessions than her quota; her LRU (the victim) goes.
+    for batch in 0..3 {
+        let items = (0..400)
+            .map(|i| {
+                usage_item(
+                    &format!("ses-own-{batch}-{i}"),
+                    &alice_dev,
+                    &alice_tok,
+                    None,
+                )
+            })
+            .collect();
+        usage_post(&fx, &service, items).await;
+    }
+    let takeover = usage_post(
+        &fx,
+        &service,
+        vec![
+            usage_item(&session, &mal_dev, &mal_tok, None),
+            usage_item(&session, &mal_dev, &mal_tok, Some("req_forged")),
+        ],
+    )
+    .await;
+    // Alice's own quota dropped the session, so the id was free to bind.
+    assert_eq!(takeover, (json!(2), json!(0)));
+    let text = reader.await.expect("reader");
+    assert!(
+        !text.contains("req_forged"),
+        "Alice's open stream carried Mallory's record after the rebind"
+    );
+}
+
+/// LRC-AREQ1, attack X2 (M2 review 3): Mallory binds a session id before its
+/// row exists; then the row appears with Alice as its launcher. Alice's
+/// record must be taken (it replaces Mallory's binding and drops her
+/// records), and the forgery must surface to no reader. The row is made by
+/// copying another session's row under the bound id: no route makes a row
+/// under an id a caller chooses, which is what the attack needs.
+#[tokio::test]
+async fn the_launcher_replaces_a_binding_made_before_the_row_existed() {
+    let fx = TenantFixture::start().await;
+    let service = usage_service(&fx).await;
+    let (alice_dev, alice_tok) = fx.device(&fx.member_a).await;
+    let (mal_dev, mal_tok) = fx.device(&fx.member_a2).await;
+    let mut request = RestHarness::sample_task_request();
+    request.org_id = Some(fx.org_a.clone());
+    let template = fx
+        .harness
+        .session_store
+        .create_session(&request)
+        .await
+        .expect("create")
+        .into_iter()
+        .next()
+        .expect("a session");
+    let pool = fx.harness.db.pool();
+    let session = format!("ses-later-{}", uuid::Uuid::new_v4().simple());
+    let pre = usage_post(
+        &fx,
+        &service,
+        vec![
+            usage_item(&session, &mal_dev, &mal_tok, None),
+            usage_item(&session, &mal_dev, &mal_tok, Some("req_forged")),
+        ],
+    )
+    .await;
+    assert_eq!(
+        pre,
+        (json!(2), json!(0)),
+        "no row yet: Mallory may bind the id"
+    );
+    // The row appears now (a copy of the template's, under the bound id).
+    let mut tx = pool.begin().await.expect("tx");
+    sqlx::query("CREATE TEMP TABLE session_copy AS SELECT * FROM sessions WHERE id = ?")
+        .bind(&template)
+        .execute(&mut *tx)
+        .await
+        .expect("copy");
+    sqlx::query("UPDATE session_copy SET id = ?")
+        .bind(&session)
+        .execute(&mut *tx)
+        .await
+        .expect("rename");
+    sqlx::query("INSERT INTO sessions SELECT * FROM session_copy")
+        .execute(&mut *tx)
+        .await
+        .expect("insert");
+    sqlx::query("DROP TABLE session_copy").execute(&mut *tx).await.expect("drop");
+    tx.commit().await.expect("commit");
+    fx.set_launcher(&session, "member-a").await;
+    let real = usage_post(
+        &fx,
+        &service,
+        vec![usage_item(
+            &session,
+            &alice_dev,
+            &alice_tok,
+            Some("req_real"),
+        )],
+    )
+    .await;
+    for (reader, auth) in [("owner", &fx.owner_a), ("launcher", &fx.member_a)] {
+        let (status, text) =
+            fx.read_events(&session, auth, std::time::Duration::from_secs(2)).await;
+        assert_eq!(status, StatusCode::OK, "{reader} reads the row's stream");
+        assert!(
+            text.contains("req_real"),
+            "{reader} sees the launcher's record: {text}"
+        );
+        assert!(
+            !text.contains("req_forged"),
+            "the forgery surfaced to {reader}"
+        );
+    }
+    // A row is served under its ordinary rules, which let any member of the
+    // organization read an organization-level session; Mallory's read, too,
+    // carries the launcher's records and never her own.
+    let (_, mtext) =
+        fx.read_events(&session, &fx.member_a2, std::time::Duration::from_secs(1)).await;
+    assert!(
+        !mtext.contains("req_forged"),
+        "Mallory's own forgery reached her: {mtext}"
+    );
+    assert_eq!(
+        real,
+        (json!(1), json!(0)),
+        "the launcher's own record is taken though Mallory bound first"
+    );
+}
+
+/// LRC-AREQ1 (M2 review 3): a session row with no launcher on record takes no
+/// item from any device whose token names a user.
+#[tokio::test]
+async fn a_row_without_a_launcher_refuses_everyone_with_a_user() {
+    let fx = TenantFixture::start().await;
+    let service = usage_service(&fx).await;
+    let (mal_dev, mal_tok) = fx.device(&fx.member_a2).await;
+    let (own_dev, own_tok) = fx.device(&fx.owner_a).await;
+    let mut request = RestHarness::sample_task_request();
+    request.org_id = Some(fx.org_a.clone());
+    let session = fx
+        .harness
+        .session_store
+        .create_session(&request)
+        .await
+        .expect("create")
+        .into_iter()
+        .next()
+        .expect("a session");
+    let r = usage_post(
+        &fx,
+        &service,
+        vec![
+            usage_item(&session, &mal_dev, &mal_tok, Some("req_m")),
+            usage_item(&session, &own_dev, &own_tok, Some("req_o")),
+        ],
+    )
+    .await;
+    assert_eq!(r, (json!(0), json!(2)));
 }

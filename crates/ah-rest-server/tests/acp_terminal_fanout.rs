@@ -89,6 +89,7 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, JoinHandl
         workspace_events: Default::default(),
         side_effects: Default::default(),
         cache_warmth: Default::default(),
+        proxy_usage: Default::default(),
         reconnect_window: Default::default(),
         upgrade_marks: Default::default(),
         inbox: Default::default(),

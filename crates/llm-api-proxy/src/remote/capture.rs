@@ -236,6 +236,22 @@ pub struct CaptureSessionIssued {
     pub placeholder: Option<ah_credentials::held_placeholder::PlaceholderDescriptor>,
 }
 
+/// Check an AHR session id: 1 to [`MAX_AH_SESSION_ID_LEN`] characters of
+/// `[A-Za-z0-9-_.:]`.
+fn check_ah_session_id(ah_session_id: &str) -> Result<(), CaptureSessionError> {
+    if ah_session_id.is_empty()
+        || ah_session_id.len() > MAX_AH_SESSION_ID_LEN
+        || !ah_session_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte))
+    {
+        return Err(CaptureSessionError::InvalidRequest(
+            "ah_session_id must be 1-128 characters of [A-Za-z0-9-_.:]",
+        ));
+    }
+    Ok(())
+}
+
 /// Why a capture session cannot be issued or used.
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureSessionError {
@@ -925,17 +941,7 @@ impl CaptureSessions {
         let request: CaptureSessionRequest = serde_json::from_slice(body).map_err(|_| {
             CaptureSessionError::InvalidRequest("body is not a capture-session request")
         })?;
-        let ah_session_id = request.ah_session_id.as_str();
-        if ah_session_id.is_empty()
-            || ah_session_id.len() > MAX_AH_SESSION_ID_LEN
-            || !ah_session_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte))
-        {
-            return Err(CaptureSessionError::InvalidRequest(
-                "ah_session_id must be 1-128 characters of [A-Za-z0-9-_.:]",
-            ));
-        }
+        check_ah_session_id(&request.ah_session_id)?;
         if request.agent.parse::<AgentSoftware>().is_err() {
             return Err(CaptureSessionError::InvalidRequest("unknown agent"));
         }
@@ -985,6 +991,11 @@ impl CaptureSessions {
         now: DateTime<Utc>,
     ) -> Result<Arc<CaptureSession>, CaptureSessionError> {
         let selection = Self::selection_of(request)?;
+        // A request built without `parse_request` is held to the same format.
+        // (Another device may name the same Agent Harbor session, as a
+        // `switch-os` move does; the hub binds the session's usage records to
+        // its owner, `ah_rest_server::proxy_usage`.)
+        check_ah_session_id(&request.ah_session_id)?;
         let id = uuid::Uuid::now_v7().to_string();
         let record = CaptureSessionRecord {
             capture_session_id: id.clone(),

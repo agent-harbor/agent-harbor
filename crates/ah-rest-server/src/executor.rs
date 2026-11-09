@@ -1001,6 +1001,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
         SessionEvent::SessionGitCommitPatchId(_) => "session_git_commit_patch_id",
         SessionEvent::AgentCacheReport(_) => "agent_cache_report",
+        SessionEvent::LlmUsage(_) => "llm_usage",
     }
 }
 

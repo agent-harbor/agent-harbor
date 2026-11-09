@@ -768,6 +768,7 @@ impl RemoteProxyServer {
             selection_turn: tokio::sync::Mutex::new(()),
             coordinator: super::switch_coordinator::SwitchCoordinator::default(),
             traffic: Default::default(),
+            usage: std::sync::OnceLock::new(),
         });
         // Account health (decision Q95) is kept in the store's health file,
         // restored here so an unhealthy mark survives a restart, and read by
@@ -849,6 +850,14 @@ impl RemoteProxyServer {
         reporter: Arc<dyn crate::account_limits::AccountLimitSink>,
     ) -> bool {
         self.shared.accounts.book.set_reporter(reporter)
+    }
+
+    /// Emit the usage record of every inference request of a capture session,
+    /// and a notice for every capture session opened, to `sink`
+    /// (`super::usage_feed`, `specs/LLM-Request-Capture.md` LRC-AREQ1). Set
+    /// once; a second call is ignored and returns `false`.
+    pub fn set_usage_sink(&self, sink: Arc<dyn super::usage_feed::UsageSink>) -> bool {
+        self.shared.accounts.usage.set(sink).is_ok()
     }
 
     /// Check accounts that answered a `401` through `check`
@@ -1575,6 +1584,11 @@ where
         placeholder = placeholder.as_ref().map(|placeholder| placeholder.shape()).unwrap_or("none"),
         "issued capture session"
     );
+    // LRC-AREQ1: the hub serves the session's usage stream from now on, so
+    // the device can subscribe before the first request completes.
+    if let Some(usage) = shared.accounts.usage.get() {
+        usage.emit(super::usage_feed::usage_item(&record, None));
+    }
     let issued = CaptureSessionIssued {
         capture_session_id: record.capture_session_id.clone(),
         ah_session_id: record.ah_session_id.clone(),

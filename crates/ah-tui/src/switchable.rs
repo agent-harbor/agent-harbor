@@ -429,6 +429,10 @@ pub enum SwitchMouseOutcome {
 /// [`TerminalModeSwitch`], so the whole switch behaviour is exercised headlessly.
 pub struct SwitchableSession {
     active: ActiveUi,
+    /// The session's usage records, each provider request counted once
+    /// (`specs/LLM-Request-Capture.md` LRC-AREQ1): the live feed the cost
+    /// and context figures of the status row are computed from.
+    usage: ah_llm_usage::UsageLedger,
     native: SessionViewerViewModel,
     activity: AgentSessionViewModel,
     native_config: TerminalConfig,
@@ -680,6 +684,7 @@ impl SwitchableSession {
             switcher_zone: None,
             follower_view_id: None,
             follower_seq: 0,
+            usage: ah_llm_usage::UsageLedger::new(),
             follower_split_mode: SplitMode::Auto,
             outer_backend: "ah".to_string(),
             click_to_open: false,
@@ -760,8 +765,19 @@ impl SwitchableSession {
         &mut self,
         event: ah_rest_api_contract::SessionEvent,
     ) -> bool {
+        // LRC-AREQ1: a usage record feeds the session's usage ledger; the
+        // Activity timeline does not show it.
+        if let ah_rest_api_contract::SessionEvent::LlmUsage(record) = &event {
+            return ah_llm_usage::LedgerExt::ingest_event(&mut self.usage, record).changed();
+        }
         let event = ah_core::rest_task_manager::session_event_from_contract(event);
         self.feed_session_event(&event)
+    }
+
+    /// The session's usage records as the live view received them, each
+    /// provider request once (LRC-AREQ1).
+    pub fn usage_ledger(&self) -> &ah_llm_usage::UsageLedger {
+        &self.usage
     }
 
     /// Propagate the Agent Activity model's live context-window usage percentage

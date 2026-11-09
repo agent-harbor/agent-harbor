@@ -590,8 +590,25 @@ pub mod test_utils {
             self.received_requests.lock().await.clone()
         }
 
-        /// Run the server, collecting all requests and responding with success to handshakes
+        /// Run the server for 30 seconds, collecting all requests and
+        /// responding with success to handshakes. A test that needs the
+        /// recorder for longer uses [`Self::serve`]: once this returns, the
+        /// socket is gone until the server runs again, and every connection
+        /// attempted meanwhile is refused.
         pub async fn run(&self) -> Result<(), ServerError> {
+            match tokio::time::timeout(std::time::Duration::from_secs(30), self.serve()).await {
+                Ok(result) => result,
+                Err(_) => {
+                    // Give a moment for the dropped server's connections to close
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    Ok(())
+                }
+            }
+        }
+
+        /// Serve, collecting all requests and responding with success to
+        /// handshakes, until the future is dropped or the listener fails.
+        pub async fn serve(&self) -> Result<(), ServerError> {
             let mut server = CommandTraceServer::new(&self.socket_path);
             let requests = Arc::clone(&self.received_requests);
 
@@ -623,22 +640,11 @@ pub mod test_utils {
                 }
             };
 
-            // Store the shutdown sender so tests can shut down the server
-            // For now, we'll use a timeout approach
-            let server_future = server.run(handler, shutdown_rx);
-            let timeout_future =
-                tokio::time::timeout(std::time::Duration::from_secs(30), server_future);
-
-            match timeout_future.await {
-                Ok(result) => result,
-                Err(_) => {
-                    // Timeout reached, drop the shutdown sender to signal shutdown
-                    drop(shutdown_tx);
-                    // Give a moment for the server to detect shutdown
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                    Ok(())
-                }
-            }
+            // The server stops once the sender is dropped, so it is held
+            // for as long as the server runs.
+            let result = server.run(handler, shutdown_rx).await;
+            drop(shutdown_tx);
+            result
         }
     }
 }

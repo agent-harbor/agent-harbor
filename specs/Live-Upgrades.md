@@ -735,9 +735,29 @@ carried across the restart ([OD-4](#od-4-a-half-typed-prompt-at-the-checkpoint))
 - **Capture.** The runner reads the draft from the input region of the
   screen, located by the declaration's `idle_prompt` pattern, or from the
   agent's own draft store where the declaration's `draft` field names one.
-  A draft the screen shows only in part (taller than the input region, or
-  collapsed into a paste placeholder) is read from that store or counts as
-  not readable; the declaration says which, per version.
+  A draft the screen shows only in part (taller than the input region,
+  collapsed into a paste placeholder, or of more than one row: a row break
+  may be the agent's wrapping of a long line and not a newline the person
+  typed, so joining the rows could restore a changed draft) is read from
+  that store or counts as not readable; the declaration says which, per
+  version. A draft of any height never blocks the checkpoint: the idle
+  prompt is recognized by the composer's own edges (the rules around Claude
+  Code's and agy's, grok's box, opencode's `╹▀` edge), so the rows of a
+  multi-line draft are not mistaken for a dialog. codex draws its composer
+  with no edge and keeps its draft only in memory (measured on 0.165.0: no
+  file, database row or app-server method holds it; `specs/evidence/live-upgrades-lu-m5/codex-draft-store.md`),
+  so the screen cannot show where the draft ends: the declaration's `draft`
+  is `EmptyOnly`, an empty composer (or its placeholder) is an empty draft,
+  and every other codex draft is not readable and is reported, never restored
+  truncated. A composer is empty only when nothing but the footer follows
+  its input row (a draft that starts with a newline has text on the rows
+  below an empty first row, which reads as a draft in every agent whose
+  composer has an edge to tell it by). The placeholder is matched whole: a
+  codex narrower than the placeholder truncates it and reads as a draft
+  (a spurious report, the safe side), and a person who types the placeholder
+  itself loses nothing but that sentence. Its footer, indented like a draft's rows, can still make a draft
+  of more than three extra rows read as unknown and block (an open item,
+  LU-M5).
 - **Restore.** After the resume is confirmed and before the runner sends
   `RunnerReplaced` (so before viewers flush the keystrokes they buffered,
   step 6 of § Stop and resume), the runner types the draft back into the

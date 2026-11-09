@@ -2694,6 +2694,9 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::AgentCacheReport(_) => {
                             "AgentCacheReport".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::LlmUsage(_) => {
+                            "LlmUsage".to_string()
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -4238,7 +4241,10 @@ fn convert_api_session_event(
         | ApiSessionEvent::SessionRepoInventorySample(_)
         | ApiSessionEvent::SessionGitCommitPatchId(_)
         | ApiSessionEvent::SessionDeepResearchCompleted(_)
-        | ApiSessionEvent::AgentCacheReport(_) => None,
+        | ApiSessionEvent::AgentCacheReport(_)
+        // A usage record (LRC-AREQ1) feeds the usage ledger of the live view
+        // and the cost reports, not the timeline.
+        | ApiSessionEvent::LlmUsage(_) => None,
         // Bridged 1:1 so in-process consumers (the TUI) see priority changes
         // the same way the REST SSE stream does.
         // The contract stamps this event in milliseconds; decode it with the

@@ -52,6 +52,8 @@ ah-llm-cost = { workspace = true }
 # `ah session traffic`: the LLM traffic visualizer's model, which the terminal
 # view renders (`specs/LLM-Traffic-Visualizer.md`).
 ah-llm-traffic = { workspace = true }
+# The live usage records (LRC-AREQ1): built, read and de-duplicated.
+ah-llm-usage = { workspace = true }
 # Agent Notification Channel M6 (TUI injection): the recorder claims its
 # session's queued events (`ah-notification-routing`) in the daemon database
 # its environment names (`ah-local-db`).

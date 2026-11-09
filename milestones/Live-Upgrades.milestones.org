@@ -492,23 +492,57 @@
         (=ask_user_question=). Startup dialogs: Claude Code's trust folder and
         custom API key (unnumbered =❯ No …= rows, indented, so not prompts),
         agy's workspace trust.
-      - [ ] Not captured: codex's =request_user_input= (the mock drops the
-        question unless codex is in plan mode with a live tool list: the
-        scripted =enterPlanMode= did not reach it), opencode's =question=
-        panel (it resolved at once), agy's edit approval and question tool (the
-        mock's =write_to_file= call was rejected), codex's and grok's trust
-        and every update prompt. The recorder's question recognizer is not
-        shown to see any of the captured dialogs; the screen rules hold
-        without it.
-      - [ ] Review findings left open (2026-11-09): the window is the only
-        guard, so a dialog of four rows or fewer under a stale echo still reads
-        as idle (none captured; every real dialog has nine or more rows); a
-        multi-line draft of three or more continuation rows reads unknown and
-        so blocks the checkpoint, which Live-Upgrades.md § draft says a draft
-        does not (the screen draft itself is unchanged); idle screens with
-        five or more rows below the prompt (Claude tip and autocomplete rows,
-        codex queued messages or a slash popup) read unknown; opencode's
-        =BarBlock= is not covered by the window.
+      - [ ] Not captured (retried by lu-m5d 2026-11-09, still not producible
+        on this lab; the recorder's question recognizer is still not shown to
+        see any of them, and the screen rules hold without it):
+        - codex's =request_user_input=: the mock drops the question unless codex
+          is in plan mode with a live tool list; the scripted =enterPlanMode=
+          does not reach it (unchanged from lu-m5c).
+        - opencode's =question= panel: with the mock at =--agent-version 1.2.27=
+          (the version whose question capability is recorded), the question as
+          the model's first answer and =OPENCODE_ENABLE_QUESTION_TOOL=1=, opencode
+          1.19.4 answers =Lab reply.= with no panel: the mock skips the step. Why
+          is not found: the =third-party/opencode= clone is from 2025 and shows
+          nothing of 1.19.4's gating. Lab modes added: =LAB_QUESTION_FIRST=1=,
+          =LAB_EXTRA_ENV=.
+        - agy's edit approval: a =write_to_file= with the required arguments
+          (=TargetFile=, =CodeContent=, =Description=, =EmptyFile=, =Overwrite=,
+          =toolSummary=, =toolAction=) is applied with no approval, in and
+          outside the trusted workspace; agy rewrites its =settings.json= on
+          start, so the lab's =toolPermission= is not honoured. agy's question
+          tool was not found.
+        - codex's and grok's trust dialogs and every update prompt: the update
+          prompts need the agent's own version check against the network, which
+          the lab blocks by design (opencode's =/update to install= hint is on
+          its home screen, in the idle fixtures).
+      - [X] Review findings of lu-m5c (2026-11-09), closed by lu-m5d:
+        a multi-line draft no longer blocks the checkpoint where the composer
+        has an edge (Claude Code and agy between rules, grok's box, opencode's
+        =╹▀= edge): the composer, not its first row, is what the window below is
+        counted from (=crates/ah-agent-activity/tests/screen_composer.rs=, real
+        four-line drafts of all five agents in =tests/fixtures/drafts/=; the
+        tests fail with the edge search reverted). The capture reads a
+        multi-row draft as unreadable instead of its first row alone
+        (=read_screen_draft= takes the frame; Live-Upgrades.md § Safe checkpoint
+        amended). opencode's =BarBlock= now has the window (the command palette,
+        captured, reads unknown). "Idle screens with five or more rows below the
+        prompt": measured, none exist apart from drafts: Claude Code's and
+        agy's, codex's and grok's slash popups, =@= completion, codex's queued
+        messages all draw above the composer.
+      - [X] codex's draft (lu-m5e, 2026-11-09; manager chose the codex-store
+        option, else report unreadable): codex 0.165.0 keeps the draft only in
+        memory (=specs/evidence/live-upgrades-lu-m5/codex-draft-store.md=), so
+        =DraftSource::EmptyOnly= reads an empty composer or its placeholder as
+        empty and every other codex draft as unreadable, never truncated
+        (=read_draft=, tests in =tests/draft.rs= fail with it off). Ctrl-C
+        writes the whole draft to =history.jsonl=: noted as an option, not used.
+      - [ ] Open: codex draws no edge and indents its footer like a draft's
+        rows, so a codex draft of more than three extra rows still reads
+        unknown (blocks the checkpoint). A dialog of four rows or
+        fewer under a stale echo still reads idle in codex's unframed layout,
+        and one of three rows or fewer under a stale echo with rules around
+        it in the others; none captured. A pointer-row menu in a grok box
+        whose rows are not numbered or pointed reads like a draft.
       - Lab: =idle-prompt-lab.sh= takes =LAB_TOOL=1= (the first answer is a
         tool call or question, =LAB_DIALOG=cmd|write|question=), =LAB_ASK=1=
         (each agent set to ask), =LAB_NOTRUST=1=, =LAB_CMD=, =LAB_MOCK_VER=
@@ -570,11 +604,23 @@
         environment, timeout, process group), the per-host 0600 result file,
         and =ProbeOutcome::Unavailable= for a host without a scenario driver
         (=crates/ah-agent-activity/tests/probe_exec.rs=).
-      - [ ] The scenario driver: the scenario files shipped with the payload,
+      - [-] The scenario driver: the scenario files shipped with the payload,
         and a =ScenarioDriver= that runs the executable through them against
-        the mock in a terminal (hooks, process tree, quit, resume). Lab-scale:
-        it needs a measured idle prompt per agent (the item above), and until
-        then every untested version reports =probe unavailable=.
+        the mock in a terminal (hooks, process tree, quit, resume).
+        - [X] The screen-only checks (lu-m5d, 613363fc29c, f1600a9a44f):
+          =PrivateTmux= (a tmux server on a private socket), the mock
+          launcher, each agent's scratch-home setup, and =run_screen_checks=:
+          a turn ends at the measured idle prompt with the reply on screen,
+          the agent quits with status 0 and prints its conversation id, and a
+          resume with that id shows the earlier reply at the idle prompt. The
+          five agents pass in the lab
+          (=crates/ah-agent-activity/tests/probe_lab_agents.rs=, ignored unless
+          =AH_PROBE_LAB_MOCK= names the mock).
+        - [ ] The hook, relay and mock checks (=turn_end_report=,
+          =tool_is_relay_child=, the mock receiving the earlier turns after the
+          resume), and the =ScenarioDriver= impl that joins them to the screen
+          checks. Until then a version outside =tested_versions= reports
+          =probe unavailable=.
 
 *** Verification
     - =checkpoint_waits_for_running_tool=, =checkpoint_waits_for_open_menu=,
@@ -646,6 +692,39 @@
       before any cargo run; =just test-rust-package= builds every helper
       binary first (tens of minutes on a fresh workspace), so use
       =test-rust-package-focused= while iterating.
+
+*** Update (2026-11-09, fleet session lu-m5d, launched by agent-upgrades)
+    - Landed on =agents=: 613363fc29c and f1600a9a44f (the probe's screen-only
+      checks on a private tmux, review fixes; five real agents pass), 97788b7718b
+      and 9c99eec77da (the composer follows its own edge, so a multi-line draft
+      does not block; opencode's window; Claude Code declared =Ruled=;
+      =read_screen_draft= finds an empty composer and reads a multi-row draft as
+      unreadable instead of truncating it; review fixes). Merge 2af3a7b2cea.
+      Each part had a separate adversarial review; the confirmed findings are
+      fixed with a test, each reverted and seen to fail.
+    - Spec amendment (Live-Upgrades.md § Safe checkpoint, "Capture"): a draft of
+      more than one row counts as not readable, and a draft of any height does not
+      block the checkpoint where the composer has an edge; codex stated as the
+      exception.
+    - Open, needs a product decision: codex's draft (see the "Negative screens"
+      item): restore the first row only (today), report every non-empty codex
+      draft as unreadable, or read codex's own draft store.
+    - Not done: the hook, relay and mock checks of the ScenarioDriver and its
+      =ScenarioDriver= impl. Scope found: =turn_end_report= can reuse the
+      installers of =ah-agents= (=notification_capability/tui.rs=,
+      =install_turn_hooks=: Grok, AntiGravity and the opencode plugin; Claude's
+      Stop hook in =claude.rs=; codex's =notify=) pointed at a script that writes
+      a marker, which needs =ah-agents= (or the hook JSON copied) on the
+      driver's side; the mock check can send a second turn after the resume and
+      read =--request-log= with =--log-body= for the first turn's text;
+      =tool_is_relay_child= needs the command relay under the supervisor, which
+      the lab does not run. A host that cannot exercise a declared check reports
+      =probe unavailable= for it.
+    - Lab notes: tmux's =send-keys C-q= does not reach grok (use =/exit=); every
+      agent prints its resume command when it quits (Claude =--resume=, codex
+      =resume=, grok =--resume=, opencode =-s=, agy =--conversation=), which the
+      driver reads; agy needs =C-c= twice; the mock's =LAB_REPLY_MS= delay does
+      not hold a turn open (a =tail -f /dev/null= tool call does).
 
 *** Hand-off (written 2026-11-08 by lu-cursor-m4, at its context limit)
     - Landed: 9997bd9096 (on =agents= through 7995b2aaed). The process-tree

@@ -514,6 +514,8 @@ ah-history-adapters = { workspace = true }
 ah-llm-cost = { workspace = true }
 # `ah session traffic` (`specs/LLM-Traffic-Visualizer.md`).
 ah-llm-traffic = { workspace = true }
+# The live usage records (LRC-AREQ1): built, read and de-duplicated.
+ah-llm-usage = { workspace = true }
 ah-mux = { workspace = true, features = ["ah-native"] }
 ah-mux-core = { workspace = true }
 # TPWI M23: the native root of trust that gates credential unwrap on a local

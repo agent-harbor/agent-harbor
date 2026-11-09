@@ -841,6 +841,19 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        // A usage record (LRC-AREQ1) is read through `ah_llm_cost::live_usage`
+        // by the consumers that need it, not shown on the timeline; logged at
+        // debug level like the other ledger facts.
+        ah_rest_api_contract::SessionEvent::LlmUsage(event) => SessionEvent::Log {
+            level: LogLevel::Debug,
+            message: format!(
+                "llm usage record {} ({})",
+                event.request_id_str(),
+                String::from_utf8_lossy(&event.role)
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
     }
 }
 

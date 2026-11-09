@@ -5230,6 +5230,7 @@ impl DefaultServerDependencies {
             workspace_events: Default::default(),
             side_effects,
             cache_warmth,
+            proxy_usage: Default::default(),
             inbox,
             reconnect_window: Default::default(),
             upgrade_marks: Default::default(),

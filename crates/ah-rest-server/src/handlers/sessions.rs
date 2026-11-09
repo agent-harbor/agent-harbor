@@ -347,6 +347,89 @@ async fn visible_candidates(
     Ok(visible)
 }
 
+/// The route [`session_team_scope_middleware`] admits a session without a row
+/// on, for its remote proxy's usage records (LRC-AREQ1).
+const PROXY_USAGE_EVENTS_ROUTE: &str = "/sessions/:id/events";
+
+/// Marks a `GET /api/v1/sessions/{id}/events` request that
+/// [`session_team_scope_middleware`] admitted only for the remote proxy's
+/// usage records of a session the hub holds no row for (LRC-AREQ1).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProxyUsageOnlyStream;
+
+fn request_extensions_admit_proxy_usage_only(extensions: &axum::http::Extensions) -> bool {
+    extensions.get::<ProxyUsageOnlyStream>().is_some()
+}
+
+/// Whether the hub holds a session row for `session_id` in `tenant_ctx`'s
+/// organization, whatever team owns it.
+async fn session_row_exists(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<bool> {
+    session_row_exists_in_org(state, tenant_ctx.org_id().as_str(), session_id).await
+}
+
+/// [`session_row_exists`] for organization `org_id`.
+async fn session_row_exists_in_org(
+    state: &AppState,
+    org_id: &str,
+    session_id: &str,
+) -> ServerResult<bool> {
+    let scope = state
+        .session_store
+        .session_team_scope_for_tenant(session_id, org_id, allow_unscoped_sessions(state))
+        .await
+        .map_err(|error| {
+            tracing::error!(session_id, error = %error, "failed to resolve session ownership");
+            ServerError::Internal("Session ownership authorization is unavailable".to_string())
+        })?;
+    Ok(scope.is_some())
+}
+
+/// The launcher on record of the session `session_id` the hub holds a row
+/// for in organization `org_id` (the user who created its task; `None` when
+/// none is recorded), or `None` when it holds no row for it there
+/// (LRC-AREQ1: the remote proxy's usage records of a session with a row are
+/// its launcher's alone).
+pub(crate) async fn session_launcher_in_org(
+    state: &AppState,
+    org_id: &str,
+    session_id: &str,
+) -> ServerResult<Option<Option<String>>> {
+    if !session_row_exists_in_org(state, org_id, session_id).await? {
+        return Ok(None);
+    }
+    let launcher = ah_local_db::LlmProxyStore::new(state.db.pool())
+        .session_launcher(session_id)
+        .await
+        .map_err(|error| {
+            tracing::error!(session_id, error = %error, "failed to read the session's launcher");
+            ServerError::Internal("Session launcher lookup is unavailable".to_string())
+        })?;
+    // A row the session store sees but the database records no launcher for
+    // is nobody's to post for (unless the deployment's users carry no id).
+    Ok(Some(launcher.flatten()))
+}
+
+/// Whether the caller (`extensions`' authenticated principal) is the user a
+/// remote proxy of its organization bound `session_id`'s usage records to.
+fn usage_bound_to_caller(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    extensions: &axum::http::Extensions,
+    session_id: &str,
+) -> bool {
+    let user_id = extensions
+        .get::<AuthenticatedTenantPrincipal>()
+        .and_then(|principal| principal.user_id.clone());
+    state
+        .proxy_usage
+        .owner_of(tenant_ctx.org_id().as_str(), session_id)
+        .is_some_and(|owner| owner.may_read(user_id.as_deref()))
+}
+
 /// Enforce the selected-team ownership contract before any session handler.
 ///
 /// This lives at the HTTP boundary rather than in selected handlers so native
@@ -481,6 +564,30 @@ pub(crate) async fn session_team_scope_middleware(
         Ok(authorized) => authorized,
         Err(error) => return error.into_response(),
     };
+    // LRC-AREQ1: the event stream of a session this hub holds NO row for,
+    // which a remote proxy of the caller's organization bound to the caller
+    // (the user who issued the device token its capture session runs on),
+    // carries that proxy's usage records alone (`crate::proxy_usage`). Only
+    // that route, and the handler is told it was admitted for them, so a row
+    // appearing later is not served on it. A session with a row is never
+    // admitted here: its ordinary team and ownership check above decides.
+    let mut req = req;
+    if !authorized && matched_path.as_str().ends_with(PROXY_USAGE_EVENTS_ROUTE) {
+        let bound_to_caller = state
+            .proxy_usage
+            .owner_of(tenant_ctx.org_id().as_str(), &session_id)
+            .is_some_and(|owner| owner.may_read(principal.user_id.as_deref()));
+        if bound_to_caller {
+            match session_row_exists(&state, &tenant_ctx, &session_id).await {
+                Ok(false) => {
+                    req.extensions_mut().insert(ProxyUsageOnlyStream);
+                    return next.run(req).await;
+                }
+                Ok(true) => {}
+                Err(error) => return error.into_response(),
+            }
+        }
+    }
     if !authorized {
         tracing::warn!(
             target: "ah_audit",
@@ -1317,6 +1424,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
         SessionEvent::SessionGitCommitPatchId(_) => "session_git_commit_patch_id",
         SessionEvent::AgentCacheReport(_) => "agent_cache_report",
+        SessionEvent::LlmUsage(_) => "llm_usage",
     }
 }
 
@@ -1514,6 +1622,12 @@ fn event_label(event: &SessionEvent) -> String {
             (true, Some(expires_at)) => format!("Agent cache report: warm until {expires_at}"),
             _ => "Agent cache report: cold".to_string(),
         },
+        SessionEvent::LlmUsage(event) => format!(
+            "LLM usage: {} {} ({})",
+            String::from_utf8_lossy(&event.model),
+            String::from_utf8_lossy(&event.role),
+            event.request_id_str()
+        ),
         SessionEvent::SessionPullRequestAttributed(event) => format!(
             "Pull request attributed: {} #{} {}",
             event.forge_kind.as_str(),
@@ -12647,8 +12761,25 @@ pub async fn stream_session_events(
     Path(session_id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
 ) -> ServerResult<Sse<SessionSseStream>> {
     tracing::info!(session_id = %session_id, "SSE: stream_session_events called");
+    // LRC-AREQ1: a session this hub holds no row for, admitted by the
+    // session scope middleware only because the caller's organization's
+    // remote proxy announced its capture session: its usage records alone,
+    // whatever row may have appeared since.
+    // A shared view gets none of them (they name the serving accounts).
+    if request_extensions_admit_proxy_usage_only(&extensions) {
+        return match viewer_scope_redacts(&query) {
+            RedactionPolicy::None => Ok(proxy_usage_only_sse(
+                &state,
+                &tenant_ctx,
+                &session_id,
+                &extensions,
+            )),
+            _ => Err(ServerError::SessionNotFound(session_id)),
+        };
+    }
     match require_tenant_session(&state, &tenant_ctx, &session_id).await {
         Ok(_) => {}
         // Self-Hosted-Fleet M15: a fleet session's status, from the daemon's
@@ -12657,6 +12788,12 @@ pub async fn stream_session_events(
             return match fleet_session_of(&state, &session_id) {
                 Some((upstream, entry)) => Ok(
                     crate::handlers::fleet_sessions::fleet_session_events(upstream, entry),
+                ),
+                // LRC-AREQ1: a session this hub holds no row for, which a
+                // remote proxy of the caller's organization bound to the
+                // caller, is served the proxy's usage records alone.
+                None if usage_bound_to_caller(&state, &tenant_ctx, &extensions, &session_id) => Ok(
+                    proxy_usage_only_sse(&state, &tenant_ctx, &session_id, &extensions),
                 ),
                 None => Err(ServerError::SessionNotFound(missing)),
             };
@@ -12672,7 +12809,91 @@ pub async fn stream_session_events(
     // the scope is still selected explicitly so the owner timeline and any
     // authenticated caller can exercise the redaction path directly.
     let policy = viewer_scope_redacts(&query);
-    build_session_event_sse(&state, &session_id, after, policy).await
+    // The remote proxy's usage records ride the owner's stream; a shared view
+    // gets none (they name the serving accounts).
+    // ... and only when they are the session's launcher's: records a proxy
+    // bound before the row existed, to anyone else, are not served on it.
+    // They are pinned to the session's launcher on record: records of anyone
+    // else (a binding made before the row existed) are never served on it,
+    // not even on a stream opened before a rebinding. A session the store
+    // reports but the database holds no launcher row for (a legacy
+    // recording) is pinned to its bound owner, when that is the caller.
+    let binding = state.proxy_usage.owner_of(tenant_ctx.org_id().as_str(), &session_id);
+    let pinned =
+        match session_launcher_in_org(&state, tenant_ctx.org_id().as_str(), &session_id).await? {
+            Some(launcher) => Some(launcher),
+            None => binding
+                .as_ref()
+                .filter(|_| usage_bound_to_caller(&state, &tenant_ctx, &extensions, &session_id))
+                .map(|owner| owner.user_id.clone()),
+        };
+    let usage = match pinned {
+        Some(pinned) if matches!(policy, RedactionPolicy::None) => Some(ProxyUsageFrames {
+            announced: binding.as_ref().is_some_and(|owner| owner.user_id == pinned),
+            frames: proxy_usage_sse_frames(&state, &tenant_ctx, &session_id, pinned, false),
+        }),
+        _ => None,
+    };
+    build_session_event_sse(&state, &session_id, after, policy, usage).await
+}
+
+/// The remote proxy's usage records a session's owner stream merges
+/// (LRC-AREQ1, [`build_session_event_sse`]).
+pub(crate) struct ProxyUsageFrames {
+    /// The records as SSE frames ([`proxy_usage_sse_frames`]).
+    frames: SessionSseStream,
+    /// Whether a remote proxy of the caller's organization had bound the
+    /// session's usage records to an owner when the stream was opened.
+    announced: bool,
+}
+
+/// The remote proxy's usage records of `session_id` for `tenant_ctx`
+/// (`crate::proxy_usage`, LRC-AREQ1) as SSE `session` frames without an id,
+/// so a client's `Last-Event-ID` keeps naming the timeline cursor: the
+/// records are not part of the durable timeline, and a reconnecting client
+/// gets the hub's backlog again (readers count each request once by its
+/// request id).
+///
+/// The frames are `pinned` to one owner's records (`proxy_usage::ProxyUsageBus::stream`):
+/// the bound owner's for a session with no row, the launcher's for a session
+/// with one. With `end_on_unbind` they end when that owner's binding goes.
+fn proxy_usage_sse_frames(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    pinned: Option<String>,
+    end_on_unbind: bool,
+) -> SessionSseStream {
+    Box::pin(
+        state
+            .proxy_usage
+            .stream(
+                tenant_ctx.org_id().as_str(),
+                session_id,
+                pinned,
+                end_on_unbind,
+            )
+            .map(|event| session_event_to_sse(event, RedactionPolicy::None)),
+    )
+}
+
+/// The event stream of a session the hub knows only from its remote proxy's
+/// usage records, for the user they are bound to: those records, live, with
+/// keep-alives. It ends when that binding goes (the client reconnects and is
+/// admitted afresh, or refused), so it never carries another owner's.
+fn proxy_usage_only_sse(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    extensions: &axum::http::Extensions,
+) -> Sse<SessionSseStream> {
+    let user_id = extensions
+        .get::<AuthenticatedTenantPrincipal>()
+        .and_then(|principal| principal.user_id.clone());
+    Sse::new(proxy_usage_sse_frames(
+        state, tenant_ctx, session_id, user_id, true,
+    ))
+    .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
 }
 
 /// Resolve the durable SSE cursor using the public contract's `from` query,
@@ -12705,7 +12926,16 @@ pub(crate) async fn build_session_event_sse(
     session_id: &str,
     after: usize,
     redact: RedactionPolicy,
+    usage: Option<ProxyUsageFrames>,
 ) -> ServerResult<Sse<SessionSseStream>> {
+    // The remote proxy's usage records (LRC-AREQ1) merged into a stream that
+    // follows the session live; the merged stream still ends when the
+    // timeline does.
+    let follows_usage = usage.as_ref().is_some_and(|usage| usage.announced);
+    let usage: SessionSseStream = match usage {
+        Some(usage) => usage.frames,
+        None => Box::pin(stream::pending()),
+    };
     // IMPORTANT: Subscribe to the live broadcaster BEFORE fetching history.
     // This closes the race where events are broadcast after we fetch history
     // but before we subscribe — which would cause those events to be lost.
@@ -12765,7 +12995,7 @@ pub(crate) async fn build_session_event_sse(
         let timeline =
             history_stream.chain(live_stream).map(Some).chain(stream::once(async { None }));
         Box::pin(
-            stream::select(timeline, warmth_stream.map(Some))
+            stream::select(timeline, stream::select(warmth_stream, usage).map(Some))
                 .take_while(|item| futures::future::ready(item.is_some()))
                 .filter_map(|item| async move { item }),
         )
@@ -12781,13 +13011,30 @@ pub(crate) async fn build_session_event_sse(
                 ahr_event_count,
                 redact,
             );
-            Box::pin(history_stream.chain(tail_stream))
+            let timeline =
+                history_stream.chain(tail_stream).map(Some).chain(stream::once(async { None }));
+            Box::pin(
+                stream::select(timeline, usage.map(Some))
+                    .take_while(|item| futures::future::ready(item.is_some()))
+                    .filter_map(|item| async move { item }),
+            )
         } else {
             tracing::info!(
                 session_id = %session_id,
                 "SSE: no live broadcaster or recordings directory, serving historical events only"
             );
-            Box::pin(history_stream)
+            // A running session this hub only mirrors (a direct session whose
+            // events it has not been sent) may still have the remote proxy's
+            // usage records (LRC-AREQ1): the owner's stream follows them when
+            // a remote proxy announced the session. Any other such stream ends
+            // with its history, as it always has: following a record that can
+            // never come would hold the connection (and a graceful shutdown)
+            // open for good.
+            if follows_usage {
+                Box::pin(history_stream.chain(usage))
+            } else {
+                Box::pin(history_stream)
+            }
         }
     } else {
         tracing::info!(

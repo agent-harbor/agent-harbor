@@ -530,6 +530,30 @@ pub struct LlmApiCallData {
     /// [`LlmTrafficData`] chunks that hold its full request and response, when
     /// the session captures its LLM traffic; empty otherwise.
     pub exchange_id: Vec<u8>,
+    /// LRC-AREQ1 (`specs/LLM-Request-Capture.md`): what the call's usage
+    /// record needs beyond the usage. Behind an `Arc`, which SSZ encodes as
+    /// its contents, so the facts do not size every `ExpectedEventRequest`
+    /// (`clippy::large_enum_variant`).
+    pub usage_facts: std::sync::Arc<LlmUsageFacts>,
+}
+
+/// What an [`LlmApiCallData`]'s usage record needs beyond the usage
+/// (`specs/LLM-Request-Capture.md` LRC-AREQ1).
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct LlmUsageFacts {
+    /// The provider's id of the request
+    /// (`ah_llm_cost::live_usage::provider_request_id`), UTF-8; empty when
+    /// unknown. The key the usage record is de-duplicated by.
+    pub request_id: Vec<u8>,
+    /// Who made the request (`main`, `subagent`, `compaction`, `auxiliary`;
+    /// `ah_llm_cost::live_usage::classify_request_role`), UTF-8.
+    pub role: Vec<u8>,
+    /// The response's usage-window headers as a JSON object of lower-case
+    /// name to value; empty when it had none.
+    pub window_headers_json: Vec<u8>,
+    /// The usage is partly estimated (a stream cut before its final usage,
+    /// counted from `message_start` plus estimated output).
+    pub estimated: bool,
 }
 
 /// The typed cache counts an [`LlmApiCallData`] carries, derived from a
@@ -2007,6 +2031,12 @@ mod tests {
             cache_observation_json: br#"{"schemaVersion":1}"#.to_vec(),
             remote_compaction: b"compaction_trigger".to_vec(),
             exchange_id: b"x-7".to_vec(),
+            usage_facts: std::sync::Arc::new(LlmUsageFacts {
+                request_id: b"req_7".to_vec(),
+                role: b"subagent".to_vec(),
+                window_headers_json: br#"{"x-codex-primary-used-percent":"3"}"#.to_vec(),
+                estimated: true,
+            }),
         };
 
         // Encode

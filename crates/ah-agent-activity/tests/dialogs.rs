@@ -65,17 +65,17 @@ fn an_agent_raised_dialog_never_reads_as_idle() {
 }
 
 /// The window below the input line is what separates the composer from the stale
-/// echo a dialog leaves above itself: the same `❯ say hi` row reads as the prompt
+/// echo a dialog leaves above itself: the same `› say hi` row reads as the prompt
 /// with the footer under it and not with a dialog under it.
 #[test]
 fn the_input_row_must_be_near_the_bottom() {
-    let footer = "❯ say hi\n──────\n  ? for shortcuts\n";
-    assert_eq!(classify("claude-code", footer), Ui::IdlePrompt);
-    let dialog = "❯ say hi\n\n Do you want to proceed?\n   Yes\n   Yes, and don't ask again\n   No, and tell me what to do differently\n Esc to cancel\n";
-    assert_eq!(classify("claude-code", dialog), Ui::Unknown);
+    let footer = "› say hi\n──────\n  ? for shortcuts\n";
+    assert_eq!(classify("codex", footer), Ui::IdlePrompt);
+    let dialog = "› say hi\n\n Do you want to proceed?\n   Yes\n   Yes, and don't ask again\n   No, and tell me what to do differently\n Esc to cancel\n";
+    assert_eq!(classify("codex", dialog), Ui::Unknown);
     // Blank rows (the terminal's empty lines) do not count against the window.
-    let padded = format!("❯ say hi\n──────\n  ? for shortcuts\n{}", "\n".repeat(30));
-    assert_eq!(classify("claude-code", &padded), Ui::IdlePrompt);
+    let padded = format!("› say hi\n──────\n  ? for shortcuts\n{}", "\n".repeat(30));
+    assert_eq!(classify("codex", &padded), Ui::IdlePrompt);
 }
 
 /// The window is exactly four non-blank rows: the rows the measured idle screens
@@ -83,7 +83,7 @@ fn the_input_row_must_be_near_the_bottom() {
 /// an echo. Pins the constant so a change to it is a decision.
 #[test]
 fn the_window_below_the_input_row_is_four_rows() {
-    let rows = |n: usize| format!("❯ say hi\n{}", "  row\n".repeat(n));
-    assert_eq!(classify("claude-code", &rows(4)), Ui::IdlePrompt);
-    assert_eq!(classify("claude-code", &rows(5)), Ui::Unknown);
+    let rows = |n: usize| format!("› say hi\n{}", "  row\n".repeat(n));
+    assert_eq!(classify("codex", &rows(4)), Ui::IdlePrompt);
+    assert_eq!(classify("codex", &rows(5)), Ui::Unknown);
 }

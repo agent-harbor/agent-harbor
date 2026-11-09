@@ -4997,6 +4997,157 @@ pub struct SessionLlmRequestCapture {
     pub exchange_id: Option<Vec<u8>>,
 }
 
+/// The `role` of a [`SessionLlmUsageEvent`] for a request of the session's
+/// main conversation (`specs/LLM-Request-Capture.md` LRC-AREQ1).
+pub const LLM_USAGE_ROLE_MAIN: &str = "main";
+/// The `role` of a request a sub-agent of the session made.
+pub const LLM_USAGE_ROLE_SUBAGENT: &str = "subagent";
+/// The `role` of a request that compacts the session's context.
+pub const LLM_USAGE_ROLE_COMPACTION: &str = "compaction";
+/// The `role` of a one-off side request (titles, summaries, quota probes).
+pub const LLM_USAGE_ROLE_AUXILIARY: &str = "auxiliary";
+
+/// The `source` of a [`SessionLlmUsageEvent`] read by the device's own
+/// capture (local MITM or explicit proxy) from the provider's response.
+pub const LLM_USAGE_SOURCE_LOCAL_PROXY: &str = "local-proxy";
+/// The `source` of a record the remote LLM proxy emitted and the hub
+/// forwarded on the session's event stream.
+pub const LLM_USAGE_SOURCE_REMOTE_PROXY: &str = "remote-proxy";
+/// The `source` of a record read from the agent's own transcript (the
+/// fallback): its counts are the provider's, but the transcript omits
+/// requests (the compaction call), so figures built on it are partial.
+pub const LLM_USAGE_SOURCE_TRANSCRIPT: &str = "transcript";
+/// The `source` of a marker, not a record: records of the session may have
+/// been lost on the way (the hub's stream fell behind, or its backlog of the
+/// session was cut). It carries no request id and no usage; figures built on
+/// the stream it came on are partial.
+pub const LLM_USAGE_SOURCE_GAP: &str = "gap";
+
+/// One usage record: the provider's usage of exactly one LLM request a
+/// session made (`specs/LLM-Request-Capture.md` LRC-AREQ1, § "Live Usage,
+/// Session Cost and Context Occupancy").
+///
+/// It carries no request or response body, so the remote proxy can emit it
+/// to the hub for a session whose plaintext it alone holds. Consumers (the
+/// session viewer's cost and context figures, the account-limits
+/// calibration) read it through `ah_llm_cost::live_usage`, which
+/// de-duplicates records by [`Self::request_id`].
+///
+/// Appended to [`SessionEvent`] as its own variant rather than as fields of
+/// [`SessionLlmRequestEvent`]: a field added to a shipped variant would
+/// break the SSZ wire compatibility with the previous fleet pin
+/// (`specs/Live-Upgrades.md` LU-AREQ7), while a new last variant is dropped
+/// by an older reader.
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLlmUsageEvent {
+    /// The provider's id of the request (Anthropic's `request-id` response
+    /// header, which Claude Code's transcript records as `requestId`;
+    /// OpenAI's `x-request-id`), else the response's message id. The
+    /// de-duplication key: a held, replayed or retried request, and a
+    /// request seen by two feeds, is counted once. Empty when neither is
+    /// known; such a record is never de-duplicated. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub request_id: Vec<u8>,
+    /// Who made the request: [`LLM_USAGE_ROLE_MAIN`],
+    /// [`LLM_USAGE_ROLE_SUBAGENT`], [`LLM_USAGE_ROLE_COMPACTION`] or
+    /// [`LLM_USAGE_ROLE_AUXILIARY`]. UTF-8; a reader treats any other value
+    /// as auxiliary.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub role: Vec<u8>,
+    /// The model the request named (the response's when the request named
+    /// none). UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub model: Vec<u8>,
+    /// The provider's usage, every category typed (EP14's normaliser);
+    /// `None` when the response reported none and nothing could be
+    /// estimated. Behind an `Arc`, like [`SessionLlmRequestEvent::usage`],
+    /// so this variant does not size every `SessionEvent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<TokenUsage>))]
+    pub usage: Option<std::sync::Arc<TokenUsage>>,
+    /// Whether [`Self::usage`] is partly estimated: a stream cut before its
+    /// final usage event, counted from its first one (Anthropic
+    /// `message_start`) plus output estimated from the streamed text.
+    pub estimated: bool,
+    /// Where the record came from: [`LLM_USAGE_SOURCE_LOCAL_PROXY`],
+    /// [`LLM_USAGE_SOURCE_REMOTE_PROXY`] or [`LLM_USAGE_SOURCE_TRANSCRIPT`].
+    /// UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub source: Vec<u8>,
+    /// The credentials account that served the request, when known. UTF-8.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
+    pub account: Option<Vec<u8>>,
+    /// The provider's usage-window headers of the response
+    /// (`anthropic-ratelimit-unified-*`, `x-codex-*`), as a JSON object of
+    /// lower-case name to value; `None` when the response had none.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_json_bytes",
+        deserialize_with = "session_event_json::deserialize_option_json_bytes"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<Object>))]
+    pub window_headers: Option<Vec<u8>>,
+    /// The Agent Harbor session that made the request. UTF-8.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
+    pub session_id: Option<Vec<u8>>,
+    /// The provider host that served it (`api.anthropic.com`). UTF-8.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
+    pub provider_host: Option<Vec<u8>>,
+    /// When the request was sent, Unix milliseconds; 0 when unknown.
+    pub started_at_ms: u64,
+    /// When its response completed (or was cut), Unix milliseconds.
+    pub completed_at_ms: u64,
+    /// Unix timestamp (seconds) of [`Self::completed_at_ms`].
+    pub timestamp: u64,
+}
+
+impl SessionLlmUsageEvent {
+    /// [`Self::request_id`] as text; empty when unknown.
+    pub fn request_id_str(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.request_id)
+    }
+}
+
 /// The `part` of a [`SessionLlmTrafficEvent`] that carries a request.
 pub const LLM_TRAFFIC_PART_REQUEST: &str = "request";
 /// The `part` of a [`SessionLlmTrafficEvent`] that carries a response.
@@ -6936,6 +7087,11 @@ pub enum SessionEvent {
     /// Code's status line). Appended last so every earlier SSZ union index
     /// is unchanged; a reader that does not know it drops it.
     AgentCacheReport(SessionAgentCacheReportEvent),
+    /// One usage record: the provider's usage of one LLM request, in every
+    /// proxy mode (`specs/LLM-Request-Capture.md` LRC-AREQ1). Appended last
+    /// so every earlier SSZ union index is unchanged; a reader that does not
+    /// know it drops it.
+    LlmUsage(SessionLlmUsageEvent),
 }
 
 /// Reconstruct a session's `associated_account`, account lineage and any
@@ -7060,6 +7216,7 @@ impl SessionEvent {
             SessionEvent::SessionDeepResearchCompleted(event) => event.timestamp,
             SessionEvent::SessionGitCommitPatchId(event) => event.timestamp,
             SessionEvent::AgentCacheReport(event) => event.timestamp,
+            SessionEvent::LlmUsage(event) => event.timestamp,
         }
     }
 

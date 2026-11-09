@@ -2131,6 +2131,13 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         );
         server.set_limit_reporter(reporter);
         tracing::info!("serve-remote reports the limit windows it parses to the server");
+        // LRC-AREQ1: the usage record of every request it serves goes to the
+        // same server, which forwards it on the session's event stream; the
+        // service token needs the `llm-usage:write` scope for them.
+        server.set_usage_sink(llm_api_proxy::remote::UsageForwarder::start(
+            client.clone(),
+            llm_api_proxy::remote::usage_feed::USAGE_QUEUE_CAPACITY,
+        ));
         tracing::info!(%advertised, "pushing the CA fingerprint report to the Agent Harbor server");
         let tracker = Arc::new(llm_api_proxy::remote::CustodyTracker::new());
         let custody = tracker.snapshot(&credentials_config).await;
@@ -12054,6 +12061,7 @@ timeline:
                 request_body_bytes: 12,
                 response_body_bytes: 34,
                 timing: llm_api_proxy::mitm::RequestTiming::default(),
+                usage_headers: Default::default(),
             })
             .expect("capture receiver must be live");
 

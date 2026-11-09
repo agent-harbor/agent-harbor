@@ -56,7 +56,20 @@ names the mock binary; `LAB_ROOT` the scratch directory).
   command, so it reads as the idle prompt. The picker is the person's own;
   agent-raised questions come from the recorder's question recognizer, which
   wins over the prompt. The same holds for any overlay that leaves the
-  composer visible (opencode's command palette was not captured).
+  composer visible. opencode's command palette is captured
+  (`tests/fixtures/idle-prompts/opencode-command-palette.screen`): it leaves
+  the composer and its `╹▀` edge on screen with the palette's rows below, so
+  the idle prompt requires at most four rows under that edge, as under the
+  closing edge of the other composers.
+- Measured 2026-11-09 (the declared versions), with a four-line draft
+  (`tests/fixtures/drafts/`): Claude Code and agy draw the composer between two
+  rules, so the draft's rows sit between them; grok's box grows with the
+  draft; opencode's bar block grows upward of the model row; codex draws
+  the continuation rows indented with no edge, directly above its footer.
+  Slash popups (`/m`, `@`), codex's queued follow-up messages and Claude
+  Code's agent list are drawn **above** the composer in all five, so they
+  never add rows below it; the only screens measured with five or more rows
+  below the first prompt row were multi-line drafts.
 - The drafts (`read_screen_draft`) read only a prompt at the start of a row:
   grok's boxed and opencode's bar block drafts are reported unreadable, which
   is the safe side.

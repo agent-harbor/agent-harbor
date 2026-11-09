@@ -1377,6 +1377,7 @@ dependencies = [
  "ah-lib-loader",
  "ah-llm-cost",
  "ah-llm-traffic",
+ "ah-llm-usage",
  "ah-local-db",
  "ah-logging",
  "ah-m15-substrate",
@@ -2796,6 +2797,17 @@ dependencies = [
  "serde",
  "serde_json",
  "utoipa",
+]
+
+[[package]]
+name = "ah-llm-usage"
+version = "0.6.17"
+dependencies = [
+ "ah-domain-types",
+ "ah-llm-cost",
+ "ah-rest-api-contract",
+ "chrono",
+ "serde_json",
 ]
 
 [[package]]
@@ -4450,6 +4462,7 @@ dependencies = [
  "ah-ipc",
  "ah-llm-cost",
  "ah-llm-traffic",
+ "ah-llm-usage",
  "ah-local-db",
  "ah-logging",
  "ah-mux",
@@ -12461,6 +12474,7 @@ dependencies = [
  "ah-domain-types",
  "ah-ipc",
  "ah-llm-cost",
+ "ah-llm-usage",
  "ah-local-db",
  "ah-logging",
  "ah-notification-routing",
