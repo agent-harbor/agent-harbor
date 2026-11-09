@@ -1,0 +1,84 @@
+#+TITLE: The session viewer keeps a dead heuristic for a narrow VS16 cell
+* Issue
+  :PROPERTIES:
+  :status: filed (UX hunt, 2026-11-09; g37 follow-up 6, decided (a) by the manager on 2026-11-09)
+  :recorded: 2026-11-09
+  :observed_in: agent-harbor eafae8634, vt100 fork blocksense-network/vt100-rust agent-harbor 449605d, tmux 3.6a
+  :area: crates/ah-tui/src/view/session_viewer.rs (ansi_content_to_spans), specs/ah-agent-record.md §7.2
+  :related: issues/2026-11-09-the-recorder-corrects-its-vt100-parser-from-outside-instead-of-in-the-fork.org, issues/2026-11-09-a-replayed-screen-joins-emoji-cells-the-program-wrote-apart.org
+  :END:
+
+* Observed
+
+  =ansi_content_to_spans= re-parses each formatted line of the agent's
+  screen in a 1x1000 vt100 parser. It kept an arm from the time
+  =TerminalState= wrote a blank after a character that VARIATION
+  SELECTOR-16 made two columns wide: a cell that is not wide, ends in
+  U+FE0F and that =unicode-width= measures two columns wide was drawn with
+  its selector, and a =covered= flag then skipped the next cell when it
+  started with a space, or the character was drawn as a blank when the
+  next cell held something else. Its comment still described that blank.
+
+  Since the fork makes such a character a real wide cell (b6f1208, kept
+  at 449605d), the arm is dead. The fork leaves a narrow cell holding a
+  two-column VS16 character only in the last column: =widen_cluster=
+  widens every other one when the selector is appended, and a selector
+  that reaches a character from the first column of the wrapped row
+  below reaches the last column too. The formatted line the viewer
+  parses (=row_by_global_index_formatted=, no BS, DCH or ICH) writes each
+  cell's contents in one piece, so the viewer's parser widens again every
+  such cell the recorder kept narrow, the recorder's last-column one and
+  one a DCH moved left of it included, except in its own column 999. There
+  the arm had no next cell and drew the first character, as the plain
+  narrow arm does. =covered= could never be set.
+
+  Checked with a probe that made the arm assert it had no next cell,
+  through the live viewer's real =SwitchableSession= at 40x6, for 17
+  inputs: the last column, then a space after it; DCH and ICH moving it;
+  a selector after a wrap and after a BS; ECH and EL over a continuation;
+  the cell pairs of the replayed-screen issue written apart. The arm was
+  never reached. Old recordings are replayed through the current
+  =TerminalState= and fork, so they give the same screens.
+
+  tmux 3.6a (=tmux -L landing6 -f /dev/null new-session -d -x 20 -y 6=,
+  bytes written with =stty -opost=, read with =capture-pane -p= and
+  =#{cursor_x},#{cursor_y}=):
+
+  | bytes                                                   | tmux 3.6a                       | cursor |
+  |---------------------------------------------------------+---------------------------------+--------|
+  | =CSI 1;20H= U+26A0 U+FE0F                               | one column wide at c19          | 19,0   |
+  | =CSI 1;20H= U+26A0 U+FE0F =CSI 1;1H= =CSI P= =CSI 1;20H= SP | one column wide at c18, space c19 | 20,0 |
+  | =CSI 1;5H= U+26A0 U+FE0F SP =x=                         | wide at c4-5, space c6, =x= c7  | 8,0    |
+
+  No input makes the heuristic draw differently from tmux, because no
+  input reaches it with a next cell.
+
+* Expected
+
+  The viewer draws the cells the fork's parser holds, without guessing at
+  widths the parser no longer leaves wrong (decision (a): the widened
+  cell is a real wide cell in the fork, and the viewer's heuristic goes).
+  A narrow cell draws its first character; a wide cell draws as §7.2
+  "Where the parser follows xterm" describes.
+
+* Tests
+
+  No test can fail first: the removed code is unreachable. The existing
+  viewer tests guard the removal, among them ah-tui
+  =live_recorder_repaint= =the_viewer_draws_a_character_with_vs16_two_columns_wide=
+  (a wide VS16 cell, one written over, and one in the agent's last
+  column) and =the_viewer_draws_an_emoji_cluster_two_columns_wide=.
+
+* Not yet known
+
+  - A DCH can move a last-column VS16 character, which the recorder and
+    tmux keep one column wide, left into the row (the second row of the
+    table). The viewer's re-parse widens it there, so the rest of that
+    viewer line is one column right of the recorder's grid. That comes
+    from re-parsing the formatted line, not from the removed heuristic,
+    and how tmux's client draws that cell on an outer terminal was not
+    measured.
+  - The viewer's 1-row parser panics under debug overflow checks
+    (=Grid::col_wrap=, =prev_pos.row -= scrolled=) when a formatted line
+    runs past its column 999, which only an agent row wider than 1000
+    columns can do.
