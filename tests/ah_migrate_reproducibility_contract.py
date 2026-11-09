@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 from typing import Callable
@@ -631,11 +632,28 @@ def validate_source_identity() -> None:
         1,
         "platform Cargo.lock",
     )
-    require_count(
+    # The hash lives in `gitDeps`, beside the revision it was computed for,
+    # and `gitDepHashes` projects it out after checking that revision against
+    # Cargo.lock (nix/packages.nix). Reading the pair together is the point: a
+    # fixed-output derivation is named by its hash, so a stale hash left behind
+    # by a lock bump builds the previous source wherever that path is already
+    # in a store or a binary cache, and reports nothing.
+    sqlx_entry = re.search(
+        r'"sqlx-core-0\.8\.0" = \{\s*rev = "(?P<rev>[0-9a-f]{40})";'
+        r'\s*hash = "(?P<hash>[^"]+)";\s*\};',
         PACKAGES_NIX.read_text(encoding="utf-8"),
-        f'"sqlx-core-0.8.0" = "{SQLX_FOD}";',
-        1,
-        "Nix SQLx fixed-output hash",
+    )
+    require(
+        sqlx_entry is not None,
+        "Nix SQLx git dependency must declare a revision beside its output hash",
+    )
+    require(
+        sqlx_entry.group("rev") == SQLX_REV,
+        "Nix SQLx git dependency revision does not match the locked revision",
+    )
+    require(
+        sqlx_entry.group("hash") == SQLX_FOD,
+        "Nix SQLx fixed-output hash changed",
     )
 
 
