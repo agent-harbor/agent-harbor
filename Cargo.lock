@@ -1730,6 +1730,7 @@ dependencies = [
  "ethereum_ssz",
  "ethereum_ssz_derive",
  "hex",
+ "libc",
  "shell-words",
  "tempfile",
 ]
@@ -3485,7 +3486,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tui-textarea",
- "unicode-width 0.2.0",
  "vt100",
  "winapi",
 ]
@@ -20044,9 +20044,10 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 [[package]]
 name = "vt100"
 version = "0.16.2"
-source = "git+https://github.com/blocksense-network/vt100-rust?branch=agent-harbor#2a2fc6a79f70900e9d2e3e2c2fee44cdf008b1ae"
+source = "git+https://github.com/blocksense-network/vt100-rust?branch=agent-harbor#449605dd24e8901fdc6dafa868c1ad9db0ae56ad"
 dependencies = [
  "itoa",
+ "unicode-segmentation",
  "unicode-width 0.2.0",
  "vte",
 ]

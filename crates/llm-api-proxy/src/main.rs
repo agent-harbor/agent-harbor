@@ -4890,6 +4890,16 @@ async fn wait_for_notification_subscriber(
     }
 }
 
+/// The command-trace shim `raw-tls-mitm-launch` preloads into its child.
+///
+/// Order: an explicit `--shim`, then `AH_COMMAND_TRACE_SHIM` (both taken as
+/// given, even when they name a file other than the shim this process runs
+/// under), then the shim already loaded into this process, then the
+/// executable's `deps/`. The loaded shim comes before the search so that a
+/// launcher started under a session's shim gives its child that same file:
+/// propagation then adds nothing and the child loads one copy, where a
+/// `deps/` copy beside it made every hook run twice on Linux
+/// (`specs/Command-Execution-Tracing.md`, "Several copies of the shim").
 fn resolve_command_trace_shim(
     explicit: Option<PathBuf>,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -4898,6 +4908,9 @@ fn resolve_command_trace_shim(
     }
     if let Some(path) = std::env::var_os("AH_COMMAND_TRACE_SHIM") {
         return Ok(PathBuf::from(path));
+    }
+    if let Some(path) = ah_command_trace_proto::shim_artifact::loaded_in_process() {
+        return Ok(path);
     }
 
     let current_exe = std::env::current_exe()?;

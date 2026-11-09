@@ -9505,15 +9505,24 @@ fn skip_ansi_escape_sequence(data: &[u8], start: usize) -> usize {
 ///
 /// Search order:
 /// 1. `AH_CMDTRACE_SHIM_PATH` env var (explicit override)
-/// 2. Next to the current executable
-/// 3. Current executable's deps/lib siblings
-/// 4. Workspace Cargo target directory (dev builds)
+/// 2. The shim already loaded into this process
+///    ([`ah_command_trace_proto::shim_artifact::loaded_in_process`]): a
+///    recorder started under a session's shim gives the recorded command that
+///    same file, which it would inherit by propagation anyway, so the command
+///    loads one copy (`specs/Command-Execution-Tracing.md`, "Several copies of
+///    the shim")
+/// 3. Next to the current executable
+/// 4. Current executable's deps/lib siblings
+/// 5. Workspace Cargo target directory (dev builds)
 fn find_command_trace_shim_lib() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("AH_CMDTRACE_SHIM_PATH") {
         let candidate = PathBuf::from(path);
         if candidate.is_file() {
             return Some(candidate);
         }
+    }
+    if let Some(loaded) = ah_command_trace_proto::shim_artifact::loaded_in_process() {
+        return Some(loaded);
     }
 
     let mut search_dirs = Vec::new();

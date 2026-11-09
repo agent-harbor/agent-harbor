@@ -1,0 +1,39 @@
+#+TITLE: A replayed screen joins emoji cells the program wrote apart
+* Issue
+  :PROPERTIES:
+  :status: filed (UX hunt, 2026-11-09; found reviewing g37 follow-up 4, a limit of vt100 fork 449605d)
+  :recorded: 2026-11-09
+  :observed_in: vt100 fork blocksense-network/vt100-rust agent-harbor 449605d
+  :area: the vt100 fork's Screen::text (extend_emoji_cluster) and its formatted output (contents_formatted, contents_diff, state_diff); every consumer that rebuilds a screen from that output
+  :related: specs/ah-agent-record.md §7.2 ("An emoji cluster is one cell")
+  :END:
+
+* Observed
+
+  Since 449605d the fork appends a character to the cell before the cursor
+  when it joins that cell's emoji cluster (the character after a ZWJ, an
+  emoji modifier or a regional indicator). Like tmux, it decides from the
+  cursor position only. A program can still put two such characters in
+  adjacent cells separately: it writes 🏽 first, then moves the cursor back
+  and writes 👍 before it. Or the two can sit on either side of the end of
+  a wrapped row. The live screen then has two cells.
+
+  =contents_formatted=, =contents_diff= and =state_diff= write the cells
+  out in order. Replaying that output into a fresh parser joins them into
+  one cell, so the rebuilt screen differs from the original. Before
+  449605d these screens were rebuilt exactly. The reviewer reproduced
+  this with a probe; there is no test for it yet.
+
+* Expected
+
+  Formatted output rebuilds the screen it came from
+  (=assert_reproduces_state= in the fork's tests holds for every screen),
+  for example by having the formatter break the join between two adjacent
+  cells it must keep apart.
+
+* Not yet known
+
+  - Whether any agent writes such a screen. The 224 local recordings were
+    not scanned for this case.
+  - Which consumers rebuild screens from formatted output in a way where
+    the difference shows (the viewer's per-line re-parse, snapshots).

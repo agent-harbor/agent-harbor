@@ -71,7 +71,6 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = "0.3"
 tui-textarea = { workspace = true }
-unicode-width = { workspace = true }
 vt100 = { workspace = true }
 
 [dev-dependencies]
