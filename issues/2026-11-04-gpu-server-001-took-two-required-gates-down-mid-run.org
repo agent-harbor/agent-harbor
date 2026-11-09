@@ -1114,6 +1114,30 @@
    sibling's result was in the logs I had already read. Three host checks sent
    to the next reader would have come back clean and cost them the time.
 
+* Addendum to the eighteenth: the same SIGKILL at 42 minutes, not 100
+
+  =Build package | x86_64-linux= on a9e5c3362f was killed the same way on the
+  ephemeral runner =garm-gerdbjhuoazv=:
+
+  | started   | 18:23:20Z                                   |
+  | completed | 19:05:09Z (*41.8 min*)                      |
+  | last line | =agent-harbor-background> Executing cargoBuildHook= at 19:03:33 |
+  | exit      | *137* = 128+9, SIGKILL                      |
+
+  The eighteenth entry recorded this at 100 minutes and read it as "killed from
+  outside". Forty-two minutes says the same thing and removes duration as the
+  variable: it is not a job creeping up on a cap, it is the ephemeral pool
+  killing a build partway through. The kill leaves no line in the job log
+  because the kernel logs it on the host, which is where the next look belongs
+  (=dmesg= on the GARM guest, or the pool's own accounting).
+
+  Both package legs on this sha therefore failed for host reasons and neither is
+  the tree: ENOSPC on m3 (next entry) and SIGKILL on a GARM guest here. For the
+  record, since this sha is the one carrying the GC-roots change:
+  =scripts/nix-pkg-build.sh= does not source =scripts/lib/nix-gc-roots.sh= --
+  only the two Linux stagers and the three =build-*-darwin= recipes do -- so the
+  package build does not touch the changed code at all.
+
 * Nineteenth entry: m3 ran out of disk under the campaign's own promotion run
 
   =Build package | aarch64-darwin= on promotion sha a9e5c3362f failed on
@@ -1182,3 +1206,87 @@
   =Rust tests | aarch64-darwin= had not started and runs on this same host. So
   the campaign's last open question is not a defect in the tree: it is 42 GiB on
   one Mac.
+
+  /Superseded by the twentieth entry below: =lint= did report, and the host
+  problem on m3 was not only the disk./
+
+* Twentieth entry: three =attic watch-store= processes held 98.4% of m3's file table
+
+  The morning after the disk recovered on its own (35 -> 70 GiB, no sweep
+  needed), m3 stopped being able to run =git push= at all. =kern.num_files= sat
+  at *524251 of 524288*, and it was not climbing -- it was clamped, because
+  opens were already failing.
+
+** The errors a full file table invents
+
+  This is the second time this campaign has been sent after a phantom by this
+  condition, so it is worth listing what it says instead of what it means:
+
+  | =cargo=        | dozens of =E0463 can't find crate= in a crate that just built |
+  | =git config=   | =fatal: bad config line 15 in file ~/.config/git/config=      |
+  | =git rebase=   | exits non-zero, which my own script read as a *conflict*       |
+  | =git status=   | =could not open directory 'docs/app/cli/'=                    |
+  | pre-push hook  | =cannot create a temporary file to enter the dev shell=        |
+
+  None of those name the real subsystem. The rebase one is the worst: a script
+  that treats a non-zero =git rebase= as a conflict will report a conflict that
+  does not exist, and mine did.
+
+** What held them
+
+  | fds        | process                                              | age   |
+  |------------+------------------------------------------------------+-------|
+  | 189168     | =attic watch-store --jobs 1 metacraft-private-infrastructure= | 1d08h |
+  | 166093     | same                                                 | 2d00h |
+  | 160536     | same                                                 | 19h51 |
+  | *515797*   | *= 98.4% of 524288*                                  |       |
+
+  All three owned by =_github-runner-mcl=, all three orphaned to PPID 1.
+  =attic watch-store= watches the Nix store, and on macOS that is *kqueue, which
+  costs one descriptor per watched path*: ~170k store paths cost ~170k
+  descriptors per watcher. Nothing reaps them, so each new one adds a full set,
+  which is why the table filled over days rather than during one job.
+
+** A method error worth recording, because it cost the right answer
+
+  I ran =lsof= unprivileged, saw 12k descriptors against the kernel's 524k, and
+  concluded "not a leak -- the ceiling is just too low for this host's role". I
+  then proposed killing four leaked =agentharborfs= test daemons.
+
+  *Unprivileged =lsof= cannot see other users' open files, and the runners do
+  not run as me.* The 40x gap between 12k and 524k was the finding, and I
+  explained it away instead of chasing it. =sudo lsof= produced the real answer
+  in one command. The four daemons I had fingered hold *15 to 19 descriptors
+  each* -- killing them would have freed 0.013% and fixed nothing.
+
+  They are real leaks (5 and 9 days old, from a =cargo-target= build tree, one
+  serving =/Users/Shared/.aht-4c082e2b/run-87665/=) and worth cleaning, but they
+  were never this. Nor was the =AgentHarbor-0.6.15-arm64.dmg= still attached at
+  =/Volumes/AgentHarbor= from a packaging job on agent-harbor-001.
+
+** Where the fix belongs
+
+  Not in this repository, and not in dotfiles: the =watch-store= instances come
+  from the *infra* runner setup. Dotfiles' own =bin/cache-push= does an explicit
+  =attic push= after a build and has no watch cost, which is the pattern to
+  prefer on a macOS host. Infra should either stop running =watch-store= on the
+  macOS runners or supervise it so exactly one runs and is reaped.
+
+  Immediate relief is =sudo kill= on the three, which returns ~515k descriptors
+  at once and loses only an opportunistic push. Handed to the operator in a
+  split pane with the measurement, since killing an infra service on a host
+  holding CI jobs is not mine to decide.
+
+** Why it matters to this campaign's conclusion
+
+  =Build package | aarch64-darwin= is a required context on PR #663 *and it runs
+  on this host*. So does =Rust tests | aarch64-darwin=. Any failure either
+  reports while the file table is full has to be re-read before it is believed,
+  and the eighteenth entry's habit of reaching for the tree first is exactly the
+  wrong instinct here.
+
+  The nineteenth entry closed by saying the campaign's last open question was
+  "42 GiB on one Mac". That was wrong twice over. The disk recovered without a
+  sweep, and =lint= did report on a9e5c3362f -- see the gc-roots issue: it
+  failed because the *test's own sandbox* still lived in the private /tmp, which
+  is fixed and waiting on this push.
