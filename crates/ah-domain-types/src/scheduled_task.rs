@@ -384,10 +384,15 @@ pub struct ScheduledTaskRunExtras {
 /// * `Pending`      -- claimed, not yet started.
 /// * `Provisioning` -- dispatcher accepted the fire and is preparing
 ///   the downstream task (S.5; populated by the FireDispatcher).
-/// * `Running`      -- dispatcher is processing the fire.
-/// * `Succeeded`    -- terminal success.
-/// * `Failed`       -- terminal failure.
-/// * `Cancelled`    -- operator-initiated termination.
+/// * `Running`      -- dispatched: the dispatcher is processing the fire,
+///   or (a `task` target) the task it created is still running; the run
+///   takes that task's outcome when it ends.
+/// * `Succeeded`    -- terminal success: the task completed, the inbound
+///   was accepted, the system task ran.
+/// * `Failed`       -- terminal failure: the dispatch or the task failed,
+///   or the run exceeded `timeout_secs`.
+/// * `Cancelled`    -- operator-initiated termination, or the task was
+///   cancelled or stopped.
 /// * `Skipped`      -- never dispatched (concurrency-forbid, misfire
 ///   window exceeded).
 /// * `Replaced`     -- terminal entry-state: a more recent fire

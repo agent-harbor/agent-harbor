@@ -266,7 +266,7 @@ task-level diff endpoint; prefer `ah snapshot diff`, `ah branch diff`, or
 ## 2.1) Scheduled Tasks
 
 Scheduled Tasks are regular Agent Harbor tasks whose execution is triggered
-automatically on a schedule (cron expression, ISO 8601 interval, or RRULE
+automatically on a schedule (cron expression, interval, or RRULE
 subset). Every option that controls **how** a task runs is reusable from
 `ah task create`; the scheduling layer adds the trigger.
 
@@ -274,13 +274,13 @@ See [Scheduled-Tasks.md](../Scheduled-Tasks.md) for the full semantics
 (timezone handling, jitter, concurrency policy, misfire policy, history
 retention) and the run-history data model.
 
-### ah task --schedule
+### ah task create --schedule
 
 ```text
-ah task --schedule <SPEC> [SCHEDULING_OPTIONS] [TASK_OPTIONS] [BRANCH_NAME]
+ah task create --schedule <SPEC> [SCHEDULING_OPTIONS] [TASK_OPTIONS] [BRANCH_NAME]
 ```
 
-When `--schedule` is provided, `ah task` creates a **Scheduled Task** record
+When `--schedule` is provided, `ah task create` creates a **Scheduled Task** record
 (POST `/api/v1/scheduled-tasks`) rather than launching a one-off task. All
 other `ah task` flags (prompt, agent, sandbox profile, workspace, fleet,
 delivery, etc.) carry over to the stored `task_spec` and are reused on each
@@ -301,44 +301,50 @@ aliases in a future revision):
 | `--schedule-notify-on-failure`    | Emit a `ScheduledTaskFailed` Notification Routing notification on terminal Failed transitions (S.8).                       | off                 |
 | `--schedule-name <NAME>`          | Scheduled task display name; the host enforces uniqueness within the tenant. Defaults to the positional `BRANCH` argument. | derived from BRANCH |
 
-**SPEC syntax**:
+**SPEC syntax** (the `<SPEC>` is classified by its prefix):
 
-- **Cron** (5-field POSIX): `"0 * * * *"`, `"15 9 * * 1-5"`, `"@daily"`,
-  `"@hourly"`.
-- **Interval** (ISO 8601 duration): `"PT2H"`, `"PT30M"`, `"P1D"`.
-- **RRULE** (RFC 5545 subset): `"FREQ=WEEKLY;BYDAY=MO"`,
-  `"FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9"`.
-- **Natural-language hint**: `"every hour"`, `"every weekday at 9am"`.
-  The CLI translates this via the server's
-  `POST /api/v1/scheduled-tasks/validate-schedule` endpoint before saving.
+- **Cron** (5-field POSIX, no prefix): `"0 * * * *"`, `"15 9 * * 1-5"`,
+  `"@daily"`, `"@hourly"`.
+- **Interval** (`every:<SECS>`): `"every:7200"`, `"every:1800"`.
+- **RRULE** (`rrule:<RULE>`, RFC 5545 subset): `"rrule:FREQ=WEEKLY;BYDAY=MO"`,
+  `"rrule:FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9"`.
+
+Planned, not yet accepted on the command line: ISO 8601 durations
+(`"PT2H"`), a bare RRULE without the `rrule:` prefix (today it is read as
+a cron expression), and natural-language hints (`"every
+weekday at 9am"`; the `manager.scheduled_task.parse_natural` tool
+implements the translation). The short flag forms `--timezone`, `--jitter`,
+`--concurrency` and `--name` are reserved likewise.
 
 **Examples**:
 
 ```bash
-# Every hour, marketing hashtag scan (delegated agent)
-$ ah task --schedule "0 * * * *" \
-    --prompt "Review tweets posted in the last hour with the configured hashtag and reply per the marketing AGENTS.md" \
-    --delegated-agent acme-mastodon-growth \
-    --name marketing-hashtag-hourly
+# Hourly review of the repository's open pull requests
+$ ah task create --schedule "0 * * * *" \
+    --prompt "Review the pull requests opened in the last hour and comment per AGENTS.md" \
+    --schedule-name pr-review-hourly
 
 # Daily summary at 9am Berlin time
-$ ah task --schedule "0 9 * * *" --timezone "Europe/Berlin" \
+$ ah task create --schedule "0 9 * * *" --schedule-timezone "Europe/Berlin" \
     --prompt "Summarize yesterday's product news from the configured RSS feeds and post a Markdown digest." \
     --agent claude --model sonnet \
-    --name daily-news-summary-berlin
+    --schedule-name daily-news-summary-berlin
 
 # Periodic competitor site visit, every 2 hours with 5-minute jitter
-$ ah task --schedule "PT2H" --jitter 300 \
+$ ah task create --schedule "every:7200" --schedule-jitter 300 \
     --prompt "Visit the configured competitor URLs; surface relevant headlines for the operator's review queue." \
     --agent claude \
-    --concurrency replace \
-    --name competitor-headlines-2h
+    --schedule-concurrency replace \
+    --schedule-name competitor-headlines-2h
 
 # Weekly Monday morning report (RRULE)
-$ ah task --schedule "FREQ=WEEKLY;BYDAY=MO;BYHOUR=9" --timezone "Europe/London" \
+$ ah task create --schedule "rrule:FREQ=WEEKLY;BYDAY=MO;BYHOUR=9" --schedule-timezone "Europe/London" \
     --prompt "Generate the weekly engineering status report." \
-    --name weekly-status-monday
+    --schedule-name weekly-status-monday
 ```
+
+A `delegated_agent_inbound` target has no `ah task create` flag; it is
+created over REST (`POST /api/v1/scheduled-tasks`) or by the manager agent.
 
 ### ah scheduled-task
 

@@ -22,18 +22,22 @@ use std::time::Instant;
 
 use ah_domain_types::scheduled_task::{
     ConcurrencyPolicy, MisfirePolicy, RunState, ScheduledTask, ScheduledTaskRun,
-    ScheduledTaskStatus,
+    ScheduledTaskRunExtras, ScheduledTaskSpec, ScheduledTaskStatus,
 };
 use ah_local_db::dialect::portable;
 use ah_local_db::{ScheduledTasksDbError, ScheduledTasksStore};
-use ah_scheduled_tasks_parser::{next_fire, preview_fires_until, preview_fires_until_cap};
+use ah_scheduled_tasks_parser::{
+    next_fire_for_task, preview_fires_for_task_until, preview_fires_until_cap,
+    scheduled_next_fire_at,
+};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use sqlx::AnyPool;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 use crate::clock::Clock;
-use crate::fire_dispatcher::{DispatchError, FireDispatcher};
+use crate::fire_dispatcher::{FireDispatcher, TargetTaskOutcome};
+use crate::retention::reap_history;
 
 // ---------------------------------------------------------------------
 // RunnerConfig
@@ -98,6 +102,18 @@ pub struct RunnerConfig {
     /// kept around as a debugging trail before the reaper deletes
     /// them.  Defaults to 24 hours.
     pub wakeup_signal_retention: std::time::Duration,
+
+    /// How often the history reaper applies every task's
+    /// `history_retention`, measured on the Runner's [`Clock`] (spec §
+    /// "History retention": "Pruning runs daily"). The first pass runs when
+    /// the Runner starts. `None` disables the reaper. Defaults to 24 hours.
+    pub history_reaper_interval: Option<std::time::Duration>,
+
+    /// The least real time between two passes that follow in-flight runs'
+    /// downstream tasks ([`Runner::track_running_runs`]); the loop's own
+    /// cadence (`poll_interval`, or the burst interval after a wakeup) is the
+    /// upper bound. Defaults to 1 second.
+    pub run_tracking_interval: std::time::Duration,
 }
 
 impl Default for RunnerConfig {
@@ -110,6 +126,8 @@ impl Default for RunnerConfig {
             wakeup_burst_interval: Some(std::time::Duration::from_millis(50)),
             wakeup_reaper_interval: Some(std::time::Duration::from_secs(60)),
             wakeup_signal_retention: std::time::Duration::from_secs(24 * 60 * 60),
+            history_reaper_interval: Some(std::time::Duration::from_secs(24 * 60 * 60)),
+            run_tracking_interval: std::time::Duration::from_secs(1),
         }
     }
 }
@@ -196,6 +214,12 @@ pub struct Runner<C: Clock, F: FireDispatcher> {
     /// `prune_consumed_wakeup_signals` call.  `None` until the first
     /// sweep; gates the reaper to its configured cadence.
     last_wakeup_reaper_at: Option<Instant>,
+    /// Clock instant of the most recent history-reaper pass; `None` until
+    /// the first (at startup).
+    last_history_reap_at: Option<DateTime<Utc>>,
+    /// Real-wallclock instant of the most recent
+    /// [`Runner::track_running_runs`] pass.
+    last_run_tracking_at: Option<Instant>,
 }
 
 impl<C: Clock, F: FireDispatcher> Runner<C, F> {
@@ -226,6 +250,8 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
             shutdown_rx,
             last_wakeup_observed_at: None,
             last_wakeup_reaper_at: None,
+            last_history_reap_at: None,
+            last_run_tracking_at: None,
         };
         let handle = RunnerHandle {
             wakeup_tx,
@@ -265,8 +291,13 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
             }
         }
         loop {
-            // 1. Read due rows + process each.
+            // 0. Resume tasks whose `paused_until` has passed, before the
+            //    due query, so a released hold fires on its recomputed
+            //    schedule rather than catching up a stale fire.
             let now = self.clock.now();
+            self.resume_held_tasks(now).await;
+
+            // 1. Read due rows + process each.
             let due = {
                 let store = ScheduledTasksStore::new(&self.pool);
                 match store.due_now(now).await {
@@ -291,8 +322,23 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
                 }
             };
             for row in due {
+                // A due row still carrying a passed `paused_until` was held:
+                // it resumes (fresh `next_fire_at`) instead of releasing the
+                // stale fire the hold covered. The sweep above handles it
+                // too; this closes the window of a clock that moved between
+                // the two.
+                if row.paused_until.is_some() {
+                    self.resume_held_task(&row, now).await;
+                    continue;
+                }
                 self.process_due_row(row, now).await;
             }
+
+            // 1a. Dispatch the `Pending` runs a REST `trigger` queued.
+            self.dispatch_pending_runs(self.clock.now()).await;
+
+            // 1a'. End the runs whose downstream task has ended.
+            self.maybe_track_running_runs().await;
 
             // 1b. (S.8) Sweep for runs whose per-task `timeout_secs`
             //     has elapsed; flip them to Failed(failure_reason="Timeout")
@@ -313,6 +359,9 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
             //     Gated to `wakeup_reaper_interval` real-time cadence.
             self.maybe_reap_wakeup_signals().await;
 
+            // 1e. The daily history reaper (`history_retention`).
+            self.maybe_reap_history(self.clock.now()).await;
+
             // 2. Compute sleep horizon.
             let horizon = {
                 let store = ScheduledTasksStore::new(&self.pool);
@@ -331,8 +380,8 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
     /// Process one due row: enforce the configured concurrency
     /// policy; claim the fire by inserting a `Pending` run row; on
     /// `DuplicateFire` skip (another host has the claim).  Otherwise
-    /// flip to `Running`, call the dispatcher, write the terminal
-    /// state, then recompute `next_fire_at`.
+    /// dispatch it ([`Self::dispatch_claimed_run`]), then record the fire
+    /// and the recomputed `next_fire_at` on the task.
     async fn process_due_row(&self, row: ScheduledTask, now: DateTime<Utc>) {
         let tag = self.log_tag().to_string();
         let store = ScheduledTasksStore::new(&self.pool);
@@ -350,9 +399,11 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
         // 0. (S.5) Enforce the concurrency policy BEFORE allocating a
         //    fire claim.  Allow lets the dispatch proceed unchanged.
         //    Forbid records a Skipped(ConcurrencyForbid) row + bails.
-        //    Replace flips every in-flight run to Replaced + asks the
-        //    dispatcher to best-effort cancel, then falls through to
-        //    the normal claim+dispatch path.
+        //    Replace flips every in-flight run to Replaced + cancels its
+        //    downstream task, then falls through to the normal
+        //    claim+dispatch path.  A run is in flight from its claim until
+        //    its downstream task ends, so both policies see a previous fire
+        //    whose task is still running.
         match row.concurrency_policy {
             ConcurrencyPolicy::Allow => {}
             ConcurrencyPolicy::Forbid => {
@@ -366,7 +417,7 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
                         // Advance the schedule + bookkeeping like a
                         // regular fire would so the row's
                         // next_fire_at moves past `fire_at`.
-                        self.advance_after_terminal(&row, fire_at, RunState::Skipped).await;
+                        self.record_fire(&row, fire_at, RunState::Skipped, true).await;
                         return;
                     }
                     Ok(false) => {}
@@ -375,52 +426,11 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
                     }
                 }
             }
-            ConcurrencyPolicy::Replace => {
-                match store.list_in_flight_run_ids(&row.org_id, &row.id).await {
-                    Ok(in_flight) => {
-                        let cancel_now = self.clock.now();
-                        for (old_run_id, target_task_id) in &in_flight {
-                            if let Err(e) =
-                                self.mark_replaced(&row.org_id, old_run_id, cancel_now).await
-                            {
-                                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %row.id, run_id = %old_run_id, error = %e, "failed to flip older run to Replaced");
-                            }
-                            // Best-effort downstream cancel.  Errors
-                            // are logged but never abort the new
-                            // fire (the run row's Replaced state is
-                            // the authoritative signal).
-                            if let Err(e) =
-                                self.dispatcher.cancel(&row.org_id, target_task_id.as_deref()).await
-                            {
-                                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %row.id, run_id = %old_run_id, error = %e, "dispatcher.cancel reported error; continuing");
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %row.id, error = %e, "list_in_flight_run_ids failed; proceeding without cancellation");
-                    }
-                }
-            }
+            ConcurrencyPolicy::Replace => self.replace_in_flight_runs(&row).await,
         }
 
         // 1. Claim the fire: INSERT a Pending run row.
-        let run_id = uuid::Uuid::now_v7().to_string();
-        let pending_run = ScheduledTaskRun {
-            id: run_id.clone(),
-            scheduled_task_id: row.id.clone(),
-            org_id: row.org_id.clone(),
-            fire_at,
-            started_at: None,
-            ended_at: None,
-            state: RunState::Pending,
-            target_session_id: None,
-            target_task_id: None,
-            error: None,
-            skipped_reason: None,
-            failure_reason: None,
-            metadata_json: None,
-            created_at: now,
-        };
+        let pending_run = new_run(&row, fire_at, now, None);
         match store.create_run(&pending_run).await {
             Ok(()) => {}
             Err(ScheduledTasksDbError::DuplicateFire {
@@ -445,158 +455,245 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
             }
         }
 
-        // 2. Flip the run row to Running so concurrency-policy code
-        //    (S.5) can see in-flight runs even before the dispatcher
-        //    returns.  Set started_at to `now`.
-        if let Err(e) = store
-            .update_run_state(&row.org_id, &run_id, RunState::Running, None, None)
-            .await
-        {
-            warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %row.id, run_id = %run_id, error = %e, "failed to flip run row to Running; continuing with dispatch");
-        }
+        // 2-4. Dispatch, then record the fire and the next one.
+        let state = self.dispatch_claimed_run(&row, pending_run).await;
+        self.record_fire(&row, fire_at, state, true).await;
+    }
 
-        // 3. Dispatch.
-        let running_run = ScheduledTaskRun {
-            state: RunState::Running,
-            started_at: Some(self.clock.now()),
-            ..pending_run
-        };
-        let dispatch_result = self.dispatcher.dispatch(&row, &running_run).await;
-
-        // 4. Write terminal state + dispatcher outcome onto the run row.
-        let ended_at = self.clock.now();
-        match dispatch_result {
-            Ok(outcome) => {
-                // Direct UPDATE to set the terminal columns the
-                // dispatcher populated; the store doesn't have a
-                // dedicated helper for this combo (target_session_id +
-                // target_task_id + metadata + state) so we issue the
-                // statements inline.
-                if let Err(e) = self.write_succeeded(&row, &run_id, ended_at, &outcome).await {
-                    warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %row.id, run_id = %run_id, error = %e, "failed to write Succeeded state");
-                }
-            }
-            Err(err) => {
-                let err_msg = match &err {
-                    DispatchError::Transport(s) | DispatchError::Rejected(s) => s.clone(),
-                };
-                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %row.id, run_id = %run_id, error = %err, "dispatch failed");
-                // S.8: classify the dispatch error.  Today the
-                // ah-rest-server / ACP placement layer signals an
-                // unmatched-executor outcome by surfacing
-                // "NoMatchingExecutor" verbatim in the dispatcher's
-                // Rejected message string (matches the spec's stable
-                // `failure_reason` tag).  Anything else stays in
-                // `error` only.  Future wire revisions may add a
-                // structured DispatchError::NoMatchingExecutor variant
-                // and replace this string match -- the spec value is
-                // the public contract.
-                let failure_reason = classify_dispatch_error(&err, &err_msg);
-                if let Err(e) = store
-                    .update_run_state_with_reason(
-                        &row.org_id,
-                        &run_id,
-                        RunState::Failed,
-                        Some(ended_at),
-                        Some(format!("dispatch failed: {err}: {err_msg}")),
-                        failure_reason.clone(),
-                    )
-                    .await
-                {
-                    warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %row.id, run_id = %run_id, error = %e, "failed to write Failed state");
-                }
-                // S.8: emit the ScheduledTaskFailed notification when
-                // the parent task opted in.  Notification Routing
-                // delivery is the host's job -- we log the intent here
-                // and surface the structured failure_reason on the run
-                // row for the operator UI to render.  When the host
-                // wires up a notification sender it can subscribe to
-                // these log events; see the S.8 deferred-work entry
-                // for the routing-layer integration plan.
-                if row.notify_on_failure {
-                    info!(
-                        target: "ah_scheduled_tasks_runtime",
-                        tag = %tag,
-                        task_id = %row.id,
-                        run_id = %run_id,
-                        kind = "ScheduledTaskFailed",
-                        failure_reason = ?failure_reason,
-                        "scheduled_task_failed notification emitted (Notification Routing wiring deferred)"
-                    );
-                }
-            }
-        }
-
-        // 5. Recompute next_fire_at anchored at `now + 1 second` so two
-        //    fires that landed in the same poll tick don't coalesce.
-        //    Then write `last_fire_at` / `last_run_state` /
-        //    `next_fire_at` back via update_task.
-        let anchor = self.clock.now() + ChronoDuration::seconds(1);
-        let new_next_fire = match next_fire(&row.schedule, anchor) {
-            Ok(t) => Some(t),
+    /// Flip every in-flight run of `task` to `Replaced` and cancel its
+    /// downstream task (`ConcurrencyPolicy::Replace`). Errors are logged and
+    /// never abort the new fire: the run row's `Replaced` state is the
+    /// authoritative signal.
+    async fn replace_in_flight_runs(&self, task: &ScheduledTask) {
+        let tag = self.log_tag().to_string();
+        let store = ScheduledTasksStore::new(&self.pool);
+        let in_flight = match store.list_in_flight_run_ids(&task.org_id, &task.id).await {
+            Ok(in_flight) => in_flight,
             Err(e) => {
-                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %row.id, error = %e, "failed to compute next_fire_at; setting NULL (schedule exhausted or invalid)");
-                None
+                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "list_in_flight_run_ids failed; proceeding without cancellation");
+                return;
             }
         };
-        let mut updated = row.clone();
-        updated.last_fire_at = Some(fire_at);
-        updated.last_run_state = Some(match self.read_terminal_state(&row.org_id, &run_id).await {
-            Some(s) => s,
-            None => RunState::Failed,
-        });
-        updated.next_fire_at = new_next_fire;
-        updated.updated_at = self.clock.now();
-        if let Err(e) = store.update_task(&updated).await {
-            warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %row.id, error = %e, "failed to update next_fire_at on task row");
+        let cancel_now = self.clock.now();
+        for (old_run_id, target_task_id) in &in_flight {
+            if let Err(e) = store.mark_run_replaced(&task.org_id, old_run_id, cancel_now).await {
+                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, run_id = %old_run_id, error = %e, "failed to flip older run to Replaced");
+            }
+            if let Err(e) = self.dispatcher.cancel(&task.org_id, target_task_id.as_deref()).await {
+                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, run_id = %old_run_id, error = %e, "dispatcher.cancel reported error; continuing");
+            }
         }
     }
 
-    async fn read_terminal_state(&self, org_id: &str, run_id: &str) -> Option<RunState> {
+    /// Dispatch a claimed (`Pending`) run of `task` and record the outcome on
+    /// the run row; the state the run is left in.
+    ///
+    /// 2. The run leaves `Pending` for `Running` with its `started_at`, in one
+    ///    conditional statement ([`ScheduledTasksStore::claim_pending_run`]);
+    ///    a run another runner claimed first, or one replaced or cancelled
+    ///    meanwhile, is not dispatched.
+    /// 3. A one-off trigger's extras (override prompt, labels) are applied to
+    ///    a copy of the target ([`apply_run_extras`]); the dispatcher runs it.
+    /// 4. A dispatch that started a downstream task leaves the run `Running`
+    ///    with the task's ID until the task ends
+    ///    ([`Self::track_running_runs`]); any other success ends it
+    ///    `Succeeded`; a failure ends it `Failed` with its structured
+    ///    `failure_reason` and, for a task with `notify_on_failure`, a
+    ///    `ScheduledTaskFailed` notification.
+    async fn dispatch_claimed_run(&self, task: &ScheduledTask, run: ScheduledTaskRun) -> RunState {
+        let tag = self.log_tag().to_string();
+        let store = ScheduledTasksStore::new(&self.pool);
+        let started_at = self.clock.now();
+        match store.claim_pending_run(&task.org_id, &run.id, started_at).await {
+            Ok(true) => {}
+            Ok(false) => {
+                debug!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, run_id = %run.id, "run left Pending before its dispatch; not dispatching");
+                return self
+                    .read_run_state(&task.org_id, &run.id)
+                    .await
+                    .unwrap_or(RunState::Skipped);
+            }
+            Err(e) => {
+                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, run_id = %run.id, error = %e, "failed to claim the run; not dispatching");
+                return RunState::Pending;
+            }
+        }
+        let running_run = ScheduledTaskRun {
+            state: RunState::Running,
+            started_at: Some(started_at),
+            ..run
+        };
+        let target = match self.with_run_extras(task, &running_run).await {
+            Ok(target) => target,
+            Err(error) => {
+                self.fail_run(task, &running_run, None, &error).await;
+                return RunState::Failed;
+            }
+        };
+        match self.dispatcher.dispatch(&target, &running_run).await {
+            Ok(outcome) => {
+                let finished = (!outcome.in_flight).then(|| self.clock.now());
+                match store
+                    .record_run_dispatch(
+                        &task.org_id,
+                        &running_run.id,
+                        outcome.target_session_id.as_deref(),
+                        outcome.target_task_id.as_deref(),
+                        outcome.metadata.as_ref(),
+                        finished,
+                    )
+                    .await
+                {
+                    Ok(true) => {
+                        if finished.is_some() {
+                            RunState::Succeeded
+                        } else {
+                            RunState::Running
+                        }
+                    }
+                    Ok(false) => {
+                        // Replaced, cancelled or timed out while the dispatch
+                        // ran; that state stands.
+                        self.read_run_state(&task.org_id, &running_run.id)
+                            .await
+                            .unwrap_or(RunState::Running)
+                    }
+                    Err(e) => {
+                        warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, run_id = %running_run.id, error = %e, "failed to record the dispatch");
+                        RunState::Running
+                    }
+                }
+            }
+            Err(err) => {
+                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, run_id = %running_run.id, error = %err, "dispatch failed");
+                let error = format!("dispatch failed: {err}");
+                self.fail_run(task, &running_run, err.failure_reason(), &error).await;
+                RunState::Failed
+            }
+        }
+    }
+
+    /// End a `Running` run `Failed` with `error` and `failure_reason`, and
+    /// publish the `ScheduledTaskFailed` notification when `task` opted in
+    /// (`notify_on_failure`).
+    async fn fail_run(
+        &self,
+        task: &ScheduledTask,
+        run: &ScheduledTaskRun,
+        failure_reason: Option<&str>,
+        error: &str,
+    ) {
+        let tag = self.log_tag().to_string();
+        let store = ScheduledTasksStore::new(&self.pool);
+        match store
+            .finish_running_run(
+                &task.org_id,
+                &run.id,
+                RunState::Failed,
+                self.clock.now(),
+                Some(error),
+                failure_reason,
+            )
+            .await
+        {
+            Ok(true) => {
+                if task.notify_on_failure {
+                    self.dispatcher.notify_failure(task, run, failure_reason, error).await;
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, run_id = %run.id, error = %e, "failed to write Failed state");
+            }
+        }
+    }
+
+    /// `task` with the one-off extras of `run` (a `trigger`'s override prompt
+    /// and labels) applied to its target; `task` itself for a run without
+    /// extras. An extras row the run points at that cannot be read fails the
+    /// run rather than dispatching the stored prompt in its place.
+    async fn with_run_extras(
+        &self,
+        task: &ScheduledTask,
+        run: &ScheduledTaskRun,
+    ) -> Result<ScheduledTask, String> {
+        let points_at_extras = run
+            .metadata_json
+            .as_ref()
+            .and_then(|meta| meta.get("override_prompt_id"))
+            .is_some_and(|id| !id.is_null());
+        if !points_at_extras {
+            return Ok(task.clone());
+        }
+        let store = ScheduledTasksStore::new(&self.pool);
+        match store.get_run_extras(&task.org_id, &run.id).await {
+            Ok(Some(extras)) => Ok(apply_run_extras(task, &extras)),
+            Ok(None) => Err(format!(
+                "run {} names an override that does not exist",
+                run.id
+            )),
+            Err(e) => Err(format!("could not read the run's override: {e}")),
+        }
+    }
+
+    /// Publish `ScheduledTaskFailed` for a run the timeout watcher ended, when
+    /// its task set `notify_on_failure`. Read failures are logged: the run's
+    /// `Failed(Timeout)` state is already recorded.
+    async fn notify_timed_out_run(&self, org_id: &str, run_id: &str, detail: &str) {
+        let tag = self.log_tag().to_string();
+        let store = ScheduledTasksStore::new(&self.pool);
+        let run = match store.get_run(org_id, run_id).await {
+            Ok(Some(run)) => run,
+            Ok(None) => return,
+            Err(e) => {
+                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, run_id = %run_id, error = %e, "timeout_watch: could not read the timed-out run to notify");
+                return;
+            }
+        };
+        match store.get_task(org_id, &run.scheduled_task_id).await {
+            Ok(Some(task)) if task.notify_on_failure => {
+                self.dispatcher.notify_failure(&task, &run, Some("Timeout"), detail).await;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, run_id = %run_id, error = %e, "timeout_watch: could not read the timed-out run's task to notify");
+            }
+        }
+    }
+
+    async fn read_run_state(&self, org_id: &str, run_id: &str) -> Option<RunState> {
         let store = ScheduledTasksStore::new(&self.pool);
         store.get_run(org_id, run_id).await.ok().flatten().map(|r| r.state)
     }
 
-    async fn write_succeeded(
+    /// Record a fire of `task` due at `fire_at` that left its run in
+    /// `state`: `last_fire_at`, `last_run_state` and, when `advance`, the
+    /// next fire after now (plus one second, so two fires that landed in the
+    /// same poll tick don't coalesce), jittered per task
+    /// ([`next_fire_for_task`]). Only those columns are written
+    /// ([`ScheduledTasksStore::record_fire`]).
+    async fn record_fire(
         &self,
         task: &ScheduledTask,
-        run_id: &str,
-        ended_at: DateTime<Utc>,
-        outcome: &crate::fire_dispatcher::DispatchOutcome,
-    ) -> Result<(), ScheduledTasksDbError> {
-        let metadata_str = match &outcome.metadata {
-            Some(v) => Some(serde_json::to_string(v)?),
-            None => None,
-        };
-        let sql = portable(
-            &self.pool,
-            r#"
-            UPDATE scheduled_task_runs
-            SET state = ?,
-                ended_at = ?,
-                target_session_id = ?,
-                target_task_id = ?,
-                metadata_json = ?
-            WHERE id = ? AND org_id = ?
-            "#,
-        )
-        .await?;
-        let result: sqlx::any::AnyQueryResult = sqlx::query(&sql)
-            .bind(RunState::Succeeded.as_db_str())
-            .bind(ended_at.to_rfc3339())
-            .bind(outcome.target_session_id.as_deref())
-            .bind(outcome.target_task_id.as_deref())
-            .bind(metadata_str)
-            .bind(run_id)
-            .bind(&task.org_id)
-            .execute(&self.pool)
-            .await?;
-        if result.rows_affected() == 0 {
-            return Err(ScheduledTasksDbError::Generic(format!(
-                "Succeeded write missed run {run_id}"
-            )));
+        fire_at: DateTime<Utc>,
+        state: RunState,
+        advance: bool,
+    ) {
+        let tag = self.log_tag().to_string();
+        let store = ScheduledTasksStore::new(&self.pool);
+        let now = self.clock.now();
+        let next = advance.then(|| {
+            match next_fire_for_task(task, now + ChronoDuration::seconds(1)) {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "failed to compute next_fire_at; setting NULL (schedule exhausted or invalid)");
+                    None
+                }
+            }
+        });
+        if let Err(e) = store.record_fire(task, fire_at, state, next, now).await {
+            warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "failed to record the fire on the task row");
         }
-        Ok(())
     }
 
     /// Insert a `Skipped` row carrying a structured `skipped_reason`.
@@ -613,20 +710,10 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
     ) -> Result<(), ScheduledTasksDbError> {
         let store = ScheduledTasksStore::new(&self.pool);
         let run = ScheduledTaskRun {
-            id: uuid::Uuid::now_v7().to_string(),
-            scheduled_task_id: task.id.clone(),
-            org_id: task.org_id.clone(),
-            fire_at,
-            started_at: None,
             ended_at: Some(now),
             state: RunState::Skipped,
-            target_session_id: None,
-            target_task_id: None,
-            error: None,
             skipped_reason: Some(skipped_reason.to_string()),
-            failure_reason: None,
-            metadata_json: None,
-            created_at: now,
+            ..new_run(task, fire_at, now, None)
         };
         match store.create_run(&run).await {
             Ok(()) => Ok(()),
@@ -638,68 +725,225 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
         }
     }
 
-    /// Flip an existing in-flight run to [`RunState::Replaced`] with
-    /// the structured `skipped_reason = "ConcurrencyReplace"`.
-    async fn mark_replaced(
-        &self,
-        org_id: &str,
-        run_id: &str,
-        when: DateTime<Utc>,
-    ) -> Result<(), ScheduledTasksDbError> {
-        let sql = portable(
-            &self.pool,
-            r#"
-            UPDATE scheduled_task_runs
-            SET state = ?,
-                ended_at = ?,
-                skipped_reason = ?
-            WHERE id = ? AND org_id = ?
-            "#,
-        )
-        .await?;
-        let result = sqlx::query(&sql)
-            .bind(RunState::Replaced.as_db_str())
-            .bind(when.to_rfc3339())
-            .bind("ConcurrencyReplace")
-            .bind(run_id)
-            .bind(org_id)
-            .execute(&self.pool)
-            .await?;
-        if result.rows_affected() == 0 {
-            return Err(ScheduledTasksDbError::Generic(format!(
-                "Replaced write missed run {run_id}"
-            )));
-        }
-        Ok(())
-    }
-
-    /// After a `Skipped` (or other terminal-without-dispatch) row, refresh
-    /// the parent task's bookkeeping: advance `next_fire_at` past the
-    /// skipped fire and record `last_fire_at` / `last_run_state`.
-    async fn advance_after_terminal(
-        &self,
-        task: &ScheduledTask,
-        fire_at: DateTime<Utc>,
-        last_state: RunState,
-    ) {
+    /// Dispatch every `Pending` run that is due (a REST `trigger` inserts
+    /// one; a runner that stopped between its claim and its dispatch leaves
+    /// one), through the same path as a scheduled fire
+    /// ([`Self::dispatch_claimed_run`]): the trigger's override prompt and
+    /// labels apply, and its run stays in flight while its task runs. The
+    /// trigger handler has already applied the concurrency policy.
+    ///
+    /// A `Pending` run due longer ago than the misfire lateness threshold is
+    /// not dispatched but recorded `Skipped(Misfire)`, as a missed fire is.
+    /// Returns how many runs were dispatched.
+    pub async fn dispatch_pending_runs(&self, now: DateTime<Utc>) -> usize {
         let tag = self.log_tag().to_string();
         let store = ScheduledTasksStore::new(&self.pool);
-        let anchor = self.clock.now() + ChronoDuration::seconds(1);
-        let new_next_fire = match next_fire(&task.schedule, anchor) {
-            Ok(t) => Some(t),
+        let runs = match store.list_due_pending_runs(now).await {
+            Ok(runs) => runs,
             Err(e) => {
-                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "failed to compute next_fire_at after Skipped; setting NULL");
+                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, error = %e, "list_due_pending_runs failed");
+                return 0;
+            }
+        };
+        let lateness = ChronoDuration::seconds(i64::from(
+            self.config.misfire_lateness_threshold_secs.unwrap_or(300),
+        ));
+        let mut dispatched = 0;
+        for run in runs {
+            if run.fire_at + lateness < now {
+                if let Err(e) = store.skip_pending_run(&run.org_id, &run.id, "Misfire", now).await {
+                    warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, run_id = %run.id, error = %e, "failed to skip a stale Pending run");
+                }
+                continue;
+            }
+            let task = match store.get_task(&run.org_id, &run.scheduled_task_id).await {
+                Ok(Some(task)) => task,
+                Ok(None) => {
+                    warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, run_id = %run.id, "Pending run of a missing task; skipping");
+                    continue;
+                }
+                Err(e) => {
+                    warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, run_id = %run.id, error = %e, "failed to read a Pending run's task");
+                    continue;
+                }
+            };
+            let fire_at = run.fire_at;
+            let state = self.dispatch_claimed_run(&task, run).await;
+            // A trigger is a fire (`last_fire_at`), but not of the schedule:
+            // `next_fire_at` stays.
+            self.record_fire(&task, fire_at, state, false).await;
+            dispatched += 1;
+        }
+        dispatched
+    }
+
+    /// End every in-flight run whose downstream task has ended, with that
+    /// task's outcome ([`FireDispatcher::task_outcome`]): `Succeeded`,
+    /// `Failed` (and its notification) or `Cancelled`. Returns how many runs
+    /// were ended. Runs a `Replace`, a cancel or the timeout watcher ended
+    /// first keep their state.
+    pub async fn track_running_runs(&self) -> usize {
+        let tag = self.log_tag().to_string();
+        let store = ScheduledTasksStore::new(&self.pool);
+        let runs = match store.list_running_task_runs().await {
+            Ok(runs) => runs,
+            Err(e) => {
+                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, error = %e, "list_running_task_runs failed");
+                return 0;
+            }
+        };
+        let mut ended = 0;
+        for run in runs {
+            let Some(task_id) = run.target_task_id.as_deref() else {
+                continue;
+            };
+            let outcome = match self.dispatcher.task_outcome(&run.org_id, task_id).await {
+                Ok(Some(outcome)) => outcome,
+                Ok(None) => continue,
+                Err(e) => {
+                    debug!(target: "ah_scheduled_tasks_runtime", tag = %tag, run_id = %run.id, error = %e, "task_outcome failed; retrying on the next pass");
+                    continue;
+                }
+            };
+            let task = match store.get_task(&run.org_id, &run.scheduled_task_id).await {
+                Ok(Some(task)) => task,
+                Ok(None) => continue,
+                Err(e) => {
+                    warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, run_id = %run.id, error = %e, "failed to read a running run's task");
+                    continue;
+                }
+            };
+            let state = match &outcome {
+                TargetTaskOutcome::Succeeded => RunState::Succeeded,
+                TargetTaskOutcome::Cancelled => RunState::Cancelled,
+                TargetTaskOutcome::Failed { detail } => {
+                    self.fail_run(&task, &run, None, detail).await;
+                    RunState::Failed
+                }
+            };
+            if state != RunState::Failed {
+                match store
+                    .finish_running_run(&run.org_id, &run.id, state, self.clock.now(), None, None)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(e) => {
+                        warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, run_id = %run.id, error = %e, "failed to end a run with its task's outcome");
+                        continue;
+                    }
+                }
+            }
+            if let Err(e) =
+                store.set_last_run_state(&run.org_id, &task.id, run.fire_at, state).await
+            {
+                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "failed to record the run's outcome on its task");
+            }
+            info!(target: "ah_scheduled_tasks_runtime", tag = %tag, run_id = %run.id, task_id = %task_id, state = %state.as_db_str(), "run ended with its downstream task");
+            ended += 1;
+        }
+        ended
+    }
+
+    /// Resume every task whose `paused_until` has passed, exactly as the
+    /// REST `resume` does: `status = Enabled`, `paused_until` cleared and
+    /// `next_fire_at` recomputed from now, so no fire missed while paused is
+    /// caught up (`specs/Scheduled-Tasks.md` § "Lifecycle controls"; issue
+    /// `2026-10-11-a-paused-scheduled-task-never-resumes-at-paused-until`).
+    /// An `Enabled` task held by a `paused_until` is released the same way.
+    /// Returns how many tasks were resumed.
+    pub async fn resume_held_tasks(&self, now: DateTime<Utc>) -> usize {
+        let tag = self.log_tag().to_string();
+        let store = ScheduledTasksStore::new(&self.pool);
+        let held = match store.list_tasks_due_to_resume(now).await {
+            Ok(held) => held,
+            Err(e) => {
+                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, error = %e, "list_tasks_due_to_resume failed");
+                return 0;
+            }
+        };
+        let mut resumed = 0;
+        for task in held {
+            if self.resume_held_task(&task, now).await {
+                resumed += 1;
+            }
+        }
+        resumed
+    }
+
+    /// Resume one held `task` (see [`Self::resume_held_tasks`]); whether it
+    /// was resumed.
+    async fn resume_held_task(&self, task: &ScheduledTask, now: DateTime<Utc>) -> bool {
+        let tag = self.log_tag().to_string();
+        let store = ScheduledTasksStore::new(&self.pool);
+        let Some(paused_until) = task.paused_until else {
+            return false;
+        };
+        let enabled = ScheduledTask {
+            status: ScheduledTaskStatus::Enabled,
+            paused_until: None,
+            ..task.clone()
+        };
+        let next = match scheduled_next_fire_at(&enabled, now) {
+            Ok(next) => next,
+            Err(e) => {
+                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "resuming with no next fire: the schedule does not evaluate");
                 None
             }
         };
-        let mut updated = task.clone();
-        updated.last_fire_at = Some(fire_at);
-        updated.last_run_state = Some(last_state);
-        updated.next_fire_at = new_next_fire;
-        updated.updated_at = self.clock.now();
-        if let Err(e) = store.update_task(&updated).await {
-            warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "failed to update task row after Skipped");
+        match store.resume_held_task(&task.org_id, &task.id, paused_until, next, now).await {
+            Ok(true) => {
+                info!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, "resumed at paused_until");
+                true
+            }
+            Ok(false) => false,
+            Err(e) => {
+                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "failed to resume a held task");
+                false
+            }
         }
+    }
+
+    /// Apply every task's `history_retention` (spec § "History retention":
+    /// pruning runs daily) when [`RunnerConfig::history_reaper_interval`] has
+    /// passed on the Runner's clock since the last pass (the first pass runs
+    /// at startup). Returns the number of run rows deleted, or `None` when no
+    /// pass was due.
+    pub async fn maybe_reap_history(&mut self, now: DateTime<Utc>) -> Option<u64> {
+        let interval = self.config.history_reaper_interval?;
+        let interval = ChronoDuration::from_std(interval).unwrap_or(ChronoDuration::days(1));
+        if self.last_history_reap_at.is_some_and(|last| now < last + interval) {
+            return None;
+        }
+        self.last_history_reap_at = Some(now);
+        Some(self.reap_history_once(now).await)
+    }
+
+    /// One history-reaper pass over every tenant that has scheduled tasks;
+    /// the number of run rows deleted. Per-tenant failures are logged.
+    pub async fn reap_history_once(&self, now: DateTime<Utc>) -> u64 {
+        let tag = self.log_tag().to_string();
+        let store = ScheduledTasksStore::new(&self.pool);
+        let orgs = match store.list_task_org_ids().await {
+            Ok(orgs) => orgs,
+            Err(e) => {
+                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, error = %e, "history reaper: listing tenants failed");
+                return 0;
+            }
+        };
+        let mut deleted = 0;
+        for org in orgs {
+            match reap_history(&store, &org, now).await {
+                Ok(stats) => deleted += stats.total_deleted(),
+                Err(e) => {
+                    warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, org_id = %org, error = %e, "history reaper failed for a tenant");
+                }
+            }
+        }
+        if deleted > 0 {
+            info!(target: "ah_scheduled_tasks_runtime", tag = %tag, deleted, "history reaper pruned run rows");
+        }
+        deleted
     }
 
     /// S.5 misfire reconciler.  Runs once at Runner startup.  For each
@@ -739,7 +983,7 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
             // (preview_fires_until yields fires strictly after the
             // `from` cursor).
             let from = expected_at - ChronoDuration::seconds(1);
-            let missed = match preview_fires_until(&task.schedule, from, now) {
+            let missed = match preview_fires_for_task_until(&task, from, now) {
                 Ok(v) => v,
                 Err(e) => {
                     warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "preview_fires_until failed; skipping misfire reconcile for this task");
@@ -818,11 +1062,10 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
         Ok(())
     }
 
-    /// Dispatch a catch-up fire inline (insert Pending, flip to
-    /// Running, call the dispatcher, write terminal state).  Used by
-    /// the RunAll misfire reconciler for every catch-up except the
-    /// latest -- the latest is handed off to the main loop via
-    /// `set_next_fire_to` so the regular due-now flow handles it.
+    /// Dispatch a catch-up fire inline (insert Pending, then the regular
+    /// dispatch path).  Used by the RunAll misfire reconciler for every
+    /// catch-up except the latest -- the latest is handed off to the main
+    /// loop via `set_next_fire_to` so the regular due-now flow handles it.
     async fn dispatch_catch_up_inline(
         &self,
         task: &ScheduledTask,
@@ -831,23 +1074,12 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
     ) {
         let tag = self.log_tag().to_string();
         let store = ScheduledTasksStore::new(&self.pool);
-        let run_id = uuid::Uuid::now_v7().to_string();
-        let pending_run = ScheduledTaskRun {
-            id: run_id.clone(),
-            scheduled_task_id: task.id.clone(),
-            org_id: task.org_id.clone(),
+        let pending_run = new_run(
+            task,
             fire_at,
-            started_at: None,
-            ended_at: None,
-            state: RunState::Pending,
-            target_session_id: None,
-            target_task_id: None,
-            error: None,
-            skipped_reason: None,
-            failure_reason: None,
-            metadata_json: Some(serde_json::json!({ "catch_up": true })),
-            created_at: now,
-        };
+            now,
+            Some(serde_json::json!({ "catch_up": true })),
+        );
         match store.create_run(&pending_run).await {
             Ok(()) => {}
             Err(ScheduledTasksDbError::DuplicateFire { .. }) => return,
@@ -856,83 +1088,7 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
                 return;
             }
         }
-        if let Err(e) = store
-            .update_run_state(&task.org_id, &run_id, RunState::Running, None, None)
-            .await
-        {
-            warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "flip-to-Running failed for inline catch-up");
-        }
-        let running_run = ScheduledTaskRun {
-            state: RunState::Running,
-            started_at: Some(self.clock.now()),
-            ..pending_run
-        };
-        let dispatch_result = self.dispatcher.dispatch(task, &running_run).await;
-        let ended_at = self.clock.now();
-        match dispatch_result {
-            Ok(outcome) => {
-                if let Err(e) = self.write_succeeded(task, &run_id, ended_at, &outcome).await {
-                    warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, run_id = %run_id, error = %e, "failed to write Succeeded state (inline catch-up)");
-                }
-            }
-            Err(err) => {
-                let err_msg = match &err {
-                    DispatchError::Transport(s) | DispatchError::Rejected(s) => s.clone(),
-                };
-                warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, run_id = %run_id, error = %err, "inline catch-up dispatch failed");
-                if let Err(e) = store
-                    .update_run_state(
-                        &task.org_id,
-                        &run_id,
-                        RunState::Failed,
-                        Some(ended_at),
-                        Some(format!("dispatch failed: {err}: {err_msg}")),
-                    )
-                    .await
-                {
-                    warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, run_id = %run_id, error = %e, "failed to write Failed state (inline catch-up)");
-                }
-            }
-        }
-    }
-
-    /// Insert a `Pending` row with the supplied `fire_at` so the main
-    /// poll loop picks it up on its next iteration.  Kept for
-    /// post-S.5 use cases (e.g. operator-initiated immediate fires)
-    /// even though the S.5 misfire reconciler dispatches catch-ups
-    /// inline rather than queuing them.
-    #[allow(dead_code)]
-    async fn enqueue_catch_up_fire(
-        &self,
-        task: &ScheduledTask,
-        fire_at: DateTime<Utc>,
-        now: DateTime<Utc>,
-    ) -> Result<(), ScheduledTasksDbError> {
-        let store = ScheduledTasksStore::new(&self.pool);
-        let run = ScheduledTaskRun {
-            id: uuid::Uuid::now_v7().to_string(),
-            scheduled_task_id: task.id.clone(),
-            org_id: task.org_id.clone(),
-            fire_at,
-            started_at: None,
-            ended_at: None,
-            state: RunState::Pending,
-            target_session_id: None,
-            target_task_id: None,
-            error: None,
-            skipped_reason: None,
-            failure_reason: None,
-            metadata_json: Some(serde_json::json!({ "catch_up": true })),
-            created_at: now,
-        };
-        match store.create_run(&run).await {
-            Ok(()) => Ok(()),
-            // Catch-up race against another host or a previous
-            // reconciler run: the row already exists.  Treat as a
-            // soft success.
-            Err(ScheduledTasksDbError::DuplicateFire { .. }) => Ok(()),
-            Err(e) => Err(e),
-        }
+        self.dispatch_claimed_run(task, pending_run).await;
     }
 
     /// Force the task row's `next_fire_at` to a specific instant.
@@ -955,7 +1111,7 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
         let tag = self.log_tag().to_string();
         let store = ScheduledTasksStore::new(&self.pool);
         let anchor = from + ChronoDuration::seconds(1);
-        let new_next_fire = match next_fire(&task.schedule, anchor) {
+        let new_next_fire = match next_fire_for_task(task, anchor) {
             Ok(t) => Some(t),
             Err(e) => {
                 warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "next_fire failed during misfire reconcile bookkeeping");
@@ -967,6 +1123,18 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
         updated.updated_at = self.clock.now();
         if let Err(e) = store.update_task(&updated).await {
             warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %task.id, error = %e, "update_task during misfire reconcile failed");
+        }
+    }
+
+    /// [`Self::track_running_runs`], at most once per
+    /// [`RunnerConfig::run_tracking_interval`] of real time.
+    async fn maybe_track_running_runs(&mut self) {
+        let due = self
+            .last_run_tracking_at
+            .is_none_or(|last| last.elapsed() >= self.config.run_tracking_interval);
+        if due {
+            self.last_run_tracking_at = Some(Instant::now());
+            self.track_running_runs().await;
         }
     }
 
@@ -1125,11 +1293,20 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
                 None
             }
         };
-        let _ = store; // store handle is conceptually used; kept on the API for clarity.
-        match earliest_next {
-            Some(t) if t < poll_horizon => t,
-            _ => poll_horizon,
-        }
+        // A held task wakes the Runner when its `paused_until` arrives.
+        let hold_end = match store.earliest_hold_end(now).await {
+            Ok(end) => end,
+            Err(e) => {
+                debug!(target: "ah_scheduled_tasks_runtime", error = %e, "earliest_hold_end failed; using poll_horizon");
+                None
+            }
+        };
+        [earliest_next, hold_end]
+            .into_iter()
+            .flatten()
+            .filter(|t| *t < poll_horizon)
+            .min()
+            .unwrap_or(poll_horizon)
     }
 
     /// Sleep until `horizon` OR until a wake-up or shutdown signal.
@@ -1251,7 +1428,7 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
                     &row.run_id,
                     RunState::Failed,
                     Some(now),
-                    Some(detail),
+                    Some(detail.clone()),
                     Some("Timeout".to_string()),
                 )
                 .await
@@ -1267,27 +1444,74 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
                 warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, run_id = %row.run_id, error = %e, "timeout_watch: dispatcher.cancel reported error");
             }
             info!(target: "ah_scheduled_tasks_runtime", tag = %tag, run_id = %row.run_id, "timeout_watch: flipped run to Failed(failure_reason=\"Timeout\")");
+            // A timeout is a terminal `Failed` like any other: a task with
+            // `notify_on_failure` publishes `ScheduledTaskFailed` for it.
+            self.notify_timed_out_run(&row.org_id, &row.run_id, &detail).await;
         }
     }
 }
 
-/// Phase S.8 helper: map a [`DispatchError`] to the optional
-/// structured `failure_reason` string the spec recognises.
-///
-/// Today the only structured reason carried by dispatcher errors is
-/// `"NoMatchingExecutor"` (spec verification point 25).  The runner
-/// recognises it via a substring match on the error message because
-/// the wire surface between the dispatcher and its REST counterpart
-/// has not yet been extended with a typed enum variant.  When that
-/// extension lands the substring check becomes a structured match
-/// without altering the row-level contract.
-fn classify_dispatch_error(err: &DispatchError, err_msg: &str) -> Option<String> {
-    let _ = err;
-    if err_msg.contains("NoMatchingExecutor") {
-        Some("NoMatchingExecutor".to_string())
-    } else {
-        None
+/// A new `Pending` run of `task` for its fire due at `fire_at`, created at
+/// `now`.
+fn new_run(
+    task: &ScheduledTask,
+    fire_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    metadata_json: Option<serde_json::Value>,
+) -> ScheduledTaskRun {
+    ScheduledTaskRun {
+        id: uuid::Uuid::now_v7().to_string(),
+        scheduled_task_id: task.id.clone(),
+        org_id: task.org_id.clone(),
+        fire_at,
+        started_at: None,
+        ended_at: None,
+        state: RunState::Pending,
+        target_session_id: None,
+        target_task_id: None,
+        error: None,
+        skipped_reason: None,
+        failure_reason: None,
+        metadata_json,
+        created_at: now,
     }
+}
+
+/// `task` with a trigger's one-off `extras` applied to its target, for one
+/// dispatch (`specs/Scheduled-Tasks.md` § "Lifecycle controls"; issue
+/// `2026-10-11-a-scheduled-trigger-ignores-its-override-prompt-and-labels`).
+/// The stored task is not changed.
+///
+/// For a `task` target, `override_prompt` replaces `task_payload_json.prompt`
+/// and each label is added to `task_payload_json.labels` (the task
+/// endpoint's `key → value` map): `key=value` sets `key`, a bare `label` sets
+/// `label` to `""`. A `delegated_agent_inbound` target has no prompt field
+/// the spec names, so it is dispatched unchanged.
+pub fn apply_run_extras(task: &ScheduledTask, extras: &ScheduledTaskRunExtras) -> ScheduledTask {
+    let mut task = task.clone();
+    if let ScheduledTaskSpec::Task { task_payload_json } = &mut task.target {
+        if !task_payload_json.is_object() {
+            return task;
+        }
+        if let Some(prompt) = &extras.override_prompt {
+            task_payload_json["prompt"] = serde_json::Value::String(prompt.clone());
+        }
+        if !extras.labels.is_empty() {
+            if !task_payload_json.get("labels").is_some_and(serde_json::Value::is_object) {
+                task_payload_json["labels"] = serde_json::json!({});
+            }
+            if let Some(labels) = task_payload_json["labels"].as_object_mut() {
+                for label in &extras.labels {
+                    let (key, value) = label.split_once('=').unwrap_or((label.as_str(), ""));
+                    labels.insert(
+                        key.to_string(),
+                        serde_json::Value::String(value.to_string()),
+                    );
+                }
+            }
+        }
+    }
+    task
 }
 
 #[cfg(test)]

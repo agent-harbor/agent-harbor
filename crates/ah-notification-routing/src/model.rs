@@ -132,6 +132,10 @@ pub enum NotificationKind {
     PrMerged,
     ExecutorUnhealthy,
     QuotaExceeded,
+    /// A scheduled task's run failed and the task set `notify_on_failure`
+    /// (`specs/Scheduled-Tasks.md` § "Relationship to existing systems",
+    /// § "Verification points" → Failure surfaces, point 25).
+    ScheduledTaskFailed,
 
     /// Level-triggered (condition-mirrored): a standing set of resources
     /// the reaper considers prime cleanup candidates (abandoned branches,

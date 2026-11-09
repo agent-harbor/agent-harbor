@@ -1602,6 +1602,7 @@ fn notification_kind_as_str(k: NotificationKind) -> &'static str {
         NotificationKind::PrMerged => "PrMerged",
         NotificationKind::ExecutorUnhealthy => "ExecutorUnhealthy",
         NotificationKind::QuotaExceeded => "QuotaExceeded",
+        NotificationKind::ScheduledTaskFailed => "ScheduledTaskFailed",
         NotificationKind::ResourceCleanupSuggested => "ResourceCleanupSuggested",
         NotificationKind::SessionCacheExpiring => "SessionCacheExpiring",
     }
@@ -1634,6 +1635,7 @@ fn notification_kind_from_str(s: &str) -> Option<NotificationKind> {
         "PrMerged" => NotificationKind::PrMerged,
         "ExecutorUnhealthy" => NotificationKind::ExecutorUnhealthy,
         "QuotaExceeded" => NotificationKind::QuotaExceeded,
+        "ScheduledTaskFailed" => NotificationKind::ScheduledTaskFailed,
         "ResourceCleanupSuggested" => NotificationKind::ResourceCleanupSuggested,
         "SessionCacheExpiring" => NotificationKind::SessionCacheExpiring,
         _ => return None,

@@ -13,6 +13,9 @@ repository.workspace = true
 [dependencies]
 ah-domain-types = { workspace = true }
 ah-local-db = { workspace = true }
+# `CreateTaskResponse` and `SessionStatus`, the shapes `RestFireDispatcher`
+# reads back from the tasks and sessions endpoints.
+ah-rest-api-contract = { workspace = true }
 ah-scheduled-tasks-parser = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }

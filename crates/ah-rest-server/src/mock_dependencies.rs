@@ -527,6 +527,9 @@ impl MockServerDependencies {
             grantee_sso_gate: None,
             switch_os: None,
             scheduled_tasks_wakeup_tx: None,
+            scheduled_tasks_clock: std::sync::Arc::new(
+                ah_scheduled_tasks_runtime::SystemClock::new(),
+            ),
             scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             // LR3: tests that exercise the `/vm-sessions/launch`
             // handler inject a `StubVmSessionLauncher` via post-build
@@ -2399,6 +2402,9 @@ impl RealAgentDependencies {
             grantee_sso_gate: None,
             switch_os: None,
             scheduled_tasks_wakeup_tx: None,
+            scheduled_tasks_clock: std::sync::Arc::new(
+                ah_scheduled_tasks_runtime::SystemClock::new(),
+            ),
             scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             // LR3: default launcher; tests inject a stub via post-build
             // AppState mutation.
