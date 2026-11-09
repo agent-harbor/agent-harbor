@@ -1048,10 +1048,16 @@ and every other user of the fork follows them too:
   (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html>, `CUU`, `CUD`).
 - **A character with VS16 is two columns wide.** VARIATION SELECTOR-16
   (U+FE0F) asks for an emoji presentation, and a character with it takes the
-  width the viewer lays out the line with (`unicode-width`): two columns for
-  an emoji base such as `⚠️`, `✔️` or `©️`, one for a character with no emoji
-  presentation. tmux and Claude Code also count the emoji bases two columns
-  wide. When the selector makes the character two columns wide, the parser
+  width the viewer lays out the line with (`unicode-width`): two columns
+  when Unicode defines the pair as an emoji presentation sequence
+  (<https://www.unicode.org/Public/UCD/latest/ucd/emoji/emoji-variation-sequences.txt>),
+  as for `⚠️`, `✔️`, `©️`, `#️` or `™️`, and one column otherwise, as for
+  `a` U+FE0F. tmux and Claude Code also count `⚠️`, `✔️` and `©️` two
+  columns wide. tmux 3.6 makes `a` U+FE0F two columns wide too; the parser
+  deliberately keeps it one column, because the viewer draws the line with
+  ratatui, which measures it with `unicode-width` as one column, so a wide
+  cell there would put the rest of the viewer's line one column left of
+  where the agent drew it. When the selector makes the character two columns wide, the parser
   makes its cell a real wide cell, as for any other wide character: the
   next cell becomes its wide continuation, over whatever it held (the other
   half of a wide character that started there is cleared), and the cursor

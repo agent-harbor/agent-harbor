@@ -8245,8 +8245,9 @@ mod tests {
     /// tmux 3.6, Claude Code and `unicode-width`: the text after it starts
     /// two columns on. The parser makes it a wide cell, so text taken from
     /// the screen has it once, with no blank after it. A character that is
-    /// already wide, or one without an emoji presentation, keeps its width,
-    /// and so does a character in the last column.
+    /// already wide, or one that with the selector is not an emoji
+    /// presentation sequence (`a` U+FE0F), keeps its width, and so does a
+    /// character in the last column.
     #[test]
     fn a_character_with_vs16_takes_two_columns() {
         let mut log = TestLog::new("a_character_with_vs16_takes_two_columns");
@@ -8277,7 +8278,10 @@ mod tests {
         state.process_data("\u{1f600}\u{fe0f}X".as_bytes());
         assert_eq!(cells(&state, 0, 3), ["\u{1f600}\u{fe0f}", "<wide>", "X"]);
 
-        // No emoji presentation: one column, as unicode-width counts it.
+        // Not an emoji presentation sequence: one column, as unicode-width
+        // counts it. tmux 3.6 makes it two columns; the recorder keeps one
+        // on purpose, so the viewer's line is not shifted
+        // (`specs/ah-agent-record.md` § 7.2).
         let mut state = TerminalState::new_with_scrollback(6, 20, 100);
         state.process_data("a\u{fe0f}X".as_bytes());
         assert_eq!(cells(&state, 0, 2), ["a\u{fe0f}", "X"]);
