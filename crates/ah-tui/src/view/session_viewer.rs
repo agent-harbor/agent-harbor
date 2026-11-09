@@ -81,21 +81,28 @@ fn ansi_content_to_spans(content: &str, row_cols: u16, default_bg: Color) -> Vec
             let contents = cell.contents();
             let mut chars = contents.chars();
             let symbol = match chars.next() {
-                // A character the parser made a wide cell with VARIATION
-                // SELECTOR-16 (`specs/ah-agent-record.md` § 7.2, "Where the
-                // parser follows xterm") is drawn with its selector, which
-                // ratatui lays out two columns wide over the cell and its
-                // continuation. Without the selector ratatui would draw it
-                // one column wide and the rest of the line would shift left.
-                // When the program writes over the continuation, the parser
-                // clears the character, and it is drawn as a blank below.
-                // In the last column of the agent's row the recorder's parser
-                // kept the character one column wide; this wider parser
-                // widened it again from the formatted line, so it is drawn
-                // one column wide without its selector, as it is there.
-                Some(c) if !c.is_control() && cell.is_wide() && contents.ends_with('\u{fe0f}') => {
-                    if col + 1 < row_cols {
-                        contents
+                // A wide cell holding more than one character: a character
+                // the parser made wide with VARIATION SELECTOR-16, or an
+                // emoji cluster (a ZWJ sequence, a skin-tone modifier, a
+                // flag) it put in one cell (`specs/ah-agent-record.md` § 7.2,
+                // "Where the parser follows xterm"). It is drawn whole, which
+                // ratatui lays out as one grapheme two columns wide over the
+                // cell and its continuation. Its first character alone can be
+                // one column wide (`❤` of `❤️‍🔥`, a regional indicator), and
+                // the rest of the line would shift left. A ZWJ the cluster
+                // ends with is left out, so ratatui does not join the next
+                // cell's character to it. When the program writes over the
+                // continuation, the parser clears the cell, and it is drawn
+                // as a blank below. In the last column of the agent's row the
+                // recorder's parser kept the cell one column wide; this wider
+                // parser widened it again from the formatted line, so its
+                // first character is drawn there, one column wide, as it is
+                // there. So is a cell whose contents `unicode-width` does not
+                // measure two columns wide.
+                Some(c) if !c.is_control() && cell.is_wide() && contents.len() > c.len_utf8() => {
+                    let cluster = contents.trim_end_matches('\u{200d}');
+                    if col + 1 < row_cols && unicode_width::UnicodeWidthStr::width(cluster) == 2 {
+                        cluster
                     } else {
                         &contents[..c.len_utf8()]
                     }

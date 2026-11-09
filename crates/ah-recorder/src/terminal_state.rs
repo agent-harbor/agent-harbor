@@ -8364,6 +8364,78 @@ mod tests {
         assert_eq!(cells(&state, 0, 3), ["\u{26a0}\u{fe0f}", "<wide>", "X"]);
     }
 
+    /// `specs/ah-agent-record.md` § 7.2, "Where the parser follows xterm":
+    /// an emoji ZWJ sequence, an emoji with a skin-tone modifier and a flag
+    /// are each one extended grapheme cluster, two columns wide as a whole
+    /// in tmux 3.6a and in `unicode-width`, by which the viewer lays the
+    /// line out. The parser puts each in one wide cell, so the text after
+    /// it starts two columns on; it gave every emoji in them a cell of its
+    /// own (four or six columns). A flag in the last column stays one
+    /// column wide there, as a character with VS16 does. Characters that
+    /// UAX #29 does not join, or whose cluster `unicode-width` measures
+    /// wider than two columns, keep their cells.
+    #[test]
+    fn an_emoji_cluster_takes_two_columns() {
+        let mut log = TestLog::new("an_emoji_cluster_takes_two_columns");
+        for cluster in [
+            "\u{2764}\u{fe0f}\u{200d}\u{1f525}",
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}",
+            "\u{1f44d}\u{1f3fd}",
+            "\u{1f1e7}\u{1f1ec}",
+        ] {
+            let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+            // Stale text under the second column must not survive.
+            state.process_data(b"\x1b[1;1HZZZZZZ\x1b[1;1H");
+            // Cut between two reads, inside the cluster's UTF-8 bytes.
+            let bytes = format!("{cluster}X").into_bytes();
+            let cut = bytes.len() / 2;
+            state.process_data(&bytes[..cut]);
+            state.process_data(&bytes[cut..]);
+            let row = cells(&state, 0, 4);
+            log.record(&format!("{cluster:?}: {row:?}"));
+            assert_eq!(row, [cluster, "<wide>", "X", "Z"], "{cluster:?}");
+            assert_eq!(
+                state.parser().screen().cursor_position(),
+                (0, 3),
+                "{cluster:?}"
+            );
+            assert_eq!(visible_rows(&state)[0], format!("{cluster}XZZZ"));
+        }
+
+        // Second-to-last column: the cursor waits after the second column.
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data("\x1b[1;19H\u{2764}\u{fe0f}\u{200d}\u{1f525}X".as_bytes());
+        let rows = visible_rows(&state);
+        log.record(&format!("second-to-last column: {rows:?}"));
+        assert_eq!(rows[1], "X", "X wraps to the next row");
+
+        // A flag from the last column: one column wide, and the next
+        // character is printed over it, as tmux 3.6a does.
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data("\x1b[1;20H\u{1f1e7}\u{1f1ec}".as_bytes());
+        assert_eq!(cells(&state, 0, 20)[19], "\u{1f1e7}\u{1f1ec}");
+        assert_eq!(state.parser().screen().cursor_position(), (0, 19));
+        state.process_data(b"X");
+        let rows = visible_rows(&state);
+        log.record(&format!("flag in the last column: {rows:?}"));
+        assert_eq!(cells(&state, 0, 20)[19], "X");
+        assert_eq!(rows[1], "", "nothing wraps to the next row");
+
+        // Not joined: a ZWJ between two characters that are not emoji, and
+        // a heart without VS16 before the ZWJ (three columns in
+        // unicode-width, more than a cell holds).
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data("a\u{200d}bX".as_bytes());
+        assert_eq!(cells(&state, 0, 3), ["a\u{200d}", "b", "X"]);
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data("\u{2764}\u{200d}\u{1f525}X".as_bytes());
+        assert_eq!(
+            cells(&state, 0, 4),
+            ["\u{2764}\u{200d}", "\u{1f525}", "<wide>", "X"]
+        );
+    }
+
     /// `specs/ah-agent-record.md` § 7.2, "Alternate screen": a switch is
     /// recognised wherever the PTY reads cut it. Cut between two reads, the
     /// enter used to reach the parser, which switched to its own alternate
