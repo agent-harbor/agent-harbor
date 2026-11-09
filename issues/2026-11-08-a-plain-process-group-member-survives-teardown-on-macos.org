@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open -- twice in CI on one run; NOT reproduced in 11 local attempts on the same hardware
+  :status: CAUSE FOUND by reading the kill path, without a reproduction; the fix
+           needs the owner (it changes when the root is reaped)
   :recorded: 2026-11-08
   :observed_in: CI =Rust tests | aarch64-darwin=, run 42051550984, runner =m3-agent-harbor-002=
   :area: crates/ah-plugin-host (containment teardown, macOS)
@@ -90,31 +91,110 @@
   marginal on an unloaded host. Whatever CI hit, an idle m3 does not produce it,
   so a reproduction needs the contention, not the hardware.
 
-* The deciding question
+* Answered: the group kill is refused for the rest of teardown, by design
 
-  Why does a =brokeAway: false= member of the process group survive a
-  =ProcessGroupAndDescendants= teardown at all?
+  The deciding question was why a =brokeAway: false= member of the process group
+  survives a =ProcessGroupAndDescendants= teardown. It is not a kernel quirk and
+  not a budget. =retire= revokes its own best instrument in its first round.
 
-  Candidates worth checking in that order:
-  1. The group kill is sent to a pgid the member is no longer in (it was
-     spawned into the group but moved, or the pgid was read before the spawn
-     settled). =orphan-in-group= reporting pid 76942 but being alive as 76944
-     shows at least one of these children forks, so the group's membership is
-     not static while teardown runs.
-  2. The descendant walk and the group kill race: =plain= is enumerated, the
-     kill is delivered, and a fork after enumeration re-creates it.
-  3. =RetirementUnconfirmed= is raised and then teardown proceeds to =Stopped=
-     without escalating -- the unconfirmed case may need a second pass rather
-     than a report.
+** It is not the kernel
 
-  The host's own =RetirementUnconfirmed= is the cheapest place to start,
-  because it already knows the kill was not confirmed.
+  The obvious reading is that macOS refuses =kill(-pgid)= once the group leader
+  is gone. It does not. Probe: a leader =setpgid(0,0)=s, forks a plain member
+  (no =setsid=, no break away), and exits; the parent reaps the leader and then
+  kills the group.
 
-* Why it was not fixed here
+  #+begin_example
+  === macOS (m3) ===
+  leader 64074 reaped (pgid 64074); plain group member is 64075
+  member alive before the group kill: True
+  member's own pgid: 64074  (== leader's pgid: True)
+  killpg(pgid, SIGKILL): accepted
+  member alive after the group kill: False
 
-  The cause is a race not yet reproduced, and this session could not reproduce
-  it in a full-suite run on the same hardware. Guessing at a kill path that
-  tears down process trees is the wrong kind of change to make blind: the
-  failure mode of a wrong guess is a leaked process tree on every teardown,
-  which is worse than an intermittent test. A reproduction is the next step,
-  and a repeat loop is the cheap way to get one.
+  === Linux (gpu-server-001), for contrast ===
+  killpg(pgid, SIGKILL): accepted
+  member alive after the group kill: False
+  #+end_example
+
+  Both platforms accept it and the member dies. So the refusal is ours.
+
+** It is `signal_group`'s PID-recycling guard, and `retire` trips it
+
+  =ah-proc-contain/src/walk.rs= =signal_group= will only signal a group whose
+  leader is *the caller's own unreaped child*:
+
+  #+begin_src rust
+    // It succeeds only for this process's own child that it has not
+    // reaped, whose PID (and so PGID) therefore cannot be recycled.
+    let own_child = unsafe { libc::waitid(libc::P_PID, leader as libc::id_t,
+        &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) == 0 };
+    if !own_child {
+        return Err(Refusal::ForeignGroup);
+    }
+  #+end_src
+
+  That guard is right: signalling a recycled PGID would kill a stranger. But
+  =reaper/serve.rs= =retire= reaps with =waitpid(-1, &mut status, WNOHANG)= in a
+  loop "until none is left", and =-1= includes *the root*. Once the root is
+  reaped, =waitid= on it fails forever, so every later
+  =guard.signal_group(root, SIGKILL)= returns =ForeignGroup=. Its error is
+  discarded (=let _ =), so nothing says so.
+
+  =kill_tree= then has three instruments on macOS, and after round one it has
+  one and a half:
+
+  | instrument                  | after the root is reaped, on macOS          |
+  |-----------------------------+---------------------------------------------|
+  | =walker.kill_tree(guard)=   | works, but only reaches what the walk sees   |
+  | =guard.signal_members(..)=  | works, but only for *remembered* identities  |
+  | =guard.signal_group(root,.)=| *refused* -- =ForeignGroup=, every time      |
+  | =kill_children(..)=         | =#[cfg(not(linux))]= no-op -- nothing at all |
+
+  So a plain group member that was never remembered and that the walk does not
+  see at the right moment has nothing left to kill it. =RETIRE_ROUNDS= is 1000
+  with a 10 ms sleep, re-running =kill_tree= every tenth round: *100 attempts
+  over 10 seconds*, all of them refused in the same way. That is why more time
+  never helped, and why the survivor was =plain= rather than the =detached=
+  child these tests exist to chase -- =detached= is what the walk and the
+  remembered members are for, while =plain= was the group kill's job.
+
+  It also explains the contention sensitivity without a timing assertion: the
+  walk is the only remaining instrument, and the walk races forks. This run
+  shows one happening -- =orphan-in-group= reported pid 76942 and was alive as
+  76944.
+
+** The fix, and why it is not made here
+
+  The direction follows from the above: do not reap the root until the tree is
+  proven dead, so the group kill stays permitted; reap it last. The file already
+  holds that idea twice -- =exit_of(root)= observes the root's exit with
+  =WNOWAIT= precisely so as not to reap it, and =reap_adopted(root)= skips the
+  root by name -- so =retire='s =waitpid(-1, ...)= looks like the oversight
+  rather than the design.
+
+  What makes it more than a one-line change is the loop's termination
+  condition. =retire= decides it has reaped everything when =waitpid(-1)= gives
+  =ECHILD=; keep the root unreaped and =ECHILD= never arrives. The loop would
+  have to enumerate with =waitid(P_ALL, ..., WNOWAIT)= and skip the root, the
+  way =reap_adopted= already does, and then reap the root once =proven=. That is
+  a real change to the teardown path, and it should be made by the owner of this
+  crate against a reproduction, because the failure mode of getting it wrong is
+  a leaked process tree on every teardown rather than an occasional one.
+
+  Two corrections to the candidate list this entry used to carry: candidate 3
+  ("=RetirementUnconfirmed= may need a second pass rather than a report") is
+  already implemented inside the reaper -- =retire= kills and reaps in a bounded
+  loop and only then reports -- and candidates 1 and 2 (a pgid the member is no
+  longer in; a fork after enumeration) are the walk's problem, which matters
+  only because the group kill, the instrument that does not care about either,
+  has been revoked.
+
+** Still true, and still the risk
+
+  The test failure remains intermittent -- twice in run 42051550984, never in 11
+  local attempts, and the four siblings over the same scenario passed in that
+  same run. =ah-plugin-host= runs inside =Rust tests | aarch64-darwin=, so this
+  can turn a required check red again before the fix above lands. That is the
+  one known defect this campaign leaves open, deliberately and with the cause
+  written down.

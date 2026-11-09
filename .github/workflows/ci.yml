@@ -1878,7 +1878,7 @@ jobs:
   # The Justfile already excludes ah-cli and ah-tui from Windows tests (OOM with MSVC)
   # and uses -j 1 to prevent LLVM memory exhaustion.
   test-rust-windows:
-    name: Rust tests | windows-x64 (${{ matrix.shard }}/3)
+    name: Rust tests | windows-x64 (${{ matrix.shard }}/${{ matrix.total }})
     runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'windows-latest' || fromJSON('["self-hosted","windows","x64"]') }}
     # Windows capacity is scarce; bound a hung shard instead of holding a runner.
     timeout-minutes: 240
@@ -1887,7 +1887,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        # One shard, for the reason LINUX_SHARDS and MACOS_SHARDS give above --
+        # a full workspace build happens in every nextest partition, and here it
+        # runs with `-j 1` against LLVM memory exhaustion -- and because this job
+        # has measured the contention. In run 41657925477 the shard that ran with
+        # less contention PASSED `Set up the Reprobuild dev environment` in
+        # 51.4 min, the first Windows shard ever to pass it, while the two racing
+        # each other both stopped at the 60.1 min cap; each pays ~22 min of
+        # uncached preparation that nothing substitutes, so three shards triple
+        # it. Two runners serve this pool, and they also serve
+        # `cache-substitution-windows`, which was still queued four hours into
+        # that run behind shards it cannot start without. One shard covers every
+        # test rather than a third of them, so coverage rises as it frees a
+        # runner. Scale back out when the Windows pool grows or substitution
+        # reaches these guests.
+        include:
+          - shard: 1
+            total: 1
 
     env:
       AH_DEV_MODE: '1'
@@ -2440,9 +2456,9 @@ jobs:
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-agentharborfs-winfsp-host-ci.ps1 -DriveLetter Z:
 
-      - name: Run Rust tests (shard ${{ matrix.shard }}/3)
+      - name: Run Rust tests (shard ${{ matrix.shard }}/${{ matrix.total }})
         shell: bash
-        run: dev-exec just test-rust-shard ${{ matrix.shard }} 3
+        run: dev-exec just test-rust-shard ${{ matrix.shard }} ${{ matrix.total }}
 
       - name: Unmount AgentHarborFS WinFsp host
         if: always()
