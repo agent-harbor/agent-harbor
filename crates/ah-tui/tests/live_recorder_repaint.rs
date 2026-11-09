@@ -281,11 +281,21 @@ impl Rig {
     /// PTY size, which reaches the recorder's model as a `PtyEvent::Resize`
     /// in the PTY event stream.
     fn outer_resized(&mut self, cols: u16, rows: u16) -> (u16, u16) {
-        self.cols = cols;
-        self.rows = rows;
         self.outer.screen_mut().set_size(rows, cols);
         self.terminal.backend_mut().size = Size::new(cols, rows);
-        self.terminal.autoresize().expect("autoresize");
+        self.resize_event(cols, rows)
+    }
+
+    /// The live loop handles an `Event::Resize(cols, rows)` (`record.rs`)
+    /// with the TTY at whatever size the backend has now: it may be a
+    /// bounce that ended at the size it started from, or an event a stalled
+    /// loop reads after the size changed again. Returns the PTY size the
+    /// handler gives the agent.
+    fn resize_event(&mut self, cols: u16, rows: u16) -> (u16, u16) {
+        self.cols = cols;
+        self.rows = rows;
+        ah_tui::terminal::redraw_in_full_after_resize(&mut self.terminal)
+            .expect("redraw after resize");
         let native = self.session.native_mut();
         native.terminal_cols = cols;
         native.terminal_rows = rows;
@@ -542,6 +552,12 @@ impl ClaudeStandIn {
         frames
     }
 
+    /// Leave the (hidden) cursor in the prompt, after `> `, as Claude Code
+    /// does between frames: three rows above the bottom of its screen.
+    fn park_cursor_in_prompt(&self) -> Vec<u8> {
+        format!("\x1b[{};3H", self.rows - 2).into_bytes()
+    }
+
     /// SIGWINCH: home, erase every row going down, then draw the whole
     /// frame at the new size (what Claude Code 2.1 writes on a resize).
     fn resized(&mut self, cols: u16, rows: u16) -> Vec<u8> {
@@ -684,5 +700,164 @@ fn the_viewer_draws_a_character_with_vs16_two_columns_wide() {
         row,
         [" ", "Z", "X"].map(String::from),
         "the character written into the second column is shown: {row:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A resize that ends at the size it started from
+// ---------------------------------------------------------------------------
+
+/// The screen the outer pane is on when tmux resizes it.
+#[derive(Clone, Copy, Debug)]
+enum PaneScreen {
+    /// The live viewer's (`record.rs` keeps it on the primary screen to
+    /// preserve the pane's scrollback).
+    Primary,
+    /// The headless recorder's overlay viewer's.
+    Alternate,
+}
+
+/// What tmux 3.6a does to a pane when its height goes from `rows` to `low`
+/// and back to `rows` before the program has handled the first change
+/// (`resize-window -y LOW \; resize-window -y ROWS`, or a loop that is
+/// stalled while the client resizes). It does not reflow either screen on a
+/// height change. Shrinking deletes the rows below the cursor first; the
+/// rows still to go leave from the top, into the history on the primary
+/// screen and for good on the alternate screen, which has none. Growing pulls
+/// the history's rows back to the top and adds blank rows at the bottom. The
+/// program then reads the size it already had.
+///
+/// So on the primary screen the rows below the cursor (up to `rows - low`
+/// of them) end up blank and the rest stay in place; on the alternate screen
+/// the rows that left from the top are gone, the others move up by that many
+/// rows, and the bottom is blank. Checked on a private tmux 3.6a server with
+/// a 40x20 pane of numbered rows bounced 20 -> 10 -> 20: on the primary
+/// screen with the cursor on row 18, rows 19-20 went blank; with it on row 5,
+/// rows 11-20; on the alternate screen with it on row 18, rows 9-18 moved to
+/// rows 1-10 and rows 11-20 went blank.
+///
+/// The outer emulator here is vt100, whose `set_size` keeps the top rows
+/// instead, so the outcome is written into it with control functions.
+fn tmux_height_bounce(rig: &mut Rig, screen: PaneScreen, low: u16) {
+    let rows = rig.rows;
+    let (cursor_row, cursor_col) = rig.outer.screen().cursor_position();
+    let removed = rows - low;
+    let below_cursor = removed.min(rows - 1 - cursor_row);
+    let from_top = removed - below_cursor;
+    let mut bytes = Vec::new();
+    let (first_blank, cursor_row) = match screen {
+        PaneScreen::Primary => (rows - below_cursor, cursor_row),
+        PaneScreen::Alternate => {
+            // Delete the rows below the cursor, then scroll the rest up by
+            // the rows that left from the top.
+            bytes.extend(format!("\x1b[{};1H\x1b[J", rows - below_cursor + 1).into_bytes());
+            bytes.extend(format!("\x1b[{rows};1H").into_bytes());
+            bytes.extend(std::iter::repeat_n(b'\n', usize::from(from_top)));
+            (low, cursor_row - from_top)
+        }
+    };
+    bytes.extend(format!("\x1b[{};1H\x1b[J", first_blank + 1).into_bytes());
+    bytes.extend(format!("\x1b[{};{}H", cursor_row + 1, cursor_col + 1).into_bytes());
+    rig.outer.process(&bytes);
+    rig.log.line(format!(
+        "== tmux bounce {screen:?} {rows} -> {low} -> {rows}: {below_cursor} rows deleted below the cursor, {from_top} from the top"
+    ));
+}
+
+/// A rig streaming the Claude stand-in, with the agent's cursor in its
+/// prompt and the pane equal to the agent's screen.
+fn streaming_rig(name: &str) -> (Rig, ClaudeStandIn, Vec<String>) {
+    let mut rig = Rig::new(name, COLS, ROWS, 100_000);
+    let mut claude = ClaudeStandIn::new(COLS, ROWS - 1);
+    rig.agent_writes(&claude.start());
+    let texts = paragraphs(8);
+    stream(&mut rig, &mut claude, &texts[..4], "before");
+    rig.agent_writes(&claude.park_cursor_in_prompt());
+    rig.assert_pane_shows_agent_screen("cursor in the prompt");
+    (rig, claude, texts)
+}
+
+/// The bounce damaged the pane: without that the scenario proves nothing.
+fn assert_bounce_damaged_the_pane(rig: &Rig) {
+    assert_ne!(
+        rig.outer_rows(),
+        rig.reference_rows(),
+        "the simulated bounce left the pane intact"
+    );
+}
+
+/// The outer pane bounces 30 -> 12 -> 30 rows between two live-loop frames
+/// (issue g37,
+/// `issues/2026-11-06-the-live-viewer-shows-scattered-letters-and-shifted-wrapped-lines-after-claude-repaints-a-long-scrollback-pane.org`).
+/// The live loop gets one `Event::Resize(COLS, ROWS)`, the size it already
+/// had, and the PTY keeps its size, so the agent is not signalled and does
+/// not repaint: the next frame alone must restore the pane. With only
+/// `Terminal::autoresize` the size is unchanged, nothing is cleared, and the
+/// frame is a diff against a frame the pane no longer shows; once the agent
+/// writes again only its changed cells are drawn into the damaged rows.
+fn the_pane_recovers_from_a_resize_that_returns_to_the_same_size(name: &str, screen: PaneScreen) {
+    let (mut rig, mut claude, texts) = streaming_rig(name);
+
+    tmux_height_bounce(&mut rig, screen, 12);
+    assert_bounce_damaged_the_pane(&rig);
+    // The single SIGWINCH: crossterm reports the size the TTY has now.
+    let (pty_cols, pty_rows) = rig.resize_event(COLS, ROWS);
+    assert_eq!(
+        (pty_cols, pty_rows),
+        (COLS, ROWS - 1),
+        "the PTY keeps its size"
+    );
+
+    rig.assert_pane_shows_agent_screen("after the bounce, before any agent output");
+    stream(&mut rig, &mut claude, &texts[4..], "after the bounce");
+}
+
+#[test]
+fn the_pane_shows_the_agent_screen_after_a_resize_that_returns_to_the_same_size() {
+    the_pane_recovers_from_a_resize_that_returns_to_the_same_size(
+        "the_pane_shows_the_agent_screen_after_a_resize_that_returns_to_the_same_size",
+        PaneScreen::Primary,
+    );
+}
+
+#[test]
+fn the_pane_shows_the_agent_screen_after_a_same_size_resize_on_the_alternate_screen() {
+    the_pane_recovers_from_a_resize_that_returns_to_the_same_size(
+        "the_pane_shows_the_agent_screen_after_a_same_size_resize_on_the_alternate_screen",
+        PaneScreen::Alternate,
+    );
+}
+
+/// The live loop is stalled (the fleet session's recorder log shows its
+/// heartbeat missed) while the pane bounces 30 -> 12 -> 30 rows; it then
+/// reads both resize events in one burst. The first, `Resize(COLS, 12)`, is
+/// stale: the TTY is back at 30 rows, so `Terminal::autoresize` sees the
+/// size it has, while the handler gives the PTY 11 rows. The second,
+/// `Resize(COLS, ROWS)`, gives it 29 again, and autoresize again sees no
+/// change. The agent repaints for each size, and the pane must show it.
+#[test]
+fn the_pane_shows_the_agent_screen_after_a_stale_resize_from_a_stalled_loop() {
+    let (mut rig, mut claude, texts) =
+        streaming_rig("the_pane_shows_the_agent_screen_after_a_stale_resize_from_a_stalled_loop");
+
+    tmux_height_bounce(&mut rig, PaneScreen::Primary, 12);
+    assert_bounce_damaged_the_pane(&rig);
+    let stale = rig.resize_event(COLS, 12);
+    let current = rig.resize_event(COLS, ROWS);
+    assert_eq!((stale, current), ((COLS, 11), (COLS, ROWS - 1)));
+    // The PTY's resizes reach the recorder's model in order, each followed
+    // by the agent's repaint for that size.
+    for (cols, rows) in [stale, current] {
+        rig.pty_resized(cols, rows);
+        rig.agent_writes(&claude.resized(cols, rows));
+    }
+    rig.agent_writes(&claude.park_cursor_in_prompt());
+
+    rig.assert_pane_shows_agent_screen("after the stale resize and the current one");
+    stream(
+        &mut rig,
+        &mut claude,
+        &texts[4..],
+        "after the stalled bounce",
     );
 }

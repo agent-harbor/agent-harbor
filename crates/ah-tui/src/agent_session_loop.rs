@@ -1416,7 +1416,9 @@ fn run_agent_activity_loop_sync(
                         }
                     }
                     Event::Resize(width, height) => {
-                        let _ = terminal.autoresize();
+                        // A full redraw even at an unchanged size: tmux may
+                        // have changed the pane anyway (`specs/ah-agent-record.md` §6).
+                        let _ = crate::terminal::redraw_in_full_after_resize(&mut *terminal);
                         // M5: keep any live editor pane's PTY in step with the new
                         // terminal geometry (SIGWINCH).
                         session.resize_interactive_panes(width, height);

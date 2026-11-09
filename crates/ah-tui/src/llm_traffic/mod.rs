@@ -449,7 +449,13 @@ pub fn run(
                         }
                     }
                 }
-                Event::Resize(_, _) => dirty = true,
+                Event::Resize(_, _) => {
+                    // A full redraw even at an unchanged size: tmux may have
+                    // changed the pane anyway (`specs/ah-agent-record.md` §6).
+                    crate::terminal::redraw_in_full_after_resize(&mut terminal)
+                        .context("clear the terminal after a resize")?;
+                    dirty = true;
+                }
                 _ => {}
             }
         }
