@@ -200,8 +200,14 @@ pub mod tui_session;
 // `ah agent start` inside this crate, and the `ah agent record` recorder outside
 // it — must reach the same launchable program, or an agent that is installed
 // only as a launcher shim works through one and not the other. Its
-// preferred-binary selection stays crate-private.
+// preferred-binary selection is public only as `launch_resolution` and
+// `resolve_launch_executable`, from given inputs: a daemon asks what a new
+// launch of a running session's agent would resolve now
+// (`specs/Live-Upgrades.md` § Detecting a pending upgrade).
 pub mod binary_resolver;
+// What a running session's agent runs, for pending-upgrade detection
+// (`specs/Live-Upgrades.md` § Detecting a pending upgrade).
+pub mod agent_record;
 pub mod snapshot;
 
 // Output matchers for terminal line mapping
@@ -417,10 +423,10 @@ pub use message_detector_integration::{
 
 // Re-export session watcher types
 pub use session_watchers::{
-    ClaudeCodeSessionWatcher, CodexSessionWatcher, CopilotSessionWatcher, GooseSessionWatcher,
-    IncrementalJsonlParser, SessionEntryType, SessionFileEvent, SessionFileWatcher,
-    SessionWatcherError, SessionWatcherResult, WatchStart, content_hash, create_watcher_for_path,
-    infer_agent_type_from_path,
+    ClaudeCodeSessionWatcher, ClaudeReportedModel, CodexSessionWatcher, CopilotSessionWatcher,
+    GooseSessionWatcher, IncrementalJsonlParser, SessionEntryType, SessionFileEvent,
+    SessionFileWatcher, SessionWatcherError, SessionWatcherResult, WatchStart, content_hash,
+    create_watcher_for_path, infer_agent_type_from_path,
 };
 
 // Re-export recorder-side native session-file ingestion helpers (FM1).
@@ -690,6 +696,7 @@ mod tests {
             web_search: false,
             snapshot_cmd: None,
             activity_cmd: None,
+            status_line_cmd: None,
             model: None,
             acp_binary: None,
             acp_stdio_command: None,

@@ -67,6 +67,14 @@ impl RelayTakeover {
         ]
     }
 
+    /// The relay binary the session's commands run as: the shim starts each
+    /// relay with this path as its `argv[0]` (`RELAY_PATH_ENV`), which is how
+    /// a process listing recognises one.
+    #[must_use]
+    pub fn relay_path(&self) -> &Path {
+        &self.relay
+    }
+
     /// The relayed commands running now (by pid).
     #[must_use]
     pub fn relayed_commands(&self) -> Vec<u32> {

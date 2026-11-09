@@ -1,0 +1,140 @@
+#+TITLE: On macOS live anti-halting also concludes the agent's MCP server as stalled, and never delivers an ACP agent's stall to the REST queue
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-08
+  :observed_in: agent-harbor 405632a1a1 (agents) plus uncommitted test-only changes, macOS 26 aarch64 (m3), =just test-rust-package-focused ah-cli --test live_anti_halting_record=; Linux not checked; reproduced at 943b237dec0 on m3 (SIP enabled)
+  :area: crates/ah-cli/tests/live_anti_halting_record.rs, crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs (which processes are monitored)
+  :related: [[file:2026-10-20-macos-withholds-another-process-environment.org][2026-10-20-macos-withholds-another-process-environment]]
+  :END:
+
+* Observed
+
+  =test_executor_launch_shape_monitors_the_agents_commands_only= fails on
+  every run: the stalled =/bin/zsh -c sleep 600; := is concluded, and so is
+  a second process,
+  =<nix>/nodejs-24.14.1/bin/node <tmp>/mcp-project/node_modules/.bin/mcp-test-server=
+  (the agent's MCP server), whose idle =poll= the monitor diagnosed as a
+  stall:
+
+  #+begin_example
+  assertion `left == right` failed: only the stalled command is concluded (not the agent, its launchers or its servers)
+  #+end_example
+
+  The recorder log shows the package-runner shell that started the server
+  correctly skipped ("not monitoring a shell for stalls: it is a package
+  runner's script starting a package's program ... what that program runs is
+  monitored"), and then the program itself monitored as a command.
+
+  =test_an_acp_agent_s_commands_are_monitored_in_the_rest_shape= fails after
+  its 90 s budget: the recorded session's stalled command never reaches the
+  session's queue as =stall.concluded= (the recorder log ends after the
+  monitor starts and the launcher processes are classified).
+
+  Both persisted after the test environment was cleared of the calling agent
+  session's =AH_*= variables (=scripts/run-test-suite.sh=, 2026-11-08).
+
+* Expected
+
+  =specs/Agent-Anti-Halting.md=: the agent's helpers and servers are not the
+  agent's commands, so only the command the agent ran is concluded; and an ACP
+  agent's stalled command reaches its session's queue in the REST shape.
+
+* Evidence
+
+** To reproduce
+
+  #+begin_src sh
+  just test-rust-package-focused ah-cli --test live_anti_halting_record \
+    -E 'test(=test_executor_launch_shape_monitors_the_agents_commands_only) | test(=test_an_acp_agent_s_commands_are_monitored_in_the_rest_shape)'
+  #+end_src
+
+** Analysis so far
+
+  The server is identified as a server on Linux. If that identification reads
+  the process's environment (an =AI_AGENT= or =AH_*= marker), macOS cannot
+  provide it for another process (related issue), which would explain the
+  first failure. Not verified.
+
+** Root cause (2026-11-08, m3, SIP enabled)
+
+  Not the environment. Both failures are a program that a *system* shell
+  =exec=s running without the command-trace shim. With SIP enabled (=csrutil
+  status= on m3: enabled) dyld purges every =DYLD_*= variable when it starts a
+  protected binary, so =/bin/sh=, =/bin/bash= and =/bin/zsh= neither load the
+  shim nor pass =DYLD_INSERT_LIBRARIES= on to what they =exec=:
+
+  #+begin_example
+  $ DYLD_INSERT_LIBRARIES=/nonexistent/x.dylib FOO_KEEP=1 /bin/bash -c 'env | grep -E "DYLD|FOO_KEEP"'
+  FOO_KEEP=1
+  LD_DYLD_PATH=/usr/lib/dyld
+  #+end_example
+
+  - =test_executor_launch_shape_monitors_the_agents_commands_only=: the
+    second conclusion is the stand-in agent's shell-launched MCP server,
+    =/bin/bash -c 'exec "$0" "$1"' node …/node_modules/.bin/mcp-test-server=
+    (evidence bundle: pid 59585, parent the agent, cmdline after the =exec=
+    =node …/mcp-test-server=). It starts as a command-string shell, so it is
+    monitored, and it is to be released at its first JSON-RPC message
+    (=speaks_protocol=, =specs/Agent-Anti-Halting.md= "a helper launched
+    through a shell is released at its first JSON-RPC message"). That message
+    is observed by the shim's =write= hook in the process itself; the =node=
+    that =bash= =exec=s runs without the shim, so no output is ever reported,
+    the command is never released, and its idle =poll= is concluded. The
+    =npx= server is classified correctly (its package script is skipped).
+  - =test_an_acp_agent_s_commands_are_monitored_in_the_rest_shape=: the
+    direct shape launches the agent as =/bin/sh -c 'exec "$0" "$@"' acp-agent.js=.
+    The agent =node= the shell =exec=s is untraced, so none of its commands
+    (=/bin/zsh -c 'sleep 600; :'=) is ever reported: the recorder log ends
+    after the launchers are classified and no command is monitored at all.
+
+  Linux is not affected (=LD_PRELOAD= survives =exec= through =/bin/sh=).
+  The shim already rewrites SIP-protected exec targets to unprotected copies
+  (=stackable-hooks/src/sip_rewrite.rs=), but only when =AH_SANDBOX_TOOLS_DIR=
+  names a sandbox-tools directory holding them, and a recorded agent's
+  environment has none (the test asserts the agent "runs the system's own
+  tools and shells").
+
+** Decision needed
+
+  The specs do not say how a live monitor on a SIP-enabled Mac observes a
+  program a system shell =exec=s; =specs/Agent-Anti-Halting.md= covers only
+  the shell's own start and end there (parent's spawn and =wait= hooks). One
+  of these has to be chosen before either test can pass on macOS:
+
+  1. *Keep the shim across system shells*: give recorded sessions on macOS a
+     sandbox-tools directory of unprotected shell copies (=sh=, =bash=,
+     =zsh=, =dash=, =env=), so =sip_rewrite= substitutes them. Agents then run
+     Agent Harbor's copies, not Apple's, which the test module currently
+     asserts against and which changes what an agent's commands execute.
+  2. *Observe without the shim*: an inspector-based fallback for processes
+     the shim cannot see — for the server, release a monitored command whose
+     image changed to a non-shell program reading its standard input from a
+     pipe the agent holds (a heuristic, not the spec's JSON-RPC proof); for
+     the agent, place and monitor the shells an untraced agent-side process
+     starts by polling its process tree (the ancestry walk exists only for
+     reported processes).
+  3. *Accept the limitation on macOS*: document in the spec that a program a
+     system shell =exec=s is invisible to the live monitor on a SIP-enabled
+     Mac (servers launched that way are concluded; an agent launched through a
+     system shell wrapper is not monitored), and give the two tests a macOS
+     expectation that states it.
+
+** The acp_client cell (resolved, 2026-11-08)
+
+  =test_an_acp_agent_s_commands_are_monitored_through_the_acp_client= also
+  failed on m3, for an unrelated reason: the agent was given two copies of
+  the command-trace shim (the ACP client's =deps/= artifact and the
+  recorder's propagated =target/debug/= copy), and on macOS each copy's
+  hooks re-entered the other's until the stack overflowed (=SIGSEGV= at
+  the agent's first command). Fixed by keeping one active copy per process
+  on macOS (=stackable-hooks= =copy_role=, DESIGN.md "Several copies") and
+  by giving the agent the shim the client already runs under
+  (=specs/Command-Execution-Tracing.md= "Several copies of the shim");
+  regression test =crates/ah-command-trace-shim/tests/stacked_shim_copies_macos.rs=.
+  The cell passes on m3 since. It never depended on the SIP decision above.
+
+* Related
+
+  - [[file:2026-10-20-macos-withholds-another-process-environment.org][2026-10-20-macos-withholds-another-process-environment]]: once suspected as the cause of the first failure; ruled out by the root cause above.

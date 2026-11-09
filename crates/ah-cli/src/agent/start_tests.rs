@@ -625,6 +625,7 @@ fn daemon_endpoints_from_pid_file_uses_rest_and_fleet() {
         }),
         acp_sock: None,
         task_manager_sock: None,
+        database: None,
         build: None,
         commit: None,
         log_file: None,
@@ -655,6 +656,7 @@ fn daemon_endpoints_from_pid_file_falls_back_to_rest_port_and_brackets_ipv6() {
         }),
         acp_sock: None,
         task_manager_sock: None,
+        database: None,
         build: None,
         commit: None,
         log_file: None,
@@ -794,6 +796,7 @@ async fn wait_for_vm_session_daemon_endpoints_rejects_live_daemon_without_fleet(
             fleet: None,
             acp_sock: None,
             task_manager_sock: None,
+            database: None,
             build: None,
             commit: None,
             log_file: None,
@@ -1264,11 +1267,15 @@ fn sandbox_process_environment_drops_supervisor_state_and_keeps_explicit_entries
         "ambient dynamic-loader injection leaked into the sandbox; log={}",
         log_path.display()
     );
+    // `CARGO_TARGET_DIR` is NOT forbidden: FSS-AREQ-WARM5 ("the session's build
+    // environment is PRESERVED from the launcher, not re-derived") requires the
+    // launch to preserve it unchanged, and `sandbox_parent_env_is_allowed` was
+    // changed to do so in 5ae5294681 on 2026-11-05. This list predates that
+    // (4be77410ce, 2026-10-14) and kept failing the Linux leg afterwards.
     for forbidden in [
         "DIRENV_DIFF",
         "NIX_CFLAGS_COMPILE",
         "IN_NIX_SHELL",
-        "CARGO_TARGET_DIR",
         "buildInputs",
         "AWS_SECRET_ACCESS_KEY",
         "SSH_AUTH_SOCK",
@@ -4022,9 +4029,17 @@ fn sandbox_environment_keeps_the_developers_tool_cache_locations() {
             "{key} must reach the sandboxed agent"
         );
     }
-    assert!(
-        !environment.contains_key("CARGO_TARGET_DIR"),
-        "a path-keyed location is derived again inside, not carried"
+    // Preserved, not re-derived: FSS-AREQ-WARM5 names `CARGO_TARGET_DIR`
+    // explicitly among the build-cache locations the launch "MUST preserve
+    // ... into the session unchanged", so that a path-preserving branch build
+    // reuses the CoW-inherited warm target instead of a cold per-directory
+    // default. `sandbox_parent_env_is_allowed` lists it for that reason
+    // (5ae5294681, 2026-11-05); this assertion was written against the earlier
+    // contract (4be77410ce, 2026-10-14) and inverted ever since.
+    assert_eq!(
+        environment.get("CARGO_TARGET_DIR").map(String::as_str),
+        Some("/home/dev/.cache/ah/cargo-target/0123"),
+        "FSS-AREQ-WARM5: the launcher's build-output location is preserved unchanged"
     );
 }
 
@@ -9281,6 +9296,7 @@ async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() 
         fleet: None,
         acp_sock: None,
         task_manager_sock: Some(custom.clone()),
+        database: None,
         build: None,
         commit: None,
         log_file: None,

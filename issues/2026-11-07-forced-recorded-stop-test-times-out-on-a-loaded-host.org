@@ -1,0 +1,45 @@
+#+TITLE: forced_recorded_stop_signals_only_supervisor fails on a loaded host because its fixture waits a fixed five seconds
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-07
+  :observed_in: agent-harbor @ 72bd74f81
+  :area: crates/ah-tui/src/record.rs (test forced_recorded_stop_signals_only_supervisor)
+  :END:
+
+* Observed
+
+  =record::tests::forced_recorded_stop_signals_only_supervisor= failed with
+  =fixture exit timeout= inside full =just test-rust-package ah-tui= runs and a
+  73-test selection while the host's load average was about 105 (nixos-ci-bare-003,
+  2026-11-06, during the Status-Row-And-Cost-Meter M1 review). The same tree passed
+  it 6 of 6 times alone and passed the identical 73-test selection when the load
+  dropped; the base commit passed and failed it the same way under the same load.
+
+  The test waits =timeout(Duration::from_secs(5), …)= for the Python fixture's
+  =Exit= event after =force_recorded_child_termination=. The fixture deliberately
+  sleeps 0.3 s in its USR1 handler before it kills its child and exits, and under
+  heavy contention the fork, signal delivery, PTY drain and exit report together
+  exceed five seconds. The readiness wait above it has the same fixed bound.
+
+* Expected
+
+  docs/contributors/how-to-solve-test-concurrency-issues.md: a test that fails
+  under load is a defect in the component or its harness, to be fixed rather than
+  serialized or retried. The test's assertion is about *which* processes receive
+  USR1, not about how fast they exit, so its wall-clock bound should not decide
+  the verdict on a loaded host.
+
+* Evidence
+
+  Review logs from the M1 review (scratchpad, not retained in the repo): the
+  failing runs report =fixture exit timeout= at record.rs's second
+  =.expect("fixture exit timeout")=; isolated reruns of the same binary pass.
+
+* Suggested direction
+
+  Bound the waits by the process lifecycle rather than by wall clock — e.g. wait
+  for the PTY =Exit= event without a short timeout (the nextest slow-test limit
+  already bounds a genuine hang), or derive the bound from the suite's configured
+  slow-timeout scale.

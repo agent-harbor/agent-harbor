@@ -144,7 +144,7 @@
 
 ** M4: Discreet activity strip on the top bar (TDP-AREQ7)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M1
    :END:
 
@@ -317,6 +317,14 @@
       description: Real app and mock server: after fifty rapid Next presses the sessions sidebar still lists its sessions at every fifth press and the current item is the one the URL names; the document is never replaced
       status: passing
       file: webui/e2e-tests/tests/task-details/e2e_task_details_next_presses.spec.ts
+    - test_name: plb_list_budget_the_page_renders_before_the_session_list_returns
+      description: A standalone session route with its session list read held open shows the header at once and keeps it when the read returns; fails before the fix (the page showed nothing until the 200-session list came back)
+      status: passing
+      file: webui/app/src/pages/__tests__/task-details-slow-session-list.test.tsx
+    - test_name: plb_list_budget_a_late_list_does_not_move_focus_after_the_operator_acted
+      description: With a click on the page before a late list that has a descendant arrives, focus stays on the route session and the descendant is never read; fails when the lock is removed
+      status: passing
+      file: webui/app/src/pages/__tests__/task-details-slow-session-list.test.tsx
 
 *** Implementation Details
 *** Key Source Files

@@ -127,6 +127,45 @@ pub struct Stale {
 }
 
 impl RestartCapture {
+    /// The capture of a planned restart, built from `tracker` at the stop (an
+    /// upgrade's `PrepareUpgrade` writes it before it stops the agent, LU-M6;
+    /// an unplanned restart builds its capture from the last snapshot instead,
+    /// [`crate::recovery_capture`]). `captured_at` is the stop's RFC 3339 time.
+    /// The classes read are those of the agent's declaration; an agent the spec
+    /// does not name observes none.
+    pub fn at_stop(
+        tracker: &crate::tracker::ActivityTracker,
+        cause: RestartCause,
+        software: &str,
+        version: &str,
+        runner_generation: u64,
+        captured_at: &str,
+    ) -> Self {
+        let sources = crate::declaration::declaration_for_software(software)
+            .map_or_else(CaptureSources::default, |declaration| {
+                declaration.capture_sources()
+            });
+        Self::capture(
+            tracker.record(),
+            &CaptureInput {
+                cause,
+                captured_at: captured_at.to_string(),
+                runner_generation,
+                agent: AgentIdentity {
+                    software: software.to_string(),
+                    version: version.to_string(),
+                },
+                sources,
+                agent_report: AgentReportCapture {
+                    available: false,
+                    detail: "the declaration names no report the runner reads".to_string(),
+                },
+                discrepancies: tracker.discrepancies().len(),
+                stale_age_ms: None,
+            },
+        )
+    }
+
     /// Captures `record` for a restart described by `input`. Only the classes
     /// `input.sources` observes are read; the draft is never read.
     pub fn capture(record: &ActivityRecord, input: &CaptureInput) -> Self {
@@ -196,7 +235,7 @@ fn ui(ui: &Ui, observable: bool) -> Captured<UiCapture> {
     })
 }
 
-fn redact_item(item: &ActivityItem) -> ActivityItem {
+pub(crate) fn redact_item(item: &ActivityItem) -> ActivityItem {
     ActivityItem {
         command: item.command.as_deref().map(redact_text),
         text: item.text.as_deref().map(redact_text),

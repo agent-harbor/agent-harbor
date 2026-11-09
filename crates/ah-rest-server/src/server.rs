@@ -1111,6 +1111,13 @@ impl Server {
                 "/config/reload",
                 post(handlers::config_reload::config_reload),
             )
+            // Hierarchical spend policy: the effective ceilings and the layer
+            // that pins each one (GET), and an admin-only validation of an org or
+            // team policy (PUT, not persisted until M2). See `budget.rs`.
+            .route(
+                "/spend/policies",
+                get(crate::budget::get_spend_policies).put(crate::budget::put_spend_policies),
+            )
             // POST /tasks - create a simple task (single session) or long-horizon task (with loop_type)
             .route("/tasks", post(handlers::tasks::create_task))
             // GET /tasks - list tasks with optional filtering
@@ -1634,6 +1641,12 @@ impl Server {
                 "/sessions/:id/recording",
                 get(handlers::sessions::download_session_recording),
             )
+            // Session-Handles.md SH-AREQ7: a handle, id or id prefix read
+            // into one session, or every candidate.
+            .route(
+                "/sessions/resolve",
+                get(handlers::sessions::resolve_session_reference),
+            )
             .route("/sessions/:id", get(handlers::sessions::get_session))
             .route(
                 "/sessions/:id/configuration",
@@ -1952,7 +1965,7 @@ impl Server {
                 post(handlers::executor_enrollment::self_enroll),
             )
             // Fleet Connect M1 — widen an owner-scoped enrollment to a team
-            // the caller is a live member of (`ah enroll share --team <id>`).
+            // the caller is a live member of (`ah login share --team <id>`).
             .route(
                 "/executors/:id/share",
                 post(handlers::executor_enrollment::share_executor),
@@ -2831,11 +2844,26 @@ impl Server {
                     "/auth/password/session",
                     post(crate::webui_password::password_session),
                 )
+                // SETPW-AREQ2: the owner sets the WebUI password over the admin
+                // API (`ah server set-password --server`). Not tenant-exempt.
+                .route(
+                    "/auth/webui-password",
+                    axum::routing::put(crate::webui_password::set_password),
+                )
                 // Self-Hosted-Fleet §3.9 (step 2b): the passkey sign-in. The sign-in
                 // routes authenticate their own caller; enrolment needs a WebUI session.
                 .route(
                     "/auth/webui/sign-in",
                     get(crate::webui_passkey::sign_in_methods),
+                )
+                // WSIGN-AREQ3 and WSIGN-AREQ6: the browser's own session, its
+                // sign-out, and the sign-in counters. Not tenant-exempt: on a hub
+                // with REST authentication they need the session or a credential.
+                .route("/auth/webui/session", get(crate::webui_session::session))
+                .route("/auth/webui/sign-out", post(crate::webui_session::sign_out))
+                .route(
+                    "/auth/webui/sign-in/stats",
+                    get(crate::webui_session::sign_in_stats),
                 )
                 .route(
                     "/auth/passkey/sign-in/options",
@@ -2932,6 +2960,10 @@ impl Server {
             .route(
                 "/onboard/import-credentials",
                 post(handlers::onboard::import_credentials),
+            )
+            .route(
+                "/onboard/reauth-provider",
+                post(handlers::onboard::reauth_provider),
             )
             .route(
                 "/onboard/browser-profiles",
@@ -3223,6 +3255,20 @@ impl Server {
                     handlers::hosted_platform::hosted_webui_access_middleware,
                 )));
             }
+        }
+
+        // Session-Handles.md SH-AREQ7: every `/api/v1/sessions/{id}/…` route
+        // takes a handle or an id prefix where it takes a session id. The
+        // reference is resolved before routing, so the layer wraps the whole
+        // application as its fallback service: a route's `{id}` capture is
+        // fixed once the router has matched it. Single-user servers only (see
+        // `resolve_session_path_reference`).
+        if !matches!(config.deployment_mode, crate::DeploymentMode::MultiTenant) {
+            let resolver = axum::middleware::from_fn_with_state(
+                webui_state.clone(),
+                crate::session_handles::resolve_session_path_reference,
+            );
+            app = Router::new().fallback_service(tower::Layer::layer(&resolver, app));
         }
 
         // REAL-HOSTED surface: merge the DB-backed `platform_router` (from the
@@ -4244,6 +4290,9 @@ fn llm_proxy_routes() -> Router<AppState> {
             "/llm-proxy/registration",
             get(handlers::llm_proxy::get_registration).put(handlers::llm_proxy::put_registration),
         )
+        // LRC-AREQ1: the remote proxy's usage records, forwarded on the
+        // sessions' event streams.
+        .route("/llm-proxy/usage", post(handlers::llm_proxy::post_usage))
 }
 
 /// The account limits dashboard's routes, relative to `/api/v1`

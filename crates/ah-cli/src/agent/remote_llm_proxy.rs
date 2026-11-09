@@ -63,6 +63,7 @@ use ah_credentials::held_placeholder::PlaceholderDescriptor;
 pub mod acp_bridge;
 pub mod guest;
 mod held_placeholder;
+pub mod usage_feed;
 
 /// A launch in remote mode: the proxy and its trust anchors, and the layered
 /// configuration they were read from. The configuration is kept because the
@@ -768,6 +769,7 @@ pub async fn open_capture_session(
     match client.prepare(&params).await {
         Ok(prepared) => {
             let issued = prepared.capture_session;
+            log_capture_session_opened(launch.proxy.url.origin(), &issued);
             launch.selected =
                 issued.account.clone().map(|account| (account, issued.selection_reason.clone()));
             launch.opened = Some(RecordedLlmProxy {
@@ -779,6 +781,7 @@ pub async fn open_capture_session(
                     .map(serde_json::to_value)
                     .transpose()
                     .context("serialise the placeholder descriptor")?,
+                capture_request: Some(request_body(&params)?),
             });
             Ok(Some(launch))
         }
@@ -798,6 +801,28 @@ pub async fn open_capture_session(
             launch.proxy.url
         )),
     }
+}
+
+/// Log the account the proxy host bound the launch's capture session to, once,
+/// when the session is opened (`specs/Remote-LLM-Proxy-Account-Selection.md`
+/// § Affinity, the operator's log). The launch runs in this `ah` process, so
+/// the line lands in its log (`agent-harbor.log`); the proxy's journal has the
+/// matching `issued capture session` line under the same ids. The account's
+/// label and the ids only: the placeholder descriptor and the device token are
+/// never logged.
+fn log_capture_session_opened(proxy: &str, issued: &llm_api_proxy::remote::CaptureSessionIssued) {
+    tracing::info!(
+        target: "ah::agent::remote_llm_proxy",
+        ah_session_id = %issued.ah_session_id,
+        capture_session_id = %issued.capture_session_id,
+        agent = %issued.agent,
+        // A proxy that predates account selection names no account: the
+        // host's default serves the session.
+        account = %issued.account.as_deref().unwrap_or("<proxy host default>"),
+        selection_reason = %issued.selection_reason.as_deref().unwrap_or("unknown"),
+        proxy = %proxy,
+        "the remote LLM proxy bound the launch to an account"
+    );
 }
 
 /// What [`resolve_with`] decided for one launch.
@@ -972,9 +997,33 @@ struct PreparedRelay {
     ca_sha256: String,
     token: crate::llm_proxy_client::DeviceProxyToken,
     capture_session_id: String,
+    /// The capture-session request body the session was opened with, which
+    /// the relay sends again when the proxy closes the session while the
+    /// agent runs (LRC-AREQ5 of `specs/LLM-Request-Capture.md`). A joined
+    /// session's is the one its opener handed on, so the replacement names
+    /// the same AH session even when no session id was given.
+    capture_request: serde_json::Value,
     /// For an account whose login the proxy holds, the shape of the
     /// placeholder login the agent runs with (`held_placeholder`).
     placeholder: Option<PlaceholderDescriptor>,
+}
+
+impl PreparedRelay {
+    /// What the relay replaces a closed capture session with (LRC-AREQ5):
+    /// the request the session was opened with and the placeholder
+    /// descriptor the agent's login is written from.
+    fn capture_session_replay(
+        &self,
+    ) -> anyhow::Result<llm_api_proxy::remote::relay::CaptureSessionReplay> {
+        let placeholder = self
+            .placeholder
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .context("serialise the placeholder descriptor")?;
+        llm_api_proxy::remote::relay::CaptureSessionReplay::new(&self.capture_request, placeholder)
+            .context("the capture-session request")
+    }
 }
 
 /// Where a remote-mode launch runs its relay, and so the credential shim the
@@ -1286,17 +1335,23 @@ async fn prepare_relay(
                 ca_sha256: ca.sha256,
                 token,
                 capture_session_id: joined.capture_session_id,
+                capture_request: match joined.capture_request {
+                    Some(request) => request,
+                    None => request_body(params)?,
+                },
                 placeholder,
             })
         }
         None => {
             let prepared = client.prepare(params).await.map_err(failed)?;
+            log_capture_session_opened(&url, &prepared.capture_session);
             Ok(PreparedRelay {
                 url,
                 ca_path: prepared.ca.path,
                 ca_sha256: prepared.ca.sha256,
                 token: prepared.token,
                 capture_session_id: prepared.capture_session.capture_session_id,
+                capture_request: request_body(params)?,
                 placeholder: prepared.capture_session.placeholder,
             })
         }
@@ -1317,6 +1372,12 @@ fn capture_params(
         launch.associated_account.as_deref(),
         launch.llm_policy.as_ref(),
     )
+}
+
+/// The JSON body of the capture-session request `params`, as the proxy
+/// receives it.
+fn request_body(params: &CaptureSessionParams) -> anyhow::Result<serde_json::Value> {
+    serde_json::to_value(params).context("serialise the capture-session request")
 }
 
 /// [`capture_params`] from its parts: blank names are dropped, and a policy
@@ -1362,7 +1423,7 @@ pub async fn prepare_recorded_launch(
     guest: Option<&guest::GuestNetwork>,
     session_id: &str,
     account: Option<&str>,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Option<RecordedRemoteLaunch>> {
     // The launch the recorder runs makes the same decisions and prints the
     // Q31 lines, so they are not printed here. The recorded launchers are
     // the direct launchers (`ah <agent>`), none of which is the ACP client,
@@ -1392,19 +1453,84 @@ pub async fn prepare_recorded_launch(
         launch.opened.clone(),
     )
     .await?;
-    Ok(Some(
-        RecordedLlmProxy {
-            url: prepared.url,
-            capture_session_id: prepared.capture_session_id,
-            placeholder: prepared
-                .placeholder
-                .as_ref()
-                .map(serde_json::to_value)
-                .transpose()
-                .context("serialise the placeholder descriptor")?,
+    let env_value = RecordedLlmProxy {
+        url: prepared.url,
+        capture_session_id: prepared.capture_session_id,
+        placeholder: prepared
+            .placeholder
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .context("serialise the placeholder descriptor")?,
+        capture_request: Some(prepared.capture_request),
+    }
+    .to_env_value();
+    Ok(Some(RecordedRemoteLaunch {
+        env_value,
+        usage_feed: hub_usage_feed(&launch),
+    }))
+}
+
+/// The hub's feed of the remote proxy's usage records for a launch in remote
+/// mode (LRC-AREQ1): read from the hub that vouches for the proxy, with this
+/// device's credential for it. A hub the launch cannot address leaves the
+/// recorder on the transcript fallback; it never fails the launch.
+fn hub_usage_feed(
+    launch: &RemoteLlmProxyLaunch,
+) -> Option<ah_tui::live_usage_feed::RemoteUsageFeed> {
+    match RemoteProxyClient::for_config(launch.proxy.clone(), &launch.config) {
+        Ok(client) => Some(ah_tui::live_usage_feed::RemoteUsageFeed(
+            std::sync::Arc::new(usage_feed::HubUsageSource::new(
+                client.server_target().rest_client().clone(),
+            )),
+        )),
+        Err(error) => {
+            tracing::warn!(%error, "no hub usage feed for this launch; usage figures fall back to the transcript");
+            None
         }
-        .to_env_value(),
-    ))
+    }
+}
+
+/// The hub's usage feed for a recording started as `ah agent record` (the
+/// REST executor's recorder and the other launchers that run the recorder
+/// as its own command; LRC-AREQ1), whose recorded command is an `agent`
+/// launch that decides remote mode itself: the feed of the hub that vouches
+/// for the remote proxy when the configuration seen from `cwd` puts `agent`
+/// in remote mode, `None` otherwise.
+///
+/// The recorder only reads usage here, so it decides nothing for the launch:
+/// a configuration that cannot be resolved (which the recorded launch then
+/// refuses itself) gives no feed, and so does a launch routed by an explicit
+/// `--llm-api-proxy-url` the recorder cannot see. Without a feed the
+/// recorder counts the session's usage from the agent's transcript, marked
+/// partial.
+pub fn recorder_usage_feed(
+    cwd: Option<&Path>,
+    agent: AgentSoftware,
+) -> Option<ah_tui::live_usage_feed::RemoteUsageFeed> {
+    match resolve_for_launch(cwd, None, agent, None, None, false) {
+        Ok(Some(launch)) => {
+            tracing::info!(
+                proxy = %launch.proxy.url,
+                "the recorder reads the remote proxy's usage records from its hub"
+            );
+            hub_usage_feed(&launch)
+        }
+        Ok(None) => None,
+        Err(error) => {
+            tracing::debug!(%error, "remote mode undecided for the recorder's usage feed");
+            None
+        }
+    }
+}
+
+/// What [`prepare_recorded_launch`] prepared for the recorder.
+pub struct RecordedRemoteLaunch {
+    /// The [`RECORD_LLM_PROXY_ENV`] value (session metadata, and the capture
+    /// session the inner launch joins).
+    pub env_value: String,
+    /// The hub's feed of the remote proxy's usage records (LRC-AREQ1).
+    pub usage_feed: Option<ah_tui::live_usage_feed::RemoteUsageFeed>,
 }
 
 /// Prepare the agent and wrap it in the device relay
@@ -1625,8 +1751,11 @@ pub async fn prepare_agent_command(
         agent_software,
         &relay,
         &proxy_bin,
-        &out_dir,
-        dial,
+        RelaySite {
+            out_dir: &out_dir,
+            dial,
+            inside_local_sandbox: in_linux_namespace_sandbox,
+        },
         PlaceholderLaunch {
             home: placeholder_home.as_ref(),
             env: &placeholder_env,
@@ -2070,6 +2199,19 @@ fn cursor_session_config_dir(
 /// grok's extra root bundle variable (grok 1.0.52, `xai-grok-extra-ca`).
 pub(crate) const GROK_EXTRA_CA_BUNDLE_ENV: &str = "GROK_EXTRA_CA_BUNDLE";
 
+/// Where a launch's relay runs ([`wrap_in_relay`]).
+struct RelaySite<'a> {
+    /// The launch's directory (the relay's `--out-dir`).
+    out_dir: &'a Path,
+    /// Where the relay opens its connection to the remote proxy, when that is
+    /// not the proxy URL's own address (`--remote-proxy-dial`).
+    dial: Option<std::net::SocketAddr>,
+    /// The relay runs inside the Linux namespace sandbox
+    /// ([`RelayPlacement::LinuxNamespaceSandbox`]), which seals the
+    /// recorder's notification socket directory read-only.
+    inside_local_sandbox: bool,
+}
+
 /// Build the relay command around the prepared agent command.
 // Off Unix and Windows the credential hand-off refuses the launch before the
 // relay is built, so everything after it is unreachable there.
@@ -2079,10 +2221,14 @@ fn wrap_in_relay(
     agent: AgentSoftware,
     relay: &PreparedRelay,
     proxy_bin: &str,
-    out_dir: &Path,
-    dial: Option<std::net::SocketAddr>,
+    site: RelaySite<'_>,
     placeholder: PlaceholderLaunch<'_>,
 ) -> anyhow::Result<tokio::process::Command> {
+    let RelaySite {
+        out_dir,
+        dial,
+        inside_local_sandbox,
+    } = site;
     let PlaceholderLaunch {
         home: placeholder_home,
         env: placeholder_env,
@@ -2150,6 +2296,32 @@ fn wrap_in_relay(
     if let Some(dial) = dial {
         args.push("--remote-proxy-dial".into());
         args.push(dial.to_string().into());
+    }
+    // LRC-AREQ5 (specs/LLM-Request-Capture.md): when the proxy closes the
+    // capture session while the agent runs, the relay opens a new one with
+    // the same request. It holds no secret; the relay reads it before the
+    // agent starts.
+    let replay_file = out_dir.join(llm_api_proxy::remote::relay::CAPTURE_SESSION_REQUEST_FILE_NAME);
+    std::fs::write(
+        &replay_file,
+        relay.capture_session_replay()?.to_file_bytes()?,
+    )
+    .with_context(|| format!("write the capture-session replay {}", replay_file.display()))?;
+    args.push("--remote-proxy-capture-session-request".into());
+    args.push(replay_file.into());
+    // specs/LLM-Traffic-Sources.md: the relay reports the session's traffic
+    // sources (the proxy's request records, its own tunnel records) to the
+    // recorder over the same notification endpoint a capture wrapper uses.
+    if let Some((socket, sink)) = crate::agent_launchers::request_capture_notification_endpoint(
+        &relay.capture_session_id,
+        inside_local_sandbox,
+    ) {
+        args.push("--notification-socket".into());
+        args.push(socket.into());
+        if let Some(sink) = sink {
+            args.push("--notification-sink".into());
+            args.push(sink.into());
+        }
     }
     // Google's OAuth and API hosts reach the proxy only for a session whose
     // placeholder needs them (agy's Google login, decision Q32); every other
@@ -2382,6 +2554,7 @@ mod tests {
                 url: url.to_string(),
                 capture_session_id: "cs-1".to_string(),
                 placeholder,
+                capture_request: None,
             })
         };
         let codex = serde_json::json!({"shape": "codex-chatgpt", "account_id": "acct"});
@@ -2431,6 +2604,7 @@ mod tests {
                 placeholder: Some(
                     serde_json::json!({"shape": "opencode-key", "provider": provider}),
                 ),
+                capture_request: None,
             });
             assert_eq!(
                 session_opencode_provider(url, session).as_deref(),

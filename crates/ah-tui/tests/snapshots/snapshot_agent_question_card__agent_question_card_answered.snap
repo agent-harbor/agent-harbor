@@ -1,6 +1,5 @@
 ---
 source: crates/ah-tui/tests/snapshot_agent_question_card.rs
-assertion_line: 121
 expression: text
 ---
  Agent Activity  question-session
@@ -16,10 +15,10 @@ expression: text
 
 
      ╭────────────────╮                                   ╭───┬───┬───────╮
-   ╭─┤ AGENT QUESTION ├───────────────────────────────────┤ ❐ │ ▼ │ 14:22 ├─╮
+   ╭─┤ AGENT QUESTION ├───────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮
    │ ╰────────────────╯                                   ╰───┴───┴───────╯ │
    │ Which auth method should I use?                                        │
    │                                                                        │
    │ ✓ You answered: API key                                                │
    ╰────────────────────────────────────────────────────────────────────────╯
-  ⛨ 0 halts prevented • ◳ 0 changes recorded · 0 MB                Context: 0%
+ ⛨ 0 halts prevented • ◳ 0 changes recorded · 0 MB                  Context: 0%

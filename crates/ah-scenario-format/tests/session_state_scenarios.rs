@@ -31,6 +31,7 @@ const REQUIRED: &[&str] = &[
     "stop_hook_feedback_continues_the_turn",
     "subagent_finishes_and_resumes",
     "subagent_revived_by_send_message",
+    "subagent_tool_use_during_a_question",
     "turn_end_with_nothing_running",
     "two_background_subagents",
     "unobservable_background_end",

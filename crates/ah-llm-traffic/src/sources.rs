@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, HashSet};
 use ah_credentials::traffic_redaction::TrafficRedactor;
 use ah_rest_api_contract::SessionEvent;
 use ah_rest_api_contract::llm_traffic_sources::{
+    CAPTURE_LOCAL_MITM, CAPTURE_NONE, CAPTURE_REMOTE_RELAY, OFF_MONITORING_DISABLED,
     SOURCE_PROXY_CAPTURE, SOURCE_RELAY_TUNNELS, SourceStatus, SourcesDeclaration,
     TrafficSourceEvent, is_valid_capture_session_id,
 };
@@ -245,14 +246,14 @@ impl SourceTally {
         if let Some(declaration) = &self.declaration {
             if declaration.recording == "off" {
                 return match declaration.off_reason.as_deref() {
-                    Some("monitoring_disabled") => OwnCapture::MonitoringOff,
+                    Some(OFF_MONITORING_DISABLED) => OwnCapture::MonitoringOff,
                     _ => OwnCapture::CaptureOff,
                 };
             }
             return match declaration.session_events.capture.as_str() {
-                "local-mitm" => OwnCapture::Captured,
-                "remote-relay" => OwnCapture::RemoteRelay,
-                "none" => OwnCapture::CaptureOff,
+                CAPTURE_LOCAL_MITM => OwnCapture::Captured,
+                CAPTURE_REMOTE_RELAY => OwnCapture::RemoteRelay,
+                CAPTURE_NONE => OwnCapture::CaptureOff,
                 _ => OwnCapture::Unknown,
             };
         }

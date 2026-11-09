@@ -6,6 +6,7 @@
 //! fields the spec lists. Anything no test has measured is `Unmeasured`, never
 //! `false`: a conservative reader must not take an absence for a fact.
 
+use crate::screen::PromptFrame;
 use crate::tracker::Observability;
 
 /// A fact about an agent that a lab run measured, or that nothing has measured.
@@ -27,6 +28,20 @@ pub struct ResumeBehavior {
     pub rearms_background: bool,
 }
 
+/// Where a restart capture can read the agent's unsent input from (the
+/// declaration's `draft` field, Live-Upgrades.md § Safe checkpoint, "Capture").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftSource {
+    /// The input row of the screen shows a one-row draft whole.
+    Screen,
+    /// The agent keeps its draft only in memory and draws no edge that shows
+    /// where its composer ends (codex), so the screen cannot show a draft
+    /// whole: an empty composer is readable, anything else is not. The
+    /// placeholder is the text the agent draws in an empty composer, which the
+    /// terminal model gives like typed text.
+    EmptyOnly { placeholder: &'static str },
+}
+
 /// One agent's live-upgrade declaration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveUpgradeDeclaration {
@@ -35,6 +50,10 @@ pub struct LiveUpgradeDeclaration {
     pub resume_argv: &'static str,
     /// The screen pattern of the idle input prompt; empty when nothing has measured it.
     pub idle_prompt: &'static str,
+    /// How the agent frames that input line (measured with the prompt).
+    pub prompt_frame: PromptFrame,
+    /// Where its unsent input can be read from.
+    pub draft: DraftSource,
     /// The agent's own turn-finished signal, if it has one.
     pub turn_end_report: Option<&'static str>,
     /// How the agent reports sub-agents, if it does at all.
@@ -60,12 +79,14 @@ impl LiveUpgradeDeclaration {
 }
 
 /// The declarations of the agents the spec names, with the resume behaviour the
-/// lab measured on 2026-11-03 (`/home/zahary/.cache/lu-m5-lab/results-*.md`).
+/// lab measured (`specs/evidence/live-upgrades-lu-m5/resume-behavior.md`).
 pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
     LiveUpgradeDeclaration {
         agent: "claude-code",
         resume_argv: "claude --resume {id}",
         idle_prompt: "❯ ",
+        prompt_frame: PromptFrame::Ruled,
+        draft: DraftSource::Screen,
         turn_end_report: Some("Stop hook"),
         sub_agent_report: Some(
             "PreToolUse on the Agent tool opens a sub-agent, keyed by its tool_use_id; SubagentStop closes it, keyed through the parent transcript's toolUseResult.agentId",
@@ -93,7 +114,11 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
     LiveUpgradeDeclaration {
         agent: "codex",
         resume_argv: "codex resume {id}",
-        idle_prompt: "",
+        idle_prompt: "› ",
+        prompt_frame: PromptFrame::Bare,
+        draft: DraftSource::EmptyOnly {
+            placeholder: "Ask Codex to do anything",
+        },
         turn_end_report: Some("notify agent-turn-complete"),
         sub_agent_report: None,
         background_store: "unknown beyond the process tree (app-server daemon outlives the TUI)",
@@ -117,7 +142,9 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
     LiveUpgradeDeclaration {
         agent: "grok",
         resume_argv: "grok --resume {id}",
-        idle_prompt: "",
+        idle_prompt: "❯ ",
+        prompt_frame: PromptFrame::Boxed,
+        draft: DraftSource::Screen,
         turn_end_report: Some("Stop hook"),
         sub_agent_report: None,
         background_store: "none beyond the process tree",
@@ -141,7 +168,9 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
     LiveUpgradeDeclaration {
         agent: "opencode",
         resume_argv: "opencode --session {id}",
-        idle_prompt: "",
+        idle_prompt: "┃",
+        prompt_frame: PromptFrame::BarBlock,
+        draft: DraftSource::Screen,
         turn_end_report: Some("root session.status idle (AH plugin)"),
         sub_agent_report: None,
         background_store: "none beyond the process tree",
@@ -165,7 +194,9 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
     LiveUpgradeDeclaration {
         agent: "agy",
         resume_argv: "agy --conversation={id}",
-        idle_prompt: "",
+        idle_prompt: "> ",
+        prompt_frame: PromptFrame::Ruled,
+        draft: DraftSource::Screen,
         turn_end_report: Some("Stop hook"),
         sub_agent_report: None,
         background_store: "none beyond the process tree",
@@ -178,14 +209,26 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
             schedules: false,
             queued_input: false,
         },
-        resume_behavior: Measured::Unmeasured,
-        tested_versions: &[],
-        quirks: "measurement blocked: sqlite stores fail under the ZFS lab home, and the scripted shell call is not executed",
+        // Measured on 1.3.5 on 2026-11-08 (specs/evidence/live-upgrades-lu-m5):
+        // the resume shows the conversation and waits; a mid-turn stop leaves
+        // "Interrupted" and the killed command does not survive, and is not
+        // started again. Tool calls are direct, non-relayed children of agy (no
+        // takeover harness, and a Go binary the shim does not see), so tool
+        // executions stay unobservable.
+        resume_behavior: Measured::Measured(ResumeBehavior {
+            turn_after_checkpoint: false,
+            turn_after_midturn: false,
+            rearms_background: false,
+        }),
+        tested_versions: &["1.3.5"],
+        quirks: "the conversation store is <id>.db (1.3.5; earlier builds wrote a .pb trajectory). The title request precedes every first turn. run_command requires WaitMsBeforeAsync, toolSummary and toolAction (1.3.5). The SQLite 'disk I/O error: bad address' seen on 2026-11-03 under one lab host's shim did not reproduce on 2026-11-08 (nixos-ci-bare-002, tmpfs, shim 0.6.16).",
     },
     LiveUpgradeDeclaration {
         agent: "amp",
         resume_argv: "amp threads continue {id}",
         idle_prompt: "",
+        prompt_frame: PromptFrame::Bare,
+        draft: DraftSource::Screen,
         turn_end_report: None,
         sub_agent_report: None,
         background_store: "unknown",

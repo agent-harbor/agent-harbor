@@ -5,7 +5,7 @@
   :status: resolved (2026-11-05) by this commit; see Resolution
   :recorded: 2026-11-05
   :observed_in: agent-harbor agents (f05a89b02b and earlier), a shared NixOS development host with ZFS running many agent sessions' test runs
-  :area: crates/ah-server/src/spawn.rs (auto-daemonization), crates/ah-cli/src/daemon/runtime.rs, crates/ah-cli/src/leak_sweeper.rs, crates/ah-snapshot-service/src/leak_gc_pass.rs, crates/ah-fs-snapshots/src/reestablish.rs, scripts/run-test-suite.sh, scripts/cleanup-test-processes.sh
+  :area: crates/ah-server/src/spawn.rs (auto-daemonization), crates/ah-server/src/primary_state_guard.rs, crates/ah-logging/src/lib.rs (default log paths), scripts/check-test-daemons.sh, crates/ah-cli/src/daemon/runtime.rs, crates/ah-cli/src/leak_sweeper.rs, crates/ah-snapshot-service/src/leak_gc_pass.rs, crates/ah-fs-snapshots/src/reestablish.rs, scripts/run-test-suite.sh, scripts/cleanup-test-processes.sh
   :related: [[file:2026-11-03-test-daemons-share-the-default-rest-port-range-with-every-daemon-on-the-host.org][2026-11-03-test-daemons-share-the-default-rest-port-range-with-every-daemon-on-the-host]], [[file:2026-11-03-the-daemon-startup-probe-waits-10-s-per-zfs-call-when-dev-zfs-is-absent.org][2026-11-03-the-daemon-startup-probe-waits-10-s-per-zfs-call-when-dev-zfs-is-absent]]
   :END:
 
@@ -34,6 +34,26 @@
   =zfs get -H -p -s local -t filesystem,snapshot -o name,property,value ah:owner,…=
   at its ten-minute tick.
 
+* Observed on macOS (2026-11-05, after f306b9eba3)
+
+  1. A macOS dev host, pid 24487:
+     =~/.cache/ah/cargo-target/<ws>/debug/ah --log-file ~/Library/Logs/daemon.log server start --acp-uds …/io.agentharbor/al-build-a50af1ce/acp=,
+     running since Oct 24 with parent =launchd=. =AH_DEV_MODE=1= and no
+     test variables: a dev-mode daemon a worktree's dev shell started. Its
+     state was correctly in the worktree's namespace
+     (=~/Library/Application Support/agent-harbor/al-build-a50af1ce/=:
+     =daemon.sqlite=, =state.db=, =server.pid.instance-lock=), but its log was
+     the user's own daemon's (=~/Library/Logs/daemon.log=, with
+     =daemon.log.4= and =daemon.log.lock= open), shared with the Nix-built
+     primary daemon, a different pid.
+  2. A second macOS host, pid 77510: a test daemon (=NEXTEST=1=, =AH_TEST_HARNESS=1=,
+     =AH_TEST_SUITE_*=) of =ah-cli::fleet_failure_never_fails_command_e2e=,
+     built before f306b9eba3, with an isolated =AH_HOME=. Its suite owner was
+     dead; it ran from Nov 3. Its =AH_TEST_SUITE_OWNER_START_TIME= was an
+     =lstart= string (=Tue …=).
+  3. Operator rule: a test daemon must never use the primary daemon's log
+     or the primary =AH_HOME= / state directory.
+
 * Cause
 
   1. *No lifetime binding.* The daemon an =ah= command auto-starts is
@@ -60,6 +80,23 @@
      A test daemon ran both, against the host's datasets, for as long as it
      lived. 133 of them meant ~133 host-wide =zfs list= and thousands of
      =zfs get= every five minutes behind the pool's locks.
+
+  3. *Dev mode namespaced the state, not the log* (macOS observation 1).
+     =ah_logging::get_standard_log_path= ignored the worktree suffix that
+     =ah_state_base_dir= and =Database::default_daemon_path= apply, so every
+     auto-spawner (=acp.rs=, =rest_cli.rs=, =tui.rs=, =webui.rs=,
+     =agent/start.rs=, =ah-tui/src/record.rs=) passed a dev-mode daemon the
+     primary's =daemon.log= as =--log-file=.
+  4. *Nothing refused the primary's state or log under the harness.* A test
+     daemon that resolved the default state directory (no =AH_HOME= outside a
+     worktree namespace) or was handed the default log path started on them.
+  5. *The suite guard was Linux-only* (macOS observation 2):
+     =check-test-daemons.sh= read =/proc/<pid>/environ= and exited 0 where
+     =/proc= is absent, so on macOS it never found a survivor.
+  6. *The macOS owner was compared by pid only.* =run-test-suite.sh= recorded
+     =ps -o lstart= in the local locale and time zone; the daemon could not
+     compare that with anything and checked only that the pid existed, so a
+     reused pid kept a daemon alive.
 
 * Resolution
 
@@ -88,6 +125,38 @@
   - =recorder_terminal_input_e2e= keeps =AH_TEST_SUITE_*= when it scrubs
     =AH_*=; the spawner's sanitization is pinned to keep them by a unit test.
 
+  - *Never the primary's state or log* (=ah_server::primary_state_guard=,
+    § "Test-run binding"). Under =NEXTEST=, =AH_TEST_HARNESS= or
+    =AH_TEST_SUITE_RUN_ID=, =ah server start= / =ah daemon serve= refuse to
+    start, before the log or the database is opened, when a state directory
+    (state base, daemon database directory, PID file directory) is the user's
+    own or inside it outside a worktree namespace, or the log file is
+    directly in the user's own log directory; the spawner refuses to open
+    such a =--log-file=. The user's locations come from the product
+    resolvers with =HOME= and without =XDG_*= (which the suite redirects).
+  - *Dev-mode logs are namespaced* (=ah_logging::get_standard_log_path=,
+    =log_dir_for=): the default logs of a dev build in dev mode move to
+    =<log dir>/<worktree>-<hash>/= (macOS =~/Library/Logs/agent-harbor/<worktree>-<hash>/=),
+    the component that isolates its state. An explicit =--log-file= is
+    honoured. Nothing migrates the logs a worktree wrote before; the Fleet
+    Connect harness's =UserHost::daemon_log_path= now resolves the
+    namespace too (=e2e_daemon_stop_marks_executor_offline_promptly= read the
+    old path and failed).
+  - =e2e_login_enrolls_machine_without_ah_enroll= stops the daemon =ah login=
+    started; the suite guard found it still running at the end of a run.
+  - *The suite guard works without =/proc=*: it reads environments with
+    =ps -E -ww -o command== (macOS; =ps eww= on procps, selectable with
+    =AH_TEST_DAEMON_GUARD_FORCE_PS=1=), matching the run id as a whole
+    token, compares start times with =LC_ALL=C TZ=UTC0 ps -o lstart==, and
+    also fails the run on a daemon of the run on the user's own state or log
+    (without =AH_HOME=, by the default its own =HOME=, =XDG_*= and
+    =AH_DAEMON_DB_PATH= resolve, so the suite's XDG redirection is not
+    flagged).
+  - *macOS owner start time*: recorded as =LC_ALL=C TZ=UTC0 ps -o lstart=
+    plus = UTC=, parsed by the daemon into epoch seconds and compared with
+    =proc_pidinfo= =pbi_start_tvsec=. Whole seconds: a pid reused in the same
+    second goes unnoticed. An unmarked (older) value stays pid-only.
+
 * Tests
 
   - =crates/ah-cli/tests/daemon_test_run_binding.rs=: a stand-in suite
@@ -101,6 +170,17 @@
     release decisions), =host_wide_zfs_pass_allowed_with=,
     =zfs_pass_allowed_with=, =full_inventory_includes=, and the spawner's
     environment.
+  - =crates/ah-cli/tests/daemon_refuses_primary_state_under_test.rs=: the
+    real =ah server start= under the harness, with a fake user =HOME=,
+    refuses an =AH_HOME= that is the user's state directory and a
+    =--log-file= that is the user's =daemon.log=, creating neither; with an
+    isolated home it starts.
+  - =check_test_daemons.rs=: every case also through the =ps= path, and a
+    daemon of the run on the user's own state or log is named.
+  - Unit tests: =primary_state_guard= (the rule), =ah-logging=
+    (=a_dev_mode_daemon_log_is_namespaced_like_its_state=, =log_dir_for=,
+    an explicit =--log-file=), =test_run_binding= (=parse_utc_lstart=, the
+    start-second comparison, and this process's real =ps -o lstart=).
 
 * Open
 
@@ -108,7 +188,25 @@
     =ah-cli= launch tests) lose the owner identity; their daemons are bound
     only through their home (=NEXTEST= survives a scrub of =AH_*=, not an
     =env_clear=), and the suite guard cannot see them.
-  - The owner check off Linux compares the pid only.
+  - The owner check off Linux compares whole seconds (a pid reused within
+    the second the suite started is not noticed), and an owner recorded by a
+    suite before this change is compared by pid only.
+  - The primary locations ignore =XDG_*=: a user whose own =XDG_STATE_HOME=
+    / =XDG_DATA_HOME= is not the default is protected by the suite's
+    redirection of those variables, not by the daemon's refusal.
   - The guard fails a run on every daemon that outlived its test, including
     ones that predate this change's tests; expect it to surface existing
     leakers on its first runs.
+  - Seen 2026-11-06 on nixos-ci-bare-002: =just test-rust-package-focused
+    ah-cli -E 'binary(recorder_terminal_input_e2e)'= ran 16 of 16 tests green,
+    and the guard failed the run on 6 daemons that outlived their tests. They
+    came from =real_claude_placeholder_launch_asks_no_api_key_question= (2),
+    =real_claude_tui_accepts_keys_through_the_recorder=,
+    =real_codex_first_esc_closes_the_hooks_review=,
+    =real_codex_tui_accepts_keys_through_the_recorder= and
+    =ssh_from_a_recorded_session_is_intact=. Each was between 3 and 4 minutes
+    old at the check. Every one of these tests launches =ah <agent>= in a
+    private tmux server and auto-starts a daemon through it (=server start=,
+    then =daemon serve --daemon-child=). That daemon is not released when the
+    test ends, so these launches share one leak rather than each test
+    leaking on its own. The guard stopped all six.

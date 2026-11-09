@@ -143,6 +143,13 @@ function createMockApi(fixture: TaskDetailsFixture): TaskDetailsApi {
     getTaskSessions: async () => fixture.sessions,
     getSession: async () => fixture.session,
     listSessions: async () => ({ items: [fixture.session], total: 1 }),
+    // The traffic button's check: no report, so the button stays the link to the traffic page.
+    getLlmTrafficAvailability: async () => ({
+      state: 'unknown',
+      reason: 'mock_services',
+      detail: 'The fake services have no traffic report.',
+      sources: [],
+    }),
     listAgentHarborFsBranches: async () => ({ branches: [] }),
     getSessionTimeline: async () => ({ sessionId, moments: [], durationSec: 0 }),
     listSessionFsSnapshots: async () => ({

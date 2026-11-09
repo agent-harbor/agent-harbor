@@ -46,7 +46,7 @@ pub const MOCKABLE_ROLE: &str = "llm";
 #[derive(Clone, Debug, Default)]
 pub struct AcceptancePath {
     pub components: Vec<Component>,
-    /// Commands the walk invoked, for the `ah enroll` assertion below.
+    /// Commands the walk invoked, for the manual-enrollment assertion below.
     pub invoked_commands: Vec<String>,
 }
 
@@ -55,7 +55,7 @@ pub struct AcceptancePath {
 pub enum AcceptanceViolation {
     /// A component that must be real was mocked.
     MockedComponent { role: &'static str },
-    /// The walk ran `ah enroll`.
+    /// The walk enrolled a machine by hand (an unattended `ah login`).
     ///
     /// Enrollment must happen because the user signed in, not because the test
     /// asked for it. A walk that enrolls by hand proves the transport works
@@ -114,19 +114,50 @@ impl AcceptancePath {
     }
 }
 
+/// The `ah login` options that select its unattended (operator) form, which
+/// enrolls a host by hand (CLI/login.md § Unattended enrollment and
+/// enrollment management).
+const UNATTENDED_LOGIN_OPTIONS: &[&str] = &[
+    "--bootstrap-token",
+    "--bootstrap-token-file",
+    "--identity-provider",
+    "--identity-spiffe-socket",
+    "--identity-cert",
+    "--identity-key",
+    "--identity-vault-addr",
+    "--identity-vault-mount",
+    "--identity-vault-role",
+    "--identity-vault-token",
+    "--identity-exec-command",
+    "--fleet-url",
+    "--unless-enrolled",
+    "--enrollment",
+    "--default",
+];
+
 /// Whether a command enrolls a machine by hand.
 ///
-/// Matched on the verb rather than the substring `enroll`, so
-/// `ah enroll status` — a read-only query the walk legitimately makes to
-/// observe what the daemon did — is not mistaken for enrolling.
+/// That is the unattended form of `ah login` or `ah login share` (and the
+/// retired `ah enroll` with an enrolling verb). Matched on the options and the
+/// verb rather than the substring `login`, so signing in — the act under test —
+/// and `ah login status` — a read-only query the walk legitimately makes to
+/// observe what the daemon did — are not mistaken for enrolling.
 fn mentions_manual_enrollment(command: &str) -> bool {
-    let mut words = command.split_whitespace().skip_while(|w| *w != "enroll");
-    match (words.next(), words.next()) {
-        (Some("enroll"), Some(verb)) => {
-            matches!(verb, "install" | "add" | "create" | "share")
+    let mut words = command.split_whitespace().skip_while(|w| *w != "enroll" && *w != "login");
+    match words.next() {
+        Some("login") => {
+            let rest: Vec<&str> = words.collect();
+            let unattended = rest.iter().any(|word| {
+                let flag = word.split('=').next().unwrap_or(word);
+                UNATTENDED_LOGIN_OPTIONS.contains(&flag)
+            });
+            unattended || rest.contains(&"share")
         }
-        // A bare `ah enroll` with no verb is the interactive enroller.
-        (Some("enroll"), None) => true,
+        Some("enroll") => match words.next() {
+            Some(verb) => matches!(verb, "install" | "add" | "create" | "share"),
+            // A bare `ah enroll` with no verb was the interactive enroller.
+            None => true,
+        },
         _ => false,
     }
 }

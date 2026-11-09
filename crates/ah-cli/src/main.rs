@@ -38,12 +38,25 @@ fn install_broken_stdout_pipe_handler() {
         if message == Some(broken_stdout_message.as_str()) {
             terminate_for_broken_stdout();
         }
+        // A release build aborts after this hook, and the default hook writes
+        // only to stderr, which for a viewer may be a terminal that is gone:
+        // the panic is recorded in the log file first
+        // (`specs/Logging-Guidelines.md` § Panics).
+        ah_logging::record_panic(panic_info);
         default_hook(panic_info);
     }));
 }
 
+/// Windows has no broken-pipe convention to keep; the hook only records the
+/// panic in the log file (`specs/Logging-Guidelines.md` § Panics).
 #[cfg(not(unix))]
-fn install_broken_stdout_pipe_handler() {}
+fn install_broken_stdout_pipe_handler() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic_info| {
+        ah_logging::record_panic(panic_info);
+        default_hook(panic_info);
+    }));
+}
 
 fn is_broken_pipe_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
@@ -278,6 +291,28 @@ async fn async_main() -> Result<DispatchOutcome> {
     }
 }
 
+/// For a command that runs a daemon (`ah server [start|executor-gateway]`,
+/// `ah daemon serve`), the PID file its command line names, if any; `None`
+/// for every other command.
+fn daemon_run_pid_file(command: &Option<Commands>) -> Option<Option<&std::path::Path>> {
+    use ah_cli::daemon::DaemonSubcommands;
+    use ah_cli::server::ServerCommands;
+    match command {
+        Some(Commands::Server(args)) => match &args.command {
+            None => Some(args.access_point.pid_file.as_deref()),
+            Some(ServerCommands::Start(start) | ServerCommands::ExecutorGateway(start)) => {
+                Some(start.pid_file.as_deref())
+            }
+            Some(_) => None,
+        },
+        Some(Commands::Daemon(args)) => match &args.command {
+            DaemonSubcommands::Serve(serve) => Some(serve.pid_file.as_deref()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 async fn run() -> Result<()> {
     // Install the default rustls CryptoProvider before any code path
     // tries to build a rustls ClientConfig / ServerConfig (M14 + LR4
@@ -486,6 +521,8 @@ async fn run() -> Result<()> {
                 | AgentCommands::NotificationHook(_)
                 // So does the turn-boundary hook (M6).
                 | AgentCommands::TurnBoundary(_)
+                // And the status line, whose stdout Claude Code draws.
+                | AgentCommands::StatusLine(_)
         ),
         // ACP client (bridges to external agent) logs to file
         Some(Commands::Acp(ref args))
@@ -551,6 +588,14 @@ async fn run() -> Result<()> {
     if is_access_point && logging_args.log_file.is_none() && logging_args.log_dir.is_none() {
         let log_path = get_standard_log_path_for_component("acp-access-point");
         logging_args.log_file = Some(log_path.to_string_lossy().into_owned());
+    }
+    // A daemon of a test never uses the user's own daemon's state or log
+    // (`ah_server::primary_state_guard`). Checked before the log is opened,
+    // and before anything opens the daemon's database.
+    if let Some(pid_file) = daemon_run_pid_file(&cli.command) {
+        let log_file = logging_args.resolve_log_path("agent-harbor");
+        ah_server::primary_state_guard::check_daemon_under_test(Some(&log_file), pid_file)
+            .map_err(anyhow::Error::msg)?;
     }
     let _logging_guard =
         logging_args.init_with_default_level("agent-harbor", should_log_to_file, default_level)?;
@@ -824,6 +869,23 @@ async fn run() -> Result<()> {
                 )
                 .await
                 .map(Box::new);
+                // LRC-AREQ1: a recorded agent in remote-proxy mode has its
+                // usage records from the hub that vouches for the proxy. A
+                // direct launcher that runs the recorder in-process hands it
+                // the feed itself; this recorder resolves it from the same
+                // configuration the recorded launch reads.
+                if args.remote_usage.is_none() && args.session_id.is_some() {
+                    if let Some(agent) = args
+                        .agent_software
+                        .as_deref()
+                        .and_then(|value| value.parse::<ah_domain_types::AgentSoftware>().ok())
+                    {
+                        args.remote_usage = ah_cli::agent::remote_llm_proxy::recorder_usage_feed(
+                            args.repo.as_deref().map(std::path::Path::new),
+                            agent,
+                        );
+                    }
+                }
                 // For headless passthrough mode, skip expensive TuiDependencies initialization
                 // since execute_with_passthrough_api doesn't use them. This avoids blocking
                 // operations like VcsRepo::new() and DatabaseManager::new() that can fail
@@ -896,6 +958,7 @@ async fn run() -> Result<()> {
             AgentCommands::Monitor(ref args) => args.clone().run().await,
             AgentCommands::NotificationHook(ref args) => args.clone().run().await,
             AgentCommands::TurnBoundary(ref args) => args.clone().run().await,
+            AgentCommands::StatusLine(ref args) => args.clone().run().await,
             AgentCommands::Issue { ref subcommand } => match subcommand {
                 ah_cli::agent::issue::IssueCommands::Confirmed(args) => args.clone().run().await,
                 ah_cli::agent::issue::IssueCommands::Withdrawn(args) => args.clone().run().await,
@@ -995,7 +1058,7 @@ async fn run() -> Result<()> {
         Some(Commands::BrowserProfiles(args)) => args.run().await,
         Some(Commands::Browser(args)) => args.run(cli.json).await,
         Some(Commands::Daemon(args)) => args.run(&config_result, cli.json).await,
-        Some(Commands::Upgrade(args)) => args.run(cli.json).await,
+        Some(Commands::Upgrade(args)) => args.run(&config_result, cli.json).await,
         Some(Commands::Webui(args)) => args.run().await,
         Some(Commands::Audit(args)) => args.run(cli.json).await,
         Some(Commands::BreakageReports(args)) => args.run(&config_result, cli.json).await,
@@ -1021,7 +1084,6 @@ async fn run() -> Result<()> {
         Some(Commands::Server(args)) => args.run(&config_result, cli.json).await,
         Some(Commands::Servers(args)) => args.run(&config_result, cli.json).await,
         Some(Commands::Executor(args)) => args.run(&config_result, cli.json).await,
-        Some(Commands::Enroll(args)) => args.run(&config_result).await,
         Some(Commands::Editor(args)) => args.run().await,
         Some(Commands::EditorMux(args)) => args.run().await,
         Some(Commands::Gc(args)) => args.run().await,
@@ -1275,7 +1337,11 @@ async fn run() -> Result<()> {
 ///
 /// Only the user-facing entrypoints qualify: bare `ah` (the configured `tui` or
 /// `webui`), `ah tui` and `ah webui`. Every other subcommand keeps its own
-/// behaviour. So does any run a script or harness drives: `--non-interactive`,
+/// behaviour, and that includes the subcommands of `ah tui`: `ah tui dashboard`
+/// and `ah tui acp-client` are what Agent Harbor itself runs inside multiplexer
+/// panes (an agent launch spawns `ah tui acp-client`), so on a machine that was
+/// never onboarded a wizard there would stand in front of the agent the user
+/// started. So does any run a script or harness drives: `--non-interactive`,
 /// `--json`, non-terminal stdio, or `AH_SKIP_ONBOARDING` set to `1` or `true`.
 fn should_auto_run_onboarding(
     cli: &Cli,
@@ -1283,10 +1349,11 @@ fn should_auto_run_onboarding(
     interactive_terminal: bool,
     skip_env: Option<&str>,
 ) -> bool {
-    let entrypoint = matches!(
-        cli.command,
-        None | Some(Commands::Tui(_)) | Some(Commands::Webui(_))
-    );
+    let entrypoint = match &cli.command {
+        None | Some(Commands::Webui(_)) => true,
+        Some(Commands::Tui(args)) => args.subcommand.is_none(),
+        Some(_) => false,
+    };
     let skipped = skip_env
         .map(str::trim)
         .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
@@ -1359,8 +1426,14 @@ mod tests {
             );
         }
 
-        // Other subcommands never trigger the wizard, interactive or not.
-        let subcommands: [&[&str]; 2] = [&["ah", "onboard"], &["ah", "health"]];
+        // Other subcommands never trigger the wizard, interactive or not. That
+        // includes the `ah tui` subcommands Agent Harbor runs in its own panes.
+        let subcommands: [&[&str]; 4] = [
+            &["ah", "onboard"],
+            &["ah", "health"],
+            &["ah", "tui", "dashboard"],
+            &["ah", "tui", "acp-client", "--acp-agent-cmd", "codex-acp"],
+        ];
         for argv in subcommands {
             assert!(
                 !trigger(argv, false, true, None),

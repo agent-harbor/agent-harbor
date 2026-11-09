@@ -5,10 +5,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2b — give the relay launch a notification socket (the launcher passes --notification-socket, the relay binds it), append TrafficSourceRecords last to both ExpectedEventRequest copies, send the declaration, the 15 s proxy reads and tunnel drains, and the final batches; M3 — the recorder writes the four traffic kinds and the monitoring record and forwards them (and the foreground LlmRequest) to the daemon; then the local capture wrapper declares too; M4 (the ux-hunt capture issue) is done.
+  :next_steps: M1-M4 are done. Follow-up: M3 Outstanding Tasks (route resolution for the REST executor launches).
   :last_updated: 2026-11-06
-  :executive_summary: The traffic view reports per source what it found and says "no traffic" only when that is established; proxy records and relay tunnels are shown when the session's events carry them; the task page button is gray with a tooltip only for an established none; the remote proxy serves a capture session's records to its owner. The device does not deliver them yet (M2b/M3).
-  :current_milestone: M2
+  :executive_summary: The traffic view reports per source what it found and says "no traffic" only when that is established; proxy records and relay tunnels are shown when the session's events carry them; the task page button is gray with a tooltip only for an established none; the remote proxy serves a capture session's records to its owner. The recorder records the device's records and sends them, with the monitoring record and LlmRequests, to the daemon, so a hub that holds only the daemon's upload shows a remote-relay session's requests; the capture wrappers and the direct launchers' recordings declare their sources (M3; launches with an unresolved route stay undeclared, see M3 Outstanding Tasks).
+  :current_milestone: M3
   :END:
 
 * Introduction
@@ -71,13 +71,14 @@
 
 ** M2: The proxy read route and the relay delivering its records
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M1
    :END:
 
 *** Deliverables
     - [X] GET /.well-known/agent-harbor/capture-sessions/{id}/requests?after=, owner-only, paged, off the async workers, line-capped.
-    - [ ] The relay launch gets a notification socket and sends its declaration, proxy records (every 15 s and after the agent exits), tunnel records and final batches as TrafficSourceRecords.
+    - [X] The relay launch binds the notification endpoint the launcher names (the capture wrapper's choice, now shared: ah-cli agent_launchers::request_capture_notification_endpoint, including the recorder's sink inside the Linux sandbox), and llm-api-proxy remote/traffic_report.rs sends the declaration, the proxy's records (every 15 s and after the agent exits), its tunnel records and final batches as TrafficSourceRecords, at most 500 records a notification.
+    - [X] TrafficSourceRecords is appended last (union selector 10) to both ExpectedEventRequest copies; the recorder accepts it and does not record it yet (M3).
 
 *** Verification
     - test_name: capture_session_requests_route_pages_for_its_owner_only
@@ -87,31 +88,137 @@
       description: The route parser takes only its own targets.
       status: passing
     - test_name: relay_sends_proxy_and_tunnel_records_to_the_recorder
-      description: A stand-in launch against a test proxy delivers the declaration, both record kinds and the final batches on the notification socket.
-      status: pending
+      description: The real relay with a probe agent against real serve-remote delivers the declaration, the proxy's record, its tunnel and final batches to a real ExpectedEventsClient.
+      status: passing
     - test_name: relay_reports_an_unreachable_proxy_log
-      description: A proxy whose read route fails yields an unreachable status naming the capture session.
-      status: pending
+      description: A credential the proxy refuses yields an unreachable proxy_log_refused status naming the capture session, and a final tunnel batch with the refused tunnel.
+      status: passing
+    - test_name: test_expected_event_request_traffic_source_records_roundtrip
+      description: Selector 10 pinned on both sides (ah-core and llm-api-proxy).
+      status: passing
+    - test_name: tunnel_records_are_kept_for_the_recorder_within_bounds
+      description: Numbered, drained once, opened-tunnel and total bounds.
+      status: passing
+    - test_name: records_are_sent_in_bounded_chunks_with_the_last_marked
+      description: No notification over the bound; the final marker on the last chunk only.
+      status: passing
+    - test_name: a_relays_wire_record_becomes_only_a_traffic_source_event
+      description: The recorder-side decoder refuses a forged monitoring record, other kinds and bad payloads.
+      status: passing
 
 *** Outstanding Tasks
-    - The relay launch (llm-api-proxy remote/relay.rs run_launch) has no notification socket today; the launcher (ah-cli remote_llm_proxy.rs) must pass one, as it does for the local capture wrapper.
     - The proxy read rescans requests.jsonl from its start on each call; a byte-offset cursor would make the 15 s polling linear.
+    - Behaviour change to know: with the relay now binding the socket, the recorder attaches to it, so a remote-relay recording's monitoring record claims llm_request_capture true (truthful: the proxy captures). Availability reads the declaration, not that claim.
 
 ** M3: The recorder writes and forwards the traffic kinds; every launch declares
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2
    :END:
 
 *** Deliverables
-    - [ ] The recorder writes the four traffic kinds and the monitoring record to its recording and sends them to the daemon.
-    - [ ] The foreground recorder's LlmRequest is sent to the daemon too.
-    - [ ] The local capture wrapper declares local-mitm; a launch without a wrapper declares none or recording off.
+    - [X] The recorder writes the four traffic kinds to its recording and sends them, the monitoring record and the foreground LlmRequest to the daemon (both recorder shapes; bodies stay recording-only).
+    - [X] Launches declare their sources: the local capture wrapper local-mitm (first on every recorder connection), the recorder recording off, or capture none when the launcher resolved the route local; never over a launch that may be remote-relay (spec § "Who declares"). Launches whose route nobody resolved stay undeclared (Outstanding Tasks).
+    - [X] A hub that holds only the daemon's upload reports a remote-relay session's availability as metadata.
 
 *** Verification
     - test_name: recorder_forwards_traffic_source_events_to_the_daemon
-      description: A TrafficSourceRecords notification reaches both the recording and the task-manager socket.
-      status: pending
+      description: Real foreground ah agent record, a stand-in relay on the notification socket and the daemon's RecordingAggregator: the relay's declaration, proxy and tunnel batches reach the recording and the daemon's events.ahr once each, with the monitoring record; the daemon's REST answers metadata/proxy_metadata_only with the proxy exchanges.
+      status: passing
+    - test_name: passthrough_recorder_forwards_traffic_source_events_to_the_daemon
+      description: The same through the headless passthrough recorder.
+      status: passing
+    - test_name: local_capture_reaches_the_daemon_without_bodies
+      description: Foreground and passthrough; the wrapper's local-mitm declaration and the LlmRequest reach the daemon, the body chunk does not.
+      status: passing
+    - test_name: no_monitoring_declares_recording_off
+      description: Foreground and passthrough; none/recording_off from the daemon's copy.
+      status: passing
+    - test_name: an_unbound_capture_declares_capture_none
+      description: Route resolved local, socket never bound; none/capture_off declared at session end.
+      status: passing
+    - test_name: an_unresolved_route_is_not_declared_uncaptured
+      description: No launcher resolved the route; nothing declared, unknown (never none).
+      status: passing
+    - test_name: an_unattached_relay_is_not_declared_uncaptured
+      description: A remote-relay launch whose relay never attached; nothing declared, unknown.
+      status: passing
+    - test_name: capture_turned_off_declares_capture_not_requested_foreground
+      description: AH_REQUEST_CAPTURE=0 with an explicit socket; off/capture_not_requested at start.
+      status: passing
+    - test_name: passthrough_forwards_traffic_source_records_and_declares_an_unattached_capture
+      description: ah-tui unit; the passthrough forwarder records and sends a wrapper record, refuses a forged monitoring record, declares none when nothing attaches.
+      status: passing
+    - test_name: the_recorder_declares_only_what_no_wrapper_declares
+      description: ah-tui unit; the declaration table, remote relay and disabled monitoring.
+      status: passing
+    - test_name: a_late_client_gets_the_greeting_first
+      description: llm-api-proxy unit; a recorder connecting after a lost broadcast still gets the wrapper's declaration first.
+      status: passing
+    - test_name: llm_traffic_reports_a_relay_session_from_the_daemons_upload
+      description: ah-rest-server recording_m3_contract; a hub whose only copy is a POST /recording/append upload (real server dependencies) reports metadata with the proxy exchanges and the tunnel.
+      status: passing
+    - test_name: llm_traffic_own_capture_declarations_settle_availability
+      description: ah-llm-traffic; each recorder/wrapper declaration settles availability as the reason table says.
+      status: passing
+    - test_name: default_capture_ahr_records_llm_request_without_opt_in_env
+      description: Existing e2e, now also asserting the wrapper's local-mitm declaration; the sandboxed and no-monitoring cases assert theirs. The wrapper-unavailable case asserts capture none (passing once agents 8bfc61caa6 stopped the suite inheriting an enclosing AH_BIN).
+      status: passing
+
+
+*** Outstanding Tasks
+    - Launches whose launcher does not resolve the LLM route (the REST executor's passthrough recordings, a hand-run ah agent record -- ah agent start) are not declared by the recorder unless monitoring is off: a recorded ah agent start can open a remote capture session by itself, so such a session reads sources_not_declared rather than risk a false none. Closing it needs those launchers to resolve the route before the recorder starts and set RecordArgs::llm_route_resolved (AH_RECORD_LLM_ROUTE_RESOLVED), as the direct launchers now do. Spec § "Who declares" states this.
+    - ah-cli direct_fm1_activity_reaches_history_logs_and_conversation fails on agents c12740ab72 without this change (issues/2026-11-06-direct-fm1-activity-test-fails-on-agents-recorded-command-reaches-ah-command-relay-without-exec.org); the stand-in daemon it shares with recorder_traffic_sources.rs (common/daemon_stand_in.rs) is unaffected: all 13 recorder cases pass.
+
+*** Implementation Details
+
+    Hand-off, written by traffic-index on 2026-11-06 for a fresh session.
+
+    Read first: specs/LLM-Traffic-Sources.md (§ "To the hub", § "The sources
+    declaration", § "Availability"), then this file's M1/M2. The reader side
+    (ah-llm-traffic sources.rs, the REST availability route, the WebUI
+    button) and the relay side (llm-api-proxy remote/traffic_report.rs) are
+    done; M3 connects them through the recorder.
+
+    1. Write the records. In crates/ah-tui/src/record.rs the foreground
+       listener has an arm for ExpectedEventRequest::TrafficSourceRecords
+       that only logs (search "LLM-Traffic-Sources M3"). Turn data into a
+       session event with
+       ah_rest_api_contract::llm_traffic_sources::TrafficSourceEvent::event_from_wire(
+       &data.kind, &data.payload, session_id, recorder_event_timestamp()); it
+       returns None for anything that is not one of the four relay kinds
+       (the monitoring kind is refused on purpose). Write it to the
+       recording the way the LlmRequest path does (llm_request_event_tx ->
+       write_session_event_record). Check the passthrough recorder too
+       (forward_passthrough_session_event in record.rs), which has its own
+       notification handling.
+    2. Forward to the daemon. The hub only receives what the recorder sends
+       the daemon over the task-manager socket (send_sse_event /
+       TaskManagerMessage::SessionEvent -> the daemon's events.ahr ->
+       direct_upstream POST /recording/append). Today three things reach
+       recording.ahr only: these four kinds, the monitoring_capabilities
+       record (record.rs monitoring_capabilities_session_event and the
+       superseding write), and the foreground recorder's LlmRequest
+       (llm_request_event_tx). Send all three to the daemon as well. Leave
+       LlmTraffic bodies recording-only (spec, § "To the hub").
+    3. Every launch declares. Only the relay declares today. The local
+       capture wrapper should declare capture local-mitm (bodies per
+       [monitoring] record-llm-traffic-in-ahr); a monitored launch without a
+       wrapper declares capture none, and --no-monitoring declares recording
+       off (off_reason monitoring_disabled or capture_not_requested). The
+       recorder can write these itself next to the monitoring record, since
+       it knows no_monitoring and whether capture attached; prefer that over
+       a new wire message.
+    4. Tests: recorder_forwards_traffic_source_events_to_the_daemon (below):
+       a recorder fed a TrafficSourceRecords notification writes it to the
+       recording and sends it on the task-manager socket. Then a REST test
+       showing a hub that only received the daemon's upload reports
+       availability metadata for a remote-relay session. Run the relay e2e
+       tests (llm-api-proxy binary relay_traffic_report) unchanged.
+    5. Coordinate: llm-traffic-viz owned the terminal view's empty state and
+       the fleet recording setting; its window is closed, so ask the manager
+       (agent-upgrades) who holds them now. Do not add a TrafficUpdate
+       variant without that owner (ah-tui llm_traffic/app.rs matches it).
 
 ** M4: The ux-hunt capture issue
    :PROPERTIES:

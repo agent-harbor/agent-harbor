@@ -15,10 +15,10 @@
 //!   assistant messages, thinking, tool calls (name and input), tool output
 //!   (bounded per call), logs and the native records an import carried raw,
 //!   every URL found in any string of any event, and the session's metadata:
-//!   the title and agent of its session row, its repository and branch, an
-//!   imported session's origin and native ids (its `imported_sessions` row and
-//!   the import's session-information frames), its cwd and model, and the
-//!   pull request it is linked to.
+//!   the title and agent of its session row, its repository and branch, its
+//!   provenance where it has one (an imported session's origin and native
+//!   ids: its `imported_sessions` row and the import's session-information
+//!   frames), its cwd and model, and the pull request it is linked to.
 //! - **When.** A live session's recording append adds the batch's events
 //!   ([`index_appended_frames`]); every finalize rebuilds the entry from the
 //!   recording ([`index_session_full`]); both only when
@@ -47,8 +47,9 @@ use ah_local_db::chat_history::session_index::{
 };
 use ah_local_db::{
     ChatHistoryError, DatabaseBackend, EncryptedChatHistoryStore, ImportedSessionRecord,
-    ImportedSessions, IndexedTurnKind, RecordingsIndexStore, SessionIndexAppend,
-    SessionIndexAppendOutcome, SessionIndexDocument, SessionIndexEntry, SessionIndexMetadata,
+    ImportedSessions, IndexedTurnKind, RecordingGenerations, RecordingsIndexStore,
+    SessionIndexAppend, SessionIndexAppendOutcome, SessionIndexDocument, SessionIndexEntry,
+    SessionIndexMetadata,
 };
 use ah_recorder::reader::AhrReader;
 use ah_rest_api_contract::SessionEvent;
@@ -326,7 +327,6 @@ fn import_metadata(extension: &serde_json::Map<String, Value>) -> SessionIndexMe
         origin_host: get("origin_host"),
         native_session_id: get("native_session_id"),
         native_path: get("native_path"),
-        imported: true,
         pull_requests: get("pr_url").into_iter().collect(),
         ..SessionIndexMetadata::default()
     }
@@ -458,22 +458,40 @@ fn read_recording(path: &Path, acc: &mut IndexAccumulator) -> anyhow::Result<u32
     Ok(last_event_idx)
 }
 
-/// The imported-session row of `session_id`, if it is one.
-async fn imported_record(
+/// What the server knows of `session_id` apart from its session row: its
+/// provenance (its `imported_sessions` row, descriptive only) and whether
+/// only its origin node uploads its recording (its recording generation).
+struct SessionSideFacts {
+    provenance: Option<ImportedSessionRecord>,
+    origin_uploaded: bool,
+}
+
+/// The [`SessionSideFacts`] of `session_id`, read in one signed tenant
+/// transaction; none on a database that cannot open one.
+async fn side_facts(
     state: &AppState,
     org_id: &str,
     session_id: &str,
-) -> IndexResult<Option<ImportedSessionRecord>> {
+) -> IndexResult<SessionSideFacts> {
     if !tenant_transactions_available(state) {
-        return Ok(None);
+        return Ok(SessionSideFacts {
+            provenance: None,
+            origin_uploaded: false,
+        });
     }
     let mut tx = state.db.begin_tenant_tx(org_id).await?;
-    let record = ImportedSessions::get(tx.as_mut(), org_id, session_id).await?;
+    let provenance = ImportedSessions::get(tx.as_mut(), org_id, session_id).await?;
+    let origin_uploaded =
+        RecordingGenerations::get(tx.as_mut(), org_id, session_id).await?.is_some();
     tx.commit().await.map_err(ah_local_db::Error::from)?;
-    Ok(record)
+    Ok(SessionSideFacts {
+        provenance,
+        origin_uploaded,
+    })
 }
 
-/// What the session row and the import registration say about a session.
+/// What the session row, its provenance and its recording say about a
+/// session.
 async fn row_metadata(
     state: &AppState,
     org_id: &str,
@@ -481,7 +499,7 @@ async fn row_metadata(
     has_session_row: bool,
 ) -> IndexResult<SessionIndexMetadata> {
     let mut metadata = SessionIndexMetadata::default();
-    let imported = imported_record(state, org_id, session_id).await?;
+    let facts = side_facts(state, org_id, session_id).await?;
     // A row the session store cannot load is indexed from its recording
     // alone, so a session that keeps failing to load never stays at the head
     // of the backlog; whether a caller may see it is decided at search time.
@@ -507,23 +525,23 @@ async fn row_metadata(
         metadata.repository = session.vcs.repo_url.clone();
         metadata.branch = session.vcs.branch.clone();
         metadata.task_id = Some(session.id.clone());
-        // An imported session's row is as old as its registration; its
-        // recording's own timestamps say when it ran.
-        if imported.is_none() {
+        // A recording its origin uploads was written after the session ran:
+        // the row is as old as the registration, and the recording's own
+        // timestamps say when the session ran.
+        if !facts.origin_uploaded {
             metadata.created_at = session.created_at.to_rfc3339();
             metadata.updated_at = session.updated_at.to_rfc3339();
         }
     }
-    if let Some(imported) = imported {
+    if let Some(provenance) = facts.provenance {
         metadata.merge_from(&SessionIndexMetadata {
-            agent: imported.agent.clone(),
-            agent_version: imported.agent_version.clone(),
-            model: imported.model.clone(),
-            origin_node: Some(imported.origin_node.clone()),
-            origin_host: imported.origin_host.clone(),
-            native_session_id: Some(imported.native_session_id.clone()),
-            native_path: imported.native_path.clone(),
-            imported: true,
+            agent: provenance.agent.clone(),
+            agent_version: provenance.agent_version.clone(),
+            model: provenance.model.clone(),
+            origin_node: Some(provenance.origin_node.clone()),
+            origin_host: provenance.origin_host.clone(),
+            native_session_id: Some(provenance.native_session_id.clone()),
+            native_path: provenance.native_path.clone(),
             ..SessionIndexMetadata::default()
         });
     }
@@ -532,7 +550,8 @@ async fn row_metadata(
 
 /// Whose events lock a rebuild runs under.
 pub enum EventsLock<'a> {
-    /// The caller holds it (an imported session's finalize).
+    /// The caller holds it (the finalize of a session under recording
+    /// generations).
     Held(&'a SessionEventsGuard),
     /// The rebuild takes it.
     Take,
@@ -936,7 +955,6 @@ mod tests {
         let metadata = acc.finish_metadata("s-1");
         assert_eq!(metadata.working_directory.as_deref(), Some("/work/demo"));
         assert_eq!(metadata.branch.as_deref(), Some("main"));
-        assert!(metadata.imported);
         assert_eq!(
             metadata.pull_requests,
             vec!["https://github.com/example-org/demo/pull/9"]

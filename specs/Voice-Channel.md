@@ -622,8 +622,10 @@ Vega, run the tests
 
 The leader token is the name the user gives the Manager Agent in onboarding
 ([Manager Name, Wake Detection and Voice Enrollment](#manager-name-and-voice-enrollment)).
-There is no default name: "Harbor" is never a default, a fallback or a
-suggestion. Until the user has chosen a name, always-on listening does not run
+The name has no configuration default and no fallback
+([The name is the leader token](#the-name-is-the-leader-token)), and "Harbor"
+is never a default, a fallback or a suggestion. Until the user has chosen a
+name, always-on listening does not run
 ([Before a name is chosen](#before-a-name-is-chosen)). An optional
 `leader_suffix`, empty by default, lets a user who prefers it require a word
 after the name (`Vega, please ...`).
@@ -661,9 +663,18 @@ MN-Q3) and
 (MN-Q8). The questions they could not settle (MN-Q14 to MN-Q17) were decided
 2026-11-04 by Zahary Karadjov and are recorded under
 [Decisions](#manager-name-decisions) with the others; the text those answers
-settle is marked as decided where it stands. Each rule cites what the
-prototype in `PoC/voice-mode/wake-and-voice-id/` measured (`name-selection.md`,
-`README.md` and its reports, October and November 2026). The onboarding step
+settle is marked as decided where it stands. MN-Q18, decided 2026-11-03 and
+2026-11-06 by Zahary Karadjov, settles how onboarding asks for the name (a
+Category and a Name dropdown with a default selection the user confirms); with
+it, the admitted names by category and the names kept out were written into
+[The suggestion pool](#the-suggestion-pool). It replaced the 2026-11-04
+wording of a grid of names grouped by style with nothing preselected. Its
+default selection, Classical and stars → Vega, awaits the operator's
+confirmation
+([User-Onboarding.md → Decisions for this step](User-Onboarding.md#manager-name-onboarding-decisions)).
+Each rule cites what the prototype in `PoC/voice-mode/wake-and-voice-id/`
+measured (`name-selection.md`, `README.md` and its reports, October and
+November 2026). The onboarding step
 that asks the user for the name is
 [User-Onboarding.md → Manager Name and Voice Setup](User-Onboarding.md#manager-name-and-voice-setup).
 
@@ -674,11 +685,13 @@ The Manager's name is the leader token of
 first (for example "Vega, run the tests", for a user who named it Vega) to
 address the Manager, outside a call in always-on mode and in speech generally.
 The user chooses it in onboarding, in a step that cannot be skipped: the user
-always picks a suggested name or types one. No name is preselected, and there
-is no default name, neither a configuration default, a fallback, nor a value
-used before onboarding has run. A name used as an example in this or any other
-spec is only an example. The name is activation metadata and is stripped before
-Manager Agent delivery, as that section already requires.
+always picks a suggested name or types one. The step opens with a suggested
+name already selected (MN-Q18), which the user confirms or changes; that
+selection is not a default name. There is no configuration default, no
+fallback, and no value used before the user has confirmed a name. A name used
+as an example in this or any other spec is only an example. The name is
+activation metadata and is stripped before Manager Agent delivery, as that
+section already requires.
 
 The wake phrase is the name alone at the start of the utterance, `{name}, …`,
 which is what the prototypes measured (MN-Q1). `leader_suffix` is empty by
@@ -721,8 +734,9 @@ Nothing supplies a name in place of the user's choice. Until
   naming to the next interactive run, which offers the step once (MN-Q11). A
   script that knows the name passes it with `--manager-name <NAME>`
   ([User-Onboarding.md → Onboarding without a person to answer](User-Onboarding.md#manager-name-non-interactive);
-  MN-Q15). It never writes a default name, and always-on voice stays
-  unavailable (`NoManagerName`) until a name is chosen.
+  MN-Q15). It never writes a name in its place, not even the naming step's
+  default selection (MN-Q18), and always-on voice stays unavailable
+  (`NoManagerName`) until a name is chosen.
 
 ### Wake detection stages
 
@@ -804,7 +818,9 @@ _The bar and the re-ranking duty were approved 2026-11-03 by Zahary Karadjov
 names). The description of the method below was written 2026-11-04 and awaits
 the operator's review. Which names are suggested now and what must happen
 before onboarding ships, and the treatment of a name the user types, were
-decided 2026-11-04 by Zahary Karadjov (MN-Q17, MN-Q16)._
+decided 2026-11-04 by Zahary Karadjov (MN-Q17, MN-Q16). The table of admitted
+names by category and the list of names kept out were added with MN-Q18,
+decided 2026-11-06 by Zahary Karadjov._
 
 Onboarding offers the user a large set of suggested names, not a handful. A
 name enters the pool only by being measured as follows; the prototype's
@@ -813,8 +829,8 @@ name enters the pool only by being measured as follows; the prototype's
 
 1. **Candidates.** A person proposes candidates that pass rules 1 and 2 on
    reading: names, rare in conversation, not existing assistants, mostly two
-   syllables with distinct consonants, in several styles (pets and playful
-   names, classical names and stars, helpers and scientists, maritime names).
+   syllables with distinct consonants, in the categories onboarding offers
+   (Classical and stars, Pets and playful, Helpers and scientists, Maritime).
 2. **Synthetic utterances.** Each candidate is rendered to audio files (never
    played aloud) in three name-first requests ("{name}, what's on my calendar
    today?", "{name}, run the unit tests.", "{name}... check why the build
@@ -845,16 +861,74 @@ name enters the pool only by being measured as follows; the prototype's
 
 Synthetic voices are more consistent than people, so the numbers are
 optimistic, and a pool name still goes through the say-it check. "Harbor" fails
-the bar (5 false alarms on real speech, 10/16 heard) and MUST NOT be suggested.
+the bar (see the names kept out, below) and MUST NOT be suggested.
 
-The admitted pool holds 20 names (2026-11-04). The list, with each
-name's measurements, is "Admitted suggestion pool" in
-`PoC/voice-mode/wake-and-voice-id/name-selection.md`. Twenty names are more
-than the handful first recommended, but they are not yet the large set the
-operator asked for: they give 3 to 9 names per style, and no scientist met the
-bar. The pool grows by further ranking runs, each of which needs the
+The admitted pool holds 20 names (2026-11-04), listed below by the category
+onboarding shows them under. _Detected_ is out of 24 synthetic clips and
+_heard_ out of 16, one value per ranking run that measured the name. _Real
+speech_ is the false alarms on the developer's 41 recordings; "not measured"
+marks the names first ranked in November 2026, without real recordings. No
+admitted name had a false alarm on other names' clips. The prototype's
+`PoC/voice-mode/wake-and-voice-id/name-selection.md` keeps the raw reports and
+the commands that reproduce them.
+
+<!-- cspell:words Electra Draco Argus Caspian Marbles Rufus Cedric Leopold Silas Sparrow Sprocket Biscuit Jasper Nestor Lyra Darwin Faraday Volta Fermi Turing Gauss Selene Pallas Ceres Talos Tycho -->
+
+| Category               | Name    | Syllables | Detected     | Heard        | Real speech  |
+| ---------------------- | ------- | --------- | ------------ | ------------ | ------------ |
+| Classical and stars    | Apollo  | 3         | 21/24        | 16/16        | not measured |
+| Classical and stars    | Argus   | 2         | 21/24        | 16/16        | not measured |
+| Classical and stars    | Caspian | 3         | 19/24        | 16/16        | not measured |
+| Classical and stars    | Draco   | 2         | 24/24        | 16/16        | not measured |
+| Classical and stars    | Electra | 3         | 24/24        | 16/16        | not measured |
+| Classical and stars    | Hermes  | 2         | 21/24        | 16/16        | none         |
+| Classical and stars    | Onyx    | 2         | 21/24        | 16/16        | none         |
+| Classical and stars    | Rigel   | 2         | 20/24        | 16/16        | none         |
+| Classical and stars    | Vega    | 2         | 19/24, 24/24 | 15/16, 16/16 | none         |
+| Pets and playful       | Marbles | 2         | 19/24        | 15/16        | none         |
+| Pets and playful       | Rufus   | 2         | 24/24        | 16/16        | not measured |
+| Pets and playful       | Wiggles | 2         | 24/24        | 16/16        | none         |
+| Helpers and scientists | Alfred  | 2         | 24/24        | 16/16        | none         |
+| Helpers and scientists | Cedric  | 2         | 24/24        | 16/16        | not measured |
+| Helpers and scientists | Leopold | 3         | 21/24        | 16/16        | not measured |
+| Helpers and scientists | Magnus  | 2         | 21/24        | 16/16        | not measured |
+| Helpers and scientists | Silas   | 2         | 21/24        | 16/16        | not measured |
+| Maritime               | Bonny   | 2         | 22/24        | 16/16        | none         |
+| Maritime               | Morgan  | 2         | 24/24        | 16/16        | none         |
+| Maritime               | Sparrow | 2         | 24/24        | 16/16        | none         |
+
+Names measured and kept out, with the reason, so that they are not proposed
+again without new evidence:
+
+- **Below the bar on detection:** repeated syllables (Kiki 4/24, Zuzu 1/24)
+  and long or vowel-heavy names (Orion 9/24, Athena 12/24, Polaris 0/24).
+  Sprocket and Biscuit (24/24 detected) were heard as the name in only 13 and
+  14 of 16 clips.
+- **Heard as another word:** Euler ("spoiler", 1/16), Altair ("alter", 4/16),
+  Bowser ("Bosa", 3/16), Ceres ("series", 0/16), Pallas ("palace", 2/16),
+  Selene ("Celine", 4/16).
+- **Failed in a later run:** Lyra passed its first run (21/24, 16/16) and
+  failed its second (12/24, 13/16, heard as "Lara"). A name measured more than
+  once must meet the bar in every run.
+- **False alarms:** Rackham fired 9 times and Galleon 3 times on other names'
+  clips; "Harbor" fired 5 times on real speech and was heard as the name in
+  10/16 clips.
+- **Scientists:** Faraday, Volta, Fermi, Turing, Edison and Gauss all failed
+  the bar, so the helpers and scientists category has no scientist yet.
+- **Left out by rule 1 although they met the bar:** Drake (an ordinary word
+  and a widely discussed performer's name) and Darwin (the name of macOS's
+  kernel, common in a developer's conversation).
+- **Letter names:** "PA" was heard 6/6 by Whisper but caught 0/6 by the
+  word-piece spotter and 4/6 by the phone spotter only with a hand-written
+  letter pronunciation (vetting rule 3).
+
+Twenty names are more than the handful first recommended, but they are not
+yet the large set the operator asked for: they give 3 to 9 names per
+category. The pool grows by further ranking runs, each of which needs the
 operator's approval of its disk use on the measuring host; the next runs are
-listed in `name-selection.md` → "Growing the pool".
+listed in `name-selection.md` → "Growing the pool". The prototype's
+`check_name_pool.py` checks that the table above and that file's admitted pool
+list the same names, categories and measurements.
 
 <a id="the-pool-before-onboarding-ships"></a>
 
@@ -1022,7 +1096,8 @@ This section names the configuration values; where each is stored is the
 user's choice of scope, as for every setting
 ([Configuration.md](Configuration.md), MN-Q8).
 
-- `voice.desktop.leader` — the Manager's name. No default.
+- `voice.desktop.leader` — the Manager's name. No default: the naming step's
+  default selection (MN-Q18) is written only when the user confirms it.
 - `voice.desktop.leader_suffix` — an optional word required after the name.
   Default empty.
 - `background.always-on-voice` — always-on listening, the resident-mode key
@@ -1084,7 +1159,8 @@ by Zahary Karadjov.
   re-ranked with real recordings
   ([What is suggested now](#the-pool-before-onboarding-ships)). This no longer
   blocks VMP-M9.
-- MN-Q10, MN-Q11, MN-Q13 and MN-Q15 are recorded in
+- MN-Q10, MN-Q11, MN-Q13, MN-Q15 and MN-Q18 (the category and name dropdowns
+  with a default selection) are recorded in
   [User-Onboarding.md → Decisions for this step](User-Onboarding.md#manager-name-onboarding-decisions).
 
 ## Transcription Pipeline

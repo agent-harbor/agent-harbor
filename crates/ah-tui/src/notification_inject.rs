@@ -619,7 +619,14 @@ impl Injector {
     /// An injector for `scope` whose notices land at `boundary`, for the agent
     /// whose capability-record key is `agent`.
     pub fn new(scope: InjectionScope, boundary: InjectionBoundary, agent: &str) -> Self {
-        let database = InjectionClaimer::new(TUI_READER, scope.database_route());
+        // The recorder claims on the daemon database; the daemon that owns it
+        // performs the claim (`specs/Agent-Notification-Channel.md` § "The
+        // daemon is the single writer").
+        let database = InjectionClaimer::new(TUI_READER, scope.database_route()).with_forwarder(
+            std::sync::Arc::new(
+                ah_server::queue_forwarder::DaemonQueueForwarder::for_database(&scope.database),
+            ),
+        );
         let endpoint = scope
             .endpoint
             .clone()
@@ -1586,6 +1593,25 @@ mod tests {
         };
         let ((), text) = tokio::join!(offering, answering);
         text
+    }
+
+    /// The injector's database route claims through the daemon, not by writing
+    /// the file itself.
+    ///
+    /// Fails if `Injector::new` stops handing the claimer the daemon forwarder.
+    #[tokio::test]
+    async fn the_injectors_database_route_claims_through_the_daemon() {
+        let ledger = Ledger::new().await;
+        let injector = Injector::new(
+            ledger.scope(None),
+            InjectionBoundary::NextTurn,
+            "claude_code",
+        );
+        assert!(
+            injector.database.has_forwarder(),
+            "a recorder that claims on the database itself would hold the write lock the \
+             daemon is meant to be the only holder of"
+        );
     }
 
     /// The injector claims a batch, asks for it to be typed and keeps the

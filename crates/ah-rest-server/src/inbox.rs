@@ -9,10 +9,16 @@
 //! What a session waits on is a fold over its timeline ([`WaitFold`]): the
 //! agent parks for the user (`session_awaiting_input`, its refinement
 //! `session_awaiting_input_kind`, an `agent_question`, a `login_required`)
-//! and is released by a resume, user input, a tool call or a final status
-//! (any terminal one but `stopped`: a session that stops on a question stays
-//! in the inbox, see [`ends_waits`]). No event marks a question answered, so
-//! the release is the answer.
+//! and is released by a resume, a published `session.activity.state` other
+//! than `waiting_on_operator`, or a final status (any terminal one but
+//! `stopped`: a session that stops on a question stays in the inbox, see
+//! [`ends_waits`]). A session whose recorder publishes no state is also
+//! released by user input or a tool call; once a state is published they
+//! release nothing, because a sub-agent's tool calls arrive while the main
+//! agent's question is open and a question needs input whatever else runs
+//! (NI-AREQ1). No event marks a question answered, so the release is the
+//! answer. This is the one statement of the release rule; the code below
+//! refers to it.
 //! The fold is the server's own, not the session list's `awaiting_input`,
 //! because the list derives that only from recordings in single-user mode
 //! and does not tell a question from an ended turn.
@@ -152,10 +158,46 @@ impl Waiting {
     }
 }
 
+/// A published `session.activity.state` payload
+/// (`specs/Session-Activity-States.md` § Where the state is computed and how
+/// it travels). Only `state` is required. The inbox fold and the session view
+/// read the payload with this one parser, so a payload one of them takes is
+/// never one the other ignores.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct PublishedState {
+    pub state: ah_agent_activity::SessionState,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub since: Option<u64>,
+    #[serde(default)]
+    pub counts: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    pub unobservable: Vec<String>,
+}
+
+impl PublishedState {
+    /// The payload of a `session.activity.state` observation; `None` when it
+    /// does not parse, which is no published state.
+    pub(crate) fn parse(payload: &[u8]) -> Option<Self> {
+        serde_json::from_slice(payload).ok()
+    }
+
+    /// The published state an activity observation carries, if it is one.
+    fn of_observation(name: &[u8], payload: &[u8]) -> Option<Self> {
+        (name == ah_agent_activity::STATE_EVENT.as_bytes())
+            .then(|| Self::parse(payload))
+            .flatten()
+    }
+}
+
 /// The fold over a session's timeline (module docs).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WaitFold {
     waiting: Option<Waiting>,
+    /// Whether the recorder published a `session.activity.state`, which
+    /// changes the release rule (module docs).
+    state_published: bool,
 }
 
 impl WaitFold {
@@ -184,6 +226,9 @@ impl WaitFold {
             | SessionEvent::UserInput(_)
             | SessionEvent::ToolUse(_) => true,
             SessionEvent::Status(status) => ends_waits(&status.status),
+            SessionEvent::SessionActivityObservation(observation) => {
+                observation.name.as_slice() == ah_agent_activity::STATE_EVENT.as_bytes()
+            }
             _ => false,
         }
     }
@@ -217,10 +262,22 @@ impl WaitFold {
                 Some(String::from_utf8_lossy(&question.prompt).into_owned()),
             ),
             SessionEvent::LoginRequired(_) => self.park(event, Kind::LoginRequest, None),
-            SessionEvent::SessionResumed(_)
-            | SessionEvent::UserInput(_)
-            | SessionEvent::ToolUse(_) => self.waiting = None,
+            // The releases (module docs).
+            SessionEvent::SessionResumed(_) => self.waiting = None,
+            SessionEvent::UserInput(_) | SessionEvent::ToolUse(_) if !self.state_published => {
+                self.waiting = None;
+            }
             SessionEvent::Status(status) if ends_waits(&status.status) => self.waiting = None,
+            SessionEvent::SessionActivityObservation(observation) => {
+                if let Some(published) =
+                    PublishedState::of_observation(&observation.name, &observation.payload)
+                {
+                    self.state_published = true;
+                    if !published.state.needs_input() {
+                        self.waiting = None;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -309,6 +366,10 @@ pub struct InboxTracker {
     /// Signalled on every event that can change what a session waits on,
     /// so the cache-expiry notifier re-reads the inbox.
     changed: Arc<tokio::sync::Notify>,
+    /// The summaries of the sessions that exist only as a recording, read
+    /// again only when a recording changes, so a read of the inbox (each
+    /// change wakes the notifier into one) does not parse every recording.
+    recordings: Arc<crate::handlers::sessions::RecordingSummaries>,
 }
 
 impl std::fmt::Debug for InboxTracker {
@@ -435,6 +496,13 @@ impl InboxTracker {
         tracked.fold.waiting().cloned()
     }
 
+    /// The cached summaries of the recording-only sessions.
+    pub(crate) fn recording_summaries(
+        &self,
+    ) -> &Arc<crate::handlers::sessions::RecordingSummaries> {
+        &self.recordings
+    }
+
     /// Every hydrated session that waits now, with what it waits on.
     pub fn waiting_sessions(&self) -> Vec<(String, Waiting)> {
         let sessions = self.sessions.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -495,10 +563,26 @@ async fn ranked_inbox(
     team: Option<&str>,
     allow_unscoped: bool,
 ) -> anyhow::Result<RankedInbox> {
-    let sessions = state
+    let mut sessions = state
         .session_store
         .list_sessions_for_team(filters, org_id, team, allow_unscoped)
         .await?;
+    // The inbox lists what the session list lists: also the sessions that
+    // exist only as a recording (a recorded launch whose row was never
+    // written), under the list's own tenant and filter rules, but every one
+    // of them: the inbox has no pages.
+    let recorded = crate::handlers::sessions::recording_only_inbox_sessions(
+        state,
+        state.inbox.recording_summaries(),
+        org_id,
+        team,
+        allow_unscoped,
+        filters,
+        &sessions,
+        |status| !ends_waits(status),
+    )
+    .await?;
+    sessions.extend(recorded);
     let mut candidates = Vec::new();
     let mut contexts = HashMap::new();
     for session in sessions.into_iter().filter(|session| !ends_waits(&session.status)) {
@@ -581,6 +665,7 @@ fn summary(session: &Session) -> InboxSessionSummary {
         host: session.workspace.host.clone().filter(|host| !host.is_empty()),
         agent: session.agent.agent.software,
         status: session.status.clone(),
+        handle: session.handle.clone(),
         label: String::new(),
     };
     summary.label = summary.label();
@@ -888,7 +973,41 @@ pub(crate) async fn with_fleet(state: &AppState, local: InboxResponse) -> InboxR
             (server.name, result)
         }
     });
-    merge_fleet_inboxes(local, futures::future::join_all(reads).await)
+    let mut reads = futures::future::join_all(reads).await;
+    // A server's inbox reads the server's own database, while this daemon
+    // opens a fleet session (`GET /api/v1/sessions/{id}` and every session
+    // route) through its index of the fleet's sessions, which follows the
+    // servers' lifecycle feeds. An item whose session the index does not list
+    // would open as "not found", so it is left out until the index lists it.
+    let openable = openable_fleet_sessions(state);
+    for (server, read) in &mut reads {
+        let Ok(inbox) = read else { continue };
+        let served = inbox.items.len();
+        inbox.items.retain(|item| openable.contains(&item.session.id));
+        let left_out = served - inbox.items.len();
+        if left_out > 0 {
+            tracing::debug!(
+                server = %server,
+                left_out,
+                "inbox: left out items whose session this daemon's fleet index does not list yet"
+            );
+        }
+    }
+    merge_fleet_inboxes(local, reads)
+}
+
+/// The fleet sessions this daemon's session routes resolve: the ones its
+/// index lists, on a server that serves fleet sessions at all
+/// ([`crate::handlers::fleet_sessions::upstream`]).
+fn openable_fleet_sessions(state: &AppState) -> std::collections::HashSet<String> {
+    crate::handlers::fleet_sessions::upstream(state)
+        .map(|upstream| {
+            crate::handlers::fleet_sessions::fleet_sessions(upstream.as_ref())
+                .into_iter()
+                .map(|row| row.session_id)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Merge the daemon's own inbox with its servers' (each in its server's

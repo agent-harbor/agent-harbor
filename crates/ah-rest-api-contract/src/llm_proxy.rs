@@ -520,3 +520,75 @@ mod tests {
         );
     }
 }
+
+/// `POST /api/v1/llm-proxy/usage`: the remote proxy's usage records
+/// (`specs/LLM-Request-Capture.md` LRC-AREQ1, "remote proxy";
+/// `specs/REST-Service/API.md` § "Remote LLM Proxy"). Authenticated with the
+/// proxy's service token, which needs the `llm-usage:write` scope
+/// (`ah_local_db::LLM_USAGE_WRITE_SCOPE`).
+pub const LLM_PROXY_USAGE_PATH: &str = "/api/v1/llm-proxy/usage";
+
+/// The most records one [`LlmProxyUsageBatch`] may carry.
+pub const LLM_PROXY_USAGE_BATCH_MAX: usize = 500;
+
+/// One item of a [`LlmProxyUsageBatch`]: a usage record of one request the
+/// proxy served under a capture session, or (no `record`) the notice that
+/// the capture session was opened, so the hub can serve the session's event
+/// stream before its first request completes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct LlmProxyUsageItem {
+    /// The capture session the request was served under.
+    pub capture_session_id: String,
+    /// The Agent Harbor session the capture session was opened for: the
+    /// session whose event stream the hub forwards the record on.
+    pub ah_session_id: String,
+    /// The device the capture session is bound to.
+    pub device_id: String,
+    /// Lowercase hex SHA-256 of the device proxy token the capture session is
+    /// bound to: the identity the proxy authenticated, through which the hub
+    /// binds the session's records to the user who issued that token (the
+    /// device itself cannot name another identity). The hub already stores
+    /// the same digest; no token value crosses here.
+    pub token_sha256: String,
+    /// The usage record; `None` for the opening notice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<crate::types::SessionLlmUsageEvent>,
+}
+
+/// The body of [`LLM_PROXY_USAGE_PATH`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct LlmProxyUsageBatch {
+    /// At most [`LLM_PROXY_USAGE_BATCH_MAX`] items, in the order the proxy
+    /// produced them.
+    pub items: Vec<LlmProxyUsageItem>,
+}
+
+/// The answer to [`LLM_PROXY_USAGE_PATH`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LlmProxyUsageAccepted {
+    /// How many items the hub took.
+    pub accepted: usize,
+    /// How many it did not attach: items of a session already bound to
+    /// another owner, or that the hub's bounds have no room for.
+    #[serde(default)]
+    pub refused: usize,
+}
+
+/// The most bytes of a usage record's `model`, `account`, `providerHost`,
+/// `requestId`, `role` and `source` the hub accepts
+/// ([`LLM_PROXY_USAGE_PATH`]); a longer one refuses the batch (`400`).
+pub const LLM_USAGE_TEXT_MAX: usize = 256;
+/// The most usage-window headers one record may carry.
+pub const LLM_USAGE_WINDOW_HEADERS_MAX: usize = 64;
+/// The most bytes of one record's `windowHeaders` JSON.
+pub const LLM_USAGE_WINDOW_HEADERS_BYTES_MAX: usize = 8 * 1024;
+/// The most bytes of one record's provider usage object
+/// (`usage.raw_provider_usage_json`).
+pub const LLM_USAGE_RAW_USAGE_BYTES_MAX: usize = 16 * 1024;
+/// The most bytes of one record in its JSON form.
+pub const LLM_USAGE_RECORD_BYTES_MAX: usize = 32 * 1024;

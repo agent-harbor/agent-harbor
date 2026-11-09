@@ -153,10 +153,13 @@ pub enum ServiceTokenCommand {
         /// What the proxy may do beyond introspection and registration.
         /// Repeatable. `account-limits:write`: report the limit windows of the
         /// responses it serves (`POST /api/v1/account-limits/observations:batch`).
+        /// `llm-usage:write`: post the usage record of every request it serves,
+        /// which the server forwards on the session's event stream
+        /// (`POST /api/v1/llm-proxy/usage`).
         #[arg(
             long = "scope",
             value_name = "SCOPE",
-            value_parser = [ah_local_db::ACCOUNT_LIMITS_WRITE_SCOPE],
+            value_parser = [ah_local_db::ACCOUNT_LIMITS_WRITE_SCOPE, ah_local_db::LLM_USAGE_WRITE_SCOPE],
             action = clap::ArgAction::Append
         )]
         scopes: Vec<String>,

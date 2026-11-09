@@ -312,13 +312,31 @@ async fn test_email_forwarding_cli_setup_receive_revoke() {
     // --microsoft-account, and the settings-UI path (`--via browser`, the
     // default) without a display the operator can see, which its preflight
     // refuses before any window opens (Fastmail, part C, as the others).
-    for (provider, expected) in [
+    //
+    // The display refusals exist on Linux only: there "a display the operator
+    // can see" is `WAYLAND_DISPLAY`/`DISPLAY`, which `run_without_display`
+    // removes (`DisplaySession::require_operator_display_from`). On macOS and
+    // Windows the operator's display is the login session itself, which an
+    // environment variable cannot take away, so those cases would go on to
+    // open a real setup window on the desktop of the machine running the test
+    // (or, without a built Electron app, fail to find it). They are asserted
+    // where the premise can be set up.
+    let display_refusals: &[(&str, &str)] = if cfg!(target_os = "linux") {
+        &[
+            ("fastmail", "no display the operator can see"),
+            ("yahoo", "no display the operator can see"),
+            ("gmail", "no display the operator can see"),
+        ]
+    } else {
+        &[]
+    };
+    for &(provider, expected) in [
         ("proton", "--proton-accept-e2ee-off"),
-        ("fastmail", "no display the operator can see"),
         ("outlook", "--microsoft-account"),
-        ("yahoo", "no display the operator can see"),
-        ("gmail", "no display the operator can see"),
-    ] {
+    ]
+    .iter()
+    .chain(display_refusals)
+    {
         let refused = home
             .run_without_display(
                 &[

@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: The manager pins agents (pin12) and home-switches the operator's desktop (MAF-M6). The inbox session lands the hub inbox merge in GET /api/v1/inbox (its draft in specs/Inbox-Prioritization.md, 67231fe34, awaits approval); then MAF-M4 and the hub half of MAF-M5. Live checks on m1 once its daemon runs a build of agents: the badge's hub executor count (MAF-M3). The operator approves the DAPP-AREQ1..3 spec section.
+  :next_steps: Rebuild the packaged app from agents at pin13 (which carries the vendor/crossterm Nix source fix) and run packaged-app.spec.ts and the packaged startup-timing leg against it. webui-taskpage: the task page's gaps for hub sessions (MAF-M4). MAF-M7 and MAF-M8 (Open IDE; the task page's load): the operator decides E-1 and E-2, the webui-taskpage session makes the page progressive, and both are checked live after the next pin. The manager pins agents (pin12) and home-switches the operator's desktop (MAF-M6). The inbox session lands the hub inbox merge in GET /api/v1/inbox (its draft in specs/Inbox-Prioritization.md, 67231fe34, awaits approval); then MAF-M4 and the hub half of MAF-M5. Live checks on m1 once its daemon runs a build of agents: the badge's hub executor count (MAF-M3). The operator approves the DAPP-AREQ1..3 spec section.
   :last_updated: 2026-11-06
   :current_milestone: MAF-M4
   :executive_summary: The Nix app of f0c31f91 shipped without its preloads (a failed preload build hidden by `vite build || true`); fixed with per-preload builds and a payload check in every macOS build. The loading state and the hub's executor count are on agents and pass against a Nix app built from agents (9825f3f65); the hub inbox waits for the inbox session's relay.
@@ -137,7 +137,7 @@
 
 ** MAF-M3: The hub's executors in the app (DAPP-AREQ3 item 2)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
@@ -147,7 +147,7 @@
     - [x] The daemon's summary adds each connected server's counts, asked concurrently within 3 s each for =?scope=local= (its own executors only: two daemons connected to each other never ask each other in a loop, and a shared hub is counted once), and lists them under =servers=; a server that is not online is listed at once with its state, one that fails or times out with the reason.
     - [x] WebUI: the executor dropdown lists the connected servers (=serverRows=), an unreachable one as such, and the badge says "No executors (1 server unreachable)" instead of "No executors" when nothing was counted because a server could not be asked.
     - [x] =public-repo/api/openapi.json= regenerated (=cargo run -p ah-rest-api-contract --example dump_openapi=; the only change is the new schema and field).
-    - [ ] Live check on m1: the app's badge shows the hub's executor count.
+    - [x] Live check on m1 (2026-11-06): a daemon built from agents (=ah daemon serve=, a scratch home holding only the =[servers.macbook-2012]= entry) answers =GET /api/v1/executors/summary= with 13 executors, 13 available (macOS 4, Linux 9), =macbook-2012= listed under =servers=, the same counts the hub's own =?scope=local= summary gives, in 13 ms.
 
 *** Verification
     - test_name: daemon_summary_counts_the_connected_hubs_executors
@@ -172,26 +172,44 @@
 
 ** MAF-M4: The hub's inbox in the app (DAPP-AREQ3 item 3)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on:
    :complexity: medium
    :END:
 
 *** Deliverables
     - [x] Owner agreed (2026-11-05): the inbox session (nixos-ci-bare-003:inbox@agent-upgrades) implements the hub merge in =crates/ah-rest-server/src/inbox.rs=: each merged item carries an optional =server=, the response a =degraded= marker per unreachable server, the order across servers per an Inbox-Prioritization.md amendment it drafts first.
-    - [ ] The daemon's =GET /api/v1/inbox= includes each connected hub's items (its =GET /api/v1/inbox= over the daemon's connection), tagged with the server, in one order, =degraded= with the server's name when it cannot be asked.
-    - [ ] An item of a hub session opens that session through the daemon (M15 routing).
+    - [x] The daemon's =GET /api/v1/inbox= includes each connected hub's items (its =GET /api/v1/inbox= over the daemon's connection), tagged with the server, in one order, =degraded= with the server's name when it cannot be asked: the inbox session's 4dfb1d663 (Inbox Prioritization M11).
+    - [x] The WebUI's inbox list names a hub item's server and an unreadable server in place of "Nothing waits for you." (3b8f50781; DAPP-AREQ3 item 3 amended).
+    - [x] An item of a hub session opens that session through the daemon (M15 routing): checked live, below.
+    - [x] A priority change on a hub item goes to its server (4e4778ecc: =PATCH /api/v1/sessions/{id}= of a fleet session, =FleetUpstream::update_session_priority=); before, the daemon answered 404. Live on m1: setting a hub session to the level it has answers 200 in 88 ms with its =macbook-2012= origin; an invalid level is a local 400.
+    - [ ] Page-side gaps for hub sessions, sent to webui-taskpage 2026-11-06: the Modified Files panel shows "Session … not found" (files are not relayed), and approvals and suggestions are polled every 2 s with a 404 each.
 
 *** Verification
     - test_name: the daemon inbox merges each connected hub's items with a server tag and a degraded marker
       file: crates/ah-rest-server/tests/inbox_fleet_relay.rs
-      description: A real server with a stand-in upstream of two hubs (answering, never answering): the answering hub's items appear tagged with its server in the merged order, the silent one is named under degraded, and local items are unchanged. Written with the hub merge the inbox session owns.
-      status: pending
+      description: The daemon merge against real REST servers; written by the inbox session as =crates/ah-rest-server/tests/inbox_fleet_merge_rest.rs= (=e2e_daemon_inbox_merges_the_hub_inbox=) and =test_fleet_inbox_merge_order=.
+      status: passing (the inbox session, 4dfb1d663)
+
+    - test_name: the inbox list of a daemon connected to a hub
+      file: webui/app/src/components/common/__tests__/InboxNavigation.fleet.test.tsx
+      description: The real provider and dropdown over a scripted inbox read: a hub item names its server and a local one none; a degraded server is named with its reason; an empty list with an unreachable hub does not say "Nothing waits for you."; a daemon without a fleet keeps the old list.
+      status: passing 2026-11-06 on m1 (4 tests); 3 of them failing on the dropdown before 3b8f50781, as required
+
+    - test_name: a hub session's priority change goes to its server
+      file: crates/ah-rest-server/tests/session_priority_fleet_relay.rs
+      description: A real server with a stand-in hub: the change reaches the hub and the answer carries the origin label; an invalid body is a 400 without asking the hub; the hub's refusal (409) is relayed; a session no one holds stays 404.
+      status: passing 2026-11-06 on m1 (4 tests); 3 of them failing on the handler before the relay, with the live 404
+
+    - test_name: live, the app's inbox through a daemon connected to macbook-2012
+      file: (manual, m1, 2026-11-06)
+      description: Daemon and WebUI built from agents. The daemon's inbox has the hub's 119 items, each tagged macbook-2012, in the hub's own order, not degraded; its session list the hub's 745 sessions. In a browser the bell counts them, all 121 rows (at that moment) carry "on macbook-2012", and clicking the first lands on /tasks/<session> with the session read through the daemon (50–130 ms). The session's terminal relay streams the hub's screen within 250 ms (61 frames, 131 KB, for a busy session), also with two viewers at once.
+      status: passing
 
     - test_name: an inbox item of a hub session opens that session through the daemon
       file: electron-app/tests/packaged-app.spec.ts
       description: Clicking a hub item in the app's inbox lands on /tasks/<session> served through the daemon's M15 routing.
-      status: pending
+      status: passing 2026-11-06 on m1 as the live check above; not automated (the Electron tests' mock server has no fleet)
 
 ** MAF-M5: OS notifications for items awaiting input (DAPP-AREQ3 item 4)
    :PROPERTIES:
@@ -232,3 +250,83 @@
       file: electron-app/tests/startup-timing.spec.ts
       description: The AH_PACKAGED_APP leg of the startup-timing test against the installed app: the window is visible within 2 s with the loading page, never black.
       status: pending
+
+** MAF-M7: "Open IDE" opens the session's workspace in the editor (AUL-AREQ3)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :complexity: medium
+   :END:
+
+   The operator, 2026-11-06: the "Open IDE" button of the hub's WebUI, in a
+   browser, opened the app on the task page. The app ignored the link's =ide=
+   parameter.
+
+*** Deliverables
+    - [x] Spec: specs/Handling-AH-URL-Scheme.md § "Opening the session's workspace in an editor" (proposed): the link form, the editor choice (link, preference, asked once and stored), local and Remote-SSH targets, the machine and folder read from the daemon and never from the link, a withheld folder, failures; REST-Service/API.md points to it.
+    - [x] =electron-app/src/main/open-in-editor.ts=: target resolution, editor URLs (=vscode:=, =cursor:=, =windsurf:=), the asked-once preference, the dispatcher that waits for the WebUI; =protocol-handler.ts= parses =ide= and =session=; =index.ts= runs editor links instead of the task page.
+    - [x] WebUI: the button sends =ide=ask= until the user has an editor stored (=open-ide-vm.ts=, =OpenInIdeButton.tsx=).
+    - [x] Adversarial review (separate reviewer, 2026-11-06): fixed the recording-only sessions that still ran =ps= each in a list (high), executor-placed hub sessions, the server name standing in as a host, VM and container sessions, loopback server URLs, a link waiting forever for the WebUI, the menu that could not pick VS Code while nothing was stored and a late preference load overwriting the pick, the spec's precedence and status; recorded as open choice E-3 that a page can open the user's own session in the editor unasked.
+    - [ ] Live check on the operator's Mac (VS Code or Cursor installed): a local session, a hub session whose folder is shared, a withheld one.
+    - [ ] Open choices E-1 (fleet machines withhold the workspace path, so most hub sessions cannot open their folder), E-2 (SSH destination override) and E-3 (confirmation), for the operator.
+
+*** Verification
+    - test_name: open-in-editor
+      file: electron-app/src/main/__tests__/open-in-editor.test.ts
+      description: Targets (local, hub by URL host, hub by machine, withheld, unconnected server, unsafe host and path), editor URLs, link editor, stored preference, asked once and stored, Cancel, none installed, unknown session, editor refusal, the dispatcher's wait.
+      status: passing 2026-11-06 on m1 (27 tests)
+
+    - test_name: editor links (AUL-AREQ3)
+      file: electron-app/src/main/__tests__/protocol-handler.test.ts
+      description: ide values, ask, session, the WebUI's workspace and host carried nowhere, an unknown editor refused, a task link without ide unchanged.
+      status: passing 2026-11-06 on m1 (189 tests in the file and deep-link-navigation)
+
+    - test_name: Open IDE links (AUL-AREQ3)
+      file: electron-app/tests/open-ide-link.spec.ts
+      description: The built app with a stand-in daemon and recorded editor URLs: a local session asks once, stores the choice and opens Cursor on the folder, ignoring the link's host and folder; a hub session opens Remote-SSH on the hub's host; a link without ide still opens the task page.
+      status: passing 2026-11-06 on m1; the two editor cases fail on the build before the change, as required
+
+    - test_name: OpenInIdeButton asks the app for the editor when the user has none stored
+      file: webui/app/src/components/task-details/__tests__/OpenInIdeButton.test.tsx
+      description: ide=ask without a stored preference; the editor picked in the menu is stored and named.
+      status: passing 2026-11-06 on m1
+
+** MAF-M8: The task page shows quickly when opened from a link
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :complexity: medium
+   :END:
+
+   The operator, 2026-11-06: "The app took quite some time to load the session
+   data." Measured on m1 for a hub session opened at =/tasks/<id>= (Electron,
+   through m1's daemon and its relay to the hub):
+
+   - =GET /sessions/<id>= answers in 7-39 ms at about 0.2 s; the page shell and
+     terminal appear only at 9.6-15.2 s, when =GET /sessions?perPage=200=
+     returns. The page waits for that list (=task-details-page-vm.ts=
+     =standaloneSessionGraphData=, after =GET /tasks/<id>/sessions= answers 404
+     for a session id).
+   - The list costs about 40 ms a session (50: 2.7 s, 200: 8.7 s). Sampling the
+     daemon: =reconcile_listed_sessions_with_legacy_recordings= ran
+     =ps -axo command== once per finished session (55-90 ms each on m1); the
+     request had already taken one snapshot of the live recorders. Not the
+     fleet relay: no 3 s per-hub timeout and no sequential fan-out is on this
+     path.
+
+*** Deliverables
+    - [x] Daemon: a list takes its recorder state from the request's one process-table snapshot (=handlers/sessions.rs=) on the three paths that read it per session: the live-recorder check after the recording summary, the one inside it, and the sessions that exist only as recordings, appended before paging.
+    - [x] Timed on m1 on a copy of the daemon's state (106 sessions, no connected servers, =HOME= and =TMPDIR= of their own, port 3911): installed =ah= 0.6.16, =perPage=50= 4.6-5.2 s and =perPage=200= 8.6-8.8 s; the fix (a debug build), 1.10 s and 1.14-1.18 s. Five requests each. The list no longer grows with its length.
+    - [ ] Page: show the shell and terminal from =GET /sessions/<id>= and build the session family from the list in the background (=webui-taskpage= session, asked 2026-11-06).
+    - [ ] The task page's waterfall on m1 again once its daemon runs the fix (after pin12).
+
+*** Verification
+    - test_name: listed_sessions_reconcile_from_one_recorder_snapshot
+      file: crates/ah-rest-server/src/handlers/sessions.rs
+      description: Reconciling 20 finished sessions, each with a recording, reads the process table 0 times and marks the snapshot's live recorder running.
+      status: passing 2026-11-06 on m1 (with the 35 other reconciliation tests); failing with 20 reads on each of the two per-session paths before the fix, as required
+
+    - test_name: recording_only_sessions_join_a_list_from_one_recorder_snapshot
+      file: crates/ah-rest-server/src/handlers/sessions.rs
+      description: Appending 20 sessions that exist only as recordings reads the process table 0 times and marks the snapshot's live recorder running.
+      status: passing 2026-11-06 on m1; failing with 20 reads before the fix, as required

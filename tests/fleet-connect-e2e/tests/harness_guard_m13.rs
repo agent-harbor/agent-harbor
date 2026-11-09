@@ -76,12 +76,19 @@ fn test_acceptance_harness_uses_no_mock_executor() {
 #[test]
 fn the_gate_refuses_a_walk_that_enrolls_by_hand() {
     // Enrollment has to happen because the user signed in. A walk that runs
-    // `ah enroll install` proves the transport works and says nothing about
-    // the feature, which is joining automatically.
+    // an unattended `ah login` (or the retired `ah enroll install`) proves the
+    // transport works and says nothing about the feature, which is joining
+    // automatically.
     for command in [
         "ah enroll install --server https://ah.test",
         "ah enroll",
         "ah enroll add b",
+        "ah login --server https://ah.test --bootstrap-token-file /run/token",
+        "ah login --bootstrap-token=t",
+        "ah login --server https://ah.test --api-key-file /k --unless-enrolled",
+        "ah login --enrollment b --identity-provider spiffe",
+        "ah login share --team t",
+        "ah login --server https://ah.test --fleet-url https://ah.test:4433",
     ] {
         let path = AcceptancePath {
             components: vec![real("executor")],
@@ -95,11 +102,14 @@ fn the_gate_refuses_a_walk_that_enrolls_by_hand() {
     }
 
     // But OBSERVING the enrollment is exactly what the walk should do: the
-    // check matches the verb, not the substring, so a read-only query is not
-    // mistaken for enrolling.
+    // check matches the options and the verb, not the substring, so signing in
+    // and a read-only query are not mistaken for enrolling.
     for command in [
         "ah enroll status",
-        "ah enroll status --json",
+        "ah login status",
+        "ah login status --json",
+        "ah login list",
+        "ah login --server https://ah.test --device-code --json",
         "ah session list",
     ] {
         let path = AcceptancePath {

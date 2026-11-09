@@ -1277,6 +1277,7 @@ impl SpecNewArgs {
             // This command takes no `--priority`; its session starts at normal.
             priority: None,
             description: None,
+            name: None,
         };
         crate::detach::run_detachable(work, self.run_in_this_process(config, ah_lib)).await
     }

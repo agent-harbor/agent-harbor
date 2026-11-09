@@ -64,10 +64,12 @@ manager's **draft answer** is shown on the item once it exists
   set; this document only adds a timing mode.
 - Extending a cache lifetime by provider configuration, such as asking Claude Code
   for a 1-hour cache. That is the agent's launch configuration, not inbox behavior.
-- Showing money. Provider prices are API prices, and what a subscriber pays is not
-  their sum; a separate plan will estimate the value a subscription delivers. Until
-  then the UI shows time left, never a cost, and the stake below is an internal
-  ranking weight only.
+- Showing money (operator's decision of 2026-10-13, recorded product-wide as
+  [WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)).
+  Provider prices are API prices, and what a subscriber pays is not their sum; a
+  separate plan will estimate the value a subscription delivers. Until then the
+  UI shows time left, never a cost, and the stake below is an internal ranking
+  weight only.
 
 ## Inbox Items
 
@@ -132,6 +134,7 @@ warm") and so that the cache boost can be defined as one step.
 | TOML    | `[inbox] default-priority = "normal"`                                                                                                                                  |
 | REST    | `priority` on `CreateTaskRequest`; `PATCH /api/v1/sessions/{id}` with `{ "priority": "high" }`; `priority` on every session in list and detail responses               |
 | WebUI   | A priority control on the session card menu, the task details header and the inbox item; in the inbox, keys `1`–`4` set `urgent` to `low` when no text field has focus |
+| TUI     | On the dashboard, keys `1`–`4` set the focused card's session to `urgent` through `low` ([TUI Dashboard](#tui-dashboard))                                              |
 
 The CLI flag is precedence-participating and follows the standard chain
 ([Configuration](Configuration.md)): CLI flags, then `AH_*` environment, then the
@@ -195,6 +198,34 @@ Claude Code subagents and forks, which run on their own 5-minute prefixes.
    conversation's cache to its status line: `prompt_cache.warm`, `ttl`,
    `expires_at` and `recache_tokens_if_cold`. Agent Harbor sets a status-line
    command in the settings it launches Claude Code with, and reads these fields.
+   - **The command.** The launch puts `ah agent status-line` in the process
+     settings (`--settings`), which outrank the user's, the project's and the
+     local ones. It sends the fields to the session's recorder, which records
+     each change as the session's `agent_cache_report` event. It then runs the
+     status line the user configured (the local settings' over the project's
+     over the user's) with the same input, and prints that output unchanged.
+     The user's `padding` and `refreshInterval` carry over. A managed (policy)
+     status line outranks the process settings, so where one is set, Claude
+     Code runs it and nothing is reported. Claude Code also runs no status
+     line of ours under a user-level `disableAllHooks`, a managed
+     `allowManagedHooksOnly`, or in a workspace whose trust dialog was not
+     accepted
+     (<https://code.claude.com/docs/en/statusline#status-line-not-appearing>).
+     An older Claude Code is launched unchanged. A launch with a tool allow-list
+     loads no settings file (`--setting-sources ""`), so it chains no user status
+     line, though it still reports. The user's status line runs as Claude Code
+     would run it: its output is shown only when it exits 0, and one still
+     running after 10 seconds is stopped and shows nothing. Claude Code runs a status line only in its interactive
+     interface, so a `--print` launch (a non-interactive turn, such as the REST
+     executor's) reports nothing, and the next source speaks.
+   - **Freshness.** The report's `expires_at` is the deadline, with `exact`
+     confidence, while no main-conversation request started after it. A later
+     request is one the report does not describe, so the next source speaks
+     until the agent reports again. `warm: false`, or no `expires_at` (the last
+     response reported no cache tokens), is `cold`. A `neutral` surface stays
+     `neutral`.
+   - Any status line hides most of Claude Code's footer hints, so a session
+     launched this way shows fewer of them than a plain `claude`.
 2. **Provider-reported.** An explicit Gemini cache reports its `expireTime`.
 3. **Captured traffic.** When the session's traffic passes through the capture
    ([LLM Request Capture](LLM-Request-Capture.md#implementation-status-ep14)),
@@ -290,13 +321,28 @@ How the REST server does it (`crates/ah-rest-server/src/cache_warmth.rs`):
   A captured `LlmRequest` adds a request (its timestamp is the request's start,
   where the capture measured it); an agent activity event (thought, tool call or
   result, file edit or read, plan update, turn completion, or the agent parking
-  for the user at the end of its turn) moves the activity-only anchor; a status change recomputes. A session the tracker has
+  for the user at the end of its turn) moves the activity-only anchor; a
+  `model_selected` records the model the session selected at that time; a status
+  change recomputes. A session the tracker has
   not seen is rebuilt from its history (the store's events and its recording)
   on its first event or read.
 - **Surface identification inputs.** The host is the one the capture reported
   for the session, else the host of the session's own endpoint
   (`llmProvider.baseUrl`), else its agent's provider host. The model is the
-  request's, or for activity alone the session's configured model. The auth
+  request's. For activity alone it is the model the session ran at its last
+  activity: the last `model_selected` at or before it, else the session's
+  configured model, else the first `model_selected` after it (a Claude Code
+  launch that named no model reports its model from its transcript, once its
+  first turn is under way). A `model_selected` the tracker sees after it first
+  read the session counts like any other. A selection of another model after
+  the anchor is a model switch (§ Invalidation), unless a later one returns to
+  the anchor's model before now. Models are compared without a date snapshot,
+  a routing prefix, a Bedrock region or a reasoning-effort suffix
+  (`gpt-5.2-codex/high`): a change of effort is not a switch. An ACP agent
+  acknowledges a selection when it is made, so its switch is seen while the
+  session waits. Claude Code writes no transcript record for `/model`, so a
+  native session's switch is seen only on its next turn's first answer, stamped
+  when the recorder read that record. The auth
   mode is API key when the session names its own endpoint and key, else the mode
   of the request's serving credentials account, else API key when the server
   hands the agent its provider's API-key variable. The account's mode is its
@@ -423,16 +469,27 @@ other than `waiting_on_operator` releases a wait (☐ NI-M3).
 in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inbox`:
 
 - **Candidates.** Every session the caller may list (the session list's scoping)
-  whose work has no final outcome and whose timeline says it waits. A `stopped`
+  whose work has no final outcome and whose timeline says it waits. That
+  includes a session the list shows from its recording alone, with no store
+  row (single-user mode, under the list's filter rules): the inbox lists what
+  the session list lists. It reads every recording, not the list's page window
+  of the newest ones: the inbox has no pages, and a parked session stops writing
+  to its recording. It parses only the recordings of sessions the store does
+  not hold, so the active sessions' growing recordings are not re-read on each
+  park and release. A `stopped`
   session is not final: one that stopped or went dormant on an unanswered question
   stays in the inbox, as
   [Agent-Question-Automation.md](Agent-Question-Automation.md#human-fallback-inline-card--inbox-on-stop)
   requires. No event marks a wait answered, so a fold
   over the timeline decides it: the agent parks (`session_awaiting_input`, its
   `session_awaiting_input_kind` refinement, `agent_question`, `login_required`) and
-  is released by a resume, user input, a tool call or a final status. The fold is
+  is released by a resume, a `session.activity.state` other than
+  `waiting_on_operator` or a final status, and, for a session whose recorder
+  publishes no state, by user input or a tool call too
+  ([Session-Activity-States.md](Session-Activity-States.md#where-the-state-is-computed-and-how-it-travels)). The fold is
   kept per session, hydrated from the session's history (store and recording) the
-  first time the inbox reads it and then fed the store's live events.
+  first time the inbox reads it and then fed each live event: the store's, and
+  for a recorded session the events the daemon's recording aggregator writes.
 - **Kinds.** A question or a pending-question refinement is a blocked question; a
   login request is a login request; any other park is an ended turn. A native
   agent's permission prompt reaches the server as a pending question, so it is
@@ -471,6 +528,15 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   for two items of one server with "the older first" across servers could
   loop). `position` is renumbered over the merged list, and `nextChangeAt` is
   the earliest of the servers'.
+- **Only items the daemon can open.** The daemon opens a server's session
+  through its index of the fleet's sessions (the lifecycle feed of
+  [Remote-Mode.md §3.2](Remote-Mode.md#32-adaptive-traffic-throttling-smart-subscriptions)), while
+  the server's inbox reads the server's own database. An item whose session
+  the index does not list yet would open as "not found", so it is left out
+  until the index lists it. The response does not count such items yet
+  (`degraded` names a server that could not be read, which this one was);
+  `issues/2026-11-06-the-daemon-inbox-serves-hub-items-whose-session-it-answers-404-for.org`
+  records the open question.
 - **An unreachable server.** Its items are left out and the response lists it
   in `degraded` (`{ "server": "<name>", "reason": "..." }`), so a client can
   say that the inbox is incomplete instead of showing the items as answered.
@@ -478,7 +544,11 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
 - **Acting on an item.** Opening it, answering it and changing its priority go
   to its server, as for the server's sessions on the merged session list.
   As implemented: opening works (the merged session list and the session page
-  serve fleet sessions); a priority change is not yet relayed to the server.
+  serve fleet sessions), and a priority change (`PATCH /api/v1/sessions/{id}`
+  of a fleet session) is the server's own, sent with the catalog entry's
+  credential and answered with the server's session plus its origin labels;
+  the daemon refuses an invalid body itself, and relays the server's refusal
+  or answers 503 when the server is not reachable.
 
 ## Navigation: Prev and Next beside the Bell
 
@@ -506,7 +576,7 @@ ready, so a page is never replaced while being read (the [Stability](#stability)
 rule). Keyboard: `]` for Next and `[` for Prev when no text field has focus. The TUI
 dashboard gets the same two actions.
 
-**Instant Next** (☐ [TDP-AREQ1](WebUI-Task-Details-Page.md#tdp-areq1-next-is-a-visibility-swap),
+**Instant Next** (✓ Implemented 2026-11-08: the warm pages and the route change in WebUI-Task-Details-Page M5 and M9, the navigator's answers in Inbox Prioritization M5 and M10; [TDP-AREQ1](WebUI-Task-Details-Page.md#tdp-areq1-next-is-a-visibility-swap),
 stated by the operator on 2026-11-05: "The UI should perform some pre-loading
 and off-screen rendering, so when I click the Next button, this is an immediate
 change (just something in the DOM gets hidden and another thing gets
@@ -515,17 +585,20 @@ task-details page owns the warm pages (its `WarmItemCache`);
 the inbox owns which items they are:
 
 - The navigator answers, without moving, which item **Next** and **Prev** would
-  open now (`peek()`): Next's is the selector's top item excluding the one on
+  open now (`peekNext()`, `peekPrev()`): Next's is the selector's top item excluding the one on
   screen, Prev's the previous visited item. The cache warms exactly those and
   re-warms when the answer changes; the inbox never orders the cache, and the
   cache never orders the inbox.
 - **Next** and **Prev** do not load a page. They move the navigator, and the
   page shows the entry the cache already holds for that session; the address
   bar follows with `history.pushState`, so reload and the browser's Back still
-  open the same item. When the cache holds no entry for it (the order changed
-  in the same instant, or the item is a feedback request screen), the page
-  opens it as any link would.
-- Preloading changes when an item shows, never which item: `peek()` is what
+  open the same item, with the place Prev walks back through. When the cache
+  holds no entry for it (the order changed in the same instant), the page opens
+  it as any link would. A feedback request screen would open the same way; no
+  such screen exists yet, and async feedback requests are not collected into
+  the inbox yet ([How the server serves it](#how-the-server-serves-it)), so
+  every item today is a task page.
+- Preloading changes when an item shows, never which item: `peekNext()` is what
   Next would open under [Order](#order) and [Stability](#stability) (priority,
   boosts, the top of the recomputed order excluding the item on screen, so an
   item already visited is offered again when it is on top). The operator
@@ -630,8 +703,40 @@ confidence and drafter, and a **Send draft** button. The explanation line gains
 - **Dashboard.** A sort option "Inbox order" that applies the selector to the task
   list.
 
-The TUI dashboard and the activity TUI get the same order and indicators in a
-follow-up milestone; they call the same `ah_llm_cost::warmth`.
+## TUI Dashboard
+
+The TUI dashboard renders the server's order from `GET /api/v1/inbox`, as the
+WebUI does, and computes none of its own. It reads the inbox of the server it
+shows: the remote server in remote mode, otherwise the local daemon, which
+merges its fleet's inboxes into its own
+([A fleet's inbox through the local daemon](#a-fleets-inbox-through-the-local-daemon)).
+
+- **Order.** The cards of waiting sessions lead, in the server's order. The other
+  cards follow in the dashboard's own order. Only the order shown changes: the
+  focused card stays focused wherever it moves, so a card is never replaced while
+  it is read ([Stability](#stability)).
+- **Cards.** A waiting session's card shows its priority chip (except `normal`)
+  and its warmth indicator ("warm 12m", "likely warm", "expiring", "cold", or
+  nothing for `neutral` and `unknown`) on its status row. Its explanation line
+  is the card's first line, with the countdown kept live from the response's
+  `generatedAt`. Chips and countdowns use the WebUI's wording. A card has no
+  chips while its session is not in the inbox.
+- **Keys**, when no text field has focus: `]` focuses the shown card of the top
+  item excluding the focused card (Next), and `[` walks back through the cards
+  Next left (Prev). Next uses the order last read: the dashboard reads it again
+  whenever it can have changed (below), so that order is the recomputed one. On a focused card, `1`–`4` set its session's priority, `urgent`
+  to `low`, with `PATCH /api/v1/sessions/{id}`. The order changes when the
+  server's does.
+- **When it reads.** On start, at the response's `nextChangeAt` (at least a second
+  after the read, as a merged `nextChangeAt` can already be past), after a priority
+  change, including one made while a read was under way, and when a card's state changes (a session may have entered or left the
+  inbox), rather than by polling. After a failed read it tries again within 30
+  seconds, keeping the last order it had.
+- Items relayed from a connected server (`item.server`) are sessions this
+  dashboard has no card for. They take no part in its order yet.
+
+The activity TUI's inbox controls are specified in
+[Agent-Activity-TUI-PRD.md → Inbox and Progress in the Status Line](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line).
 
 ## Cost-Aware Auto-Answer Timing
 

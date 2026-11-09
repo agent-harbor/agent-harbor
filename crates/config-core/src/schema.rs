@@ -34,6 +34,13 @@ pub struct SchemaRoot {
     /// Configuration". Consumed by `ah-org-context` via `OrgContext::from_config`.
     pub org: Option<ah_config_types::org::OrgConfig>,
 
+    /// Hierarchical spend policy (`[spend]`, `[spend.departments.<dept>]`).
+    /// See `specs/Spend-Circuit-Breakers.md` §"Declarative Budget Configuration".
+    /// Unknown keys inside it fail the layer, never producing an uncapped policy.
+    #[serde(default)]
+    #[schemars(with = "ah_config_types::spend::SpendPolicyConfig")]
+    pub spend: Option<ah_config_types::spend::SpendPolicyConfig>,
+
     /// Research/ask-expert configuration section.
     /// Configures defaults for the `ah agent ask-expert` command.
     pub research: Option<ah_config_types::research::ResearchConfig>,
@@ -115,6 +122,11 @@ pub struct SchemaRoot {
     /// created without one. See `specs/Inbox-Prioritization.md` §Configuration.
     #[serde(default)]
     pub inbox: Option<ah_config_types::inbox::InboxConfig>,
+
+    /// Agent upgrades (`[upgrades]`): `agent-policy`, `wait-for-background`
+    /// and per-agent `policy`. See `specs/Live-Upgrades.md` § Policy.
+    #[serde(default)]
+    pub upgrades: Option<ah_config_types::upgrades::UpgradesConfig>,
 
     /// Chat and session history: where its master key may be kept
     /// (`[history] key-storage`). See

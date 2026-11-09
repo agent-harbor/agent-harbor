@@ -60,9 +60,12 @@
 //! not — is kept for it ([`termination_signal_received_while_forwarding`]):
 //! a launcher that reports how its session ended needs to know that it was
 //! told to stop, and the command's status alone does not say so (an agent
-//! that traps `SIGTERM` exits with a code of its own).
+//! that traps `SIGTERM` exits with a code of its own). So is the set of every
+//! one it received ([`termination_signals_received_while_forwarding`]): a
+//! later stop can matter more than the first, as a session stop's `SIGTERM`
+//! after a Ctrl-C the command survived.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
 use nix::libc;
 use std::os::unix::process::ExitStatusExt as _;
@@ -77,6 +80,12 @@ static PENDING: AtomicI32 = AtomicI32::new(0);
 /// The first forwarded signal the launcher received since the latest
 /// [`Forwarding::install`]; `0` for none. Kept after the guard is dropped.
 static RECEIVED: AtomicI32 = AtomicI32::new(0);
+/// Every forwarded signal the launcher received since the latest
+/// [`Forwarding::install`], as the bit `1 << signal` (each of [`FORWARDED`]
+/// is below 32); `0` for none. Kept after the guard is dropped. 32 bits, not
+/// 64: an `AtomicU32` is lock-free, and so async-signal-safe, on every
+/// target this runs on.
+static RECEIVED_ALL: AtomicU32 = AtomicU32::new(0);
 /// The launcher that installed the handlers.
 static LAUNCHER: AtomicI32 = AtomicI32::new(0);
 /// Whether that launcher leads its session (`getsid(0) == getpid()`), decided
@@ -98,6 +107,7 @@ extern "C" fn forward(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut l
             return;
         }
         let _ = RECEIVED.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
+        RECEIVED_ALL.fetch_or(signal_bit(signal), Ordering::SeqCst);
         let target = TARGET.load(Ordering::SeqCst);
         if target <= 0 {
             // Still launching: hand it to the command as soon as it exists.
@@ -171,6 +181,24 @@ pub fn termination_signal_received_while_forwarding() -> Option<libc::c_int> {
     }
 }
 
+/// Every `SIGHUP`, `SIGINT` and `SIGTERM` this process received while its
+/// latest [`Forwarding`] was installed, in the order of [`FORWARDED`], each
+/// once however often it arrived; empty when none arrived. Kept like
+/// [`termination_signal_received_while_forwarding`], which names the first.
+pub fn termination_signals_received_while_forwarding() -> Vec<libc::c_int> {
+    let received = RECEIVED_ALL.load(Ordering::SeqCst);
+    FORWARDED
+        .into_iter()
+        .filter(|&signal| received & signal_bit(signal) != 0)
+        .collect()
+}
+
+/// The bit of [`RECEIVED_ALL`] that stands for `signal`, one of
+/// [`FORWARDED`]. Async-signal-safe.
+const fn signal_bit(signal: libc::c_int) -> u32 {
+    1 << (signal as u32 & 31)
+}
+
 /// Re-sends [`FORWARDED`] signals to the command while alive; restores the
 /// previous dispositions when dropped.
 pub struct Forwarding {
@@ -185,6 +213,7 @@ impl Forwarding {
         TARGET.store(0, Ordering::SeqCst);
         PENDING.store(0, Ordering::SeqCst);
         RECEIVED.store(0, Ordering::SeqCst);
+        RECEIVED_ALL.store(0, Ordering::SeqCst);
         LAUNCHER.store(std::process::id() as i32, Ordering::SeqCst);
         // SAFETY: plain syscalls with no arguments that can fail here.
         SESSION_LEADER.store(
@@ -485,7 +514,8 @@ mod tests {
     /// The first signal the launcher receives while forwarding is kept for it
     /// — one the command received itself (and so was not passed on) as much
     /// as one that was passed on — after the forwarding is removed, and
-    /// forgotten when the next forwarding is installed. A launcher that
+    /// forgotten when the next forwarding is installed; so is the set of
+    /// every signal it received. A launcher that
     /// settles its session's row reads `stopped` from it, because the
     /// command's own status does not say it was told to stop.
     ///
@@ -525,6 +555,11 @@ mod tests {
             Some(libc::SIGINT),
             "the first one is kept"
         );
+        assert_eq!(
+            termination_signals_received_while_forwarding(),
+            vec![libc::SIGINT, libc::SIGTERM],
+            "and every one received"
+        );
 
         drop(forwarding);
         assert_eq!(
@@ -536,6 +571,10 @@ mod tests {
         assert_eq!(
             termination_signal_received_while_forwarding(),
             None,
+            "a new forwarding starts with nothing received"
+        );
+        assert!(
+            termination_signals_received_while_forwarding().is_empty(),
             "a new forwarding starts with nothing received"
         );
         drop(next);

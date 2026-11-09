@@ -673,7 +673,7 @@ pub fn decide_unix_session_account(
                     "`agent-session-user` names '{name}', but this executor daemon runs as a \
                      user's own account and cannot switch to another one. Unset the key to run \
                      sessions as the daemon's user, or run the daemon as the enrollment service \
-                     (`ah enroll daemon enable`)."
+                     (`ah login service enable`)."
                 ),
             });
         }
@@ -749,7 +749,7 @@ pub(crate) fn daemon_service_account() -> ah_core::session_identity::ServiceAcco
 }
 
 /// The account the enrollment daemon's service units run it as unless an
-/// operator names another (the images' units, `ah enroll install`'s bridge and
+/// operator names another (the images' units, the unattended `ah login`'s bridge and
 /// the NixOS module's default `user`).
 pub const ENROLLMENT_SERVICE_ACCOUNT: &str = "ah-enroll";
 

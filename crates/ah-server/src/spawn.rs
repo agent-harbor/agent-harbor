@@ -334,6 +334,9 @@ fn stderr_for_log_file(args: &[OsString]) -> Result<std::process::Stdio> {
     let Some(log_file) = daemon_log_file_from_args(args) else {
         return Ok(std::process::Stdio::null());
     };
+    // Before the file is created: a test's daemon never shares the user's
+    // own daemon log (`crate::primary_state_guard`).
+    crate::primary_state_guard::check_log_file_under_test(&log_file).map_err(anyhow::Error::msg)?;
     if let Some(parent) = log_file.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating daemon log parent {}", parent.display()))?;
@@ -373,23 +376,12 @@ where
         .collect()
 }
 
+/// The daemon is outside every session: it inherits none of the variables a
+/// session sets for its agent's processes (the one list,
+/// [`ah_core::session_shim_environment`], which says why for each).
 #[cfg(any(unix, windows))]
 fn is_recorder_scoped_env_key(key: &OsStr) -> bool {
-    let key = key.to_string_lossy();
-    key.starts_with("AH_CMDTRACE_")
-        || matches!(
-            key.as_ref(),
-            "AH_RECORDER_IPC_SOCKET"
-                // The daemon is outside every session: the sessions it
-                // launches advertise their own spawn route.
-                | "AH_DAEMON_SPAWN_SOCKET"
-                | "AH_DAEMON_SPAWN_OWNER_PID"
-                | "AH_DAEMON_SPAWN_PID_FILE"
-                | "LD_PRELOAD"
-                | "DYLD_INSERT_LIBRARIES"
-                | "STACKABLE_HOOKS_LOG"
-                | "STACKABLE_HOOKS_FORK_PROBE_DIR"
-        )
+    ah_core::session_shim_environment::is_session_shim_variable(key)
 }
 
 #[cfg(test)]

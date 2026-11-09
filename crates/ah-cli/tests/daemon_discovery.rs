@@ -163,6 +163,7 @@ fn make_daemon_closure(
                     fleet: None,
                     acp_sock: None,
                     task_manager_sock: None,
+                    database: None,
                     build: None,
                     commit: None,
                     log_file: None,
@@ -172,12 +173,33 @@ fn make_daemon_closure(
 
             while let Ok(stream) = listener.accept().await {
                 log.record("control connection accepted");
-                drop(stream);
+                hold_until_client_closes(stream);
             }
             log.record("control accept loop ended");
             Ok(())
         })
     }
+}
+
+/// Keep an accepted control connection open until the client closes it, the
+/// way the real daemon serves a connection.
+///
+/// Dropping the stream on accept is NOT protocol-faithful, and it made the
+/// warm-path tests flaky on macOS: `ah_ipc::connect_trusted` reads the
+/// listener's kernel credentials right after `connect()` returns, and Darwin
+/// answers `LOCAL_PEERPID` with `ENOTCONN` once the server end is closed
+/// (`LOCAL_PEERCRED` still succeeds). Whenever this peer's drop won the race,
+/// the client saw "the connection carries no kernel peer credentials" and
+/// refused a listener that was in fact trustworthy. Linux keeps `SO_PEERCRED`
+/// after the peer closes, which is why the race only showed on macOS. The
+/// `LOCAL_PEERPID` handling is in XNU's `uipc_ctloutput`:
+/// https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/uipc_usrreq.c
+fn hold_until_client_closes(mut stream: ah_ipc::BoxedIpcStream) {
+    tokio::spawn(async move {
+        let mut sink = tokio::io::sink();
+        // EOF (the client dropped its end) or an error both end the hold.
+        let _ = tokio::io::copy(&mut stream, &mut sink).await;
+    });
 }
 
 /// Whether a control-socket endpoint is currently bound by *someone*.
@@ -356,6 +378,7 @@ async fn stale_pid_replaces_file_and_spawns() {
         fleet: None,
         acp_sock: None,
         task_manager_sock: None,
+        database: None,
         build: None,
         commit: None,
         log_file: None,
@@ -426,6 +449,7 @@ async fn stale_socket_respawns_with_fresh_state() {
         fleet: None,
         acp_sock: None,
         task_manager_sock: None,
+        database: None,
         build: None,
         commit: None,
         log_file: None,
@@ -498,6 +522,7 @@ async fn live_pid_missing_socket_triggers_respawn() {
         fleet: None,
         acp_sock: None,
         task_manager_sock: None,
+        database: None,
         build: None,
         commit: None,
         log_file: None,
@@ -525,7 +550,7 @@ async fn live_pid_missing_socket_triggers_respawn() {
                 log.record("replacement control endpoint bound");
                 tokio::spawn(async move {
                     while let Ok(stream) = listener.accept().await {
-                        drop(stream);
+                        hold_until_client_closes(stream);
                     }
                 });
                 write_pid_file_atomic(
@@ -539,6 +564,7 @@ async fn live_pid_missing_socket_triggers_respawn() {
                         fleet: None,
                         acp_sock: None,
                         task_manager_sock: None,
+                        database: None,
                         build: None,
                         commit: None,
                         log_file: None,

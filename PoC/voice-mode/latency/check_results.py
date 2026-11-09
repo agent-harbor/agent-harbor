@@ -38,9 +38,17 @@ reason recorded in the export. And:
   leading silence; every run's talker reported how much it trimmed
   (x.talker.timing `leading_silence_trimmed`);
 - the baseline itself passes the checks above (complete, idle);
-- per case, the leading silence of the first audible reply (the breakdown's
-  "received → audible in playback") is shorter than the baseline's, and
-  over the cases its median is at least MIN_SILENCE_GAIN shorter;
+- the leading silence of the first audible reply (the breakdown's
+  "received → audible in playback") is shorter than the baseline's by the
+  host mode's rule (judge_shorter): in m4 mode in every case; in m1-mini
+  mode (the operator's answer to Q4, decided 2026-11-08 by Zahary Karadjov)
+  its median over the cases is shorter and it is shorter in a strict
+  majority of the cases, and each case that is not shorter is printed as an
+  OUTLIER line beside the result, with its baseline and current medians;
+  in both modes its median over the cases is at least MIN_SILENCE_GAIN
+  shorter;
+- the markdown gives the reason the export records for the cases it leaves
+  out;
 - the README (and --talker-readme) link the new export.
 It prints, per case, the leading silence, the talker's response.created →
 first audible audio and the end of speech → first audible reply, before
@@ -51,7 +59,15 @@ Karadjov: these benches run on m1-mini under its everyday load) the
 threshold must be guard.EverydayThreshold's instead: every run still records
 the conductor host's load and memory pressure before and after (on m1-mini)
 and its feed lag, but no limit applies to them; only a run that failed
-outright, or failed a talker-side condition, may not count. The export must
+outright, or failed a talker-side condition, may not count. Since Q2
+(decided 2026-11-07 by Zahary Karadjov) gpu-server-002's load is recorded
+per run without a limit as well, and the markdown has a "Load per run"
+table with both hosts' load for every accepted run; an export taken under
+the superseded 2026-11-04 rule (guard.SUPERSEDED_THRESHOLDS, the talker
+host's limit kept) is accepted as recorded, its accepted runs re-checked
+against the current rule, and a NOTE line counts the attempts that rule set
+aside only for the talker host's load (the plan's item (f), Q6: the operator
+accepted them as run again, decided 2026-11-08 by Zahary Karadjov). The export must
 say it is m1-mini's, the markdown must carry guard.EVERYDAY_LABEL (everyday-use
 figures, not comparable in absolute terms with the m4 VMP-M2 baseline), and
 a --baseline must itself be an m1-mini export. Without the option (m4, the
@@ -94,6 +110,13 @@ EXCLUDABLE = {
 SILENCE_STEP = "received → audible in playback"
 FIRST_AUDIBLE_STEP = "response.created → first audible audio received"
 MIN_SILENCE_GAIN = 0.1  # seconds: the median leading silence over the cases must drop by at least this much
+# How "shorter than the baseline" is judged over the cases, per host mode
+# (judge_shorter). m4: in every case, as VMP-M3 was planned. m1-mini: the
+# median over the cases is shorter and a strict majority of the cases is
+# shorter (the operator's answer to Q4, decided 2026-11-08 by Zahary
+# Karadjov: on m1-mini the measure includes the loaded desktop's playback
+# path, so one case may come out longer while the talker's trim held).
+SHORTER_RULES = {"m4": "every case", "m1-mini": "median and majority"}
 
 
 def required_groups(excluded: set[str] | None = None) -> list[tuple[str, str, str]]:
@@ -131,8 +154,11 @@ def check_runs(doc: dict, repeat: int, excluded: set[str] | None = None, host_mo
     problems = []
     if doc.get("schema") != bench.RESULTS_SCHEMA:
         problems.append(f"schema {doc.get('schema')!r}, expected {bench.RESULTS_SCHEMA!r}")
+    # The runs are re-checked against the mode's current threshold. An m1-mini
+    # export may record the superseded 2026-11-04 rule instead (guard.SUPERSEDED_THRESHOLDS:
+    # gpu-server-002's limit kept), which is stricter, so its accepted runs are accepted now too.
     threshold = guard.threshold_for(host_mode)
-    if doc.get("threshold") != threshold.as_dict():
+    if not guard.recorded_threshold(doc.get("threshold"), host_mode)[0]:
         problems.append(f"threshold {doc.get('threshold')} is not guard.{type(threshold).__name__}() "
                         f"{threshold.as_dict()} (--host-mode {host_mode})")
     if doc.get("host_mode", "m4") != host_mode:
@@ -227,14 +253,33 @@ def check_markdown(doc: dict, md: Path, readme: Path, excluded: set[str] | None 
     if not md.exists():
         return [f"{md}: missing"]
     text = md.read_text()
-    if host_mode == "m1-mini" and guard.EVERYDAY_LABEL not in " ".join(text.split()):
+    flat = " ".join(text.split())  # prettier may rewrap prose
+    if host_mode == "m1-mini" and guard.EVERYDAY_LABEL not in flat:
         problems.append(f"{md.name}: does not say these are everyday-use figures (guard.EVERYDAY_LABEL)")
+    # The markdown must give the reason the export records for the cases it
+    # leaves out (a bench.export defect once printed a rejection reason there).
+    why = " ".join(((doc.get("excluded") or {}).get("why") or "").split())
+    if excluded and why and f"Why: {why}" not in flat:
+        problems.append(f"{md.name}: does not give the recorded reason for the cases left out ({why!r})")
     for needle in ("## Measurement validity", "conductor load before", "talker host load before",
                    "## End of speech → first audible reply, per stage"):
         if needle not in text:
             problems.append(f"{md.name}: no {needle!r}")
     # Table cells are matched with any padding: prettier aligns the columns.
     first_cells = {ln.split("|")[1].strip() for ln in text.splitlines() if ln.startswith("|") and ln.count("|") > 2}
+    if host_mode == "m1-mini" and doc.get("threshold") == guard.EverydayThreshold().as_dict():
+        # Q2 (decided 2026-11-07 by Zahary Karadjov): gpu-server-002's 1-minute load is recorded
+        # per run beside m1-mini's (bench.export's "Load per run"). An export taken under the
+        # superseded rule was written before that table existed; its JSON has the same values.
+        if bench.PER_RUN_LOAD_HEADING not in text:
+            problems.append(f"{md.name}: no {bench.PER_RUN_LOAD_HEADING!r} (gpu-server-002's load per run "
+                            "beside m1-mini's)")
+        else:
+            section = text.split(bench.PER_RUN_LOAD_HEADING, 1)[1].split("\n## ", 1)[0]
+            cells = {ln.split("|")[1].strip() for ln in section.splitlines() if ln.startswith("|") and ln.count("|") > 2}
+            for r in doc.get("runs") or []:
+                if r.get("name") not in cells:
+                    problems.append(f"{md.name}: no per-run load row for {r.get('name')}")
     for key in (doc.get("breakdown") or {}):
         if key not in first_cells:
             problems.append(f"{md.name}: no breakdown row for {key}")
@@ -276,6 +321,24 @@ def exclusions(doc: dict, allow: bool) -> tuple[set[str], list[str]]:
     return cases, problems
 
 
+def rule_notes(doc: dict, host_mode: str) -> list[str]:
+    """What the export's rule means under the current one (printed, not
+    problems): the superseded rule it was taken under, and how many of its
+    rejected attempts were set aside only for the talker host's load, which
+    the current m1-mini rule would have counted (the plan's item (f), Q6:
+    the operator accepted that they were run again, decided 2026-11-08 by
+    Zahary Karadjov; the count stays as the evidence of what the earlier
+    rule set aside)."""
+    ok, note = guard.recorded_threshold(doc.get("threshold"), host_mode)
+    if not ok or note is None:
+        return []
+    rejected = doc.get("rejected") or []
+    load_only = [r for r in rejected if guard.only_talker_host_load((r.get("bench") or r).get("rejected"))]
+    return [note, f"{len(load_only)} of its {len(rejected)} rejected attempts were set aside only for the talker "
+                  "host's load, which the current rule records without a limit; they were run again, which the "
+                  "operator accepted (the plan's item (f), Q6, decided 2026-11-08 by Zahary Karadjov)"]
+
+
 def check(path: Path, repeat: int, readme: Path, comparison: bool = False, host_mode: str = "m4") -> list[str]:
     doc, problems = load(path)
     if doc is None:
@@ -303,10 +366,46 @@ def check_deploys(doc: dict) -> list[str]:
     return problems
 
 
-def comparison(new: dict, old: dict) -> tuple[list[dict], list[str]]:
+def judge_shorter(pairs: list[tuple[str, float, float]], host_mode: str = "m4") -> dict:
+    """Whether a measure is shorter than the baseline's over the cases, by
+    the host mode's rule (SHORTER_RULES). `pairs` is (case, new, old) for
+    every case that has the measure in both exports.
+
+    - m4: shorter in every case; each case that is not is a problem.
+    - m1-mini (the operator's answer to Q4, decided 2026-11-08 by Zahary
+      Karadjov): the median over the cases is shorter, and the cases that
+      are shorter are a strict majority (more than half). A case that is not
+      shorter is an outlier: reported beside the result, not dropped, and
+      not a problem by itself.
+    In both a case is shorter only when new < old; equal is not shorter.
+
+    Returns {"rule", "passed", "cases", "shorter", "median": (old, new) or
+    None, "outliers": [(case, new, old)], "problems": [str]}."""
+    if host_mode not in SHORTER_RULES:
+        raise ValueError(f"unknown host mode {host_mode!r} (one of {', '.join(SHORTER_RULES)})")
+    outliers = [(case, new, old) for case, new, old in pairs if not new < old]
+    n, shorter = len(pairs), len(pairs) - len(outliers)
+    median = (statistics.median(o for _, _, o in pairs), statistics.median(x for _, x, _ in pairs)) if pairs else None
+    problems = []
+    if host_mode == "m4":
+        problems = [f"{case}: leading silence {new:.2f} s is not shorter than the baseline's {old:.2f} s"
+                    for case, new, old in outliers]
+    elif pairs:
+        if not median[1] < median[0]:
+            problems.append(f"median leading silence over the cases {median[0]:.2f} → {median[1]:.2f} s is not "
+                            "shorter (m1-mini: the median and a majority of the cases must be shorter)")
+        if not 2 * shorter > n:
+            problems.append(f"leading silence shorter in {shorter} of {n} cases, not a strict majority (m1-mini: "
+                            "the median and a majority of the cases must be shorter)")
+    return {"rule": SHORTER_RULES[host_mode], "passed": bool(pairs) and not problems, "cases": n,
+            "shorter": shorter, "median": median, "outliers": outliers, "problems": problems}
+
+
+def comparison(new: dict, old: dict, host_mode: str = "m4") -> tuple[list[dict], list[str], dict]:
     """Per case in both exports: leading silence, first audible audio and end
-    → audible, old and new. Returns the rows and the problems (a case whose
-    leading silence did not get shorter, or too small a median gain)."""
+    → audible, old and new. Returns the rows, the problems (the leading
+    silence not shorter by the host mode's rule, judge_shorter, or too small
+    a median gain) and the leading silence's judge_shorter verdict."""
     rows, problems = [], []
     nb, ob = new.get("breakdown") or {}, old.get("breakdown") or {}
     for key in sorted(set(nb) & set(ob)):
@@ -316,17 +415,33 @@ def comparison(new: dict, old: dict) -> tuple[list[dict], list[str]]:
             row[field] = ((n.get("steps") or {}).get(label), (o.get("steps") or {}).get(label))
         row["end_to_audible"] = (n.get("end_to_audible_median"), o.get("end_to_audible_median"))
         rows.append(row)
-        new_s, old_s = row["silence"]
-        if isinstance(new_s, (int, float)) and isinstance(old_s, (int, float)) and new_s >= old_s:
-            problems.append(f"{key}: leading silence {new_s:.2f} s is not shorter than the baseline's {old_s:.2f} s")
-    both = [r["silence"] for r in rows if all(isinstance(x, (int, float)) for x in r["silence"])]
+    both = [(r["case"], *r["silence"]) for r in rows if all(isinstance(x, (int, float)) for x in r["silence"])]
+    verdict = judge_shorter(both, host_mode)
+    problems += verdict["problems"]
     if not both:
         problems.append("no case has a leading silence in both exports")
     else:
-        gain = statistics.median(o for _, o in both) - statistics.median(n for n, _ in both)
+        gain = verdict["median"][0] - verdict["median"][1]
         if gain < MIN_SILENCE_GAIN:
             problems.append(f"median leading silence dropped by {gain:.2f} s, less than {MIN_SILENCE_GAIN} s")
-    return rows, problems
+    return rows, problems, verdict
+
+
+def outlier_lines(rows: list[dict], verdict: dict) -> list[str]:
+    """One line per case whose leading silence is not shorter, in m1-mini
+    mode (Q4: reported beside the result, not dropped): the case, its
+    baseline and current medians, and its end → audible for context."""
+    if verdict["rule"] != SHORTER_RULES["m1-mini"]:
+        return []
+    by_case = {r["case"]: r for r in rows}
+    out = []
+    for case, new, old in verdict["outliers"]:
+        e_new, e_old = by_case[case]["end_to_audible"]
+        end = (f"{e_old:.2f} → {e_new:.2f} s ({e_new - e_old:+.2f})"
+               if all(isinstance(x, (int, float)) for x in (e_new, e_old)) else "not in both")
+        out.append(f"OUTLIER (m1-mini, Q4): {case}: leading silence {old:.2f} → {new:.2f} s ({new - old:+.2f}), "
+                   f"not shorter than the baseline's; end → audible {end}")
+    return out
 
 
 def print_comparison(rows: list[dict]) -> None:
@@ -355,7 +470,7 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     problems = check(args.results, args.repeat, args.readme, comparison=args.baseline is not None,
                      host_mode=args.host_mode)
-    rows = []
+    rows, verdict = [], None
     if args.baseline is not None:
         old_problems = check(args.baseline, args.repeat, args.readme, host_mode=args.host_mode)
         problems += [f"baseline: {p}" for p in old_problems]
@@ -363,12 +478,18 @@ def main(argv=None) -> int:
         old, _ = load(args.baseline)
         if new is not None and old is not None:
             problems += check_deploys(new)
-            rows, more = comparison(new, old)
+            rows, more, verdict = comparison(new, old, args.host_mode)
             problems += more
         if not args.talker_readme.exists() or args.results.with_suffix(".md").name not in args.talker_readme.read_text():
             problems.append(f"{args.talker_readme.name}: does not link {args.results.with_suffix('.md').name}")
     if rows:
         print_comparison(rows)
+        for line in outlier_lines(rows, verdict):
+            print(line)
+    for path in [args.results] + ([args.baseline] if args.baseline is not None else []):
+        doc, _ = load(path)
+        for note in rule_notes(doc or {}, args.host_mode):
+            print(f"NOTE {path.name}: {note}")
     for p in problems:
         print(f"FAIL {p}")
     if problems:
@@ -382,8 +503,13 @@ def main(argv=None) -> int:
           f"{f', {len(excluded)} left out: ' + (doc['excluded'].get('why') or '') if excluded else ''}), "
           f"{len(doc.get('rejected') or [])} rejected attempts recorded, breakdown for "
           f"{len(doc['breakdown'])} cases, {args.results.with_suffix('.md').name} and {args.readme.name} complete")
-    if rows:
+    if rows and verdict["rule"] == SHORTER_RULES["m4"]:
         print(f"compared with {args.baseline.name}: {len(rows)} cases, leading silence shorter in every one")
+    elif rows:
+        (m_old, m_new), k = verdict["median"], len(verdict["outliers"])
+        print(f"compared with {args.baseline.name}: {len(rows)} cases, median leading silence {m_old:.2f} → "
+              f"{m_new:.2f} s, shorter in {verdict['shorter']} of {verdict['cases']} (m1-mini: median and majority, "
+              f"Q4){f'; {k} outlier(s) listed above' if k else ''}")
     return 0
 
 

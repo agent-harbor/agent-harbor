@@ -355,6 +355,7 @@ The **SessionViewer UI** is the unified interface displayed by `ah agent record`
 During live recording mode, the terminal content is displayed without a frame to provide an immersive, full-screen experience.
 
 - **Nothing beside the agent's terminal:** The agent's terminal gets the viewer's whole width: the recorder sizes the agent's PTY to every column of the viewer and every row but the status bar's, at the start and on every resize. The viewer draws no column of snapshot indicators or line numbers beside it; a moment is reached by navigating to it (§6.0.1), not by a marker drawn next to its line. (Earlier versions reserved a `▶` gutter column for snapshot indicators, selected with `--gutter`; that design is retired, and `--gutter` and `--line-numbers` are accepted and ignored, §3.)
+- **Every resize repaints the whole screen:** Each resize event the viewer receives from its terminal clears the screen and draws the next frame in full, whatever the size is now, even when it equals the size the last frame was drawn at. Between resizes the viewer draws only the cells that changed since its last frame, which is correct only while the terminal still shows that frame, and a multiplexer may change what a pane shows when it resizes it, even when the pane ends at the size it started from. tmux 3.6 does not reflow either screen when a pane's height changes: when the pane gets shorter it deletes the rows below the cursor first, then moves rows off the top (into the history on the primary screen; for good on the alternate screen); when it grows back it pulls the history's rows back and adds blank rows at the bottom. A pane that goes from one height to another and back before the viewer handles the first change (a client attaching at another size, or a viewer loop that is stalled meanwhile) therefore reports the size the viewer already has, over a screen that has lost rows. Drawing only the changed cells over it leaves blank rows, rows moved up, and the stray letters of later frames drawn into them. One full redraw per resize event is the cost; frames between resizes stay diffs. The same applies to the headless recorder's overlay viewer and to the viewer `ah session` opens on a running session.
 
 ### 6.0.1 Navigating to a Moment
 
@@ -1008,7 +1009,10 @@ TerminalState processes events in chronological order through the unified pipeli
 <https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h2-The-Alternate-Screen-Buffer>)
 are stripped from the data, as tmux does with `alternate-screen off`, so a
 full-screen agent's output stays on that screen and its frames reach the
-viewer's scrollback. A switch is not ignored, though:
+viewer's scrollback. A switch is recognised wherever the PTY reads cut it:
+when a read ends partway through one (`ESC [ ? 104` with the rest in the
+next read), those bytes are held back until the next read completes the
+switch or shows it is something else. A switch is not ignored, though:
 
 - On a switch to the alternate screen, TerminalState saves the main screen
   (its visible contents and cursor position). A second switch before a
@@ -1026,6 +1030,34 @@ signed in." and "Signing in..." (and its sign-in menu when signing in takes a
 while, as through the remote LLM proxy) on the alternate screen until its
 login is loaded. When the leave was ignored, that interstitial stayed above
 agy's signed-in session in the viewer (Host-Home Launch Composition HL19).
+
+**Where the parser follows xterm.** The agents draw for the terminal they
+run in, and the cell-diff renderers (Claude Code's fullscreen renderer
+writes only the cells that changed since its last frame) leave any cell the
+model places differently on the viewer's screen until that cell changes.
+Where the recorder's vt100 parser behaves differently from xterm and tmux,
+TerminalState corrects it:
+
+- **A vertical move ends a pending wrap.** After a character in the last
+  column, the cursor waits there for the next one. A cursor up or down
+  (`CSI Ps A`, `CSI Ps B`) ends the wait and leaves the cursor in the last
+  column of the row it moved to, so the next character is printed there and
+  not wrapped onto the row below
+  (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html>, `CUU`, `CUD`).
+- **A character with VS16 is two columns wide.** VARIATION SELECTOR-16
+  (U+FE0F) asks for an emoji presentation, and a character with it takes the
+  width the viewer lays out the line with (`unicode-width`): two columns for
+  an emoji base such as `⚠️`, `✔️` or `©️`, one for a character with no emoji
+  presentation. tmux and Claude Code also count the emoji bases two columns
+  wide. TerminalState gives the character its second column by printing a
+  blank there, with the character's attributes and over whatever the cell
+  held, and the viewer draws the character with its selector over both.
+  When the program later writes over that second column, the viewer blanks
+  the character, as tmux does with any wide character whose second column
+  is written over. A character in the last column has no second column: it
+  stays one column wide, drawn without its selector, and, as in tmux, the
+  cursor stays on it instead of waiting to wrap, so the next character is
+  printed over it.
 
 **Alternate screen in the headless mirror.** With `--no-viewer` the
 recorder mirrors the agent's output to its own terminal (normally a tmux

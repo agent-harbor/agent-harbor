@@ -152,6 +152,55 @@ describe('InboxNavigator', () => {
     expect(navigator.next()?.session.id).toBe('b');
   });
 
+  it('inbox navigator peek reports what Next and Prev would open', () => {
+    // Inbox Prioritization M10 (specs/Inbox-Prioritization.md § Navigation,
+    // Instant Next): the task-details page warms exactly the items peek()
+    // names, so peek must be what Next and Prev then open, must leave the
+    // item on screen out, must follow a change of order, and must not move.
+    const navigator = new InboxNavigator(now);
+    navigator.update(response([item('a', 1), item('b', 2), item('c', 3)]));
+    navigator.show('a');
+    const place = JSON.stringify(navigator.place());
+
+    // Peeking, however often, moves nothing.
+    for (let i = 0; i < 3; i++) {
+      expect(navigator.peekNext()?.session.id).toBe('b');
+      expect(navigator.peekPrev()).toBeNull();
+    }
+    expect(navigator.current()?.session.id).toBe('a');
+    expect(JSON.stringify(navigator.place())).toBe(place);
+
+    // What Next opens is what peekNext named, never the item on screen.
+    const nextPeek = navigator.peekNext();
+    expect(navigator.next()).toEqual(nextPeek);
+    expect(navigator.current()?.session.id).toBe('b');
+    expect(navigator.peekNext()?.session.id).toBe('a');
+
+    // What Prev opens is what peekPrev named.
+    expect(navigator.peekPrev()?.session.id).toBe('a');
+    const prevPeek = navigator.peekPrev();
+    expect(navigator.prev()).toEqual(prevPeek);
+
+    // A new order changes the answer: c raised to the top is what Next would
+    // open now, and the item on screen still stays out. The order is the
+    // items' positions, not the order the response lists them in.
+    navigator.update(response([item('b', 3), item('a', 2), item('c', 1)]));
+    expect(navigator.current()?.session.id).toBe('a');
+    expect(navigator.peekNext()?.session.id).toBe('c');
+
+    // With a deeper history, peekPrev names the item visited last, each time.
+    navigator.next(); // a -> c
+    navigator.next(); // c -> a
+    navigator.next(); // a -> c
+    for (const expected of ['a', 'c', 'a']) {
+      expect(navigator.peekPrev()?.session.id).toBe(expected);
+      expect(navigator.prev()?.session.id).toBe(expected);
+    }
+
+    navigator.update(response([item('a', 1)]));
+    expect(navigator.peekNext()).toBeNull();
+  });
+
   it('stops at the end of the inbox', () => {
     const navigator = new InboxNavigator(now);
     navigator.update(response([item('only', 1)]));

@@ -343,78 +343,13 @@ pub struct ObservedRequest {
     pub compaction: bool,
 }
 
-/// Claude Code's summarisation prompt, the last user message of its
-/// compaction request (Claude Code 2.1.272; no source clone, read off its
-/// requests).
-const CLAUDE_SUMMARY_PROMPT: &str =
-    "Your task is to create a detailed summary of the conversation so far";
-/// Codex's default `compact_prompt` (`codex-rs/prompts/templates/compact/prompt.md`).
-const CODEX_SUMMARY_PROMPT: &str = "You are performing a CONTEXT CHECKPOINT COMPACTION";
-/// Gemini CLI's compression system prompt
-/// (`packages/core/src/prompts/snippets.ts`, `getCompressionPrompt`).
-const GEMINI_COMPRESSION_PROMPT: &str =
-    "responsible for distilling chat history into a structured XML <state_snapshot>";
-
-/// Every text of the request's system prompt, whatever its dialect:
-/// Anthropic `system`, Gemini `systemInstruction`, Responses `instructions`,
-/// Chat `system`-role messages.
-fn system_texts(body: &Value) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut texts = |value: &Value| collect_texts(value, &mut out);
-    if let Some(system) = body.get("system") {
-        texts(system);
-    }
-    if let Some(system) = body.get("systemInstruction").or_else(|| body.get("system_instruction")) {
-        texts(system);
-    }
-    if let Some(instructions) = body.get("instructions") {
-        texts(instructions);
-    }
-    for message in body.get("messages").and_then(Value::as_array).into_iter().flatten() {
-        if message.get("role").and_then(Value::as_str) == Some("system") {
-            if let Some(content) = message.get("content") {
-                texts(content);
-            }
-        }
-    }
-    out
-}
-
-/// The texts of the request's last user message (Anthropic/Chat `messages`,
-/// Responses `input`, Gemini `contents`).
-fn last_user_texts(body: &Value) -> Vec<String> {
-    let items = body
-        .get("messages")
-        .or_else(|| body.get("input"))
-        .or_else(|| body.get("contents"))
-        .and_then(Value::as_array);
-    let last_user = items.into_iter().flatten().rev().find(|item| {
-        item.get("role").and_then(Value::as_str) == Some("user")
-            && item.get("type").and_then(Value::as_str).is_none_or(|kind| kind == "message")
-    });
-    let mut out = Vec::new();
-    if let Some(item) = last_user {
-        if let Some(content) = item.get("content").or_else(|| item.get("parts")) {
-            collect_texts(content, &mut out);
-        }
-    }
-    out
-}
-
-fn collect_texts(value: &Value, out: &mut Vec<String>) {
-    match value {
-        Value::String(text) => out.push(text.clone()),
-        Value::Array(items) => items.iter().for_each(|item| collect_texts(item, out)),
-        Value::Object(map) => {
-            if let Some(Value::String(text)) = map.get("text") {
-                out.push(text.clone());
-            } else if let Some(parts) = map.get("parts") {
-                collect_texts(parts, out);
-            }
-        }
-        _ => {}
-    }
-}
+// The agents' summarisation prompts and the request-text readers are shared
+// with the proxy's request-role classifier (`ah_llm_cost::live_usage`,
+// LRC-AREQ1), so a compaction is recognised the same way by both.
+use ah_llm_cost::live_usage::{
+    CLAUDE_SUMMARY_PROMPT, CODEX_SUMMARY_PROMPT, GEMINI_COMPRESSION_PROMPT, last_user_texts,
+    system_texts,
+};
 
 /// Whether a provider request is one of a compaction's own rather than a
 /// turn: what [`attach_context_tokens`] leaves out on both sides.

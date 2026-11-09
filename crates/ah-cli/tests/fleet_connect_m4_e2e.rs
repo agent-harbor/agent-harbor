@@ -15,7 +15,7 @@
 //! * `e2e_remote_tasks_disable_keeps_fleet_access` — turning the mode off drops
 //!   this machine's automatic enrollment while the platform session, credential
 //!   sync, the fleet view and another machine's reachability keep working.
-//! * `test_remote_tasks_does_not_touch_operator_rows` — an `ah enroll install`
+//! * `test_remote_tasks_does_not_touch_operator_rows` — an `ah login --bootstrap-token-file`
 //!   row on the same host stays connected and unmodified across both toggles.
 //! * `e2e_both_modes_off_preserves_every_local_feature` — with both modes off a
 //!   real agent session runs to completion through on-demand spawn, and no
@@ -467,7 +467,7 @@ async fn e2e_autostart_registers_and_starts_on_login() -> Result<()> {
 // Shared fixture: this machine, plus one other machine in the fleet
 // =============================================================================
 
-/// A second, real executor: a distinct `device_id`, an `ah enroll install` row,
+/// A second, real executor: a distinct `device_id`, an `ah login --bootstrap-token-file` row,
 /// and a real `ah server enrollment-agent` holding its QUIC connection.
 ///
 /// This is "another machine" as far as the fleet is concerned. It cannot be a
@@ -496,7 +496,7 @@ async fn enroll_other_machine(
     // The capability comes from the self-enroll route under a *different*
     // device id purely because that is the mint this harness can reach without
     // an administrator principal; what makes the row an operator row is that
-    // `ah enroll install` wrote it (§2.4.4), which is what reconciliation reads.
+    // `ah login --bootstrap-token-file` wrote it (§2.4.4), which is what reconciliation reads.
     let mint: Value = http
         .post(format!("{rest_base}/api/v1/executors/self-enroll"))
         .json(&json!({ "device_id": device_id, "device_name": name }))
@@ -519,17 +519,16 @@ async fn enroll_other_machine(
     let enroll_sock = root.join(format!("{name}.sock"));
     std::fs::create_dir_all(&enroll_state).context("create the shared enrollment state dir")?;
     let install = Command::new(ah_bin())
-        .arg("enroll")
+        .arg("login")
         .arg("--state-dir")
         .arg(&enroll_state)
         .arg("--control-socket")
         .arg(&enroll_sock)
-        .arg("install")
-        .arg("--remote-server")
+        .arg("--server")
         .arg(rest_base)
         .arg("--fleet-url")
         .arg(fleet_url)
-        .arg("--name")
+        .arg("--enrollment")
         .arg(name)
         .arg("--identity-provider")
         .arg("spiffe")
@@ -541,10 +540,10 @@ async fn enroll_other_machine(
         .stdout(log.stdio()?)
         .stderr(log.stdio()?)
         .status()
-        .context("run ah enroll install")?;
+        .context("run ah login --bootstrap-token-file")?;
     anyhow::ensure!(
         install.success(),
-        "ah enroll install must succeed; {}",
+        "ah login --bootstrap-token-file must succeed; {}",
         log.context()
     );
 
@@ -804,17 +803,17 @@ async fn e2e_remote_tasks_disable_keeps_fleet_access() -> Result<()> {
         log.context()
     );
 
-    // 4. `ah enroll status` still reports the fleet from this machine.
-    let status = run_ah(&user, &["enroll", "status"], &mut log)?;
+    // 4. `ah login status` still reports the fleet from this machine.
+    let status = run_ah(&user, &["login", "status"], &mut log)?;
     assert!(
         status.status.success(),
-        "ah enroll status must still work; {}",
+        "ah login status must still work; {}",
         log.context()
     );
     let rendered = String::from_utf8_lossy(&status.stdout).to_string();
     assert!(
         rendered.contains(&other.name),
-        "ah enroll status must still name the other machine; output={rendered}; {}",
+        "ah login status must still name the other machine; output={rendered}; {}",
         log.context()
     );
 
@@ -915,7 +914,7 @@ fn read_access_token(session_path: &Path) -> Option<String> {
 // test_remote_tasks_does_not_touch_operator_rows
 // =============================================================================
 
-/// Toggling remote-tasks off and on leaves an `ah enroll install` row on the
+/// Toggling remote-tasks off and on leaves an `ah login --bootstrap-token-file` row on the
 /// same host connected and unmodified throughout.
 ///
 /// "Unmodified" is asserted field-by-field against a snapshot of the row, and
@@ -978,7 +977,7 @@ async fn test_remote_tasks_does_not_touch_operator_rows() -> Result<()> {
     assert_eq!(
         before_row.source,
         EnrollmentSource::Operator,
-        "`ah enroll install` writes an operator row; {}",
+        "`ah login --bootstrap-token-file` writes an operator row; {}",
         log.context()
     );
 
@@ -1257,7 +1256,7 @@ async fn e2e_both_modes_off_preserves_every_local_feature() -> Result<()> {
             "remote-tasks status",
             vec!["server", "remote-tasks", "status"],
         ),
-        ("enroll list", vec!["enroll", "list"]),
+        ("login list", vec!["login", "list"]),
         ("session list", vec!["session", "list"]),
     ] {
         let output = run_ah(&user, &args, &mut log)?;

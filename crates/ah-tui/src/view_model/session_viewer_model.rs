@@ -15,7 +15,7 @@ use crate::view_model::autocomplete::{AutocompleteDependencies, InlineAutocomple
 use crate::view_model::changes_modal::{ChangesModalRow, ChangesModalViewModel};
 use crate::view_model::input::minor_modes;
 use crate::view_model::moment_source::{LocalMomentSource, MomentSource};
-use crate::view_model::session_indicators::SessionIndicatorsViewModel;
+use crate::view_model::session_indicators::{FsSnapshotMode, SessionIndicatorsViewModel};
 use crate::view_model::task_entry::DRAFT_TEXT_EDITING_MODE;
 use crate::view_model::task_entry::{
     AutocompleteManager, KeyboardOperationResult, TaskEntryControlsViewModel, TaskEntryViewModel,
@@ -131,6 +131,11 @@ const AGENT_PTY_PASSTHROUGH_OPERATIONS: &[KeyboardOperation] = &[
 /// `keys:scroll-down-three-lines` (Ctrl+Up/Down). A cursor-key matcher also
 /// accepts Shift, so a key bound to snapshot navigation (Ctrl+Shift+Up/Down)
 /// is left to it rather than taken as a three-line scroll.
+///
+/// `keys:show-recorded-changes` is the viewer's key even in a session without
+/// snapshots, where its command is not offered and does nothing
+/// (SVSB-AREQ1): falling through, `Ctrl+Shift+S` would open the search,
+/// whose `Ctrl+S` it also matches.
 fn focus_independent_operation(
     keymap: &crate::settings::KeymapConfig,
     key: &KeyEvent,
@@ -257,9 +262,11 @@ pub enum SessionViewerMouseAction {
 }
 
 /// What the live recorder's native status row shows besides the session
-/// health (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ5 and LRK-AREQ7). Set by
-/// the switchable session before every render; `None` outside the live
-/// recorder.
+/// health (`specs/Session-Viewer-Status-Bar.md` § Layout; the leader caption
+/// and inbox segment of `specs/ah-agent-record.md` §6.0.5 LRK-AREQ5 and
+/// LRK-AREQ7). Set by the switchable session before every render; `None`
+/// outside the live recorder. The live row has no switch affordance
+/// (SVSB-AREQ4): the leader and the palette reach the switch.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LiveStatusRow {
     /// `<leader> to execute AH commands`, drawn at the right edge; a click
@@ -268,9 +275,10 @@ pub struct LiveStatusRow {
     /// The caption's short form, `<leader> AH commands`, drawn when the row
     /// is too narrow for the full one.
     pub leader_caption_short: Option<String>,
-    /// The switch affordance's short form (` AH TUI `), drawn when the row is
-    /// too narrow even with the short caption.
-    pub switch_affordance_short: Option<String>,
+    /// The caption's shortest form, the leader alone (`<leader>`), drawn when
+    /// the row is too narrow for the halts and changes' compact forms beside
+    /// the short caption.
+    pub leader_key: Option<String>,
     /// While leader mode is active: the followers that replace the whole row,
     /// in order, truncated from the right to fit.
     pub leader_followers: Option<Vec<String>>,
@@ -515,11 +523,28 @@ pub struct SessionViewerViewModel {
     /// unchanged.
     pub show_switch_affordance: bool,
 
-    /// The footer runtime UI-switch affordance label (e.g. ` F4 Switch to AH TUI `).
+    /// The footer runtime UI-switch affordance label (e.g. `F4 Switch to AH TUI`).
     /// Computed with the dynamically-resolved key hint by the switchable session
     /// loop (which owns the keymap); empty until that loop sets it. Only rendered
     /// when `show_switch_affordance` is enabled.
     pub switch_affordance_label: String,
+
+    /// The switch affordance's short form (`AH TUI`), drawn when the row is
+    /// too narrow for [`Self::switch_affordance_label`]
+    /// (`specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow").
+    /// Set with the label by the switchable session loop.
+    pub switch_affordance_short: String,
+
+    /// Whether the session takes filesystem snapshots: the changes segment
+    /// and the recorded-changes command are offered only when it does
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1). Unknown sessions
+    /// count as taking them.
+    fs_snapshot_mode: FsSnapshotMode,
+
+    /// The blank columns at both ends of the status row: the inset the
+    /// session's agent uses for its own rows (SVSB-AREQ5,
+    /// [`crate::view::status_bar::status_row_inset`]).
+    status_row_inset: u16,
 
     /// The live recorder's status-row additions (leader caption, leader-mode
     /// followers, inbox segment); `None` elsewhere.
@@ -713,6 +738,9 @@ impl SessionViewerViewModel {
             session_id: None,
             show_switch_affordance: false,
             switch_affordance_label: String::new(),
+            switch_affordance_short: String::new(),
+            fs_snapshot_mode: FsSnapshotMode::default(),
+            status_row_inset: crate::view::status_bar::DEFAULT_STATUS_ROW_INSET,
             live_status: None,
             relay_notice: None,
             moment_notice: None,
@@ -1477,7 +1505,11 @@ impl SessionViewerViewModel {
                 return vec![];
             }
             KeyboardOperation::ShowRecordedChanges => {
-                self.open_changes_modal();
+                // Not offered in a session without snapshots (SVSB-AREQ1),
+                // whichever path the command came by.
+                if self.fs_snapshot_mode.records_changes() {
+                    self.open_changes_modal();
+                }
                 return vec![];
             }
             KeyboardOperation::ScrollUpThreeLines => return self.handle_mouse_scroll_up(),
@@ -1786,18 +1818,6 @@ impl SessionViewerViewModel {
         self.snapshot_footprint.total_nominal_bytes
     }
 
-    /// Number of terminal content lines the session has output (unpadded),
-    /// including any that have dropped off the top of the scrollback: one past
-    /// the absolute index of the newest line.
-    ///
-    /// Unlike [`total_rows`](Self::total_rows), this does not pad up to the
-    /// terminal height, so it reflects whether the content is really scrollable.
-    /// It keeps counting once the scrollback passes its cap, which is what the
-    /// scroll indicator's `N/N` shows (`specs/ah-agent-record.md` §6, §7.7).
-    fn content_lines(&self) -> usize {
-        self.recording_terminal_state.borrow().total_output_lines()
-    }
-
     /// The absolute index of the oldest line still held in memory: the number
     /// of lines that have dropped off the top of the scrollback (0 until the
     /// scrollback cap is reached). No viewport may start above it.
@@ -1805,40 +1825,40 @@ impl SessionViewerViewModel {
         self.recording_terminal_state.borrow().first_line_index_in_memory().as_usize()
     }
 
-    /// The 1-based number of the last content line currently visible.
-    fn last_visible_line(&self) -> usize {
-        let viewport_height = self.display_rows() as usize;
-        let content = self.content_lines();
-        let first_visible = if self.auto_follow && !self.task_entry_visible {
-            content.saturating_sub(viewport_height)
-        } else {
-            self.scroll_offset.as_usize()
-        };
-        (first_visible + viewport_height).min(content).max(1)
+    /// Whether the session takes filesystem snapshots (SVSB-AREQ1).
+    pub fn fs_snapshot_mode(&self) -> FsSnapshotMode {
+        self.fs_snapshot_mode
     }
 
-    /// Derive the render-ready status-bar indicators from model state.
-    ///
-    /// This is the lowest presentation layer for the status bar: it produces the
-    /// halts-prevented count, the changes-recorded count + disk, and the
-    /// conditional scroll indicator, which is present only when the content is
-    /// actually scrollable (there is scrollback beyond the on-screen rows) and
-    /// is docked to the opposite edge.
-    ///
-    /// The vt100 model always pads the current screen to the terminal height, so
-    /// "scrollable" is keyed off whether the total content exceeds the on-screen
-    /// row count (i.e. scrollback exists), not merely the slightly-shorter
-    /// viewport left after the status bar.
+    /// Set whether the session takes filesystem snapshots, from the
+    /// `--fs-snapshots` selector its launch ran with. Without snapshots the
+    /// status row shows no changes segment and `keys:show-recorded-changes`
+    /// does nothing (SVSB-AREQ1).
+    pub fn set_fs_snapshot_mode(&mut self, mode: FsSnapshotMode) {
+        self.fs_snapshot_mode = mode;
+    }
+
+    /// The blank columns at both ends of the status row (SVSB-AREQ5).
+    pub fn status_row_inset(&self) -> u16 {
+        self.status_row_inset
+    }
+
+    /// Set the status row's gutter to the inset of the session's agent
+    /// ([`crate::view::status_bar::status_row_inset`]).
+    pub fn set_status_row_inset(&mut self, inset: u16) {
+        self.status_row_inset = inset;
+    }
+
+    /// Derive the render-ready status-bar indicators from model state: the
+    /// halts-prevented count, and the changes-recorded count and disk with
+    /// whether the session takes snapshots at all (SVSB-AREQ1). The row shows
+    /// no scroll position (SVSB-AREQ2).
     pub fn status_bar_indicators(&self) -> SessionIndicatorsViewModel {
-        let content = self.content_lines();
-        let screen_rows = self.terminal_rows as usize;
         SessionIndicatorsViewModel::derive(
             self.halts_prevented,
             self.changes_recorded(),
             self.changes_disk_bytes(),
-            self.last_visible_line(),
-            content,
-            screen_rows,
+            self.fs_snapshot_mode,
         )
     }
 

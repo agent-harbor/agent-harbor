@@ -1,0 +1,120 @@
+#+TITLE: A plain process-group member survives teardown on macOS, and the host says so
+
+* Issue
+  :PROPERTIES:
+  :status: open -- twice in CI on one run; NOT reproduced in 11 local attempts on the same hardware
+  :recorded: 2026-11-08
+  :observed_in: CI =Rust tests | aarch64-darwin=, run 42051550984, runner =m3-agent-harbor-002=
+  :area: crates/ah-plugin-host (containment teardown, macOS)
+  :END:
+
+* Observed
+
+  =Run complete plugin-host package tests= failed with =150 tests run: 148
+  passed (2 slow), 2 failed=. The two:
+
+  - =tree_containment detached_descendants_die_on_stop_child= (=Teardown::StopChild=)
+  - =tree_containment detached_descendants_die_when_a_hung_child_is_killed= (=Teardown::Unresponsive=)
+
+  Their two siblings over the same scenario, =..._on_owner_cancellation=
+  (=Cancel=) and =..._on_owner_drop= (=Drop=), *passed* in the same run.
+
+* What it is NOT
+
+  The panic in the job log is only =full log: <path>=, which is why this needed
+  the uploaded artifact (=test-logs-aarch64-darwin-1=) to read at all. The real
+  line is:
+
+  #+begin_example
+  FAILED: process behind .../ahph-5Knvgr/scratch/plain still alive after 60s
+  FAILED: process behind .../ahph-28FCVs/scratch/child still alive after 60s
+  #+end_example
+
+  *Not a tight budget.* The wait is 60 seconds and =TEST_BUDGET= is 420. A
+  process still running after a minute was not killed slowly; it was not
+  killed. This is therefore *not* another instance of the wall-clock pattern
+  recorded in
+  [[file:2026-11-04-gpu-server-001-took-two-required-gates-down-mid-run.org]],
+  and it should not be filed with them.
+
+  *Not the escapee.* This is the part that overturns the obvious reading. The
+  full log of the =StopChild= failure:
+
+  #+begin_example
+  WhenWritable/StopChild/orphaned=false: ProcessGroupAndDescendants
+  spawned .../plain:            Ok({"brokeAway": false, "pid": 76934})
+  spawned .../orphan-in-group:  Ok({"brokeAway": false, "pid": 76942})   (alive as 76944)
+  spawned .../detached:         Ok({"brokeAway": true,  "pid": 76947})
+  .../child alive (pid 76923, beat 8)
+  health: tree@shared gen=1 episode=0 Telemetry(RetirementUnconfirmed)
+  health: tree@shared gen=1 episode=0 Telemetry(Stopped)
+  heartbeat .../child stopped at Some((76923, 173))
+  heartbeat still advancing: Some((76934, 3020)) -> Some((76934, 3070))
+  panic: process behind .../plain still alive after 60s
+  #+end_example
+
+  The survivor is =plain=, =brokeAway: false= -- an ordinary member of the
+  process group, not the =detached= child that =setsid()=s away. Under
+  =ProcessGroupAndDescendants= the group kill did not reach a plain group
+  member, and its heartbeat kept advancing (3020 -> 3070) while the test
+  waited. The =detached= process, the one these tests exist to chase, is not
+  the one that lived.
+
+  And the host agrees: =Telemetry(RetirementUnconfirmed)= immediately before
+  =Stopped=. The host reported that it could not confirm the retirement, and
+  it was right.
+
+* Not reproduced locally, on the same hardware
+
+  This session runs on m3, the same machine as =m3-agent-harbor-002=:
+
+  | run                                        | result                                   |
+  |--------------------------------------------+------------------------------------------|
+  | the 4 =detached_descendants_die*= alone    | 4 passed, 69.6s                          |
+  | the full suite, =just test-plugin-host=    | *150 passed*, 0 failed, 512.7s           |
+  | CI, same suite, same host class            | 148 passed, *2 failed*, 784.3s           |
+
+  Same hardware, same suite, opposite outcome -- and CI's run was 53% slower
+  (784s against 512s), which is what 14 runners on one machine does. So the
+  trigger is timing even though the failure is not a timing assertion: a wider
+  window makes the race land.
+
+  Ten further isolated repeats of the four tests, back to back on m3:
+
+  #+begin_example
+  run 1..10: 4 passed each; 71.1 69.6 69.6 71.1 69.7 71.3 69.7 70.0 69.9 70.0 s
+  FAILURES: 0/10
+  #+end_example
+
+  Eleven attempts, zero failures, and a spread of 1.2% -- these tests are not
+  marginal on an unloaded host. Whatever CI hit, an idle m3 does not produce it,
+  so a reproduction needs the contention, not the hardware.
+
+* The deciding question
+
+  Why does a =brokeAway: false= member of the process group survive a
+  =ProcessGroupAndDescendants= teardown at all?
+
+  Candidates worth checking in that order:
+  1. The group kill is sent to a pgid the member is no longer in (it was
+     spawned into the group but moved, or the pgid was read before the spawn
+     settled). =orphan-in-group= reporting pid 76942 but being alive as 76944
+     shows at least one of these children forks, so the group's membership is
+     not static while teardown runs.
+  2. The descendant walk and the group kill race: =plain= is enumerated, the
+     kill is delivered, and a fork after enumeration re-creates it.
+  3. =RetirementUnconfirmed= is raised and then teardown proceeds to =Stopped=
+     without escalating -- the unconfirmed case may need a second pass rather
+     than a report.
+
+  The host's own =RetirementUnconfirmed= is the cheapest place to start,
+  because it already knows the kill was not confirmed.
+
+* Why it was not fixed here
+
+  The cause is a race not yet reproduced, and this session could not reproduce
+  it in a full-suite run on the same hardware. Guessing at a kill path that
+  tears down process trees is the wrong kind of change to make blind: the
+  failure mode of a wrong guess is a leaked process tree on every teardown,
+  which is worse than an intermittent test. A reproduction is the next step,
+  and a repeat loop is the cheap way to get one.

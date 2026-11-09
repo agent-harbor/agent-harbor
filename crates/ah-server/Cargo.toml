@@ -27,6 +27,8 @@ ah-device-id = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-ipc = { workspace = true }
 ah-local-db = { workspace = true }
+ah-logging = { workspace = true }
+ah-notification-routing = { workspace = true }
 # `spawn::DetachedChild` is the shared reap-on-drop child handle.
 ah-proc-contain = { workspace = true }
 ah-recorder = { workspace = true }

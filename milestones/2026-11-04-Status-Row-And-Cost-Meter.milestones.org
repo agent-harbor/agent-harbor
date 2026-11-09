@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: nixos-ci-bare-003 runs M1..M7 and M9 in order; M8 waits for m1; M10 (leader key) waits for the operator's decision.
-  :last_updated: 2026-11-05
-  :current_milestone: M1
+  :next_steps: M1 and M2 are reviewed and landed on agents. M2 still needs its deploy: the proxy host's llm-api-proxy and the hub's server go out together, and the proxy's service token is re-minted with scope llm-usage:write (and account-limits:write as before). Next on nixos-ci-bare-003: M3, M4, M5, M6, M7, M9; m1 runs only M8. M10 (leader key) waits for the operator's decision.
+  :last_updated: 2026-11-09
+  :current_milestone: M3
   :executive_summary: Proposed: clean up the live recorder's status row (snapshot-aware changes segment, no scroll position, true and clickable N% ctx, no switch affordance, agent-matched gutter, a shift-free leader), feed per-request provider usage to the live view in every proxy mode, and add a session cost meter aggregated across resets, a subscription plan-cost oracle, a context breakdown, and an account runway with rotate-now.
   :END:
 
@@ -18,7 +18,8 @@
 
    | Host              | Queue, in order                    | Why                                                                         |
    |-------------------+------------------------------------+-----------------------------------------------------------------------------|
-   | nixos-ci-bare-003 | M1, M2, M3, M4, M5, M6, M7, M9     | all platform-neutral work, in dependency order                              |
+   | nixos-ci-bare-003 | M1, M2, M3, M5, M9                 | the status row, ledger and template work, in dependency order               |
+   | nixos-ci-bare-004 | M4, M6, M7                         | the proxy breakdown, plan cost and runway, run alongside M3 and M5          |
    | m1                | M8                                 | the macOS terminal check, once m1's main workspace can cut a campaign again |
 
    Assigned 2026-11-05 by fleet load: xps-nixos, home-pc, arch, high-mem-server and
@@ -26,6 +27,12 @@
    workspace's `nixpkgs` and `third-party/*` clones reference a missing legacy object
    cache), so its proxy and daemon queue moved to nixos-ci-bare-003. M10 has no host
    until the operator decides.
+
+   Re-split 2026-11-09 after M2 landed: M4 depends only on M2, so a second queue on
+   nixos-ci-bare-004 (idle by fleet load) runs it alongside M3; M6 and M7 follow once
+   M5 lands. arch was considered first, but its main workspace has the same missing
+   legacy object cache as m1 (=third-party/aider=, =third-party/opencode=,
+   =ah-vm-image-templates=).
 
 ** External steps (approved before the campaign starts)
 
@@ -63,43 +70,72 @@
 
 ** M1: Status-bar cleanup (SVSB-AREQ1, 2, 4, 5)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
 *** Deliverables
-    - [ ] The changes segment and the recorded-changes command depend on the session's snapshot mode, not on the count.
-    - [ ] The scroll-position indicator is removed from the status row and from SpinePlan's degradation steps.
-    - [ ] The native live recorder shows no switch affordance; leader F4 and the palette still switch.
-    - [ ] A per-agent status-row inset table (Claude Code 2, default 1) drives both gutters.
-    - [ ] The leader key and its caption stay as they are (LRK-AREQ2 is deferred to M10).
-    - [ ] Layout, segment order and drop order of Session-Viewer-Status-Bar.md § Layout and § When the row is too narrow; code comments that cite ah-agent-record.md § Status Bar Indicators or Agent-Activity-TUI-PRD.md § Footer cite the new spec.
+    - [X] The changes segment and the recorded-changes command depend on the session's snapshot mode, not on the count.
+    - [X] The scroll-position indicator is removed from the status row and from SpinePlan's degradation steps.
+    - [X] The native live recorder shows no switch affordance; leader F4 and the palette still switch.
+    - [X] A per-agent status-row inset table (Claude Code 2, default 1) drives both gutters.
+    - [X] The leader key and its caption stay as they are (LRK-AREQ2 is deferred to M10).
+    - [X] Layout, segment order and drop order of Session-Viewer-Status-Bar.md § Layout and § When the row is too narrow; code comments that cite ah-agent-record.md § Status Bar Indicators or Agent-Activity-TUI-PRD.md § Footer cite the new spec.
+
+    Notes for the reviewer:
+    - The renderer (=crates/ah-tui/src/view/status_bar.rs=) lays out a =StatusRow= of named widgets in template order with the spec's narrowing steps; =SpinePlan= and =RightDock= are gone.
+    - The snapshot mode reaches the live recorder from its =--fs-snapshots=, the post-record viewer from the recorder's arguments, and =ah session view= from =snapshotsDisabled= of =GET /api/v1/sessions/{id}/fs-snapshots=. =ah session attach= asks the same endpoint in the background (the fleet server or this machine's running daemon; the attach never waits for it), and its palette omits recorded changes without snapshots (=attach_chrome::tests::palette_rows_offer_recorded_changes_only_with_snapshots=, which fails with the old fixed =recorded_changes: true=). A session whose mode is unknown counts as taking snapshots.
+    - The context figure still reads =Context: N%=; its =N% ctx= label is SVSB-AREQ3 (M3). The cost, spending-rate, runway and shared widgets of the default templates come with M5 and M7.
+    - The Agent Activity view's row now spans the screen width, so its gutter is 1 (it was 2: the view's content margin plus the row's own); its 600-odd snapshots moved by one column.
+    - Spec amendment: Session-Viewer-Status-Bar.md § Layout now says the spacer is at least two columns wide.
 
 *** Verification
     - test_name: just test-rust-package ah-tui
+      file: crates/ah-tui/tests/status_row_layout.rs
       description: Render tests at 80, 120 and 202 columns for snapshots on and off, Claude Code and another agent, asserting exact rows, gutters and the drop order.
-      status: pending
+      status: passing (reviewed 2026-11-06: status_row_layout 6/6 and view::status_bar 7/7; the negative control fails 5 of the 6. Package run: 2341 tests, 2317 passed, 22 failed, 2 timed out. 22 of those 24 also fail on the base commit 514d9fa55; the other 2, forced_recorded_stop_signals_only_supervisor and snapshot_indicator_cursor_tui, pass when rerun. The ah-cli binaries that drive attach and session view fail only where the base fails too: 3 session_attach_placement_m6 zellij tests, and 6 live_upgrades_m3 tests, see issues/2026-11-06-live-upgrades-m3-fails-when-the-debug-command-trace-shim-logs-into-the-agents-terminal.org)
       vacuity_guard: The tests assert the absence of "changes recorded", "↕" and "Switch to AH TUI" in the native live row, and their presence where the spec keeps them.
       negative_control: Reverting the gutter table to 1 for Claude Code fails the 202-column assertion.
 
 ** M2: Usage feed in every proxy mode (LRC-AREQ1)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
 *** Deliverables
-    - [ ] The recorder forwards LlmRequest records to the live view and the daemon in local-MITM mode.
-    - [ ] The remote proxy emits a usage record (no bodies) per request of a registered session, classified by role, and the device receives it through the hub's session event stream.
-    - [ ] Transcript fallback (de-duplicated by requestId), marked partial.
-    - [ ] De-duplication by provider request id; cut streams counted from message_start plus estimated output, marked estimated.
+    - [X] The recorder forwards LlmRequest records to the live view and the daemon in local-MITM mode.
+    - [X] The remote proxy emits a usage record (no bodies) per request of a registered session, classified by role, and the device receives it through the hub's session event stream.
+    - [X] Transcript fallback (de-duplicated by requestId), marked partial.
+    - [X] De-duplication by provider request id; cut streams counted from message_start plus estimated output, marked estimated.
+
+    Notes for the reviewer:
+    - The usage record is the new last `SessionEvent` variant `llm_usage` (=SessionLlmUsageEvent= in =crates/ah-rest-api-contract/src/types.rs=), not new fields of `LlmRequest`, which the SSZ wire-compatibility golden (LU-AREQ7) forbids. Its builders and readers are the new crate =crates/ah-llm-usage= (what M3, M5, M6 and M7 read), which re-exports the wire-free part in =crates/ah-llm-cost/src/live_usage.rs= (the role classifier, the request-id, window and cut-stream readers, the typed record and the de-duplicating =UsageLedger=); =ah-llm-cost= takes no REST-contract dependency because the platform workspace shares it.
+    - Local MITM: the capture's =LlmApiCallData= gains the request id, role, window headers and the estimate; the recorder writes an `llm_usage` beside each `LlmRequest` and now hands both to the live view too (=RecorderEventSinks=). The live view keeps a =UsageLedger= (=SwitchableSession::usage_ledger=) and logs each record it counts (target =ah::live_usage=), which is what the e2e observes it by.
+    - Remote proxy: =serve-remote= posts each record, and a notice per capture session opened, to its token-verifier server at `POST /api/v1/llm-proxy/usage` (new service-token scope `llm-usage:write`); the hub keeps them in memory per session (=crates/ah-rest-server/src/proxy_usage.rs=) and sends them on the session's owner event stream. A recorded remote launch reads that stream with its hub credential (=crates/ah-cli/src/agent/remote_llm_proxy/usage_feed.rs=, reconnecting at most every 2 s).
+    - Every record goes through one feed in the recorder (=crates/ah-tui/src/live_usage_feed.rs=); transcript records wait 10 s for a proxy record of the same request id.
+    - 2026-11-07 (second pass): the headless passthrough recorder (=execute_with_passthrough_api=, the REST executor's and Windows' headless launches) now runs the same feed (=record::run_passthrough_usage_feed=): local capture, the hub's remote-proxy feed and the transcript, each request once, to the recording and the session's event sink. =ah agent record= resolves the hub feed itself from the configuration its recorded launch reads (=remote_llm_proxy::recorder_usage_feed=); a direct launcher still hands it in. The issue file the first pass left for this (=issues/2026-11-07-the-headless-passthrough-recorder-reads-no-remote-or-transcript-usage-feed.org=) is removed: LRC-AREQ1 says "in every proxy mode" and names the =.ahr= and the local daemon as destinations, which this recorder serves.
+    - 2026-11-07 (second pass): the hub's session-scope middleware answered 404 for a session it holds no row for before the handler could serve the proxy's records (the first pass's e2e passed only because a direct launch's session has a hub row). 2026-11-08 (after review): it admits =GET /sessions/{id}/events= only when the hub holds NO row for the session in the caller's organization and the session's records are bound to the caller (the user who issued the device token its capture session runs on); it then marks the request, and the handler serves the usage records alone (none on =?view=shared=). A session with a row is never admitted this way: its ordinary team and ownership check decides (=llm_proxy_tokens::usage_bound_to_the_caller_does_not_open_a_session_it_may_not_address=, which fails without the row check: the event stream answered 200).
+    - 2026-11-08 (after review): records are owner-bound. Each item the proxy posts carries the SHA-256 of the device token its capture session is bound to (=LlmProxyUsageItem::token_sha256=). The hub resolves it to that token's issuing user and device, which must be a device token of the proxy's organization for the item's device. It binds a session with no row to that owner on the first item and refuses (=refused= in the answer) items for a session bound to another owner. A session with no row is served only to its owner (another user: 404). 2026-11-08 (second review): that alone let another member inject into a session with a hub row (first poster won) and rebind a rowless session after flooding it out of an org-wide LRU. Now a session with a row takes items only from its launcher on record (=tasks.created_by_user_id=, =LlmProxyStore::session_launcher=, =handlers::sessions::session_launcher_in_org=), and its stream merges the bus's records only when they are the launcher's. Quotas are per owner, so an owner evicts only its own bindings; a binding lasts until its owner has posted nothing for a day. =CaptureSessions::issue_at= now checks the =ah_session_id= format itself. The proxy does not refuse a second device that names the same session, because a =switch-os= move does exactly that and the proxy's own tests open such sessions; the hub's binding refuses the second owner's records instead. Tests: =llm_proxy_tokens::usage_for_a_session_with_a_row_is_taken_only_from_its_launcher= (without the launcher check, Mallory's items are accepted 2/0) and =llm_proxy_tokens::a_flood_of_bindings_cannot_evict_or_rebind_another_users_session= (with the previous bus, the takeover is accepted 2/0). See =llm_proxy_tokens::llm_proxy_usage_records_reach_the_sessions_event_stream=; without the owner check the forged batch is accepted 2/0, and without the reader check another user reads 200.
+    - 2026-11-08 (after review): bounds and fairness (=crates/ah-rest-server/src/proxy_usage.rs=). Each record is checked against per-field bounds (=requestId=, =role=, =source=, =model=, =account=, =providerHost= at most 256 bytes; =windowHeaders= at most 64 string values in 8 KiB; =raw_provider_usage_json= at most 16 KiB; the record at most 32 KiB), and an oversized one gets 400. Memory (2026-11-08, second review): at most 4096 records and 4 MiB per session; at most 1024 sessions and 16 MiB per owner per organization (an owner evicts only its own least recently used session); 64 MiB per organization, its live channel's 256 buffered copies counted; 512 MiB in all. Past those, items are refused. A record with an empty =requestId= is refused, and a capture without a provider id derives a stable one (=ah_llm_usage::usage_event=), so replays count it once. A reader of an organization past =ORGS_MAX= gets a gap marker and creates no entry. Each organization has its own live channel. A subscriber that falls behind, or whose session's backlog was cut, gets a gap marker (=source: gap=, =UsageLedger::gaps=, figures partial) and the backlog again.
+    - 2026-11-08 (after review): role rule 4 now applies to Claude Code only (its =User-Agent: claude-cli/= or =x-app: cli= with no tools). An unlabelled request of any other agent is =main=, so aider's tool-less main turns stay =main= (=live_usage_tests::a_tool_less_agents_main_turns_stay_main=). Issue filed: issues/2026-11-08-lrc-areq1-gives-no-way-to-tell-an-unlabelled-auxiliary-call-from-a-tool-less-main-turn.org.
+    - 2026-11-08 (third review): streams are pinned to their owner (=ProxyUsageBus::stream=). Each live update carries the user it was posted for, and a stream forwards, and re-sends after a lag, only the records of the user it was admitted for: the bound owner for a session with no row, the launcher for one with a row. A removed binding (the owner's own quota, the day's expiry, a launcher's takeover) is announced on the channel. Its streams get a gap marker, and a rowless session's stream ends, so the client is admitted afresh or refused. A launcher's item replaces a binding anyone else made before the row existed and drops its records (=ProxyUsageBus::accept_with= with =takeover=). Live-channel copies are charged to the owner who posted them, so records plus copies stay within the 16 MiB owner quota; API.md now states the remaining same-org denial of service (several colluding users can fill the org's 64 MiB, and new items are then refused). Tests, each failing without its fix: =llm_proxy_tokens::an_open_stream_never_carries_a_rebound_sessions_forgery= and =proxy_usage::tests::an_open_stream_never_carries_a_rebound_sessions_records= (without pinning, the open stream got =forged=), and =llm_proxy_tokens::the_launcher_replaces_a_binding_made_before_the_row_existed= (without the takeover, the launcher's record was refused and readers saw nothing). Also =a_row_without_a_launcher_refuses_everyone_with_a_user=, and the unit tests =the_launchers_item_replaces_another_owners_binding= and =an_owners_live_copies_are_charged_to_it=. The reviewer's X2 assertion that another member gets no 200 on the row's stream was changed: an organization-level row is readable by members under its ordinary rules, so the test now asserts that her read carries no forgery.
+    - 2026-11-09 (fourth review): the reviewer's own attacks found no hole: a lagging stream's re-sent backlog after a rebinding, a stream opened before any binding, a launcher's takeover with both Mallory's rowless stream and the owner's row stream open (hers gets a gap and ends, with none of Alice's records; the owner's carries no forgery), and two devices of the launcher (no takeover between them, so nothing is dropped). An organization-level row's JSON is readable by any member (=GET /sessions/{id}= is 200 for Mallory), so her 200 on its events is the row's ordinary rule, and the changed X2 assertion stands. Reviewer fixes: =record::request_capture_record_tests::the_passthrough_usage_feed_writes_each_request_once= asserted an order between the capture's and the hub's records, which arrive on independent inputs of an unbiased =select!=, and failed once; it now asserts each is passed on once, and the transcript's last (20/20 under stress). Both specs' open-stream sentences now name the launcher's takeover among the ways a binding goes.
+    - NEEDS-DEPLOY: the proxy host's =llm-api-proxy= and the hub's server, and the proxy's service token re-minted with `--scope llm-usage:write` (and `account-limits:write` as before).
+    - Spec amendments: LLM-Request-Capture.md LRC-AREQ1 "As implemented" (second pass: the passthrough recorder's feed, =ah agent record='s own hub feed, no live view after the agent exits); REST-Service/API.md (`llm_usage` events, `POST /api/v1/llm-proxy/usage`, the scope); CLI/server.md (the scope); LLM-Traffic-Sources.md (the usage record is the one proxy-to-hub push).
 
 *** Verification
     - test_name: integration test with a real llm-api-proxy in remote mode in front of a recorded Anthropic stream (the proxy, recorder and hub run for real; only the upstream provider is a replay server, justified in the test header)
+      file: crates/ah-cli/tests/remote_llm_proxy_e2e.rs
       description: A two-turn session with one subagent call and one compaction delivers exactly the expected usage records, each once, to the live view.
-      status: pending
+      status: passing (2026-11-07, second pass, 3/3: e2e_remote_proxy_usage_records_reach_the_live_view_through_the_hub_once_each runs =ah claude= interactively with its live viewer in a pseudo-terminal and reads what the live view's ledger counted: the four records req_e2e_main-1 main, req_e2e_sub-1 subagent, req_e2e_compact-1 compaction, req_e2e_main-2 main, each once, source remote-proxy, not partial, while the agent still ran; the recording and the hub's stream hold the same four. e2e_remote_proxy_usage_records_reach_the_headless_passthrough_recording gives the passthrough recorder's recording the same four. The first pass read only the recording of a =--no-viewer= launch, which has no live view. The replayed stream is the repository's Anthropic stream fixture with per-turn ids and usage: no live provider capture is checked in)
       vacuity_guard: Asserts per-record request ids and roles, not only counts.
-      negative_control: Disabling the hub's forwarding makes the live view fall back to the transcript and mark the figures partial.
+      negative_control: Disabling the hub's forwarding makes the live view fall back to the transcript and mark the figures partial. (2026-11-07, run: e2e_remote_proxy_usage_falls_back_to_the_transcript_without_hub_forwarding, the proxy's token without llm-usage:write; the live view counted req_e2e_main-1 main, req_e2e_sub-1 subagent, req_e2e_main-2 main, source transcript, partial, the compaction missing; passing. 2026-11-09, fourth review: remote_llm_proxy_e2e 22/23, the three usage tests passing; e2e_remote_proxy_launch_rides_out_a_proxy_restart also fails on the base)
+    - test_name: just test-rust-package for every changed crate; just lint-rust; prek run --files on the changed files
+      description: The package suites of ah-llm-usage, ah-llm-cost, ah-rest-api-contract (the SSZ golden of LU-AREQ7 included), ah-local-db, ah-core, llm-api-proxy, ah-rest-server, ah-tui and ah-cli; failures checked against the base commit 5982d8bd6.
+      status: passing (2026-11-08: ah-llm-usage 6/6, ah-llm-cost 45/45, ah-rest-api-contract 387/387, ah-local-db 754/754, ah-core 883/883. llm-api-proxy 1244/1280: all 36 failures also fail on the base. ah-rest-server 3220/3266 in the package run, where rest_server_agent_execution_routes_stay_reachable hung (a first-pass regression: the owner stream of a session with no broadcaster, no recording and no proxy announcement no longer ended; fixed, see the notes) and the shared PostgreSQL then failed 43 hosted_boot_pg and hosted_rls_boot tests; after the fix those two binaries pass 79/79 and the session-stream suites 277/277; the other 3 failures (acp_session_new_includes_model_catalog, devcontainer_oci_image_task_launch_live_uses_production_rest_client_real_ah_target, and gw_operations::e2e_gw_operation_contract_and_idempotency, which overflows its stack, a SIGABRT the first count missed) also fail on the base. ah-tui 2357/2382: 24 of the 25 also fail on the base and snapshot_indicator_codex_tui passes when rerun. ah-cli 5949/6065: 108 of the 116 also fail on the base (or time out there); a_session_owed_when_the_daemon_stopped_is_paid_by_the_next_daemon and tmux_areq2_view_first_content_under_1s_private_tmux pass when rerun; tmux_areq3_view_matches_pane_private_tmux fails on the debug command-trace shim's lines in the agent's pane (issues/2026-11-06-live-upgrades-m3-fails-when-the-debug-command-trace-shim-logs-into-the-agents-terminal.org; this target has the shim built); the remote_agent_matrix cursor, gemini and qwen native-TUI cells reach the real agents, which have no credentials here (on the base they end in 0.5 s without reaching them). lint-rust clean; prek clean. 2026-11-08, after the review fixes: ah-llm-usage 7/7, ah-llm-cost 46/46, llm-api-proxy 1244/1280 (the same 36 base failures), ah-rest-server 3268/3271 with the hosted team binaries passing; the 3 failures (acp_session_new_includes_model_catalog, devcontainer_oci_image_task_launch_live_uses_production_rest_client_real_ah_target, e2e_gw_operation_contract_and_idempotency's stack overflow) also fail on the base. The remote-mode usage e2e 3/3; lint-rust and prek clean. 2026-11-08, after the second review: llm_proxy_tokens with the proxy_usage unit tests 19/19, ah-llm-usage 7/7, ah-llm-cost 46/46, llm-api-proxy 1244/1280 (the same 36 base failures), ah-rest-server 3272/3275 (the same 3 base failures), the remote-mode usage e2e 3/3; lint-rust and prek clean. 2026-11-08, after the third review: llm_proxy_tokens with the proxy_usage unit tests 25/25; ah-rest-server 3278/3281 (the same 3 base failures); llm-api-proxy 1244/1280 (the same 36 base failures); ah-llm-usage 7/7, ah-llm-cost 46/46, ah-rest-api-contract 387/387, ah-local-db 754/754. remote_llm_proxy_e2e 22/23: e2e_remote_proxy_launch_rides_out_a_proxy_restart also fails on the base. The ah-tui library and runtime_ui_switch binaries 866/867: forced_recorded_stop_signals_only_supervisor timed out at its fixed 5 s on a loaded host, issues/2026-11-07-forced-recorded-stop-test-times-out-on-a-loaded-host.org. lint-rust and prek clean. 2026-11-09, fourth review: ah-rest-server 3278/3281 (the package run stopped by the reviewer's own time limit after 2995 tests, and its 286 unrun tests then run on their own, 291/291); the 3 failures are the base's (acp_session_new_includes_model_catalog, devcontainer_oci_image_task_launch_live_uses_production_rest_client_real_ah_target, e2e_gw_operation_contract_and_idempotency's SIGABRT). llm-api-proxy 1244/1280, the same 36 failures as the base, by name. ah-llm-usage 7/7, ah-llm-cost 46/46, ah-rest-api-contract 387/387, ah-local-db 754/754. The ah-tui library and runtime_ui_switch 865/867: forced_recorded_stop_signals_only_supervisor (the filed load flake), and the_passthrough_usage_feed_writes_each_request_once, whose order assumption the reviewer fixed (see the notes). lint-rust and prek clean. The negative controls, run by the reviewer: without the owner pin, the unit test an_open_stream_never_carries_a_rebound_sessions_records fails; the integration test of the same name fails only with the rowless end-on-unbind reverted too, since that alone also ends Alice's stream; without the takeover, the_launcher_replaces_a_binding_made_before_the_row_existed fails; without the live-copy charge, an_owners_live_copies_are_charged_to_it fails)
+      vacuity_guard: Every failure is named and compared with the base commit, not counted only.
+      negative_control: The hung hosted_boot_pg test passes again only with the stream-ending fix.
 
 ** M3: True and clickable N% ctx, context breakdown overlay (LRC-AREQ3, SVSB-AREQ3)
    :PROPERTIES:
@@ -120,7 +156,7 @@
 
 ** M4: Context breakdown computed at the proxy (LRC-AREQ4)
    :PROPERTIES:
-   :status: planned
+   :status: blocked
    :depends_on: M2
    :END:
 

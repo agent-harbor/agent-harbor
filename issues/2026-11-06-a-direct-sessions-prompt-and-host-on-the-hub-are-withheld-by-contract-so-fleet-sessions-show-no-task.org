@@ -1,0 +1,49 @@
+#+TITLE: A direct session's prompt and runtime host on the hub are withheld or misplaced by contract, so fleet sessions show no task
+
+* Issue
+  :PROPERTIES:
+  :status: needs product decision
+  :recorded: 2026-11-06
+  :observed_in: agent-harbor @ de4b88fa (the hub), 568d3c608e (agents)
+  :area: specs/REST-Service/API.md (PUT /api/v1/sessions/{id}/direct, the Session of a direct session), specs/Auto-Daemonization.md AD-AREQ6, crates/ah-rest-server/src/handlers/direct_sessions.rs
+  :END:
+
+* Observed
+
+  =ah session list --server <hub> --json= was run against a hub running
+  de4b88fa. All 50 sessions on the first page (of 682) had these fields:
+  - =task.prompt= empty;
+  - =agent.model= empty;
+  - =runtime= equal to ={type: local}= with no host.
+
+  The origin's host appeared only as =workspace.host=. One example is session
+  d9b6bc64, launched by =fleet-campaign launch= with =--prompt-file= and
+  =--goal= into the window =attention-empty@agent-upgrades=.
+
+* Which of these is a defect
+
+  - =agent.model=: a defect, fixed under
+    issues/2026-11-05-a-direct-claude-code-session-registers-no-model-unless-ah-itself-is-given-model.org.
+    The fix is not yet in a release the hub runs.
+  - =task.prompt=: as specified. API.md says the prompt of a direct
+    session is withheld. It is listed in =withheld= and left empty, never
+    filled in. AD-AREQ6 says the server learns "never its working directory
+    or prompt". The operator's hub therefore cannot show what a fleet session
+    was asked to do, even when its launcher wrote the prompt for that purpose.
+  - =runtime= host: as specified. API.md names the origin's host in
+    =workspace.host=, and =RuntimeConfig= has no host field. Clients that look
+    for the host under =runtime= find nothing.
+
+* Decision needed
+
+  1. May a launch opt in to disclosing its prompt, or a summary of it such as
+     fleet-campaign's =--goal=, to its hub? For example
+     =--disclose-prompt= or =--goal <TEXT>=, sent as a new registration field.
+     AD-AREQ6 forbids sending the prompt today, so this needs the operator.
+  2. Should the hub's =Session.runtime= name the origin's host as well, or is
+     =workspace.host= the one place it lives? If it stays only there, clients
+     need to be told; the WebUI and inbox read =workspace.host=.
+
+  Ownership: the registration side is hub-session-identity's, as are the
+  model fix and this issue. The display of the answer is the WebUI and inbox
+  sessions'.

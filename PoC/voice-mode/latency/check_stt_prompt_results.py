@@ -33,8 +33,13 @@ It prints WER per condition and the paired comparison.
 With --host-mode m1-mini (the operator's decision of 2026-11-04, by Zahary
 Karadjov) the threshold must be guard.EverydayThreshold's: every round still
 records the conductor host's load and memory pressure before and after, but
-no load limit applies to it (gpu-server-002's conditions are unchanged), so
-"measured" needs at least MIN_LATENCY_ROUNDS rounds meeting that; the export
+no load limit applies to it, and since Q2 (decided 2026-11-07 by Zahary
+Karadjov) none to gpu-server-002's either: its load is recorded per round
+and each round's markdown row shows it beside m1-mini's (its GPUs must still
+be idle before a round). An export taken under the superseded 2026-11-04
+rule (guard.SUPERSEDED_THRESHOLDS, gpu-server-002's limit kept) is accepted
+as recorded, with a NOTE, and its rounds are re-checked against the current
+rule. "Measured" needs at least MIN_LATENCY_ROUNDS rounds meeting that; the export
 must say it is m1-mini's, its requests must have alternated the conditions
 (stt_prompt_bench.alternation_problems, from each request's seq), and the
 markdown must carry guard.EVERYDAY_LABEL. Without the option (m4, the
@@ -67,7 +72,7 @@ def check(export: dict, md: str | None, readme: str | None, name: str, host_mode
     if export.get("conditions") != list(bench.CONDITIONS):
         problems.append(f"conditions {export.get('conditions')}, expected {list(bench.CONDITIONS)}")
     threshold = guard.threshold_for(host_mode)
-    if export.get("threshold") != threshold.as_dict():
+    if not guard.recorded_threshold(export.get("threshold"), host_mode)[0]:
         problems.append(f"threshold {export.get('threshold')} is not guard.{type(threshold).__name__}'s "
                         f"(--host-mode {host_mode})")
     if export.get("host_mode", "m4") != host_mode:
@@ -163,6 +168,15 @@ def check(export: dict, md: str | None, readme: str | None, name: str, host_mode
         for r in rounds:
             if str(r.get("round")) not in rows:
                 problems.append(f"{name}.md has no row for round {r.get('round')}")
+            elif host_mode == "m1-mini":
+                # Q2 (decided 2026-11-07 by Zahary Karadjov): gpu-server-002's 1-minute load is
+                # recorded per round, beside m1-mini's, in the round's row.
+                cells = [c.strip() for c in rows[str(r.get("round"))][0].split("|")]
+                for when in ("before", "after"):
+                    load = (r.get(f"server_{when}") or {}).get("loadavg") or ["?"]
+                    if str(load[0]) not in cells:
+                        problems.append(f"{name}.md: round {r.get('round')}'s row does not show gpu-server-002's "
+                                        f"load {when} ({load[0]})")
         conds = (export.get("summary") or {}).get("conditions") or {}
         for c in bench.CONDITIONS:
             if c not in rows:
@@ -198,6 +212,11 @@ def main(argv=None) -> int:
     problems = check(export, md, readme, stem.name, args.host_mode)
     if args.host_mode == "m1-mini":
         print(f"m1-mini mode: {guard.EVERYDAY_LABEL}")
+        ok, note = guard.recorded_threshold(export.get("threshold"), args.host_mode)
+        if ok and note:
+            print(f"NOTE {path.name}: {note}; its rounds are re-checked against the current rule. A run this "
+                  "export replaced is not in it; the operator accepted that replacement (the plan's item (f), Q6, "
+                  "decided 2026-11-08 by Zahary Karadjov)")
     s = export.get("summary") or {}
     for c, v in (s.get("conditions") or {}).items():
         print(f"{c:>6}: exact WER {v.get('wer_exact')} {v.get('wer_exact_ci95')}, word WER {v.get('wer_words')} "

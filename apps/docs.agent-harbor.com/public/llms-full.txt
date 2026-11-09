@@ -29,7 +29,7 @@ Agent Harbor separates **where you issue intent**, **where coordination state li
                                        ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │ 3. ENLISTED EXECUTORS (Workstations, Bare-Metal Servers & Cloud VMs)        │
-│    • Enrolled via `ah login` (automatic per-user fleet) or `ah enroll`      │
+│    • Enrolled via `ah login` (automatic per-user fleet) or unattended form  │
 │    • Auto-scaled Cloud VMs: AWS EC2, GCP, Azure, Hetzner, DigitalOcean,     │
 │      OCI, OpenStack, Kubernetes Pods, KubeVirt, Nomad                       │
 │    • Execution Security: Custom Cross-Platform Sandbox (Linux namespaces &   │
@@ -73,7 +73,7 @@ Authenticate to `agent-harbor.com` (or your self-hosted hub):
 ah login
 ```
 
-`ah login` authenticates your account (via browser PKCE or headless RFC 8628 device code), unlocks your encrypted credential vault, and automatically enlists your machine as an executor in your personal fleet (`ah enroll status`). You can immediately launch and supervise tasks across all of your machines from:
+`ah login` authenticates your account (via browser PKCE or headless RFC 8628 device code), unlocks your encrypted credential vault, and automatically enlists your machine as an executor in your personal fleet (`ah login status`). You can immediately launch and supervise tasks across all of your machines from:
 - **Web UI**: `https://agent-harbor.com`
 - **Desktop App**: Native macOS, Linux, and Windows application
 - **Terminal TUI**: `ah tui`
@@ -286,11 +286,11 @@ ah claude \
 - `ah implement <SPEC_OR_MILESTONE>`: Execute an autonomous implementation + verification + review loop against a specification or milestone file.
 - `ah ask "<QUESTION>"`: Fan out a question to one or more models/agents and synthesize the response.
 
-### 4.5 Fleet, Server, Login & Vault (`ah login`, `ah enroll`, `ah servers`, `ah server`, `ah vault`)
+### 4.5 Fleet, Server, Login & Vault (`ah login`, `ah logout`, `ah servers`, `ah server`, `ah vault`)
 
 - `ah login [--server <NAME|URL>] [--device-code] [--api-key-file <PATH>]`: Sign in to `agent-harbor.com` or a self-hosted hub, store renewing credentials in `session.json`, and trigger automatic fleet enrollment.
 - `ah logout [--server <NAME|URL>]`: Revoke session and disconnect automatic fleet enrollment.
-- `ah enroll status` / `ah enroll token` / `ah enroll run`: Manage and inspect SPIFFE/SVID mTLS executor enrollments.
+- `ah login list` / `ah login status` / `ah login --bootstrap-token-file <PATH>` (unattended enrollment of a headless host) / `ah login service enable` / `ah logout --enrollment <NAME>`: Manage and inspect SPIFFE/SVID mTLS executor enrollments.
 - `ah servers list` / `ah servers add <NAME> <URL>` / `ah servers remove <NAME>`: Manage the `[servers.<name>]` catalog in user config.
 - `ah server start` / `ah server status` / `ah server stop` / `ah server autostart enable|disable` / `ah server remote-tasks enable|disable`: Control the local unified daemon or self-hosted hub.
 - `ah vault init` / `ah vault unlock` / `ah vault lock` / `ah vault status` / `ah vault sync`: Manage the zero-knowledge encrypted credential vault.

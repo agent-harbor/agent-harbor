@@ -180,6 +180,20 @@ pub fn workspace_identifier(path: &Path) -> String {
     format!("{}-{}", dirname, hash)
 }
 
+/// Whether `component` has the shape [`workspace_identifier`] gives a
+/// worktree namespace (`{dirname}-{8 hex digits}`), the directory dev mode
+/// appends below the per-user state and log locations. A path component, so it
+/// contains no separator.
+pub fn is_worktree_namespace_component(component: &str) -> bool {
+    let Some((name, hash)) = component.rsplit_once('-') else {
+        return false;
+    };
+    !name.is_empty()
+        && !component.contains(['/', '\\'])
+        && hash.len() == 8
+        && hash.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 /// Get the workspace identifier for the current git worktree.
 ///
 /// Returns `Some(identifier)` if in a git worktree, `None` otherwise.
@@ -235,7 +249,7 @@ pub fn worktree_suffix_for(
 /// `select_linux_production_socket`, which stay `#[cfg(target_os = "linux")]`
 /// because they implement Linux-only behaviour). Recognising the path is a
 /// different question from resolving it: the test-harness guard
-/// ([`crate::test_harness::is_machine_wide_snapshots_socket`]) must answer
+/// ([`is_system_wide_snapshots_socket`]) must answer
 /// "is this socket the machine-wide daemon's?" the same way on every platform,
 /// because a socket path can arrive from anywhere — an
 /// `AH_FS_SNAPSHOTS_DAEMON_SOCKET` inherited from a Linux-shaped CI
@@ -253,10 +267,40 @@ pub const LINUX_SYSTEM_SOCKET_DIR: &str = "/run/agentharborfsd";
 /// platform for the reason given at [`LINUX_SYSTEM_SOCKET_DIR`].
 pub const MACOS_SYSTEM_SOCKET_DIR: &str = "/var/run/agent-harbor";
 
+/// Every spelling of a system-wide `ah-fs-snapshots-daemon` socket directory
+/// that [`is_system_wide_snapshots_socket`] recognises.
+///
+/// `Path::starts_with` compares whole components and never resolves a
+/// symlink, so each spelling a well-known symlink gives the same directory is
+/// named here: on macOS `/var` is a symlink to `/private/var`, and on Linux
+/// `/var/run` is (per the FHS) a compatibility symlink to `/run`. A spelling
+/// that does not exist on the running platform names no socket, so listing
+/// it can only refuse a mistake.
+const SYSTEM_WIDE_SNAPSHOTS_SOCKET_DIRS: [&str; 4] = [
+    LINUX_SYSTEM_SOCKET_DIR,
+    "/var/run/agentharborfsd",
+    MACOS_SYSTEM_SOCKET_DIR,
+    "/private/var/run/agent-harbor",
+];
+
 /// Whether `socket` is a system-wide `ah-fs-snapshots-daemon` socket, Linux's
 /// or macOS's, rather than the per-user socket of a daemon a user started.
+///
+/// The one predicate for that question: the `ah-fs-snapshots-daemon`
+/// `AH_DEV_MODE` default-open (never on a system-wide socket) and the
+/// test-harness refusal ([`crate::test_harness::isolated_snapshots_socket`],
+/// [`crate::test_harness::check_zfs_mutation_under_test`]) both ask it.
+///
+/// It answers the same on every platform and is a pure check of the path's
+/// components, with no filesystem access: a socket path can arrive from
+/// another host's environment (see [`LINUX_SYSTEM_SOCKET_DIR`]), and a guard
+/// that resolved paths would answer differently depending on what exists
+/// locally. The cost is that a spelling reached only through some *other*
+/// symlink (or a `..` component) is not recognised; the guard refuses the
+/// names a system-wide socket is actually given, not every path that could
+/// lead to one.
 pub fn is_system_wide_snapshots_socket(socket: &Path) -> bool {
-    socket.starts_with(LINUX_SYSTEM_SOCKET_DIR) || socket.starts_with(MACOS_SYSTEM_SOCKET_DIR)
+    SYSTEM_WIDE_SNAPSHOTS_SOCKET_DIRS.iter().any(|dir| socket.starts_with(dir))
 }
 
 /// Choose the production Linux socket from its two candidates.
@@ -377,6 +421,14 @@ impl DaemonPaths {
             }
         }
 
+        self.socket_path_without_override()
+    }
+
+    /// The socket [`Self::socket_path`] resolves when
+    /// `AH_FS_SNAPSHOTS_DAEMON_SOCKET` is not set: the one rule the client,
+    /// the daemon and anything that pins the variable for a child (the macOS
+    /// interpose sandbox) share, for this build's channel and `AH_DEV_MODE`.
+    pub fn socket_path_without_override(&self) -> PathBuf {
         self.socket_path_for(
             crate::BUILD_CHANNEL,
             is_dev_mode(),
@@ -559,9 +611,18 @@ pub fn ah_state_base_dir() -> Option<PathBuf> {
 /// The platform state base of [`ah_state_base_dir`], before worktree
 /// isolation and without the `AH_HOME` override.
 fn platform_state_base_dir() -> Option<PathBuf> {
-    fn non_empty(key: &str) -> Option<PathBuf> {
-        std::env::var_os(key).filter(|value| !value.is_empty()).map(PathBuf::from)
-    }
+    platform_state_base_dir_with(|key| std::env::var_os(key))
+}
+
+/// The platform state base of [`ah_state_base_dir`] (no `AH_HOME`, no
+/// worktree suffix) resolved from an injected environment: the per-user
+/// location the user's own daemon keeps its state in. The test-harness guard
+/// on a daemon's state directory (`ah_server::primary_state_guard`) asks it
+/// with the environment it treats as the user's.
+pub fn platform_state_base_dir_with(
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let non_empty = |key: &str| env(key).filter(|value| !value.is_empty()).map(PathBuf::from);
     #[cfg(target_os = "linux")]
     {
         let state = non_empty("XDG_STATE_HOME")

@@ -8,6 +8,7 @@
 
 pub mod account_limits;
 pub mod acp_client;
+pub(crate) mod activity_tree;
 pub mod agent_session_loop;
 pub mod click_to_open;
 pub mod clock;
@@ -21,6 +22,7 @@ pub mod inline_prompt;
 pub mod live_keys;
 pub mod live_mouse;
 pub mod live_relay;
+pub mod live_usage_feed;
 pub mod llm_traffic;
 pub mod msg;
 pub mod native_tui_question_pipe;

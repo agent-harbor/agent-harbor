@@ -57,6 +57,7 @@ This guide distills our house rules (see `AGENTS.md`) plus battle‑tested techn
 ## Finalize
 
 - Verify `git status` is clean and branch points to the new base.
+- **Re-sync the `platform` submodule:** a rebase or merge that moves the `platform` gitlink leaves the submodule checkout at the old commit, so `git status` keeps reporting `platform` as modified. In that state `cargo --locked` fails with "cannot update the lock file" (`ah-rest-server` depends by path on crates in `platform/`, so the clippy and milestone-lint hooks fail the same way), and the Reprobuild pre-push gate refuses the dirty tree. Run `git submodule update --init platform` before testing or pushing; `--reference <other checkout>/.git/modules/platform` skips the fetch when a sibling checkout already has the commit. The same applies after checking out a branch that pins a different `platform` commit. A push from such a checkout gets a warning from the `submodule-checkout-current` pre-push hook naming the command. Opting in to `submodule.recurse=true` makes rebase, pull, checkout and switch move the checkout themselves, but it also makes `git reset --hard` discard uncommitted edits in `platform`, and it needs `push.recurseSubmodules=no` written after it; the hook installer sets neither. The commands and the costs are in `docs/contributors/how-to-fix-pre-commit-issues.md` ("Opting in to `submodule.recurse`").
 - If rebasing a shared branch, force-push with care: `git push --force-with-lease origin <branch>`.
 - Document tricky resolutions in commit messages or a short note in related docs so future rebases go smoother.
 
@@ -64,6 +65,7 @@ This guide distills our house rules (see `AGENTS.md`) plus battle‑tested techn
 
 - Stuck mid-rebase: `git rebase --abort` to reset, or `git rebase --skip` to drop a faulty commit (only if intentional).
 - Reused rebase directory warning: remove stale `.git/rebase-merge` only when sure no work will be lost.
+- `platform` shows as modified right after the rebase, or `cargo --locked` says it cannot update the lock file: the submodule checkout is stale; see Finalize.
 - Conflicted lockfiles: prefer regenerating with the project’s tooling, then re-stage; never hand-edit unless trivial.
 
 Following this playbook keeps rebases reproducible, minimizes regressions, and respects the project’s quality bar.

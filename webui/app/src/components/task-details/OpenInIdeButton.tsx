@@ -12,6 +12,7 @@ import {
   buildOpenIdeTaskUrl,
   buildRemoteIdeInstructions,
   isLocalConnectionMode,
+  isOpenIdePreference,
   normalizeOpenIdePreference,
   type OpenIdeTaskLinkInput,
   type OpenIdePreference,
@@ -50,6 +51,9 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
   const [selectedIde, setSelectedIde] = createSignal<OpenIdePreference>(
     normalizeOpenIdePreference(props.initialIdePreference ?? DEFAULT_OPEN_IDE_PREFERENCE),
   );
+  // Whether the user has an editor stored (or picked one here): until then the
+  // link says `ide=ask`, and the app asks once (AUL-AREQ3).
+  const [ideChosen, setIdeChosen] = createSignal(props.initialIdePreference !== undefined);
   const [remoteInstructionsOpen, setRemoteInstructionsOpen] = createSignal(false);
   const [errorMessage, setErrorMessage] = createSignal<string | null>(null);
   const [copyFeedback, setCopyFeedback] = createSignal<string | null>(null);
@@ -60,7 +64,7 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
   const openInput = createMemo<OpenIdeTaskLinkInput>(() => {
     const input: OpenIdeTaskLinkInput = {
       taskId: props.taskId,
-      idePreference: selectedIde(),
+      idePreference: ideChosen() ? selectedIde() : 'ask',
     };
     const currentSessionId = sessionId();
     const currentWorkspace = workspace();
@@ -76,16 +80,25 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
     void preferencesClient()
       .getUserPreferences()
       .then(preferences => {
+        // A pick made while this loaded wins over what was stored.
+        if (pickedHere) return;
         setSelectedIde(normalizeOpenIdePreference(preferences.open_ide_preference));
+        setIdeChosen(isOpenIdePreference(preferences.open_ide_preference));
       })
       .catch(() => {
         // Preference loading should never block the primary Open IDE action.
       });
   });
 
-  const persistIdePreference = (preference: OpenIdePreference) => {
-    if (selectedIde() === preference) return;
+  let pickedHere = false;
+  const persistIdePreference = (value: string) => {
+    // The "not set" entry is not a choice.
+    if (!isOpenIdePreference(value)) return;
+    const preference = value;
+    pickedHere = true;
+    if (selectedIde() === preference && ideChosen()) return;
     setSelectedIde(preference);
+    setIdeChosen(true);
     setErrorMessage(null);
     void preferencesClient()
       .updateUserPreferences({ open_ide_preference: preference })
@@ -131,15 +144,17 @@ export function OpenInIdeButton(props: OpenInIdeButtonProps) {
       <select
         id={controlId()}
         class="rounded border border-bdr bg-surface-hover px-2 py-1 text-xs text-secondary focus:border-brand/50 focus:outline-none"
-        value={selectedIde()}
-        onInput={event =>
-          persistIdePreference(normalizeOpenIdePreference(event.currentTarget.value))
-        }
-        onChange={event =>
-          persistIdePreference(normalizeOpenIdePreference(event.currentTarget.value))
-        }
+        value={ideChosen() ? selectedIde() : ''}
+        onInput={event => persistIdePreference(event.currentTarget.value)}
+        onChange={event => persistIdePreference(event.currentTarget.value)}
         data-testid="open-ide-preference"
       >
+        {/* Until an editor is stored the link says ide=ask and the app asks once (AUL-AREQ3). */}
+        <Show when={!ideChosen()}>
+          <option value="" disabled>
+            Editor: ask
+          </option>
+        </Show>
         <For each={OPEN_IDE_OPTIONS}>
           {option => <option value={option.id}>{option.label}</option>}
         </For>

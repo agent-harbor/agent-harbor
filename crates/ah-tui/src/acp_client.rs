@@ -2833,8 +2833,9 @@ where
 ///
 /// Search order:
 /// 1. AH_COMMAND_TRACE_SHIM environment variable (explicit override)
-/// 2. Development build detection (if exe in target/debug or target/release)
-/// 3. Production installation (same dir as exe, then system lib paths)
+/// 2. The shim already loaded into this process ([`loaded_command_trace_shim`])
+/// 3. Development build detection (if exe in target/debug or target/release)
+/// 4. Production installation (same dir as exe, then system lib paths)
 ///
 /// Returns None if the shim is not found (graceful fallback, no build invocation).
 fn find_installed_shim() -> Option<PathBuf> {
@@ -2861,6 +2862,14 @@ fn find_installed_shim() -> Option<PathBuf> {
             path = %shim_path.display(),
             "AH_COMMAND_TRACE_SHIM set but file not found"
         );
+    }
+
+    // 2. The shim this process already runs under. The agent is given the
+    //    same file, so this process's shim, which propagates itself onto the
+    //    agent's spawn, adds nothing and the agent loads one copy.
+    if let Some(loaded) = loaded_command_trace_shim() {
+        tracing::debug!(path = %loaded.display(), "Using the shim loaded into this process");
+        return Some(loaded);
     }
 
     let exe_path = match std::env::current_exe() {
@@ -2937,6 +2946,110 @@ fn find_installed_shim() -> Option<PathBuf> {
         "Command trace shim not found - command tracing will be disabled"
     );
     None
+}
+
+/// The command-trace shim loaded into this process, by the file the loader
+/// loaded it from: an `ah acp-client` started by a recorder runs under the
+/// recorder's shim, which propagates itself onto every process this one
+/// starts.
+///
+/// Giving the agent a shim found by searching instead (cargo's `deps/`
+/// artifact, while the recorder found the copy one level up) gave it two
+/// copies of the shim (`specs/Command-Execution-Tracing.md`, "Several copies
+/// of the shim"; on macOS before the copies were guarded, the agent died with
+/// `SIGSEGV` at its first command).
+///
+/// Every loaded image is looked at, not only the first one that exports the
+/// stackable-hooks propagation registry: another library built on
+/// stackable-hooks (the AgentHarborFS interpose shim) loaded ahead of the
+/// command-trace shim exports the same registry, and a `dlsym` of it would
+/// name that library and miss the shim. An image is accepted when its file
+/// name is the shim's artifact name and the file is still there.
+fn loaded_command_trace_shim() -> Option<PathBuf> {
+    loaded_image_paths().into_iter().find(|path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(ah_command_trace_proto::shim_artifact::is_shim_file_name)
+            && path.is_file()
+    })
+}
+
+/// The files of the images the dynamic loader has loaded into this process,
+/// in load order (`_dyld_image_count` / `_dyld_get_image_name`,
+/// <https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/dyld.3.html>).
+#[cfg(target_os = "macos")]
+fn loaded_image_paths() -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    // `<mach-o/dyld.h>`, declared here: the `libc` crate deprecates its own
+    // declarations in favour of another crate, while these are stable dyld
+    // API (`stackable-hooks` declares them the same way).
+    unsafe extern "C" {
+        fn _dyld_image_count() -> u32;
+        fn _dyld_get_image_name(image_index: u32) -> *const std::ffi::c_char;
+    }
+    // SAFETY: `_dyld_get_image_name` returns null for an index past the end
+    // (an image unloaded since the count was taken) or a NUL-terminated path
+    // the loader owns while the image stays loaded; it is copied out at once.
+    unsafe {
+        (0.._dyld_image_count())
+            .filter_map(|index| {
+                let name = _dyld_get_image_name(index);
+                (!name.is_null()).then(|| {
+                    PathBuf::from(std::ffi::OsStr::from_bytes(
+                        std::ffi::CStr::from_ptr(name).to_bytes(),
+                    ))
+                })
+            })
+            .collect()
+    }
+}
+
+/// The files of the objects the dynamic linker has loaded into this process,
+/// in load order (`dl_iterate_phdr(3)`,
+/// <https://man7.org/linux/man-pages/man3/dl_iterate_phdr.3.html>). The main
+/// program is reported with an empty name and so is left out.
+#[cfg(target_os = "linux")]
+fn loaded_image_paths() -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    unsafe extern "C" fn collect(
+        info: *mut libc::dl_phdr_info,
+        _size: libc::size_t,
+        paths: *mut libc::c_void,
+    ) -> libc::c_int {
+        // SAFETY: `dl_iterate_phdr` passes a valid `info` for the duration of
+        // the call, and `paths` is the `Vec` handed to it below.
+        unsafe {
+            let paths = &mut *(paths as *mut Vec<PathBuf>);
+            let name = (*info).dlpi_name;
+            if !name.is_null() {
+                let bytes = std::ffi::CStr::from_ptr(name).to_bytes();
+                if !bytes.is_empty() {
+                    paths.push(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)));
+                }
+            }
+        }
+        0
+    }
+
+    let mut paths: Vec<PathBuf> = Vec::new();
+    // SAFETY: the callback only reads the `info` it is given and appends to
+    // `paths`, which outlives the call; it never unwinds.
+    unsafe {
+        libc::dl_iterate_phdr(
+            Some(collect),
+            &mut paths as *mut Vec<PathBuf> as *mut libc::c_void,
+        );
+    }
+    paths
+}
+
+/// Not looked for where the loader offers no list of loaded images to this
+/// crate (Windows, and other systems): the search order then starts at the
+/// build and install paths.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn loaded_image_paths() -> Vec<PathBuf> {
+    Vec::new()
 }
 
 /// Set up command tracing infrastructure if task_manager_socket is configured.
@@ -3797,6 +3910,64 @@ mod tests {
     use chrono::Utc;
     use std::time::Duration;
 
+    /// The list [`loaded_command_trace_shim`] searches is the loader's own:
+    /// it names the C library this test binary runs with, by an absolute
+    /// path to an existing file (on macOS the shared cache keeps no file for
+    /// it, so only the name is checked there).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn loaded_image_paths_lists_the_c_library() {
+        let paths = loaded_image_paths();
+        let libc_image = paths.iter().find(|path| {
+            path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+                name == "libSystem.B.dylib"
+                    || name.starts_with("libc.so")
+                    || name.starts_with("libc.musl")
+            })
+        });
+        let Some(libc_image) = libc_image else {
+            panic!("the loaded images must include the C library: {paths:?}");
+        };
+        assert!(libc_image.is_absolute(), "{libc_image:?}");
+        #[cfg(target_os = "linux")]
+        assert!(libc_image.is_file(), "{libc_image:?}");
+    }
+
+    /// The loaded shim is the one the loader was told to insert: none for a
+    /// test binary run plainly (the search then falls through to the build
+    /// and install paths), and the shim's file when the binary is run with
+    /// `DYLD_INSERT_LIBRARIES` / `LD_PRELOAD` naming it (as under an Agent
+    /// Harbor session, or run by hand that way to check the positive case).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn loaded_shim_is_the_one_the_loader_inserted() {
+        let variable = if cfg!(target_os = "macos") {
+            "DYLD_INSERT_LIBRARIES"
+        } else {
+            "LD_PRELOAD"
+        };
+        let canonical = |path: &std::path::Path| std::fs::canonicalize(path).ok();
+        let inserted = std::env::var(variable).unwrap_or_default();
+        let expected = inserted
+            .split([':', ' '])
+            .map(std::path::Path::new)
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(ah_command_trace_proto::shim_artifact::is_shim_file_name)
+                    && path.is_file()
+            })
+            .and_then(canonical);
+        let found = loaded_command_trace_shim().as_deref().and_then(canonical);
+        // A shim told to hide its preload entry (`AH_CMDTRACE_HIDE_PRELOAD_ENV`,
+        // set by some session launchers) removes the variable this compares
+        // against, while it stays loaded.
+        if expected.is_none() && std::env::var_os("AH_CMDTRACE_HIDE_PRELOAD_ENV").is_some() {
+            return;
+        }
+        assert_eq!(found, expected, "{variable}={inserted:?}");
+    }
+
     /// A failed run exits with the provider error that failed it, not with
     /// whatever was logged while the bridge shut down afterwards.
     #[test]
@@ -4322,6 +4493,7 @@ mod tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: Some(task_manager_sock.clone()),
+            database: None,
             build: None,
             commit: None,
             log_file: None,
@@ -4747,6 +4919,7 @@ mod tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: served.map(PathBuf::from),
+            database: None,
             build: None,
             commit: None,
             log_file: None,

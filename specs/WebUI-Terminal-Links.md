@@ -82,8 +82,12 @@ The terminal recognizes these tokens, and only these:
   or `-w`, e.g. `webui-term@agent-upgrades`) — in three spellings: the label
   itself, `@<label>` (how managers address a session) and
   `<host>:<label>` (`workspace.host`, e.g.
-  `nixos-ci-bare-003:webui-term@agent-upgrades`). A session the hub reports
-  a handle for is spelled with the handle instead (TLINK-AREQ9).
+  `nixos-ci-bare-003:webui-term@agent-upgrades`). A session the hub reports a handle for, held or superseded, is spelled with
+  the handle instead (TLINK-AREQ9). A held handle's name is a session name
+  too, written short as `@<name>` or, when it holds `@`, bare
+  (`hub-launch@agent-upgrades`), as
+  [Session-Handles.md SH-AREQ7](Session-Handles.md#sh-areq7-a-handle-is-accepted-wherever-a-session-id-is-statusproposed)
+  resolves a short handle.
 - **Session handles** (TLINK-AREQ9): `<host>:<name>`, the tmux
   `host:window` slug (`nixos-ci-bare-002:hub-session-identity@agent-upgrades`,
   `nixos-ci-bare-003:hub-launch`).
@@ -132,8 +136,13 @@ after it resolved, and the resolution is what the click acts on:
     sessions first). The terminal asks for 8 characters, where the CLI asks
     for 4, because the text was not typed as an id. An ambiguous prefix is
     not a link.
-  - A name links when it is exactly one listed session's label,
-    case-sensitively. Its bare spelling links only when the label has the
+  - A name links when it is exactly one listed session's handle name or
+    label, case-sensitively. A held handle claims its spellings (`<host>:<name>`,
+    `@<name>`, the bare name) ahead of every label, since an older session of
+    the same tmux window is often described by the window's name; a spelling
+    two sessions' labels or handle names share is not a link. A letters-only
+    handle name (`main`, `test`) is not written short: `@main` is a git ref,
+    a decorator or a JSDoc tag far more often than a session. Its bare spelling links only when the name has the
     fleet's shape, one word holding `@` or `:` (`webui-term@agent-upgrades`).
     Any other label (`review`, `e2e`, `agent-harbor`, "Fix the login bug")
     links only as `@label` or `<host>:label`, so an ordinary word, a
@@ -287,9 +296,15 @@ by:_ panel unit test comparing written and received bytes (`tlink_areq8_*`).
 _Operator request R32, 2026-11-06._ A session's **handle** is `<host>:<name>`:
 the host it runs on and the tmux window name it was launched as, with any
 `@manager`. This is the `host:window` slug agents quote
-(`nixos-ci-bare-002:hub-session-identity@agent-upgrades`). The hub reports
-it as the session's `handle`; a session launched without a name has none. The
-hub-session-identity work owns the handle, and
+(`nixos-ci-bare-002:hub-session-identity@agent-upgrades`).
+[Session-Handles.md](Session-Handles.md) owns the handle: every session gets
+one (SH-AREQ1, SH-AREQ3), the hub reports it as
+`handle: { scope, qualifier, name, display }` (SH-AREQ6), and the terminal
+compares its `display`, `<qualifier>:<name>`, which for the `host` scope
+of a home fleet is the host and the window name. A session written before
+handles existed, or stored where handles are not kept yet, has none. A handle
+marked `superseded` moved to another session (SH-AREQ5) and is not this
+session's handle.
 [WebUI-PRD.md WSID-AREQ1](WebUI-PRD.md#wsid-areq1-a-session-shows-its-hostname-handle-the-one-agents-quote-statusproposed)
 says where the WebUI shows it. This requirement says what the terminal does
 with one.
@@ -297,9 +312,14 @@ with one.
 - **Shape.** A handle token is a host, then `:`, then a name:
   - **Host:** 1–253 letters, digits, `-`, `_` and `.`, starting with a
     letter or digit and not ending in `.`.
-  - **Name:** 1–128 letters, digits, `_`, `.`, `@` and `-`, starting with a
-    letter, digit or `_`. A trailing `.` or `@` is sentence punctuation, not
-    part of the name.
+  - **Name:** a name as Session-Handles.md SH-AREQ2 writes it: lowercase
+    letters, digits, `.`, `_` and `-`, starting with a letter or digit, with
+    at most one inner `@`. A child session's name adds `.<suffix>` to its
+    parent's (SH-AREQ1), so the token allows 128 characters where SH-AREQ2
+    allows 64. A child whose suffix has an uppercase letter, or whose name is
+    longer, is not recognized. A trailing `.` or `@` is sentence punctuation, not part of the
+    name. Text with an uppercase name or a second `@` cannot be a handle and
+    is not asked about.
   - **Boundaries:** it is bounded like every other token. The host and name
     are taken whole, as far as their characters run. The token is part of
     something else when it follows a word character (any letter or digit,
@@ -310,30 +330,30 @@ with one.
   - **Digits:** an all-digit name is a port or a line number
     (`localhost:3000`, `Cargo.toml:12`), not a handle.
 - **Resolution, no false positives.** A handle links only when the hub
-  knows it. The host is compared case-insensitively and the name exactly:
-  1. A listed session whose `handle` is the token links.
-  2. A listed session with no `handle` links when its
-     `<workspace.host>:<description>` is the token (the TLINK-AREQ1 name
-     spelling).
-  3. When no listed session matches but the token's host is one the list
-     names, the terminal asks the hub with `GET /api/v1/sessions/{handle}`,
-     the same route as for an id.
-     - The token links when the hub answers with a session whose `handle` is
-       the token.
-     - `404` (unknown) and `409` (`ambiguous_handle`: two live sessions
-       claim it) are answers, not failures.
-     - Every hub answer about a handle, found or not, is kept for 60 s and
-       then asked again: tmux window names are reused, so after a relaunch
-       the handle may name another session. Spellings that differ only in
-       the host's case share one answer.
-     - At most 4 handles of a row and 16 of a link list (TLINK-AREQ5) are
-       asked about, because every `<listed host>:<word>` has the shape, a
-       shell prompt's `host:dir` included.
+  knows it. The host is compared case-insensitively and the name exactly: 1. A listed session that holds the token as its `handle` (not superseded)
+  links. 2. A listed session that never had a `handle` links when its
+  `<workspace.host>:<description>` is the token (the TLINK-AREQ1 name
+  spelling). 3. When no listed session matches but the token's host is one the list
+  names (a `workspace.host` or a listed handle's qualifier), the terminal asks the hub with `GET /api/v1/sessions/{handle}`,
+  the same route as for an id.
+  - The token links when the hub answers with a session whose `handle` is
+    the token. A handle no live session holds resolves to the session that
+    held it last, flagged `superseded` (SH-AREQ7), and links to it.
+  - `404` (unknown) and `409` (`ambiguous_session_reference`: more than
+    one live session answers to it) are answers, not failures.
+  - Every hub answer about a handle, found or not, is kept for 60 s and
+    then asked again: tmux window names are reused, so after a relaunch
+    the handle may name another session. Spellings that differ only in
+    the host's case share one answer.
+  - At most 4 handles of a row and 16 of a link list (TLINK-AREQ5) are
+    asked about, because every `<listed host>:<word>` has the shape, a
+    shell prompt's `host:dir` included.
   4. A host the list does not name is never asked about, so `key:value` text
      never becomes a request.
 
   Two listed sessions with the same handle make it not a link. The viewed
-  session is not linked to itself.
+  session is not linked to itself, and its own handle still claims its
+  extent, so nothing inside it links to the session it replaced.
 
 - **Precedence.** A handle the list holds (rules 1 and 2) claims its whole
   extent, ahead of the other tokens it overlaps:
@@ -345,10 +365,11 @@ with one.
   token and is asked about only when none of them covers it. So text that
   merely has the shape, such as `Cargo.toml:dependencies` (grep output),
   `0f5c77d1:running` or `<host>:Fix the login bug`, keeps the link it had
-  without handles. The one exception is a bare name that lies inside such a
-  handle and does not start with it. That name does not link: on the
+  without handles. The one exception is a bare name that lies inside any handle
+  token and does not start with it. That name does not link: on the
   handle's host the same window name may be another session, which the
-  hub's answer names instead.
+  hub's answer names instead, and on a host the list does not name the text
+  names a session the hub does not know.
 
 - **Action.** As for any session link (TLINK-AREQ3): a client-side route
   change to the session's page.
@@ -369,7 +390,7 @@ sidebar's list does under TDP-AREQ14) built from `GET /api/v1/sessions`
 session token, then at most once every 30 s, and only when a token missed —
 a session started after the last read is found on the next miss. A failed
 read keeps the last good directory. Each entry is the session id, its
-`description`, its `workspace.host` and its `handle` (TLINK-AREQ9). Matching is pure
+`description`, its `workspace.host` and its `handle` unless superseded (TLINK-AREQ9). Matching is pure
 (`session-link-directory.ts`) and is tested without a network.
 
 ## Non-goals

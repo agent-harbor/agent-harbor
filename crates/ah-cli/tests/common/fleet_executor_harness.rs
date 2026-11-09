@@ -7,7 +7,7 @@
 //! it by path beside `oss_hub_harness.rs`.
 //!
 //! An executor is a real `ah server enrollment-agent` enrolled through
-//! `ah enroll install` with a freshly minted bootstrap token; the only stand-in
+//! `ah login --bootstrap-token-file` with a freshly minted bootstrap token; the only stand-in
 //! is the agent binary it finds on its `PATH`, a script named after the agent
 //! that records where it ran and then runs the test's body.
 

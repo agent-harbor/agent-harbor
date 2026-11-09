@@ -322,6 +322,7 @@ for line in sys.stdin:
                         workers: &[],
                         priority: Default::default(),
                         description: None,
+                        name: None,
                     })
                     .await;
             });
@@ -958,6 +959,7 @@ mod settlement {
                     workers: &[],
                     priority: Default::default(),
                     description: None,
+                    name: None,
                 })
                 .await;
             ah_cli::session_report::start_report(
@@ -1759,6 +1761,18 @@ mod settlement {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial_test::serial(env, ah_sub_session_settlement)]
     async fn r5_real_supervisor_preserves_jobs_before_retirement() {
+        // The pre-teardown observation finds the session's surviving jobs by
+        // their `AH_SESSION_ID` environment, which only Linux serves for
+        // another process (`session_settle::surviving_session_processes`
+        // answers `None` elsewhere; macOS withholds every other process's
+        // environment: issues/2026-10-20-macos-withholds-another-process-
+        // environment.org). The `setsid` job below is util-linux too.
+        if !cfg!(target_os = "linux") {
+            ci_skip_tracker::skip_void!(
+                "the supervisor's pre-teardown job observation reads other processes' \
+                 environments, which only Linux serves"
+            );
+        }
         let _env = env_snapshot::EnvSnapshot::take();
         let session = Session::launched("supervisor-retirement", "claude", Some("parent")).await;
         let output = Command::new(env!("CARGO_BIN_EXE_ah"))

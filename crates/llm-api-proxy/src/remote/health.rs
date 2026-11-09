@@ -91,6 +91,15 @@ impl AccountHealthMonitor {
         self.lock().is_unhealthy(&ah_account_limits::account_id(agent, name))
     }
 
+    /// Whether `name` of `agent` is unhealthy for a cause only an operator
+    /// clears (its organization refused it): selection never offers it,
+    /// not even as the load fallback.
+    pub fn needs_operator(&self, agent: AgentSoftware, name: &str) -> bool {
+        self.lock()
+            .record(&ah_account_limits::account_id(agent, name))
+            .is_some_and(AccountHealthRecord::needs_operator)
+    }
+
     /// Every record, by account id (`<agent>:<name>`), for the admin
     /// surface's status and metrics (`crate::remote::observability`).
     pub fn records(&self) -> Vec<AccountHealthRecord> {
@@ -142,8 +151,34 @@ impl AccountHealthMonitor {
         transition
     }
 
+    /// The provider refused the credential of `name` of `agent` because the
+    /// account's organization does not allow its subscription login
+    /// ([`ah_credentials::account_health::is_organization_refusal`]): the
+    /// account is unhealthy at once, until an operator verifies it again.
+    /// Persists.
+    pub fn record_organization_refusal(
+        &self,
+        agent: AgentSoftware,
+        name: &str,
+        settings: &HealthSettings,
+    ) -> HealthTransition {
+        let account_id = ah_account_limits::account_id(agent, name);
+        let transition =
+            self.lock().record_organization_refusal(&account_id, health_now_ms(), settings);
+        if transition == HealthTransition::BecameUnhealthy {
+            tracing::warn!(
+                account = %account_id,
+                "the provider says the account's organization does not allow its subscription \
+                 login; the account is unhealthy and needs an operator, sessions move off it"
+            );
+        }
+        self.persist();
+        transition
+    }
+
     /// A successful answer (status below 400) with the credential of `name`
-    /// of `agent`: a suspect or unhealthy account recovers.
+    /// of `agent`: a suspect or unhealthy account recovers (not one its
+    /// organization refused).
     pub fn record_success(&self, agent: AgentSoftware, name: &str) -> HealthTransition {
         let account_id = ah_account_limits::account_id(agent, name);
         let transition = self.lock().record_success(&account_id, health_now_ms());

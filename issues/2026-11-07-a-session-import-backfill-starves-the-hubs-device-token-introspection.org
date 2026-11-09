@@ -1,0 +1,74 @@
+#+TITLE: A session-import backfill starves the hub's device-token introspection
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-07
+  :observed_in: the fleet hub on macbook-2012 (agent-harbor-hub.service, ah 0.6.16, the build of dotfiles pin a7caf6fb40a), under the FSA8 backfill from gpu-server-002
+  :area: crates/ah-rest-server (recording append/finalize and upload-time indexing, device-token introspection), crates/ah-local-db (chat_history session index, SQLite pool)
+  :related: [[file:../milestones/2026-10-21-Fleet-Session-Archive.milestones.org][Fleet-Session-Archive FSA8]]
+  :END:
+
+* Observed
+
+  On 2026-11-07, gpu-server-002 ran the first import into the hub,
+  =ah session import --upload --all --server macbook-2012=, at the importer's
+  default limits: 2 concurrent uploads at 4 MiB/s, low priority on the client.
+  The investigation of a fleet LLM proxy outage reported the following, as
+  relayed by the operator:
+  - The hub stalled on device-token introspection. From 00:35 the remote LLM
+    proxy logged 614 "device token verifier unavailable" refusals.
+  - Each stall made the proxy close capture sessions fail-closed, which left
+    agent sessions across the fleet stuck on =ERR_PROXY_TUNNEL=.
+  - By then the hub's database was 19.7 GB, with =chat_blind_index= at about
+    56.5 million rows. About 1,900 of gpu-server-002's 2,279 importable
+    sessions had been uploaded.
+
+  The backfill was restarted at 07:45 under a client-side layer (concurrency 1,
+  1 MiB/s, low priority), and the dotfiles' stowed =config.toml= now carries the
+  same =[import]= limits (dotfiles =f87d4b5=).
+
+* Expected
+
+  Fleet-Session-Archive.md §3 "Bulk import" rate-limits the importer so that
+  a backfill does not disturb the server. The hub's other duties come first
+  and must keep answering while recordings are uploaded and indexed. Its
+  device-token introspection serves the fleet's LLM proxy, and it serves
+  credentials. Today the only protection is a client-side throttle, which
+  each host must be configured with. A host at the defaults, or several
+  hosts backfilling at once, can starve introspection again.
+
+* Causality test (2026-11-07)
+
+  The investigation reran the backfill at 1 upload, 1 MiB/s, low priority:
+  - 4 introspection probes took 1.1-6.9 s (normally about 2 ms);
+  - the hub stalled at 07:58, 08:05, 08:12 and 08:19-08:20, and 24 capture
+    sessions were closed at 07:58;
+  - after the stop at 08:20:29, 0 of about 800 probes were slow, and the
+    proxy logged 0 verifier errors;
+  - hub RSS rose from about 400 MiB to 1.5 GiB during the backfill.
+  Hub requests queue behind the import's write transactions, so the byte
+  rate is not the lever. The fix is tracked as FSA13 of the
+  Fleet-Session-Archive milestones. The backfill and the fleet-wide import
+  stay stopped until the hub serves introspection independently of import
+  writes.
+
+* Not yet known
+
+  - Where introspection waits. Candidates: the SQLite pool or writer lock,
+    held by recording appends; upload-time indexing
+    (=index_recordings_on_upload=), which writes the session index and its
+    blind-index rows in the same database; or the CPU of a small host.
+  - Whether 56.5 million blind-index rows for about 1,900 sessions is the
+    expected growth. If it is, the fleet's history (about 65 GB of native
+    stores) needs a capacity estimate before every host backfills.
+
+* Next
+
+  Find the contended resource on the hub, for example from slow-statement
+  logs and the pool wait times during a throttled run. Then make the server
+  keep authentication and introspection responsive under import load: a
+  separate pool or connection for auth reads, bounded index batches, or a
+  server-side admission limit on imports. Write the needed limit into
+  §3. FSA8's fleet-wide enable waits for the hub to stay stall-free under
+  one throttled host.

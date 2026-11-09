@@ -19,7 +19,7 @@
 //!   which resolves a `[servers.<name>]` catalog entry (URL + ApiKey auth) and
 //!   calls the real `POST /api/v1/executors/bootstrap-token`.
 //! * The enrollment daemon is a real `ah server enrollment-agent` **process**,
-//!   fed the minted token through the real `ah enroll install --bootstrap-token
+//!   fed the minted token through the real `ah login --bootstrap-token
 //!   --fleet-url`, redeeming it at the real `POST /api/v1/executors/enroll` and
 //!   dialing the real fleet QUIC endpoint with the returned SVID.
 //!
@@ -342,17 +342,16 @@ async fn test_executors_mint_token_then_enroll_install() -> Result<()> {
     //     itself; nothing here fabricates identity material.
     // ---------------------------------------------------------------------
     let install = Command::new(ah_bin())
-        .arg("enroll")
+        .arg("login")
         .arg("--state-dir")
         .arg(&enroll_state)
         .arg("--control-socket")
         .arg(&enroll_control_sock)
-        .arg("install")
-        .arg("--remote-server")
+        .arg("--server")
         .arg(&rest_base)
         .arg("--fleet-url")
         .arg(&fleet_url)
-        .arg("--name")
+        .arg("--enrollment")
         .arg("hubop")
         .arg("--identity-provider")
         .arg("spiffe")
@@ -364,10 +363,10 @@ async fn test_executors_mint_token_then_enroll_install() -> Result<()> {
         .stdout(log.stdio()?)
         .stderr(log.stdio()?)
         .status()
-        .with_context(|| format!("run ah enroll install; {}", log.context()))?;
+        .with_context(|| format!("run ah login --bootstrap-token-file; {}", log.context()))?;
     assert!(
         install.success(),
-        "ah enroll install must succeed; {}",
+        "ah login --bootstrap-token-file must succeed; {}",
         log.context()
     );
 

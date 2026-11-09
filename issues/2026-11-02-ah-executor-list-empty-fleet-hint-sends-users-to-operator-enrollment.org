@@ -50,3 +50,13 @@
 
   issues/2026-11-02-ah-login-hides-why-an-oss-hub-cannot-sign-sessions.org
   (the next obstacle on this path).
+
+* Note (2026-11-08): =ah enroll= was removed
+
+  Login-First-Onboarding M6 folded =ah enroll= into =ah login=, and every
+  form of =ah enroll= is now an unknown command. Read the commands above,
+  which record what was observed at the time, as their =ah login= forms
+  (CLI/login.md § Planned Changes maps each one):
+  =ah enroll install= is the unattended =ah login --bootstrap-token-file=;
+  the hint quoted above now names that form (=crates/ah-cli/src/executor/discovery.rs=),
+  but still does not mention a plain =ah login= for one's own machine.

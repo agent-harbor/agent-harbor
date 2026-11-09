@@ -27,7 +27,7 @@
 //!
 //! # Device name is *not* an identity
 //!
-//! [`resolve_device_name`] produces the human-facing label (`ah enroll list`,
+//! [`resolve_device_name`] produces the human-facing label (`ah login list`,
 //! the WebUI fleet view, the tray tooltip). §2.4.3 is explicit that it "is
 //! never used as an identity" — it is display metadata only, it is
 //! user-settable via `ah login --device-name`, and nothing in this module
@@ -520,7 +520,7 @@ pub fn os_user_id() -> Result<String, DeviceIdError> {
 
 /// The human-facing device name (§2.4.3).
 ///
-/// This is **display metadata**: `ah enroll list`, the WebUI fleet view and the
+/// This is **display metadata**: `ah login list`, the WebUI fleet view and the
 /// tray tooltip render it, and nothing derives identity from it. An explicit
 /// `ah login --device-name` wins; otherwise the hostname is used; if even that
 /// is unavailable the caller gets a neutral placeholder rather than an error,

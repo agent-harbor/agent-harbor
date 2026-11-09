@@ -2604,6 +2604,9 @@ controlling TTY is available for tmux.",
                 experimental_features,
                 terminal_config: None,
                 account_limits: account_limits_source(),
+                // The remote server's inbox, over the dashboard's own client.
+                inbox: Some(Arc::new(rest_client.clone())
+                    as ah_tui::view_model::dashboard_inbox::InboxSource),
             })
         } else {
             // Local mode
@@ -2794,6 +2797,7 @@ controlling TTY is available for tmux.",
                 experimental_features,
                 terminal_config: None,
                 account_limits: account_limits_source(),
+                inbox: local_daemon_inbox_source(),
             })
         };
         deps
@@ -2892,6 +2896,7 @@ controlling TTY is available for tmux.",
             terminal_config: None,
             // Headless recording shows no dashboard.
             account_limits: None,
+            inbox: None,
         })
     }
 
@@ -2920,6 +2925,28 @@ controlling TTY is available for tmux.",
             tui_config,
         )
         .await
+    }
+}
+
+/// The local daemon's inbox for the dashboard (Inbox-Prioritization M7): its
+/// `GET /api/v1/inbox`, which merges the inboxes of the servers it is
+/// connected to into its own. The daemon is running by now (the dashboard's
+/// task manager just connected to it); `None`, and the dashboard's own order,
+/// when its REST address cannot be found.
+fn local_daemon_inbox_source() -> Option<ah_tui::view_model::dashboard_inbox::InboxSource> {
+    let base_url = match crate::rest_cli::discover_local_daemon_rest_base_url() {
+        Ok(base_url) => base_url,
+        Err(error) => {
+            tracing::warn!(error = %error, "the dashboard shows no inbox order: no daemon REST address");
+            return None;
+        }
+    };
+    match ah_rest_client::RestClient::from_url(&base_url, AuthConfig::default()) {
+        Ok(client) => Some(Arc::new(client)),
+        Err(error) => {
+            tracing::warn!(error = %error, "the dashboard shows no inbox order");
+            None
+        }
     }
 }
 

@@ -1000,6 +1000,8 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionRepoInventorySample(_) => "session_repo_inventory_sample",
         SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
         SessionEvent::SessionGitCommitPatchId(_) => "session_git_commit_patch_id",
+        SessionEvent::AgentCacheReport(_) => "agent_cache_report",
+        SessionEvent::LlmUsage(_) => "llm_usage",
     }
 }
 
@@ -2303,6 +2305,45 @@ impl TaskExecutor {
     ) -> Self {
         self.session_capabilities = Some(capabilities);
         self
+    }
+
+    /// The W3C trace context environment (`AH_TRACEPARENT`) for a session
+    /// launch (OpenTelemetry export, milestone M1).
+    ///
+    /// The campaign is the root of the session's spawn DAG, found by following
+    /// each session's first parent. Its trace id and the session's span id are
+    /// **derived** from those ids ([`ah_otel::SessionTraceIds::derive`]), so a
+    /// sub-session spawned later and a relaunch after a daemon restart land in
+    /// the same trace without the id being stored. A parent that cannot be
+    /// read ends the walk at the last known ancestor (the trace then starts
+    /// there, which is still one connected tree for everything below it).
+    /// `specs/OpenTelemetry-Observability-Export.md` § "W3C Trace Context
+    /// Propagation Across Process Boundaries".
+    async fn session_trace_env(
+        &self,
+        session_id: &str,
+        parent_session_ids: &[String],
+    ) -> Vec<(String, String)> {
+        /// Bound on the ancestor walk: spawn DAGs are shallow, and a corrupt
+        /// parent chain must not stall a launch.
+        const MAX_DEPTH: usize = 64;
+        let mut root = session_id.to_string();
+        let mut parents = parent_session_ids.to_vec();
+        let mut seen = std::collections::HashSet::from([root.clone()]);
+        for _ in 0..MAX_DEPTH {
+            let Some(parent) = parents.first().cloned() else {
+                break;
+            };
+            if !seen.insert(parent.clone()) {
+                break;
+            }
+            root = parent.clone();
+            match self.session_store.get_session(&parent).await {
+                Ok(Some(found)) => parents = found.session.parent_session_ids.clone(),
+                _ => break,
+            }
+        }
+        ah_otel::SessionTraceIds::derive(&root, session_id).session.env_pairs()
     }
 
     /// The session capability environment for `session_id`, appended after
@@ -3866,6 +3907,9 @@ impl TaskExecutor {
 
         let mut env_vars = self.agent_env_overrides.clone();
         apply_resume_launch_env(&mut env_vars, launch_config);
+        // A relaunch resumes the session's trace (see `session_trace_env`).
+        env_vars
+            .extend(self.session_trace_env(session_id, &session.session.parent_session_ids).await);
         env_vars.push(("AH_TASK_MANAGER_DIRECT_SOCKET".to_string(), "1".to_string()));
 
         let envelope = envelope_launch(launch_context.plan.as_ref(), &agent_type, &mut env_vars);
@@ -5544,6 +5588,12 @@ impl TaskExecutor {
         // Reporting is a resolved launch fact, even when this SDK session's
         // ledger lives on a different host from its launcher. Scope the
         // snapshot to this id so a nested launch cannot inherit it as its own.
+        // OpenTelemetry (M1): the session's trace context, handed to the
+        // recorder and, through it, to the proxy.
+        env_vars.extend(
+            self.session_trace_env(session_id, &internal_session.session.parent_session_ids)
+                .await,
+        );
         env_vars.push((
             "AH_LAUNCH_REPORTING_CONTEXT".into(),
             serde_json::json!({
@@ -8327,6 +8377,7 @@ impl TaskExecutor {
                             | Ok(ExpectedEventRequest::RateLimitAbsorbed(_))
                             | Ok(ExpectedEventRequest::LlmTraffic(_))
                             | Ok(ExpectedEventRequest::ProxySilence(_))
+                            | Ok(ExpectedEventRequest::TrafficSourceRecords(_))
                             | Ok(ExpectedEventRequest::Shielding(_)) => {
                                 // Sub-agent boundary, LLM API call, tool-result,
                                 // agent-question, and secret-shielding notifications are
@@ -8932,6 +8983,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PromptSubscriberReady(_) => "PromptSubscriberReady",
         TaskManagerMessage::TerminalStatusPublished(_) => "TerminalStatusPublished",
         TaskManagerMessage::ProducerDrained(_) => "ProducerDrained",
+        TaskManagerMessage::ScreenBacklogRequest(_) => "ScreenBacklogRequest",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
         TaskManagerMessage::RecorderControlVerdict(_) => "RecorderControlVerdict",
     }
@@ -9876,6 +9928,11 @@ async fn handle_recorder_connection(
             }
             Ok(TaskManagerMessage::RecorderControlVerdict(_)) => {
                 debug!(session = %session_id, "Received a recorder-control verdict on REST executor socket; ignoring");
+            }
+            Ok(TaskManagerMessage::ScreenBacklogRequest(_)) => {
+                // A viewer's request, read by the recorder's session socket. The
+                // executor socket never serves followers.
+                debug!(session = %session_id, "Received a screen-backlog request on REST executor socket; ignoring");
             }
             Ok(TaskManagerMessage::ProducerDrained(version)) => {
                 // The portable publication barrier. Treat it exactly like the

@@ -29,6 +29,7 @@ use crate::handlers::tasks::validate_workspace_path;
 use crate::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
 use crate::models::{InternalSession, PersistedAgentConfigState, sort_sessions_newest_first};
 use crate::state::AppState;
+use ah_agent_activity::SessionState;
 use ah_core::AgentType as CoreAgentType;
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, LogLevel};
@@ -42,7 +43,7 @@ use ah_fs_snapshots_traits::{
 use ah_local_db::{
     AuditEventStore, AuditEventType, CreateAuditEventParams, FsOperation, FsSnapshotRecord,
     FsSnapshotStore, RecordingsIndexStore, TaskId, TaskLaunchParamsRecord, TaskStore,
-    TenantContext,
+    TenantContext, TenantId,
 };
 use ah_rest_api_contract::redaction::{RedactionPolicy, redact_value};
 use ah_rest_api_contract::*;
@@ -324,6 +325,111 @@ pub(crate) async fn caller_may_address_session(
     }
 }
 
+/// The candidates of an ambiguous session reference that the caller may
+/// address ([`caller_may_address_session`]), in their order: what the
+/// resolve route and an ambiguous `{id}` both decide on (Session-Handles.md
+/// SH-AREQ7), so another team's session is neither listed nor counted.
+async fn visible_candidates(
+    state: &AppState,
+    team_ctx: &ah_local_db::TeamContext,
+    principal: &AuthenticatedTenantPrincipal,
+    request_principal: &RequestPrincipal,
+    candidates: Vec<ah_rest_api_contract::SessionReferenceCandidate>,
+) -> ServerResult<Vec<ah_rest_api_contract::SessionReferenceCandidate>> {
+    let mut visible = Vec::new();
+    for candidate in candidates {
+        if caller_may_address_session(state, team_ctx, principal, request_principal, &candidate.id)
+            .await?
+        {
+            visible.push(candidate);
+        }
+    }
+    Ok(visible)
+}
+
+/// The route [`session_team_scope_middleware`] admits a session without a row
+/// on, for its remote proxy's usage records (LRC-AREQ1).
+const PROXY_USAGE_EVENTS_ROUTE: &str = "/sessions/:id/events";
+
+/// Marks a `GET /api/v1/sessions/{id}/events` request that
+/// [`session_team_scope_middleware`] admitted only for the remote proxy's
+/// usage records of a session the hub holds no row for (LRC-AREQ1).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProxyUsageOnlyStream;
+
+fn request_extensions_admit_proxy_usage_only(extensions: &axum::http::Extensions) -> bool {
+    extensions.get::<ProxyUsageOnlyStream>().is_some()
+}
+
+/// Whether the hub holds a session row for `session_id` in `tenant_ctx`'s
+/// organization, whatever team owns it.
+async fn session_row_exists(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<bool> {
+    session_row_exists_in_org(state, tenant_ctx.org_id().as_str(), session_id).await
+}
+
+/// [`session_row_exists`] for organization `org_id`.
+async fn session_row_exists_in_org(
+    state: &AppState,
+    org_id: &str,
+    session_id: &str,
+) -> ServerResult<bool> {
+    let scope = state
+        .session_store
+        .session_team_scope_for_tenant(session_id, org_id, allow_unscoped_sessions(state))
+        .await
+        .map_err(|error| {
+            tracing::error!(session_id, error = %error, "failed to resolve session ownership");
+            ServerError::Internal("Session ownership authorization is unavailable".to_string())
+        })?;
+    Ok(scope.is_some())
+}
+
+/// The launcher on record of the session `session_id` the hub holds a row
+/// for in organization `org_id` (the user who created its task; `None` when
+/// none is recorded), or `None` when it holds no row for it there
+/// (LRC-AREQ1: the remote proxy's usage records of a session with a row are
+/// its launcher's alone).
+pub(crate) async fn session_launcher_in_org(
+    state: &AppState,
+    org_id: &str,
+    session_id: &str,
+) -> ServerResult<Option<Option<String>>> {
+    if !session_row_exists_in_org(state, org_id, session_id).await? {
+        return Ok(None);
+    }
+    let launcher = ah_local_db::LlmProxyStore::new(state.db.pool())
+        .session_launcher(session_id)
+        .await
+        .map_err(|error| {
+            tracing::error!(session_id, error = %error, "failed to read the session's launcher");
+            ServerError::Internal("Session launcher lookup is unavailable".to_string())
+        })?;
+    // A row the session store sees but the database records no launcher for
+    // is nobody's to post for (unless the deployment's users carry no id).
+    Ok(Some(launcher.flatten()))
+}
+
+/// Whether the caller (`extensions`' authenticated principal) is the user a
+/// remote proxy of its organization bound `session_id`'s usage records to.
+fn usage_bound_to_caller(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    extensions: &axum::http::Extensions,
+    session_id: &str,
+) -> bool {
+    let user_id = extensions
+        .get::<AuthenticatedTenantPrincipal>()
+        .and_then(|principal| principal.user_id.clone());
+    state
+        .proxy_usage
+        .owner_of(tenant_ctx.org_id().as_str(), session_id)
+        .is_some_and(|owner| owner.may_read(user_id.as_deref()))
+}
+
 /// Enforce the selected-team ownership contract before any session handler.
 ///
 /// This lives at the HTTP boundary rather than in selected handlers so native
@@ -414,6 +520,37 @@ pub(crate) async fn session_team_scope_middleware(
         .cloned()
         .unwrap_or_default();
     let request_principal = req.extensions().get::<RequestPrincipal>().cloned().unwrap_or_default();
+    // Session-Handles.md SH-AREQ7: the `{id}` was a reference naming more
+    // than one session (`crate::session_handles::resolve_session_path_reference`
+    // left it unresolved). Decided here, once the caller is authenticated,
+    // among the candidates it may address, as the resolve route decides:
+    // none is not found (under the reference as sent), one is that session,
+    // several are `409` listing them.
+    if let Some(ambiguous) =
+        req.extensions().get::<crate::session_handles::AmbiguousSessionPath>().cloned()
+    {
+        let candidates = ambiguous.candidates.clone();
+        let mut visible = match visible_candidates(
+            &state,
+            &team_ctx,
+            &principal,
+            &request_principal,
+            candidates,
+        )
+        .await
+        {
+            Ok(visible) => visible,
+            Err(error) => return error.into_response(),
+        };
+        return match visible.len() {
+            0 => ServerError::SessionNotFound(ambiguous.reference).into_response(),
+            1 => {
+                let only = visible.remove(0).id;
+                ambiguous.readdress(req, &only).await
+            }
+            _ => crate::session_handles::ambiguous_reference_response(visible),
+        };
+    }
 
     let authorized = match caller_may_address_session(
         &state,
@@ -427,6 +564,30 @@ pub(crate) async fn session_team_scope_middleware(
         Ok(authorized) => authorized,
         Err(error) => return error.into_response(),
     };
+    // LRC-AREQ1: the event stream of a session this hub holds NO row for,
+    // which a remote proxy of the caller's organization bound to the caller
+    // (the user who issued the device token its capture session runs on),
+    // carries that proxy's usage records alone (`crate::proxy_usage`). Only
+    // that route, and the handler is told it was admitted for them, so a row
+    // appearing later is not served on it. A session with a row is never
+    // admitted here: its ordinary team and ownership check above decides.
+    let mut req = req;
+    if !authorized && matched_path.as_str().ends_with(PROXY_USAGE_EVENTS_ROUTE) {
+        let bound_to_caller = state
+            .proxy_usage
+            .owner_of(tenant_ctx.org_id().as_str(), &session_id)
+            .is_some_and(|owner| owner.may_read(principal.user_id.as_deref()));
+        if bound_to_caller {
+            match session_row_exists(&state, &tenant_ctx, &session_id).await {
+                Ok(false) => {
+                    req.extensions_mut().insert(ProxyUsageOnlyStream);
+                    return next.run(req).await;
+                }
+                Ok(true) => {}
+                Err(error) => return error.into_response(),
+            }
+        }
+    }
     if !authorized {
         tracing::warn!(
             target: "ah_audit",
@@ -437,8 +598,14 @@ pub(crate) async fn session_team_scope_middleware(
             "selected team does not own requested session"
         );
         // Fail as not-found so a caller cannot use team selection to enumerate
-        // session ids belonging to another team in the same organization.
-        return ServerError::SessionNotFound(session_id).into_response();
+        // session ids belonging to another team in the same organization. A
+        // handle or prefix the path resolver replaced by this id is named as
+        // sent (SH-AREQ7): the id it resolved to is not the caller's to learn.
+        let shown = req
+            .extensions()
+            .get::<crate::session_handles::SentSessionReference>()
+            .map_or(session_id, |sent| sent.0.clone());
+        return ServerError::SessionNotFound(shown).into_response();
     }
 
     next.run(req).await
@@ -1256,6 +1423,8 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionRepoInventorySample(_) => "session_repo_inventory_sample",
         SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
         SessionEvent::SessionGitCommitPatchId(_) => "session_git_commit_patch_id",
+        SessionEvent::AgentCacheReport(_) => "agent_cache_report",
+        SessionEvent::LlmUsage(_) => "llm_usage",
     }
 }
 
@@ -1449,6 +1618,16 @@ fn event_label(event: &SessionEvent) -> String {
             "Commit patch id: {}",
             String::from_utf8_lossy(&event.commit_sha)
         ),
+        SessionEvent::AgentCacheReport(event) => match (event.warm, event.expires_at) {
+            (true, Some(expires_at)) => format!("Agent cache report: warm until {expires_at}"),
+            _ => "Agent cache report: cold".to_string(),
+        },
+        SessionEvent::LlmUsage(event) => format!(
+            "LLM usage: {} {} ({})",
+            String::from_utf8_lossy(&event.model),
+            String::from_utf8_lossy(&event.role),
+            event.request_id_str()
+        ),
         SessionEvent::SessionPullRequestAttributed(event) => format!(
             "Pull request attributed: {} #{} {}",
             event.forge_kind.as_str(),
@@ -1631,9 +1810,44 @@ struct LegacySessionEventSummary {
     activity: ah_rest_api_contract::types::SessionActivity,
     first_prompt_title: Option<String>,
     selected_model: Option<String>,
+    /// Whether the recorder published a `session.activity.state`: from then
+    /// on its states decide `activity.state`, not the park.
+    state_published: bool,
 }
 
 impl LegacySessionEventSummary {
+    /// Take the recorder's `session.activity.state` (NI-M3), read with the
+    /// inbox fold's parser ([`crate::inbox::PublishedState`]). A state other
+    /// than `waiting_on_operator` releases the park, as the inbox fold does.
+    /// A payload that does not parse changes nothing.
+    fn apply_activity_state(&mut self, payload: &[u8]) {
+        let Some(published) = crate::inbox::PublishedState::parse(payload) else {
+            tracing::warn!("ignoring a session.activity.state payload that does not parse");
+            return;
+        };
+        self.state_published = true;
+        if !published.state.needs_input() {
+            self.activity.awaiting_input = false;
+            self.activity.awaiting_input_source = None;
+        }
+        self.activity.state = Some(published.state.as_str().to_owned());
+        self.activity.state_source = published.source;
+        self.activity.state_since = published.since;
+        self.activity.state_counts = Some(published.counts);
+        self.activity.state_unobservable = Some(published.unobservable);
+    }
+
+    /// The state of a session whose recorder predates `session.activity.state`,
+    /// read from its park and its releases (`legacy-park`).
+    fn legacy_state(&mut self, state: SessionState, at: u64) {
+        if self.state_published || self.activity.state.as_deref() == Some(state.as_str()) {
+            return;
+        }
+        self.activity.state = Some(state.as_str().to_owned());
+        self.activity.state_source = Some("legacy-park".to_owned());
+        self.activity.state_since = Some(at);
+    }
+
     fn observe(&mut self, event: &SessionEvent) {
         self.event_count += 1;
         if self.first_prompt_title.is_none() {
@@ -1659,12 +1873,42 @@ impl LegacySessionEventSummary {
                 self.activity.awaiting_input = true;
                 self.activity.awaiting_input_source =
                     Some(String::from_utf8_lossy(&wait.request).into_owned());
+                self.legacy_state(SessionState::WaitingOnOperator, wait.timestamp);
             }
-            SessionEvent::SessionResumed(_)
-            | SessionEvent::UserInput(_)
-            | SessionEvent::ToolUse(_) => {
+            // Once the recorder publishes its state, a tool call or user
+            // input does not release the park, as in the inbox fold
+            // (`crate::inbox::WaitFold`): a sub-agent's tool calls arrive as
+            // `tool_use` while the main agent's question is open. A resume
+            // still does, and so does any of them for a recorder that
+            // publishes no state.
+            SessionEvent::SessionResumed(_) => {
                 self.activity.awaiting_input = false;
                 self.activity.awaiting_input_source = None;
+                self.legacy_state(SessionState::Working, event.timestamp());
+            }
+            SessionEvent::UserInput(_) | SessionEvent::ToolUse(_) if !self.state_published => {
+                self.activity.awaiting_input = false;
+                self.activity.awaiting_input_source = None;
+                self.legacy_state(SessionState::Working, event.timestamp());
+            }
+            SessionEvent::SessionActivityObservation(observation)
+                if observation.name.as_slice() == ah_agent_activity::STATE_EVENT.as_bytes() =>
+            {
+                self.apply_activity_state(&observation.payload);
+            }
+            SessionEvent::SessionActivityObservation(observation)
+                if observation.name.as_slice()
+                    == ah_agent_activity::CHECKPOINT_EVENT.as_bytes() =>
+            {
+                // A payload that does not parse changes nothing: the last
+                // report stands, and none at all means the checkpoint is unknown.
+                if let Some(report) =
+                    ah_agent_activity::CheckpointReport::from_payload(&observation.payload)
+                {
+                    self.activity.checkpoint_blockers = Some(report.blockers.clone());
+                    self.activity.checkpoint_since = report.holds_since;
+                    self.activity.checkpoint_reported_at = Some(observation.timestamp);
+                }
             }
             SessionEvent::Error(error) => {
                 self.activity
@@ -1818,6 +2062,23 @@ fn non_blank_legacy_metadata_value(value: Option<String>) -> Option<String> {
     } else {
         Some(trimmed.to_string())
     }
+}
+
+/// The daemon's query of the safe checkpoint (Live-Upgrades.md § Safe
+/// checkpoint): `Some(true)` once the runner's published condition has held for
+/// the quiet period at `now_ms`, `Some(false)` while a blocker stands or the
+/// period has not passed, and `None` when the runner published no report (an
+/// older runner), which an upgrade must read as "not reached".
+pub fn session_checkpoint_reached(
+    activity: &ah_rest_api_contract::SessionActivity,
+    now_ms: u64,
+) -> Option<bool> {
+    let blockers = activity.checkpoint_blockers.clone()?;
+    Some(
+        ah_agent_activity::CheckpointReport::from_parts(blockers, activity.checkpoint_since)
+            .at(activity.checkpoint_reported_at?)
+            .reached(now_ms),
+    )
 }
 
 fn legacy_session_summary_from_events<'a>(
@@ -2169,6 +2430,12 @@ fn session_activity_for_status(
     if status.is_terminal() {
         activity.awaiting_input = false;
         activity.awaiting_input_source = None;
+        // The session ended whatever its recorder last published.
+        if activity.state.as_deref() != Some(SessionState::Ended.as_str()) {
+            activity.state = Some(SessionState::Ended.as_str().to_owned());
+            activity.state_source = Some("session-status".to_owned());
+            activity.state_since = None;
+        }
     }
     if *status != SessionStatus::Failed {
         activity.failure_reason = None;
@@ -2180,6 +2447,23 @@ fn reconcile_session_with_event_summary(
     session: &mut Session,
     summary: &LegacySessionEventSummary,
     agent_config_authority: AgentConfigAuthority,
+) {
+    reconcile_session_with_event_summary_and_recorders(
+        session,
+        summary,
+        agent_config_authority,
+        session_has_live_agent_record_process,
+    );
+}
+
+/// [`reconcile_session_with_event_summary`], asking `live_recorder` whether a
+/// session's recorder is running: a list passes its one process-table
+/// snapshot instead of reading the table per session.
+fn reconcile_session_with_event_summary_and_recorders(
+    session: &mut Session,
+    summary: &LegacySessionEventSummary,
+    agent_config_authority: AgentConfigAuthority,
+    live_recorder: impl Fn(&str) -> bool,
 ) {
     if summary.event_count == 0 {
         return;
@@ -2222,7 +2506,8 @@ fn reconcile_session_with_event_summary(
         session.ended_at = None;
     }
 
-    reconcile_session_with_live_recorder_process(session);
+    let live = session_status_is_terminal(&session.status) && live_recorder(&session.id);
+    reconcile_session_with_live_recorder_flag(session, live);
     session.activity = session_activity_for_status(&summary.activity, &session.status);
 
     // Recorder `session_metadata` identifies the process that actually ran,
@@ -2373,11 +2658,25 @@ fn reconcile_session_with_live_recorder_flag(session: &mut Session, live_recorde
     session.ended_at = None;
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread read the process table for recorders (tests
+    /// assert a request reads it once, not once per session).
+    static PROCESS_TABLE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count one read of the process table (tests only).
+fn note_process_table_read() {
+    #[cfg(test)]
+    PROCESS_TABLE_READS.with(|reads| reads.set(reads.get() + 1));
+}
+
 fn session_has_live_agent_record_process(session_id: &str) -> bool {
     if session_id.trim().is_empty() || session_id.as_bytes().contains(&0) {
         return false;
     }
 
+    note_process_table_read();
     session_has_live_agent_record_process_impl(session_id)
 }
 
@@ -2386,10 +2685,12 @@ fn live_agent_record_out_file(session_id: &str) -> Option<PathBuf> {
         return None;
     }
 
+    note_process_table_read();
     live_agent_record_out_file_impl(session_id)
 }
 
 fn live_agent_record_session_ids() -> HashSet<String> {
+    note_process_table_read();
     live_agent_record_session_ids_impl()
 }
 
@@ -2813,6 +3114,22 @@ fn legacy_internal_session_from_summary(
     session_id: &str,
     summary: LegacySessionEventSummary,
 ) -> InternalSession {
+    legacy_internal_session_from_summary_and_recorders(
+        tenant_ctx,
+        session_id,
+        summary,
+        session_has_live_agent_record_process,
+    )
+}
+
+/// [`legacy_internal_session_from_summary`], asking `live_recorder` whether
+/// the session's recorder is running (a list passes its one snapshot).
+fn legacy_internal_session_from_summary_and_recorders(
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    summary: LegacySessionEventSummary,
+    live_recorder: impl Fn(&str) -> bool,
+) -> InternalSession {
     let now = Utc::now();
     let started_at = summary.started_at.or(Some(now));
     let status = summary.status.unwrap_or(SessionStatus::Completed);
@@ -2877,6 +3194,7 @@ fn legacy_internal_session_from_summary(
             head_snapshot: None,
             activity: summary.activity,
             description: None,
+            handle: None,
             withheld: Vec::new(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{session_id}"),
@@ -2892,7 +3210,9 @@ fn legacy_internal_session_from_summary(
         output: None,
         fleet_assignment: None,
     };
-    reconcile_session_with_live_recorder_process(&mut internal.session);
+    let live =
+        session_status_is_terminal(&internal.session.status) && live_recorder(&internal.session.id);
+    reconcile_session_with_live_recorder_flag(&mut internal.session, live);
     internal.session.activity =
         session_activity_for_status(&internal.session.activity, &internal.session.status);
     internal
@@ -3811,6 +4131,12 @@ pub async fn create_session(
         ));
     }
     validate_create_session_acp_launch_command(&request, state.config.deployment_mode)?;
+    // SH-AREQ2: the refusal names the rule broken, never the name sent.
+    if let Some(name) = request.name.as_deref() {
+        ah_domain_types::session_handle::SessionName::parse(name).map_err(|error| {
+            ServerError::BadRequest(format!("name is not a session name: {error}"))
+        })?;
+    }
     // A hosted deployment places this session on one of the org's own
     // executors and never runs it here (Hosted-Tenant-Isolation.md "Hosted
     // session placement"); one with no executor gateway refuses outright.
@@ -3877,11 +4203,28 @@ pub async fn create_session(
             output,
             sandbox: request.sandbox.clone(),
         };
-        Some(serde_json::to_string(&extended).map_err(|err| {
+        let mut config = serde_json::to_value(&extended).map_err(|err| {
             ServerError::Internal(format!(
                 "failed to serialize runtime configuration for session {session_id}: {err}"
             ))
-        })?)
+        })?;
+        // The name the store claims for the session when its row is written
+        // (Session-Handles.md SH-AREQ5); a held one is refused, as `409`.
+        if let serde_json::Value::Object(map) = &mut config {
+            if let Some(name) = request.name.as_deref() {
+                map.insert(
+                    ah_local_db::session_handles::RUNTIME_CONFIG_NAME_KEY.to_string(),
+                    json!(name),
+                );
+            }
+            if request.replace {
+                map.insert(
+                    ah_local_db::session_handles::RUNTIME_CONFIG_REPLACE_KEY.to_string(),
+                    json!(true),
+                );
+            }
+        }
+        Some(config.to_string())
     };
 
     let mut parent_session_ids = request.parent_session_ids.clone();
@@ -3997,9 +4340,14 @@ pub async fn create_session(
         session_store
             .insert_with_launch_params(&session_record, &task_launch_params)
             .await
-            .map_err(|e| {
-                tracing::error!(error = %e, session_id = %session_id, "Failed to create session");
-                ServerError::Internal(format!("Failed to create session: {}", e))
+            .map_err(|e| match e {
+                // The caller's conflict, naming the session that holds the
+                // name (SH-AREQ5).
+                held @ ah_local_db::Error::SessionNameHeld { .. } => ServerError::Database(held),
+                e => {
+                    tracing::error!(error = %e, session_id = %session_id, "Failed to create session");
+                    ServerError::Internal(format!("Failed to create session: {}", e))
+                }
             })?;
     }
 
@@ -4053,6 +4401,7 @@ pub async fn create_session(
             head_snapshot: None,
             activity: Default::default(),
             description: None,
+            handle: None,
             withheld: Vec::new(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{}", session_id),
@@ -4210,6 +4559,7 @@ pub async fn list_sessions(
         reconcile_listed_sessions_with_legacy_recordings(
             &state,
             &persisted_agent_config_states,
+            &live_recorder_session_ids,
             &mut filtered_sessions,
         );
     } else {
@@ -4226,6 +4576,7 @@ pub async fn list_sessions(
         &filters,
         &legacy_candidates,
         &persisted_legacy_ids,
+        &live_recorder_session_ids,
         &mut filtered_sessions,
     );
     // Self-Hosted-Fleet M15: on the workstation's daemon, the sessions of its
@@ -4267,6 +4618,7 @@ pub async fn list_sessions(
         reconcile_listed_sessions_with_legacy_recordings(
             &state,
             &persisted_agent_config_states,
+            &live_recorder_session_ids,
             &mut filtered_sessions,
         );
         apply_recording_reconciled_filters(&mut filtered_sessions, &filters);
@@ -4295,8 +4647,9 @@ pub async fn list_sessions(
     // daemon started (`specs/Live-Upgrades.md` OD-5).
     state.reconnect_window.attach(&mut filtered_sessions);
     // The running sessions whose runner is on an older build than the
-    // installed one (`specs/Live-Upgrades.md` § Display, `runner behind`).
-    state.runner_builds.attach(&mut filtered_sessions).await;
+    // installed one, or with an agent upgrade pending
+    // (`specs/Live-Upgrades.md` § Display).
+    state.upgrade_marks.attach(&mut filtered_sessions).await;
 
     let response_total = session_list_response_total(total)?;
     Ok(Json(SessionListResponse {
@@ -4432,9 +4785,15 @@ fn reconcile_listed_sessions_with_live_recorder_processes(
     }
 }
 
+/// Reconcile a page of listed sessions with their recordings and with the
+/// recorders running now. `live_recorder_session_ids` is the one process-table
+/// snapshot the request took: asking the process table per session ran `ps`
+/// once per listed session on macOS (about 40 ms each), which made a
+/// 200-session list take 9 s.
 fn reconcile_listed_sessions_with_legacy_recordings(
     state: &AppState,
     persisted_agent_config_states: &HashMap<String, PersistedAgentConfigState>,
+    live_recorder_session_ids: &HashSet<String>,
     sessions: &mut [Session],
 ) {
     if !allow_unscoped_sessions(state) {
@@ -4448,9 +4807,17 @@ fn reconcile_listed_sessions_with_legacy_recordings(
         let agent_config_authority =
             listed_agent_config_authority(persisted_agent_config_states.get(&session.id).copied());
         if let Some(summary) = legacy_recording_summary(recordings_dir, &session.id) {
-            reconcile_session_with_event_summary(session, &summary, agent_config_authority);
+            reconcile_session_with_event_summary_and_recorders(
+                session,
+                &summary,
+                agent_config_authority,
+                |id| live_recorder_session_ids.contains(id),
+            );
         }
-        reconcile_session_with_live_recorder_process(session);
+        reconcile_session_with_live_recorder_flag(
+            session,
+            live_recorder_session_ids.contains(&session.id),
+        );
     }
 }
 
@@ -4467,16 +4834,12 @@ fn append_legacy_recording_sessions(
     filters: &FilterQuery,
     candidates: &[String],
     persisted_ids: &HashSet<String>,
+    live_recorder_session_ids: &HashSet<String>,
     sessions: &mut Vec<Session>,
 ) -> usize {
-    if !allow_unscoped_sessions(state) {
-        return 0;
-    }
-    if filters.project_id.is_some() || filters.task_id.is_some() || filters.agent.is_some() {
-        return 0;
-    }
-    let org_id = tenant_id_string(tenant_ctx);
-    if filters.org_id.as_deref().is_some_and(|filter_tenant| filter_tenant != org_id) {
+    if !allow_unscoped_sessions(state)
+        || !recording_only_sessions_admitted(filters, &tenant_id_string(tenant_ctx))
+    {
         return 0;
     }
     let Some(recordings_dir) = state.config.recordings_dir.as_ref() else {
@@ -4494,18 +4857,248 @@ fn append_legacy_recording_sessions(
         let Some(summary) = legacy_recording_summary(recordings_dir, session_id) else {
             continue;
         };
-        let legacy = legacy_internal_session_from_summary(tenant_ctx, session_id, summary).session;
-        if filters
-            .status
-            .as_deref()
-            .is_some_and(|status| !status.eq_ignore_ascii_case(&legacy.status.to_string()))
-        {
+        let Some(legacy) = recording_only_session(tenant_ctx, session_id, summary, filters, |id| {
+            live_recorder_session_ids.contains(id)
+        }) else {
             continue;
-        }
+        };
         existing_ids.insert(session_id.clone());
         sessions.push(legacy);
     }
     sessions.len().saturating_sub(initial_len)
+}
+
+/// Whether the session list's rules admit, under `filters`, the sessions
+/// that exist only as a recording for a caller of organization `org_id`:
+/// such a session carries no project, task or agent, and belongs to the
+/// caller's organization.
+fn recording_only_sessions_admitted(filters: &FilterQuery, org_id: &str) -> bool {
+    filters.project_id.is_none()
+        && filters.task_id.is_none()
+        && filters.agent.is_none()
+        && filters.org_id.as_deref().is_none_or(|filter_org| filter_org == org_id)
+}
+
+/// The session a recording alone describes, as the session list shows it
+/// (reconciled with `live_recorder`), or `None` when the list's status
+/// filter excludes it.
+fn recording_only_session(
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    summary: LegacySessionEventSummary,
+    filters: &FilterQuery,
+    live_recorder: impl Fn(&str) -> bool,
+) -> Option<Session> {
+    let session = legacy_internal_session_from_summary_and_recorders(
+        tenant_ctx,
+        session_id,
+        summary,
+        live_recorder,
+    )
+    .session;
+    let excluded = filters
+        .status
+        .as_deref()
+        .is_some_and(|status| !status.eq_ignore_ascii_case(&session.status.to_string()));
+    (!excluded).then_some(session)
+}
+
+/// The summaries of every recording in a recordings directory, each read
+/// again only when its `events.ahr` changes (its length or modification
+/// time). The inbox reads every recording on each of its reads, and the
+/// cache-expiry notifier reads the inbox on every park and release, so
+/// without it each of those would parse every recording on the host.
+#[derive(Debug, Default)]
+pub(crate) struct RecordingSummaries {
+    entries: std::sync::Mutex<HashMap<String, CachedRecordingSummary>>,
+}
+
+#[derive(Debug)]
+struct CachedRecordingSummary {
+    len: u64,
+    modified: SystemTime,
+    /// `None` for a recording with no session-info events.
+    summary: Option<LegacySessionEventSummary>,
+}
+
+impl RecordingSummaries {
+    /// The session ids whose summaries are cached, for tests that check
+    /// which recordings were read.
+    #[cfg(test)]
+    pub(crate) fn cached_session_ids(&self) -> HashSet<String> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// The session ids of every recording with an `events.ahr`. Blocking IO,
+    /// but no recording is read: it costs one directory listing and one
+    /// `stat` per recording.
+    fn recorded_session_ids(recordings_dir: &FsPath) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(recordings_dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter(|entry| entry.path().is_dir())
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+            .filter(|session_id| {
+                legacy_recording_events_metadata(&ahr_events::events_ahr_path(
+                    recordings_dir,
+                    session_id,
+                ))
+                .is_some()
+            })
+            .collect()
+    }
+
+    /// The session id and summary of each recording in `session_ids`.
+    /// Blocking IO: call it on a blocking thread. A recording that changes
+    /// while it is read is read again next time, because its length or time
+    /// no longer matches. The cache keeps only the recordings asked for, so a
+    /// removed recording, or one whose session the store now holds, is
+    /// forgotten.
+    fn scan(
+        &self,
+        recordings_dir: &FsPath,
+        session_ids: &[String],
+    ) -> Vec<(String, LegacySessionEventSummary)> {
+        let mut seen = HashSet::new();
+        let mut summaries = Vec::new();
+        for session_id in session_ids {
+            let session_id = session_id.as_str();
+            let events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
+            let Some(metadata) = legacy_recording_events_metadata(&events_path) else {
+                continue;
+            };
+            let len = metadata.len();
+            let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            seen.insert(session_id.to_string());
+            let cached = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .get(session_id)
+                .filter(|cached| cached.len == len && cached.modified == modified)
+                .map(|cached| cached.summary.clone());
+            let summary = cached.unwrap_or_else(|| {
+                let summary = legacy_recording_summary(recordings_dir, session_id);
+                self.entries.lock().unwrap_or_else(|poison| poison.into_inner()).insert(
+                    session_id.to_string(),
+                    CachedRecordingSummary {
+                        len,
+                        modified,
+                        summary: summary.clone(),
+                    },
+                );
+                summary
+            });
+            if let Some(summary) = summary {
+                summaries.push((session_id.to_string(), summary));
+            }
+        }
+        self.entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .retain(|session_id, _| seen.contains(session_id));
+        summaries
+    }
+}
+
+/// The sessions `GET /api/v1/sessions` lists from their recording alone (no
+/// store row for the caller's organization and team), for the inbox: the
+/// list's tenant and filter rules (only for a caller that may see unscoped
+/// sessions, which is single-user mode; none under a project, task or agent
+/// filter, or under another organization's filter) and its recorder
+/// reconciliation, but over **every** recording. The list reads only a page
+/// window of the newest recordings; the inbox has no pages, and a parked
+/// session stops writing to its recording, so a window would drop it.
+///
+/// `listed` are the sessions the caller already has from the store; they are
+/// not repeated. Only recordings whose session neither `listed` nor the store
+/// holds are read, so the inbox does not parse the growing recordings of the
+/// sessions it already has; only sessions `candidate` accepts are kept. The
+/// recordings are read on a blocking thread, through `summaries`, which
+/// re-reads only recordings that changed.
+///
+/// See `specs/Inbox-Prioritization.md` § How the server serves it and
+/// `issues/2026-11-08-the-inbox-misses-sessions-that-exist-only-as-a-recording.org`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn recording_only_inbox_sessions(
+    state: &AppState,
+    summaries: &Arc<RecordingSummaries>,
+    org_id: &str,
+    team: Option<&str>,
+    allow_unscoped: bool,
+    filters: &FilterQuery,
+    listed: &[Session],
+    candidate: impl Fn(&SessionStatus) -> bool,
+) -> anyhow::Result<Vec<Session>> {
+    if !allow_unscoped || !recording_only_sessions_admitted(filters, org_id) {
+        return Ok(Vec::new());
+    }
+    let Some(recordings_dir) = state.config.recordings_dir.clone() else {
+        return Ok(Vec::new());
+    };
+    // Built only here, where the caller may see unscoped sessions, so an
+    // organization id that is no tenant id never fails the whole inbox.
+    let tenant_ctx = TenantContext::new(
+        TenantId::new(org_id)
+            .map_err(|error| anyhow::anyhow!("the inbox's organization {org_id:?}: {error}"))?,
+    );
+    // Which recordings have no store row, before any is read: the daemon
+    // writes a recording for every recorded session, so most recordings
+    // belong to sessions the store holds, and theirs are the ones that grow
+    // (their cache entries would miss on every read).
+    let recordings = recordings_dir.clone();
+    let recorded_ids =
+        tokio::task::spawn_blocking(move || RecordingSummaries::recorded_session_ids(&recordings))
+            .await?;
+    let listed = listed.iter().map(|session| session.id.as_str()).collect::<HashSet<_>>();
+    let unlisted = recorded_ids
+        .into_iter()
+        .filter(|session_id| !listed.contains(session_id.as_str()))
+        .collect::<Vec<_>>();
+    if unlisted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let persisted = state
+        .session_store
+        .existing_session_ids_for_team(&unlisted, org_id, team, allow_unscoped)
+        .await?;
+    let unrecorded_in_store = unlisted
+        .into_iter()
+        .filter(|session_id| !persisted.contains(session_id))
+        .collect::<Vec<_>>();
+    let summaries = Arc::clone(summaries);
+    let (recorded, live) = tokio::task::spawn_blocking(move || {
+        let recorded = summaries.scan(&recordings_dir, &unrecorded_in_store);
+        // A running recorder revives a recording whose status is final (or
+        // missing, which reads as completed); read the process table only
+        // when such a recording exists.
+        let may_be_revived = recorded
+            .iter()
+            .any(|(_, summary)| summary.status.as_ref().is_none_or(SessionStatus::is_terminal));
+        let live = if may_be_revived {
+            live_agent_record_session_ids()
+        } else {
+            HashSet::new()
+        };
+        (recorded, live)
+    })
+    .await?;
+    Ok(recorded
+        .into_iter()
+        .filter_map(|(session_id, summary)| {
+            recording_only_session(&tenant_ctx, &session_id, summary, filters, |id| {
+                live.contains(id)
+            })
+        })
+        .filter(|session| candidate(&session.status))
+        .collect())
 }
 
 fn legacy_recording_candidates_for_list(
@@ -4514,14 +5107,8 @@ fn legacy_recording_candidates_for_list(
     filters: &FilterQuery,
 ) -> Vec<String> {
     if !allow_unscoped_sessions(state)
-        || filters.project_id.is_some()
-        || filters.task_id.is_some()
-        || filters.agent.is_some()
+        || !recording_only_sessions_admitted(filters, &tenant_id_string(tenant_ctx))
     {
-        return Vec::new();
-    }
-    let org_id = tenant_id_string(tenant_ctx);
-    if filters.org_id.as_deref().is_some_and(|filter_org| filter_org != org_id) {
         return Vec::new();
     }
     state
@@ -4687,6 +5274,77 @@ async fn local_report(database: &FsPath, session_id: &str) -> Option<serde_json:
     serde_json::from_slice(&bytes).ok()
 }
 
+/// `GET /api/v1/sessions/resolve?ref=<reference>` (`specs/Session-Handles.md`
+/// SH-AREQ7): the session a reference names — an exact id, a full handle, a
+/// short handle or an id prefix, tried in that order
+/// ([`crate::session_handles::resolve_reference`]) — as
+/// `GET /api/v1/sessions/{id}` shows it, `superseded` when the reference was
+/// a handle the session no longer holds; `409` with every candidate when it
+/// names more than one; `404` when it names none.
+///
+/// Only sessions the caller may address count: a candidate outside the
+/// selected team is dropped as the `{id}` routes would refuse it
+/// ([`caller_may_address_session`]), so the answer never discloses another
+/// team's session.
+pub async fn resolve_session_reference(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(team_ctx): Extension<ah_local_db::TeamContext>,
+    principal: Option<Extension<AuthenticatedTenantPrincipal>>,
+    request_principal: Option<Extension<RequestPrincipal>>,
+    State(state): State<AppState>,
+    Query(query): Query<ResolveSessionQuery>,
+) -> ServerResult<Response> {
+    use crate::session_handles::{SessionResolution, resolve_reference};
+    let principal = principal.map(|Extension(principal)| principal).unwrap_or_default();
+    let request_principal =
+        request_principal.map(|Extension(principal)| principal).unwrap_or_default();
+    let may_address = |session_id: String| {
+        let (state, team_ctx, principal, request_principal) =
+            (&state, &team_ctx, &principal, &request_principal);
+        async move {
+            caller_may_address_session(state, team_ctx, principal, request_principal, &session_id)
+                .await
+        }
+    };
+    let resolution = resolve_reference(&state.db, &tenant_ctx, &query.reference)
+        .await
+        .map_err(ServerError::Database)?;
+    let (session_id, superseded) = match resolution {
+        SessionResolution::Found {
+            session_id,
+            superseded,
+        } => (session_id, superseded),
+        SessionResolution::Ambiguous(candidates) => {
+            let mut visible = visible_candidates(
+                &state,
+                &team_ctx,
+                &principal,
+                &request_principal,
+                candidates,
+            )
+            .await?;
+            match visible.len() {
+                0 => return Err(ServerError::SessionNotFound(query.reference)),
+                1 => (visible.remove(0).id, false),
+                _ => {
+                    return Ok(crate::session_handles::ambiguous_reference_response(
+                        visible,
+                    ));
+                }
+            }
+        }
+        // Not in the database: the reference may still be a session this
+        // server holds only in memory, or one of a connected server's
+        // (Self-Hosted-Fleet M15), which `get_session` serves by its id.
+        SessionResolution::NotFound => (query.reference.clone(), false),
+    };
+    if !may_address(session_id.clone()).await? {
+        return Err(ServerError::SessionNotFound(query.reference));
+    }
+    let Json(view) = get_session(Extension(tenant_ctx), State(state), Path(session_id)).await?;
+    Ok(Json(ResolvedSession { view, superseded }).into_response())
+}
+
 /// Get a specific session
 pub async fn get_session(
     Extension(tenant_ctx): Extension<TenantContext>,
@@ -4736,10 +5394,10 @@ pub async fn get_session(
     state
         .reconnect_window
         .attach(std::slice::from_mut(&mut internal_session.session));
-    // Whether its runner is on an older build than the installed one
-    // (`specs/Live-Upgrades.md` § Display, `runner behind`).
+    // Whether its runner is on an older build than the installed one, or an
+    // agent upgrade is pending (`specs/Live-Upgrades.md` § Display).
     state
-        .runner_builds
+        .upgrade_marks
         .attach(std::slice::from_mut(&mut internal_session.session))
         .await;
     // Expose the authoritative Live/Dormant/Resuming liveness alongside the
@@ -5240,6 +5898,7 @@ async fn create_hosted_session_branch(
             ..Default::default()
         },
         description: None,
+        handle: None,
         withheld: Vec::new(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{}", child_session_id),
@@ -5781,6 +6440,7 @@ async fn create_session_branch_from_request(
             ..Default::default()
         },
         description: None,
+        handle: None,
         withheld: Vec::new(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{}", child_session_id),
@@ -8532,7 +9192,8 @@ async fn run_durable_inspection_blocking<T>(
 where
     T: Send + 'static,
 {
-    tokio::task::spawn_blocking(operation).await.map_err(|error| {
+    // `blocking_read` keeps a relayed read relayed on the blocking thread (PLB-AREQ7).
+    crate::session_git::blocking_read(operation).await.map_err(|error| {
         ServerError::Internal(format!(
             "durable terminal inspection response task failed: {error}"
         ))
@@ -9176,7 +9837,17 @@ pub async fn update_session(
 ) -> ServerResult<Json<SessionView>> {
     // Authorization first: a caller who may not see the session learns
     // nothing about which bodies it would have accepted.
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let fleet = match require_tenant_session(&state, &tenant_ctx, &session_id).await {
+        Ok(_) => None,
+        // Self-Hosted-Fleet M15: a session of one of the daemon's connected
+        // servers changes on that server (`specs/Inbox-Prioritization.md`
+        // § "A fleet's inbox through the local daemon", acting on an item).
+        Err(ServerError::SessionNotFound(missing)) => match fleet_session_of(&state, &session_id) {
+            Some(found) => Some(found),
+            None => return Err(ServerError::SessionNotFound(missing)),
+        },
+        Err(error) => return Err(error),
+    };
     // axum answers a body it cannot deserialize with 422; this endpoint's
     // contract is 400 for an unknown level, the same as every other invalid
     // request here.
@@ -9186,6 +9857,14 @@ pub async fn update_session(
             "nothing to update: the body names no field (supported: priority)".to_string(),
         ));
     };
+
+    if let Some((upstream, entry)) = fleet {
+        let mut session = upstream
+            .update_session_priority(&entry.server, &entry.session_id, priority)
+            .await?;
+        crate::handlers::fleet_sessions::set_origin_labels(&mut session.task.labels, &entry);
+        return Ok(Json(SessionView::new(session)));
+    }
 
     let previous = state
         .session_store
@@ -10674,6 +11353,8 @@ mod session_logs_tests {
             parent_session_id: None,
             parent_session_ids: Vec::new(),
             continues_from: None,
+            name: None,
+            replace: false,
         }
     }
 
@@ -12080,8 +12761,25 @@ pub async fn stream_session_events(
     Path(session_id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
 ) -> ServerResult<Sse<SessionSseStream>> {
     tracing::info!(session_id = %session_id, "SSE: stream_session_events called");
+    // LRC-AREQ1: a session this hub holds no row for, admitted by the
+    // session scope middleware only because the caller's organization's
+    // remote proxy announced its capture session: its usage records alone,
+    // whatever row may have appeared since.
+    // A shared view gets none of them (they name the serving accounts).
+    if request_extensions_admit_proxy_usage_only(&extensions) {
+        return match viewer_scope_redacts(&query) {
+            RedactionPolicy::None => Ok(proxy_usage_only_sse(
+                &state,
+                &tenant_ctx,
+                &session_id,
+                &extensions,
+            )),
+            _ => Err(ServerError::SessionNotFound(session_id)),
+        };
+    }
     match require_tenant_session(&state, &tenant_ctx, &session_id).await {
         Ok(_) => {}
         // Self-Hosted-Fleet M15: a fleet session's status, from the daemon's
@@ -12090,6 +12788,12 @@ pub async fn stream_session_events(
             return match fleet_session_of(&state, &session_id) {
                 Some((upstream, entry)) => Ok(
                     crate::handlers::fleet_sessions::fleet_session_events(upstream, entry),
+                ),
+                // LRC-AREQ1: a session this hub holds no row for, which a
+                // remote proxy of the caller's organization bound to the
+                // caller, is served the proxy's usage records alone.
+                None if usage_bound_to_caller(&state, &tenant_ctx, &extensions, &session_id) => Ok(
+                    proxy_usage_only_sse(&state, &tenant_ctx, &session_id, &extensions),
                 ),
                 None => Err(ServerError::SessionNotFound(missing)),
             };
@@ -12105,7 +12809,91 @@ pub async fn stream_session_events(
     // the scope is still selected explicitly so the owner timeline and any
     // authenticated caller can exercise the redaction path directly.
     let policy = viewer_scope_redacts(&query);
-    build_session_event_sse(&state, &session_id, after, policy).await
+    // The remote proxy's usage records ride the owner's stream; a shared view
+    // gets none (they name the serving accounts).
+    // ... and only when they are the session's launcher's: records a proxy
+    // bound before the row existed, to anyone else, are not served on it.
+    // They are pinned to the session's launcher on record: records of anyone
+    // else (a binding made before the row existed) are never served on it,
+    // not even on a stream opened before a rebinding. A session the store
+    // reports but the database holds no launcher row for (a legacy
+    // recording) is pinned to its bound owner, when that is the caller.
+    let binding = state.proxy_usage.owner_of(tenant_ctx.org_id().as_str(), &session_id);
+    let pinned =
+        match session_launcher_in_org(&state, tenant_ctx.org_id().as_str(), &session_id).await? {
+            Some(launcher) => Some(launcher),
+            None => binding
+                .as_ref()
+                .filter(|_| usage_bound_to_caller(&state, &tenant_ctx, &extensions, &session_id))
+                .map(|owner| owner.user_id.clone()),
+        };
+    let usage = match pinned {
+        Some(pinned) if matches!(policy, RedactionPolicy::None) => Some(ProxyUsageFrames {
+            announced: binding.as_ref().is_some_and(|owner| owner.user_id == pinned),
+            frames: proxy_usage_sse_frames(&state, &tenant_ctx, &session_id, pinned, false),
+        }),
+        _ => None,
+    };
+    build_session_event_sse(&state, &session_id, after, policy, usage).await
+}
+
+/// The remote proxy's usage records a session's owner stream merges
+/// (LRC-AREQ1, [`build_session_event_sse`]).
+pub(crate) struct ProxyUsageFrames {
+    /// The records as SSE frames ([`proxy_usage_sse_frames`]).
+    frames: SessionSseStream,
+    /// Whether a remote proxy of the caller's organization had bound the
+    /// session's usage records to an owner when the stream was opened.
+    announced: bool,
+}
+
+/// The remote proxy's usage records of `session_id` for `tenant_ctx`
+/// (`crate::proxy_usage`, LRC-AREQ1) as SSE `session` frames without an id,
+/// so a client's `Last-Event-ID` keeps naming the timeline cursor: the
+/// records are not part of the durable timeline, and a reconnecting client
+/// gets the hub's backlog again (readers count each request once by its
+/// request id).
+///
+/// The frames are `pinned` to one owner's records (`proxy_usage::ProxyUsageBus::stream`):
+/// the bound owner's for a session with no row, the launcher's for a session
+/// with one. With `end_on_unbind` they end when that owner's binding goes.
+fn proxy_usage_sse_frames(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    pinned: Option<String>,
+    end_on_unbind: bool,
+) -> SessionSseStream {
+    Box::pin(
+        state
+            .proxy_usage
+            .stream(
+                tenant_ctx.org_id().as_str(),
+                session_id,
+                pinned,
+                end_on_unbind,
+            )
+            .map(|event| session_event_to_sse(event, RedactionPolicy::None)),
+    )
+}
+
+/// The event stream of a session the hub knows only from its remote proxy's
+/// usage records, for the user they are bound to: those records, live, with
+/// keep-alives. It ends when that binding goes (the client reconnects and is
+/// admitted afresh, or refused), so it never carries another owner's.
+fn proxy_usage_only_sse(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    extensions: &axum::http::Extensions,
+) -> Sse<SessionSseStream> {
+    let user_id = extensions
+        .get::<AuthenticatedTenantPrincipal>()
+        .and_then(|principal| principal.user_id.clone());
+    Sse::new(proxy_usage_sse_frames(
+        state, tenant_ctx, session_id, user_id, true,
+    ))
+    .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
 }
 
 /// Resolve the durable SSE cursor using the public contract's `from` query,
@@ -12138,7 +12926,16 @@ pub(crate) async fn build_session_event_sse(
     session_id: &str,
     after: usize,
     redact: RedactionPolicy,
+    usage: Option<ProxyUsageFrames>,
 ) -> ServerResult<Sse<SessionSseStream>> {
+    // The remote proxy's usage records (LRC-AREQ1) merged into a stream that
+    // follows the session live; the merged stream still ends when the
+    // timeline does.
+    let follows_usage = usage.as_ref().is_some_and(|usage| usage.announced);
+    let usage: SessionSseStream = match usage {
+        Some(usage) => usage.frames,
+        None => Box::pin(stream::pending()),
+    };
     // IMPORTANT: Subscribe to the live broadcaster BEFORE fetching history.
     // This closes the race where events are broadcast after we fetch history
     // but before we subscribe — which would cause those events to be lost.
@@ -12198,7 +12995,7 @@ pub(crate) async fn build_session_event_sse(
         let timeline =
             history_stream.chain(live_stream).map(Some).chain(stream::once(async { None }));
         Box::pin(
-            stream::select(timeline, warmth_stream.map(Some))
+            stream::select(timeline, stream::select(warmth_stream, usage).map(Some))
                 .take_while(|item| futures::future::ready(item.is_some()))
                 .filter_map(|item| async move { item }),
         )
@@ -12214,13 +13011,30 @@ pub(crate) async fn build_session_event_sse(
                 ahr_event_count,
                 redact,
             );
-            Box::pin(history_stream.chain(tail_stream))
+            let timeline =
+                history_stream.chain(tail_stream).map(Some).chain(stream::once(async { None }));
+            Box::pin(
+                stream::select(timeline, usage.map(Some))
+                    .take_while(|item| futures::future::ready(item.is_some()))
+                    .filter_map(|item| async move { item }),
+            )
         } else {
             tracing::info!(
                 session_id = %session_id,
                 "SSE: no live broadcaster or recordings directory, serving historical events only"
             );
-            Box::pin(history_stream)
+            // A running session this hub only mirrors (a direct session whose
+            // events it has not been sent) may still have the remote proxy's
+            // usage records (LRC-AREQ1): the owner's stream follows them when
+            // a remote proxy announced the session. Any other such stream ends
+            // with its history, as it always has: following a record that can
+            // never come would hold the connection (and a graceful shutdown)
+            // open for good.
+            if follows_usage {
+                Box::pin(history_stream.chain(usage))
+            } else {
+                Box::pin(history_stream)
+            }
         }
     } else {
         tracing::info!(
@@ -15690,6 +16504,7 @@ mod tests {
             head_snapshot: None,
             activity: Default::default(),
             description: None,
+            handle: None,
             withheld: Vec::new(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{id}"),
@@ -15855,6 +16670,270 @@ mod tests {
         );
     }
 
+    /// LU-M5: the checkpoint the runner publishes reaches the session view,
+    /// and the daemon's query answers "reached" only after the quiet period.
+    #[test]
+    fn lu_m5_session_summary_projects_the_checkpoint() {
+        let checkpoint = |payload: serde_json::Value, at: u64| {
+            SessionEvent::session_activity_observation(
+                ah_agent_activity::CHECKPOINT_EVENT,
+                payload.to_string(),
+                at,
+            )
+        };
+        let summary = legacy_session_summary_from_events(&[]);
+        assert_eq!(
+            session_checkpoint_reached(&summary.activity, 1_800_000_100_000),
+            None,
+            "a session that published none has an unknown checkpoint"
+        );
+        let busy = legacy_session_summary_from_events(&[checkpoint(
+            serde_json::json!({"safe": false, "blockers": ["tool_execution"], "holds_since": null}),
+            1_800_000_001_000,
+        )]);
+        let json = serde_json::to_value(&busy.activity).unwrap();
+        assert_eq!(
+            json["checkpoint_blockers"],
+            serde_json::json!(["tool_execution"])
+        );
+        assert_eq!(
+            session_checkpoint_reached(&busy.activity, 1_800_000_100_000),
+            Some(false)
+        );
+        let safe = legacy_session_summary_from_events(&[
+            checkpoint(
+                serde_json::json!({"safe": false, "blockers": ["menu"], "holds_since": null}),
+                1_800_000_001_000,
+            ),
+            checkpoint(
+                serde_json::json!({"safe": true, "blockers": [], "holds_since": 1_800_000_002_000u64}),
+                1_800_000_002_000,
+            ),
+            SessionEvent::session_activity_observation(
+                ah_agent_activity::CHECKPOINT_EVENT,
+                "not json",
+                1_800_000_003_000,
+            ),
+        ]);
+        assert_eq!(safe.activity.checkpoint_since, Some(1_800_000_002_000));
+        assert_eq!(
+            session_checkpoint_reached(&safe.activity, 1_800_000_006_999),
+            Some(false)
+        );
+        assert_eq!(
+            session_checkpoint_reached(&safe.activity, 1_800_000_007_000),
+            Some(true)
+        );
+    }
+
+    /// NI-M3, NI-AREQ1: once the recorder publishes `session.activity.state`,
+    /// a tool call or user input does not release the park in the session
+    /// view, as it does not in the inbox fold: a sub-agent's tool calls reach
+    /// the server as `tool_use` while the main agent's question is open. A
+    /// resume, a published state other than `waiting_on_operator` or a final
+    /// status still releases it, and a recorder that publishes no state keeps
+    /// the old release (`legacy-park`).
+    #[test]
+    fn test_ni_m3_a_tool_call_does_not_release_a_park_in_the_session_summary_once_the_state_is_published()
+     {
+        let state = |state: &str, at: u64| {
+            SessionEvent::session_activity_observation(
+                ah_agent_activity::STATE_EVENT,
+                serde_json::json!({"state": state, "source": "native-question", "since": at})
+                    .to_string(),
+                at,
+            )
+        };
+        let tool = |at: u64| {
+            SessionEvent::tool_use(
+                "Bash".to_string(),
+                "ls".to_string(),
+                "toolu_sub_1".to_string(),
+                ah_rest_api_contract::SessionToolStatus::Started,
+                at,
+            )
+        };
+        let input = |at: u64| {
+            SessionEvent::user_input("sub-agent prompt".to_string(), "text", None, None, at)
+        };
+        let open = [
+            state("waiting_on_operator", 1_800_000_001_000),
+            SessionEvent::session_awaiting_input("question-pipe", 1_800_000_002_000),
+            tool(1_800_000_003_000),
+            input(1_800_000_004_000),
+        ];
+        let summary = legacy_session_summary_from_events(&open);
+        assert!(
+            summary.activity.awaiting_input,
+            "a sub-agent's tool call is not the operator's answer"
+        );
+        assert_eq!(
+            summary.activity.state.as_deref(),
+            Some("waiting_on_operator")
+        );
+        for release in [
+            SessionEvent::session_resumed(
+                ah_rest_api_contract::SessionDeliverer::Human,
+                1_800_000_005_000,
+            ),
+            state("working", 1_800_000_005_000),
+            SessionEvent::status(SessionStatus::Completed, 1_800_000_005_000),
+        ] {
+            let summary = legacy_session_summary_from_events(open.iter().chain([&release]));
+            assert!(!summary.activity.awaiting_input, "{release:?}");
+        }
+        // A recorder that publishes no state: any tool call releases.
+        let legacy = [
+            SessionEvent::session_awaiting_input("claude-stop-hook", 1_800_000_002_000),
+            tool(1_800_000_003_000),
+        ];
+        let summary = legacy_session_summary_from_events(&legacy);
+        assert!(!summary.activity.awaiting_input);
+        assert_eq!(summary.activity.state.as_deref(), Some("working"));
+        assert_eq!(
+            summary.activity.state_source.as_deref(),
+            Some("legacy-park")
+        );
+    }
+
+    /// NI-M3: the recorder's `session.activity.state` reaches the session
+    /// view as `activity.state` and its siblings, and a state other than
+    /// `waiting_on_operator` releases the park, as the inbox fold does
+    /// (`specs/Session-Activity-States.md` § Where the state is computed and
+    /// how it travels). A session recorded before the state is read from its
+    /// park alone (`legacy-park`).
+    #[test]
+    fn test_ni_m3_session_summary_projects_the_activity_state() {
+        let state = |state: &str, at: u64| {
+            SessionEvent::session_activity_observation(
+                ah_agent_activity::STATE_EVENT,
+                serde_json::json!({
+                    "state": state,
+                    "source": "claude-task-ledger",
+                    "since": at,
+                    "counts": {"sub_agents": 2, "tool_executions": 0, "background": 1,
+                               "watchers": 0, "schedules": 0, "queued_input": 0},
+                    "unobservable": [],
+                    "next_deadline": null,
+                })
+                .to_string(),
+                at,
+            )
+        };
+        let summary = legacy_session_summary_from_events(&[
+            state("working", 1_800_000_001_000),
+            state("waiting_on_background", 1_800_000_002_000),
+        ]);
+        let json = serde_json::to_value(&summary.activity).unwrap();
+        assert_eq!(json["state"], "waiting_on_background");
+        assert_eq!(json["state_source"], "claude-task-ledger");
+        assert_eq!(json["state_since"], 1_800_000_002_000u64);
+        assert_eq!(json["state_counts"]["sub_agents"], 2);
+        assert_eq!(json["state_unobservable"], serde_json::json!([]));
+        assert_eq!(json["awaiting_input"], false);
+
+        // The recorder parks after the quiet period; the park holds until a
+        // state other than waiting_on_operator arrives.
+        let parked = [
+            state("waiting_on_operator", 1_800_000_003_000),
+            SessionEvent::session_awaiting_input("claude-stop-hook", 1_800_000_008_000),
+        ];
+        let summary = legacy_session_summary_from_events(&parked);
+        assert!(summary.activity.awaiting_input);
+        assert_eq!(
+            summary.activity.state.as_deref(),
+            Some("waiting_on_operator")
+        );
+        assert_eq!(
+            summary.activity.state_source.as_deref(),
+            Some("claude-task-ledger")
+        );
+        let released = legacy_session_summary_from_events(
+            parked.iter().chain([&state("working", 1_800_000_009_000)]),
+        );
+        assert!(!released.activity.awaiting_input);
+        assert_eq!(released.activity.state.as_deref(), Some("working"));
+
+        // The session view reads the payload with the inbox fold's parser:
+        // a payload carrying only `state` releases the park in both, so one
+        // channel never shows a wait the other dropped.
+        let minimal = SessionEvent::session_activity_observation(
+            ah_agent_activity::STATE_EVENT,
+            r#"{"state":"working"}"#,
+            1_800_000_009_000,
+        );
+        let released = legacy_session_summary_from_events(parked.iter().chain([&minimal]));
+        assert!(!released.activity.awaiting_input, "a state-only payload");
+        assert_eq!(released.activity.state.as_deref(), Some("working"));
+        assert_eq!(
+            crate::inbox::WaitFold::of(parked.iter().chain([&minimal])).waiting(),
+            None
+        );
+
+        // A malformed payload changes nothing.
+        let summary = legacy_session_summary_from_events(&[
+            state("working", 1_800_000_001_000),
+            SessionEvent::session_activity_observation(
+                ah_agent_activity::STATE_EVENT,
+                "not json",
+                1_800_000_002_000,
+            ),
+        ]);
+        assert_eq!(summary.activity.state.as_deref(), Some("working"));
+
+        // A recorder that predates the state: its park and its releases.
+        let legacy = [SessionEvent::session_awaiting_input(
+            "claude-stop-hook",
+            1_800_000_004_000,
+        )];
+        let summary = legacy_session_summary_from_events(&legacy);
+        assert_eq!(
+            summary.activity.state.as_deref(),
+            Some("waiting_on_operator")
+        );
+        assert_eq!(
+            summary.activity.state_source.as_deref(),
+            Some("legacy-park")
+        );
+        assert_eq!(summary.activity.state_since, Some(1_800_000_004_000));
+        assert_eq!(summary.activity.state_counts, None);
+        let summary = legacy_session_summary_from_events(legacy.iter().chain([
+            &SessionEvent::session_resumed(
+                ah_rest_api_contract::SessionDeliverer::Human,
+                1_800_000_005_000,
+            ),
+        ]));
+        assert_eq!(summary.activity.state.as_deref(), Some("working"));
+        assert_eq!(
+            summary.activity.state_source.as_deref(),
+            Some("legacy-park")
+        );
+        // A session that recorded nothing that decides a state has none.
+        let summary = legacy_session_summary_from_events(&[SessionEvent::log(
+            SessionLogLevel::Info,
+            "first".into(),
+            None,
+            1_800_000_001_000,
+        )]);
+        assert_eq!(summary.activity.state, None);
+
+        // A terminal session is ended, whatever its recorder last said.
+        let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let mut session = test_session("ended", SessionStatus::Completed, start);
+        session.ended_at = Some(DateTime::from_timestamp(1_800_000_010, 0).unwrap());
+        reconcile_session_with_event_summary(
+            &mut session,
+            &legacy_session_summary_from_events(&parked),
+            AgentConfigAuthority::Persisted,
+        );
+        assert_eq!(session.activity.state.as_deref(), Some("ended"));
+        assert_eq!(
+            session.activity.state_source.as_deref(),
+            Some("session-status")
+        );
+        assert!(!session.activity.awaiting_input);
+    }
+
     /// The `outcome:` a settled session's stored report carries reaches the
     /// session view — `ah session list` and the WebUI card read it there —
     /// and only as one of its four words (`specs/Sub-Session-Reporting.md` §
@@ -15958,6 +17037,147 @@ mod tests {
             session.status,
             SessionStatus::Failed,
             "a surviving bridge cannot resurrect a rejected turn"
+        );
+    }
+
+    /// Sessions that exist only as recordings, appended to a list before
+    /// paging (up to a thousand of them), take their recorder state from the
+    /// request's snapshot too, not from a `ps` each.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn recording_only_sessions_join_a_list_from_one_recorder_snapshot() {
+        let log_path = create_test_log("recording-only-sessions-one-recorder-snapshot");
+        let _failure_log = FailureLog(log_path.clone());
+        let temp = tempfile::TempDir::new().expect("recordings tempdir");
+        let recordings_dir = temp.path().join("recordings");
+        let writer = crate::ahr_events::AhrEventWriterRegistry::new(
+            recordings_dir.clone(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        let ids: Vec<String> = (0..20).map(|index| format!("recording-only-{index:02}")).collect();
+        for id in &ids {
+            writer
+                .write_event(
+                    id,
+                    &SessionEvent::status(SessionStatus::Completed, 1_786_000_000_000),
+                    0,
+                )
+                .expect("write recording event");
+            writer.flush_session(id);
+        }
+        let config = crate::ServerConfig {
+            recordings_dir: Some(recordings_dir),
+            deployment_mode: DeploymentMode::SingleUser,
+            ..Default::default()
+        };
+        let state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        let live = HashSet::from(["recording-only-03".to_string()]);
+        let mut sessions = Vec::new();
+
+        let reads_before = PROCESS_TABLE_READS.with(std::cell::Cell::get);
+        let appended = append_legacy_recording_sessions(
+            &state,
+            &TenantContext::default(),
+            &FilterQuery::default(),
+            &ids,
+            &HashSet::new(),
+            &live,
+            &mut sessions,
+        );
+        let reads = PROCESS_TABLE_READS.with(std::cell::Cell::get) - reads_before;
+        std::fs::write(
+            &log_path,
+            format!("appended {appended}, process table reads: {reads}\n"),
+        )
+        .expect("write test log");
+
+        assert_eq!(appended, 20);
+        assert_eq!(
+            reads, 0,
+            "recording-only sessions must not read the process table each"
+        );
+        let live_one = sessions.iter().find(|session| session.id == "recording-only-03");
+        assert_eq!(
+            live_one.map(|session| &session.status),
+            Some(&SessionStatus::Running)
+        );
+    }
+
+    /// A listed page is reconciled with the recorders from the one snapshot
+    /// the request took, not by reading the process table per session: on
+    /// macOS each read runs `ps` (about 40 ms), and a 200-session list took 9 s.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn listed_sessions_reconcile_from_one_recorder_snapshot() {
+        let log_path = create_test_log("listed-sessions-one-recorder-snapshot");
+        let _failure_log = FailureLog(log_path.clone());
+        let temp = tempfile::TempDir::new().expect("recordings tempdir");
+        let recordings_dir = temp.path().join("recordings");
+        // Each session has a recording, so its summary is reconciled too.
+        let writer = crate::ahr_events::AhrEventWriterRegistry::new(
+            recordings_dir.clone(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        for index in 0..20 {
+            let id = format!("listed-completed-{index:02}");
+            writer
+                .write_event(
+                    &id,
+                    &SessionEvent::status(SessionStatus::Completed, 1_786_000_000_000),
+                    0,
+                )
+                .expect("write recording event");
+            writer.flush_session(&id);
+        }
+        let config = crate::ServerConfig {
+            recordings_dir: Some(recordings_dir),
+            deployment_mode: DeploymentMode::SingleUser,
+            ..Default::default()
+        };
+        let state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        let start = Utc::now();
+        let mut sessions: Vec<Session> = (0..20)
+            .map(|index| {
+                test_session(
+                    &format!("listed-completed-{index:02}"),
+                    SessionStatus::Completed,
+                    start,
+                )
+            })
+            .collect();
+        let live = HashSet::from(["listed-completed-07".to_string()]);
+
+        let reads_before = PROCESS_TABLE_READS.with(std::cell::Cell::get);
+        reconcile_listed_sessions_with_legacy_recordings(
+            &state,
+            &HashMap::new(),
+            &live,
+            &mut sessions,
+        );
+        let reads = PROCESS_TABLE_READS.with(std::cell::Cell::get) - reads_before;
+        std::fs::write(&log_path, format!("process table reads: {reads}\n"))
+            .expect("write test log");
+
+        assert_eq!(
+            reads, 0,
+            "the page must not read the process table per session"
+        );
+        assert_eq!(
+            sessions[7].status,
+            SessionStatus::Running,
+            "the snapshot's live recorder"
+        );
+        assert!(
+            sessions
+                .iter()
+                .enumerate()
+                .all(|(index, session)| index == 7 || session.status == SessionStatus::Completed)
         );
     }
 

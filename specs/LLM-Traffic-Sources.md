@@ -142,16 +142,19 @@ The cost: records reach the hub only while the device can read the proxy. The
 device reads them while the agent runs and once more after it exits. A read
 that fails is itself recorded, so the hub can say so (LTS-AREQ1).
 
+The one exception is the usage record of
+[LLM-Request-Capture.md LRC-AREQ1](LLM-Request-Capture.md#lrc-areq1) (approved by
+the operator on 2026-11-05, which says it reaches the device "through the hub's
+session event stream"): the proxy that verifies tokens with a server posts it to
+that server with its service token (scope `llm-usage:write`), and the device reads
+it from the session's event stream there. It carries no body and no path, only
+usage, and it does not replace the `proxy-capture` source above.
+
 ### The sources declaration
 
-The wrapper that runs the agent records which sources the session uses, once,
-at launch. Today that is the relay wrapper of a remote-relay launch. A launch
-with no wrapper declares nothing yet. Until it does, such a session is
-`unknown` unless its monitoring was disabled ([Availability](#availability)).
-Declaring from the local capture wrapper, and from a launch without one, is
-the milestone's M3. It is a
-`SessionEvent::Orchestration` with `kind` `llm_traffic_sources` and this JSON
-`payload`:
+Every launch records which sources the session uses, once, at launch. It is
+a `SessionEvent::Orchestration` with `kind` `llm_traffic_sources` and this
+JSON `payload`:
 
 ```json
 {
@@ -173,6 +176,45 @@ the milestone's M3. It is a
   the index into the proxy's log. It is not a secret: the proxy refuses it
   from any other device or token.
 - `relayTunnels`: present for a remote-relay launch.
+
+**Who declares.** The wrapper that runs the agent declares the sources it
+knows, and the recorder declares a launch that no wrapper runs:
+
+| Launch                                                                                | Declared by                      | When                              | Declaration                                     |
+| ------------------------------------------------------------------------------------- | -------------------------------- | --------------------------------- | ----------------------------------------------- |
+| remote relay                                                                          | the relay wrapper                | its first message                 | `remote-relay`, with `proxyCapture` and tunnels |
+| local capture                                                                         | the local capture wrapper (MITM) | first on each recorder connection | `local-mitm`, `bodies` as it records them       |
+| `--no-monitoring` (the recorder's or the recorded launch's)                           | the recorder                     | at start                          | `off`, `monitoring_disabled`                    |
+| request capture turned off (`AH_REQUEST_CAPTURE` disabled), route resolved local      | the recorder                     | at start                          | `off`, `capture_not_requested`                  |
+| a command no capture wraps, or whose wrapper's helpers are gone, route resolved local | the recorder                     | at start                          | `on`, capture `none`                            |
+| a notification socket offered and never attached to, route resolved local             | the recorder                     | at session end                    | `on`, capture `none`                            |
+| anything else (the route not resolved, a nested launch)                               | nobody                           |                                   | none: the session is `sources_not_declared`     |
+
+**Decided (M3): the local capture wrapper declares `local-mitm`, not the
+recorder.** Only the wrapper is given `--record-llm-traffic-in-ahr`, so only
+it can say whether bodies are recorded, and attaching to the notification
+socket does not tell the recorder which wrapper attached: the relay binds the
+same socket. The wrapper sends the declaration as a `TrafficSourceRecords`
+notification, the message the relay already uses, so no wire message is
+added. It sends it first on every connection to its notification socket (and
+on its connection to the recorder's sink), so a recorder that connects late
+still receives it, before any request. A wrapper too old to declare leaves
+the launch undeclared (`sources_not_declared`), never wrongly declared.
+
+**Decided (M3): the recorder never declares over a launch that may be a
+remote-relay launch.** A reader applies a session's last declaration, so a
+recorder declaring `none` after the relay declared, or for a relay that never
+reached it, would report "none" for traffic the proxy holds. A recorded
+`ah agent start` can resolve remote mode and open its capture session by
+itself, out of the recorder's sight. So the recorder declares a monitored
+launch uncaptured only when its launcher resolved the route before starting
+it and found it local. A direct launcher (`ah claude`, …) does
+(`AH_RECORD_LLM_PROXY` for a remote route, the route-resolved marker either
+way); a recorder started any other way, such as the REST executor's, is left
+undeclared until its launcher resolves the route too. Disabled monitoring is
+the one exception: it records nothing by design, whatever the route. A
+recorder nested inside another capture (`AH_REQUEST_CAPTURE_ACTIVE`) declares
+nothing: the enclosing capture records the traffic.
 
 **Decided: an Orchestration event, not a new `SessionEvent` variant.** The
 payload is JSON and versioned by `schema`, so it changes no SSZ layout and
@@ -243,7 +285,9 @@ so did the foreground recorder's `LlmRequest`s. A hub could therefore never
 tell an uncaptured session from one whose capture it had not received. Both
 are now also sent to the daemon. `LlmTraffic` bodies stay in the recording
 only: they are large, and the fleet recording setting that would send them
-belongs to [LLM-Request-Capture.md](LLM-Request-Capture.md).
+belongs to [LLM-Request-Capture.md](LLM-Request-Capture.md). The recorder's
+other notification-derived events (rate-limit episodes, shielding records)
+are unchanged by this spec.
 
 ### Relay tunnel records
 
@@ -253,10 +297,22 @@ the new ones to the recorder in the same message. The recorder writes them as
 "method", "target", "host", "route", "outcome", "status", "code", "cause",
 "detail"}], "final": false}`, the fields of the tunnel log line. `seq` restarts
 at 1 in each relay launch, so a record is named by its capture session and
-its `seq`. The file is unchanged and stays the
-operator's on-device record. Its limits
-([Remote-LLM-Proxy-Launch.md § The relay's tunnel log](Remote-LLM-Proxy-Launch.md#the-relays-tunnel-log-decision-q104))
-bound what is sent too: past the soft limit, only refusals are sent.
+its `seq`. The file is unchanged and stays the operator's on-device record
+([Remote-LLM-Proxy-Launch.md § The relay's tunnel log](Remote-LLM-Proxy-Launch.md#the-relays-tunnel-log-decision-q104)).
+What is sent is bounded the way the file is, by counts rather than bytes:
+past 2,000 opened tunnels only refusals are sent, and past 10,000 records
+nothing more is; the file and the end-of-session tally still see every
+request.
+
+**Transport.** The relay binds the notification socket the launcher names
+(`--notification-socket`, the recorder's when it offers one) and, inside the
+Linux sandbox, also delivers to the recorder's sink (`--notification-sink`),
+as the capture wrapper does. It waits up to five seconds for the recorder to
+connect before it declares the sources, since a notification with no reader
+is dropped. A notification carries at most 500 records, so none reaches the
+recorder's 1 MiB message bound; the `final` flag is on the last chunk only.
+The recorder accepts the `TrafficSourceRecords` message from M2 on, and
+records it from M3.
 
 After the agent exits, the wrapper sends one final batch for each remote
 source, empty when nothing is new. So a reader can tell a source that was

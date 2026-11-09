@@ -575,7 +575,7 @@ OPTIONS
 ### ah server set-password
 
 ```text
-ah server set-password [--password-file <PATH>]
+ah server set-password [--password-file <PATH>] [--server <NAME|URL> | --db-path <PATH>]
 ```
 
 DESCRIPTION
@@ -594,8 +594,10 @@ variable takes it. The command refuses a password under 12 characters or over
 The hash is written to `webui-password.json` beside the daemon database
 (`daemon.sqlite`), owner-only (`0600`), replacing any earlier hash. The plaintext
 is never written, logged or echoed. A running hub reads the file at each
-sign-in, so no restart is needed. Sessions already signed in stay valid until
-they expire (12 hours) or the hub restarts.
+sign-in, so no restart is needed. Written this way, the password ends no
+session already signed in (the running hub keeps them in memory, and they
+outlive a restart, WebUI-PRD WSIGN-AREQ3); the command says so. Set over
+`--server`, the hub revokes every WebUI session.
 
 OPTIONS
 
@@ -609,13 +611,25 @@ OPTIONS
 Operator request R4, 2026-11-05: the operator ran `set-password` on their Mac
 and the hash went to the Mac's own state, which no hub reads; the hub then
 refused every sign-in. The command says which server the password is for
-before and after it writes: the hub it reached with `--server`, else the
-hub running on this machine for this environment (its pid file names its
-database), else the database named by `--db-path`, `AH_DAEMON_DB_PATH` or
-`AH_HOME`. When none applies — no hub runs here and nothing names a
-database — it refuses and says how to target the hub (run it on the hub's
-machine with the hub's `AH_HOME`, or `--server <name>`), instead of writing
-a hash nothing reads. Check: `set_password_targets_the_running_hub` and
+before and after it writes, in this order (amended 2026-11-06 by
+webui-signin: an explicit `--db-path` is taken before a running server): the
+hub it reached with `--server`; the database named by `--db-path`; the
+server running on this machine for this environment (the pid file this
+environment resolves names a live process), whose database is the one its
+pid file names (`database`, the daemon database the server opened; a pid
+file from a server that predates the field falls back to the database this
+environment resolves, and the command says so; the server writes it as an
+absolute path, from the same function that chooses the database it opens;
+on Unix it is used only when its directory belongs to this user and no
+other user can write it, since any process that can write the pid file
+could otherwise choose where the hash goes), and then it warns when that server has no REST authentication, since its
+WebUI never asks for the password; the database named by
+`AH_DAEMON_DB_PATH` or `AH_HOME`. When none applies — no server runs here
+and nothing names a database — it refuses and says how to target the hub
+(run it on the hub's machine as the hub's user, `--server <name>`, or
+`--db-path`), instead of writing a hash nothing reads. Check:
+`set_password_targets_the_running_hub`,
+`set_password_follows_the_database_the_running_server_reports` and
 `set_password_without_a_hub_refuses` (`crates/ah-cli/tests`).
 
 #### SETPW-AREQ2: `--server` sets the password over the hub's admin API `[status:proposed]`
@@ -634,7 +648,13 @@ warns that the password crosses the network in the clear. Check:
 Operator request, 2026-11-05: "no password is set on this hub" is told apart
 from "wrong password". `POST /api/v1/auth/password/session` answers `401
 password_not_set` when the hub has no usable password (none set, or its file
-unreadable), saying how to set one, and `401 invalid_password` for a wrong
+unreadable), saying how to set one: the body adds `command`, the exact
+command for this hub, `ah server set-password --db-path <its database>`
+(always with `--db-path`: the hub cannot tell which default the visitor's shell
+would resolve, since `AH_HOME` and `AH_DAEMON_DB_PATH` differ between them),
+and `user`, the account the hub runs as. Both are sent only while no password
+is usable, the one time a visitor needs them; they name a path and an account
+name, not a credential, and `401 invalid_password` for a wrong
 one; only the latter counts against the throttle. This supersedes
 Self-Hosted-Fleet.md §3.9's "the same 401 … whether or not a password is
 set". The form shows the reason. Check: `password_sign_in_tells_unset_from_wrong`.
@@ -645,7 +665,9 @@ set". The form shows the reason. Check: `password_sign_in_tells_unset_from_wrong
 hub's address as the user configuration names it (`webui.assigned-name`, else
 the machine's host name), never `0.0.0.0`. A session redeemed from the link
 admits the WebUI's routes as a password session does, since the link is
-minted only through the owner's control socket on that machine. Check:
+minted only through the owner's control socket on that machine. It is a web
+session of method `login-link` (WebUI-PRD WSIGN-AREQ3): persisted, and
+browser-length (WSIGN-AREQ4). Check:
 `login_url_names_a_reachable_host` and `ui_login_session_reaches_the_dashboard`.
 
 ### ah server autostart / ah server remote-tasks
@@ -741,7 +763,8 @@ ah server remote-tasks
   Turning it off does NOT make the machine local-only: the platform session,
   credential sync, the fleet view, and `ah session attach` to sessions on other
   machines all keep working. This machine simply contributes no capacity. It
-  does not affect `ah enroll install` rows, which stay operator-managed.
+  does not affect operator enrollments (the unattended `ah login`), which stay
+  operator-managed.
 
   `status` reports enabled | disabled | not-signed-in | policy-denied, plus the
   live enrollment state when there is one.
@@ -781,7 +804,7 @@ DESCRIPTION
   Run the per-host enrollment-daemon. The daemon reads
   `$STATE/agent-harbor/enrollment-daemon/enrollments.toml`, maintains one
   internal QUIC connection per enrollment, and serves the control-socket
-  protocol that `ah enroll {reload,status,pause,resume,…}` uses to drive
+  protocol that `ah login {reload,status,pause,resume,…}` uses to drive
   hot-reload without restarting the daemon.
 
 OPTIONS
@@ -848,116 +871,25 @@ bootstrap` target differ. The plist's `ProgramArguments` invoke
   `packaging/linux/`; `ah server install` is currently a macOS-only
   helper.
 
-### ah enroll
+### ah enroll (removed)
 
-```text
-ah enroll [GLOBAL OPTIONS] <SUBCOMMAND>
+`ah enroll` was folded into `ah login` (Login-First-Onboarding M6) and no
+longer exists. An operator enrollment is written by the unattended form of
+`ah login` and removed by `ah logout --enrollment <NAME>`, and the enrollments
+and their service unit are managed by `ah login list | status | pause |
+resume | set-default | reload | share --team | service …`: see
+[login.md § Unattended enrollment and enrollment management](login.md#unattended-enrollment-and-enrollment-management).
+[login.md § Planned Changes](login.md#planned-changes) maps each former
+`ah enroll` form to its `ah login` one.
 
-DESCRIPTION
-  Management of the per-host enrollment-daemon's enrollment registry.
-
-  NOTE: You do not need `ah enroll` to use your own machine with Agent Harbor.
-  Signing in with `ah login` enrolls this host automatically for as long as the
-  server runs, and `ah server autostart enable` is the whole of the "keep it
-  enrolled across reboots" decision (Executor-Enrollment.md §2.4). `ah enroll`
-  is for the cases automatic enrollment deliberately does not cover: a shared
-  build machine or cloud VM administered on someone else's behalf, a host
-  enrolled with a server nobody is interactively signed in to, an air-gapped
-  deployment, or a machine whose enrollment must outlive any user session.
-
-  All mutating subcommands write
-  `$STATE/agent-harbor/enrollment-daemon/enrollments.toml` atomically
-  and signal the running daemon over its control socket so it
-  hot-reloads its connection pool. Reading subcommands prefer the live
-  daemon's status; if the daemon is offline they fall back to the
-  on-disk registry.
-
-GLOBAL OPTIONS
-  --state-dir <PATH>         Override the state-directory root
-                             (default: $XDG_STATE_HOME-derived).
-  --control-socket <PATH>    Override the daemon's control-socket path
-                             (default: $XDG_RUNTIME_DIR-derived).
-
-SUBCOMMANDS
-  install --remote-server <URL>
-          [--fleet-url <URL>]
-          [--bootstrap-token <TOKEN> | --bootstrap-token-file <PATH>]
-          [--unless-enrolled]
-          [--name <ID>]
-          [--identity-provider spiffe|files|vault|exec]
-          [--identity-spiffe-socket <PATH>]
-          [--identity-cert <PATH> --identity-key <PATH>]
-          [--default]
-                       Add or update an enrollment row. Idempotent keyed by
-                       --name (defaults to the URL host).
-
-                       --bootstrap-token <TOKEN> stages a short-lived, single-use
-                       enrollment capability (minted by `ah executors mint-token`
-                       or copied out of the hosted executor-setup UI). It is
-                       written mode 0600 and redeemed by the enrollment daemon at
-                       `POST {remote-server}/api/v1/executors/enroll`; the daemon
-                       mints no token of its own (contrast the automatic
-                       self-enroll path, Executor-Enrollment.md §2.4.2). May also
-                       be supplied via `AH_EXECUTOR_BOOTSTRAP_TOKEN`. Requires
-                       `--identity-provider spiffe`.
-
-                       --bootstrap-token-file <PATH> reads the token from a file
-                       (whitespace trimmed) so it never appears in a process
-                       listing; mutually exclusive with --bootstrap-token.
-
-                       --unless-enrolled leaves an enrollment of this name that
-                       already holds an SVID untouched (the token is not even
-                       read). Declarative setups run the same install at every
-                       boot with it: the first run enrolls, later runs keep the
-                       live identity instead of replacing it with a spent token.
-                       The NixOS enrollment-daemon module's `enrollments`
-                       option does exactly this (Self-Hosted-Fleet.md §3.2).
-
-                       --fleet-url <URL> is the dedicated QUIC gateway the daemon
-                       dials with the redeemed SVID (the `fleet_url` the mint
-                       returns; for hosted Agent Harbor this is
-                       `https://exec.agent-harbor.com:443`). It is distinct from
-                       `--remote-server`, which is the HTTPS origin the token is
-                       redeemed against.
-
-                       Running `install` against a server that already has an
-                       automatic (`source=auto`) row PROMOTES that row to
-                       `source=operator` in place, keeping its existing SVID,
-                       so the enrollment stops being daemon-managed.
-
-  list                 Print one row per enrollment with state, remote-server,
-                       and source (`auto` = daemon-managed, created by
-                       `ah login`; `operator` = created by `ah enroll install`).
-  status [<NAME>]      Detailed status for one or all enrollments, including
-                       the reason an automatic enrollment is not connected
-                       (offline, expired login, permission denied).
-  share --team <ID>    Widen an owner-scoped automatic enrollment so the named
-                       team's sessions may be placed on this machine.
-  pause <NAME>         Pause an enrollment — keep config, disconnect.
-  resume <NAME>        Resume a paused enrollment.
-  set-default <NAME>   Mark which enrollment local sessions use by default.
-  uninstall <NAME>     Remove the enrollment AND wipe its identity material
-                       under `$STATE/agent-harbor/enrollment-daemon/<NAME>/`.
-  reload               Force the daemon to re-read enrollments.toml now.
-
-  daemon enable        Enable + start the OS service unit (systemd/launchd/SCM).
-  daemon disable       Stop + disable the OS service unit.
-  daemon status        Print whether the daemon is running.
-  daemon restart       Force a restart (rare; reload covers most cases).
-```
-
-BEHAVIOR:
-
-- `install` writes to `enrollments.toml` (atomic temp + rename, mode 0640
-  owned by the calling user). After the write, it pokes the daemon's
-  control socket with a `reload` verb; if no daemon is running the install
-  still succeeds — the next `ah enroll daemon enable` will pick the entry
-  up at startup.
-- `uninstall` removes the entry from the TOML and recursively deletes
-  the per-enrollment subdirectory so a future `install` with the same
-  name cannot inherit a stale SVID.
-- See `Executor-Enrollment.md` §2.3 for the full semantics and the
-  underlying control-socket protocol.
+You do not need either to use your own machine with Agent Harbor. Signing in
+with `ah login` enrolls this host automatically for as long as the server
+runs, and `ah server autostart enable` is the whole of the "keep it enrolled
+across reboots" decision (Executor-Enrollment.md §2.4). Operator enrollments
+are for the cases automatic enrollment deliberately does not cover: a shared
+build machine or cloud VM administered on someone else's behalf, a host
+enrolled with a server nobody is interactively signed in to, an air-gapped
+deployment, or a machine whose enrollment must outlive any user session.
 
 ### ah executors mint-token
 
@@ -973,9 +905,9 @@ DESCRIPTION
   same resolution `ah servers add` / `ah login` use) and calls
   `POST /api/v1/executors/bootstrap-token`, printing the single-use bootstrap
   token, the fleet QUIC URL, the server-namespaced executor id and the token's
-  expiry. The output is exactly what the target host needs for
-  `ah enroll install --remote-server <URL> --fleet-url <FLEET_URL>
-  --bootstrap-token <TOKEN>`.
+  expiry. The output is exactly what the target host needs for the unattended
+  `ah login --server <URL> --fleet-url <FLEET_URL> --bootstrap-token <TOKEN>`,
+  and it ends with that line ready to paste.
 
   This is the counterpart to automatic self-enrollment (Executor-Enrollment.md
   §2.4): self-enrollment adds the caller's OWN machine with no ceremony and is
@@ -1005,7 +937,10 @@ OPTIONS
 ```
 
 `ah executors` is an alias of `ah executor`; both spellings reach this command.
-See `Executor-Enrollment.md` §2.3 for how the minted token is redeemed.
+See `Executor-Enrollment.md` §2.3 for how the minted token is redeemed. A host
+that should mint its own token with an API key, with no catalog entry, uses
+the unattended `ah login --server <URL> --api-key-file <PATH>` instead
+([login.md § Unattended enrollment and enrollment management](login.md#unattended-enrollment-and-enrollment-management)).
 
 ### ah servers proxy
 
@@ -1019,7 +954,7 @@ ah servers proxy [--server <NAME|URL>] devices revoke <DEVICE_ID> [--reason <TEX
 ah servers proxy [--server <NAME|URL>] devices allow <DEVICE_ID>
 ah servers proxy [--server <NAME|URL>] service-token mint --name <NAME> [--output <FILE>]
                                                           [--ttl <DURATION>]
-                                                          [--scope account-limits:write]...
+                                                          [--scope account-limits:write|llm-usage:write]...
 
 DESCRIPTION
   The remote LLM proxy's authority on an Agent Harbor server
@@ -1072,12 +1007,15 @@ DESCRIPTION
                   `llm-api-proxy serve-remote --token-verifier server:<URL>
                   --server-service-token-file <FILE>` (owner/operator).
                   --scope (repeatable) grants more than introspection and
-                  registration; the one scope is `account-limits:write`, with
-                  which the proxy reports the limit windows of the responses
-                  it serves to the server
-                  ([Account-Limits-Dashboard.md § Multi-device synchronization](../Account-Limits-Dashboard.md#multi-device-synchronization));
-                  without it the server refuses them (403) and the proxy
-                  logs one warning. Any other value is refused.
+                  registration. `account-limits:write`: the proxy reports the
+                  limit windows of the responses it serves to the server
+                  ([Account-Limits-Dashboard.md § Multi-device synchronization](../Account-Limits-Dashboard.md#multi-device-synchronization)).
+                  `llm-usage:write`: it posts the usage record of every
+                  request it serves, which the server forwards on the
+                  session's event stream
+                  ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)).
+                  Without a scope the server refuses those posts (403) and
+                  the proxy logs one warning. Any other value is refused.
 
   A token value is in the server's issue response only (the server keeps its
   SHA-256). With --output it is written to a new file with mode 0600 and not
@@ -1111,7 +1049,8 @@ EXAMPLES
 
 ### ah executor enroll
 
-> **Deprecated since M9.** Prefer `ah enroll install` for declarative
+> **Deprecated since M9.** Prefer the unattended `ah login`
+> (`ah login --server <URL> --bootstrap-token-file <PATH>`) for declarative
 > management and `ah server enrollment-agent` for the long-running
 > daemon. The legacy alias prints a deprecation note to stderr and
 > forwards the equivalent install side effect (writes to

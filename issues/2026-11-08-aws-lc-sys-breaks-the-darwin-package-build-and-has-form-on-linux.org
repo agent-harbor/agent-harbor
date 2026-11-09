@@ -1,0 +1,149 @@
+#+TITLE: =aws-lc-sys='s C build fails intermittently on both platforms
+
+* Issue
+  :PROPERTIES:
+  :status: CORRECTED -- intermittent, not deterministic: the same check PASSED on 98f281bf29 with aws-lc-sys unchanged
+  :recorded: 2026-11-08
+  :observed_in: CI =Build package | aarch64-darwin (macOS, self-hosted)=, run 42051550984 job 127328658789
+  :area: Nix packaging of =.#packages.aarch64-darwin.default= / =aws-lc-sys= vendored C build
+  :END:
+
+* Why this issue exists at all
+
+  =Build package | aarch64-darwin= is one of the *ten required status checks on
+  =dev=*, and until now this campaign had never looked at it. The six it had
+  been tracking were not that list: =Commercial platform Postgres tests= and
+  =Sandbox isolation | x86_64-linux= are *not* required, while =webui=, both
+  =Build package= jobs and the three =deploy-site= checks are. Correcting that
+  is how this surfaced.
+
+* Observed
+
+  The job fails after *116.2 minutes* in =Build, push to Attic, and collect
+  metadata=:
+
+  #+begin_example
+  error: failed to run custom build command for `aws-lc-sys v0.41.0`
+  agent-harbor-cli>  cargo:warning=Warning: supplying the --target
+     arm64-apple-macosx != arm64-apple-darwin argument to a nix-wrapped
+     compiler may not work correctly - cc-wrapper...
+  agent-harbor-cli>  error occurred in cc-rs: command did not execute
+     successfully (status code exit status: 1): env -u IPHONEOS_DEPLOYMENT_TARGET
+     LC_ALL="C" "clang" "-O3" ... "--target=arm64-apple-macosx"
+     "-mmacosx-version-min=14.0" "-std=c11" ...
+  error: Cannot build '/nix/store/...-agent-harbor-cli-0.6.16.drv'.
+         Reason: builder failed with exit code 101.
+  [ERROR] Nix build failed for .#packages.aarch64-darwin.default
+  #+end_example
+
+  cc-rs computes the triple =arm64-apple-macosx=; the nix cc-wrapper expects
+  =arm64-apple-darwin= and says so before failing. The wrapper's own warning
+  predicts the failure exactly.
+
+* The same dependency has form on the other platform
+
+  =Sandbox isolation | x86_64-linux= in run 42014450537 died building the *same
+  crate family*:
+
+  #+begin_example
+  ld.lld: line 292: 77921 Segmentation fault      (core dumped)
+  collect2: error: ld returned 139 exit status
+  error: could not compile `aws-lc-rs` (build script) due to 1 previous error
+  #+end_example
+
+  Different mechanism -- a segfaulting linker there, a rejected target triple
+  here -- but one dependency's C build is the thing that falls over on both
+  platforms. That is recorded as the thirteenth entry of
+  [[file:2026-11-04-gpu-server-001-took-two-required-gates-down-mid-run.org]],
+  where it was read as a fleet fault. With this darwin failure beside it, the
+  common factor is worth a second look: =aws-lc-*='s vendored C build is the
+  most fragile compile in this workspace.
+
+* What is NOT wrong
+
+  The devshell build is fine. Running the pre-push hooks on this host emits the
+  same warning for =ah-es-observer= and =ah-vm-computer-use= and *succeeds*:
+
+  #+begin_example
+  warning: ah-es-observer@0.6.17: Warning: supplying the --target
+     arm64-apple-macosx != arm64-apple-darwin argument to a nix-wrapped compiler
+  #+end_example
+
+  So the triple mismatch is survivable outside the sandbox and fatal inside it.
+  Whatever differs -- SDK path, =-mmacosx-version-min=14.0=, the frameworks the
+  sandbox exposes -- is the thing to compare, and it is the cheapest first
+  question: *why does the same warning become an error only in the derivation?*
+
+* Why it was not reproduced here, deliberately
+
+  Reproducing means =nix build .#packages.aarch64-darwin.default= on this host,
+  which is a ~2-hour full build (CI needed 116 minutes to reach the failure).
+  This session runs on *m3*, the machine whose runners serve the darwin gate,
+  and this campaign has already documented that m3 contention is what killed
+  that gate twice -- a disk floor (tenth entry) and a 53%-slower plugin-host
+  suite that failed two tests which pass on an idle host
+  ([[file:2026-11-08-a-plain-process-group-member-survives-teardown-on-macos.org]]).
+
+  Spending two hours of m3's CPU to reproduce a failure would risk *causing*
+  the next darwin failure while investigating the last one. That is a bad
+  trade, and the alternative is cheap: whoever picks this up should run that
+  build on a Mac that is not serving CI.
+
+* The remedies worth weighing, in order of how little they assume
+
+  1. *Compare the env.* Diff the derivation's compiler environment against the
+     devshell's and find what makes the identical warning fatal. Cheapest, and
+     it may be a one-line =NIX_CFLAGS= or SDK difference.
+  2. *Give cc-rs the triple the wrapper wants.* =CC_aarch64_apple_darwin= /
+     =CFLAGS_aarch64_apple_darwin= in the derivation, so cc-rs stops computing
+     =arm64-apple-macosx=.
+  3. *Stop vendoring that C build.* =aws-lc-rs= can link a system libcrypto,
+     and =ring= is the usual alternative. The largest change, and the one that
+     removes the fragility on both platforms rather than papering over it per
+     platform.
+
+  (1) answers (2); only measurements decide (3).
+
+* Corrected, 2026-11-08: it is intermittent, and I called it deterministic
+
+  =Build package | aarch64-darwin= *passed* on =98f281bf29=, and
+  =aws-lc-sys= is *still 0.41.0* on that tree -- the same version, the same
+  platform, the same nix cc-wrapper, the opposite result. Nothing was done
+  about the triple mismatch between the two runs.
+
+  So the sentence above, "the two that are genuinely this repository's to fix",
+  was wrong about this one. It is not a deterministic packaging break; it is an
+  *intermittent* failure of a vendored C build.
+
+** What that changes, and what it does not
+
+   It *weakens* the claim that this needs a packaging fix: a check that passes
+   on retry does not block the promotion, and the three remedies listed above
+   are no longer urgent. =CC_aarch64_apple_darwin= is still the right answer if
+   someone wants the warning gone, but nothing is waiting on it.
+
+   It *strengthens* the other observation. Both of this dependency's failures
+   are now known to be intermittent:
+
+   | platform | failure                               | on retry |
+   |----------+---------------------------------------+----------|
+   | linux    | =ld.lld= SIGSEGV, =aws-lc-rs= build   | passed   |
+   | darwin   | cc-rs rejects =arm64-apple-macosx=    | passed   |
+
+   One dependency, two platforms, two different intermittent failures of the
+   same vendored C compile, both of which have taken a required or near-required
+   check down once and then passed untouched. That is a flakiness profile, and
+   it is a better reason to stop vendoring that C build than a deterministic
+   break would have been -- a deterministic break gets fixed once, whereas this
+   will keep costing runs at a low rate forever.
+
+** The lesson for this campaign's method
+
+   A single failing run was enough to identify the *mechanism* (the wrapper's
+   own warning named it) but not enough to classify it. Two runs classified it,
+   and the classification is the part that decides whether anyone should act.
+   The same correction has now happened twice here: the two =agent::monitor=
+   tests were called "reproducible" on two failures and then passed on the
+   third, and this was called deterministic on one failure and passed on the
+   second. The honest default for a first failure is "mechanism known,
+   frequency unknown".

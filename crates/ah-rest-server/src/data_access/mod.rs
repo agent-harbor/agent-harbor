@@ -531,7 +531,9 @@ impl DataAccess {
             grant: elevated_by.cloned(),
             agent_session: match principal {
                 DataPrincipal::AgentSession { session_id, .. } => Some(session_id.clone()),
-                DataPrincipal::HumanUi { .. } | DataPrincipal::RestCredential => None,
+                DataPrincipal::HumanUi { .. }
+                | DataPrincipal::RestCredential
+                | DataPrincipal::TenantRestCredential { .. } => None,
             },
         };
 
@@ -575,6 +577,7 @@ fn identify(principal: &DataPrincipal) -> (BudgetKey, AuditPrincipal, Option<UiC
                 kind: "human-ui",
                 session_id: None,
                 credential: Some(credential.short()),
+                user: None,
             },
             Some(*credential),
         ),
@@ -584,6 +587,7 @@ fn identify(principal: &DataPrincipal) -> (BudgetKey, AuditPrincipal, Option<UiC
                 kind: "agent-session",
                 session_id: Some(session_id.clone()),
                 credential: None,
+                user: None,
             },
             None,
         ),
@@ -593,6 +597,23 @@ fn identify(principal: &DataPrincipal) -> (BudgetKey, AuditPrincipal, Option<UiC
                 kind: "rest-credential",
                 session_id: None,
                 credential: None,
+                user: None,
+            },
+            None,
+        ),
+        // A multi-tenant server's REST caller: budgeted per (organization,
+        // user) and recorded under a per-user actor pseudonym in its
+        // organization's chain (the org is the chain itself).
+        DataPrincipal::TenantRestCredential { org_id, user_id } => (
+            BudgetKey::TenantUser {
+                org_id: org_id.clone(),
+                user_id: user_id.clone(),
+            },
+            AuditPrincipal {
+                kind: "rest-credential",
+                session_id: None,
+                credential: None,
+                user: user_id.clone(),
             },
             None,
         ),
@@ -773,12 +794,35 @@ impl ContentRead<'_> {
         self.audit(PolicyDecisionOutcome::Deny, reason, &detail).await
     }
 
+    /// Raise a read alert about this read's principal.
+    ///
+    /// The alert sink addresses the deployment owner (tenant zero's owners,
+    /// [`NotificationAlerts`]). A multi-tenant server's caller
+    /// ([`BudgetKey::TenantUser`]) belongs to another organization, and its
+    /// alert names that organization and user, so it never goes to that sink:
+    /// it is written to the server log instead
+    /// (`specs/Sensitive-Data-Sources.md` § "Read budgets on a multi-tenant
+    /// server", "Alerts").
+    fn raise(&self, alert: DataAccessAlert) {
+        if matches!(self.key, BudgetKey::TenantUser { .. }) {
+            tracing::warn!(
+                target: "ah_audit",
+                event = "data_access_alert",
+                org_id = %self.org_id,
+                alert = ?alert,
+                "data-source access alert for a tenant's caller"
+            );
+            return;
+        }
+        self.access.fire(alert);
+    }
+
     async fn refuse_over_budget(&self, refusal: BudgetRefusal) -> ServerError {
         if let Err(error) = self.audit_refusal("read-budget-exhausted", Charge::default()).await {
             return error;
         }
         if self.access.budgets.take_refusal_alert(&self.key, Instant::now()) {
-            self.access.fire(DataAccessAlert::ReadBudgetExhausted {
+            self.raise(DataAccessAlert::ReadBudgetExhausted {
                 principal: self.key.label(),
                 dimension: refusal.dimension.as_str(),
             });
@@ -843,7 +887,7 @@ impl ContentRead<'_> {
         // A burst after a step-up is the user reading on purpose; only an
         // un-elevated burst is worth an alert.
         if admitted.crossed_burst_threshold && self.grant.is_none() {
-            self.access.fire(DataAccessAlert::ReadBurst {
+            self.raise(DataAccessAlert::ReadBurst {
                 principal: self.key.label(),
                 used: admitted.used,
                 budget: self.policy.read_budget,

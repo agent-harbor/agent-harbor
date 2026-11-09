@@ -4828,7 +4828,8 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::SessionPullRequestAttributed(_)
         | RestSessionEvent::SessionRepoInventorySample(_)
         | RestSessionEvent::SessionGitCommitPatchId(_)
-        | RestSessionEvent::SessionDeepResearchCompleted(_) => EVENT_TAG_SESSION_INFO,
+        | RestSessionEvent::SessionDeepResearchCompleted(_)
+        | RestSessionEvent::AgentCacheReport(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::LlmTraffic(_) => EVENT_TAG_AGENT_MESSAGE,
         RestSessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
         RestSessionEvent::SubAgent(_) | RestSessionEvent::Delegation(_) => EVENT_TAG_SESSION_INFO,
@@ -4837,6 +4838,7 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::Thought(_)
         | RestSessionEvent::Plan(_)
         | RestSessionEvent::LlmRequest(_)
+        | RestSessionEvent::LlmUsage(_)
         | RestSessionEvent::ContextFiles(_) => EVENT_TAG_AGENT_MESSAGE,
     }
 }
@@ -7269,6 +7271,7 @@ pub(crate) async fn spawn_session_mitm_proxy(
         event_tx: None,
         request_shield_runtime: None,
         response_rehydrator: None,
+        telemetry: None,
         shield_event_tx: None,
         pattern_event_tx: None,
         allowlist: None,

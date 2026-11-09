@@ -221,6 +221,24 @@ impl HeaderWindow {
         device_id: &str,
         observed_at_ms: i64,
     ) -> WindowObservation {
+        let source_detail = self.family.as_str();
+        self.into_observation_tagged(account, device_id, observed_at_ms, source_detail)
+    }
+
+    /// [`Self::into_observation`] with a `source_detail` of the caller's
+    /// choosing, for a collector that reads response headers on a path of its
+    /// own and must stay countable apart from the proxy's passive reading
+    /// (the setup-token probe, [`crate::SETUP_TOKEN_PROBE_SOURCE_DETAIL`]).
+    /// The source stays `proxy_header`: the windows are still header
+    /// readings, and every reader that ranks or labels by source treats them
+    /// as such.
+    pub fn into_observation_tagged(
+        self,
+        account: &ObservedAccount,
+        device_id: &str,
+        observed_at_ms: i64,
+        source_detail: &str,
+    ) -> WindowObservation {
         WindowObservation {
             values: WindowValues {
                 account_id: account.account_id.clone(),
@@ -238,7 +256,7 @@ impl HeaderWindow {
                 window_seconds: self.window_seconds,
                 observed_at_ms,
                 source: LimitSource::ProxyHeader,
-                source_detail: Some(self.family.as_str().to_string()),
+                source_detail: Some(source_detail.to_string()),
                 device_id: device_id.to_string(),
                 observation_id: ObservationId::generate(observed_at_ms),
             },
@@ -1525,6 +1543,37 @@ mod tests {
         assert_eq!(observation.values.device_id, "device-1");
         let json = serde_json::to_string(&observation).expect("serialize");
         assert!(!json.contains("invented-not-a-token"), "{json}");
+    }
+
+    /// A reading made on the proxy's own path keeps its header family as
+    /// `source_detail`; the same window read for a caller that names its own
+    /// detail (the setup-token probe) carries that one, and nothing else of
+    /// the observation differs.
+    #[test]
+    fn test_a_tagged_observation_differs_from_the_proxy_one_only_in_source_detail() {
+        let account = ObservedAccount {
+            account_id: "claude:work-a".to_string(),
+            agent: "claude".to_string(),
+            limit_provider: LimitProvider::Anthropic,
+        };
+        let window = || {
+            parse(
+                LimitProvider::Anthropic,
+                &[("anthropic-ratelimit-unified-5h-utilization", "0.25")],
+            )
+            .remove(0)
+        };
+        let proxy = window().into_observation(&account, "device-1", NOW_MS);
+        let tagged = window().into_observation_tagged(&account, "device-1", NOW_MS, "a-tag");
+        assert_eq!(
+            proxy.values.source_detail.as_deref(),
+            Some("anthropic-ratelimit-unified")
+        );
+        assert_eq!(tagged.values.source_detail.as_deref(), Some("a-tag"));
+        let mut retagged = tagged.clone();
+        retagged.values.source_detail = proxy.values.source_detail.clone();
+        retagged.values.observation_id = proxy.values.observation_id.clone();
+        assert_eq!(retagged, proxy);
     }
 
     #[test]

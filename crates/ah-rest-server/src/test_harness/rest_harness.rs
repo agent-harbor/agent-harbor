@@ -288,9 +288,10 @@ impl RestHarness {
             workspace_events: Default::default(),
             side_effects: Default::default(),
             cache_warmth: cache_warmth.clone(),
+            proxy_usage: Default::default(),
             inbox: inbox.clone(),
             reconnect_window: reconnect_window.clone(),
-            runner_builds: Default::default(),
+            upgrade_marks: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(

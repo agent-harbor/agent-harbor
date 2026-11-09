@@ -145,6 +145,107 @@ async fn run_relay_on_port(
     probe_args: &[String],
     log: &mut TestLog,
 ) -> RelayRun {
+    let launch = relay_command(
+        work,
+        proxy,
+        port,
+        ca_path,
+        capture_session_id,
+        token,
+        probe_args,
+        &[],
+    );
+    finish_relay(launch.spawn(), log).await
+}
+
+/// A relay launch that is built but not started ([`relay_command`]).
+struct RelayCommand {
+    command: Command,
+    report_path: PathBuf,
+    agent_dirs: Vec<PathBuf>,
+    fifo: PathBuf,
+}
+
+/// A relay launch running in the background ([`RelayCommand::spawn`]).
+struct RunningRelay {
+    output: tokio::task::JoinHandle<std::io::Result<std::process::Output>>,
+    report_path: PathBuf,
+    agent_dirs: Vec<PathBuf>,
+    fifo: PathBuf,
+}
+
+impl RelayCommand {
+    /// Start the relay; [`finish_relay`] waits for it to exit.
+    fn spawn(self) -> RunningRelay {
+        let RelayCommand {
+            mut command,
+            report_path,
+            agent_dirs,
+            fifo,
+        } = self;
+        let output = tokio::task::spawn_blocking(move || {
+            let output = command.output();
+            drop(command);
+            output
+        });
+        RunningRelay {
+            output,
+            report_path,
+            agent_dirs,
+            fifo,
+        }
+    }
+}
+
+/// The `raw-tls-mitm-launch --remote-proxy` command [`run_relay_on_port`]
+/// runs, with `relay_args` before the `--`.
+#[allow(clippy::too_many_arguments)]
+fn relay_command(
+    work: &Path,
+    proxy: &ProxyProcess,
+    port: u16,
+    ca_path: &Path,
+    capture_session_id: &str,
+    token: &str,
+    probe_args: &[String],
+    relay_args: &[std::ffi::OsString],
+) -> RelayCommand {
+    let report_path = work.join("agent-home").join("probe-report.json");
+    relay_command_for_agent(
+        work,
+        proxy,
+        port,
+        ca_path,
+        capture_session_id,
+        token,
+        relay_args,
+        |fifo| {
+            let mut agent: Vec<std::ffi::OsString> = vec![
+                env!("CARGO_BIN_EXE_remote-proxy-probe-agent").into(),
+                "--report".into(),
+                report_path.clone().into(),
+                "--check-path".into(),
+                fifo.into(),
+            ];
+            agent.extend(probe_args.iter().map(Into::into));
+            agent
+        },
+    )
+}
+
+/// [`relay_command`] with the agent's argv built by `agent` from the
+/// credential FIFO's path, in place of the probe agent.
+#[allow(clippy::too_many_arguments)]
+fn relay_command_for_agent(
+    work: &Path,
+    proxy: &ProxyProcess,
+    port: u16,
+    ca_path: &Path,
+    capture_session_id: &str,
+    token: &str,
+    relay_args: &[std::ffi::OsString],
+    agent: impl FnOnce(&Path) -> Vec<std::ffi::OsString>,
+) -> RelayCommand {
     let home = work.join("agent-home");
     let cwd = work.join("agent-cwd");
     let out_dir = work.join("relay-out");
@@ -167,13 +268,9 @@ async fn run_relay_on_port(
         .arg("--remote-proxy-credential-fifo")
         .arg(&fifo)
         .args(["--inject-node-extra-ca", "--inject-curl-ca"])
+        .args(relay_args)
         .arg("--")
-        .arg(env!("CARGO_BIN_EXE_remote-proxy-probe-agent"))
-        .arg("--report")
-        .arg(&report_path)
-        .arg("--check-path")
-        .arg(&fifo)
-        .args(probe_args)
+        .args(agent(&fifo))
         .current_dir(&cwd)
         .env("HOME", &home)
         // What `ah` leaves the agent: the placeholder, never a real key.
@@ -193,11 +290,22 @@ async fn run_relay_on_port(
         command.env_remove(name);
     }
     command.stdin(Stdio::null());
-    let output = tokio::task::spawn_blocking(move || {
-        let output = command.output();
-        drop(command);
-        output
-    });
+    RelayCommand {
+        command,
+        report_path,
+        agent_dirs: vec![home, cwd, out_dir],
+        fifo,
+    }
+}
+
+/// Wait for a relay launch to exit, and read the probe's report.
+async fn finish_relay(running: RunningRelay, log: &mut TestLog) -> RelayRun {
+    let RunningRelay {
+        output,
+        report_path,
+        agent_dirs,
+        fifo,
+    } = running;
     let output = timeout(RELAY_DEADLINE, output)
         .await
         .unwrap_or_else(|_| log.fail("the relay launch did not finish"))
@@ -217,7 +325,7 @@ async fn run_relay_on_port(
     RelayRun {
         status: output.status,
         report,
-        agent_dirs: vec![home, cwd, out_dir],
+        agent_dirs,
         output: text,
         fifo,
     }
@@ -882,4 +990,682 @@ fn plain(text: &str) -> String {
         }
     }
     out
+}
+
+/// Wait until `path` exists, or fail the test after [`STEP_TIMEOUT`].
+async fn wait_for_file(path: &Path, what: &str, log: &mut TestLog) {
+    let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
+    while !path.exists() {
+        if tokio::time::Instant::now() > deadline {
+            log.fail(format!("{what}: {} did not appear", path.display()));
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Steps 1-3 of the closed-capture-session scenarios, run.
+struct ClosedMidSession {
+    setup: ProxySetup,
+    proxy: ProxyProcess,
+    /// The launch's session, which the proxy closed.
+    first: String,
+    running: RunningRelay,
+    release: PathBuf,
+}
+
+/// Steps 1-3 of the scenario of
+/// [`device_relay_reopens_a_capture_session_the_proxy_closed_mid_session`]:
+/// a proxy allowing one capture session per device, session A opened with
+/// the launch's request, the relay (handed `relay_request` as its
+/// capture-session request) and the held agent started on A, and A closed
+/// by the proxy while the agent runs. The agent sends its two requests once
+/// [`ClosedMidSession::release`] exists.
+async fn closed_mid_session(
+    work: &Path,
+    provider: &ProviderSim,
+    relay_request: &Value,
+    log: &mut TestLog,
+) -> ClosedMidSession {
+    let mut setup = ProxySetup::new(work).await.with_provider(provider);
+    // One session per device, so step 3 can close the relay's session.
+    setup
+        .extra_args
+        .extend(["--capture-sessions-per-device".to_string(), "1".to_string()]);
+    let proxy = setup.start(log, "reopen").await;
+    let ca_path = setup.state_dir.join("ca.pem");
+    let ca_pem = setup.ca_pem();
+
+    // ---- 1. the launch's capture session, opened as `ah` opens it ----
+    let opened = open_capture_session(proxy.addr(), &ca_pem, VALID_TOKEN, &launch_request()).await;
+    log.check(
+        opened.status == 201,
+        format!("capture session A opened: {}", opened.body_text()),
+    );
+    let first = capture_session_id(&opened);
+    let request_file = work.join("capture-session-request.json");
+    // Written as `ah` writes it.
+    let replay = relay::CaptureSessionReplay::new(relay_request, None)
+        .and_then(|replay| replay.to_file_bytes())
+        .expect("the capture-session replay");
+    std::fs::write(&request_file, replay).expect("write the replay");
+
+    // ---- 2. the relay and the agent, held before its first request ----
+    let ready = work.join("probe-ready");
+    let release = work.join("probe-release");
+    let probe_args = [
+        "--ready-file".to_string(),
+        ready.display().to_string(),
+        "--wait-for".to_string(),
+        release.display().to_string(),
+        "--extra-request".to_string(),
+        "POST:/v1/messages".to_string(),
+    ];
+    let running = relay_command(
+        work,
+        &proxy,
+        proxy.addr().port(),
+        &ca_path,
+        &first,
+        VALID_TOKEN,
+        &probe_args,
+        &[
+            "--remote-proxy-capture-session-request".into(),
+            request_file.into(),
+        ],
+    )
+    .spawn();
+    wait_for_file(&ready, "the agent started", log).await;
+
+    // ---- 3. the proxy closes A while the agent runs ----
+    let other = open_capture_session(
+        proxy.addr(),
+        &ca_pem,
+        VALID_TOKEN,
+        &serde_json::json!({ "ah_session_id": "another-launch", "agent": "claude" }),
+    )
+    .await;
+    log.check(
+        other.status == 201,
+        format!("the second session opened: {}", other.body_text()),
+    );
+    log.check(
+        setup
+            .state_dir
+            .join("capture-sessions")
+            .join(&first)
+            .join("session.closed.json")
+            .exists(),
+        "the proxy closed session A",
+    );
+    ClosedMidSession {
+        setup,
+        proxy,
+        first,
+        running,
+        release,
+    }
+}
+
+/// The capture-session request of the scenario's launch.
+fn launch_request() -> Value {
+    serde_json::json!({ "ah_session_id": "relay-reopen-session", "agent": "claude" })
+}
+
+/// Regression for the fleet incident of 2026-11-06: the remote proxy closed
+/// the capture sessions of running relays (its device-token revalidation
+/// failed and closed every session of the token), and each relay kept
+/// presenting the closed session, so every later `CONNECT` was answered
+/// `403` `remote_proxy_capture_session_expired` and the agent saw only
+/// `ERR_PROXY_TUNNEL` until it was restarted.
+///
+/// Scenario, in order, with the real `serve-remote`, the real relay and the
+/// probe agent as its child:
+///
+/// 1. the proxy allows one capture session per device, and `ah`'s side
+///    (this test) opens session A for the launch, as `ah` does;
+/// 2. the relay starts on A, and the agent starts and waits;
+/// 3. the proxy closes A while the agent runs: the same device opens
+///    another session, which evicts A (`session.closed.json`), the same
+///    closing path revalidation takes;
+/// 4. the agent sends its provider request and then a second one, each on
+///    a `CONNECT` of its own.
+///
+/// Expected: both requests are served. The relay re-registers once (one
+/// `capture_session_reopened` line in its tunnel log, naming A and the new
+/// session B), retries the refused tunnel under B, and opens the second
+/// tunnel under B without asking again; B is the same AH session and
+/// agent as A. Before LRC-AREQ5 the relay answered both `403`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_relay_reopens_a_capture_session_the_proxy_closed_mid_session() {
+    let mut log =
+        TestLog::new("device_relay_reopens_a_capture_session_the_proxy_closed_mid_session");
+    let work = tempfile::tempdir().expect("tempdir");
+    let mut provider = ProviderSim::start(work.path()).await;
+    let ClosedMidSession {
+        setup,
+        proxy: _proxy,
+        first,
+        running,
+        release,
+    } = closed_mid_session(work.path(), &provider, &launch_request(), &mut log).await;
+    let sessions_dir = setup.state_dir.join("capture-sessions");
+
+    // ---- 4. the agent's requests, after the close ----
+    std::fs::write(&release, b"go").expect("release the agent");
+    let run = finish_relay(running, &mut log).await;
+    log.check(
+        run.report["request"]["status"] == 200,
+        format!(
+            "the agent's first request after the close was served: {}",
+            run.report["request"]
+        ),
+    );
+    log.check(
+        run.report["extra_requests"][0]["status"] == 200,
+        format!(
+            "its next request was served too: {}",
+            run.report["extra_requests"]
+        ),
+    );
+    for _ in 0..2 {
+        let seen = provider.next_request(&mut log).await;
+        log.check(
+            seen.header_values("x-api-key") == vec![HOST_CLAUDE_KEY.to_string()],
+            "the provider saw the proxy host's key",
+        );
+    }
+
+    // The re-registration: once, recorded, and bound like A.
+    let out_dir = work.path().join("relay-out");
+    let lines = tunnel_log(&out_dir);
+    log.line(format!("tunnel log: {lines:?}"));
+    let reopened: Vec<&Value> = lines
+        .iter()
+        .filter(|line| line["outcome"] == "capture_session_reopened")
+        .collect();
+    log.check(
+        reopened.len() == 1,
+        format!("the relay re-registered exactly once: {reopened:?}"),
+    );
+    let reopened = reopened[0];
+    log.check(
+        reopened["previous_capture_session_id"] == first.as_str()
+            && reopened["code"] == "remote_proxy_capture_session_expired"
+            && reopened["status"] == 201,
+        format!("the line names A and the refusal that triggered it: {reopened}"),
+    );
+    let second = reopened["capture_session_id"].as_str().unwrap_or_default().to_string();
+    log.check(
+        !second.is_empty() && second != first,
+        format!("the line names the new session B: {second}"),
+    );
+    let record: Value = serde_json::from_str(
+        &std::fs::read_to_string(sessions_dir.join(&second).join("session.json"))
+            .unwrap_or_default(),
+    )
+    .unwrap_or(Value::Null);
+    log.check(
+        record["ah_session_id"] == "relay-reopen-session" && record["agent"] == "claude",
+        format!("B is the same AH session and agent as A: {record}"),
+    );
+    log.check(
+        served_requests(&setup, &second) == 2 && served_requests(&setup, &first) == 0,
+        "both requests were served under B, none under A",
+    );
+    log.check(
+        lines
+            .iter()
+            .filter(|line| line["target"] == "api.anthropic.com:443" && line["status"] == 200)
+            .count()
+            == 2,
+        "the tunnel log names both provider tunnels as opened",
+    );
+    log.check(
+        !lines.iter().any(|line| {
+            line["code"] == "remote_proxy_capture_session_expired" && line["outcome"] == "refused"
+        }),
+        "no refusal reached the agent",
+    );
+
+    // Secret hygiene: the re-registration put the token nowhere the agent
+    // can read, and not in the relay's output.
+    for file in files_under(&run.agent_dirs) {
+        let text = std::fs::read(&file).unwrap_or_default();
+        log.check(
+            !String::from_utf8_lossy(&text).contains(VALID_TOKEN),
+            format!("{} does not hold the device token", file.display()),
+        );
+    }
+    log.check(
+        !run.output.contains(VALID_TOKEN),
+        "the relay's output does not hold the device token",
+    );
+}
+
+/// The bounds of LRC-AREQ5 (`specs/LLM-Request-Capture.md`): when the proxy
+/// refuses the relay's capture-session request, every tunnel refused until
+/// the relay's next request gets that refusal (decision Q118: here
+/// `remote_proxy_account_not_found`, which names why no session opens,
+/// rather than the closed session's `remote_proxy_capture_session_expired`),
+/// and the relay sends no second request within
+/// `relay::CAPTURE_SESSION_REOPEN_INTERVAL` however many tunnels are refused.
+///
+/// The scenario of
+/// [`device_relay_reopens_a_capture_session_the_proxy_closed_mid_session`],
+/// with a relay whose capture-session request names an account the proxy
+/// host does not have (`403` `remote_proxy_account_not_found`), the same
+/// answer the proxy gives a request it will never serve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_relay_passes_the_refusal_on_when_no_new_capture_session_opens() {
+    let mut log =
+        TestLog::new("device_relay_passes_the_refusal_on_when_no_new_capture_session_opens");
+    let work = tempfile::tempdir().expect("tempdir");
+    let mut provider = ProviderSim::start(work.path()).await;
+    let unservable = serde_json::json!({
+        "ah_session_id": "relay-reopen-session",
+        "agent": "claude",
+        "account": "no-such-account",
+    });
+    let scenario = closed_mid_session(work.path(), &provider, &unservable, &mut log).await;
+    std::fs::write(&scenario.release, b"go").expect("release the agent");
+    let run = finish_relay(scenario.running, &mut log).await;
+
+    for (what, attempt) in [
+        ("first", &run.report["attempts"][0]),
+        ("second", &run.report["extra_requests"][0]),
+    ] {
+        let text = attempt.to_string();
+        log.check(
+            text.contains("403"),
+            format!("the agent's {what} request got the proxy's 403: {attempt}"),
+        );
+    }
+    log.check(provider.drain().is_empty(), "nothing reached the provider");
+    let lines = tunnel_log(&work.path().join("relay-out"));
+    log.line(format!("tunnel log: {lines:?}"));
+    let requests: Vec<&Value> = lines
+        .iter()
+        .filter(|line| {
+            line["outcome"]
+                .as_str()
+                .is_some_and(|outcome| outcome.starts_with("capture_session_reopen"))
+        })
+        .collect();
+    log.check(
+        requests.len() == 1
+            && requests[0]["outcome"] == "capture_session_reopen_failed"
+            && requests[0]["status"] == 403
+            && requests[0]["previous_capture_session_id"] == scenario.first.as_str()
+            && requests[0]["capture_session_id"].is_null()
+            && requests[0]["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("remote_proxy_account_not_found")),
+        format!("one capture-session request, recorded as refused: {requests:?}"),
+    );
+    log.check(
+        lines
+            .iter()
+            .filter(|line| {
+                line["target"] == "api.anthropic.com:443"
+                    && line["outcome"] == "refused"
+                    && line["status"] == 403
+                    && line["code"] == "remote_proxy_account_not_found"
+            })
+            .count()
+            == 2
+            && !lines.iter().any(|line| {
+                line["outcome"] == "refused"
+                    && line["code"] == "remote_proxy_capture_session_expired"
+            }),
+        "both tunnels are logged with the refusal of the relay's request (Q118)",
+    );
+    let sessions = std::fs::read_dir(scenario.setup.state_dir.join("capture-sessions"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    log.check(
+        sessions == 2,
+        format!(
+            "the proxy issued no session to the relay (A and the evicting one only): {sessions}"
+        ),
+    );
+
+    // A new launch while the proxy holds this device's closed session (the
+    // state of 2026-11-07, when fresh `ai --ah-lite` launches were reported
+    // to hang): its capture session is issued at once, and its agent is
+    // served.
+    let started = std::time::Instant::now();
+    let fresh = open_capture_session(
+        scenario.proxy.addr(),
+        &scenario.setup.ca_pem(),
+        VALID_TOKEN,
+        &launch_request(),
+    )
+    .await;
+    log.check(
+        fresh.status == 201 && started.elapsed() < Duration::from_secs(5),
+        format!(
+            "a new launch's capture session is issued in {:?}: {} {}",
+            started.elapsed(),
+            fresh.status,
+            fresh.body_text()
+        ),
+    );
+    let relaunch = work.path().join("relaunch");
+    std::fs::create_dir_all(&relaunch).expect("relaunch dir");
+    let run = run_relay(
+        &relaunch,
+        &scenario.proxy,
+        &scenario.setup.state_dir.join("ca.pem"),
+        &capture_session_id(&fresh),
+        VALID_TOKEN,
+        &[],
+        &mut log,
+    )
+    .await;
+    log.check(
+        run.report["request"]["status"] == 200,
+        format!(
+            "the new launch's agent is served: {}",
+            run.report["request"]
+        ),
+    );
+}
+
+/// One provider request through the relay at `relay`, on a `CONNECT` of its
+/// own, as an agent sends it: the `CONNECT`'s status, and the provider's
+/// answer when the tunnel opened.
+async fn request_through_relay(relay: SocketAddr, ca_pem: &str) -> (u16, Option<u16>) {
+    let mut stream = TcpStream::connect(relay).await.expect("connect to the relay");
+    let connect =
+        format!("CONNECT {PROVIDER_HOST}:443 HTTP/1.1\r\nHost: {PROVIDER_HOST}:443\r\n\r\n");
+    stream.write_all(connect.as_bytes()).await.expect("send CONNECT");
+    let mut head = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !head.ends_with(b"\r\n\r\n") && head.len() < 16 * 1024 {
+        match timeout(STEP_TIMEOUT, stream.read(&mut byte)).await {
+            Ok(Ok(1)) => head.push(byte[0]),
+            _ => break,
+        }
+    }
+    let status = String::from_utf8_lossy(&head)
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    if status != 200 {
+        return (status, None);
+    }
+    let mut tls = tunnel_tls(stream, ca_pem, PROVIDER_HOST).await.expect("TLS in the tunnel");
+    let response = exchange(&mut tls, intercepted_post("{}").as_bytes()).await;
+    (status, Some(response.status))
+}
+
+/// LRC-AREQ5's single flight and the traffic report across a replacement,
+/// with the relay in process (`DeviceRelay`, as `ah` runs a guest's) in
+/// front of the real `serve-remote`:
+///
+/// 1. one request is served under session A;
+/// 2. the proxy closes A (the same device opens another session past the
+///    cap of one);
+/// 3. five tunnels are opened at once: all five are served, under one new
+///    session B, after one capture-session request;
+/// 4. the relay's traffic report (the reporter the relay runs for the
+///    recorder) delivers A's one record as A's final batch, declares B, and
+///    delivers B's five records.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn device_relay_opens_one_new_session_for_tunnels_refused_together() {
+    use ah_rest_api_contract::llm_traffic_sources::TrafficSourceEvent;
+    use llm_api_proxy::notification_socket::ExpectedEventRequest;
+    use llm_api_proxy::remote::relay::{
+        CaptureSessionReplay, DeviceRelay, RelayCredential, RelayTarget,
+    };
+    use llm_api_proxy::remote::traffic_report::TrafficReporter;
+
+    let mut log = TestLog::new("device_relay_opens_one_new_session_for_tunnels_refused_together");
+    let work = tempfile::tempdir().expect("tempdir");
+    let mut provider = ProviderSim::start(work.path()).await;
+    let mut setup = ProxySetup::new(work.path()).await.with_provider(&provider);
+    setup
+        .extra_args
+        .extend(["--capture-sessions-per-device".to_string(), "1".to_string()]);
+    let proxy = setup.start(&mut log, "single-flight").await;
+    let ca_pem = setup.ca_pem();
+    let opened = open_capture_session(proxy.addr(), &ca_pem, VALID_TOKEN, &launch_request()).await;
+    log.check(opened.status == 201, "capture session A opened");
+    let first = capture_session_id(&opened);
+
+    let credential = RelayCredential::new(first.clone(), VALID_TOKEN.to_string())
+        .expect("credential")
+        .with_capture_session_replay(
+            CaptureSessionReplay::new(&launch_request(), None).expect("replay"),
+        );
+    let url = ah_config_types::llm_proxy::LlmProxyUrl::parse(&format!(
+        "https://{PUBLIC_NAME}:{}",
+        proxy.addr().port()
+    ))
+    .expect("proxy URL");
+    let relay = DeviceRelay::bind(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        RelayTarget {
+            url,
+            ca_pem: ca_pem.clone(),
+            credential,
+            dial: None,
+        },
+        &[] as &[&str],
+    )
+    .await
+    .expect("bind the relay");
+    let relay_log = relay.tunnel_log();
+    relay_log
+        .open_file(&work.path().join(llm_api_proxy::remote::relay_log::TUNNEL_LOG_FILE_NAME))
+        .expect("tunnel log file");
+    let reader = relay.capture_records_reader().expect("records reader");
+    let relay_addr = relay.local_addr().expect("relay address");
+    let _relay = relay.spawn().expect("serve the relay");
+
+    // ---- 1. served under A ----
+    log.check(
+        request_through_relay(relay_addr, &ca_pem).await == (200, Some(200)),
+        "the first request is served under A",
+    );
+    provider.next_request(&mut log).await;
+
+    // ---- 2. the proxy closes A ----
+    let other = open_capture_session(
+        proxy.addr(),
+        &ca_pem,
+        VALID_TOKEN,
+        &serde_json::json!({ "ah_session_id": "another-launch", "agent": "claude" }),
+    )
+    .await;
+    log.check(other.status == 201, "the evicting session opened");
+
+    // ---- 3. five tunnels at once ----
+    let answers =
+        futures::future::join_all((0..5).map(|_| request_through_relay(relay_addr, &ca_pem))).await;
+    log.check(
+        answers.iter().all(|answer| *answer == (200, Some(200))),
+        format!("all five tunnels were served: {answers:?}"),
+    );
+    let lines = tunnel_log(work.path());
+    let reopened: Vec<&Value> = lines
+        .iter()
+        .filter(|line| line["outcome"] == "capture_session_reopened")
+        .collect();
+    log.check(
+        reopened.len() == 1 && reopened[0]["previous_capture_session_id"] == first.as_str(),
+        format!("one capture-session request served all five: {lines:?}"),
+    );
+    let second = reopened[0]["capture_session_id"].as_str().unwrap_or_default().to_string();
+    log.check(
+        served_requests(&setup, &first) == 1 && served_requests(&setup, &second) == 5,
+        "one request under A, five under B",
+    );
+
+    // ---- 4. the traffic report follows A to B ----
+    let (tx, mut rx) = tokio::sync::broadcast::channel(256);
+    let mut reporter = TrafficReporter::new(
+        tx,
+        Some(reader),
+        std::sync::Arc::clone(&relay_log),
+        first.clone(),
+        format!("https://{PUBLIC_NAME}:{}", proxy.addr().port()),
+    );
+    reporter.report(true).await;
+    let mut events = Vec::new();
+    while let Ok(ExpectedEventRequest::TrafficSourceRecords(data)) = rx.try_recv() {
+        let event = TrafficSourceEvent::event_from_wire(&data.kind, &data.payload, None, 0)
+            .unwrap_or_else(|| log.fail("an undecodable traffic record"));
+        events.push(TrafficSourceEvent::from_event(&event).expect("decodes"));
+    }
+    log.line(format!("traffic records: {events:?}"));
+    let records_of = |id: &str| -> (usize, bool) {
+        let batches: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                TrafficSourceEvent::ProxyRequests(batch) if batch.capture_session_id == id => {
+                    Some(batch)
+                }
+                _ => None,
+            })
+            .collect();
+        (
+            batches.iter().map(|batch| batch.records.len()).sum(),
+            batches.last().is_some_and(|batch| batch.is_final),
+        )
+    };
+    log.check(
+        records_of(&first) == (1, true),
+        format!("A's one record, in a final batch: {:?}", records_of(&first)),
+    );
+    log.check(
+        records_of(&second) == (5, true),
+        format!("B's five records: {:?}", records_of(&second)),
+    );
+    log.check(
+        events.iter().any(|event| matches!(
+            event,
+            TrafficSourceEvent::Sources(declaration)
+                if declaration.proxy_capture.as_ref().is_some_and(|proxy| proxy.capture_session_id == second)
+        )),
+        "B is declared as a proxy capture source",
+    );
+}
+
+/// On Linux a stop sent to the device relay reaches the agent, as it does for
+/// the local launch: a launch that shares the agent's terminal
+/// (`--inherit-child-stdio`) must look to its caller like the uncaptured
+/// launch, in which the agent replaces the launcher, so a session stop ends
+/// the agent (`specs/LLM-Request-Capture.md` § "When capture runs").
+///
+/// The agent is a shell that traps `SIGTERM`, notes it in a file and exits 0.
+/// The test sends `SIGTERM` to the relay's PID only. The relay must pass it
+/// on, wait for the agent, and exit with the agent's code; and the agent must
+/// not outlive it.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_relay_passes_a_stop_on_to_the_agent_and_exits_with_its_code() {
+    let mut log =
+        TestLog::new("device_relay_passes_a_stop_on_to_the_agent_and_exits_with_its_code");
+    let work = tempfile::tempdir().expect("tempdir");
+    let provider = ProviderSim::start(work.path()).await;
+    let (_setup, proxy, ca_path, session) =
+        proxy_with_session(work.path(), &provider, &mut log).await;
+
+    let ready = work.path().join("agent.pid");
+    let stopped = work.path().join("agent-got-sigterm");
+    let script = format!(
+        "trap 'touch {stopped}; exit 0' TERM; echo $$ > {ready}.tmp; mv {ready}.tmp {ready}; \
+         while :; do sleep 0.05; done",
+        stopped = stopped.display(),
+        ready = ready.display(),
+    );
+    let RelayCommand { mut command, .. } = relay_command_for_agent(
+        work.path(),
+        &proxy,
+        proxy.addr().port(),
+        &ca_path,
+        &session,
+        VALID_TOKEN,
+        &["--inherit-child-stdio".into()],
+        |_| vec!["sh".into(), "-c".into(), script.into()],
+    );
+    // The relay that shares the agent's terminal logs to a file: keep it in
+    // the test's directory, not the user's standard log. Its stdio, which the
+    // agent shares, goes to files rather than pipes: an agent left behind
+    // would hold a pipe open, and reading it to the end would never return.
+    let stdout_path = work.path().join("relay.stdout");
+    let stderr_path = work.path().join("relay.stderr");
+    command
+        .env(ah_logging::AH_LOG_FILE_ENV, work.path().join("relay.log"))
+        .stdout(std::fs::File::create(&stdout_path).expect("stdout file"))
+        .stderr(std::fs::File::create(&stderr_path).expect("stderr file"));
+    let mut relay = command.spawn().expect("start the relay");
+    let relay_pid = relay.id() as libc::pid_t;
+
+    // The agent is running and has its trap set.
+    let deadline = std::time::Instant::now() + RELAY_DEADLINE;
+    let agent_pid: libc::pid_t = loop {
+        if let Some(pid) =
+            std::fs::read_to_string(&ready).ok().and_then(|text| text.trim().parse().ok())
+        {
+            break pid;
+        }
+        if std::time::Instant::now() > deadline {
+            // Nothing is left running: an agent started meanwhile dies with
+            // the relay (its parent-death signal).
+            let _ = relay.kill();
+            let _ = relay.wait();
+            log.fail("the agent never started");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    log.line(format!("relay {relay_pid}, agent {agent_pid}"));
+
+    // SAFETY: a plain signal to the relay this test started.
+    unsafe { libc::kill(relay_pid, libc::SIGTERM) };
+    // Polled rather than waited for on a blocking thread, so a relay that
+    // never exits fails the test at the deadline instead of holding the
+    // runtime's shutdown.
+    let status = loop {
+        if let Some(status) = relay.try_wait().expect("poll the relay") {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            // SAFETY: the agent and the relay this test started, by PID.
+            unsafe {
+                libc::kill(agent_pid, libc::SIGKILL);
+                libc::kill(relay_pid, libc::SIGKILL);
+            }
+            let _ = relay.wait();
+            log.fail("the relay did not exit after SIGTERM");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    log.line(format!(
+        "relay exited {status}; stdout:\n{}\nstderr:\n{}",
+        std::fs::read_to_string(&stdout_path).unwrap_or_default(),
+        std::fs::read_to_string(&stderr_path).unwrap_or_default(),
+    ));
+
+    // Whatever the outcome, no agent is left behind by this test.
+    // SAFETY: `kill(pid, 0)` only probes; the PID is the agent's own report.
+    let agent_alive = unsafe { libc::kill(agent_pid, 0) } == 0
+        && std::fs::read_to_string(format!("/proc/{agent_pid}/stat"))
+            .is_ok_and(|stat| !stat.contains(") Z "));
+    if agent_alive {
+        // SAFETY: the agent this test started, by the PID it reported.
+        unsafe { libc::kill(agent_pid, libc::SIGKILL) };
+    }
+
+    log.check(
+        stopped.exists(),
+        "the agent received the SIGTERM sent to the relay",
+    );
+    log.check(
+        status.code() == Some(0),
+        format!("the relay waited for the agent and exited with its code 0: {status}"),
+    );
+    log.check(!agent_alive, "the agent did not outlive the relay");
 }

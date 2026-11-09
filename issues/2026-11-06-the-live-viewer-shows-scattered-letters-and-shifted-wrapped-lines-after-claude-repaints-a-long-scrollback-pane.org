@@ -1,0 +1,280 @@
+#+TITLE: The live viewer shows scattered letters and shifted wrapped lines after Claude repaints a long-scrollback pane
+* Issue
+  :PROPERTIES:
+  :status: open (UX hunt, 2026-11-06; a viewer-side mechanism, a same-size resize, found and fixed 2026-11-09; whether it caused the fleet incident is unconfirmed)
+  :recorded: 2026-11-06
+  :observed_in: ah pin12 (agent-harbor 0.6.x), a fleet host, 2026-11-06 10:24; to be reproduced on origin/agents 74b2529d53
+  :area: the ah agent record live viewer (crates/ah-tui record and session viewer rendering), the vt100 fork (crates/ah-recorder terminal_state)
+  :END:
+
+* Observed
+
+  A fleet agent ran Claude Code under the ah pin12 live viewer in a tmux
+  pane with a very long scrollback (the viewer's line counter read
+  4166527/4166527, so it was following the newest line). After the Claude
+  TUI repainted its screen, the pane showed corrupted text:
+
+  - lines of scattered single letters between real lines, for example
+    =e      n  w     w   d   v                e   T=, which look like the
+    leftover cells of a line after only some of its cells were redrawn;
+  - wrapped fragments of real lines shifted to the right, for example
+    =se `runner behind`.= starting at column 45 instead of column 1, which
+    looks like a continuation line drawn at the cursor column the previous
+    row ended at.
+
+  Shortly after, the agent process received SIGTERM. The cause of that is
+  unknown and may be unrelated; it is recorded here so the reproduction
+  can watch for it.
+
+  The evidence was a tmux capture (=tmux capture-pane -p -J -S -60=) of
+  that pane, taken by the manager at 10:24.
+
+* Expected
+
+  specs/ah-agent-record.md: the live viewer draws the agent's screen as
+  the agent's own terminal would show it. After any repaint, whether from
+  a resize, a compaction or a full redraw, the pane shows exactly the
+  agent's screen: no stale cells from earlier frames and no wrapped line
+  moved off its first column. This holds at any scrollback length.
+
+* Suggested direction
+
+  Reproduce first with a test at the layer
+  docs/contributors/Designing-Automated-Tests.md names for viewer
+  rendering: feed a recorded byte stream to the recorder and viewer and
+  compare the rendered frame with what a reference terminal emulator shows
+  for the same bytes. Start with a long-scrollback session in which the
+  agent repaints after a resize or a compaction: clear the screen, move
+  the cursor, and write lines that wrap at the right margin. The two
+  symptoms point at a partial redraw that keeps stale cells and at
+  wrap-continuation rows positioned from a stale cursor column. Check
+  whether the scrollback length matters, for example an index or diff
+  base taken from the total line count.
+
+* Reproduction attempts (2026-11-06, origin/agents 74b2529d53)
+
+  Not reproduced. Claude Code 2.1.312 was run against the
+  =llm-api-proxy test-server= mock in both of its renderers: fullscreen (the
+  alternate screen, a cell-diff renderer that writes only the cells that
+  changed and skips the rest with CHA) and classic
+  (=CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1=, main screen, relative cursor
+  moves). It ran under the real =ah agent record= live viewer in a private
+  tmux server, with:
+
+  - long answers streamed, and up to 40 random resizes during streaming
+    (widths 70 to 140, heights 20 to 50), each pane compared before and
+    after a Ctrl-L full repaint once the answer was done;
+  - instant back-and-forth resizes (width 100 -> 60 -> 100, height
+    30 -> 14 -> 30) in one tmux command, idle and while streaming;
+  - answers with emoji variation sequences (=⚠️=, =✔️=, =☑️=, =⏱️=).
+
+  No stale cells or shifted continuation lines appeared. On every resize
+  both renderers home the cursor, erase each row with =CSI 2 K= and redraw
+  the whole screen, so the recorder's model is rebuilt from scratch.
+
+  In process, =crates/ah-tui/tests/live_recorder_repaint.rs= drives the
+  live recorder's =SwitchableSession= the way the live loop does (one
+  persistent ratatui terminal, every frame a diff), feeds crossterm's bytes
+  to an emulator for the outer terminal and the agent's bytes to a reference
+  emulator, and compares them after every frame. The agent stand-in is a
+  cell-diff renderer like Claude Code's fullscreen one. The pane equals the
+  agent's screen while streaming, past a 50-line scrollback cap, after a
+  1,200,000-line history (past the live 1,000,000-line cap), and across five
+  resizes with the agent's resize repaint. A byte capture of the real
+  fullscreen session (about 520 KB, three resizes) replayed into a tmux
+  pane, a plain vt100 parser and =TerminalState= gives the same screen in
+  all three.
+
+  The only variant that produced this damage was the agent's resize repaint
+  reaching =TerminalState= before the =PtyEvent::Resize= that caused it:
+  rows of single letters at the last column, fragments of wrapped words at
+  column 1, and rows that run several lines together. The recorder cannot
+  produce that order as written: =PtyController::resize= resizes the PTY
+  and queues the resize on the same channel as the PTY data before the
+  agent can answer the SIGWINCH.
+
+  Differences between the recorder's vt100 fork and tmux 3.6 found on the
+  way, none of them shown to cause this issue:
+
+  - After writing the last column (a pending wrap), =CSI B= and =CSI A=
+    keep the pending column in the fork, so the next character wraps: it
+    lands at column 1 of the row below the target row (=CSI B=) or of the
+    current row (=CSI A=). tmux moves to the last column of the target row
+    and prints there. Claude Code 2.1.312 always writes =CR= before a
+    vertical move, so it does not hit this.
+  - A base character with VARIATION SELECTOR-16 (=⚠️=) is one column in
+    the fork and in the viewer, and two in tmux and in Claude Code. Claude
+    places the next word with CHA, so the viewer shows the emoji one column
+    narrower and a blank after it, and the text after it stays in place.
+  - The alternate-screen switches are recognised one PTY read at a time
+    (=split_alternate_screen_sequences=), so a =CSI ? 1049 h= cut between
+    two reads reaches the parser, which switches to its own alternate grid.
+
+  The SIGTERM: nothing on the render or resize path signals the agent. A
+  render error is logged and the frame is redrawn in full. The recorder
+  sends SIGTERM to the agent only when it gets a SIGTERM itself, or a
+  =Signal(15)= from its task-manager control link (a stop or kill from the
+  daemon or a follower). On SIGHUP (its pane closed) it sends signal 1, not
+  15. The recorder's log for the session (=AH_LOG_FILE=) records which of
+  these happened: "Received SIGTERM; terminating recorded process tree", or
+  a task-manager termination request.
+
+* Replay of the fleet recording (2026-11-07)
+
+  The session's =.ahr= was copied from the fleet host (about 58 MB: 425,991
+  PTY reads, 128 MB of output from 2026-11-03 07:08 UTC to 2026-11-06
+  08:04:20 UTC, at three sizes, 194x136, 202x136 and 204x133). Replayed
+  through =TerminalState= as it was before the fix, it gives 4,089,595 output
+  lines (1,000,133 held), the order of the viewer's line counter in the
+  capture. The model's screen was dumped every 20 seconds from 07:00 UTC to
+  the end, and checked after every read for a row made mostly of single
+  letters: none appeared. The recorder's model of the agent's screen was not
+  damaged, so the damage the capture shows was made after it, between the
+  viewer's frames and the pane, or after the recording ended. The recording
+  carries no record of what the viewer drew, so this replay cannot show
+  which.
+
+  None of the three emulator differences listed above occurs in it: of its
+  425,991 reads, none ends partway through an alternate-screen switch (it
+  has two switches), none carries U+FE0F, and no =CSI A= or =CSI B= follows
+  a last-column character. They are fixed in
+  issues/2026-11-06-the-recorders-terminal-emulator-differs-from-tmux-on-pending-wrap-vs16-width-and-split-alternate-screen-switches.org,
+  but they are not this issue's cause.
+
+  The SIGTERM: the recorder's log on the host has, at 08:04:18 UTC,
+  "Received SIGTERM; terminating recorded process tree": the recorder itself
+  received SIGTERM. No task-manager termination request is logged for it.
+  The agent did not exit within the grace period, the recorder escalated to
+  SIGKILL at 08:04:20, and the agent exited with 143; the recording was
+  finalised normally. The log does not say who sent the recorder's SIGTERM
+  (it is not a signal the recorder sends itself). In the minute before it the
+  log has only heartbeat misses of the live loop (2 s), hung foreground
+  commands taken over by the session, and a lagged command-trace receiver,
+  none of which signals the recorder. The log interleaves several sessions
+  on that host.
+
+  The capture was taken at 10:24; the recording ends at 08:04:20 UTC. If
+  the capture's clock is the host's local time, the pane was captured after
+  the recorder had exited, and showed what its last frames left on the pane.
+
+  What a reproduction still needs: the bytes the viewer wrote to the pane
+  (the outer terminal's side), which no recording keeps, and the sender of
+  the recorder's SIGTERM, which only the host's process accounting or the
+  supervisor that started the session can show.
+
+* A mechanism on the viewer's side: a resize that ends at the same size (2026-11-09)
+
+  Found by reading the code and confirmed with synthetic panes only; no
+  recording or pane capture was opened.
+
+  The live loop handled =Event::Resize= with =Terminal::autoresize= alone
+  (crates/ah-tui/src/record.rs). ratatui 0.29 clears there only when the
+  terminal's size now differs from the size it last drew at; every other
+  frame is a diff that writes only the cells ratatui believes changed. tmux
+  changes a pane's contents when it resizes it, even when the pane ends at
+  the size it started from. Measured on a private tmux 3.6a server, a 40x20
+  pane of numbered rows bounced 20 -> 10 -> 20 rows in one command:
+
+  - primary screen (the live viewer stays on it), cursor on row 18:
+    rows 19-20 went blank; cursor on row 5: rows 11-20 went blank. tmux
+    deletes the rows below the cursor first, and the rows it moves into the
+    history come back when the pane grows;
+  - alternate screen (the headless recorder's overlay viewer), cursor on
+    row 18: rows 9-18 moved to rows 1-10 and rows 11-20 went blank;
+  - a width bounce (40 -> 20 -> 40) on the primary screen left the pane
+    intact.
+
+  The program gets one SIGWINCH and reads the size it already had. So when
+  the pane bounces before the loop reads the event, autoresize sees no
+  change and nothing is cleared, and the PTY keeps its size, so the agent
+  does not repaint either. Every later frame is a diff over a pane that
+  lost rows (or had them moved up): blank rows stay blank until a cell in
+  them changes, and then only the changed cells are drawn there, which are
+  the scattered letters and misplaced fragments this issue shows. A loop
+  that is stalled through the bounce (the fleet recorder's log has live-loop
+  heartbeat misses) reads both events late: the stale =Resize= to the small
+  size resizes the PTY to it while autoresize sees the original size, the
+  next =Resize= restores it, the agent repaints twice, and again the pane is
+  never cleared.
+
+  Fixed by this change: every =Event::Resize= clears the screen and makes
+  the next frame draw every cell, whatever the size
+  (=ah_tui::terminal::redraw_in_full_after_resize=), in the live viewer, the
+  overlay viewer and the =ah session= viewer (crates/ah-tui/src/record.rs,
+  crates/ah-tui/src/agent_session_loop.rs), and the traffic viewer
+  (crates/ah-tui/src/llm_traffic/mod.rs). The live loop now logs each
+  resize event it handles, at info level. specs/ah-agent-record.md §6
+  states the rule ("Every resize repaints the whole screen").
+
+  Tests, in crates/ah-tui/tests/live_recorder_repaint.rs, write tmux's
+  measured result into the outer emulator with control functions and then
+  deliver the resize event through the same function the live loop calls:
+
+  - =the_pane_shows_the_agent_screen_after_a_resize_that_returns_to_the_same_size=
+    (primary screen, one same-size =Resize=);
+  - =the_pane_shows_the_agent_screen_after_a_same_size_resize_on_the_alternate_screen=;
+  - =the_pane_shows_the_agent_screen_after_a_stale_resize_from_a_stalled_loop=
+    (a stale =Resize= to 12 rows, then =Resize= back to 30, the agent's
+    repaint for each).
+
+  All three fail with the old handler and pass with the fix.
+
+  Whether this was the fleet incident's cause is not confirmed. It
+  explains the damage being in the pane and not in the recorder's model
+  (the replay above), and it needs no particular scrollback length. These
+  would confirm or rule it out, none of which needs the session's content:
+
+  - the fleet host's tmux settings for that window: =window-size= and
+    =aggressive-resize= (=tmux show -gw window-size=,
+    =tmux show -w -t <pane> aggressive-resize=), which decide whether a
+    client attaching or detaching at another size resizes the pane;
+  - the tmux client attach and detach history around 08:00-10:24 (the
+    supervisor's or the manager's own =attach=, =capture-pane= runs from a
+    differently sized client, =client-attached= / =client-detached= hooks,
+    or the tmux server log with =-v=);
+  - the recorder's log of resize events: from this change the live loop
+    writes "Outer terminal resized" at info level for each (the fleet
+    recorder's log predates it), so the next occurrence's log shows every
+    resize the viewer handled, its size, and whether it came during a
+    heartbeat miss;
+  - a capture of the pane's input that keeps only control functions
+    (=pipe-pane= filtered to CSI/OSC sequences, with the printable text
+    dropped), which shows whether frames after a resize were diffs over a
+    pane that had not been cleared;
+  - for the SIGTERM, its sender: auditd (=-a always,exit -F arch=b64 -S kill -F a1=15=)
+    or process accounting on the host shows which process signalled the
+    recorder.
+
+  The issue stays open until one of these confirms the mechanism on the
+  fleet host, or the incident recurs with the fix in place.
+
+* The dashboard is not affected (checked 2026-11-09)
+
+  =crates/ah-tui/src/dashboard_loop.rs= also handles =Event::Resize= with
+  =Terminal::autoresize=, and its full redraw on a resize swaps ratatui's
+  buffers instead of clearing the screen (=swap_buffers=, on purpose, to
+  avoid a flash). That redraw writes only the cells that differ from the
+  default cell, so it would not repair a damaged pane cell that should be
+  blank. But every dashboard frame first fills the whole area with the
+  theme's background (=view::render=,
+  =crates/ah-tui/src/view/dashboard_view.rs=, =Clear= and then a block
+  styled =theme.bg=). Both themes set that to an RGB colour, so no cell in a
+  frame is the default cell, and the redraw after any resize writes every
+  cell.
+
+  A test drove a real dashboard =ViewModel= (three task cards, 80x30, the
+  alternate screen) through the loop's own redraw and resize code, moved
+  into a function without changing behaviour, into a vt100 pane. tmux's
+  30 -> 12 -> 30 bounce was written into the pane, followed by a same-size
+  =Resize=:
+
+  - with the task entry focused, the cursor is on row 3, and the bounce
+    blanks the rows below it;
+  - with a task card focused (no cursor shown, so it is left below row 12),
+    the bounce moves rows up into rows the frame keeps blank.
+
+  In both cases the pane matched ratatui's frame after the resize, with no
+  fix. =dashboard_loop.rs= is left as it is. This holds only while every
+  dashboard screen paints a non-default background over the whole area. A
+  screen or theme that leaves default cells would make the bug reachable
+  there.

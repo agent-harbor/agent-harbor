@@ -1,0 +1,42 @@
+#+TITLE: The command-trace shim's =fcntl= hook truncates pointer arguments, so =F_SETLK= and friends fail with "Bad address"
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-06
+  :observed_in: installed agent-harbor-cli 0.6.16 (session preload) on nixos-ci-bare-002 (NixOS, Linux 6.18.55, x86_64); source checked at agent-harbor =origin/agents= (crates/ah-command-trace-shim/src/posix.rs, the Linux =fcntl= hook)
+  :area: crates/ah-command-trace-shim (Linux =fcntl= hook)
+  :END:
+
+* Observed
+
+  The Linux hook is declared as
+
+  #+begin_src rust
+  unsafe fn fcntl(fd: libc::c_int, cmd: libc::c_int, arg: libc::c_int) -> libc::c_int => my_fcntl {
+      let result = stackable_hooks::call_next!(fd, cmd, arg);
+  #+end_src
+
+  =fcntl= is variadic: for =F_SETLK=, =F_SETLKW=, =F_GETLK=, =F_OFD_*=,
+  =F_GETOWN_EX= and others the third argument is a pointer. Declaring it
+  =c_int= keeps only the low 32 bits, so the call that reaches libc carries a
+  truncated pointer and the kernel answers =EFAULT= ("Bad address").
+
+  Reproduced with a small C program that takes an =F_SETLK= write lock on a
+  file: it succeeds with =env -u LD_PRELOAD= and fails with "Bad address" under
+  the session preload. In the wild, =swtpm= cannot lock its state directory
+  under the shim, so gosti's =t_guest_sees_tpm_device= fails when =repro test=
+  is started from an agent session (it passes with the preload removed).
+  Found while stabilising gosti for promotion on 2026-11-06.
+
+* Expected
+
+  A preload hook must pass every argument through unchanged. Proposed:
+  declare the third argument as a pointer-width value (=libc::c_ulong= /
+  =*mut c_void=), the way the libc prototype's variadic slot is passed on
+  every ABI the shim supports, and keep the =F_DUPFD*= bookkeeping reading it
+  as an integer only for those commands.
+
+* Workaround
+
+  Run lock-taking tools with =env -u LD_PRELOAD -u AH_CMDTRACE_SOCKET=.

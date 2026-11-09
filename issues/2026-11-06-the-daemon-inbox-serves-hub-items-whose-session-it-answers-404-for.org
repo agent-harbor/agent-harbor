@@ -1,0 +1,107 @@
+#+TITLE: The daemon's merged inbox serves a hub's items whose session the daemon answers 404 for, so Next lands on "Task not found"
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-06); one product question open (see "Open")
+  :recorded: 2026-11-06
+  :observed_in: agent-harbor agents; a workstation daemon connected to one hub (=[servers.<name>]=), the hub holding direct sessions registered by other machines' daemons
+  :area: crates/ah-rest-server/src/inbox.rs (with_fleet), crates/ah-rest-server/src/handlers/direct_sessions.rs (register_direct_session, update_registered)
+  :evidence: crates/ah-rest-server/tests/inbox_fleet_merge_rest.rs e2e_daemon_inbox_serves_no_fleet_item_it_cannot_open; crates/ah-rest-server/tests/session_lifecycle_feed.rs a_direct_session_registration_reaches_the_feed
+  :END:
+
+* Observed
+
+  A workstation daemon's =GET /api/v1/inbox= served 137 items: 10 of its
+  own and 127 merged from its one connected hub (=server= set). For 29 of
+  the hub's items, =GET /api/v1/sessions/<id>= on the daemon answered 404,
+  among them the sessions starting =586a200d= and =fc255d74=; the WebUI's
+  Next opened them and showed "Task not found".
+
+  For both example ids:
+  - the item was a hub item (=server= = the hub's catalog name), kind
+    =ended_turn=, status =running=, on a third machine's host: a direct
+    session that machine's daemon registered on the hub
+    (=PUT /api/v1/sessions/{id}/direct=);
+  - the daemon's database (a backup copy) held no row, event or recording
+    for either id: the daemon knows them only through the hub;
+  - the daemon's merged =GET /api/v1/sessions= (local rows plus its index of
+    the hub's sessions) did not list them; 29 of the 127 hub items were
+    missing from it, 23 of them on that one third machine;
+  - the daemon log shows each =GET /api/v1/sessions/<id>= refused by the
+    session-ownership middleware (=session_selected_team_mismatch=): no
+    local row and no index entry, so =caller_may_address_session= finds
+    nothing and answers 404;
+  - both sessions entered their wait about 20:02 and 20:04 UTC; the daemon's
+    last resync of its index of the hub (=session index resynced from the
+    session list=) was at 06:45 UTC the same day, and the lifecycle feed it
+    follows between resyncs never named them.
+
+* Cause
+
+  Two views of the hub disagreed, and the daemon served from one and opened
+  from the other.
+
+  1. *The hub's lifecycle feed never carried direct sessions.* The feed
+     (=GET /api/v1/session-lifecycle/events=) is the session store's
+     journal, written at the store's own writes (creation, =update_session=,
+     a refresh that finds a newer status, deletion). A direct registration
+     writes the =sessions= row itself through =ah_local_db=, on purpose:
+     going through the store's lifecycle write would add a status event to
+     the recording, which belongs to the origin record for record. So
+     neither a first registration nor a re-registration that changed the
+     status reached the journal, and a daemon following the hub learned of a
+     direct session only at its next resync (a reconnect without a usable
+     cursor), hours later.
+  2. *The daemon merged items it could not open.* The hub's inbox reads the
+     hub's database, so it served those sessions at once. The daemon tagged
+     them and merged them unchecked, while its =GET /api/v1/sessions/{id}=
+     (and every session route) resolves a fleet session only through its
+     index of the server's sessions.
+
+  The local half of the inbox is not affected: it is built from the session
+  list (=list_sessions_for_team=) at every read, so a deleted or foreign
+  session cannot be served there.
+
+* Resolution
+
+  - =register_direct_session= and =update_registered= record the session in
+    the store's lifecycle journal after the row is written: a first
+    registration as =session_created=, a re-registration as
+    =session_updated= when it changes the status the row held (and the
+    journal drops one that repeats the status it published), so the
+    re-registrations a daemon sends on each connection publish nothing,
+    after a server restart too. Only the journal is written: no status
+    event reaches the recording.
+  - The daemon's merged inbox leaves out a fleet item whose session its
+    session routes cannot resolve (not in its index of the fleet's sessions,
+    the predicate =GET /api/v1/sessions/{id}= uses), and serves it once the
+    index lists it.
+
+  Tests (the first two failed before the change):
+  - =inbox_fleet_merge_rest::e2e_daemon_inbox_serves_no_fleet_item_it_cannot_open=;
+  - =session_lifecycle_feed::a_direct_session_registration_reaches_the_feed=;
+  - =session_lifecycle_feed::a_re_registration_after_a_restart_publishes_only_a_changed_status=
+    (without the previous status, every reconnecting daemon's
+    re-registrations published a status change for each unchanged session).
+  The existing =e2e_daemon_inbox_merges_the_hub_inbox= gave its stand-in
+  connection an index of the hub's sessions; without one its daemon would
+  have answered 404 for every hub item it served.
+
+* Open
+
+  - *Should a left-out item be announced?* The daemon drops an item it
+    cannot open without saying so. =degraded= is the only incompleteness
+    signal the response has, and the WebUI renders each entry as "<server>
+    could not be read: its items are not shown", which is wrong for a server
+    that was read. With the feed carrying registrations the window is one
+    feed hop, so the drop is silent for now; whether the response should
+    count items withheld for this reason (a new field, or a reason the
+    clients render differently) is a product decision the spec has not made.
+  - *A hub on an older build* still omits direct sessions from its feed, so
+    a daemon connected to it leaves those items out until its next resync,
+    instead of serving items that cannot be opened.
+  - *A session the hub merges from its own fleet* (a hub that is itself a
+    daemon with servers) is re-tagged with the hub's name by the daemon's
+    merge; it is openable only when the hub's session list, and so the
+    daemon's index, includes it. Whether such second-hop items belong in
+    this inbox is not settled by the spec.

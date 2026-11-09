@@ -1097,7 +1097,7 @@ pub struct CodexAgent {
 
 impl CodexAgent {
     pub fn new() -> Self {
-        let resolved = binary_resolver::resolve_preferred_binary("codex", "AH_CODEX_BINARY");
+        let resolved = binary_resolver::resolve_agent_binary(ah_domain_types::AgentSoftware::Codex);
         match resolved.source {
             ResolvedBinarySource::EnvOverride | ResolvedBinarySource::UserPreferred => {
                 info!(binary = %resolved.path, source = ?resolved.source, "Using Codex CLI binary");
@@ -3442,6 +3442,7 @@ mod tests {
             env_vars: vec![],
             snapshot_cmd: None,
             activity_cmd: None,
+            status_line_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -3508,6 +3509,7 @@ mod tests {
             env_vars: vec![],
             snapshot_cmd: None,
             activity_cmd: None,
+            status_line_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,
@@ -5191,6 +5193,7 @@ exit 17
             env_vars: vec![],
             snapshot_cmd: None,
             activity_cmd: None,
+            status_line_cmd: None,
             mcp_servers,
             acp_binary: None,
             acp_stdio_command: None,

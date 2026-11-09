@@ -653,7 +653,7 @@ pub struct TaskCreateArgs {
     #[arg(long = "executor", value_name = "NAME")]
     pub executors: Vec<String>,
 
-    /// Control creation of metadata-only commits when task files are disabled (default: yes)
+    /// Control creation of metadata-only commits (default: yes)
     #[arg(
         long = "create-metadata-commits",
         value_name = "yes|no",
@@ -1557,6 +1557,7 @@ impl TaskCreateArgs {
             final_message: None,
             priority: Some(detach_priority),
             description: None,
+            name: None,
         };
         crate::detach::run_detachable(
             work,
@@ -7662,14 +7663,20 @@ exit {}
     /// An explicit dirty starting point continues from the working copy as it
     /// is, staged changes included, and never sweeps them into a commit.
     ///
-    /// Since task files were retired (328e73b25) the only commit `ah task
-    /// create` makes is the metadata-only one, which is not path-limited, so
-    /// the clean-tree guard applies whenever that commit is asked for — under
-    /// a dirty starting point too. So: with metadata commits (the default) the
-    /// launch is refused before anything changes; without them it succeeds,
-    /// the task branch carries no commit, and the staged change is still
-    /// staged. This test used to expect the first case to succeed, which was
-    /// the pre-328e73b25 behaviour.
+    /// With `--create-metadata-commits no` the task branch carries no commit.
+    /// With metadata commits (the default) it carries exactly the metadata
+    /// commit, and that commit is path-limited to NOTHING
+    /// (`git commit --allow-empty --only`, 5025450ee): the staged change is
+    /// neither committed nor unstaged, which is why
+    /// `should_require_clean_working_tree` exempts an explicit dirty starting
+    /// point (`test_clean_tree_guard_preserves_explicit_dirty_metadata_mode`).
+    ///
+    /// This test once asserted the opposite -- that a metadata commit over a
+    /// dirty working copy is refused because it is "not path-limited"
+    /// (8c710eb95). That premise was written on a branch that did not yet have
+    /// 5025450ee; the two met in the 2026-10-27 merge of
+    /// `agents-to-dev-2026-10-11` and this test failed from then on, against
+    /// the product and against the unit test above.
     #[test]
     #[serial_test::serial(env)]
     fn integration_test_dirty_starting_point_preserves_staged_changes() -> Result<()> {
@@ -7740,26 +7747,8 @@ exit {}
             Ok(output.status.success())
         };
 
-        // A metadata commit is not path-limited: refused, nothing changed.
-        assert!(
-            !create(&mut evidence, "dirty-with-metadata", "yes")?,
-            "a metadata commit over a dirty working copy must be refused; log={}",
-            log_path.display()
-        );
-        assert!(
-            evidence.contains("uncommitted or staged changes"),
-            "refused for another reason; log={}",
-            log_path.display()
-        );
-        assert_eq!(git(&["status", "--porcelain"])?, status_before);
-        assert_eq!(git(&["branch", "--show-current"])?.trim(), "main");
-        assert!(
-            git(&["branch", "--list", "dirty-with-metadata"])?.trim().is_empty(),
-            "the refused launch left its branch behind; log={}",
-            log_path.display()
-        );
-
-        // Without one, the dirty starting point is accepted as it is.
+        // Without metadata commits, the dirty starting point is accepted as
+        // it is and the task branch carries no commit.
         assert!(
             create(&mut evidence, "dirty-starting-point", "no")?,
             "a dirty starting point without metadata commits must be accepted; log={}",
@@ -7782,6 +7771,45 @@ exit {}
                 .lines()
                 .all(|file| file != "foo.txt"),
             "the staged change was committed; log={}",
+            log_path.display()
+        );
+
+        // With metadata commits, the launch is accepted too, and its one
+        // commit is the metadata commit, which touches no path: the staged
+        // change stays staged and out of history.
+        let base = git(&["rev-parse", "HEAD"])?.trim().to_string();
+        assert!(
+            create(&mut evidence, "dirty-with-metadata", "yes")?,
+            "an explicit dirty starting point with metadata commits must be accepted; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            git(&["status", "--porcelain"])?,
+            status_before,
+            "the metadata commit must leave the staged change staged; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            git(&[
+                "rev-list",
+                "--count",
+                &format!("{base}..dirty-with-metadata")
+            ])?
+            .trim(),
+            "1",
+            "the task branch must carry exactly the metadata commit; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            git(&["show", "--name-only", "--format=", "dirty-with-metadata"])?.trim(),
+            "",
+            "the metadata commit must touch no path, the staged foo.txt included; log={}",
+            log_path.display()
+        );
+        assert!(
+            git(&["log", "-1", "--format=%B", "dirty-with-metadata"])?
+                .contains("Start-Agent-Branch: dirty-with-metadata"),
+            "the task branch's commit must be the metadata commit; log={}",
             log_path.display()
         );
 

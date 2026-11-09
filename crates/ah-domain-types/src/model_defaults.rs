@@ -400,6 +400,10 @@ mod tests {
                                 | "claude-acp"
                                 | "grok-session.tar.gz"
                                 | "claude-stop-hook"
+                                // `StateSource::ClaudeTaskLedger`'s name
+                                // on the wire (`ah-agent-activity`), beside
+                                // `turn-end-hook`: a state source, not a model.
+                                | "claude-task-ledger"
                                 // Claude Code's `User-Agent` product token
                                 // (`claude-cli/<version>`), which the monitor
                                 // bootstrap reads the requesting agent's
@@ -431,6 +435,22 @@ mod tests {
                                 // recorded OpenAI reply carried, not a default
                                 // this product picks for anyone.
                                 | ("llm-api-proxy/src/scenario/mod.rs", "gpt-4o")
+                                // The manager agent's default model. It is a
+                                // literal here and not
+                                // `identifiers::OPUS` -- the same string --
+                                // because `config-core/build.rs` includes this
+                                // very file with
+                                // `#[path = "../ah-config-types/src/manager.rs"]`,
+                                // and a build script resolves only
+                                // `[build-dependencies]`, which for `config-core`
+                                // is schemars + serde + serde_json by design.
+                                // Referring to `ah-domain-types` there fails to
+                                // compile (E0433), and adding it as a build
+                                // dependency would pull a crate with its own
+                                // build script and clap/regex/schemars/semver
+                                // into every build-script compile of
+                                // `config-core`. The literal is load-bearing.
+                                | ("ah-config-types/src/manager.rs", "opus")
                                 // The name prefix of the secure-storage
                                 // directories a held Claude Code login runs
                                 // with.

@@ -480,6 +480,39 @@ when it is not in the middle of an interaction of its own (a dialog, a
 selection, a pending chord); otherwise it waits for that to end. It needs no
 agent checkpoint: the runner keeps the agent running throughout.
 
+_Amended in LU-M4:_
+
+- A viewer knows its own build by `AH_RUNTIME_ROOT`, which every installed
+  launcher exports (`nix/lib/agent-harbor-wrapper.nix`), and compares it with
+  the current build's runtime root about once a second. A viewer without it
+  was started from a build tree (`target/debug/ah`), not an installed build,
+  and never upgrades: a developer's viewer must not jump to the installed
+  build because the host's environment names an activation store. A known
+  limitation: the wrapper keeps an inherited `AH_RUNTIME_ROOT`, so a build-tree
+  viewer started inside a session of an installed build takes that build's root
+  for its own.
+- The stable launcher, where no activation store names the current build, is
+  the first `ah` on `PATH` whose directory is reached through a link (as
+  `~/.nix-profile/bin` is), resolved to the runtime root it lies in; a fixed
+  directory, such as the store path a launcher prepends for itself, pins one
+  build and is passed over. A current pointer that exists but cannot be read
+  upgrades nothing.
+- Only a viewer that follows the runner's own session socket (the local
+  route, which every `ah <agent>` launch and every attach on the runner's
+  host takes) upgrades in place. A viewer that reaches its session through a
+  daemon or a server would have to resolve the route again in the new build,
+  and does not upgrade yet.
+- A build whose upgrade failed (§ Failure) is not tried again by that viewer;
+  the next current build is.
+- Not yet: `ViewerUpgradeRequested` (viewers have no daemon control
+  connection, and its sender is `ah upgrade apply`, LU-M7) and the wait while
+  the session reports `RunnerReplacing` (the message arrives with LU-M6).
+  Until then a check that overlaps an agent upgrade can fail, and that viewer
+  keeps its build until the next current build.
+- `--check-viewer` answers `ready` only for a live session: its screen, or
+  the backlog floor that precedes it. A session that answers with its exit
+  status has ended, and the check fails.
+
 ### Restart in place
 
 The viewer never asks the multiplexer to move it. It restarts **in its own
@@ -491,7 +524,17 @@ process slot**:
 2. It writes its restart state to a private file (session id, follower
    cursor, scroll position, viewer mode, `--launched` and the exit-status
    duty) and `execve`s the new build's `ah` with
-   `session attach --resume-viewer <state file>`.
+   `session attach --resume-viewer <state file>`. The file is the viewer's
+   own: `viewer-restart-<pid>.json` in the session's run directory (one per
+   viewer, since a session may have several), written 0600 and removed by
+   the viewer that resumes from it.
+   _Amended in LU-M4:_ the attach viewer keeps no scroll position and no
+   follower cursor of its own (it repaints from the runner's screen
+   snapshot, which replaces both), so the state is the session id, the
+   session socket it follows, its mode (read-only or not), its `--backlog`,
+   and the `--launched` duty with the exit-status duty. The file carries a
+   layout version; a build that does not read that version fails the check
+   below, so it is never `execve`d.
    The PID, the controlling terminal and the pane are unchanged, so tmux,
    zellij, screen, WezTerm, kitty and the native multiplexer see nothing, and
    the layout cannot rearrange.
@@ -501,20 +544,52 @@ process slot**:
 
 A viewer that is gone (crashed, or the pane's process was killed) is not an
 upgrade: the session runs on. Reopening it in the same pane needs an
-in-place respawn, which the `Multiplexer` trait (`crates/ah-mux-core`) does
-not have today: `run_command` types into the pane's shell on tmux, zellij
-and screen, and is `NotAvailable` on the native multiplexer. LU-M4 adds a
-respawn operation to the trait ([OD-3](#od-3-in-place-respawn-on-multiplexers-without-one)) and implements it on every backend
-that can replace a pane's process in place: `tmux respawn-pane -k`, and
-kill-then-spawn in the same `AhPane` on the native multiplexer. Zellij,
-screen, WezTerm and kitty implement it where their control interface
-allows, and each backend's spec records the primitive it uses or why it has
-none. A backend without one reopens a crashed viewer in a new window with
+in-place respawn (`run_command` is no substitute: it types into the pane's
+shell on tmux, zellij and screen, and is `NotAvailable` on the native
+multiplexer). The `Multiplexer` trait (`crates/ah-mux-core`) has it as
+`respawn_pane` ([OD-3](#od-3-in-place-respawn-on-multiplexers-without-one)), `NotAvailable` by default and implemented on every
+backend that can replace a pane's process in place: `tmux respawn-pane -k`
+([tmux.md § Replacing a Pane's Process](Terminal-Multiplexers/tmux.md#replacing-a-panes-process-respawn)), and kill-then-spawn in the same
+`AhPane` on the native multiplexer (`AhMultiplexer::respawn_pane`, whose
+trait method cannot mutate it). Zellij, screen, WezTerm and kitty implement
+it where their control interface allows, and each backend's spec records the
+primitive it uses or why it has none. A backend without one reopens a crashed viewer in a new window with
 `ah session attach --running`. Upgrades use `execve` in place on every
 backend, and the respawn is the crash path, because `execve` keeps the
 process, the terminal and the pane, and is the faster and smoother of the
 two. The pane is found by the marker the launch sets (§ What the foreground
 viewer still owes).
+
+_Amended in LU-M4:_ how a crashed viewer is found and reopened.
+
+- Only a viewer that is its pane's own process is reopened in place (on
+  tmux, `#{pane_pid}` is the viewer's pid, as for the viewer of an
+  `ah <agent>` started by `ai --ah-lite` or a placement): respawning the
+  pane of a viewer started from an interactive shell would end the shell.
+  Such a viewer reopens with `ah session attach --running`, as on a backend
+  without a respawn.
+- The pane is armed by the viewer itself rather than found by the marker:
+  when it starts, it writes a respawn spec (its launcher, arguments and
+  environment without the session's variables, and the session socket) to a
+  private file in the session's run directory. On tmux it also keeps the
+  pane when its process dies (`remain-on-exit on`, set on the pane only when
+  the pane would otherwise close, recorded in `@ah_viewer_remain`) and sets a
+  pane `pane-died` hook running `ah session viewer-exited`, which calls
+  `respawn_pane`. The native multiplexer has no hook a process can set: the
+  pane's owner names the spec's path to the viewer in
+  `AH_VIEWER_RESPAWN_SPEC` and gives the pane an exit policy that makes the
+  same decision. No production path places a viewer in a native pane yet, so
+  that wiring arrives with the first one.
+- A viewer that ends cleanly (detached, or its session ended) disarms the
+  pane first, so the pane ends as it would have unarmed. Any other end,
+  an error exit included, is a crash. A crashed viewer is reopened when its
+  session's socket is still served, at most 3 times within 60 s; after that
+  the dead pane stays with what the viewer printed.
+- Zellij, screen, WezTerm and kitty have no primitive: each can keep a dead
+  pane, but none can start a new process in it from outside, and replacing
+  the pane moves the layout (each backend's spec, § Replacing a Pane's
+  Process). A crashed viewer on them is not reopened automatically yet;
+  `ah session attach --running` reopens it in a new window.
 
 ### Several viewers
 
@@ -536,6 +611,45 @@ is caught by the multiplexer's view of the pane (the process exits), which
 is the crash case above. The 10 s budget is suspended while the session
 reports `RunnerReplacing`, so a viewer upgrade during an agent upgrade
 waits for `RunnerReplaced`. The agent is never touched.
+
+`--check-viewer` connects to the session socket as an ordinary follower and
+takes neither the `--launched` duty nor the exit-status duty: it reads the
+state file, proves it can follow the session, and disconnects.
+
+### Running an older build
+
+Any path that starts an older build than the one it runs under (the viewer's
+fallback, an agent or runner rollback, § Failure and rollback) starts it
+without the newer build's command-trace environment. An older `ah` started
+from inside a newer session's shim environment inherits both builds' shims,
+and its command supervisor spins (observed by nixos-ci-bare-003:viewer-enter).
+So none of the variables a session sets for its agent's processes are
+passed to it: the preload variables (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`,
+whatever they name, since a daemon runs no preload of its own), the
+command-trace variables (`AH_CMDTRACE_*`, the shim's switches), the session
+markers (`AH_SESSION_ID`, `AH_BRANCH_*`), the recorder's socket, endpoints
+and daemon-spawn route, and the runner's agent file. A daemon is outside every
+session for the same reasons, whichever build it is. The one list is
+`ah_core::session_shim_environment`, which says why for each. It is applied
+to an auto-spawned daemon, to every activation hand-over (so the rollback to
+the previous daemon starts outside the session too) and to the activation's
+`--version` probe of the build it hands over to.
+
+_Amended in LU-M4:_ a viewer moving to the current build cannot tell an
+older build from a newer one (an activation that rolls back moves the
+current pointer back), so it runs the new build, and its `--check-viewer`,
+without these variables whatever the direction, as its launcher would start
+it (the build's own `AH_RUNTIME_ROOT` and `AH_BIN`). A viewer needs none of
+them: it reaches its session through the socket its restart state names.
+Withholding the variables is not enough inside a session: the command-trace
+shim preloaded into the viewer hooks libc's `execve` and `posix_spawn` and
+puts itself back into every child's environment (stackable-hooks
+auto-propagation). So on Linux the viewer starts the new build, its check
+and a crashed viewer's respawn with the `execve` system call itself, which
+the shim cannot hook. The daemon spawn and the activation hand-overs above
+still go through libc, so the same propagation reaches them from inside a
+session (issue
+`2026-11-08-the-command-trace-shim-follows-a-process-started-without-the-session-environment`).
 
 ### Legacy panes
 
@@ -621,9 +735,29 @@ carried across the restart ([OD-4](#od-4-a-half-typed-prompt-at-the-checkpoint))
 - **Capture.** The runner reads the draft from the input region of the
   screen, located by the declaration's `idle_prompt` pattern, or from the
   agent's own draft store where the declaration's `draft` field names one.
-  A draft the screen shows only in part (taller than the input region, or
-  collapsed into a paste placeholder) is read from that store or counts as
-  not readable; the declaration says which, per version.
+  A draft the screen shows only in part (taller than the input region,
+  collapsed into a paste placeholder, or of more than one row: a row break
+  may be the agent's wrapping of a long line and not a newline the person
+  typed, so joining the rows could restore a changed draft) is read from
+  that store or counts as not readable; the declaration says which, per
+  version. A draft of any height never blocks the checkpoint: the idle
+  prompt is recognized by the composer's own edges (the rules around Claude
+  Code's and agy's, grok's box, opencode's `╹▀` edge), so the rows of a
+  multi-line draft are not mistaken for a dialog. codex draws its composer
+  with no edge and keeps its draft only in memory (measured on 0.165.0: no
+  file, database row or app-server method holds it; `specs/evidence/live-upgrades-lu-m5/codex-draft-store.md`),
+  so the screen cannot show where the draft ends: the declaration's `draft`
+  is `EmptyOnly`, an empty composer (or its placeholder) is an empty draft,
+  and every other codex draft is not readable and is reported, never restored
+  truncated. A composer is empty only when nothing but the footer follows
+  its input row (a draft that starts with a newline has text on the rows
+  below an empty first row, which reads as a draft in every agent whose
+  composer has an edge to tell it by). The placeholder is matched whole: a
+  codex narrower than the placeholder truncates it and reads as a draft
+  (a spurious report, the safe side), and a person who types the placeholder
+  itself loses nothing but that sentence. Its footer, indented like a draft's rows, can still make a draft
+  of more than three extra rows read as unknown and block (an open item,
+  LU-M5).
 - **Restore.** After the resume is confirmed and before the runner sends
   `RunnerReplaced` (so before viewers flush the keystrokes they buffered,
   step 6 of § Stop and resume), the runner types the draft back into the
@@ -660,6 +794,121 @@ from the code or the specs but not yet observed.
 | The LLM API stream, at the proxy                              | `turn`, `sub_agents`    | a turn has ended when the last response carries no unanswered tool call and no other request of the session is in flight; concurrent requests are sub-agents          | **not available on the fleet's local host**: in remote-proxy mode the local relay sees only `CONNECT` records (657 to `api.anthropic.com` in this session, no bodies, keep-alive connections carry many requests). Available where the stream is decoded: local-proxy mode, or the hub's `serve-remote`, which would publish per-session turn state to the session's daemon (LU-M5). Assumption until then |
 | The PTY screen                                                | `ui`, `queued_input`    | the recorder's terminal model: the agent's idle-prompt pattern, menus and dialogs, the input line's contents                                                          | **verified** (lab): the trust dialog, the bypass-permissions dialog and the rate-limit menu were on screen and distinguishable; the native question pipe parked the rate-limit menu as `native-question:1`                                                                                                                                                                                                 |
 | AH's own background registry                                  | `background`            | `ah agent list-background` (anti-halting)                                                                                                                             | **verified**: it listed a command AH moved to the background in this session                                                                                                                                                                                                                                                                                                                               |
+
+> **Amended in LU-M5 (2026-11-08): how the runner reads the process tree.**
+>
+> - The runner lists the command-tree supervisor's descendants once a second
+>   (Linux: `/proc`, walked down from the supervisor). It does not know the
+>   agent's own pid: the agent runs below the inner launcher and, for some
+>   agents, a proxy (§ Process Model Today). So a **tool execution** is an
+>   outermost relay (one whose parent is not a relay) anywhere under the
+>   supervisor's **main child**: the process the supervisor started, the
+>   oldest of its children when first seen, and pinned by identity then; once
+>   it has exited there is no main child. A relay is recognised by its argv,
+>   the session's own relay path followed by `--exec <program> --`, not by its
+>   executable link, which a replaced binary turns into `… (deleted)`. That
+>   includes a relay a helper the agent started runs (an MCP server's shell),
+>   which the agent waits on as it waits on its own, as the live monitor
+>   already treats it (`ah_command_trace_proto::command_relay`).
+> - Every **other child of the supervisor** is `background`: a relay keeper
+>   left behind by a taken-over or auto-backgrounded command, and a `setsid`
+>   job the supervisor adopted. The tree feeds `background` only where the
+>   declaration observes it, since it does not see background work that stays
+>   the agent's own child (today no declaration other than Claude Code's
+>   does). For Claude Code the transcript task ledger owns both
+>   `tool_executions` and `background`: what it reads decides the session
+>   state (Session-Activity-States.md), and a relay it does not know of, such
+>   as a shell an MCP server keeps running, must not hold that state, so the
+>   tree feeds neither there.
+> - Relays run only where the session has the `auto_background` takeover
+>   transport and the shim sees the agent's spawns. Elsewhere a running tool
+>   shows no relay, so `tool_executions` is observed only where both the
+>   declaration names it and the relays run; otherwise it is **unobservable**
+>   and blocks the checkpoint (§ Safe checkpoint), never read as empty. Claude
+>   Code's transcript task ledger (Session-Activity-States.md) observes it
+>   without relays. Before this, Codex, Grok and OpenCode sessions declared
+>   `tool_executions` observable while nothing fed it, so a running tool read
+>   as none.
+> - A relay that cannot take its command over runs it in its own place
+>   (`execve` in the same process: no answer from the recorder within 2 s, a
+>   command sharing the controlling terminal, a duplicated standard stream).
+>   The process then shows the command's argv, not the relay's, so the relay
+>   sets `AH_COMMAND_RELAY_IN_PLACE=1` in the environment it passes to the
+>   command (`/proc/<pid>/environ` keeps the exec-time environment), and the
+>   tree reader counts the outermost marked process, or a relay, as a tool
+>   execution. The marker is inherited by the command's own children, which
+>   the "outermost" rule excludes, and a job it leaves for the supervisor to
+>   adopt is background. The relay removes an inherited marker before it runs
+>   anything, so a relay below an in-place command (Agent Harbor run by an
+>   agent's command) starts a fresh scope. A process whose environment cannot
+>   be read (another user's, a setuid program) or that rebuilt its own
+>   (`env -i`, `sudo`) reads as unmarked and shows no tool execution; only the
+>   turn then holds the checkpoint for it.
+> - Relays exist only for shell-string commands (`interposes_on`). A tool
+>   that execs a program directly or runs in the agent's own process shows no
+>   relay, and only the turn, still `running` while it runs, keeps the
+>   checkpoint closed for it.
+> - Grok has no verified takeover harness, so its commands are never relayed
+>   and its sessions reach no `eager` checkpoint until one is verified. Codex
+>   and OpenCode reach one only with the takeover transport
+>   (`interactive_background` enabled, not `mode = "monitor"`).
+> - Only the native recorder runs the agent under the supervisor; the
+>   passthrough recorder has no tree to read, and observes neither class
+>   through it. macOS has no reader yet (`tool_executions` unobservable there
+>   unless the ledger observes it).
+
+The daemon reads the checkpoint from the runner's events, as follows.
+
+> **Amended in LU-M5 (2026-11-08): how the daemon queries the checkpoint.**
+>
+> - Every runner publishes `session.activity.checkpoint { safe, blockers,
+holds_since }` whenever the blockers of its activity record change (at
+>   most once a second), for every agent. `blockers` names each reason the
+>   record is not a checkpoint: `turn_running`, `tool_execution`, `sub_agent`,
+>   `menu`, `dialog`, `question`, `unobservable:<field>`. `holds_since` is
+>   when the condition began to hold, in the runner's clock, and null while a
+>   blocker stands.
+> - The runner does not publish the quiet period: it depends on the reader's
+>   clock. The daemon decides a checkpoint is **reached** when the latest
+>   report is safe and `holds_since` is 5 s old (`session_checkpoint_reached`).
+>   A session with no report (an older runner) has an unknown checkpoint, which
+>   an upgrade reads as not reached. The runner repeats an unchanged report
+>   every 15 s, and a report older than 45 s (a runner that died, or was
+>   replaced by one that publishes none) is not reached either. The runner's
+>   and the daemon's clocks are compared, so a runner on another host whose
+>   clock runs behind shortens the quiet period by the skew.
+> - The runner samples its record once a second, so a blocker that appears and
+>   ends between two samples does not restart the quiet period. A new runner
+>   starts with the turn unobservable and reaches a checkpoint only after its
+>   first turn-end hook.
+> - `sub_agents` is observable only where something reports them: Claude
+>   Code's transcript ledger, or the sub-agent hooks the passthrough recorder
+>   receives. The native recorder without a session watcher refuses those
+>   hooks, so there the class is unobservable and blocks the checkpoint.
+> - The PTY screen feeds `ui` once a second, read between turns. A declaration
+>   names the agent's idle prompt and how it frames it: a row that starts with
+>   the prompt (`❯` Claude Code, `›` Codex), a `│ ❯ …│` box closed by a `╰…╯`
+>   row (Grok), a `┃` block whose last row sits on a `╹▀▀▀` edge (OpenCode), or
+>   a `>` row between two rules (agy). The last such row decides, because a
+>   submitted message is echoed with the same glyph; a numbered option under
+>   the glyph (`❯ 1. Yes`, `› 2) No`) is a dialog; the terminal model drops the
+>   blank cells after an empty prompt, so a bare glyph is one. A question the
+>   recorder's recognizer sees is a question; anything else is unreadable. An
+>   agent whose idle prompt nobody measured (amp) has an empty pattern, so its
+>   `ui` is unobservable and its session reaches no `eager` checkpoint (OD-19
+>   (c)). The measurements are in
+>   `specs/evidence/live-upgrades-lu-m5/idle-prompts.md`. A picker that leaves
+>   the composer on screen (Grok's `/model`) reads as the prompt.
+> - Listening sockets and the `ah agent list-background` registry add no
+>   signal of their own. `background` is observed only where a declaration
+>   observes it (today only Claude Code's ledger, which owns it). A listening
+>   socket cannot tell a server the agent started from the agent's own (a
+>   proxy, an agent's local server), so reading them would list the agent's
+>   infrastructure as work to re-arm. The registry's commands are the relay
+>   keepers the process tree already lists. Both stay assumptions until a
+>   per-agent measurement makes `background` observable for that agent.
+> - A turn-end or prompt-resumed hook boundary updates the record's `turn` for
+>   every agent, not only for the one whose transcript ledger runs.
 
 ### The agent's own report, and discrepancies
 
@@ -857,14 +1106,24 @@ first ([OD-20](#od-20-upgrading-to-an-agent-version-no-declaration-covers)).
   draft restore for that version in place of the declaration's values.
 - **Fail.** The session stays on its version and shows `pending agent …
 (probe failed: <check>)`, and the failed check is recorded.
+  - **Unavailable (amended in LU-M5, 2026-11-08).** A host that cannot run the
+    scenario (it has no scenario driver) shows `pending agent …
+(probe unavailable)`. That is neither a pass nor a failure of the new
+    version: the session stays on its version, and the answer is not cached,
+    so a host that gains a driver probes again. The `--version` check always
+    runs for real, in a scratch home with the environment dropped and a
+    timeout; a build that fails it fails the probe whether or not a driver
+    exists.
 - **Recoveries**, which must start some executable, use the current one only
   if it passed the probe, else the recorded one. If the current one failed
   and the recorded one was removed (§ When an old version may be
   collected), the recovery stops at
   `recovery_blocked(no_admissible_executable)` and shows why;
   `ah upgrade <agent> --now --no-probe` moves it to the current one.
-- **Cost.** A result is cached per executable identity, so one probe serves
-  every session on the host.
+- **Cost.** A result is cached per executable identity (the canonical
+  file's size, modification time, device and inode), so one probe serves every
+  session on the host, and the cache is a 0600 file in the host's state so it
+  survives a restart. A file that cannot be read is an empty cache.
 - **Overrides.** `ah upgrade <agent> --now` does not skip the probe; `--no-probe`
   does, for an operator who accepts the risk.
 
@@ -876,19 +1135,132 @@ Serves: LU-AREQ3, LU-AREQ4.
 
 At launch the runner records, in its manifest
 ([Daemon-Hot-Upgrades.md § Session Runner Manifest](Daemon-Hot-Upgrades.md#session-runner-manifest)),
-the agent executable it resolved (canonical path) and the agent version it
-reported (the `agent_version` the recorder already stores), and its own
-build identity.
+its own build identity, and beside the manifest an `agent` record (the
+agent file below):
 
-The daemon recomputes, whenever the activation store's current version
-changes and every 10 minutes, what a **new** launch of each running session's
-agent would resolve now. It uses the launcher's own resolution
-(`crates/ah-core/src/agent_binary.rs`): the `AH_<AGENT>_BINARY` override for
-the agents that have one (not Grok, OpenCode or Amp), then `~/.local/bin`,
-`~/.cargo/bin`, `~/.npm-global/bin`, pnpm's directory and `~/bin`, then
-`PATH` as the session's launch environment had it. A `home-switch` changes
-the profile directories those name. A session has an **upgrade pending**
-when the agent executable would change (`claude 2.1.312 → 2.1.320`).
+- `software`: the agent, as its command name (`claude`, `codex`, `agy`, …);
+- `executable`: the agent executable the launch resolved, and
+  `canonical_executable`, that path with its links resolved;
+- `identity`: the canonical file's size and modification time, and on Unix
+  its device and inode, so that an install that overwrites the same file
+  (`npm i -g` behind a stable `cli.js`, `cargo install` over
+  `~/.cargo/bin/<name>`) is told from the file the session started;
+- `version`: the version the launcher detected (the `agent_version` the
+  recorder already stores), absent when it detected none;
+- `resolution`: what the launch resolved the agent from: the agent's
+  override variable and its value when set, the real user home, and the
+  `PATH`, as the launch had them.
+
+The executable is resolved by the process that **launches the agent**, not
+read from the runner's own command, which is often `ah` itself (`ah agent
+record … -- ah claude --no-record …`). There the agent is resolved by that
+inner `ah <agent>`, through the table the daemon recomputes with, so it
+records what it resolved: the runner names the session's agent file in its
+child's environment (`AH_RUNNER_AGENT_FILE`: `{session_id}.agent.json` in
+the default manifest directory, wherever the manifest is, written 0600 on
+Unix), and
+the inner launch writes the `agent` object there once its executor has
+resolved the agent. The daemon finds it by the session id alone. When the
+runner's command is the agent itself (no inner launch: a command not named
+`ah` or `agent-harbor`), the runner records the file it spawns, with what a
+new launch would resolve from the same environment, before it spawns it.
+Either way the resolution inputs are the environment the agent is launched
+from: the runner's, with its `--env` overrides applied (the last of a
+repeated variable winning, case-insensitively on Windows). The runner creates the file empty, and only
+the first launch that finds it so writes it (a launch that resolves nothing
+writes a value no reader takes for a record): the agent and everything it
+starts inherit the variable, so a nested `ah` launch inside the session, or
+a re-run inside a local sandbox, would otherwise overwrite the session's
+record. The inner launch may be the runner's child or its grandchild (the
+runner's command supervisor forks it), so the claim, not the process tree,
+decides. A launch that records nothing (an agent in a devcontainer or VM),
+and a runner that spawns something other than `ah` and records nothing,
+close the claim the same way. The runners directory and its parent must be
+this user's and writable by no one else; under a parent like `/tmp`
+(`AH_SOCKET_DIR=/tmp`) the runner writes neither file, and logs why. A devcontainer or VM
+launch records nothing: its agent runs an executable this host's resolution
+does not see. A runner started inside a runner of the same session (whose
+environment already names that session's agent file) leaves the files to the
+outer one. A session without
+that file (a runner that predates it, or a launch that resolved no local
+executable) has no pending upgrade: nothing tells what its agent runs.
+
+Every recorded session's runner writes its manifest, at the default path of
+[Daemon-Hot-Upgrades.md § Session Runner Manifest](Daemon-Hot-Upgrades.md#session-runner-manifest)
+unless `--runner-manifest` names another, and removes it, with the agent
+file, when it exits.
+
+The daemon recomputes what a **new** launch of each running session's agent
+would resolve now when it lists or shows the session: at most every 10
+minutes per session, and at once after the activation store's current
+version changes. (A recheck that runs without a read, which the `eager`
+policy needs, comes with it.) It uses the resolution every agent launch uses
+(`crates/ah-agents/src/binary_resolver.rs`: `launch_resolution`, through
+which every executor resolves its binary), fed the recorded `resolution`
+rather than the daemon's own environment: the override when one was set,
+then `~/.local/bin`, `~/.cargo/bin`, `~/.npm-global/bin`, pnpm's directory
+and `~/bin` of the recorded home, then the recorded `PATH`. Antigravity's
+launch reads only its override, as written, and `PATH`; an empty override
+resolves to nothing. OpenCode's also tries its dev-shell alias
+`opencode-local` on `PATH` when nothing else resolves. Codex's resolution
+runs each `codex` on `PATH` with `--version` to pick the newest; the daemon's
+recheck does not (the security requirement below), and `ah upgrade status`
+runs it once per distinct recorded `resolution`, not once per session. (The agent catalog's resolver,
+`crates/ah-core/src/agent_binary.rs`, is not the one launches use.)
+A `home-switch` changes the profile directories those name.
+
+A session has an **upgrade pending** when a new launch would run another
+file: the canonical path a new launch resolves differs from the recorded
+`canonical_executable`, or it is the same path and its `identity` differs.
+A path under `/nix/store` never changes in place, so it is the same file
+whatever the store's own deduplication with hard links does to its
+inode. Elsewhere the inode counts: an npm package keeps a fixed
+modification time, so a reinstall of the same size changes only that.
+A Nix profile switch changes the store path behind the same profile link,
+so canonical paths are compared, not the paths as written. The pending
+state reads `claude 2.1.312 → 2.1.320`: the new version is the new
+executable's `--version`, probed as the launcher probes it, and a version
+that is not known (a probe that fails, a session that reported none) reads
+`?` (`pending agent 2.1.312→?`). A resolution that finds nothing (the
+agent was uninstalled) is not an upgrade, and leaves the session alone.
+
+**Security requirement: the daemon's recheck runs nothing a record names.**
+The agent file lives where the session's own agent can write it (an
+unsandboxed agent runs as the user; a sandboxed one may still reach the
+runners directory), so its recorded override and `PATH` are the agent's to
+choose. The daemon's recheck therefore never executes a path the record
+names or that resolving its inputs finds:
+_Manager decision (agent-upgrades, 2026-11-06), recorded in
+`issues/2026-11-06-the-agent-record-a-daemon-probes-is-writable-by-the-agent.org`._
+
+- It decides pending from the file comparison alone (paths, `stat`, links
+  resolved), and shows the new version as `?` (`pending agent 2.1.312→?`).
+- For Codex, whose launch runs each `codex` on `PATH` with `--version` to
+  pick the newest, it compares the recorded file against the first `codex`
+  `PATH` names, without running any. Because the launch may have picked a
+  later one, the recorded file still being one of the `codex` on `PATH`,
+  unchanged, is no upgrade; an override or a preferred directory still
+  decides alone, as it does for a launch. (Refines the manager decision:
+  without it a session whose older `codex` comes first on `PATH` would read
+  pending for good.) The cost is a miss: a newer `codex` installed in another
+  `PATH` directory while the recorded one stays is not marked; only
+  `ah upgrade status`, which ranks the candidates, shows it. The `eager` policy
+  cannot rely on this check for Codex.
+- It reads the agent file without following a link, without blocking (a
+  FIFO put in its place is refused), as a regular file of at most 64 KiB;
+  and a list or detail read waits at most 2 s for the recheck before it
+  answers without the marks, so a stalled filesystem holds up no read. A
+  session already being judged is not judged again until that judgement
+  returns (it reads unmarked meanwhile), so a judgement that hangs, on a
+  filesystem the agent controls, holds one thread rather than one per read.
+- The new version is probed only by an explicit `ah upgrade status`, which a
+  person runs and reads.
+- A test proves it: a recheck over a record whose override and `PATH` name
+  executables that leave a mark when run finds the upgrade pending and leaves
+  no mark.
+
+What a recheck may trust beyond this, before the `eager` policy relaunches
+agents from it, is still open in that issue.
 
 An Agent Harbor update alone never restarts a running agent ([OD-14](#od-14-whether-an-agent-harbor-only-update-restarts-agents)): agents
 are restarted only when their own version is upgraded. Because the runner
@@ -1212,6 +1584,21 @@ Serves: LU-AREQ3, LU-AREQ6.
     because a session can have an agent upgrade pending and an old runner at
     once; `--runner-behind` finds both. The column shows the agent upgrade
     state when there is one, else `runner behind`.
+  - An agent upgrade pending is carried the same way, as
+    `agent_upgrade_pending: true`, judged by the daemon's recheck (§
+    Detecting a pending upgrade), which runs nothing, so it carries no new
+    version: the column reads `pending agent <reported>→?`, with the version
+    the session reported (`?` when it reported none). `ah upgrade status`
+    probes the new version on request. `--upgrade-pending` lists these
+    sessions; with `--runner-behind` too, only the sessions marked both.
+  - A read that cannot judge a session keeps the session's last judgment of
+    each mark rather than clearing it: the daemon's marks source past its 2 s
+    deadline or failing, an activation store whose current pointer cannot be
+    read (an activation replacing it), or an agent recheck under way (one is
+    due every 10 minutes and whenever the installed version changes). The
+    marks go on to every hub the session is registered with (below), where a
+    mark cleared for one read would be withdrawn and sent again. A session
+    never judged reads unmarked until it is.
   - `ah session list` prints the column the way it prints `reconnecting`: the
     value after the status columns, nothing when it is empty. The filters are
     applied by the client to every `running` session (they imply
@@ -1250,15 +1637,27 @@ Serves: LU-AREQ3, LU-AREQ6.
     opening it, so it neither creates nor locks anything there. A source it
     cannot read (the current pointer, the daemon's session list, a reference
     file) is reported on its own line, and the rest is still printed.
-  - The policy and the agent upgrade state come with LU-M6 (§ Agent
-    Upgrades); until then the line carries the runner build only.
+  - The policy is the one `[upgrades]` gives the session's agent (§ Policy),
+    and the upgrade state is `pending agent <from>→<to>` (§ Detecting a
+    pending upgrade), read from the agent file the session's runner keeps;
+    `-` when there is none. A configuration it cannot read is reported on a
+    `policy` line, and the policy reads `-`. The states that follow from a
+    policy acting (`waiting for checkpoint`, `upgrading`, `failed`) come with
+    the version transitions.
 - The WebUI's session list and session page show the same state as a badge;
   during `upgrading` the terminal panel shows the placeholder the viewers
   show.
 - The daemon uploads the upgrade state with the session row, so the hub lists
-  it, and a manager can find every session with an agent upgrade pending
-  with `ah session list --server <hub> --upgrade-pending`, and every session
-  whose runner is on an old build with `--runner-behind`.
+  it: a session's registration with each connected server carries
+  `runnerBehind` and `agentUpgradePending` as the daemon judges them, and the
+  daemon registers the session again when either changes
+  ([REST-Service/API.md](REST-Service/API.md) `PUT /api/v1/sessions/{id}/direct`).
+  The hub shows what the session's daemon reported and judges nothing itself:
+  it has neither the origin's installed version nor its runners. It lists the
+  marks for as long as the session is `running`, and a manager can find every
+  session with an agent upgrade pending with
+  `ah session list --server <hub> --upgrade-pending`, and every session whose
+  runner is on an old build with `--runner-behind`.
 - During a viewer or agent upgrade the session stays `running`. It is never
   shown `stopped`, `failed` or `paused` because of an upgrade.
 - `reconnecting` ([OD-5](#od-5-the-status-of-a-session-during-the-reconnect-window)):
@@ -1724,7 +2123,12 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
     leaves a session whose recorded process still runs `running` past the
     grace, and stops it only when that process exits before reconnecting.
     Foreground launches write no runner manifest, so the manifest the draft
-    named could not serve here.
+    named could not serve here. The runner's `Runner` live reference in the
+    activation store, which names its session and pid, spares that session
+    the same way (`crates/ah-cli/src/daemon/live_runners.rs`); it spares no
+    other session. _Amended 2026-11-05: a start skipped reconciliation for
+    every session while any runner lived (issue
+    `2026-11-05-a-daemon-started-while-any-runner-lives-never-stops-the-sessions-its-predecessor-left-so-the-hub-keeps-them-running`)._
   - _Display:_ the visible `reconnecting` state of
     [OD-5](#od-5-the-status-of-a-session-during-the-reconnect-window)
     (shown as such, never as `stopped`) is part of LU-M7 (§ Display). It

@@ -18,7 +18,7 @@
  * Everything is real (`../shf-m14/fleet-harness.ts`): an `ah server start`
  * hub serving the CSR WebUI build (`AH_WEBUI_DIR`), its password set with
  * `ah server set-password`, and an `ah server enrollment-agent` executor
- * enrolled through `ah enroll install`. No workstation daemon takes part: the
+ * enrolled through `ah login --bootstrap-token-file`. No workstation daemon takes part: the
  * browser talks to the hub only, with the cookie its password sign-in set.
  * The stand-in agent on the executor reads its terminal, records each line
  * and answers `pty-answered:<line>`, which only the session can print.

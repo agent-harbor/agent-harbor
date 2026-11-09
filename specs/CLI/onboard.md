@@ -39,8 +39,9 @@ OPTIONS
 `--step manager-name` (☐ planned, MN-Q11, approved 2026-11-03 by Zahary
 Karadjov) runs the
 [Manager Name and Voice Setup](../User-Onboarding.md#manager-name-and-voice-setup)
-step alone: choosing the name and where it is saved, then the optional say-it
-check, voice enrollment and always-on offer. It needs an interactive terminal,
+step alone: choosing the name with the Category and Name dropdowns (MN-Q18)
+and where it is saved, then the optional say-it check, voice enrollment and
+always-on offer. It needs an interactive terminal,
 works whether or not onboarding has completed, and does not change
 `[onboarding].completed`. Run inside a workspace, it offers to save the name
 for that workspace only.
@@ -48,8 +49,10 @@ for that workspace only.
 `--non-interactive`, `--defaults` and `--manager-name <NAME>` (☐ planned,
 MN-Q15, decided 2026-11-04 by Zahary Karadjov; the details below beyond that
 answer's words, from the user scope to the usage error, were written
-2026-11-05 and await the operator's review): the naming step has no default
-name, and a run without a person to answer never writes one. Without
+2026-11-05 and await the operator's review): `voice.desktop.leader` has no
+configuration default, and the naming step's default selection (MN-Q18) is
+saved only when a person confirms it, so a run without a person to answer
+never writes a name of its own choosing. Without
 `--manager-name` it finishes every other step and leaves the Manager unnamed;
 the next interactive run offers the naming step once. With
 `--manager-name <NAME>` it saves NAME as the Manager's name for every

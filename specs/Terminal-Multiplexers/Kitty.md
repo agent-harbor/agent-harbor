@@ -127,6 +127,19 @@ kitty @ launch --type=window --cwd=/path/to/dir -- mycommand
 - `PATH` and other env vars pass through unless explicitly overridden
 - Use `--cwd` for working directory control (absolute paths or special values)
 
+## Replacing a Pane's Process (Respawn)
+
+Kitty has no primitive for it, so `respawn_pane` reports `NotAvailable`.
+Remote control (`kitten @`) can launch and close windows but cannot start a
+new process in an existing window. `launch --hold` keeps a window open after
+its process exits, but it cannot run anything in it again. Launching a new
+window and closing the old one gives a new window id and can move the
+layout, which a respawn must keep. A crashed viewer in a kitty window is
+therefore not reopened in place
+([Live-Upgrades.md § Restart in place](../Live-Upgrades.md#restart-in-place)).
+Viewer upgrades do not depend on this: they replace the viewer's process
+with `execve` in every backend.
+
 ## Scripting Interactive Answers (Send Keys)
 
 Two commands available: `send-text` (literal text) and `send-key` (key events):

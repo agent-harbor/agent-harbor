@@ -40,7 +40,7 @@
 //!
 //! Nothing is faked (`common/oss_hub_harness.rs`): a real `ah server start`
 //! hub process, real `ah server enrollment-agent` executor processes enrolled
-//! through `ah enroll install`, the real CLI, and a real `ah daemon serve` in
+//! through `ah login --bootstrap-token-file`, the real CLI, and a real `ah daemon serve` in
 //! this process for the workstation (`common/workstation_harness.rs`). The
 //! only stand-in is the agent binary each executor finds on its `PATH`, a
 //! script named after the agent that records where it ran. Between a client

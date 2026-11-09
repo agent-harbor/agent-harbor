@@ -111,6 +111,7 @@ pub mod plugin_host_supervisor;
 pub mod plugin_install;
 pub mod plugin_tenancy;
 pub mod plugin_webhook;
+pub mod proxy_usage;
 pub mod pty_stream;
 pub mod quic_recording_ingest;
 /// RAR5: wakes sessions parked until their account's rate-limit reset.
@@ -122,7 +123,6 @@ pub mod registry_credentials_provider;
 pub mod request_activity;
 pub mod resume_machinery;
 pub mod review_record;
-pub mod runner_builds;
 pub mod safety_fallback;
 pub mod sandbox_defaults;
 pub mod sandbox_jobs;
@@ -137,6 +137,7 @@ pub mod services;
 pub mod session_credentials;
 pub mod session_delivery;
 pub mod session_git;
+pub mod session_handles;
 pub mod session_index;
 pub mod session_lifecycle;
 pub mod session_presence;
@@ -186,6 +187,7 @@ mod test_env;
 #[cfg(feature = "test-support")]
 pub mod test_harness;
 pub mod tray_metrics;
+pub mod upgrade_marks;
 /// LR3 — pluggable hook for the `POST /api/v1/vm-sessions/launch`
 /// handler. The handler co-locates the bootstrap-JWT mint + presence
 /// poll inside the server process; the launcher trait owns the
@@ -199,6 +201,7 @@ pub mod webui_passkey;
 /// The WebUI password of the OSS single-user hub (Self-Hosted-Fleet §3.9, step 2a):
 /// the hash store, the sign-in endpoint and its throttle.
 pub mod webui_password;
+pub mod webui_session;
 pub mod whatsapp_inbound;
 /// Graph-Workflows GW3 — the server's validation of workflow-graph
 /// definitions: the contract crate's validator with this server's JSON Schema

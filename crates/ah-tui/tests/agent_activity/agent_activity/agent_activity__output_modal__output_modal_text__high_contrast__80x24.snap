@@ -11,7 +11,7 @@ expression: snapshot
 ║             Build Output                                         │             ║
 ║             Compiling ah-tui v0.1.0                              │             ║
 ║     ╭───────   Finished dev [unoptimized + debuginfo] target(s) in───────╮     ║
-║   ╭─┤ THOUGH│                                                    │ 14:22 ├─╮   ║
+║   ╭─┤ THOUGH│                                                    │ --:-- ├─╮   ║
 ║   │ ╰───────│                                                    │───────╯ │   ║
 ║   │ test row│                                                    │         │   ║
 ║   ╰─────────│                                                    │─────────╯   ║
@@ -26,5 +26,5 @@ expression: snapshot
 ║  │ ╭─────────┬───────────╮                             ╭──────┬───────────╮ │  ║
 ║  ╰─┤ ⚔ ARENA │ 🤖  AGENTS ├─────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯  ║
 ║    ╰─────────┴───────────╯                             ╰──────┴───────────╯    ║
-║  ⛨ 0 halts prevented • ◳ 0 changes recorded · 0 MB                Context: 0%  ║
+║ ⛨ 0 halts prevented • ◳ 0 changes recorded · 0 MB                  Context: 0% ║
 ╚════════════════════════════════════════════════════════════════════════════════╝

@@ -23,10 +23,17 @@ pub struct Row {
 /// The palette's rows: the in-process palette's own entries, so the two never
 /// drift apart (`ah_tui::live_keys::palette_entries`), with the default keymap
 /// the recorder uses. Commands without a binding are left out, as they are in
-/// the in-process palette.
-pub fn palette_rows() -> Vec<Row> {
+/// the in-process palette. The recorded-changes command is offered only when
+/// the session takes snapshots (`snapshots`,
+/// `specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1); the attached viewer has
+/// no inbox source, so the inbox steps are never offered.
+pub fn palette_rows(snapshots: ah_tui::view_model::FsSnapshotMode) -> Vec<Row> {
     let keymap = ah_tui::settings::KeymapConfig::default();
-    ah_tui::live_keys::palette_entries(&keymap, false)
+    let available = ah_tui::live_keys::LiveCommandAvailability {
+        inbox: false,
+        recorded_changes: snapshots.records_changes(),
+    };
+    ah_tui::live_keys::palette_entries(&keymap, available)
         .into_iter()
         .filter(|entry| !entry.keys.is_empty())
         .map(|entry| Row {
@@ -57,14 +64,20 @@ pub fn agent_viewport(rows: u16, cols: u16) -> (u16, u16) {
 }
 
 /// Escape stream that claims the last row for the status row: the agent's
-/// scrolling region ends above it, and the caption is drawn in reverse video.
-pub fn status_row(rows: u16, cols: u16) -> Vec<u8> {
+/// scrolling region ends above it, and the caption is drawn in reverse video,
+/// followed by `notice` when the viewer has something to report (a failed
+/// upgrade, `specs/Live-Upgrades.md` § Failure).
+pub fn status_row(rows: u16, cols: u16, notice: Option<&str>) -> Vec<u8> {
     let scroll_bottom = rows.saturating_sub(1).max(1);
     let mut bytes = Vec::new();
     bytes.extend_from_slice(b"\x1b7"); // save the cursor
     bytes.extend_from_slice(format!("\x1b[1;{scroll_bottom}r").as_bytes());
     bytes.extend_from_slice(format!("\x1b[{rows};1H\x1b[7m").as_bytes());
-    let text: String = format!(" {STATUS_CAPTION}").chars().take(usize::from(cols)).collect();
+    let caption = match notice {
+        Some(notice) => format!(" {STATUS_CAPTION} | {notice}"),
+        None => format!(" {STATUS_CAPTION}"),
+    };
+    let text: String = caption.chars().take(usize::from(cols)).collect();
     bytes.extend_from_slice(text.as_bytes());
     bytes.extend(std::iter::repeat_n(
         b' ',
@@ -104,10 +117,54 @@ pub fn palette(rows: u16, cols: u16, filter: &str, shown: &[Row]) -> Vec<u8> {
 /// Escape stream that repaints the agent's screen from a snapshot taken from
 /// the screen model, then draws the status row again. Used when the palette or
 /// the AH TUI closes, so the agent's screen comes back whole.
-pub fn repaint(snapshot: &[u8], rows: u16, cols: u16) -> Vec<u8> {
+pub fn repaint(snapshot: &[u8], rows: u16, cols: u16, notice: Option<&str>) -> Vec<u8> {
     let mut bytes = b"\x1b[0m\x1b[2J\x1b[H".to_vec();
     bytes.extend_from_slice(snapshot);
-    bytes.extend_from_slice(&status_row(rows, cols));
+    bytes.extend_from_slice(&status_row(rows, cols, notice));
+    bytes
+}
+
+/// The placeholder's line (`specs/Live-Upgrades.md` § Restart in place, step 1).
+pub fn upgrading_line(version: &str) -> String {
+    format!("Upgrading the viewer to {version} — the agent keeps running")
+}
+
+/// Escape stream that draws the "upgrading" placeholder over the whole window
+/// while the viewer restarts (`specs/Live-Upgrades.md` § Restart in place):
+/// `agent_rows`, the text of the agent's last screen, dimmed beneath, with
+/// `title` and the [`upgrading_line`] in reverse video across the middle, so
+/// the pane never flashes empty. The status row is drawn as usual. The cursor
+/// is hidden until the new viewer paints the agent's screen, whose snapshot
+/// sets it again.
+pub fn placeholder(
+    agent_rows: &[String],
+    rows: u16,
+    cols: u16,
+    title: &str,
+    version: &str,
+) -> Vec<u8> {
+    let width = usize::from(cols);
+    let mut bytes = b"\x1b[?25l\x1b[0m\x1b[2J".to_vec();
+    let room = usize::from(rows.saturating_sub(1).max(1));
+    for (index, line) in agent_rows.iter().take(room).enumerate() {
+        let line: String = line.chars().take(width).collect();
+        bytes.extend_from_slice(format!("\x1b[{};1H\x1b[2m{line}\x1b[0m", index + 1).as_bytes());
+    }
+    let lines = [title.to_string(), upgrading_line(version)];
+    let middle = room.saturating_sub(lines.len()) / 2 + 1;
+    for (offset, line) in lines.iter().enumerate() {
+        let line: String = line.chars().take(width).collect();
+        let pad = width.saturating_sub(line.chars().count()) / 2;
+        bytes.extend_from_slice(
+            format!(
+                "\x1b[{};1H\x1b[2K\x1b[{}G\x1b[1;7m{line}\x1b[0m",
+                middle + offset,
+                pad + 1
+            )
+            .as_bytes(),
+        );
+    }
+    bytes.extend_from_slice(&status_row(rows, cols, None));
     bytes
 }
 
@@ -119,7 +176,7 @@ mod tests {
     /// scrolling region.
     #[test]
     fn status_row_draws_the_caption_on_the_last_row() {
-        let bytes = String::from_utf8_lossy(&status_row(40, 120)).to_string();
+        let bytes = String::from_utf8_lossy(&status_row(40, 120, None)).to_string();
         assert!(
             bytes.contains("\x1b[1;39r"),
             "scroll region must end above the row"
@@ -128,19 +185,85 @@ mod tests {
         assert!(bytes.contains(STATUS_CAPTION));
     }
 
+    /// A notice follows the caption on the status row, cut at the window's
+    /// width.
+    #[test]
+    fn status_row_carries_a_notice_after_the_caption() {
+        let bytes =
+            String::from_utf8_lossy(&status_row(40, 120, Some("upgrade failed"))).to_string();
+        assert!(bytes.contains(&format!(" {STATUS_CAPTION} | upgrade failed")));
+        let narrow =
+            String::from_utf8_lossy(&status_row(40, 20, Some("upgrade failed"))).to_string();
+        assert!(!narrow.contains("upgrade failed"), "{narrow:?}");
+    }
+
+    /// The placeholder dims the agent's last screen, names the session and the
+    /// version on top of it, and keeps the status row.
+    #[test]
+    fn placeholder_draws_the_line_over_the_dimmed_screen() {
+        let agent = vec!["agent row one".to_string(), "agent row two".to_string()];
+        let bytes = String::from_utf8_lossy(&placeholder(&agent, 40, 120, "session abc", "0.7.1"))
+            .to_string();
+        assert!(bytes.contains("\x1b[1;1H\x1b[2magent row one"), "{bytes:?}");
+        assert!(bytes.contains("\x1b[2;1H\x1b[2magent row two"), "{bytes:?}");
+        assert!(bytes.contains("session abc"));
+        assert!(bytes.contains(&upgrading_line("0.7.1")));
+        assert!(upgrading_line("0.7.1").starts_with("Upgrading the viewer to 0.7.1"));
+        let line_at = bytes.find(&upgrading_line("0.7.1")).expect("line");
+        let dimmed_at = bytes.find("agent row two").expect("dimmed row");
+        assert!(
+            dimmed_at < line_at,
+            "the line is drawn over the dimmed screen"
+        );
+        assert!(bytes.contains(STATUS_CAPTION));
+    }
+
+    /// The placeholder fits any window: it draws no agent row onto the status
+    /// row, and a one-row window still gets its line.
+    #[test]
+    fn placeholder_fits_small_windows() {
+        let agent: Vec<String> = (0..10).map(|row| format!("row {row}")).collect();
+        let bytes = String::from_utf8_lossy(&placeholder(&agent, 4, 30, "t", "v")).to_string();
+        assert!(
+            bytes.contains("row 2") && !bytes.contains("row 3"),
+            "{bytes:?}"
+        );
+        let tiny = String::from_utf8_lossy(&placeholder(&agent, 1, 10, "t", "v")).to_string();
+        assert!(tiny.contains("Upgrading"), "{tiny:?}");
+    }
+
     /// The palette names the AH TUI switch and the close command.
     #[test]
     fn palette_lists_the_rows_it_is_given() {
-        let rows = palette_rows();
+        let rows = palette_rows(ah_tui::view_model::FsSnapshotMode::Enabled);
         let bytes = String::from_utf8_lossy(&palette(40, 120, "", &rows)).to_string();
         assert!(bytes.contains("Switch between native and Agent Activity UI"));
         assert!(bytes.contains("Close session, return to dashboard"));
     }
 
+    /// SVSB-AREQ1: a session that takes no snapshots is not offered the
+    /// recorded-changes command in the attached viewer's palette; one that
+    /// takes them is, and every other row is the same in both.
+    #[test]
+    fn palette_rows_offer_recorded_changes_only_with_snapshots() {
+        use ah_tui::view_model::FsSnapshotMode;
+        let name = ah_tui::settings::KeyboardOperation::ShowRecordedChanges
+            .english_description()
+            .to_string();
+        let with = palette_rows(FsSnapshotMode::Enabled);
+        let without = palette_rows(FsSnapshotMode::Disabled);
+        assert!(with.iter().any(|row| row.name == name), "{with:?}");
+        assert!(!without.iter().any(|row| row.name == name), "{without:?}");
+        let others: Vec<_> = with.iter().filter(|row| row.name != name).cloned().collect();
+        assert_eq!(without, others);
+        let shown = String::from_utf8_lossy(&palette(40, 120, "", &without)).to_string();
+        assert!(!shown.contains(&name), "{shown:?}");
+    }
+
     /// A repaint clears, paints the snapshot, then draws the status row.
     #[test]
     fn repaint_clears_then_paints_then_draws_the_status_row() {
-        let bytes = repaint(b"SNAP", 40, 120);
+        let bytes = repaint(b"SNAP", 40, 120, None);
         assert!(bytes.starts_with(b"\x1b[0m\x1b[2J\x1b[H"));
         let snap_at = bytes.windows(4).position(|w| w == b"SNAP").expect("snapshot");
         let row_at = bytes
@@ -174,7 +297,7 @@ mod tests {
     /// does not leave the rows it dropped on the screen.
     #[test]
     fn palette_clears_its_area_before_drawing() {
-        let rows = palette_rows();
+        let rows = palette_rows(ah_tui::view_model::FsSnapshotMode::Enabled);
         let bytes = String::from_utf8_lossy(&palette(40, 120, "clos", &rows[..1])).to_string();
         assert!(
             bytes.contains("\x1b[2K"),

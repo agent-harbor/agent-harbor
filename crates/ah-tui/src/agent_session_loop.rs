@@ -140,6 +140,7 @@ struct ViewerSessionParts {
     show_task_entry: bool,
     session_id: Option<String>,
     agent_display_name: Option<String>,
+    status_row_facts: crate::session_viewer_deps::SessionStatusRowFacts,
     keystroke_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     acp_agent_name: Option<String>,
     shared_view_banner: Option<String>,
@@ -222,6 +223,7 @@ fn build_viewer_session(
         show_task_entry,
         session_id,
         agent_display_name,
+        status_row_facts,
         keystroke_tx,
         acp_agent_name,
         shared_view_banner,
@@ -281,6 +283,11 @@ fn build_viewer_session(
     // switch affordance (e.g. " F4 Switch to Codex TUI "); falls back to
     // "Native" when unknown.
     session.set_agent_display_name(agent_display_name);
+    // The status row's gutter follows the session's agent and its changes
+    // segment the session's snapshot mode (`specs/Session-Viewer-Status-Bar.md`
+    // SVSB-AREQ1, SVSB-AREQ5).
+    session.set_status_row_agent(status_row_facts.agent_software);
+    session.set_fs_snapshot_mode(status_row_facts.fs_snapshot_mode);
     // For structured-only ACP sessions (no native view), name the bridged ACP
     // agent in the passive footer label (e.g. " Codex (ACP) "). A no-op for
     // record/replay sessions (`None`), which draw the switch affordance instead.
@@ -317,6 +324,7 @@ pub fn build_session_viewer_switchable(
         show_task_entry: deps.show_task_entry,
         session_id: deps.session_id.clone(),
         agent_display_name: deps.agent_display_name.clone(),
+        status_row_facts: deps.status_row_facts,
         keystroke_tx: deps.keystroke_tx.clone(),
         // `run_session_viewer` never shows the passive ACP label.
         acp_agent_name: None,
@@ -351,6 +359,7 @@ pub async fn run_session_viewer(deps: AgentSessionDependencies) -> anyhow::Resul
         deps.session_share_api,
         deps.session_id,
         deps.agent_display_name,
+        deps.status_row_facts,
         deps.live_pty_rx,
         deps.keystroke_tx,
         // The record/replay path always has a native view and draws the switch
@@ -449,6 +458,7 @@ pub fn build_follower_session_view_deps(
         session_share_api: Some(share_api),
         session_id: Some(session_id.into()),
         agent_display_name: None,
+        status_row_facts: Default::default(),
         live_pty_rx: Some(live_pty_rx),
         keystroke_tx: Some(keystroke_tx),
         recording_moment_index,
@@ -557,6 +567,7 @@ pub fn build_shared_view_session_deps(
         session_share_api: None,
         session_id: Some(descriptor.session_id.clone()),
         agent_display_name: None,
+        status_row_facts: Default::default(),
         // No native PTY passthrough and no keystroke forwarding (read-only).
         live_pty_rx: None,
         keystroke_tx: None,
@@ -793,6 +804,9 @@ pub fn run_agent_activity_on_thread(params: AgentActivityParams) -> anyhow::Resu
         params.session_share_api,
         params.session_id,
         params.agent_display_name,
+        // Structured-only ACP sessions: no native view whose gutter could
+        // follow an agent, and no snapshot mode known.
+        Default::default(),
         params.live_pty_rx,
         params.keystroke_tx,
         params.acp_agent_name,
@@ -868,6 +882,7 @@ fn run_agent_activity_loop_sync(
     // lists / revokes against the right session; `None` for local sessions.
     session_id: Option<String>,
     agent_display_name: Option<String>,
+    status_row_facts: crate::session_viewer_deps::SessionStatusRowFacts,
     // Session-Sharing M12: live in-process follower channels. `live_pty_rx`
     // streams the remote recorder's PTY bytes into the native viewer's grid;
     // `keystroke_tx` carries locally-typed keys back to the remote agent's PTY.
@@ -940,6 +955,7 @@ fn run_agent_activity_loop_sync(
             show_task_entry,
             session_id: session_id.clone(),
             agent_display_name,
+            status_row_facts,
             keystroke_tx,
             acp_agent_name,
             shared_view_banner,
@@ -1400,7 +1416,9 @@ fn run_agent_activity_loop_sync(
                         }
                     }
                     Event::Resize(width, height) => {
-                        let _ = terminal.autoresize();
+                        // A full redraw even at an unchanged size: tmux may
+                        // have changed the pane anyway (`specs/ah-agent-record.md` §6).
+                        let _ = crate::terminal::redraw_in_full_after_resize(&mut *terminal);
                         // M5: keep any live editor pane's PTY in step with the new
                         // terminal geometry (SIGWINCH).
                         session.resize_interactive_panes(width, height);
@@ -1751,6 +1769,7 @@ async fn run_agent_activity_loop(
     session_share_api: Option<Arc<dyn crate::view_model::share_modal::SessionShareApi>>,
     session_id: Option<String>,
     agent_display_name: Option<String>,
+    status_row_facts: crate::session_viewer_deps::SessionStatusRowFacts,
     live_pty_rx: Option<chan::Receiver<Vec<u8>>>,
     keystroke_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     acp_agent_name: Option<String>,
@@ -1807,6 +1826,7 @@ async fn run_agent_activity_loop(
             session_share_api,
             session_id,
             agent_display_name,
+            status_row_facts,
             live_pty_rx,
             keystroke_tx,
             acp_agent_name,

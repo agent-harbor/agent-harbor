@@ -395,6 +395,31 @@ impl crate::account_limits::IngestPoster for ServerClient {
     }
 }
 
+/// The remote proxy's usage records (`specs/LLM-Request-Capture.md` LRC-AREQ1):
+/// `POST /api/v1/llm-proxy/usage` with the service token, which the server
+/// takes only with the `llm-usage:write` scope; it forwards each record on
+/// the session's event stream.
+impl super::usage_feed::UsagePoster for ServerClient {
+    fn post<'a>(
+        &'a self,
+        batch: &'a ah_rest_api_contract::LlmProxyUsageBatch,
+    ) -> BoxFuture<'a, anyhow::Result<u16>> {
+        use anyhow::Context as _;
+        Box::pin(async move {
+            let response = self
+                .http
+                .post(self.url(ah_rest_api_contract::LLM_PROXY_USAGE_PATH))
+                .header(reqwest::header::AUTHORIZATION, self.service_token.bearer())
+                .json(batch)
+                .send()
+                .await
+                // reqwest's error text names the URL, never a header or body.
+                .context("post usage records to the Agent Harbor server")?;
+            Ok(response.status().as_u16())
+        })
+    }
+}
+
 /// Whether `url` names a loopback host (`localhost`, `127.0.0.0/8`, `::1`).
 fn url_host_is_loopback(url: &reqwest::Url) -> bool {
     let Some(host) = url.host_str() else {

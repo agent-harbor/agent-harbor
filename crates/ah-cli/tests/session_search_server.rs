@@ -18,8 +18,12 @@
 //! * A PR URL that appears only in a tool result finds its session; a
 //!   sentence of a PR body, passed to `gh pr create` in a tool call, finds the
 //!   session that created the PR ahead of sessions that merely listed PRs;
-//!   the hits carry `imported` and the origin fields.
+//!   the hits carry the origin fields, and no `imported` kind (FSA10).
 //! * A live session's text is found after an append, before any finalize.
+//! * A direct session's and a continuation's hits report no filesystem
+//!   snapshots, and neither is under recording generations; a hit reports
+//!   snapshots once its session has a head snapshot or a timeline snapshot
+//!   (FSA10: the property comes from the session's snapshot state).
 //! * Repeated appends and finalizes never index an event twice.
 //! * A re-import resets the session's index entry.
 //! * On a multi-tenant server, another tenant finds nothing of the session
@@ -92,7 +96,8 @@ use ah_local_db::{
 };
 use ah_recorder::format::{RecAgentEvent, Record};
 use ah_rest_api_contract::{
-    RECORDING_GENERATION_HEADER, SessionEvent, SessionToolStatus, SessionToolUseEvent,
+    DIRECT_SESSION_ORIGIN_HEADER, RECORDING_GENERATION_HEADER, SessionEvent, SessionToolStatus,
+    SessionToolUseEvent,
 };
 use ah_rest_server::{
     DeploymentMode, Server, ServerConfig,
@@ -728,7 +733,8 @@ fn default_org() -> String {
 /// A PR URL that appears only in a tool result finds its session; a sentence
 /// of a PR body passed to `gh pr create` finds the session that created the
 /// PR ahead of the sessions that merely listed it; and an imported session's
-/// hit carries `imported: true` and its origin.
+/// hit carries its provenance (origin host, native id and path), no
+/// `imported` kind (FSA10), and no filesystem snapshots.
 #[tokio::test(flavor = "multi_thread")]
 async fn pr_urls_and_pr_bodies_find_their_sessions_and_the_creator_ranks_first() {
     let mut log = FailureLog::new(SUITE, "pr-url-and-body");
@@ -795,7 +801,7 @@ async fn pr_urls_and_pr_bodies_find_their_sessions_and_the_creator_ranks_first()
     assert_eq!(hit_ids(&body), vec![tool_only.session_id.clone()], "{body}");
     let found = hit(&body, &tool_only.session_id);
     assert_eq!(found["session_kind"], "agent_harbor");
-    assert_eq!(found["imported"], true);
+    assert!(found.get("imported").is_none(), "{found}");
     assert_eq!(found["origin_node"], tool_only.origin_node.as_str());
     assert_eq!(
         found["native_session_id"],
@@ -906,9 +912,11 @@ async fn a_live_sessions_text_is_found_after_an_append() {
     log.note(&format!("after the first append: {status} {body}"));
     assert_eq!(hit_ids(&body), vec!["fsa5-live-1".to_string()], "{body}");
     let found = hit(&body, "fsa5-live-1");
-    assert_eq!(found["imported"], false);
+    assert!(found.get("imported").is_none(), "{found}");
     assert_eq!(found["origin_node"], "local");
-    assert_eq!(found["has_filesystem_snapshots"], true);
+    // The row has no snapshot of any kind (FSA10: derived from the session's
+    // snapshot state, not from its having been recorded live).
+    assert_eq!(found["has_filesystem_snapshots"], false);
     assert!(found.get("native_session_id").is_none(), "{found}");
 
     let second = live_records(
@@ -924,6 +932,153 @@ async fn a_live_sessions_text_is_found_after_an_append() {
     log.note(&format!("after the second append: {body}"));
     assert_eq!(hit_ids(&body), vec!["fsa5-live-1".to_string()], "{body}");
     assert_eq!(hit(&body, "fsa5-live-1")["matched_in"], "tool_call");
+}
+
+/// FSA10: a direct session (registered by its machine's daemon) and a
+/// continuation (registered after it ran) carry null snapshot ids, so their
+/// hits report no filesystem snapshots; before FSA10 every hit that was not
+/// imported claimed them. Neither is under recording generations: both
+/// upload through the live append path without the generation header. The
+/// positive controls show the value follows the session's snapshot state: a
+/// head snapshot id on the continuation's row, and a timeline snapshot of
+/// the direct session in `fs_snapshots`, each turn its hit's value to
+/// `true`.
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_and_continuation_sessions_report_no_filesystem_snapshots() {
+    let mut log = FailureLog::new(SUITE, "fsa10-snapshots");
+    let h = spawn_server(DeploymentMode::SingleUser).await;
+    let owner = Auth::ApiKey(OWNER_KEY);
+    let tenant = TenantContext::default();
+
+    // The continuation continues a session the server holds.
+    ah_local_db::test_insert_minimal_session_row(h.db.pool(), "fsa10-source", &default_org())
+        .await
+        .expect("source session row");
+    let response = owner
+        .apply(h.client.post(format!(
+            "{}/api/v1/sessions/fsa10-source/continuations",
+            h.base_url
+        )))
+        .json(&json!({"agent": "claude-code", "outcome": "completed"}))
+        .send()
+        .await
+        .expect("register the continuation");
+    let status = response.status();
+    let registered: Value = response.json().await.unwrap_or(Value::Null);
+    log.note(&format!("continuation: {status} {registered}"));
+    assert_eq!(status, StatusCode::OK, "{registered}");
+    let continuation =
+        registered["session_id"].as_str().expect("the continuation's id").to_string();
+    let records = live_records(
+        1,
+        &[
+            user("Continue sorting the pangolin inventory."),
+            assistant("Sorting the pangolin inventory."),
+        ],
+    );
+    let (status, ack) = append(&h, &owner, &continuation, None, &records, 2).await;
+    assert_eq!(status, StatusCode::OK, "no generation needed: {ack}");
+
+    // The direct session, registered and uploaded by its origin.
+    let device = "fsa10-direct-device";
+    let direct = "fsa10-direct-1";
+    let response = owner
+        .apply(h.client.put(format!("{}/api/v1/sessions/{direct}/direct", h.base_url)))
+        .header(DIRECT_SESSION_ORIGIN_HEADER, device)
+        .json(&json!({"status": "running", "agent": "claude-code"}))
+        .send()
+        .await
+        .expect("register the direct session");
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    log.note(&format!("direct registration: {status} {body}"));
+    assert!(status.is_success(), "{status} {body}");
+    let records = live_records(
+        1,
+        &[
+            user("Count the okapi sightings."),
+            assistant("Counting the okapi sightings."),
+        ],
+    );
+    let response = owner
+        .apply(h.client.post(format!(
+            "{}/api/v1/sessions/{direct}/recording/append",
+            h.base_url
+        )))
+        .header(DIRECT_SESSION_ORIGIN_HEADER, device)
+        .header("Content-Type", AHR_FRAMES_CONTENT_TYPE)
+        .header("X-AH-Last-Event-Seq", "2")
+        .header("X-AH-Frame-Count", records.len().to_string())
+        .body(frame_body(&records))
+        .send()
+        .await
+        .expect("append to the direct session");
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    log.note(&format!("direct append: {status} {body}"));
+    assert_eq!(status, StatusCode::OK, "no generation needed: {body}");
+
+    let snapshots_of = |query: &'static str, session: String| {
+        let h = &h;
+        let owner = owner.clone();
+        async move {
+            let (status, body) = search(h, &owner, query).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(hit_ids(&body), vec![session.clone()], "{body}");
+            let found = hit(&body, &session);
+            assert!(found.get("imported").is_none(), "{found}");
+            assert!(found.get("native_session_id").is_none(), "{found}");
+            found["has_filesystem_snapshots"].clone()
+        }
+    };
+    assert_eq!(
+        snapshots_of("pangolin inventory", continuation.clone()).await,
+        false,
+        "a continuation has no snapshots"
+    );
+    assert_eq!(
+        snapshots_of("okapi sightings", direct.to_string()).await,
+        false,
+        "a direct session has no snapshots"
+    );
+    for session in [continuation.as_str(), direct] {
+        assert_eq!(
+            ah_local_db::SessionStore::new(h.db.pool(), &tenant)
+                .recording_generation(session)
+                .await
+                .expect("read the generation"),
+            None,
+            "{session} is not under recording generations"
+        );
+    }
+
+    // Positive controls: the snapshot state, not the kind, decides.
+    sqlx::query("UPDATE sessions SET head_snapshot_id = 'fsa10-head' WHERE id = ?")
+        .bind(&continuation)
+        .execute(h.db.pool())
+        .await
+        .expect("give the continuation a head snapshot");
+    ah_local_db::FsSnapshotStore::new(h.db.as_ref(), &tenant)
+        .insert(&ah_local_db::FsSnapshotRecord {
+            id: 0,
+            session_id: direct.to_string(),
+            ts: "2026-11-07T00:00:00Z".to_string(),
+            provider: "fsa10-test".to_string(),
+            ref_: Some("fsa10-snapshot".to_string()),
+            path: None,
+            parent_id: None,
+            metadata: None,
+        })
+        .await
+        .expect("record a timeline snapshot of the direct session");
+    assert_eq!(
+        snapshots_of("pangolin inventory", continuation.clone()).await,
+        true
+    );
+    assert_eq!(
+        snapshots_of("okapi sightings", direct.to_string()).await,
+        true
+    );
 }
 
 /// Retransmitted appends, overlapping batches and repeated finalizes never
@@ -1104,7 +1259,10 @@ async fn a_reimport_resets_the_sessions_index_entry() {
 
 /// On a multi-tenant server a tenant finds only its own sessions: another
 /// tenant's search for the same text finds nothing, its excerpt request is
-/// refused, and the personal chat history routes answer `501`.
+/// refused, and the personal chat history routes answer `501`. Every admitted
+/// search and excerpt is audited in the caller's organization's chain under
+/// the JWT user's tenant-scoped pseudonym (FSA11), which proves the real
+/// middleware stack attributes the read to the authenticated user.
 #[tokio::test(flavor = "multi_thread")]
 async fn search_is_scoped_to_the_callers_tenant() {
     let mut log = FailureLog::new(SUITE, "tenant-isolation");
@@ -1250,6 +1408,33 @@ async fn search_is_scoped_to_the_callers_tenant() {
         .await
         .expect("anonymous search");
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // FSA11: org A's chain holds its two searches and its excerpt, org B's
+    // its two searches (the refused foreign excerpt served nothing and
+    // charged nothing), each under the JWT user's pseudonym in that org.
+    let decisions = ah_local_db::PolicyDecisionLogStore::new(&h.db);
+    for (org, reads) in [(ORG_A, 3), (ORG_B, 2)] {
+        let rows: Vec<_> = decisions
+            .list_for_tenant(org)
+            .await
+            .expect("the organization's chain")
+            .into_iter()
+            .filter(|row| row.verb == "data-source.read")
+            .collect();
+        log.note(&format!("{org}: {} read records", rows.len()));
+        assert_eq!(rows.len(), reads, "{org}'s read records");
+        let user =
+            ah_local_db::policy_decision_log::hash_actor(org, "rest-credential:user:fsa5-user");
+        for row in &rows {
+            assert_eq!(row.actor_id_hash, user, "{org}: the JWT user's pseudonym");
+            let detail = row.detail.as_deref().unwrap_or_default();
+            assert!(
+                !detail.contains("fsa5-user") && !detail.contains("CAPYBARA"),
+                "{detail}"
+            );
+        }
+        decisions.verify_chain(org).await.expect("verify").expect("the chain is intact");
+    }
 }
 
 /// `ah search --sessions --format json|table` and `ah session show --around`
@@ -1285,7 +1470,8 @@ async fn the_cli_prints_the_servers_hits_and_an_excerpt() {
     let body: Value = serde_json::from_slice(&output.stdout).expect("JSON output");
     assert_eq!(hit_ids(&body), vec![creator.session_id.clone()], "{body}");
     let found = hit(&body, &creator.session_id);
-    assert_eq!(found["imported"], true);
+    assert!(found.get("imported").is_none(), "{found}");
+    assert!(found["native_session_id"].is_string(), "{found}");
     assert_eq!(
         found["origin_server"],
         server.as_str(),
@@ -1310,7 +1496,16 @@ async fn the_cli_prints_the_servers_hits_and_an_excerpt() {
         row.contains(&creator.session_id) && row.contains("claude-code"),
         "{table}"
     );
-    assert!(row.contains(" imported "), "{table}");
+    assert!(row.contains(" harbor "), "{table}");
+    assert!(
+        !table.contains(" imported ") && !table.contains(" recorded "),
+        "no imported/recorded kind: {table}"
+    );
+    assert!(
+        table.contains(&format!("native: {ORIGIN_HOST}:"))
+            && table.contains("(native id c9c9c9c9-0000-4000-8000-000000000009)"),
+        "the provenance line: {table}"
+    );
     assert!(
         table.contains("matched in pull_request_call:") && table.contains("jittered backoff"),
         "{table}"

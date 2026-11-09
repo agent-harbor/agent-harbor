@@ -2449,6 +2449,9 @@ pub struct AppState {
     /// database's learned-lifetime samples and account plan states; the
     /// default tracker estimates only from what list and detail reads hand it.
     pub cache_warmth: crate::cache_warmth::CacheWarmthTracker,
+    /// The remote proxy's usage records, per session, for the sessions'
+    /// event streams (`crate::proxy_usage`, LRC-AREQ1).
+    pub proxy_usage: Arc<crate::proxy_usage::ProxyUsageBus>,
     /// What each session waits on, for `GET /api/v1/inbox`
     /// ([`crate::inbox::InboxTracker`]), with the selector's settings. The
     /// production dependencies wire it to the session store's events; the
@@ -2461,10 +2464,11 @@ pub struct AppState {
     /// closes it; elsewhere it stays empty.
     pub reconnect_window: crate::reconnect_window::ReconnectWindow,
     /// The running sessions whose runner is on an older build than the one
-    /// installed (`specs/Live-Upgrades.md` § Display): `runner_behind` on
-    /// session list and detail responses. The daemon installs its source;
-    /// elsewhere no session is behind.
-    pub runner_builds: crate::runner_builds::RunnerBuilds,
+    /// installed, and those with an agent upgrade pending
+    /// (`specs/Live-Upgrades.md` § Display): `runner_behind` and
+    /// `agent_upgrade_pending` on session list and detail responses. The
+    /// daemon installs its source; elsewhere no session is marked.
+    pub upgrade_marks: crate::upgrade_marks::UpgradeMarks,
 
     /// Bounded store for server-side always-on voice VAD sessions.
     pub voice_always_on: Arc<VoiceAlwaysOnStore>,

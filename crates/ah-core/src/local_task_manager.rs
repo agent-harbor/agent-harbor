@@ -61,6 +61,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PromptSubscriberReady(_) => "PromptSubscriberReady",
         TaskManagerMessage::TerminalStatusPublished(_) => "TerminalStatusPublished",
         TaskManagerMessage::ProducerDrained(_) => "ProducerDrained",
+        TaskManagerMessage::ScreenBacklogRequest(_) => "ScreenBacklogRequest",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
         TaskManagerMessage::RecorderControlVerdict(_) => "RecorderControlVerdict",
     }
@@ -2690,6 +2691,12 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::SessionGitCommitPatchId(_) => {
                             "SessionGitCommitPatchId".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::AgentCacheReport(_) => {
+                            "AgentCacheReport".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::LlmUsage(_) => {
+                            "LlmUsage".to_string()
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -3032,6 +3039,14 @@ impl GenericLocalTaskManager {
                     tracing::trace!(
                         session_id = %session_id,
                         "Ignoring RecorderControlVerdict frame on local task manager socket"
+                    );
+                }
+                Ok(TaskManagerMessage::ScreenBacklogRequest(_)) => {
+                    // A follower's request, read by the session socket. The task
+                    // manager never serves followers, so it has nothing to do.
+                    tracing::trace!(
+                        session_id = %session_id,
+                        "Ignoring ScreenBacklogRequest frame on local task manager socket"
                     );
                 }
                 Ok(TaskManagerMessage::RegisterRecorderControl(_)) => {
@@ -4225,7 +4240,11 @@ fn convert_api_session_event(
         | ApiSessionEvent::SessionPullRequestAttributed(_)
         | ApiSessionEvent::SessionRepoInventorySample(_)
         | ApiSessionEvent::SessionGitCommitPatchId(_)
-        | ApiSessionEvent::SessionDeepResearchCompleted(_) => None,
+        | ApiSessionEvent::SessionDeepResearchCompleted(_)
+        | ApiSessionEvent::AgentCacheReport(_)
+        // A usage record (LRC-AREQ1) feeds the usage ledger of the live view
+        // and the cost reports, not the timeline.
+        | ApiSessionEvent::LlmUsage(_) => None,
         // Bridged 1:1 so in-process consumers (the TUI) see priority changes
         // the same way the REST SSE stream does.
         // The contract stamps this event in milliseconds; decode it with the

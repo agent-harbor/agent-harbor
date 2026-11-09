@@ -28,9 +28,9 @@
 //! Each test writes its own log under `target/test-logs/ah-cli/<suite>/` and
 //! names it (with its size) in every failure message.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tempfile::TempDir;
 
@@ -40,302 +40,16 @@ use failure_log::FailureLog;
 
 #[path = "common/private_tmux.rs"]
 mod private_tmux;
-use private_tmux::{PrivateTmux, shell_quote, tmux_available};
+use private_tmux::{PrivateTmux, tmux_available};
+
+#[path = "common/foreground_launch.rs"]
+mod foreground_launch;
+use foreground_launch::{
+    Cleanup, Fixture, MARKER, process_alive, read_trimmed, spawn_pane, start_launch, tmux_out,
+    wait_for, write_script,
+};
 
 const SUITE: &str = "live-upgrades-m3";
-
-/// What the stand-in agent prints before anyone attaches, so the screen
-/// backlog has something to repaint.
-const MARKER: &str = "LU-M3-AGENT-MARKER";
-
-/// Variables of the test runner's own environment that would change where the
-/// launch goes: the dev shell's cache locations, an ambient branch context, and
-/// an enclosing agent shell.
-const AMBIENT: &[&str] = &[
-    "XDG_CACHE_HOME",
-    "CARGO_HOME",
-    "CARGO_TARGET_DIR",
-    "RUSTUP_HOME",
-    "RUSTC_WRAPPER",
-    "RUSTC_WORKSPACE_WRAPPER",
-    "IN_AGENT_SHELL",
-    "AH_REMOTE_SERVER",
-    "AH_REST_BASE_URL",
-    "AH_API_BASE_URL",
-    "AH_BRANCH_ID",
-    "AH_BRANCH_PATH",
-    "AH_BRANCH_EXEC_PATH",
-    "AH_BRANCH_EXEC_INODE",
-    "AH_SESSION_ID",
-];
-
-/// Every variable of the test process's environment that would change where a
-/// launch goes, read at run time: the fixed [`AMBIENT`] names, plus every
-/// `AH_*` variable whatever runner or agent session started the test. `TMUX` and
-/// `TMUX_PANE` are left alone: the tmux server sets them on the pane, and the
-/// viewer tags that pane through them.
-fn inherited_ambient_names() -> Vec<String> {
-    let mut names: Vec<String> = AMBIENT.iter().map(|name| name.to_string()).collect();
-    for (name, _) in std::env::vars_os() {
-        let Some(name) = name.to_str() else { continue };
-        if name.starts_with("AH_") {
-            names.push(name.to_string());
-        }
-    }
-    names.sort();
-    names.dedup();
-    names
-}
-
-fn ah_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_ah"))
-}
-
-/// Everything one test's launch needs, all under one temporary root.
-struct Fixture {
-    _root: TempDir,
-    ah_home: PathBuf,
-    developer_home: PathBuf,
-    repo: PathBuf,
-    /// The stand-in agent's pid, written before it prints its marker.
-    pid_file: PathBuf,
-    /// The session id the agent learned from `AH_SESSION_ID`.
-    session_file: PathBuf,
-    size_file: PathBuf,
-    agent: PathBuf,
-    scripts: PathBuf,
-}
-
-impl Fixture {
-    /// `agent_body` runs after the agent prints its marker. The marker and
-    /// pid and session files are how the test observes the agent.
-    fn new(agent_body: &str) -> Self {
-        let root = TempDir::new().expect("temp root");
-        let base = root.path().canonicalize().expect("canonical root");
-        let ah_home = base.join("ah-home");
-        let developer_home = base.join("developer-home");
-        let repo = base.join("repo");
-        let scripts = base.join("scripts");
-        for dir in [&ah_home, &developer_home, &repo, &scripts] {
-            std::fs::create_dir_all(dir).expect("create fixture dir");
-        }
-        std::fs::write(ah_home.join("config.toml"), "").expect("empty AH config");
-        init_git_repo(&repo);
-
-        let pid_file = base.join("agent.pid");
-        let session_file = base.join("agent.session");
-        let size_file = base.join("agent.size");
-        let agent_body = agent_body.replace("SIZE_FILE", &size_file.display().to_string()).replace(
-            "FILLER_DONE",
-            &scripts.join("filler-done").display().to_string(),
-        );
-        let agent = scripts.join("fake-claude");
-        write_script(
-            &agent,
-            &format!(
-                "if [ \"$1\" = \"--version\" ]; then echo '1.2.3 (Claude Code)'; exit 0; fi\n\
-                 echo \"$$\" > '{pid}'\n\
-                 echo \"$AH_SESSION_ID\" > '{session}'\n\
-                 echo '{MARKER}'\n\
-                 {agent_body}\n",
-                pid = pid_file.display(),
-                session = session_file.display(),
-            ),
-        );
-        Self {
-            _root: root,
-            ah_home,
-            developer_home,
-            repo,
-            pid_file,
-            session_file,
-            size_file,
-            agent,
-            scripts,
-        }
-    }
-
-    /// Shell lines every script of this fixture starts with: the isolated
-    /// environment, with the runner's ambient variables removed.
-    ///
-    /// Every `AH_*` variable the test process inherits is removed, not only the
-    /// names in [`AMBIENT`]: the test wrapper exports daemon and socket paths
-    /// (`AH_DAEMON_*`, `AH_SOCKET_DIR`, `AH_LOG_FILE`, …) and the markers of the
-    /// agent session that ran it (`AH_SESSION_ID`, `AH_RECORDER_IPC_SOCKET`). A
-    /// launch that inherits them talks to the wrong daemon and sockets, so the
-    /// scripts set only what they need. `TMUX` is kept: the viewer tags its pane.
-    fn env_prelude(&self) -> String {
-        let mut lines = String::new();
-        for name in inherited_ambient_names() {
-            lines.push_str(&format!("unset {name}\n"));
-        }
-        for (name, value) in [
-            ("HOME", self.developer_home.display().to_string()),
-            ("AH_HOME", self.ah_home.display().to_string()),
-            (
-                "AH_CACHE_HOME",
-                self.ah_home.join("cache").display().to_string(),
-            ),
-            ("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key".to_string()),
-            ("AH_CLAUDE_BINARY", self.agent.display().to_string()),
-            ("AH_LOG_LEVEL", "error".to_string()),
-            // These tests are about the attach viewer, which is opt-in.
-            ("AH_FOREGROUND_VIEWER", "1".to_string()),
-        ] {
-            lines.push_str(&format!("export {name}={}\n", shell_quote(&value)));
-        }
-        lines
-    }
-
-    /// The foreground launch, as `ai --ah-lite` runs it: `ah claude` with
-    /// recording on, in this terminal.
-    fn launch_script(&self) -> PathBuf {
-        let path = self.scripts.join("launch.sh");
-        write_script(
-            &path,
-            &format!(
-                "{prelude}cd {repo}\nexec {ah} claude --no-sandbox --working-copy in-place --cwd {repo}\n",
-                prelude = self.env_prelude(),
-                repo = shell_quote(&self.repo.display().to_string()),
-                ah = shell_quote(&ah_bin().display().to_string()),
-            ),
-        );
-        path
-    }
-
-    /// `ah session attach <id>` as a viewer in its own pane.
-    fn attach_script(&self, session_id: &str) -> PathBuf {
-        self.attach_script_inner(session_id, None)
-    }
-
-    /// The same viewer, with `tui` as the program `Ctrl+^ F4` runs.
-    fn attach_script_with_tui(&self, session_id: &str, tui: &Path) -> PathBuf {
-        self.attach_script_inner(session_id, Some(tui))
-    }
-
-    fn attach_script_inner(&self, session_id: &str, tui: Option<&Path>) -> PathBuf {
-        let path = self.scripts.join("attach.sh");
-        let tui_export = tui
-            .map(|tui| {
-                format!(
-                    "export AH_ATTACH_TUI_COMMAND={}\n",
-                    shell_quote(&tui.display().to_string())
-                )
-            })
-            .unwrap_or_default();
-        write_script(
-            &path,
-            &format!(
-                "{prelude}{tui_export}exec {ah} session attach {id}\n",
-                prelude = self.env_prelude(),
-                ah = shell_quote(&ah_bin().display().to_string()),
-                id = shell_quote(session_id),
-            ),
-        );
-        path
-    }
-}
-
-/// A `#!/bin/sh` script with `body`, executable.
-fn write_script(path: &Path, body: &str) {
-    ah_test_process_tree::write_executable(path, format!("#!/bin/sh\n{body}"))
-        .expect("write a script");
-}
-
-fn init_git_repo(path: &Path) {
-    let run = |args: &[&str]| {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(path)
-            .output()
-            .unwrap_or_else(|error| panic!("git {args:?} in {}: {error}", path.display()));
-        assert!(
-            out.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    run(&["init", "-q"]);
-    run(&["config", "user.email", "test@example.invalid"]);
-    run(&["config", "user.name", "Test"]);
-    run(&["config", "commit.gpgsign", "false"]);
-    std::fs::write(path.join("README.md"), "scratch\n").expect("write readme");
-    run(&["add", "."]);
-    run(&["commit", "-q", "-m", "init"]);
-}
-
-/// Run one `tmux` command on the private server and return its stdout.
-fn tmux_out(tmux: &PrivateTmux, args: &[&str]) -> String {
-    let out = tmux.command().args(args).output().expect("run tmux");
-    assert!(
-        out.status.success(),
-        "tmux {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-/// Open a window running `script` on the private server; returns its pane id.
-/// The pane is detached (`-d`), so the window the test started is still the
-/// current one and keeps the server alive when this pane is killed.
-fn spawn_pane(tmux: &PrivateTmux, script: &Path) -> String {
-    let command = format!("sh {}", shell_quote(&script.display().to_string()));
-    tmux_out(
-        tmux,
-        &["new-window", "-d", "-P", "-F", "#{pane_id}", &command],
-    )
-}
-
-/// Wait up to `timeout` for `done` to hold, polling every 200 ms.
-fn wait_for(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if done() {
-            return true;
-        }
-        if Instant::now() > deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
-/// Whether `pid` is a live process that is not a zombie.
-fn process_alive(pid: u32) -> bool {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-    // The state field follows the parenthesised command name.
-    let state = stat.rsplit(')').next().and_then(|rest| rest.split_whitespace().next());
-    matches!(state, Some(s) if s != "Z" && s != "X")
-}
-
-fn read_trimmed(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-/// Cleanup at the end of a test, however it ends: kill the stand-in agent and
-/// stop the runner unit the launch started (named after the session), so a
-/// failed assertion leaves neither a `sleep` loop nor a unit behind.
-struct Cleanup<'a> {
-    fixture: &'a Fixture,
-}
-
-impl Drop for Cleanup<'_> {
-    fn drop(&mut self) {
-        if let Some(pid) = read_trimmed(&self.fixture.pid_file).and_then(|s| s.parse::<u32>().ok())
-        {
-            let _ = Command::new("kill").arg("-KILL").arg(pid.to_string()).status();
-        }
-        if let Some(session) = read_trimmed(&self.fixture.session_file) {
-            let _ = Command::new("systemctl")
-                .args(["--user", "stop", "--quiet"])
-                .arg(format!("ah-runner-{session}.service"))
-                .status();
-        }
-    }
-}
 
 /// Closing the pane of a foreground launch leaves the agent running, and an
 /// attach from a new pane repaints the screen the agent had (LU-AREQ2, OD-1).
@@ -485,46 +199,6 @@ fn foreground_launch_exit_status_is_the_agents() {
         "the viewer must exit with the agent's status (see {})",
         log.path().display()
     );
-}
-
-/// Start a foreground launch in `keep`, wait for the agent to run, and return
-/// the launch's pane, the session id and the agent's pid.
-fn start_launch(
-    keep: &PrivateTmux,
-    fixture: &Fixture,
-    log: &mut FailureLog,
-) -> (String, String, u32) {
-    let launch = spawn_pane(keep, &fixture.launch_script());
-    // Keep the launch's window after it exits, so a failed launch's output can
-    // still be read below.
-    tmux_out(
-        keep,
-        &["set-option", "-w", "-t", &launch, "remain-on-exit", "on"],
-    );
-    let started = wait_for(Duration::from_secs(60), || {
-        read_trimmed(&fixture.session_file).is_some() && read_trimmed(&fixture.pid_file).is_some()
-    });
-    if !started {
-        // The launch's own words are the only evidence of why the agent did not
-        // start; keep them in the log before the assertion fails.
-        let output = tmux_out(
-            keep,
-            &["capture-pane", "-p", "-J", "-S", "-", "-t", &launch],
-        );
-        log.note(&format!("launch pane output:\n{output}"));
-    }
-    assert!(
-        started,
-        "the agent never started (see {})",
-        log.path().display()
-    );
-    let session_id = read_trimmed(&fixture.session_file).expect("session id");
-    let agent_pid: u32 = read_trimmed(&fixture.pid_file)
-        .expect("agent pid")
-        .parse()
-        .expect("agent pid is a number");
-    log.note(&format!("session {session_id}, agent pid {agent_pid}"));
-    (launch, session_id, agent_pid)
 }
 
 /// Ctrl-C typed into an attached viewer reaches the agent (LU-M3 deliverable:
@@ -1054,22 +728,26 @@ fn raw_mode_is_back_after_the_tui_exits() {
 }
 
 /// A late viewer shows the agent's current screen after the backlog has evicted
-/// the frames that drew the earlier screen: the agent prints 5 MiB, more than the
-/// backlog keeps (4 MiB), before the viewer attaches.
+/// the frames that drew the earlier screen: before the viewer attaches, the
+/// agent prints 3000 numbered lines of about 1.5 KB each, 4.5 MB in all, more
+/// than the 4 MiB the runner's follower socket retains however the PTY reads
+/// group them into frames. The lines are numbered, so they do not compress
+/// away in a backlog that compresses. (A block of one repeated byte compresses
+/// to almost nothing and never evicts.)
 ///
-/// This is a regression guard for that case. It does NOT prove that the screen
-/// comes from the viewer's screen model rather than the replay: the hidden
-/// cursor the agent sets before the filler still reaches the late viewer, so the
-/// replay carries the state too. A test that tells the two apart is still open.
+/// The agent hides its cursor before the filler. The eviction drops that
+/// sequence from the retained frames, so a viewer painted from the frames alone
+/// shows a visible cursor. A viewer painted from the runner's screen snapshot
+/// shows it hidden. The cursor check tells the replay from the snapshot.
 #[test]
 fn late_attach_after_eviction_shows_the_current_screen() {
     let mut log = FailureLog::new(SUITE, "late-attach-after-eviction");
     if !tmux_available() {
         panic!("tmux is required: {}", log.path().display());
     }
-    // Five MiB of filler, then a clear, then the line the screen should show.
+    // Hide the cursor, print 3000 numbered lines, then the line the screen should show.
     let fixture = Fixture::new(
-        "printf '\\033[?1h\\033[?25l'\nhead -c 5242880 /dev/zero | tr '\\0' 'x'\necho\ntouch FILLER_DONE\nprintf 'CURRENT-AFTER-EVICTION\\n'\nwhile :; do sleep 0.2; done",
+        "printf '\\033[?1h\\033[?25l'\npad=$(printf '%01500d' 0)\ni=0; while [ $i -lt 3000 ]; do echo \"filler-$i $pad\"; i=$((i+1)); done\ntouch FILLER_DONE\nprintf 'CURRENT-AFTER-EVICTION\\n'\nwhile :; do sleep 0.2; done",
     );
     let _cleanup = Cleanup { fixture: &fixture };
     let temp = TempDir::new().expect("tmux dir");
@@ -1097,17 +775,24 @@ fn late_attach_after_eviction_shows_the_current_screen() {
         log.path().display()
     );
     // The agent hid the cursor before the filler, and the filler evicted that
-    // sequence from the backlog. Only a snapshot from the model carries it, so a
-    // late viewer whose cursor is visible got a replay, not the screen state.
+    // sequence from the backlog. The text above is also in the retained frames,
+    // so it can show before the viewer has the recorder's snapshot, which then
+    // hides the cursor. Wait for the viewer to settle: a viewer painted from the
+    // retained frames alone never hides the cursor, so this still fails for it.
+    let cursor_hidden = wait_for(Duration::from_secs(10), || {
+        tmux_out(
+            &keep,
+            &["display-message", "-p", "-t", &attach, "#{cursor_flag}"],
+        ) == "0"
+    });
     let cursor_visible = tmux_out(
         &keep,
         &["display-message", "-p", "-t", &attach, "#{cursor_flag}"],
     );
     log.note(&format!("late viewer cursor_flag: {cursor_visible:?}"));
-    assert_eq!(
-        cursor_visible,
-        "0",
-        "a late viewer must carry the agent's hidden cursor (see {})",
+    assert!(
+        cursor_hidden,
+        "a late viewer must carry the agent's hidden cursor, not a replay of frames (see {})",
         log.path().display()
     );
 }

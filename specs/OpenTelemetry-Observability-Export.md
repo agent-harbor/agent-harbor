@@ -1,14 +1,16 @@
 ---
 title: Native OpenTelemetry (OTel) Span & Metric Export Bridge
 status: Draft
-last_updated: 2026-10-22
+last_updated: 2026-11-08
 ---
 
-<!-- cspell:ignore Langfuse llmobs Datadog Honeycomb OTLP otlp traceparent tracestate Mimir Arize datadoghq langfuse exemplars microdollar microdollars -->
+<!-- cspell:ignore forwardable rehydrator Langfuse llmobs Datadog Honeycomb OTLP otlp traceparent tracestate Mimir Arize datadoghq langfuse exemplars microdollar microdollars -->
 
 # Native OpenTelemetry (OTel) Span & Metric Export Bridge
 
-> **Status:** ☐ Planned. Milestones M0–M5 in
+> **Status:** ◐ In progress — M1 (exporter core, W3C trace context
+> propagation, telemetry secret shield) and M2 (LLM generation, wait and
+> Active Proxy transaction spans) implemented; M3–M5 planned. Milestones M0–M5 in
 > [2026-10-22-OpenTelemetry-Observability-Export.milestones.org](../milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org).
 
 ## Overview
@@ -144,23 +146,43 @@ ah.campaign (ah-server / loop-driver)
 ### W3C Trace Context Propagation Across Process Boundaries
 
 1. **`ah-server` -> Executor / `ah-recorder`**:
-   When `ah-server` (or `loop-driver-poc`) launches a task or spawns a sub-session
-   (`spawnSession` / `create_sub_session`), it mints a 128-bit W3C `trace_id` for the
-   campaign (persisted on the task record so multi-hour campaigns and daemon restarts
-   resume the same `trace_id`) and a 64-bit `span_id` for the session. The context is
-   passed in `RuntimeConfig` and exported into the recorder supervisor as
-   `AH_TRACEPARENT=00-<trace_id>-<session_span_id>-01`.
+   When the `ah-server` daemon's task executor (`TaskExecutor` in
+   `crates/ah-rest-server/src/executor.rs`) launches or relaunches a session —
+   including a sub-session created by `spawnSession` / `create_sub_session` — it
+   derives the session's context and exports it into the recorder supervisor's
+   environment as `AH_TRACEPARENT=00-<trace_id>-<session_span_id>-01` (W3C Trace
+   Context §3.2, <https://www.w3.org/TR/trace-context/>). The campaign is the root
+   session of the spawn DAG, found by following each session's first parent. The
+   128-bit `trace_id` and the 64-bit campaign and session `span_id`s are **derived**
+   (SHA-256 of the campaign key or session id, truncated; `ah_otel::SessionTraceIds`)
+   rather than minted and persisted: every launch of every session of one campaign —
+   a sub-session spawned hours later, or a relaunch after a daemon restart — lands in
+   the same trace without a stored id. The keys are random UUIDs/ULIDs, so derived
+   ids stay unpredictable to anyone who does not know them, which is what W3C
+   §3.2.2.3's randomness advice protects. (`RuntimeConfig` is the REST wire type and
+   does not carry the context.)
 2. **`ah-recorder` -> `llm-api-proxy` / `ah-active-proxy`**:
-   When `ah-recorder` tracks a native agent turn (`ah.turn`), it publishes the
-   current turn's `span_id` over the recorder IPC / proxy notification socket (and
-   session metadata table) so that every outbound LLM request captured by
-   `llm-api-proxy` (whether via explicit base URL or transparent TLS MITM) parents
-   its `gen_ai.*` span directly under the active `ah.turn` span (or `ah.session`
-   when turn boundaries are not present).
+   The recorder (`ah agent record`) validates the inherited `AH_TRACEPARENT`
+   (`ah_recorder::trace_context::SessionTrace`) and re-exports only its canonical form
+   to the processes it launches, which include the `llm-api-proxy` capture wrapper; an
+   invalid value is logged and dropped, never propagated. The proxy parents a
+   request's `gen_ai.*` span under the context named by that request's internal
+   `ah-traceparent` header (with `ah-tracestate`), and under the session context from
+   `AH_TRACEPARENT` when the request carries none. A native turn's context is a child
+   of the session span whose `span_id` is derived from the session span and the turn
+   index (`SessionTrace::turn`), so the recorder and the proxy name the same `ah.turn`
+   span; delivering the current turn to the proxy (over the recorder IPC / proxy
+   notification socket, as the `ah-traceparent` value) lands with the recorder's turn
+   spans in M3. The agent's own `traceparent`, if it sends one, belongs to the agent's
+   tracing and is never used as a parent.
 3. **Trace Context Isolation from Upstream LLM Providers**:
-   The internal `AH_TRACEPARENT` header is consumed by `llm-api-proxy` and **stripped
-   before forwarding the HTTP request to the upstream LLM provider** (Anthropic,
-   OpenAI, Gemini, etc.) so internal trace IDs are not leaked to model providers.
+   Every trace-context request header — the internal `ah-traceparent` /
+   `ah-tracestate` pair and the standard `traceparent` / `tracestate` pair — is
+   **stripped before the request is forwarded to the upstream LLM provider**
+   (Anthropic, OpenAI, Gemini, a local inference backend, etc.) on both capture paths:
+   `forwardable_client_headers` in `proxy.rs` (explicit base URL) and
+   `should_forward_request_header` in `mitm.rs` (transparent TLS MITM). Neither Agent
+   Harbor's trace ids nor the agent's own reach a model provider.
 
 ---
 
@@ -191,12 +213,76 @@ Span name: `"{gen_ai.operation.name} {gen_ai.request.model}"` (e.g.,
 | `ah.cost.usd`                              | `double`   | Total request cost in USD from `ah_llm_cost::PriceTable::cost` (omitted when unpriced)               |
 | `ah.cost.microdollars`                     | `int64`    | Exact microdollar cost (`1 USD = 1_000_000`)                                                         |
 | `ah.cost.cache_outcome`                    | `string`   | `"hit"`, `"partial"`, `"miss"`, or `"uncached"` from `ah_llm_cost::CacheClassifier`                  |
-| `ah.cost.miss_reason`                      | `string`   | `"cold_start"`, `"prefix_changed"`, `"expired"`, `"lookback_overflow"`, `"unexplained"`              |
+| `ah.cost.miss_reason`                      | `string`   | `"cold_start"`, `"prefix_changed"`, `"expired"`, `"lookback_overflow"`, `"unexplained"`, `"unknown"` |
 | `ah.proxy.wait_ms`                         | `int64`    | `LlmApiCallData::proxy_wait_ms` (credential rotation + rate-limit absorb wait)                       |
 | `ah.proxy.model_wait_ms`                   | `int64`    | `LlmApiCallData::model_wait_ms` (pure upstream provider latency)                                     |
 | `ah.proxy.credential_account`              | `string`   | Account alias (or hashed ID when `hash_account_names = true`)                                        |
 | `ah.active_proxy.status`                   | `string`   | `"passthrough"`, `"validated"`, `"corrected"`, `"rolled_back"` from `ah-active-proxy`                |
 | `ah.active_proxy.rule_id`                  | `string`   | Correction rule ID when `ah-active-proxy` applied a deterministic repair                             |
+
+Which exchanges emit the span: every inference request on the explicit base-URL path
+(`proxy.rs`), and on the transparent MITM (`mitm.rs`) every inference request over
+HTTP/1.1 or HTTP/2 and every turn of an OpenAI Responses WebSocket (Codex's
+transport). A WebSocket turn is one `response.create` and the server events up to
+its `response.completed`; its span starts at the `response.create`, parented like
+the HTTP paths under the upgrade request's `ah-traceparent`, else the session, and
+ends at `response.completed`. A turn the socket abandons (closed, or followed by
+another `response.create`) is exported as a failed span without usage.
+
+How the attributes are computed (`crates/llm-api-proxy/src/metrics/mod.rs`,
+`export_llm_span`, called by every capture path when the exchange completes):
+
+- `gen_ai.system` comes from the provider host the agent addressed on the MITM path
+  (`*.anthropic.com` → `anthropic`, `*.openai.com` / `*.chatgpt.com` → `openai`,
+  `*.googleapis.com` → `gemini`, `*.x.ai` → `xai`, `*.githubcopilot.com` →
+  `github_copilot`, `*.cursor.sh` / `*.cursor.com` → `cursor`, `openrouter.ai` →
+  `openrouter`), else from the provider that bills the request's dialect.
+- `gen_ai.response.finish_reasons` collects every finish reason the response
+  reports: Anthropic `stop_reason`, Chat `choices[].finish_reason`, Gemini
+  `candidates[].finishReason`, and for an OpenAI Responses object its
+  `incomplete_details.reason`, else its terminal `status`.
+- Token and cost attributes are set only when the response reported usage.
+  The cost is priced on the served model (`gen_ai.response.model`, else the
+  requested one) on the current date. `ah.cost.microdollars` is
+  `round(ah.cost.usd × 1,000,000)`, the spend ledger's rule
+  ([Spend-Circuit-Breakers.md](Spend-Circuit-Breakers.md)). An unpriced model omits
+  both cost attributes; it never reports `0.0`.
+- `ah.cost.cache_outcome` and `ah.cost.miss_reason` come from one
+  `CacheClassifier` per prompt-cache stream (one agent session: the MITM process, or
+  one base-URL session key), fed each exchange in completion order.
+  `ah.cost.miss_reason` is set only on a `miss`; `unknown` means the request body
+  could not be observed (for example a compressed body).
+- `ah.proxy.wait_ms` is the sum of the request's absorbed waits and
+  `ah.proxy.model_wait_ms` the rest of its latency.
+- With `hash_account_names = true`, `ah.proxy.credential_account` is `sha256:`
+  followed by the first 16 hex digits of the SHA-256 of the account alias.
+
+##### Child spans of an LLM generation span
+
+- **`ah.proxy.credential_wait` / `ah.proxy.rate_limit_wait`** (`SpanKind::Internal`):
+  one per wait the proxy absorbed inside the request, covering the wait's wall-clock
+  interval, with `ah.wait_phase` (`proxy_credential` / `proxy_rate_limit`) and
+  `ah.proxy.wait_ms`. A credential wait is a credential switch or refresh; a
+  rate-limit wait is a held 429/529/overload or an account limit waited out.
+- **`ah.active_proxy.transaction`** (`SpanKind::Internal`): one per item transaction
+  the Active Proxy runs, from the start of the decision pipeline to the settle (its
+  duration is the correction latency). `crates/ah-active-proxy` (feature `otel`,
+  `telemetry::settle_item_traced`) starts it as a child of the exchange's LLM span
+  and returns it to the proxy, whose emitter scrubs and queues it. A session whose
+  Active Proxy mode is `off` runs no transaction and emits no such span. Attributes:
+  - `ah.active_proxy.status`: `corrected` (a committed correction was delivered),
+    `validated` (every stage accepted the item unchanged), `passthrough` (`observe`
+    mode delivered the original although a stage proposed a correction or a block),
+    `rolled_back` (an ambiguous or unrepairable item, or an engine failure: every
+    candidate was discarded and the original delivered), `blocked` (nothing of the
+    item was delivered) or `discarded` (the agent disconnected);
+  - `ah.active_proxy.decision`: the engine decision (`unchanged`, `would_correct`,
+    `corrected`, `ambiguous`, `invalid_unrepairable`, `blocked`, `engine_error`);
+  - `ah.active_proxy.rule_id` and `ah.active_proxy.rule_revision`: the rule of the
+    last proposal a stage applied, when one did;
+  - `ah.active_proxy.pipeline_revision`.
+
+  The span carries no item content, digest or identifier.
 
 #### 2. Session, Campaign, Command, and Snapshot Spans (`ah-recorder` & `ah-server`)
 
@@ -258,24 +344,42 @@ shipped to an external telemetry vendor.
 real secret`). When `include_prompts = true` is enabled:
    - Request prompt events (`gen_ai.content.prompt`) are captured **after**
      `request_shield.rs` replaces known secrets and pattern matches with stable
-     placeholders (`AH_SECRET_...`).
+     placeholders (`[AH_TKN_<hex>]`, the session placeholder format of
+     [Outbound-Secret-Shielding.md](Outbound-Secret-Shielding.md)).
    - Response completion events (`gen_ai.content.completion`) are captured **before**
-     `response_rehydrate.rs` restores placeholders to plaintext secrets, and are
-     additionally scanned by the secret shield in case the model generated or echoed
-     an unshielded credential pattern.
+     `response_rehydrate.rs` restores placeholders to plaintext secrets — by a
+     `ResponseContentTap` that the MITM's agent-facing transform feeds with every
+     provider byte ahead of the rehydrator — and are additionally scanned by the
+     secret shield in case the model generated or echoed an unshielded credential
+     pattern.
 3. **Mandatory shield pass on `ah-recorder` and `ah-server` spans**:
-   Every command execution span (`ah.command_exec` argv, cwd, environment keys) and
-   session error message passes through `ah_secret_shield::scrub_telemetry_attributes`:
-   - Scans against the session's `KnownSecretValues` set (Aho-Corasick automaton from
-     `crates/llm-api-proxy/src/secret_shielding.rs`), high-entropy secret detectors,
-     and URL credential strippers (`https://user:token@host` ->
-     `https://[REDACTED]@host`).
+   Every span — command execution spans (`ah.command_exec` argv, cwd, environment
+   keys), session error messages and LLM spans alike — passes through
+   `ah_otel::shield::scrub_telemetry_attributes` before it is queued:
+   `ah_otel::TelemetryEmitter::emit` is the only way into the export queue and always
+   scrubs first. The scrubber applies, to the span name, every string attribute,
+   every event attribute and the status message:
+   - the session's secret scanners: the known secret values (Aho-Corasick, replaced
+     by the **same placeholder the provider saw**; for the proxy,
+     `crates/llm-api-proxy/src/secret_shielding.rs` `telemetry_shield`) and the
+     shared signature / high-entropy detectors (`ah_credentials::secret_patterns`,
+     replaced by `[REDACTED]`; existing `[AH_TKN_…]` placeholders are left intact).
+     The pattern pass always runs for telemetry, whatever the session's `patterns`
+     flag;
+   - the built-in URL credential stripper (`https://user:token@host` ->
+     `https://[REDACTED]@host`), which needs no session state and runs even when the
+     session's shield failed.
+   - Before scanning, content attributes and events the session did not opt into
+     (`include_prompts`, `include_tool_arguments`, `include_command_args`,
+     `include_command_output`) are removed: the default export is metadata-only.
    - Stamps `ah.secret_shield.redactions_applied = <count>` on any span where one or
      more secret tokens were scrubbed.
    - **Fail-closed invariant**: If the secret-shielding engine fails to initialize
-     for a session that has `include_prompts = true` or `include_command_args = true`,
-     content attributes are suppressed on all exported spans and
-     `ah.secret_shield.content_suppressed = true` is set.
+     for a session that requests any content (`include_prompts`,
+     `include_tool_arguments`, `include_command_args` or `include_command_output`),
+     content attributes and events are suppressed on all of its exported spans and
+     `ah.secret_shield.content_suppressed = true` is set on each. Metadata is still
+     exported.
 
 ---
 
@@ -300,6 +404,8 @@ endpoint = "https://cloud.langfuse.com/api/public/otel"
 # never committed in plaintext in repo config (enforced by config loader).
 public_key_env = "LANGFUSE_PUBLIC_KEY"
 secret_key_env = "LANGFUSE_SECRET_KEY"
+# Also accepted: public_key_file / secret_key_file / api_key_env / api_key_file,
+# and headers_env = { "<header>" = "<ENV_VAR>" } for the custom preset.
 
 # Service and environment tags attached to OTel Resource.
 service_name = "agent-harbor"
@@ -309,6 +415,7 @@ environment = "production"
 include_prompts = false
 include_tool_arguments = false
 include_command_args = true
+include_command_output = false
 hash_account_names = true
 
 # Batch processor & backpressure tuning.
@@ -317,6 +424,57 @@ max_export_batch_size = 512
 scheduled_delay_ms = 2000
 export_timeout_ms = 5000
 ```
+
+### Delivery to the Proxy Processes
+
+A process that resolves the layered configuration hands the `[telemetry.otel]` table
+to the `llm-api-proxy` processes it launches in the `AH_TELEMETRY_OTEL` environment
+variable, as JSON. The variable holds no secret: credentials remain environment
+references, which the proxy resolves from its own environment. Each proxy entry point
+(`proxy`, `raw-tls-mitm` and `raw-tls-mitm-launch`) validates the table and, when
+it is enabled, starts its own exporter. The transparent-capture wrapper uses its
+session's secret shield as the telemetry scanner and flushes the exporter, bounded,
+when the agent exits. A table that fails validation or names an unset variable is
+logged and the proxy runs without export, because telemetry must never stop an
+agent's traffic. Loading the table from layered configuration in `ah-cli`,
+`ah-server` and the recorder, installing their exporters and exporting
+`AH_TELEMETRY_OTEL` to the processes they launch lands with the exporter lifecycle
+in M4.
+
+### Configuration Validation (fail-closed)
+
+`ah_config_types::telemetry::OtelConfig::validate` refuses the table — whether or not
+`enabled` is set, because a committed secret is in the repository either way — when:
+
+- a credential is written inline: `api_key`, `secret_key`, `public_key`, `headers`,
+  `token`, `password`, `authorization`, or any other key ending in `_key`, `_token`,
+  `_secret` or `_password`. The error names the key and its reference form
+  (`<key>_env` / `<key>_file`, or `headers_env`);
+- `endpoint` carries URL user-info (`https://user:secret@host`), is not an `http` /
+  `https` URL, or is missing for an enabled `custom` preset;
+- any other key is unknown (a misspelled `*_env` must not silently disable
+  authentication), an `*_env` value is not an environment variable name, a
+  `headers_env` key is not an HTTP header name, or a batch setting is out of range
+  (`max_queue_size >= 1`, `1 <= max_export_batch_size <= max_queue_size`, positive
+  delays).
+
+A referenced environment variable that is unset when the exporter starts is an error
+naming the variable.
+
+### Exporter Pipeline
+
+`ah_otel::ExportPipeline` is the process-wide exporter. Enqueueing takes a short mutex
+and never waits on I/O; the queue holds at most `max_queue_size` spans and evicts the
+**oldest** when full (`ah.otel.reason = "queue_full"`). Export runs on a dedicated
+thread with its own runtime, in batches of at most `max_export_batch_size` every
+`scheduled_delay_ms` (sooner when a full batch waits), over OTLP/HTTP (binary protobuf,
+`POST <endpoint>/v1/traces` and `/v1/metrics`) or OTLP/gRPC
+(<https://opentelemetry.io/docs/specs/otlp/>). A failed batch is dropped and counted
+(`upstream_error`, or `timeout` past `export_timeout_ms`), and the worker backs off
+exponentially (from `scheduled_delay_ms`, capped at 60 s) while the queue keeps
+absorbing and dropping; the next accepted export ends the back-off.
+`ah.otel.exporter.dropped_items` is exported as a cumulative, monotonic OTLP `Sum`
+whenever it changed.
 
 ### Preset Behavior Matrix
 

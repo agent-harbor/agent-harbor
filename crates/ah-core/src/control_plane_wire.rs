@@ -350,6 +350,57 @@ pub struct GetFleetTargetsResponse {
     pub result_json: Vec<u8>,
 }
 
+/// Login-First-Onboarding M6: the daemon's own fleet enrollments, for
+/// `ah login status` (`specs/Fleet-Observability.md` §4.2: "Automatic
+/// enrollments are answered by the daemon that owns them").
+///
+/// The per-user daemon runs the connection loop of every `source = "auto"`
+/// enrollment row (Executor-Enrollment.md §2.4.4), so it is the only process
+/// that can say which address such a row dials, how long it has been
+/// connecting and on which attempt. Any local peer may ask; the reply carries
+/// names, addresses, states and certificate validity, never a credential.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetFleetEnrollmentsRequest {
+    pub request_id: u64,
+}
+
+/// Reply to [`GetFleetEnrollmentsRequest`]: `result_json` is a JSON
+/// `Result<Vec<EnrollmentStatus>, String>`, where the row type is
+/// `ah_cli::enroll::control_protocol::EnrollmentStatus` (it lives in `ah-cli`,
+/// which owns the enrollment pool). A daemon with no fleet pool answers
+/// `Err(...)`.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetFleetEnrollmentsResponse {
+    pub request_id: u64,
+    pub result_json: Vec<u8>,
+}
+
+/// Daemon-as-single-writer: a viewer asks the daemon to perform one write of the
+/// agent notification channel (`specs/Agent-Notification-Channel.md` § "The
+/// daemon is the single writer").
+///
+/// `payload_json` is a JSON `ah_notification_routing::QueueWriteRequest`. It is
+/// opaque here because the contract lives with the queue, which this crate does
+/// not depend on, and because the framing must stay stable while the operations
+/// grow. Only a peer the kernel attests runs outside every sandbox may send it
+/// (`ah-server`'s steering gate): the write names a session and an
+/// organization, and a sandboxed agent must not append to another session's
+/// queue.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct QueueWriteWireRequest {
+    pub request_id: u64,
+    pub payload_json: Vec<u8>,
+}
+
+/// Reply to [`QueueWriteWireRequest`]: `result_json` is a JSON
+/// `Result<ah_notification_routing::QueueWriteReply, String>`. The `Err` side
+/// is a daemon that could not even look at the request (no queue wired in).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct QueueWriteWireResponse {
+    pub request_id: u64,
+    pub result_json: Vec<u8>,
+}
+
 /// Federated-Remote-Daemon M2: subscribe to a remote session's fine-grained
 /// event and PTY streams (`specs/Remote-Mode.md` §3.2, "Granular Telemetry
 /// Elevation").
@@ -833,6 +884,10 @@ pub enum ControlRequest {
     MintDesktopCapability(MintDesktopCapabilityRequest),
     // GA8 / DMI-AREQ1: the grant prompt the health fix raises. Appended.
     DesktopRequestGrant(DesktopRequestGrantRequest),
+    // Login-First-Onboarding M6: `ah login status`. Appended.
+    GetFleetEnrollments(GetFleetEnrollmentsRequest),
+    // Daemon-as-single-writer: a viewer's queue write. Appended.
+    QueueWrite(QueueWriteWireRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -887,6 +942,10 @@ pub enum ControlResponse {
     MintDesktopCapability(MintDesktopCapabilityResponse),
     // GA8 / DMI-AREQ1: the reply to `DesktopRequestGrant`. Appended.
     DesktopRequestGrant(DesktopRequestGrantResponse),
+    // Login-First-Onboarding M6: the reply to `GetFleetEnrollments`. Appended.
+    GetFleetEnrollments(GetFleetEnrollmentsResponse),
+    // Daemon-as-single-writer: the reply to `QueueWrite`. Appended.
+    QueueWrite(QueueWriteWireResponse),
 }
 
 impl ControlRequest {
@@ -926,6 +985,8 @@ impl ControlRequest {
             ControlRequest::DesktopGrants(r) => r.request_id,
             ControlRequest::MintDesktopCapability(r) => r.request_id,
             ControlRequest::DesktopRequestGrant(r) => r.request_id,
+            ControlRequest::GetFleetEnrollments(r) => r.request_id,
+            ControlRequest::QueueWrite(r) => r.request_id,
         }
     }
 
@@ -1208,6 +1269,69 @@ mod tests {
         })
         .as_ssz_bytes();
         assert_eq!(desktop[0], fleet[0] + 1);
+    }
+
+    /// Login-First-Onboarding M6: `GetFleetEnrollments` round-trips and is
+    /// appended after `DesktopRequestGrant`, so every earlier union tag (and
+    /// so every older peer's decoding of them) is unchanged.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn get_fleet_enrollments_round_trips_as_the_last_variant() {
+        let previous = ControlRequest::DesktopRequestGrant(DesktopRequestGrantRequest {
+            request_id: 1,
+            grant: Vec::new(),
+        })
+        .as_ssz_bytes()[0];
+        let request =
+            ControlRequest::GetFleetEnrollments(GetFleetEnrollmentsRequest { request_id: 41 });
+        assert_eq!(request.request_id(), 41);
+        assert_eq!(request.as_ssz_bytes()[0], previous + 1);
+        round_trip_request(request).await;
+
+        let previous = ControlResponse::DesktopRequestGrant(DesktopRequestGrantResponse {
+            request_id: 1,
+            ok: false,
+            outcome: Vec::new(),
+            error: Vec::new(),
+        })
+        .as_ssz_bytes()[0];
+        let reply = ControlResponse::GetFleetEnrollments(GetFleetEnrollmentsResponse {
+            request_id: 41,
+            result_json: br#"{"Ok":[]}"#.to_vec(),
+        });
+        assert_eq!(reply.as_ssz_bytes()[0], previous + 1);
+        round_trip_response(reply).await;
+    }
+
+    /// Daemon-as-single-writer: `QueueWrite` round-trips and is appended after
+    /// `GetFleetEnrollments`, so every earlier union tag is unchanged and an
+    /// older daemon, which does not know this tag, closes the connection on it
+    /// (the viewer then writes directly).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn queue_write_round_trips_as_the_last_variant() {
+        let previous =
+            ControlRequest::GetFleetEnrollments(GetFleetEnrollmentsRequest { request_id: 1 })
+                .as_ssz_bytes()[0];
+        let request = ControlRequest::QueueWrite(QueueWriteWireRequest {
+            request_id: 52,
+            payload_json: br#"{"version":1}"#.to_vec(),
+        });
+        assert_eq!(request.request_id(), 52);
+        assert_eq!(request.as_ssz_bytes()[0], previous + 1);
+        round_trip_request(request).await;
+
+        let previous = ControlResponse::GetFleetEnrollments(GetFleetEnrollmentsResponse {
+            request_id: 1,
+            result_json: Vec::new(),
+        })
+        .as_ssz_bytes()[0];
+        let reply = ControlResponse::QueueWrite(QueueWriteWireResponse {
+            request_id: 52,
+            result_json: br#"{"Ok":{"outcome":"mirrored"}}"#.to_vec(),
+        });
+        assert_eq!(reply.as_ssz_bytes()[0], previous + 1);
+        round_trip_response(reply).await;
     }
 
     /// Federated-Remote-Daemon M1: the upstream-connection status exchange

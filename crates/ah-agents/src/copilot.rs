@@ -23,7 +23,8 @@ impl CopilotAgent {
         // matrix pins a specific installed build this way, exactly like
         // claude/codex/opencode/goose/grok/gemini/qwen). Only when nothing is
         // resolved do we fall back to a plain `copilot` PATH lookup.
-        let resolved = binary_resolver::resolve_preferred_binary("copilot", "AH_COPILOT_BINARY");
+        let resolved =
+            binary_resolver::resolve_agent_binary(ah_domain_types::AgentSoftware::Copilot);
         let binary_path = match resolved.source {
             ResolvedBinarySource::Fallback => which::which("copilot")
                 .ok()
@@ -831,6 +832,7 @@ mod tests {
             web_search: false,
             snapshot_cmd: None,
             activity_cmd: None,
+            status_line_cmd: None,
             acp_binary: None,
             acp_stdio_command: None,
             output_config: AgentOutputConfig::default(),
@@ -1730,6 +1732,7 @@ mod tests {
             web_search: false,
             snapshot_cmd: None,
             activity_cmd: None,
+            status_line_cmd: None,
             acp_binary: None,
             acp_stdio_command: None,
             output_config: AgentOutputConfig::default(),
@@ -1862,6 +1865,7 @@ mod tests {
             web_search: false,
             snapshot_cmd: None,
             activity_cmd: None,
+            status_line_cmd: None,
             acp_binary: None,
             acp_stdio_command: None,
             output_config: AgentOutputConfig::default(),
@@ -1923,6 +1927,7 @@ mod tests {
             web_search: false,
             snapshot_cmd: None,
             activity_cmd: None,
+            status_line_cmd: None,
             acp_binary: None,
             acp_stdio_command: None,
             output_config: AgentOutputConfig::default(),
