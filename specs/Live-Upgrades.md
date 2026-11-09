@@ -1338,7 +1338,25 @@ target_runner }`. The runner waits for a safe checkpoint (§ Safe
    capture (§ The restart capture). It **copies the
    agent's native session files** (transcript, rollout, database) into the
    session's state directory, so a rollback can restore what the new
-   executable may migrate.
+   executable may migrate. _Amendment (LU-M6 slice 2b part 1, proposed by the
+   LU-M6 session; awaiting approval): the spec named the
+   pieces but not these seams._ The native session id is the one the
+   recording's native-session ledger (`recorded-native-sessions.jsonl`) lists
+   for this session and agent; a recording whose ledger lists none cannot be
+   resumed or rolled back, so the runner **aborts** the preparation with
+   reason `native-session-unknown` (it also aborts with `copy-failed` when
+   the files cannot be saved) and neither fences nor retries. The session's
+   state directory is `{id}.upgrade/` beside the runner manifest (0700):
+   `restart-capture.json`, and under `native/` the copied files (the
+   transcript and the directory of the same stem beside it; links are not
+   followed) with `native-session.json` listing each original and its copy.
+   The runner answers the daemon with `UpgradePrepared { outcome, detail }`
+   on the recorder's control connection: `fenced`, or `aborted` with the
+   reason. An abort for input is answered at once, and the runner, which
+   waits for the next checkpoint, answers again when it fences. The daemon
+   sends `PrepareUpgrade` to a session at most once for each pending change
+   (the change is the file a new launch would run, with its identity), so a
+   repeat of the request never starts a second preparation either.
 2. **Fence.** The runner writes `session.upgrade.started { from, to }` and
    sends every follower `RunnerReplacing { generation, reason: "upgrade",
 from, to }`. From this frame on, viewers draw the placeholder
@@ -1346,7 +1364,17 @@ from, to }`. From this frame on, viewers draw the placeholder
    keystrokes instead of sending them. Input that reaches the runner after
    the checkpoint and **before** the fence aborts the transition: the input
    is delivered to the agent, and the runner waits for the next checkpoint.
-   The fence is the epoch advance of Agent-Session-Supervision.md §7.5.
+   The fence is the epoch advance of Agent-Session-Supervision.md §7.5. _Amendment (LU-M6 slice 2b part 1, proposed; awaiting approval):_ "reaches the runner" is a write to the agent's terminal by any
+   path (a keystroke at the runner's own terminal, a follower's keystrokes, the
+   daemon's injected input), counted where the runner writes to the PTY; the
+   checkpoint is the moment the quiet period completes, so keystrokes typed
+   during the quiet period do not abort. The comparison and the raising of
+   the fence are one step, so a write lands on one side of the fence. Input
+   that arrives **after** the fence (from a sender that does not know it) is
+   still delivered to the agent, nothing being dropped, and is counted; what
+   step 3 does about it is for that step to say. `RunnerReplacing` goes to the
+   followers connected at the fence and is not kept in the backlog replayed to
+   later attachers.
 3. **Stop the agent.** The runner asks the agent to exit by its own quit
    command (the declaration's `quit`, § Per-agent declarations), waits up to
    30 s, then lets the command-tree supervisor retire the tree. Everything in
