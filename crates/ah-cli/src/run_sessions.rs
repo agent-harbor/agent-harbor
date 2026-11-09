@@ -248,6 +248,32 @@ async fn within_daemon_wait<T>(
 
 pub(crate) const LAUNCH_DATABASE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// [`LAUNCH_DATABASE_LOCK_WAIT`], which `AH_LAUNCH_DB_WAIT_SECS` may raise.
+///
+/// The five seconds are a decision about a person at a terminal: a launch that
+/// cannot reach the daemon database in that time goes on without it rather
+/// than appear to hang. A test suite is not a person at a terminal. Running
+/// ~22k tests in parallel, each creating and migrating *its own* database in
+/// its own temp directory, makes a first open take longer than five seconds
+/// for reasons that have nothing to do with the behaviour under test, and
+/// fourteen `ah-cli` cases failed on exactly that on a loaded runner --
+/// `Option::unwrap()` on the `None` an exhausted bound returns, not on
+/// anything the test asserts.
+///
+/// So the bound stays a product decision and the harness raises its own copy
+/// (`scripts/run-test-suite.sh`). The constant remains the default, which is
+/// what `queue_forwarder::the_forwarding_deadline_is_the_launch_bound` pins to
+/// `QUEUE_WRITE_DEADLINE`: the policy is pinned, the escape hatch is not part
+/// of it.
+pub(crate) fn launch_database_lock_wait() -> std::time::Duration {
+    std::env::var("AH_LAUNCH_DB_WAIT_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(LAUNCH_DATABASE_LOCK_WAIT)
+}
+
 impl RunSessions {
     /// Open the caller's daemon database, creating and migrating it if needed.
     ///
@@ -280,10 +306,10 @@ impl RunSessions {
         }
         let url = format!("sqlite:{}", path.display());
         // Bounded: the run goes on without its row rather than wait on another
-        // process's migration (`LAUNCH_DATABASE_LOCK_WAIT`).
+        // process's migration (`launch_database_lock_wait`).
         match DatabaseManager::with_path_and_migration_lock_wait(
             &url,
-            ah_local_db::MigrationLockWait::AtMost(LAUNCH_DATABASE_LOCK_WAIT),
+            ah_local_db::MigrationLockWait::AtMost(launch_database_lock_wait()),
         )
         .await
         {
@@ -317,7 +343,7 @@ impl RunSessions {
         // unrecorded launch's row, which must not wait out the pool's 60 s.
         match DatabaseManager::with_path_and_migration_lock_wait(
             &url,
-            ah_local_db::MigrationLockWait::AtMost(LAUNCH_DATABASE_LOCK_WAIT),
+            ah_local_db::MigrationLockWait::AtMost(launch_database_lock_wait()),
         )
         .await
         {
@@ -1514,7 +1540,7 @@ fn lock_wait_cause(message: &str) -> Option<String> {
             " (cause: the daemon database, daemon.sqlite, stayed write-locked by another \
              process for the launch's {}s bound; this write was skipped and the launch goes on. \
              Another long-running `ah` process or the daemon holds the lock)",
-            LAUNCH_DATABASE_LOCK_WAIT.as_secs()
+            launch_database_lock_wait().as_secs()
         )
     })
 }

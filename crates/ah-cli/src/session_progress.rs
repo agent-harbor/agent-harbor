@@ -442,7 +442,7 @@ impl ProgressChannel {
         // queue does not take the daemon's write lock").
         let url = format!("sqlite:{}", database.display());
         let store = match tokio::time::timeout(
-            crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT,
+            crate::run_sessions::launch_database_lock_wait(),
             NotificationStore::open_at_url(&url),
         )
         .await
@@ -464,7 +464,7 @@ impl ProgressChannel {
                      database at {} did not finish within {:?}, because another writer holds \
                      its lock or it is still being migrated; the run publishes no notifications",
                     database.display(),
-                    crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT
+                    crate::run_sessions::launch_database_lock_wait()
                 );
                 warn!(
                     component = "ah-cli",
@@ -501,7 +501,7 @@ impl ProgressChannel {
         match ah_local_db::Database::open_sqlite_path_with_migration_lock_wait(
             database,
             &ah_local_db::PoolConfig::default(),
-            ah_local_db::MigrationLockWait::AtMost(crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT),
+            ah_local_db::MigrationLockWait::AtMost(crate::run_sessions::launch_database_lock_wait()),
         )
         .await
         {
