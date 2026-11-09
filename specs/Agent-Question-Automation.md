@@ -438,6 +438,10 @@ answer it automatically), the question must reach a human:
   Input-Required inbox in [`WebUI-PRD.md`](WebUI-PRD.md). The blocked question sorts into the
   **blocked (agent stopped)** bucket, ahead of async feedback requests. Answering it from the
   inbox delivers through the same `Session::deliver` path (resuming the session if dormant).
+  Until then the session view (on a hub too) shows the session as waiting as well
+  (`awaiting_input: true`, state `waiting_on_operator`), even after its agent process has
+  exited: [Session-Activity-States.md § A question outlives its agent](Session-Activity-States.md#a-question-outlives-its-agent)
+  (operator decision, 2026-11-10).
 
 ☐ When a draft exists ([The answering timeline](Manager-Agent.md#the-answering-timeline)), the card
 shows it pre-selected or pre-filled, marked as the manager's draft with its
