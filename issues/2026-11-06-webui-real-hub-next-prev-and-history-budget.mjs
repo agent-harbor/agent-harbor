@@ -10,15 +10,22 @@ import fs from 'node:fs';
 const B = process.env.AH_HUB;
 const key = fs.readFileSync(process.env.AH_API_KEY_FILE, 'utf8').trim();
 const AH = { Authorization: `ApiKey ${key}` };
-const first = (await (await fetch(`${B}/api/v1/sessions?status=running`, { headers: AH })).json()).items[0].id;
+const first = (await (await fetch(`${B}/api/v1/sessions?status=running`, { headers: AH })).json())
+  .items[0].id;
 
 const b = await chromium.launch({ executablePath: process.env.CHROME, args: ['--no-sandbox'] });
 const ctx = await b.newContext({ viewport: { width: 1600, height: 1000 }, extraHTTPHeaders: AH });
-await ctx.route('**/api/**', (r) => (['GET', 'HEAD'].includes(r.request().method()) ? r.continue() : r.abort()));
-await ctx.addInitScript(() => { WebSocket.prototype.send = function () {}; });
+await ctx.route('**/api/**', r =>
+  ['GET', 'HEAD'].includes(r.request().method()) ? r.continue() : r.abort(),
+);
+await ctx.addInitScript(() => {
+  WebSocket.prototype.send = function () {};
+});
 const p = await ctx.newPage();
 let budget429 = 0;
-p.on('response', (r) => { if (r.status() === 429 && r.url().includes('/chat-history/')) budget429++; });
+p.on('response', r => {
+  if (r.status() === 429 && r.url().includes('/chat-history/')) budget429++;
+});
 await p.goto(`${B}/tasks/${first}`, { waitUntil: 'domcontentloaded' });
 await p.waitForTimeout(4000);
 
@@ -35,6 +42,12 @@ const sidebar = await p.evaluate(() => document.body.innerText.includes('Too man
 console.log('sidebar says "Too many requests":', sidebar);
 await b.close();
 let fail = 0;
-if (seen.size < 4) { console.log('FAIL: Next did not walk the queue'); fail = 1; }
-if (budget429 > 0) { console.log('FAIL: navigation hit the history read budget'); fail = 1; }
+if (seen.size < 4) {
+  console.log('FAIL: Next did not walk the queue');
+  fail = 1;
+}
+if (budget429 > 0) {
+  console.log('FAIL: navigation hit the history read budget');
+  fail = 1;
+}
 process.exit(fail);

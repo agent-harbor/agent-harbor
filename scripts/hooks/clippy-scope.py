@@ -243,9 +243,16 @@ def path_includes(root: Path, packages: list[Package]) -> list[Include]:
     an unreadable include map must fail the hook, never narrow it.
     """
 
+    # `[[:space:]]`, not `\s`: this is `git grep -E`, so the pattern goes to the
+    # platform's POSIX ERE engine, where `\s` is not an escape. glibc accepts it
+    # as an extension and macOS reads it as a literal `s`, which turns the first
+    # alternative into `#\[s*paths*=` and matches nothing -- while `include!\(`
+    # keeps working, so the scan half-succeeds silently. The effect on a Mac was
+    # that no cross-package `#[path]` include was ever found, and a lint in a
+    # file another crate includes was not selected for at commit time.
     output = subprocess.run(
         ["git", "grep", "--recurse-submodules", "-I", "-z", "-n",
-         "-E", r"#\[\s*path\s*=|include!\(", "--", "*.rs"],
+         "-E", r"#\[[[:space:]]*path[[:space:]]*=|include!\(", "--", "*.rs"],
         cwd=root, check=False, capture_output=True,
     )
     # `git grep` exits 1 when nothing matches, which is not a failure.

@@ -459,6 +459,19 @@ repos:
         files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/run-rustfmt|test_run_rustfmt)\.py)$
         pass_filenames: false
 
+      - id: verify-hook-file-batching
+        name: verify the node hook wrappers check every batch
+        # run-eslint.py and run-node-tool.py split prek's file list into
+        # command-line-sized batches for Windows' CreateProcess cap. A batch
+        # boundary is arithmetic over path lengths, not a unit of meaning, so a
+        # run that stops at the first failing batch reports an arbitrary prefix
+        # of the repository and leaves everything behind it unchecked and
+        # unfixed -- under `--all-files` that is one CI round trip per batch.
+        entry: python3 -m unittest scripts/test_hook_file_batching.py
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/run-(?:eslint|node-tool)|test_hook_file_batching)\.py)$
+        pass_filenames: false
+
       - id: verify-cargo-subcommand-resolution
         name: verify cargo subcommands resolve to the dev environment toolchain
         # `cargo clippy` / `cargo fmt` / `cargo nextest` must run the tools the

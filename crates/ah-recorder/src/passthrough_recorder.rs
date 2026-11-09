@@ -3962,6 +3962,86 @@ mod tests {
         );
     }
 
+    /// One 20x6 screen of the cases where the vt100 fork follows tmux and
+    /// upstream vt100 does not (`specs/ah-agent-record.md` § 7.2, "Where the
+    /// parser follows xterm"): a cursor up after a last-column character, a
+    /// character with VS16, an emoji ZWJ sequence and an IND.
+    const FORK_CASES: &str = "\x1b[2;1Habcdefghijklmnopqrst\x1b[AX\
+        \x1b[3;1H\u{26a0}\u{fe0f}Y\
+        \x1b[4;1H\u{2764}\u{fe0f}\u{200d}\u{1f525}W\
+        \x1b[5;1Hp\x1bDq";
+
+    /// The cells tmux 3.6a lays [`FORK_CASES`] out in, as (row, column,
+    /// contents, two columns wide), measured in a detached 20x6 session
+    /// written with `stty -opost`; its cursor ends at row 5, column 2.
+    fn tmux_layout_of_fork_cases() -> Vec<(u16, u16, String, bool)> {
+        let mut cells = vec![(0, 19, "X".to_string(), false)];
+        cells.extend(('a'..='t').zip(0..).map(|(c, col)| (1, col, c.to_string(), false)));
+        cells.extend([
+            (2, 0, "\u{26a0}\u{fe0f}".to_string(), true),
+            (2, 2, "Y".to_string(), false),
+            (3, 0, "\u{2764}\u{fe0f}\u{200d}\u{1f525}".to_string(), true),
+            (3, 2, "W".to_string(), false),
+            (4, 0, "p".to_string(), false),
+            (5, 1, "q".to_string(), false),
+        ]);
+        cells
+    }
+
+    /// A late screen follower is painted with the cells tmux shows for the
+    /// same bytes: the recorder's terminal model is the fork's parser, with no
+    /// filter of its own. The follower's terminal is stood in for by a 20x6
+    /// vt100 screen fed the snapshot it was sent (the snapshot positions
+    /// every row and the cursor absolutely; fed to tmux it gives the same
+    /// layout). Fails with the fork at 2a2fc6a: X wraps onto row 1, the VS16
+    /// character and the heart are narrow cells, and `q` is printed on `p`'s
+    /// row.
+    #[tokio::test]
+    async fn a_screen_follower_is_painted_as_tmux_lays_out_the_screen() {
+        use tokio::io::AsyncWriteExt as _;
+        let mut log = TestLog::new("a-screen-follower-is-painted-as-tmux-lays-out-the-screen");
+        let backlog = Arc::new(Mutex::new(SessionBacklog::with_screen(16, 1 << 20, 20, 6)));
+        let (tx, _) = broadcast::channel(16);
+        publish_follower_frame(
+            &backlog,
+            &tx,
+            &TaskManagerMessage::PtyData(FORK_CASES.as_bytes().to_vec()),
+        );
+        let (server, mut follower) = tokio::io::duplex(1 << 16);
+        let served = tokio::spawn(serve_follower(server, follower_hub(backlog)));
+        follower
+            .write_all(&FollowerToServer::RequestScreenBacklog.to_length_prefixed_bytes())
+            .await
+            .expect("write the request");
+        let frames = drain_frames(&mut follower, Duration::from_millis(300)).await;
+        served.abort();
+        let mut terminal = vt100::Parser::new(6, 20, 0);
+        for frame in &frames {
+            if let ServerToFollower::PtyData(bytes) = frame {
+                log.record(format!(
+                    "follower PtyData: {:?}",
+                    String::from_utf8_lossy(bytes)
+                ));
+                terminal.process(bytes);
+            }
+        }
+        let screen = terminal.screen();
+        let mut cells = Vec::new();
+        for row in 0..6 {
+            for col in 0..20 {
+                if let Some(cell) = screen.cell(row, col).filter(|cell| cell.has_contents()) {
+                    cells.push((row, col, cell.contents().to_string(), cell.is_wide()));
+                }
+            }
+        }
+        assert_eq!(
+            cells,
+            tmux_layout_of_fork_cases(),
+            "the follower's cells, as (row, column, contents, wide)"
+        );
+        assert_eq!(screen.cursor_position(), (5, 2), "the follower's cursor");
+    }
+
     /// EOF on the follower's input keeps live output streaming. Cancelling and
     /// joining the whole owner then closes BOTH stream halves, not only input.
     #[tokio::test]

@@ -76,17 +76,101 @@
         };
       };
 
-      # Common hashes for git dependencies (used by all workspace builds)
-      gitDepHashes = {
-        "fuser-0.16.0" = "sha256-zZplfN9wwBaxrwhrUmDR8RarW7fFpopvMdyv5GCowNY=";
-        "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
-        "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
-        "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
-        "winfsp-sys-0.12.1+winfsp-2.1" = "sha256-VOLbODev2ccxklcip7uWycs9Uaqr7D/tXl45ipUliH0=";
-        "detours-rs-0.2.0" = "sha256-q3imMpjXKVRw17mzYB4s0lBtZpFwfoU5GobQdGNZJRs=";
-        "sqlx-core-0.8.0" = "sha256-DmsUTGfKKF4rSQEJwfGQriKRT+0Lh8vlS6w/hGBJlcM=";
-        "openssl-src-300.6.1+3.6.3" = "sha256-4rlVPEyeCtziEJbVMlpxSaKrCh2J90a4C8dT508Zs5Y=";
+      # Fixed-output hashes for the workspace's git dependencies, each beside
+      # the revision it was computed for.
+      #
+      # The revision is not decoration. A fixed-output path is named by its
+      # hash, so a Cargo.lock bump that leaves the hash behind does not fail
+      # wherever the old path is already in the store or a binary cache: it
+      # quietly builds the *previous* source and passes. It fails only on the
+      # first host that has to fetch, and reports a hash mismatch rather than a
+      # stale pin. That is how 7255edc553 shipped, and then 8dfc372d3b on top
+      # of it: both moved the vt100 fork and neither touched this file.
+      # `Build package | x86_64-linux` built the *old* vt100 from the cache and
+      # went green on the change that was supposed to fix a recorder bug, while
+      # `Build package | aarch64-darwin` had to fetch and failed with a hash
+      # mismatch. `gitDepHashes` below checks every revision against
+      # Cargo.lock, so the next such bump stops evaluation, everywhere, naming
+      # the entry that was left behind instead of hiding behind a cache hit.
+      gitDeps = {
+        "fuser-0.16.0" = {
+          rev = "342cb464cb9a66453467207d46593b26fd3bd8e8";
+          hash = "sha256-zZplfN9wwBaxrwhrUmDR8RarW7fFpopvMdyv5GCowNY=";
+        };
+        "tui-textarea-0.7.0" = {
+          rev = "26b6dfdd733e7e585513a908cd7e1c5261da95fc";
+          hash = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
+        };
+        "vt100-0.16.2" = {
+          rev = "449605dd24e8901fdc6dafa868c1ad9db0ae56ad";
+          hash = "sha256-SEjOSqBX4CZ8Pvso1dQ+VQLjYuThuV9PKjhb76jumrQ=";
+        };
+        "agent-client-protocol-0.4.7" = {
+          rev = "ec9818e93ec9421709c178bbb8cd0526c96d7d3c";
+          hash = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
+        };
+        "winfsp-sys-0.12.1+winfsp-2.1" = {
+          rev = "17d756ae434957738b5c72cfe20091a3120fdaf3";
+          hash = "sha256-VOLbODev2ccxklcip7uWycs9Uaqr7D/tXl45ipUliH0=";
+        };
+        "detours-rs-0.2.0" = {
+          rev = "d2551ceb4dc734f3f4fb36e3e6a0a533cdabd014";
+          hash = "sha256-q3imMpjXKVRw17mzYB4s0lBtZpFwfoU5GobQdGNZJRs=";
+        };
+        "sqlx-core-0.8.0" = {
+          rev = "9227e4d9665a4975121b578a5ed4cb981a1e2c04";
+          hash = "sha256-DmsUTGfKKF4rSQEJwfGQriKRT+0Lh8vlS6w/hGBJlcM=";
+        };
+        "openssl-src-300.6.1+3.6.3" = {
+          rev = "9c8c9216e3341085a5337b6faea4e960ff4af9ca";
+          hash = "sha256-4rlVPEyeCtziEJbVMlpxSaKrCh2J90a4C8dT508Zs5Y=";
+        };
       };
+
+      # Every git-sourced package in the workspace lock, keyed the way
+      # `importCargoLock` keys `outputHashes`: `<name>-<version>`. A lock
+      # source reads `git+<url>?<ref>#<rev>`.
+      lockGitRevs = lib.listToAttrs (
+        map
+          (package: {
+            name = "${package.name}-${package.version}";
+            value = lib.last (lib.splitString "#" package.source);
+          })
+          (
+            lib.filter (package: package ? source && lib.hasPrefix "git+" package.source)
+              (builtins.fromTOML (builtins.readFile ../Cargo.lock)).package
+          )
+      );
+
+      # Common hashes for git dependencies (used by all workspace builds),
+      # checked against the lock on every evaluation.
+      gitDepHashes =
+        let
+          declared = lib.attrNames gitDeps;
+          locked = lib.attrNames lockGitRevs;
+          stale = lib.filter (name: lockGitRevs.${name} != gitDeps.${name}.rev) (
+            lib.intersectLists declared locked
+          );
+        in
+        assert lib.assertMsg (declared == locked) ''
+          nix/packages.nix: `gitDeps` and Cargo.lock disagree about which
+          dependencies come from git.
+            only in gitDeps:    ${toString (lib.subtractLists locked declared)}
+            only in Cargo.lock: ${toString (lib.subtractLists declared locked)}
+        '';
+        assert lib.assertMsg (stale == [ ]) ''
+          nix/packages.nix: `gitDeps` is stale against Cargo.lock.
+          ${lib.concatMapStringsSep "\n" (
+            name: "  ${name}: gitDeps says ${gitDeps.${name}.rev}, Cargo.lock says ${lockGitRevs.${name}}"
+          ) stale}
+          Bump the rev and the hash together. `importCargoLock` fetches these
+          with plain `fetchgit`, so the hash is the hash of the checkout with
+          its `.git` removed:
+            git clone <url> t && git -C t checkout <rev> \
+              && git -C t submodule update --init --recursive \
+              && rm -rf t/.git && nix hash path --sri --type sha256 t
+        '';
+        lib.mapAttrs (_name: dep: dep.hash) gitDeps;
 
       # Keep all workspace Rust packages on the same registry and git-source
       # policy. In particular, crates.io archives come from its static CDN

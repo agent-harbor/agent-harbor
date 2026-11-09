@@ -1001,6 +1001,114 @@ mod tests {
         (100, 30)
     }
 
+    /// One 20x6 screen of the cases where the vt100 fork follows tmux and
+    /// upstream vt100 does not (`specs/ah-agent-record.md` § 7.2, "Where the
+    /// parser follows xterm"): a cursor up after a last-column character, a
+    /// character with VS16, an emoji ZWJ sequence and an IND.
+    const FORK_CASES: &str = "\x1b[2;1Habcdefghijklmnopqrst\x1b[AX\
+        \x1b[3;1H\u{26a0}\u{fe0f}Y\
+        \x1b[4;1H\u{2764}\u{fe0f}\u{200d}\u{1f525}W\
+        \x1b[5;1Hp\x1bDq";
+
+    /// The cells tmux 3.6a lays [`FORK_CASES`] out in, as (row, column,
+    /// contents, two columns wide), measured in a detached 20x6 session
+    /// written with `stty -opost`; its cursor ends at row 5, column 2.
+    fn tmux_layout_of_fork_cases() -> Vec<(u16, u16, String, bool)> {
+        let mut cells = vec![(0, 19, "X".to_string(), false)];
+        cells.extend(('a'..='t').zip(0..).map(|(c, col)| (1, col, c.to_string(), false)));
+        cells.extend([
+            (2, 0, "\u{26a0}\u{fe0f}".to_string(), true),
+            (2, 2, "Y".to_string(), false),
+            (3, 0, "\u{2764}\u{fe0f}\u{200d}\u{1f525}".to_string(), true),
+            (3, 2, "W".to_string(), false),
+            (4, 0, "p".to_string(), false),
+            (5, 1, "q".to_string(), false),
+        ]);
+        cells
+    }
+
+    /// A log file unique to one test run, under the system's temporary
+    /// directory; its path and size are printed when the test fails.
+    struct TestLog {
+        path: std::path::PathBuf,
+        file: std::fs::File,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join("ah-cli-session-attach-terminal-test-logs");
+            std::fs::create_dir_all(&dir).expect("create the test log directory");
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock after the epoch")
+                .as_nanos();
+            let path = dir.join(format!("{name}-{}-{nanos}.log", std::process::id()));
+            let file = std::fs::File::create(&path).expect("create the test log");
+            Self { path, file }
+        }
+
+        fn record(&mut self, message: impl AsRef<str>) {
+            use std::io::Write as _;
+            writeln!(self.file, "{}", message.as_ref()).expect("write the test log");
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                use std::io::Write as _;
+                let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.path.display()
+                );
+            }
+        }
+    }
+
+    /// A 20-column window of seven rows: the agent's six and the status row.
+    fn small_window() -> (u16, u16) {
+        (20, 7)
+    }
+
+    /// The viewer repaints the agent's screen from its model (after the
+    /// palette or the AH TUI) with the cells tmux shows for the same output:
+    /// the model is the fork's parser, with no filter of its own. The window
+    /// is stood in for by a 20x7 vt100 screen fed the repaint; it positions
+    /// every row and the cursor absolutely, and fed to tmux it gives the
+    /// same layout. Fails with the fork at 2a2fc6a: X wraps onto row 1, the
+    /// VS16 character and the heart are narrow cells, and `q` is printed on
+    /// `p`'s row.
+    #[tokio::test]
+    async fn the_viewer_repaints_the_agents_screen_as_tmux_lays_it_out() {
+        let mut log = TestLog::new("the-viewer-repaints-the-agents-screen-as-tmux-lays-it-out");
+        let state = ViewerState::new(6, 20);
+        let mut writer = ScreenWriter::new(Vec::<u8>::new(), state.clone(), small_window);
+        writer.write_all(FORK_CASES.as_bytes()).await.expect("write");
+        writer.flush().await.expect("flush");
+        let (cols, rows) = small_window();
+        let repaint = attach_chrome::repaint(&state.snapshot(), rows, cols, None);
+        log.record(format!("repaint: {:?}", String::from_utf8_lossy(&repaint)));
+        let mut window = vt100::Parser::new(rows, cols, 0);
+        window.process(&repaint);
+        let screen = window.screen();
+        let mut cells = Vec::new();
+        for row in 0..6 {
+            for col in 0..cols {
+                if let Some(cell) = screen.cell(row, col).filter(|cell| cell.has_contents()) {
+                    cells.push((row, col, cell.contents().to_string(), cell.is_wide()));
+                }
+            }
+        }
+        assert_eq!(
+            cells,
+            tmux_layout_of_fork_cases(),
+            "the agent's rows after the repaint, as (row, column, contents, wide)"
+        );
+        assert_eq!(screen.cursor_position(), (5, 2), "the window's cursor");
+    }
+
     /// Output that resets the terminal wipes the viewer's status row and
     /// scroll region; the next flush draws them again, after the output, and
     /// the chrome never reaches the screen model (a late viewer's snapshot

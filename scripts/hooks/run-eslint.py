@@ -93,12 +93,18 @@ def main(argv: list[str]) -> int:
     else:
         # Fallback: use whatever `yarn` resolves to (fine on Linux/macOS).
         base_cmd = [shutil.which("yarn") or "yarn"]
+    # Every batch runs, and the first failing code is returned at the end. A
+    # batch is an accident of command-line length, not a unit of meaning:
+    # returning on the first failure reported one file's errors and left every
+    # later batch unlinted and unfixed, while the hook's summary looked like a
+    # complete answer. Under `--all-files` that is one CI round trip per batch.
+    failure = 0
     for batch in chunk(argv):
         cmd = [*base_cmd, "run", "-T", "eslint", "--fix", *batch]
         result = subprocess.run(cmd, env=env)
-        if result.returncode != 0:
-            return result.returncode
-    return 0
+        if result.returncode != 0 and failure == 0:
+            failure = result.returncode
+    return failure
 
 
 if __name__ == "__main__":

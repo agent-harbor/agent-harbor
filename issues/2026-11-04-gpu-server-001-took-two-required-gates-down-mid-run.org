@@ -1290,3 +1290,59 @@
   sweep, and =lint= did report on a9e5c3362f -- see the gc-roots issue: it
   failed because the *test's own sandbox* still lived in the private /tmp, which
   is fixed and waiting on this push.
+
+* Twenty-first entry: the file table refilled, with a fourth watcher, and the condition is episodic
+
+  Two things the twentieth entry got wrong about *shape*, both corrected by
+  watching the same host for one more day.
+
+** It is episodic, not monotonic
+
+  I wrote that the table "only grows until the watchers are killed". It does
+  not. On 2026-11-09 it was full at 09:45, and at 14:30 *159646 descriptors
+  were free with the same two watchers still running* -- =watch-store= cycles
+  its watch set rather than holding it. The queued commit of that morning
+  landed by itself on that headroom, with nobody intervening.
+
+  The practical consequence is a working method, so it is worth stating as one:
+  **wait for headroom and retry, rather than block on a human.** A loop on
+  =kern.maxfiles - kern.num_files= gets the work done without an operator in
+  the path, and the kill only makes it immediate rather than eventual. I had
+  put a yes/no prompt in front of the operator arguing from "nothing can build
+  or commit"; the premise stopped being true before they reached it, and I
+  withdrew it rather than leave them acting on a stale demand.
+
+** A fourth instance accumulated the same day
+
+  By 17:55 the table was back at *524155 of 524288* and there were three
+  processes again -- the two long-lived ones (=30342=, 1d16h; =64051=, 2d08h)
+  and a *new* one eight minutes old (=20267=). That is the accumulation the
+  twentieth entry described, observed happening: nothing reaps them, so each
+  new instance adds a full set of ~170k kqueue descriptors.
+
+  What it cost, measured rather than guessed: =nix print-dev-env= burned 1.28 s
+  of CPU in 3.5 minutes of wall clock (waiting, not computing), =prettier=
+  returned =ENFILE: file table overflow= on most files, and =grep= returned
+  =pipe failed: too many open files in system=. Formatting work that needed the
+  dev shell was done instead from the cached =.direnv= profile of 2026-10-31,
+  after checking that it carries the same nixfmt 1.2.0, prettier 3.6.2 and
+  shfmt 3.13.1 the CI lint job used -- the versions are what make formatter
+  output comparable, and they matched.
+
+  The durable fix has not moved: it is infra's. m3's system layer is
+  =managedElsewhere= in dotfiles' =home.nim=, and the runner setup should either
+  stop running =attic watch-store= on macOS runners or supervise it so exactly
+  one runs and is reaped. Dotfiles' own =bin/cache-push= does an explicit
+  =attic push= after a build and has no watch cost, which is the pattern to
+  prefer on a macOS host.
+
+** And the disk is low again, which is a separate clock
+
+  While the descriptors were being recovered, =/= on m3 went to *27-28 GiB
+  free of 1859*, which is under Nix's own =min-free= of 32 GiB and under the
+  42 GiB floor =scripts/hooks/cargo_disk_guard.py= sets for darwin. That floor
+  is why eleven fixture tests stop before cargo here, and it is doing its job:
+  the nineteenth entry's ENOSPC is what it exists to prevent. Not swept from
+  this session -- freeing space on m3 belongs to the fleet shepherd, and
+  guessing at what is expendable on a host running fourteen runners is how a
+  cache that something is mid-build against disappears.
