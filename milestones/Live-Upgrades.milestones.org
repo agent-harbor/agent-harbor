@@ -635,9 +635,41 @@
           hooks and runs none against the mock, so it has no turn-end check.
           grok's config moved to =~/.grok= (=GROK_HOME= hides its hooks) with its
           workspace trusted in advance.
-        - [ ] The relay check (=tool_is_relay_child=), and the =ScenarioDriver=
-          impl that joins the checks. Until then a version outside
-          =tested_versions= reports =probe unavailable=.
+        - [X] The =ScenarioDriver= impl that joins the checks (lu-m5f,
+          6b927b0dec4, spec 5a31541f990): =LabScreenDriver= implements
+          =ScenarioDriver= through =join_checks=. A check the lab cannot
+          exercise is =ProbeUnavailable= for that check (never =false=, never
+          skipped; Live-Upgrades.md § Versions no declaration covers,
+          "Unavailable per check", approved by the manager 2026-11-09): agy's
+          turn end, Claude Code's =sub_agent_report=, =background_command= and
+          =watcher_class=, a history check without a request log, and the relay
+          check. A turn-end reading counts only when the turn reached the idle
+          prompt. A failure is named before an unavailable check, and an
+          unavailable answer is never cached. The five real agents give the
+          expected answers in the lab (=probe_lab_agents.rs=
+          =the_real_agents_are_unavailable_for_the_checks_the_lab_cannot_make=).
+          The two =probe_tmux= tests that needed =TURN_MARKER= were failing at
+          290c3f5f1ce (the session never set it) and are fixed.
+        - [-] The relay check (=tool_is_relay_child=): *not built; it is
+          =ProbeUnavailable= for every agent that declares =tool_executions=*, so
+          no version outside =tested_versions= reaches =probed= yet. Decision
+          (lu-m5f, 2026-11-09): neither option fits this milestone. A supervisor
+          (the =ah= recorder) or a =TakeoverServer= in the driver would both need
+          per-agent scripted tool calls the agent runs without a dialog, and the
+          lab found none that works for most (lu-m5e's measurements, not repeated by lu-m5f): codex runs its tools in the
+          app-server daemon, which started =tail -f /dev/null= directly with the
+          shim variables set (no relay); Claude Code's classifier blocks the call
+          unless its =settings.json= has a Bash allow rule and
+          =permissions.defaultMode=; grok has no verified takeover harness; agy's
+          commands are not relayed (it declares no =tool_executions=). Smallest
+          route when taken up: a =TakeoverServer= (=ah-command-relay=) bound in
+          the driver with =LD_PRELOAD=libah_command_trace_shim.so=,
+          =AH_COMMAND_RELAY= and =AH_ANTI_HALT_TAKEOVER= in the agent's
+          environment, a scripted =run_command= per agent, and the check =a
+          process whose argv =is_relay_argv= under the agent's pid=
+          (=TakeoverServer::registered= lists the relayed pids). Do codex first:
+          whether its daemon ever relays decides whether its declaration of
+          =tool_executions= is right.
 
 *** Verification
     - =checkpoint_waits_for_running_tool=, =checkpoint_waits_for_open_menu=,
@@ -823,6 +855,36 @@
       the version probe's real-executable runner. The checkpoint interface
       with needs-input (nixos-ci-bare-002) had no answer as of lu-m5's last
       report.
+
+*** Update (2026-11-09, fleet session lu-m5f, launched by agent-upgrades)
+    - Landed on =agents=: spec 5a31541f990 ("Unavailable per check", its own
+      commit, ahead of the code) and 6b927b0dec4 (the =ScenarioDriver= impl;
+      merged as f2063b90c98). A separate adversarial reviewer found no defect;
+      the new tests were each seen to fail with the fix reverted
+      (=evaluate= ignoring =unavailable=, the idle rule, the cache guard).
+    - Spec amendment (Live-Upgrades.md § Versions no declaration covers,
+      "Unavailable per check"): the manager's decision as worded, plus: a failed
+      check is named before an unavailable one; a turn-end reading counts only at
+      the idle prompt; the answer is not cached.
+    - Decided by the manager, not built: Ctrl-C on a codex draft changes the
+      agent's state before a checkpoint is confirmed, so it is not used. A
+      possible later improvement: Ctrl-C writes the whole draft to codex's
+      =history.jsonl=, which would make a non-empty draft readable.
+    - agy's hooks (time-boxed): =/hooks= lists them, the turn completes, and
+      =strace= over the run shows no =execve= but agy's own, so agy never
+      tries to start the hook; a gate inside agy, likely tied to the gateway
+      session (fields =enabled_hooks=, =enable_json_hooks=), not shown. Detail in
+      =specs/evidence/live-upgrades-lu-m5/turn-end-hooks.md=. The earlier
+      "no hook ran" may also have been a prompt typed before agy's ten-second
+      start; the re-run waited.
+    - Not done: the relay check (above), the probe's resume/draft behaviour
+      measurements (LU-M6), amp.
+    - Lab notes: agy needs about ten seconds before its TUI takes input;
+      =tail -N= of a tmux capture cuts the screen (trailing blank rows);
+      a commit's hooks background under the anti-halting shim, so run
+      commits and pushes with =setsid nohup bash script=; the pre-push gate
+      (clippy of the whole workspace) takes tens of minutes, so a push can lose the
+      race: merge and push again at once.
 
 ** LU-M6: Agent upgrade policies, version transitions and the restart binary rule
    :PROPERTIES:

@@ -82,8 +82,13 @@ impl Drop for Leftovers {
     }
 }
 
-/// Why the lab's driver has no relay reading yet.
-const NO_RELAY_READING: &str = "the lab runs the agent without the command relay's supervisor, so no tool runs as a relay child to read";
+/// Why the lab's driver has no relay reading (decided in LU-M5, see the
+/// milestone): the shim relays only shell commands an agent spawns itself, and
+/// a reading needs the recorder's command-tree supervisor or a takeover server
+/// in the driver, plus a scripted tool call each agent accepts without a dialog.
+/// codex runs its tools in an app-server daemon that does not use the relay, and
+/// Claude Code's classifier blocks the scripted call.
+const NO_RELAY_READING: &str = "the lab has no supervisor or takeover server to read a tool's relay from, and the agents' scripted tool calls are not exercisable here";
 
 impl ScenarioDriver for LabScreenDriver {
     fn run(
