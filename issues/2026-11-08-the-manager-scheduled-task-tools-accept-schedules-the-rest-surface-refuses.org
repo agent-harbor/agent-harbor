@@ -1,0 +1,50 @@
+#+TITLE: The manager scheduled-task tools accept schedules the REST surface refuses
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-08
+  :observed_in: agent-harbor @ 5dcf2949f2e with the EP5 part A scheduler fix (enabled-practices branch)
+  :area: crates/ah-scheduled-tasks-tools/src/lib.rs (ScheduledTaskTools::create, ::update)
+  :END:
+
+* Observed
+
+  REST create and =PATCH= (=crates/ah-rest-server/src/handlers/scheduled_tasks.rs=,
+  =computed_next_fire_at=) refuse a schedule that does not evaluate and a
+  =jitter_secs= above the host cap (=DEFAULT_JITTER_CAP_SECS=, 3600) with
+  =400 scheduled_task_schedule_invalid=. The manager tools
+  =manager.scheduled_task.create= and =update= compute =next_fire_at= with the
+  same helper but call =scheduled_next_fire_at(...).ok().flatten()=: a
+  malformed cron expression or an unknown timezone is stored with
+  =next_fire_at = None= (an enabled task that never fires), and no jitter cap
+  is checked at all, so =jitter_secs = 86400= is stored and applied.
+
+* Expected
+
+  =specs/Scheduled-Tasks.md= § Jitter: "implementations cap =jitter_secs= at
+  a host-config limit (default 3600)"; § Scheduled tasks (CRUD): a schedule
+  that does not evaluate answers =400 scheduled_task_schedule_invalid=. The
+  spec states both for the REST layer; the manager tools are the other CRUD
+  surface (§ Relationship to existing systems, Manager-Agent row), and the
+  issue that asked for the shared helper asked for it "so the two creation
+  paths cannot diverge". Not specified for the tools explicitly. Proposed:
+  the tools refuse what REST refuses, with =ToolError::Schedule=.
+
+* Evidence
+
+  Read from source: =ScheduledTaskTools::create= (comment "A schedule that
+  fails to compute a next fire at creation time is allowed") and
+  =ScheduledTaskTools::update=; neither calls =check_jitter=.
+
+* Suggested direction
+
+  Move =computed_next_fire_at= (the cap check plus =scheduled_next_fire_at=)
+  into =ah-scheduled-tasks-parser= and call it from both surfaces. Regression
+  test: =create= with =jitter_secs = 3601= and with an unknown timezone each
+  return =ToolError::Schedule= and store nothing.
+
+* Related
+
+  [[file:2026-11-08-a-manager-tool-trigger-under-replace-leaves-the-replaced-runs-task-running.org]].
+  =milestones/2026-10-06-Enabled-Practices.milestones.org= EP5.
