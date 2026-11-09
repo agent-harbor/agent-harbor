@@ -65,6 +65,8 @@ mod macos_backend;
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, target_os = "linux"))]
+mod tests_linux;
 #[cfg(all(test, target_os = "macos"))]
 mod tests_macos;
 
