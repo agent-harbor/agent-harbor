@@ -1159,8 +1159,9 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   user-name part names a capture session, see below). The token is checked
   on the request head, before the body is read and before any route lookup or
   upstream connection: a missing header is answered
-  `407`, a malformed, unknown, revoked or expired token `401`, and a verifier
-  that cannot decide `503`. `--device-tokens` names a file of
+  `407`, a malformed, unknown, revoked or expired token `401`, and a token
+  the verifier cannot decide on and has never accepted `503` (decision Q117,
+  below). `--device-tokens` names a file of
   `<sha256-hex-of-token> <device-id>` lines (`#` comments allowed); only token
   digests are stored (`--token-verifier file:FILE` is the same).
 - `--token-verifier server:URL` verifies tokens with the Agent Harbor server at
@@ -1174,7 +1175,9 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   line). A positive answer is cached for `--token-cache-ttl` seconds (default
   30, 0 disables the cache, never past the token's expiry); a negative answer
   is never cached. When the server is unreachable or answers anything but an
-  introspection result, the request is refused (`503`): there is no fallback.
+  introspection result, a token the server has accepted before is accepted
+  on its last good answer, and a token it never accepted is refused `503`
+  (decision Q117, below): there is no fallback to an unauthenticated path.
   A rejected token closes every capture session issued under it that the
   proxy holds in memory, so a tunnel opened earlier carries nothing more (a
   session only on disk, not used since the proxy started, is not closed; it
@@ -1182,10 +1185,8 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   needs), and the tokens of open connections are
   verified again every `--token-revalidate-interval` seconds (default 30; 0
   disables), so a revoked token stops even without a new connection.
-  Revalidation fails closed as admission does: when the server cannot be
-  reached and no positive answer younger than the cache TTL is held, the
-  token's capture sessions are closed too, and the device opens a new one once
-  the server answers again. With the
+  Revalidation the server does not answer changes nothing: the token's
+  capture sessions stay open and keep serving (decision Q117). With the
   server verifier the proxy also pushes its CA fingerprint report
   (`PUT /api/v1/llm-proxy/registration`: `--advertised-url`, default
   `https://<first --public-name>:<port>`, and the `ca.json` fields; never the
@@ -1193,6 +1194,62 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   accepts it. Devices read that report over their own session
   (`ah servers proxy status`). `--server-ca-cert` adds a root certificate
   trusted for the server only.
+- <a id="device-token-hub-outages"></a>**Hub outages (decision Q117).** _Operator decision, 2026-11-10 (fleet
+  issue
+  [2026-11-08 a stalled device-token verifier closes the capture sessions of valid tokens](../issues/2026-11-08-a-stalled-device-token-verifier-closes-the-capture-sessions-of-valid-tokens.org)):_
+  a server that does not answer says nothing about a token, so it never
+  ends one. Only the server's answer does.
+  - **The last good answer.** The server verifier keeps, for each token
+    digest, the server's latest answer that accepted the token: the device
+    id and the `expires_at` it carried. The positive cache is unchanged: past
+    `--token-cache-ttl` the token is asked about again, at admission and at
+    revalidation. Only an ask that gets no introspection result (the server
+    unreachable, the request timed out, a non-success status, a malformed
+    answer) falls back to the last good answer, and it does so for as long
+    as the server does not answer: there is no grace limit and no
+    suspension. A token answered from it is accepted like a fresh one, so
+    a hub outage never closes a capture session and never refuses a request
+    of a token the server has accepted before.
+  - **What ends a token.** An introspection result that says the token is
+    not active (revoked, expired or unknown), at admission or at
+    revalidation, ends it at once: the request is refused `401`, every
+    capture session issued under the token is closed, and its last good
+    answer is dropped. The `expires_at` of the last good answer is the
+    server's own answer too: once it has passed, an ask the server does not
+    answer treats the token as expired (`401`, its sessions closed), as the
+    server would (the decision leaves this implicit; it is followed here because the
+    expiry is the server's statement, not an assumption).
+  - **A token never accepted.** A token without a last good answer, asked
+    about while the server does not answer, is refused `503` with the JSON
+    body `{"error": "remote_proxy_token_verifier_unavailable", "message":
+...}`, which names the cause; it is asked about again on its next
+    use.
+  - **Bounds.** The last good answers are bounded by the positive cache's
+    limit (4096 tokens). When the limit is reached the oldest answer goes
+    first, but never the answer of a token an open connection holds (the
+    decision leaves this implicit too; evicting one would turn an outage
+    into a refusal of a working tunnel). They are held in memory only: a
+    proxy restarted while the server is unreachable refuses every token
+    `503` until the server answers.
+  - **Recorded.** The first answer from a last good answer in an outage is
+    logged once at `warn` ("the Agent Harbor server does not answer device
+    token introspection; accepting tokens on their last good answer"), and
+    the first answered introspection after it at `info`; neither names a
+    token or its digest. The status document's `verifier` and the
+    `token_verifier_*` metrics count them
+    ([Remote-LLM-Proxy.md § Observability](Remote-LLM-Proxy.md#observability-the-admin-surface)).
+  - **The cost.** During a server outage a revoked token keeps working
+    until the server answers again, and a token revoked while the server
+    could not be reached is refused only from then on. With the server
+    answering, a revocation is seen within `--token-cache-ttl`, as before.
+  - _Rationale:_ revoking a device credential is extremely rare, while hub
+    downtime is common, especially during development. Before Q117 one
+    unanswered revalidation closed every capture session of the token, and
+    the closed sessions stayed closed after the hub recovered (Q1 as first
+    written: "outage fails closed"); on 2026-11-06 and 2026-11-07 hub stalls under load
+    closed dozens of sessions across the fleet, whose agents then needed a
+    relaunch. Revocation is issued through the same server, so closing a
+    valid device's sessions while that server is down protected nothing.
 - `POST /.well-known/agent-harbor/capture-sessions` (token-authenticated,
   never forwarded) opens a **capture session**. Its JSON body is
   `{"ah_session_id": "...", "agent": "claude", "account": "work"}`, with
@@ -1769,8 +1826,9 @@ can be correlated with the AHR recording.
 below; not yet approved by a human.) When the remote proxy answers a
 provider `CONNECT` of a running relay `403` with
 `remote_proxy_capture_session_expired` (the session was closed: expired,
-evicted, or closed because the proxy could not revalidate the token it was
-opened with) or `remote_proxy_capture_session_rejected` (the proxy does not
+evicted, or closed because the server answered that the token it was opened
+with is no longer active; before decision Q117 also because the proxy could
+not reach the server to revalidate it) or `remote_proxy_capture_session_rejected` (the proxy does not
 know the session, for example after its state was lost), the relay opens a
 new capture session itself and repeats that `CONNECT` once under it, before
 it answers the agent. The agent sees an opened tunnel, not
@@ -1817,7 +1875,8 @@ it answers the agent. The agent sees an opened tunnel, not
 - **The cause the agent is told** (decision Q118). When the proxy refuses
   the request itself (`403` `remote_proxy_no_account` when no account can
   serve the session, another `403` policy refusal, `401` for a rejected
-  token, a `503` from a verifier it cannot reach), the agent's tunnel is
+  token, a `503` from a verifier it cannot reach for a token it never
+  accepted, decision Q117), the agent's tunnel is
   answered with that refusal (its status, its JSON body and its
   `Retry-After`), and so is every tunnel refused for the closed session
   before the relay's next request, so the agent learns why no session
@@ -1877,7 +1936,9 @@ session sat idle after `ERR_PROXY_TUNNEL` until it was relaunched. The
 relays whose sessions were only on disk at the time (not used since the
 proxy's last start) were not closed, which is why the failure looked
 intermittent across a device's sessions. This section already said that
-the device opens a new session, but no relay did. _Observed_:
+the device opens a new session, but no relay did. (Decision Q117 has since
+removed that cause: an unanswered revalidation no longer closes a session,
+[§ Hub outages](#device-token-hub-outages).) _Observed_:
 `device_relay_reopens_a_capture_session_the_proxy_closed_mid_session`
 (`crates/llm-api-proxy/tests/device_relay.rs`): the proxy evicts a running
 relay's session, and the agent's next two requests are both served, under

@@ -86,7 +86,7 @@
     refused, and its sessions are still closed.
 
   The spec is not silent but contradicts the expectation, so this needs a
-  new decision (proposed Q117 below).
+  new decision (Q117, below).
 
 * Where to look
 
@@ -135,64 +135,52 @@
      The verifier recovering changes none of this, which is why a relaunch
      (a new capture session) was the only way back.
 
-* Proposed fix
+* Decision
 
-  *Spec first:* decision Q117 in =specs/Remote-LLM-Proxy.md= § Decisions,
-  with the normative text in =LLM-Request-Capture.md= § Remote proxy service
-  (replacing the "Revalidation fails closed" sentence) and Q1's row
-  amended to point to it:
+  Operator decision Q117 (2026-11-10), recorded in
+  =specs/Remote-LLM-Proxy.md= § Decisions, with the normative text in
+  =specs/LLM-Request-Capture.md= § Remote proxy service, "Hub outages"
+  (=#device-token-hub-outages=). It replaces Q1's "outage fails closed". A
+  ten-minute grace period with suspension was proposed here first, and the
+  operator rejected it: revoking a device credential is extremely rare,
+  while hub downtime is common, especially during development.
 
-  #+begin_quote
-  Q117: A verifier that cannot decide is not a rejection. Only a rejection
-  (revoked, expired, unknown) closes capture sessions. When the server
-  cannot be reached, a token's last positive answer is honoured past the
-  cache TTL for =--token-outage-grace= (default 10 min, 0 restores Q1's
-  behaviour, never past the token's own expiry), for admission and for
-  revalidation alike. A token with no positive answer within that bound is
-  refused =503= with a JSON body naming
-  =remote_proxy_token_verifier_unavailable= and =Retry-After=; its sessions
-  stay open (suspended, not closed), and the token's open connections end,
-  so the next =CONNECT= is answered with that named refusal rather than an
-  in-tunnel =502= the relay cannot see. When the server answers again, the
-  same sessions serve without a restart or a relaunch.
-  #+end_quote
+  - When the server does not answer an introspection, the proxy accepts a
+    token on the last answer the server gave that accepted it, for as long
+    as the server stays silent. There is no grace limit and no suspension.
+    An unreachable server never closes a session and never refuses a
+    request.
+  - The positive cache is unchanged (=--token-cache-ttl=, 600 s on the
+    fleet). Past its TTL a token is still asked about again. Only an ask
+    that gets no answer falls back to the last good answer.
+  - Only the server's answer ends a token: revoked, expired or unknown, at
+    admission or at revalidation. That answer means =401=, the token's
+    capture sessions closed, and its last good answer dropped.
+  - Two points the decision leaves implicit, and how the spec settles them:
+    1. An =expires_at= that the last good answer carried is honoured. Once
+       it has passed, an unanswered ask treats the token as expired,
+       because the expiry is the server's own answer.
+    2. The last good answers are bounded by the cache limit (4096), and the
+       answer of a token that an open connection holds is never evicted.
+  - A token the proxy never had a good answer for, asked about while the
+    server is down, is refused =503=
+    =remote_proxy_token_verifier_unavailable=, which names the cause.
+  - Cost, stated in the spec: during a server outage a revoked token keeps
+    working until the server answers again.
+  - Observability: the first stale answer of an outage logs one =warn= line,
+    and recovery logs an =info= line; neither names a token. The status
+    document gains =verifier= (=last_good_tokens=, =stale_acceptances=,
+    =unanswered_since=), and the metrics gain
+    =token_verifier_last_good_tokens= and
+    =token_verifier_stale_acceptances_total=.
+  - Open question: last good answers live in memory only, so a proxy
+    restarted during a server outage refuses every token until the server
+    answers. Whether they should survive a restart is not decided yet.
 
-  Rationale for the security trade: during an outage the proxy cannot learn
-  of a revocation, but the revocation itself is issued through the same
-  stalled server; closing a valid device's sessions protects nothing
-  that refusing new work for an unverifiable token does not. The longest a
-  revoked token keeps working becomes TTL + grace, and only while the server
-  is unreachable; with a reachable server it stays the TTL.
+  The issue stays *open* until a fix is implemented, tested and deployed to
+  the fleet proxy.
 
-  *Code:*
-  - =server_verifier.rs=: keep the last positive answer per digest (within
-    the existing =MAX_CACHE_ENTRIES= bound) with its time; on
-    =VerifierError::Unavailable= answer from it while it is within the grace
-    (a stale acceptance, distinguishable from a fresh one so it can be
-    logged once per outage and counted in =/status= and =/metrics=). A
-    negative answer still drops it at once. Coalesce concurrent
-    introspections of one token into one request (single-flight), so a stall
-    does not multiply into one hub request per connection.
-  - =server.rs=: =revalidate_live_tokens= never calls
-    =close_sessions_of_token= on =Err=; past the grace it ends the token's
-    open connections (a cancellation held in =LiveTokens=) and leaves the
-    sessions in the table. Admission answers the named =503= JSON refusal.
-  - The relay: a =503= =remote_proxy_token_verifier_unavailable= to a
-    =CONNECT= is passed on as today (named cause); no relay change is
-    required for recovery, because the session it presents is still valid.
-
-  *Scenario test* (=crates/llm-api-proxy/tests/=, real =serve-remote=
-  process, an in-process introspection server that stalls past the timeout,
-  then answers =500=, then recovers; =--token-cache-ttl= and
-  =--token-revalidate-interval= of about 1 s): an established session keeps
-  serving through the stall; new requests are served from the stale
-  acceptance or refused with the named cause, never by a silent tunnel
-  close; after recovery the same session serves without a restart; a token
-  the hub answers inactive is refused =401= and its sessions are closed.
-  Falsified by restoring the close on =Err=, and by dropping the stale
-  acceptance.
-
-* Not covered by the proposal
+* Not covered by the decision
 
   - The hub's own stall (the related issue, FSA13).
   - Relays launched before LRC-AREQ5, whose already closed sessions stay

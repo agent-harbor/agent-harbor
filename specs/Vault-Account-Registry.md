@@ -632,8 +632,9 @@ Serves: VAR-AREQ1.
 - **A locked vault** records the retire like a pending removal.
 - **The holder offline.** The entry is retired at once for every device that
   pulls; the holder applies it when it next syncs. Until then a proxy holder
-  still serves the login if devices can still reach it (but see Q75: device
-  tokens fail closed when the server is unreachable). An operator who needs it
+  still serves the login if devices can still reach it (devices whose tokens
+  it accepted before keep working while the server is unreachable, decision
+  Q117 of [Remote-LLM-Proxy.md](Remote-LLM-Proxy.md#decisions)). An operator who needs it
   stopped at once runs `retire` on the holder.
 
 `add` from a device that does not hold the account: `add` of a name the vault
