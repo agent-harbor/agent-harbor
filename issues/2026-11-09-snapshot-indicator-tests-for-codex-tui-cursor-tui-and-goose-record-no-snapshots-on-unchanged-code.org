@@ -58,3 +58,37 @@
   just test-rust-package-focused ah-tui -E \
     'binary(snapshot_indicator_integration) & (test(=snapshot_indicator_codex_tui) | test(=snapshot_indicator_cursor_tui) | test(=snapshot_indicator_goose))'
   #+end_src
+
+* Three causes (2026-11-10, origin/agents 48abf70ad)
+
+  Each test was run on unchanged code, its trace log, AHR and (from this
+  change on) the scenario proxy's request log kept on the failure
+  (=retain_failure_artifact=). Each fails for a cause of its own.
+
+  - *Goose: the recorder does not find the agent.* The recorder counts as
+    the agent's commands only the children of its own child, which is the
+    command supervisor; goose is that child's child, so goose's shell
+    tools are grandchildren and take no snapshot, and goose's own exit
+    takes one. Filed apart; its fix waits on a design decision:
+    issues/2026-11-10-the-recorder-takes-the-launcher-for-the-agent-so-commands-an-ah-launched-agent-runs-trigger-no-snapshots.org.
+  - *Codex TUI: not a defect; the run's environment.* The scripted write
+    runs =python3 -c ...= and Codex answered =zsh:1: command not found:
+    python3= (exit 127), so the proxy rightly reported no tool result and
+    Codex retried the turn until the poll ended. On NixOS, =/etc/zshenv=
+    sources the system environment again when =__NIXOS_SET_ENVIRONMENT_DONE=
+    is unset, and with the harness's isolated =HOME= the PATH it sets has
+    no =python3=. The launcher keeps that marker
+    (=crates/ah-cli/src/agent/start.rs=), but a =systemd-run --user= unit,
+    as the hand-off recommends for long runs, starts without it
+    (=systemctl --user show-environment= lacks it). Run from an
+    interactive shell's environment, =snapshot_indicator_codex_tui= passes.
+    The full ah-tui package run this issue was filed from was very likely
+    such a unit.
+  - *Cursor TUI: the scenario proxy's Cursor mock no longer understands
+    cursor-agent 2026.09.28-64d2043.* The proxy's debug log has
+    =Failed to parse Cursor BidiAppend request: unsupported protobuf wire
+    type 7= on every turn, and every shell tool result decodes as
+    =Failed { reason: "tool_result failure field 2" }=, so no tool result is
+    reported and each RunSSE stream ends with =Cursor tool result did not
+    complete=. The expected events are broadcast. The same happens from an
+    interactive shell. Still open here.

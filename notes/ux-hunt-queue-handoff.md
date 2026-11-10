@@ -206,3 +206,42 @@ git commit ...`). Outside the dev shell the clippy hook fails with
   the plugin host cannot start.
 - Shell waits: the anti-halt wrapper detaches a foreground `until` loop
   that runs too long. Wait on a Monitor instead.
+
+Sixth session (ux-hunt7, 2026-11-10):
+
+| Item                                                                                             | Commits on `agents` |
+| ------------------------------------------------------------------------------------------------ | ------------------- |
+| snapshot-indicator issue: three causes found; the Goose cause filed apart, fix awaits a decision | 04e5bd74f (issues)  |
+| the scenario proxy's request log is kept on a snapshot-indicator failure                         | 0fcb21758           |
+
+- **The queue's state.** The llm-api-proxy stdout-logging issue in the
+  list above was already closed (b50a38729). g37 stays parked: its last
+  step needs the fleet host's tmux settings and attach history, and the
+  host is not named in the issue; the question went to the manager.
+- **Goose (issue 2026-11-10, the recorder does not find the agent's
+  commands)** is a real recorder bug, and its fix needs a human decision
+  first (the issue's "Design decision needed"). A name-based classifier
+  (`AgentProcessTree`) was written, made the cell pass, and was rejected
+  by its reviewer: it misreads the command supervisor as the launcher, and
+  it misses the stdin-prompt wrapper, `.ah-wrapped` and the capture
+  wrapper under the supervisor. The fix should reuse the anti-halting
+  monitor's specified agent-side rule (`AH_AGENT_LAUNCHED_BY`).
+- **Cursor TUI** is still open in the 2026-11-09 issue: the scenario
+  proxy's Cursor mock cannot parse cursor-agent 2026.09.28's BidiAppend
+  (`unsupported protobuf wire type 7`) and decodes every shell result as
+  `Failed { reason: "tool_result failure field 2" }`. This is the next
+  item that needs no decision.
+- **Codex TUI is not a defect:** it fails only without
+  `__NIXOS_SET_ENVIRONMENT_DONE` in the environment.
+- **Run tests in a systemd unit with
+  `--setenv=__NIXOS_SET_ENVIRONMENT_DONE=1`.** A `systemd-run --user` unit
+  lacks that variable, so NixOS's `/etc/zshenv` resets an agent shell's
+  PATH under the harness's isolated HOME. That fails any test whose agent
+  runs a dev-shell tool (`python3`). Background Bash runs were interrupted
+  with exit 130 mid-build, so units remain the way to run.
+- **Cells that spawn `ah` need `just test-rust-package <crate> -E ...`.**
+  `just test-rust-package-focused` does not rebuild the helper binaries, so
+  such a cell runs a stale `ah`, whatever the tree says.
+- **Getting the proxy's own log for one run:** add
+  `--log-file <path> --log-level debug` to the harness's proxy spawn, in a
+  script that restores the file. The proxy's stderr is discarded.
