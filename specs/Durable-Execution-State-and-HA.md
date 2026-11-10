@@ -403,8 +403,9 @@ provisioned-but-stopped host, so the lease carries a `lease_kind`:
   `maxSessionLifetime`), 24 hours by default and capped at 366 days.
   `/vm-sessions/launch` fixes the
   deadline once; the cloud launcher records it on the lease, the VM's
-  bootstrap token carries it, and the session-scoped SVID's `not_after` is the
-  earlier of its one-hour lifetime and that deadline; no renewal reaches past
+  bootstrap token carries it, and the session-scoped SVID's `not_after` is
+  that deadline, or the configured SVID lifetime when that is earlier
+  ([Identity-Lifetimes.md](Identity-Lifetimes.md)); no renewal reaches past
   it. A `session_instance` lease recorded without one (a producer that names
   none, such as a sandbox job or a switch-OS target, or a lease from before
   the column) is held to its `created_at` plus the maximum lifetime. Past the
