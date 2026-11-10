@@ -4,8 +4,8 @@
 > [NI-AREQ1 and NI-AREQ2](WebUI-PRD.md#needs-input-authoritative-requirements)
 > and the safe checkpoint of
 > [LU-AREQ8](Live-Upgrades.md#lu-areq8-a-safe-checkpoint-is-the-end-of-a-turn).
-> Open decisions: [NI-OD1 to NI-OD6](#open-decisions) (NI-OD5 decided by the
-> operator, 2026-11-10). Plan:
+> Open decisions: [NI-OD1 to NI-OD6](#open-decisions) (NI-OD5 and NI-OD6 decided by
+> the operator, 2026-11-10). Plan:
 > [`milestones/2026-11-05-Needs-Input-Classifier.milestones.org`](../milestones/2026-11-05-Needs-Input-Classifier.milestones.org).
 
 ## Overview
@@ -114,8 +114,10 @@ and, for a session whose recorder publishes no state, by user input or a
 tool call (§ Where the state is computed and how it travels). It is
 **dismissed** by a status that ends the session for good: `cancelled`, or
 `reclaimed` (the session's resources are released, so no answer can be
-delivered). No other dismissal exists yet; an explicit one from the inbox
-would be a new release event of the same fold.
+delivered). No other dismissal exists, by operator decision NI-OD6: the inbox has
+no dismiss action and no age limit, and a session that nobody will resume
+leaves it when the operator deletes it
+([§ Abandoning a session is deleting it](#abandoning-a-session-is-deleting-it)).
 
 A wait of kind (b), a turn end, outlives a deliberate stop and a lost
 execution (`stopped`, `interrupted`) but not the end of the session's work:
@@ -134,7 +136,7 @@ recorder that publishes no state, user input after a question releases it in
 the detail and the inbox but not in the list; and a multi-tenant server's
 session list carries none of these fields (§ Where the state is computed and
 how it travels). A question on a session that will not be resumed stays an inbox
-item until it is cancelled
+item until the session is deleted
 ([NI-OD6](#ni-od6-dismissing-a-question-whose-session-will-not-be-resumed)).
 
 ### A stop or a lost execution does not end a session
@@ -268,6 +270,46 @@ starts a new execution). When that execution published nothing before its
 `state_source` is `turn-end-hook`, `state_since` the park's time, and no
 `state_counts` are given. `legacy-park` stays the source of a recorder
 that publishes no state at all.
+
+### Abandoning a session is deleting it
+
+> **Operator decision, 2026-11-10 (NI-OD6).** The inbox has no dismiss
+> action and no age limit. A user who wants to abandon a session deletes
+> the whole session; that is the only way. A sub-session within a task is
+> deleted with a reason, and the reason is delivered to the agent that
+> launched it.
+
+- **The only release without an answer.** No inbox action, timer or
+  configuration ends a wait. A wait (a question or a turn end) ends when
+  it is answered, when the session's work ends with a final status that
+  ends that kind of wait (§ A question outlives its agent, § A stop or a
+  lost execution does not end a session), or when the session is deleted.
+- **Deletion.** `DELETE /api/v1/sessions/{id}`, which `ah session cancel`
+  and the WebUI's cancel action send, cancels the session (its agent is
+  stopped and its workspace released) and removes it. It takes an optional
+  `reason` (`{ "reason": "..." }`; `ah session cancel --reason <TEXT>`).
+  Once it answers, the session is in no channel: not in the session list
+  or detail, not in `ah session list` / `show`, and not an inbox item,
+  whatever its status was before (a session `stopped`, `interrupted` or
+  exited on a question included, which the cancellation's own `cancelled`
+  status does not reach because the session was already in a final
+  status). A session the server holds only as a recording (a recorded or
+  uploaded direct session with no store row) is deleted the same way, and
+  the recording it leaves on disk does not bring it back to any listing.
+- **A sub-session's reason reaches its parent.** When the deleted session
+  is a sub-session (its row records a parent in `parent_session_ids`), the
+  server publishes the sub-session's `session.finished` to the parent
+  session (the first of `parent_session_ids`, the session a blocker
+  message names; [Sub-Session-Reporting.md](Sub-Session-Reporting.md#what-the-parent-is-told)),
+  with outcome `cancelled`, "deleted by the operator" and the reason,
+  quoted and labelled as operator-authored text, bounded like a failure
+  cause (one line of at most 300 characters, control characters removed).
+  Its `correlation_id` is the sub-session's, so it replaces a
+  `session.finished` the parent was already told for it (a stopped
+  sub-session's `cancelled`). A deletion with no reason still tells the
+  parent, without one. The parent agent receives it as every
+  `session.finished`, through the notification channel
+  ([Agent-Notification-Channel.md](Agent-Notification-Channel.md)).
 
 ### Why "idle" is separate
 
@@ -708,10 +750,9 @@ inbox kept the item.
 
 ### NI-OD6: Dismissing a question whose session will not be resumed
 
-A question outlives `completed`, `failed` and `finished`, and only
-`cancelled` or `reclaimed` dismiss it. No dismissal action exists yet, and
-a session already in a final status cannot always be cancelled, so the
-question of a session nobody will resume stays an inbox item, including
-those of sessions that ended before the decision. **Proposed:** an explicit
-dismissal from the inbox (a new release event of the same fold), or a bound
-on the age of such an item; for the operator to choose.
+**Decided by the operator, 2026-11-10:** no dismiss action and no age
+limit in the inbox. Abandoning a session is deleting it, and a deleted
+sub-session's reason is delivered to the agent that launched it
+([§ Abandoning a session is deleting it](#abandoning-a-session-is-deleting-it)).
+Proposed before the decision: an explicit dismissal from the inbox, or a
+bound on the age of such an item.

@@ -114,7 +114,10 @@ The shared `session-capabilities` fragment (included by every role) gains the
 parent side: read a launched session's result with `ah session report <id>`
 when its `session.finished` arrives; its `outcome:` line and verification are
 claims — check the commits and re-run what matters before relying on them;
-a launched session that raises a blocker is waiting for you.
+a launched session that raises a blocker is waiting for you. A launched
+session the operator deleted arrives as its `session.finished` with outcome
+`cancelled` and the operator's reason, quoted as operator-authored text
+([Session-Activity-States.md § Abandoning a session is deleting it](Session-Activity-States.md#abandoning-a-session-is-deleting-it)).
 
 ## How the result reaches the parent
 

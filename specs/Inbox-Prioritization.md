@@ -499,7 +499,11 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
   park and release. An agent's exit is not final for an unanswered question: a
   session that stopped, exited or went dormant on one stays in the inbox, as
   [Agent-Question-Automation.md](Agent-Question-Automation.md#human-fallback-inline-card--inbox-on-stop)
-  requires, until it is answered or dismissed (`cancelled`, `reclaimed`)
+  requires, until it is answered, dismissed (`cancelled`, `reclaimed`) or
+  the session is deleted. The inbox has no dismiss action and no age limit:
+  abandoning a session is deleting it (operator decision NI-OD6,
+  2026-11-10;
+  [Session-Activity-States.md § Abandoning a session is deleting it](Session-Activity-States.md#abandoning-a-session-is-deleting-it))
   ([Session-Activity-States.md § A question outlives its agent](Session-Activity-States.md#a-question-outlives-its-agent)).
   An ended turn leaves the inbox on any final status but `stopped` and
   `interrupted`, not on the agent's published `ended`: neither a deliberate
