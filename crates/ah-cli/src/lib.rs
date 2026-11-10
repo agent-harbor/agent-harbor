@@ -173,6 +173,7 @@ pub mod tui;
 #[cfg(test)]
 pub(crate) mod unit_test_log;
 pub mod upgrade_cmd;
+pub(crate) mod upgrade_eager;
 pub mod use_cmd;
 pub mod viewer_respawn;
 pub mod viewer_upgrade;
