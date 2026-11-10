@@ -1053,7 +1053,7 @@ probe:
 | `tested_versions`  | the version range the declaration was verified on, by which test                                   |
 
 _Amendment (LU-M6 slice 2b part 2, proposed by the LU-M6 session; awaiting
-approval by a named person):_ `quit` is the line the runner types at the
+approval):_ `quit` is the line the runner types at the
 agent's idle prompt, submitted with Enter, as a single write to the agent's
 terminal (Claude Code: `/exit`). An agent whose declaration has no `quit`
 cannot be stopped for an upgrade, so its preparation aborts with reason
@@ -1395,7 +1395,7 @@ from, to }`. From this frame on, viewers draw the placeholder
    When a rollback fails and the session ends `interrupted`, the viewer exits
    with status 75 (`EX_TEMPFAIL`) and prints the native resume command.
    _Amendment (LU-M6 slice 2b part 2, proposed by the LU-M6 session; awaiting
-   approval by a named person):_
+   approval):_
    - **Order.** At the fence the runner derives the resume argv (step 4) and
      writes the hand-off file, and only then types the quit, so a runner that
      dies during the stop leaves the daemon what its recovery reads (§ Failure
@@ -1442,7 +1442,7 @@ from, to }`. From this frame on, viewers draw the placeholder
    text had the runner remove the identity flag from its own argv, which does
    not hold for the inner-launch shape._
    _Amendment (LU-M6 slice 2b part 2, proposed by the LU-M6 session; awaiting
-   approval by a named person):_
+   approval):_
    - **Where the program comes from.** The new runner, and the program of the
      resume command, are the `target_runner` of `PrepareUpgrade` (the current
      build); a request that names none uses the old runner's own executable.
@@ -1478,7 +1478,7 @@ from, to }`. From this frame on, viewers draw the placeholder
    waits for `RunnerReplaced` (then exits) or the resume deadline (then rolls
    back, § Failure and rollback).
    _Amendment (LU-M6 slice 2b part 2, proposed by the LU-M6 session; awaiting
-   approval by a named person):_
+   approval):_
    - **The final manifest** says `state: "final"` and `last_emitted_frame_seq`
      (the highest sequence the runner's uplink to the daemon assigned: the
      `SessionEventSeq` counter of its daemon client; a runner that delivers
@@ -1516,7 +1516,7 @@ from, to }`. From this frame on, viewers draw the placeholder
    Viewers drop the placeholder, take the screen snapshot and flush the
    keystrokes they buffered.
    _Amendment (LU-M6 slice 2b part 2, proposed by the LU-M6 session; awaiting
-   approval by a named person):_
+   approval):_
    - **Confirmed** is read from the activity record, with the checkpoint's
      predicate: the idle prompt is on the screen, no tool call or sub-agent
      runs, no menu, dialog or question is open, and that has held for the quiet
