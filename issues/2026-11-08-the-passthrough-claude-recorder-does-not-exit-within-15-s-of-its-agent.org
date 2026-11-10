@@ -49,3 +49,48 @@
     the NI-M3 scenario test does) and time each shutdown wait.
   - Decide the recorder's bound on exit after its agent and make the test
     and the recorder agree on it.
+
+* Diagnosis (2026-11-10)
+
+  Run with the recorder's log (=AH_LOG_FILE=, =RUST_LOG= at debug for
+  =ah_tui::passthrough_control_bridge=, =ah_tui::recorder_control_link= and
+  =ah_recorder::passthrough_recorder=) on agents 0e6160fd7 plus the NI-M3 fold
+  change (e418a6c21), on nixos-ci-bare-002 (load average about 15):
+
+  - the agent exits at 10.2 s (=Process exited code=Some(0)=);
+  - the recorder keeps its session socket for the 5 s follower grace period
+    (=session_socket_grace_period_ms=, set because the test passes
+    =--session-socket=), and =run()= returns at 15.4 s (=Session socket
+    closed=, =Passthrough recorder completed=);
+  - nothing else is logged until the test kills the recorder at about
+    25.3 s. The headless control bridge
+    (=crates/ah-tui/src/passthrough_control_bridge.rs=), which connected to
+    the session socket as a follower at the start, never logs =session
+    socket closed; reconnecting= nor =headless recording ended=: its
+    connection never reaches EOF, so the passthrough path in record.rs
+    spends the whole 10 s it allows the bridge (=control_bridge_task=)
+    before it goes on.
+
+  Cause: without =require_confirmed_retirement=, =SessionSocket::shutdown=
+  (=crates/ah-recorder/src/passthrough_recorder.rs=) aborts only the accept
+  loop. The followers' tasks, kept in the socket's =JoinSet=, keep their
+  connections open until the recorder value is dropped, which happens only
+  after the bridge wait. =shutdown_and_wait=, the confirmed-retirement
+  path, already aborts and joins them. The bridge's assumption that it
+  "ends with the session socket" holds only on that path.
+
+  The test's task manager refusing the bridge's control registration (=the
+  task manager refused this recorder's control registration=) is not the
+  cause: the bridge waits on its session-socket connection, not on the link.
+
+  So the recorder needs 5 s (grace) + 10 s (bridge bound) + its later
+  bounded waits after its agent exits, and the test's 15 s cannot hold.
+
+* Fix direction
+
+  Close the followers' connections when the session socket is shut down on
+  both paths (abort and join the follower =JoinSet=, as =shutdown_and_wait=
+  does), with a recorder test, written first, that a follower connected at
+  shutdown reads EOF once =run()= returns; the existing ah-cli test is then
+  the end-to-end check. Not implemented on 2026-11-10 (that session reached
+  its context budget); see the NI-M3 hand-off.

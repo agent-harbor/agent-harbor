@@ -45,18 +45,20 @@ impl SessionState {
     }
 }
 
-/// The session's state, by the precedence of § States: ended, then a
-/// question (whatever runs), then a running turn, then no turn yet, then a
-/// turn end with or without self-resuming work.
+/// The session's state, by the precedence of § States: a question (whatever
+/// runs, and after the agent exited), then ended, then a running turn, then
+/// no turn yet, then a turn end with or without self-resuming work.
 pub fn session_state(tracker: &ActivityTracker) -> SessionState {
     let record = tracker.record();
-    if tracker.exited() {
-        return SessionState::Ended;
-    }
     // A question, a permission prompt, a menu or a dialog waits on the
-    // operator even while sub-agents run (NI-AREQ1, NI-OD4).
+    // operator even while sub-agents run (NI-AREQ1, NI-OD4), and outlives
+    // the agent's exit until it is answered or dismissed (operator decision,
+    // 2026-11-10; § A question outlives its agent).
     if question_open(record) {
         return SessionState::WaitingOnOperator;
+    }
+    if tracker.exited() {
+        return SessionState::Ended;
     }
     match record.turn {
         Turn::Running => SessionState::Working,

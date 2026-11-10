@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: NI-M2 follow-up: attribute the 75 late continuations and the 42 unattributed task notifications of § Evidence. Then NI-M3: the recorder tails the main and sub-agent transcripts into ClaudeTaskLedger, emits the park only for waiting_on_operator and session.activity.state on every change; the REST server and inbox read it; the stand-in claude plays the scenarios end to end.
-  :last_updated: 2026-11-05
-  :current_milestone: NI-M2
+  :next_steps: NI-M3: close the passthrough recorder's follower connections on shutdown (issue 2026-11-08 § Diagnosis), then close NI-M3; operator decisions NI-OD5 and NI-OD6 pending. NI-M2 follow-up: attribute the 75 late continuations and the 42 unattributed task notifications of § Evidence. Then NI-M3: the recorder tails the main and sub-agent transcripts into ClaudeTaskLedger, emits the park only for waiting_on_operator and session.activity.state on every change; the REST server and inbox read it; the stand-in claude plays the scenarios end to end.
+  :last_updated: 2026-11-10
+  :current_milestone: NI-M3
   :executive_summary: Planned: "needs input" becomes the operator-waiting state only; a session whose sub-agents, background commands or monitors still run is waiting on background work and stays out of the inbox, proven step by step by scenario files.
   :END:
 
@@ -121,8 +121,17 @@
 *** Deliverables
     - [X] The Claude Code session watcher's records reach the ledger. Read again on 2026-11-07, the watcher already forwards every record with its raw line, the ones it does not convert (=queue-operation=, the =system= notices) as =Unknown= events, and the sub-agent transcripts beside the main one; the plan's premise that its parser drops them was wrong. The recorder reads the first part of each record and skips the copy of a record Claude Code wrote again (=ClaudeCodeSessionWatcher::is_record_written_again=), so each record reaches the ledger once.
     - [X] Both recorders (passthrough and native TUI) run the state feed for Claude Code with its watcher: =ClaudeTaskLedger= and the tracker fed every transcript line and the clock once a second, =SessionAwaitingInput= only once waiting_on_operator has held for 5 s, =SessionResumed= when a parked session leaves it, =session.activity.state= on every change (=StatePublisher=, crates/ah-agent-activity/src/state.rs; =SessionStateFeed=, crates/ah-tui/src/record.rs). The ledger alone keeps =sub_agents= then; the LU-M5 hooks are not applied.
-    - [-] =state=, =state_source=, =state_since=, =state_counts= and =state_unobservable= (requested by the fleet managers, 2026-11-05, to replace pane scraping). Done: the REST server's session list and detail responses, and so =ah session list --json= / =ah session show --json=, which print them; the inbox fold releases a wait on a non-operator state. Open: the hub's responses (with hub-session-identity).
+    - [X] =state=, =state_source=, =state_since=, =state_counts= and =state_unobservable= (requested by the fleet managers, 2026-11-05, to replace pane scraping): the REST server's session list and detail responses, and so =ah session list --json= / =ah session show --json=, which print them; the inbox fold releases a wait on a non-operator state. On a hub (a single-user server that direct sessions register with and upload their recordings to) the list and detail carry them too, projected from the uploaded recording (2026-11-10, =test_ni_m3_a_session_stopped_on_a_question_waits_in_every_channel=). Not in NI-M3: a multi-tenant server's session list replays no recordings and carries none of them, and a registration carrying its session's last =state= stays with hub-session-identity.
+    - [X] A session stopped on an open question waits in every channel (operator decision, 2026-11-10; Session-Activity-States.md § A question outlives its agent): the recorder publishes =waiting_on_operator=, not =ended=, when the agent exits on a question; the session view projects =awaiting_input= and =state= from the inbox's =WaitFold=, so the session list, the detail (on a hub too) and the inbox agree; a question ends only on an answer or a dismissal (=cancelled=, =reclaimed=). Open decisions for the operator: NI-OD5 (a turn end whose session is =stopped=: ended in the view, kept by the inbox, unchanged) and NI-OD6 (no action dismisses the question of a session nobody will resume).
     - [X] The stand-in =claude= that plays a scenario's steps under the real launcher, recorder, daemon and REST server. All 19 scenarios pass under the native TUI recorder and 17 under the passthrough recorder (the two that draw a question are skipped there: that backend reads no screen); see § Hand-off (2026-11-08).
+
+*** Hand-off (2026-11-10)
+    State: on =agents=: 0e6160fd7 (spec, "an open question outlives its agent", operator decision 2026-11-10: Session-Activity-States.md § States, § A question outlives its agent, NI-OD5, NI-OD6; Inbox-Prioritization.md and Agent-Question-Automation.md cross-reference it), e418a6c21 (a session stopped on a question waits in every channel: recorder precedence, the inbox's =WaitFold= release rule, the session view projecting from the same fold), 15ca5abc1 (the NI-M1 count: 13 misreported scenarios since =subagent_tool_use_during_a_question=, failing on agents since 2026-11-08). Two adversarial review passes; the first found that ending turn-end waits on =stopped= widened the inbox's scope, so turn ends keep each channel's previous rule (NI-OD5).
+    Evidence: ah-agent-activity package 206/206; ah-rest-server package 3337/3347, the failures in ACP models, the manager SDK token, devcontainer live launch, gateway scripts, matrix, a btrfs resume and git credential sweeps (code not touched) plus the NI-M1 count (fixed in 15ca5abc1); focused NI-M3/NI-M1/inbox run 31/31 after the review fixes; ah-cli =session_state_scenarios_e2e= (both recorders) and the native stop-hook test pass.
+    Needs the operator: NI-OD5 (a turn end whose session is =stopped=: the view reads ended, the inbox keeps it) and NI-OD6 (no action dismisses the question of a session nobody will resume; once deployed, past sessions that exited on a question become inbox items again).
+    Open, diagnosed, not fixed: the passthrough stop-hook test's slow exit (=issues/2026-11-08-the-passthrough-claude-recorder-does-not-exit-within-15-s-of-its-agent.org= § Diagnosis): =SessionSocket::shutdown= without confirmed retirement leaves the followers' connections open, so the headless control bridge waits out its 10 s bound after the 5 s grace. Next: close the followers on both shutdown paths, test first in ah-recorder, then the ah-cli test. That issue is the stop-hook issue of the earlier hand-off; there is no other.
+    Known residuals (Session-Activity-States.md § A question outlives its agent): the session list replays only session-info events, so for a recorder that publishes no state, input after a question releases it in the detail and the inbox but not in the list; a multi-tenant server's list carries no state fields; the inbox reads the store status and the view the reconciled one (for a question they differ only when exactly one is cancelled or reclaimed).
+    NI-M3 stays in_progress until the passthrough recorder exits in time.
 
 *** Hand-off (2026-11-08)
     State: three commits on =needs-input-classifier=, rebased on =origin/agents=, not pushed. An adversarial review of the earlier WIP found no blocker; its findings are fixed here.
@@ -159,6 +168,16 @@
     - test_name: test_ni_m3_old_recorder_park_still_lists
       description: A park with no session.activity.state (a recorder that predates NI-M3) is still an inbox item.
       status: passing (2026-11-08)
+
+    - test_name: test_ni_m3_a_session_stopped_on_a_question_waits_in_every_channel
+      description: On a hub (SQLite store, registered direct sessions, uploaded recordings), a session that stopped or exited on an open question is waiting in the session list, the session detail and the inbox; its turn-end twin is waiting in none; an answer or a cancellation ends the question's wait in all three.
+      status: passing (2026-11-10; failed before the fix: the list and the detail read ended for a session stopped or exited on a question, and the inbox dropped the one that exited)
+    - test_name: test_ni_m3_an_open_question_outlives_the_agent_and_a_turn_end_does_not
+      description: The inbox fold keeps a question, permission or login wait through a published ended and the stopped, completed, failed and finished statuses, and releases it on a resume, cancelled or reclaimed; a turn end is released by ended and every final status but stopped (NI-OD5).
+      status: passing (2026-11-10; failed before the fix)
+    - test_name: test_ni_m3_an_open_question_outlives_the_agents_exit
+      description: The recorder's state stays waiting_on_operator when the agent exits with a question or permission prompt open.
+      status: passing (2026-11-10; failed before the fix with ended)
 
 ** NI-M4: The safe checkpoint reads the same state
    :PROPERTIES:
