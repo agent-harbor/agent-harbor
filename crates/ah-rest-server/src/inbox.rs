@@ -210,6 +210,10 @@ pub struct WaitFold {
     state_published: bool,
     /// The last `session.activity.state` the recorder published.
     published: Option<PublishedState>,
+    /// The last one it published that was not `ended`: what a wait that
+    /// holds through a published `ended` shows (NI-OD5), so the source,
+    /// start and counts beside `waiting_on_operator` are the wait's own.
+    published_before_end: Option<PublishedState>,
     /// The state of a session whose recorder publishes none, read from its
     /// parks and releases (`legacy-park`), with when it was entered.
     legacy: Option<(ah_agent_activity::SessionState, u64)>,
@@ -266,7 +270,16 @@ impl WaitFold {
         if waiting.is_none() {
             activity.awaiting_input_source = None;
         }
-        let published = self.published.as_ref();
+        // A wait that holds through a published `ended` (one execution's
+        // exit, which releases no wait) is shown from the publication before
+        // it, so `state_source` and `state_counts` agree with the
+        // `waiting_on_operator` shown.
+        let published = match self.published.as_ref() {
+            Some(published) if waiting.is_some() && published.state == SessionState::Ended => {
+                self.published_before_end.as_ref()
+            }
+            published => published,
+        };
         if let Some(published) = published {
             activity.state_counts = Some(published.counts.clone());
             activity.state_unobservable = Some(published.unobservable.clone());
@@ -387,6 +400,9 @@ impl WaitFold {
                     // docs).
                     if !published.state.needs_input() && published.state != SessionState::Ended {
                         self.waiting = None;
+                    }
+                    if published.state != SessionState::Ended {
+                        self.published_before_end = Some(published.clone());
                     }
                     self.published = Some(published);
                 }

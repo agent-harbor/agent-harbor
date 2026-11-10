@@ -8876,7 +8876,8 @@ mod tests {
     /// (`crate::agent::launch_wait::RerunOutcome`): the relaunched command's
     /// code or signal is the wait status the launch ends by, and only a stop
     /// this launch was sent (and terminated the scope with) is a stop — the
-    /// relaunched copy dying by a signal of its own is `failed`.
+    /// relaunched copy dying by a signal of its own lost its execution and is
+    /// `interrupted` (NI-OD5), as the recorder reads the same death.
     ///
     /// @tag inbox-prioritization
     /// @tag unit
@@ -8907,7 +8908,7 @@ mod tests {
                 Some(libc::SIGKILL),
                 None,
                 None,
-                AdoptedRunEnd::Failed,
+                AdoptedRunEnd::Interrupted,
             ),
             (
                 RelaunchEnded::Stopped(libc::SIGTERM),

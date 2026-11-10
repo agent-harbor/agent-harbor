@@ -1055,6 +1055,37 @@ fn terminal_status_for_exit(
     }
 }
 
+/// The terminal session status a recorder emitted for its agent, shared with
+/// the in-process launch that settles the session after the recorder returns
+/// ([`RecordArgs::terminal_status`]).
+///
+/// The settlement cannot read it back from the session row: the daemon
+/// applies the recorder's status event asynchronously, and a row that reads
+/// `interrupted` may equally carry a daemon's own startup mark from before
+/// this execution, which the launch's outcome must still replace.
+#[derive(Debug, Clone, Default)]
+pub struct RecorderTerminalStatus(
+    Arc<std::sync::Mutex<Option<ah_rest_api_contract::types::SessionStatus>>>,
+);
+
+impl RecorderTerminalStatus {
+    /// Record `status` as the one the recorder emitted. A later recording in
+    /// the same launch replaces an earlier one: the last agent's end is the
+    /// session's.
+    pub fn record(&self, status: ah_rest_api_contract::types::SessionStatus) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = Some(status);
+        }
+    }
+
+    /// The status the recorder emitted, or `None` when it emitted none (it
+    /// failed before its agent exited, or was never run).
+    #[must_use]
+    pub fn get(&self) -> Option<ah_rest_api_contract::types::SessionStatus> {
+        self.0.lock().ok().and_then(|slot| slot.clone())
+    }
+}
+
 /// The timestamp the recorder stamps on every event it sends the daemon:
 /// Unix **milliseconds**, the unit the daemon's own events use.
 ///
@@ -1993,6 +2024,7 @@ mod session_metadata_tests {
             no_monitoring: false,
             task_manager_socket: None,
             daemon_unreachable_after: None,
+            terminal_status: None,
             passthrough: false,
             cmd: None,
             session_socket: None,
@@ -7176,6 +7208,17 @@ pub struct RecordArgs {
     #[arg(skip)]
     pub daemon_unreachable_after: Option<std::time::Duration>,
 
+    /// Where the recorder leaves the terminal status it emitted for its
+    /// agent — set by an in-process caller, never a flag.
+    ///
+    /// A launch that settles the session row after this recorder returns
+    /// reads it, so the row keeps the recorder's `stopped` / `interrupted`
+    /// instead of writing the launch's own `completed` / `failed` over it
+    /// (`specs/Session-Activity-States.md` § A stop or a lost execution does
+    /// not end a session, NI-OD5).
+    #[arg(skip)]
+    pub terminal_status: Option<RecorderTerminalStatus>,
+
     /// Enable passthrough mode (shim-launched); exposes session socket for followers
     #[arg(long, default_value_t = false)]
     pub passthrough: bool,
@@ -10694,6 +10737,7 @@ async fn forward_passthrough_session_event(
 }
 
 pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
+    let terminal_status_sink = args.terminal_status.clone();
     crate::runner_adopt::apply(&mut args)?;
     // Where the manifest and the agent file go, before anything is written
     // or spawned; removed again when this runner exits.
@@ -11707,16 +11751,20 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     let exit_state = apply_to_state_feed(state_feed.as_deref(), &activity, |_, _| {
         vec![ah_agent_activity::Signal::AgentExited]
     });
+    let terminal_status = terminal_status_for_exit(
+        result.exit_status.code,
+        result.exit_status.signaled,
+        passthrough_stopped_because.get().copied(),
+    );
+    if let Some(sink) = &terminal_status_sink {
+        sink.record(terminal_status.clone());
+    }
     if let Some(forwarder) = &event_forwarder {
         for event in exit_state {
             forwarder.send(event, "exit activity state").await;
         }
         let event = SessionEvent::status(
-            terminal_status_for_exit(
-                result.exit_status.code,
-                result.exit_status.signaled,
-                passthrough_stopped_because.get().copied(),
-            ),
+            terminal_status,
             chrono::Utc::now().timestamp_millis() as u64,
         );
         forwarder.send(event, "terminal status event").await;
@@ -12270,6 +12318,7 @@ mod recv_until_closed_tests {
 
 /// Execute the record command
 pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> {
+    let terminal_status_sink = args.terminal_status.clone();
     // A runner taking a session over settles its arguments from the hand-off
     // file before anything is written or spawned.
     crate::runner_adopt::apply(&mut args)?;
@@ -15658,10 +15707,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
                         }
 
+                        let terminal_status = terminal_status_for_exit(code, signaled, recorder_stop);
+                        if let Some(sink) = &terminal_status_sink {
+                            sink.record(terminal_status.clone());
+                        }
                         // Send exit status event if SSE streaming is enabled
                         if daemon_client.daemon.is_some() {
                             let status_event = SessionEvent::status(
-                                terminal_status_for_exit(code, signaled, recorder_stop),
+                                terminal_status,
                                 recorder_event_timestamp(),
                             );
                             if let Err(e) = send_sse_event(&mut daemon_client, status_event).await {

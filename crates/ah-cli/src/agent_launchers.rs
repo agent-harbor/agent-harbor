@@ -3530,6 +3530,7 @@ impl AgentLaunch {
             task_manager_socket: recording_task_manager_socket(monitoring_enabled),
             // Set below, from the foreground registration's daemon start.
             daemon_unreachable_after: None,
+            terminal_status: None,
             passthrough: false,
             cmd: None,
             // The runner serves its viewers a follower socket whose snapshot
@@ -3752,6 +3753,15 @@ impl AgentLaunch {
         } else {
             None
         };
+        // The recorder leaves the terminal status it emits where the
+        // settlement reads it — this launch's own, or the detached child's
+        // that `run_detachable` is settling — so a `stopped` / `interrupted`
+        // it wrote for this execution is kept rather than overwritten by the
+        // launch's outcome (NI-OD5).
+        record_args.terminal_status = settlement
+            .as_ref()
+            .map(crate::detach::LaunchSettlement::recorder_status)
+            .or_else(crate::detach::enclosing_recorder_status);
 
         let result = if recording_backend == RecordingBackend::PassthroughApi {
             await_direct_launcher_owned_recorded_child(

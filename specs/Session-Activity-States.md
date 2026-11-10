@@ -150,10 +150,10 @@ item until it is cancelled
 The session status (`sessions.status`, `SessionStatus`) tells two causes
 apart that it used to write as one `stopped`:
 
-| Status        | Written when                                                                                                                                                                                                                                                                                                                                                                                                                              | Writer                                                                                                                                                                                                                  |
-| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `stopped`     | someone decided the session stops: `ah session stop` and `POST /api/v1/sessions/{id}/stop`, a task's stop applied to its sessions, a stop that withdraws a launch before its agent starts, a launch process that receives a stop signal (`SIGTERM`, `SIGINT`, `SIGQUIT`), and the recorder when the agent exits because the recorder itself stopped it on request                                                                         | the store's stop (`TaskExecutor::stop_task`, `stop_session`, the task lifecycle fan-out, the launch fence), the launch's settlement (`RunSessions::stop_run`), the recorder                                             |
-| `interrupted` | the execution was lost and nobody decided it: a daemon that starts and finds rows a previous daemon, a crashed process or a rebooted host left `running`; a recorder that disconnected without a final status; a recorder no one restarted within the adoption grace period; an agent process killed by a signal the recorder did not send (the OOM killer's `SIGKILL`, a `SIGSEGV`); a launch process that loses its terminal (`SIGHUP`) | the daemon's startup reconciliation (`mark_running_sessions_interrupted`, `mark_stale_recording_interrupted`), the daemon's recorder-disconnect marker, the recorder (its exit-status mapping), the launch's settlement |
+| Status        | Written when                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Writer                                                                                                                                                                                                                  |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stopped`     | someone decided the session stops: `ah session stop` and `POST /api/v1/sessions/{id}/stop`, a task's stop applied to its sessions, a stop that withdraws a launch before its agent starts, a launch process that receives a stop signal (`SIGTERM`, `SIGINT`, `SIGQUIT`), and the recorder when the agent exits because the recorder itself stopped it on request                                                                                                                                 | the store's stop (`TaskExecutor::stop_task`, `stop_session`, the task lifecycle fan-out, the launch fence), the launch's settlement (`RunSessions::stop_run`), the recorder                                             |
+| `interrupted` | the execution was lost and nobody decided it: a daemon that starts and finds rows a previous daemon, a crashed process or a rebooted host left `running`; a recorder that disconnected without a final status; a recorder no one restarted within the adoption grace period; an agent process killed by a signal the recorder did not send (the OOM killer's `SIGKILL`, a `SIGSEGV`), and likewise an agent a launch runs without a recorder; a launch process that loses its terminal (`SIGHUP`) | the daemon's startup reconciliation (`mark_running_sessions_interrupted`, `mark_stale_recording_interrupted`), the daemon's recorder-disconnect marker, the recorder (its exit-status mapping), the launch's settlement |
 
 The recorder tells the two apart by who ended its agent. The agent exits
 because the recorder stopped it on request when the task manager asked it to
@@ -162,7 +162,32 @@ recorder: also `SIGINT`): `stopped`. It is `interrupted` when the recorder
 ended it because the recorder lost its terminal (`SIGHUP`) or the process
 that launched it, and when the agent died by a signal the recorder did not
 send. An agent that exits on its own remains `completed` or `failed` by its
-exit code.
+exit code. A launch that runs its agent without a recorder reads its agent's
+end by the same rule: a death by a signal the launch did not send is
+`interrupted`, not `failed`.
+
+**A later settlement keeps a dormant status.** One execution's row is
+settled by more than one writer, in turn, and the later one must not write
+an outcome over the recorder's `stopped` or `interrupted`, because that
+outcome would end the session and release its turn end's wait:
+
+- A launch that runs its recorder in process settles the row after the
+  recorder returns. It reads the status the recorder emitted for this
+  execution (the recorder hands it back, `RecordArgs::terminal_status`),
+  not the row, and keeps a `stopped` or `interrupted` there; only an
+  operator's `stopped` / `cancelled` on the row is kept from the row
+  itself. An `interrupted` the row holds without this execution's recorder
+  having emitted it (a daemon's startup mark, possibly from before this
+  execution) is not kept: the launch's outcome replaces it.
+- A daemon that starts and finds a row left `running` whose recording's
+  latest status is the recorder's `stopped` or `interrupted` settles the
+  row with that status, at that event's time, before it marks the
+  remaining `running` rows `interrupted`, so a deliberate stop is not
+  relabelled.
+- The recorder-disconnect marker appends no `interrupted` for a session
+  whose row holds an operator's `stopped` or `cancelled`: a status event
+  later than a terminal row's end decides the session view, so the marker
+  would relabel the stop.
 
 Both are **dormant** statuses: the execution has ended and the session has
 not. Neither is an outcome. Both stay resumable as `stopped` always was
@@ -177,9 +202,15 @@ resume`, and the daemon's adoption of a recorder that comes back revives
 an `interrupted` row exactly as it revived a restart-stopped one.
 
 `interrupted` is appended to `SessionStatus` after `reclaimed`, so the tags
-of the existing variants on the SSZ wire do not change; a reader that
-predates it sees an unknown status, as it does for any status added after
-it was built. Both statuses stay in `SessionStatus::is_terminal`'s set: a
+of the existing variants on the SSZ wire do not change. A reader that
+predates it does not tolerate it: `SessionStatus` has no catch-all variant
+(its serde has no `#[serde(other)]`), so such a reader fails to decode a
+JSON `"interrupted"`, and its SSZ decoding fails on the unknown tag. The
+hub (and any other reader of uploaded or forwarded events) is therefore
+upgraded before the recorders and launches that send `interrupted`; an
+older reader fails on the event that carries it rather than misreading
+it. No fallback variant is added: a status a reader cannot name is not
+one it may silently map to another. Both statuses stay in `SessionStatus::is_terminal`'s set: a
 monitor or waiter leaves on them, because no event of that execution
 follows, and a resume opens the session again, as it always did for
 `stopped`. Every other reader that read `stopped` before this decision
@@ -213,7 +244,10 @@ rule from the one fold (`WaitFold`), so they agree on both statuses.
 one (`state_source: session-status`), never `ended`. With an open wait it
 is `waiting_on_operator`, and the session's `status` beside it says that
 the execution is stopped or interrupted, so a surface can say "stopped,
-waiting for you" or "host lost, waiting for you".
+waiting for you" or "host lost, waiting for you". Its `state_source`,
+`state_since` and `state_counts` are the wait's own, from the last state
+published before the execution's `ended`, never from the `ended`
+publication.
 
 ### Why "idle" is separate
 

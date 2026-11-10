@@ -264,10 +264,8 @@ impl WaitedAgent {
         use crate::session_priority::AdoptedRunEnd;
         if let Some(signal) = self.stop_signal {
             AdoptedRunEnd::of_stop_signal(signal)
-        } else if self.status.success() {
-            AdoptedRunEnd::Succeeded
         } else {
-            AdoptedRunEnd::Failed
+            unstopped_run_end(self.status)
         }
     }
 
@@ -299,6 +297,29 @@ impl WaitedAgent {
             crate::session_priority::settle_adopted_session_row(location, self.end()).await;
         }
     }
+}
+
+/// How a run nobody told to stop ended, for its session row: `completed` for
+/// a successful status, `interrupted` for a death by a signal (one this launch
+/// did not send: the OOM killer's `SIGKILL`, a `SIGSEGV`), and `failed` for
+/// any other exit code. The recorder reads the same death the same way
+/// (`ah_tui::record`'s `terminal_status_for_exit`;
+/// `specs/Session-Activity-States.md` § A stop or a lost execution does not
+/// end a session, NI-OD5). Windows has no signal death, so there every
+/// unsuccessful status is `failed`.
+fn unstopped_run_end(status: ExitStatus) -> crate::session_priority::AdoptedRunEnd {
+    use crate::session_priority::AdoptedRunEnd;
+    if status.success() {
+        return AdoptedRunEnd::Succeeded;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if status.signal().is_some() {
+            return AdoptedRunEnd::Interrupted;
+        }
+    }
+    AdoptedRunEnd::Failed
 }
 
 /// The exit code `status` stands for (see [`WaitedAgent::exit_code`]).
@@ -453,15 +474,13 @@ impl RerunOutcome {
     /// told to stop — except after a `SIGINT` the run then succeeded anyway
     /// (an agent may treat Ctrl-C as "cancel the turn" and carry on, as
     /// [`WaitedAgent::end`] reads it too) — and `interrupted` when it lost its
-    /// terminal (`SIGHUP`), else `completed` for a successful status and
-    /// `failed` for any other, a death by a signal included.
+    /// terminal (`SIGHUP`), else as [`unstopped_run_end`] reads it.
     pub(crate) fn run_end(&self) -> crate::session_priority::AdoptedRunEnd {
         use crate::session_priority::AdoptedRunEnd;
         match self.stop_signal {
             Some(libc::SIGINT) if self.status.success() => AdoptedRunEnd::Succeeded,
             Some(signal) => AdoptedRunEnd::of_stop_signal(signal),
-            None if self.status.success() => AdoptedRunEnd::Succeeded,
-            None => AdoptedRunEnd::Failed,
+            None => unstopped_run_end(self.status),
         }
     }
 

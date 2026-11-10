@@ -262,6 +262,17 @@ fn test_waited_agent_exit_code_is_the_agents_own() {
     );
     assert_eq!(waited(7 << 8, None).end(), AdoptedRunEnd::Failed);
     assert_eq!(waited(7 << 8, None).exit_code(), 7);
+    // NI-OD5 (S5): an agent that died by a signal this launch did not send
+    // (the OOM killer's SIGKILL, a SIGSEGV) lost its execution, as the
+    // recorder reads the same death: `interrupted`, not `failed`.
+    assert_eq!(
+        waited(libc::SIGKILL, None).end(),
+        AdoptedRunEnd::Interrupted
+    );
+    assert_eq!(
+        waited(libc::SIGSEGV | 0x80, None).end(),
+        AdoptedRunEnd::Interrupted
+    );
 }
 
 /// A real child that notes each signal it receives in `<dir>/signals`
@@ -906,8 +917,10 @@ fn test_an_agent_whose_launch_died_before_its_prctl_kills_itself() {
 /// function, so each case here holds for all three. Real SQLite rows,
 /// registered as a launch registers them and read back through a second
 /// connection: a re-run that exits 0 is `completed`; one that exits
-/// non-zero, **dies by a signal** (the relaunched copy killed outright), or
-/// dumps core is `failed`; one this launch was told to stop is `stopped`,
+/// non-zero is `failed`; one that **dies by a signal** this launch did not
+/// send (the relaunched copy killed outright) or dumps core lost its
+/// execution and is `interrupted`, as the recorder reads the same death
+/// (NI-OD5); one this launch was told to stop is `stopped`,
 /// whatever code its agent then chose — except a `SIGINT` after which the run
 /// succeeded anyway, which is `completed`, and a `SIGHUP` (the launch lost its
 /// terminal), which is `interrupted` (NI-OD5). Without a row nothing is
@@ -924,9 +937,9 @@ async fn test_a_rerun_settles_the_row_from_how_it_ended() {
     let cases = [
         (code(0), None, "completed"),
         (code(3), None, "failed"),
-        (died(libc::SIGKILL), None, "failed"),
-        (died(libc::SIGTERM), None, "failed"),
-        (died(libc::SIGSEGV | 0x80), None, "failed"),
+        (died(libc::SIGKILL), None, "interrupted"),
+        (died(libc::SIGTERM), None, "interrupted"),
+        (died(libc::SIGSEGV | 0x80), None, "interrupted"),
         (code(7), Some(libc::SIGTERM), "stopped"),
         (died(libc::SIGTERM), Some(libc::SIGTERM), "stopped"),
         (code(0), Some(libc::SIGHUP), "interrupted"),

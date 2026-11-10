@@ -457,8 +457,8 @@ impl RecordingAggregator {
     /// recorder that survived a transient daemon restart can reconnect — its
     /// event producer or its control link — and keep the session running.
     /// Sessions with no active recorder after the grace period are marked
-    /// stopped, row and recording, with a mark that says the daemon's start
-    /// stopped them: a recorder that returns later revives the session
+    /// `interrupted`, row and recording, with a mark that says the daemon's
+    /// start interrupted them: a recorder that returns later revives the session
     /// ([`crate::session_adoption`]).
     pub fn spawn_startup_stale_recording_reconciliation(&self) {
         self.spawn_startup_stale_recording_reconciliation_then(|_| async {});
@@ -1025,6 +1025,19 @@ impl RecordingAggregator {
         if !should_mark {
             return;
         }
+        // The aggregator knows only what the recorder reported. An operator's
+        // stop is written to the row, not to the recording, and the recorder
+        // it ends may go without reporting a terminal status. A marker
+        // appended now would be later than the row's end, and the session
+        // view lets a status event newer than a terminal row's end decide, so
+        // it would relabel a deliberate stop as a lost execution (NI-OD5).
+        if self.session_row_holds_an_operators_stop(session_id).await {
+            debug!(
+                session_id = %session_id,
+                "the session's row holds an operator's stop; its recorder's disconnect marks nothing"
+            );
+            return;
+        }
 
         let ts = chrono::Utc::now().timestamp_millis() as u64;
         let event = SessionEvent::status(disconnected_status, ts);
@@ -1250,6 +1263,26 @@ impl RecordingAggregator {
             stopped_ms_ago = ts.saturating_sub(stopped_at),
             "adopted a session the daemon's start had stopped: its recorder reconnected, so it runs again"
         );
+    }
+
+    /// Whether the session's row in the daemon database holds an operator's
+    /// stop (`stopped` or `cancelled`). `false` without a database, a row, or
+    /// a successful read: the marker then behaves as it always did.
+    async fn session_row_holds_an_operators_stop(&self, session_id: &str) -> bool {
+        let Some(index) = self.inner.recordings_index.as_ref() else {
+            return false;
+        };
+        let Some(tenant) = session_tenant(&index.pool, session_id).await else {
+            return false;
+        };
+        match ah_local_db::SessionStore::new(&index.pool, &tenant).get(session_id).await {
+            Ok(Some(row)) => matches!(row.status.as_str(), "stopped" | "cancelled"),
+            Ok(None) => false,
+            Err(error) => {
+                warn!(%session_id, %error, "could not read the session's row before marking its recorder's disconnect");
+                false
+            }
+        }
     }
 
     /// Apply `change` to the session's row in the daemon database, if this
@@ -4205,6 +4238,91 @@ mod tests {
             statuses,
             vec![SessionStatus::Running, SessionStatus::Interrupted],
             "closing a recorder with no terminal status must not leave a forever-running legacy session"
+        );
+    }
+
+    /// NI-OD5 (S3): an operator's stop writes the row `stopped` and ends
+    /// the recorder, which can go without reporting a terminal status (the
+    /// stop escalated to a kill). The disconnect marker must not then append
+    /// `interrupted`: it would be later than the row's end, and the session
+    /// view, which lets a status event newer than a terminal row's end
+    /// decide, would relabel the operator's stop as a lost execution. A row
+    /// the store holds `stopped` or `cancelled` gets no marker; a `running`
+    /// one still does. Real SQLite (in memory) as the daemon database.
+    ///
+    /// @tag session-lifecycle
+    /// @spec specs/Session-Activity-States.md#a-stop-or-a-lost-execution-does-not-end-a-session
+    #[tokio::test]
+    async fn test_ni_od5_the_disconnect_marker_keeps_an_operators_stop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = ah_local_db::Database::open_in_memory().await.unwrap();
+        let tenant = ah_local_db::TenantContext::default();
+        let sessions = ah_local_db::SessionStore::new(db.pool(), &tenant);
+        for (id, row_status) in [
+            ("sess-op-stopped", "stopped"),
+            ("sess-op-cancelled", "cancelled"),
+            ("sess-lost", "running"),
+        ] {
+            let mut record =
+                ah_local_db::SessionRecord::new(id, row_status, "2026-11-10T00:00:00Z");
+            if row_status != "running" {
+                record.ended_at = Some("2026-11-10T00:01:00Z".to_string());
+            }
+            sessions.insert(&record).await.unwrap();
+        }
+        let agg = RecordingAggregator::with_recordings_index_and_graces_for_tests(
+            tmp.path().to_path_buf(),
+            Some(db.pool().clone()),
+            Duration::from_millis(10),
+            Duration::from_secs(3600),
+        );
+        let sock_path = tmp.path().join("agg.sock");
+        let mut listener = IpcListener::bind(&sock_path).unwrap();
+
+        for (id, expected) in [
+            ("sess-op-stopped", vec![SessionStatus::Running]),
+            ("sess-op-cancelled", vec![SessionStatus::Running]),
+            (
+                "sess-lost",
+                vec![SessionStatus::Running, SessionStatus::Interrupted],
+            ),
+        ] {
+            let agg_clone = agg.clone();
+            let accept = listener.accept_with_peer();
+            let mut client = ah_ipc::connect(&sock_path).await.unwrap();
+            let (stream, peer) = accept.await.unwrap();
+            let server =
+                tokio::spawn(async move { agg_clone.handle_connection_from(stream, peer).await });
+            TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+                session_id: id.as_bytes().to_vec(),
+                last_event_seq: 0,
+            })
+            .write_to(&mut client)
+            .await
+            .unwrap();
+            TaskManagerMessage::SessionEvent(SessionEvent::status(SessionStatus::Running, 1))
+                .write_to(&mut client)
+                .await
+                .unwrap();
+            client.shutdown().await.ok();
+            drop(client);
+            server.await.unwrap().unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let events = reconstruct_session_events(&events_ahr_path(tmp.path(), id)).unwrap();
+            let statuses = events
+                .iter()
+                .filter_map(|event| match event {
+                    SessionEvent::Status(status) => Some(status.status.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(statuses, expected, "{id}");
+        }
+        assert_eq!(
+            sessions.get("sess-op-stopped").await.unwrap().unwrap().status,
+            "stopped",
+            "the operator's row is kept"
         );
     }
 

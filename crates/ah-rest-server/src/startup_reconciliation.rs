@@ -22,7 +22,10 @@
 //!
 //! [`settle_running_sessions_whose_events_ended`] runs before that marking:
 //! a `running` row whose latest status event is `completed`, `failed` or
-//! `cancelled` takes that status, ended at that event's time. This is the
+//! `cancelled` takes that status, ended at that event's time. So does one
+//! whose latest status event is a recorder's own `stopped` or `interrupted`
+//! (NI-OD5): the recorder said why its execution ended, and the marking would
+//! relabel a deliberate stop as a lost execution. This is the
 //! rule the read paths and the orphan sweep already apply ("the latest status
 //! event decides", `handlers::operations::sweep_orphaned_sessions`), so the
 //! row now says what the API said before the restart. A row whose latest
@@ -41,9 +44,10 @@ use ah_local_db::{SessionEventStore, SessionStore, TenantContext};
 use ah_rest_api_contract::{SessionEvent, SessionStatus};
 use sqlx::AnyPool;
 
-/// The terminal status a session's latest status event names, with that
-/// event's time in milliseconds, or `None` when its latest status event is
-/// not terminal or it has none. Events are compared by their own timestamps,
+/// The status a session's latest status event ended its execution with (an
+/// outcome, or the dormant `stopped` / `interrupted`), with that event's
+/// time in milliseconds, or `None` when its latest status event is not
+/// one of those or it has none. Events are compared by their own timestamps,
 /// as `handlers::tasks::latest_session_status` compares them.
 fn ended_by_events(
     session_id: &str,
@@ -81,13 +85,18 @@ fn ended_by_events(
         (SessionStatus::Completed, at) => Some(("completed", at)),
         (SessionStatus::Failed, at) => Some(("failed", at)),
         (SessionStatus::Cancelled, at) => Some(("cancelled", at)),
+        // A recorder's own dormant status (NI-OD5): it stopped its agent on
+        // request, or lost its terminal or launcher. Settled as written, so a
+        // deliberate stop is not relabelled `interrupted` by the marking.
+        (SessionStatus::Stopped, at) => Some(("stopped", at)),
+        (SessionStatus::Interrupted, at) => Some(("interrupted", at)),
         _ => None,
     }
 }
 
 /// Give each of `tenant`'s `running` rows whose durable event log says the
-/// session ended (its latest status event `completed`, `failed` or
-/// `cancelled`) that status, ended at that event's time. Run once at
+/// session's execution ended (its latest status event `completed`, `failed`,
+/// `cancelled`, `stopped` or `interrupted`) that status, ended at that event's time. Run once at
 /// start-up, before the remaining `running` rows are marked `interrupted`.
 /// Returns how many rows were settled.
 pub async fn settle_running_sessions_whose_events_ended(
@@ -293,5 +302,51 @@ mod tests {
             "running",
             "an older terminal event appended last does not end the session"
         );
+    }
+
+    /// NI-OD5 (S1): a recorder that stopped its agent on request appends
+    /// `stopped`, and one that lost its terminal appends `interrupted`. A
+    /// previous server that went down before writing the row leaves it
+    /// `running`; start-up settles it with the log's own dormant status at
+    /// that event's time, so a deliberate stop is not relabelled
+    /// `interrupted` by the marking that follows. Real SQLite (in memory)
+    /// through the production stores.
+    ///
+    /// @tag session-lifecycle
+    /// @spec specs/Session-Activity-States.md#a-stop-or-a-lost-execution-does-not-end-a-session
+    #[tokio::test]
+    async fn test_ni_od5_a_dormant_status_event_is_kept_not_relabelled_at_start_up() {
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant = TenantContext::default();
+        let t = 1_793_338_925_989_u64;
+        for (id, last) in [
+            ("stopped-session", "stopped"),
+            ("interrupted-session", "interrupted"),
+        ] {
+            running_session_with_log(&db, id, &[("running", t - 7_000), (last, t)]).await;
+        }
+
+        let settled = settle_running_sessions_whose_events_ended(db.pool(), &tenant).await.unwrap();
+        let sessions = SessionStore::new(db.pool(), &tenant);
+        sessions
+            .mark_running_sessions_interrupted("2026-10-30T12:00:00Z")
+            .await
+            .unwrap();
+
+        for (id, kept) in [
+            ("stopped-session", "stopped"),
+            ("interrupted-session", "interrupted"),
+        ] {
+            let row = sessions.get(id).await.unwrap().unwrap();
+            let ended_at = chrono::DateTime::parse_from_rfc3339(row.ended_at.as_deref().unwrap())
+                .unwrap()
+                .timestamp_millis();
+            assert_eq!(
+                (row.status.as_str(), ended_at as u64),
+                (kept, t),
+                "{id} keeps its log's {kept}, ended at the event's time"
+            );
+        }
+        assert_eq!(settled, 2, "both rows are settled from their logs");
     }
 }

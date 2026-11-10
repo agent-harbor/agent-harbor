@@ -598,6 +598,60 @@ fn test_ni_od5_a_turn_end_outlives_a_stop_and_a_lost_execution() {
         let fold = WaitFold::of(turn_end.iter().chain([&answered]));
         assert!(fold.waiting_in(Some(&dormant)).is_none(), "{dormant}");
     }
+    // The wait shown after a published `ended` is the wait's own state:
+    // its source, start and counts are those of the `waiting_on_operator`
+    // publication, not of the `ended` one that followed it.
+    let with_counts = |offset: u64, state: &str, source: &str, counts: &str| {
+        SessionEvent::session_activity_observation(
+            ah_agent_activity::STATE_EVENT,
+            format!(
+                r#"{{"state":"{state}","source":"{source}","since":{},"counts":{counts}}}"#,
+                at(offset)
+            ),
+            at(offset),
+        )
+    };
+    let waited_then_ended = WaitFold::of([
+        &with_counts(
+            9,
+            "waiting_on_operator",
+            "turn-end-hook",
+            r#"{"watchers":1}"#,
+        ),
+        &parked(10),
+        &with_counts(20, "ended", "claude-task-ledger", r#"{"watchers":0}"#),
+    ]);
+    for dormant in [SessionStatus::Stopped, SessionStatus::Interrupted] {
+        let activity = view(&waited_then_ended, &dormant);
+        assert_eq!(
+            (
+                activity.state.as_deref(),
+                activity.state_source.as_deref(),
+                activity.state_since,
+                activity
+                    .state_counts
+                    .as_ref()
+                    .and_then(|counts| counts.get("watchers").copied()),
+            ),
+            (
+                Some("waiting_on_operator"),
+                Some("turn-end-hook"),
+                Some(at(9)),
+                Some(1)
+            ),
+            "{dormant}"
+        );
+    }
+    // Once a final status ends the wait, the `ended` publication is current.
+    let activity = view(&waited_then_ended, &SessionStatus::Completed);
+    assert_eq!(
+        activity
+            .state_counts
+            .as_ref()
+            .and_then(|counts| counts.get("watchers").copied()),
+        Some(0)
+    );
+
     // The statuses that end the session's work end the turn end's wait, in
     // both channels, and read `ended`.
     for ended in [

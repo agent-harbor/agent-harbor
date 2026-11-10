@@ -1169,11 +1169,32 @@ where
     }
     let settlement =
         LaunchSettlement::for_this_process(work.command.name, work.final_message).await;
-    let result = body.await;
+    // A recorder the body runs in this process leaves its terminal status
+    // where the settlement reads it ([`enclosing_recorder_status`]).
+    let result = match settlement.as_ref() {
+        Some(settlement) => {
+            ENCLOSING_RECORDER_STATUS.scope(settlement.recorder_status(), body).await
+        }
+        None => body.await,
+    };
     if let Some(settlement) = settlement {
         settlement.settle(&result).await;
     }
     result
+}
+
+tokio::task_local! {
+    /// The recorder status of the detached child's settlement, for a recorder
+    /// that [`run_detachable`]'s body runs in this process.
+    static ENCLOSING_RECORDER_STATUS: ah_tui::record::RecorderTerminalStatus;
+}
+
+/// Where a recorder run inside a detached child's body leaves its terminal
+/// status for the child's [`LaunchSettlement`], or `None` outside such a
+/// body.
+#[must_use]
+pub fn enclosing_recorder_status() -> Option<ah_tui::record::RecorderTerminalStatus> {
+    ENCLOSING_RECORDER_STATUS.try_with(Clone::clone).ok()
 }
 
 /// The session row role of a launch the shared detach helper handed to a
@@ -1512,11 +1533,14 @@ async fn settle_session_row(
 /// error of its own; settling on that error would rewrite the operator's
 /// `stopped` as `failed`.
 ///
-/// `interrupted` is deliberately not one: nobody decided it. A daemon writes
-/// it for a row it found `running` with no recorder (its startup
-/// reconciliation, NI-OD5) while this launch may still have been running its
-/// agent, so the outcome this launch saw is the better word for the row and
-/// replaces it.
+/// `interrupted` on the row is deliberately not one: nobody decided it, and
+/// the row alone does not say who wrote it. A daemon writes it for a row it
+/// found `running` with no recorder (its startup reconciliation or its
+/// recorder-disconnect marker, NI-OD5), possibly before this execution, so
+/// the outcome this launch saw replaces it. An `interrupted` (or `stopped`)
+/// that this launch's own recorder emitted is kept by a different route: the
+/// settlement reads the recorder's status itself
+/// ([`LaunchSettlement::settle`]), not this row.
 async fn operator_stopped(sessions: Option<&crate::run_sessions::RunSessions>) -> bool {
     match sessions {
         Some(sessions) => matches!(
@@ -1810,9 +1834,26 @@ pub struct LaunchSettlement {
     // can only use these captured paths, never the workload's environment.
     report_store: Option<PathBuf>,
     report_path: Option<PathBuf>,
+    /// The terminal status the launch's in-process recorder emitted, if any.
+    recorder_status: ah_tui::record::RecorderTerminalStatus,
 }
 
 impl LaunchSettlement {
+    /// Where the launch's in-process recorder leaves the terminal status it
+    /// emits (`ah_tui::record::RecordArgs::terminal_status`).
+    ///
+    /// The recorder has written that status to the row (through the daemon)
+    /// for this very execution, so when it is `stopped` or `interrupted` the
+    /// settlement keeps it instead of writing the launch's `completed` /
+    /// `failed` over it: a pane closed under the agent or an OOM kill is not
+    /// an outcome, and overwriting it would release the session's turn-end
+    /// wait (`specs/Session-Activity-States.md` § A stop or a lost execution
+    /// does not end a session).
+    #[must_use]
+    pub fn recorder_status(&self) -> ah_tui::record::RecorderTerminalStatus {
+        self.recorder_status.clone()
+    }
+
     /// `Some` when this process is the detached child of a [`run_detachable`]
     /// launch, and `None` in every other process — including the launcher
     /// itself and a foreground invocation, which settles through
@@ -1835,6 +1876,7 @@ impl LaunchSettlement {
             final_message,
             report_store,
             report_path,
+            recorder_status: ah_tui::record::RecorderTerminalStatus::default(),
         })
     }
 
@@ -1875,6 +1917,7 @@ impl LaunchSettlement {
             final_message: None,
             report_store,
             report_path: ah_core::session_report_file::session_report_file(session_id),
+            recorder_status: ah_tui::record::RecorderTerminalStatus::default(),
         }
     }
 
@@ -1888,6 +1931,15 @@ impl LaunchSettlement {
             conclusion_truncated,
             background_terminated,
         } = settle_detached_run(result, self.run_dir.as_deref(), self.final_message);
+        let dormant = match self.recorder_status.get() {
+            Some(ah_rest_api_contract::types::SessionStatus::Stopped) => {
+                Some(crate::run_sessions::DormantEnd::Stopped)
+            }
+            Some(ah_rest_api_contract::types::SessionStatus::Interrupted) => {
+                Some(crate::run_sessions::DormantEnd::Interrupted)
+            }
+            _ => None,
+        };
         publish_terminal_state(
             self.sessions.as_ref(),
             &self.session_id,
@@ -1903,6 +1955,7 @@ impl LaunchSettlement {
                 background_terminated,
                 report_store: self.report_store.as_deref(),
                 report_path: self.report_path.as_deref(),
+                dormant,
             },
         )
         .await;
@@ -1931,6 +1984,11 @@ struct TerminalDetail<'a> {
     conclusion_truncated: bool,
     /// Whether the agent said it terminated background work as its turn ended.
     background_terminated: bool,
+    /// The dormant status the launch's own recorder ended the run in, which
+    /// the row keeps over the launch's outcome
+    /// (`specs/Session-Activity-States.md` § A stop or a lost execution does
+    /// not end a session).
+    dormant: Option<crate::run_sessions::DormantEnd>,
 }
 
 async fn publish_terminal_state(
@@ -1946,9 +2004,10 @@ async fn publish_terminal_state(
     // `ah session stop` signals this very process tree, which then ends with an
     // error of its own, and settling on that error would rewrite the operator's
     // `stopped` as `failed`. The run is reported as cancelled, which is what
-    // happened to it.
+    // happened to it. A run whose recorder ended it dormant (`detail.dormant`)
+    // reached no outcome either.
     let operator_stopped = operator_stopped(sessions).await;
-    let outcome = if operator_stopped {
+    let outcome = if operator_stopped || detail.dormant.is_some() {
         TerminalOutcome::Cancelled
     } else {
         outcome
@@ -2002,7 +2061,10 @@ async fn publish_terminal_state(
     {
         channel.publish_finished(&finished).await;
     }
-    settle_session_row(sessions, session_id, outcome).await;
+    match detail.dormant {
+        Some(end) => settle_dormant_launch_session(sessions, session_id, end).await,
+        None => settle_session_row(sessions, session_id, outcome).await,
+    }
 }
 
 /// What a detached run's settlement reads from its result and its log.
@@ -3592,9 +3654,15 @@ mod tests {
 
     /// NI-OD5: a launch that lost its terminal settles its row `interrupted`,
     /// not `stopped` (nobody decided it), and keeps an operator's `stopped` or
-    /// `cancelled` as a stop signal's settlement does. An `interrupted` row is
-    /// not an operator's word: a daemon that found the row `running` without
-    /// a recorder wrote it, so the launch's own outcome replaces it.
+    /// `cancelled` as a stop signal's settlement does.
+    ///
+    /// An `interrupted` the row holds is not an operator's word, and on its
+    /// own it does not say this execution wrote it: a daemon's startup
+    /// reconciliation marks a row it found `running` without a recorder,
+    /// possibly before this execution. So a settlement whose own recorder
+    /// reported no dormant end replaces it with the launch's outcome
+    /// (`test_ni_od5_a_recorded_launch_keeps_its_recorders_dormant_status`
+    /// covers the recorder that did).
     ///
     /// @tag session-lifecycle
     /// @tag unit
@@ -3617,7 +3685,12 @@ mod tests {
             "an interrupted row records when it ended"
         );
 
-        // The daemon's word, not an operator's: the launch's outcome wins.
+        // A daemon's startup mark, not an operator's word and not this
+        // launch's recorder's: the launch's outcome replaces it.
+        store
+            .update_status(session_id, "interrupted", Some("2026-10-17T00:00:00+00:00"))
+            .await
+            .expect("the daemon's startup mark");
         settle_launch_session(Some(&sessions), session_id, TerminalOutcome::Succeeded).await;
         assert_eq!(status_and_end(&database, session_id).await.0, "completed");
 
@@ -3635,6 +3708,120 @@ mod tests {
                 "the operator's {operators} is kept as written"
             );
         }
+    }
+
+    /// Restores one environment variable when dropped.
+    struct RestoredEnv {
+        key: &'static str,
+        old: Option<std::ffi::OsString>,
+    }
+
+    impl RestoredEnv {
+        fn set(key: &'static str, value: &std::path::Path) -> Self {
+            let old = std::env::var_os(key);
+            // SAFETY: the test holds `serial_test::serial(env)`, so no other
+            // test reads or writes the environment meanwhile.
+            #[allow(unused_unsafe)]
+            unsafe {
+                std::env::set_var(key, value);
+            }
+            Self { key, old }
+        }
+    }
+
+    impl Drop for RestoredEnv {
+        fn drop(&mut self) {
+            // SAFETY: as in `set`.
+            #[allow(unused_unsafe)]
+            unsafe {
+                match self.old.take() {
+                    Some(old) => std::env::set_var(self.key, old),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    /// NI-OD5 (B1): a recorded launch settles after its in-process recorder
+    /// returns. When that recorder ended the run `interrupted` (its pane was
+    /// closed, the OOM killer took the agent) or `stopped`, and the daemon
+    /// applied that status to the row, the settlement keeps it: the launch's
+    /// own result is `Ok`, and writing `completed` over it would end the
+    /// session and release its turn-end wait.
+    ///
+    /// A daemon's `interrupted` from before this execution is still replaced
+    /// when this execution's recorder reported an outcome of its own.
+    ///
+    /// The recorder is the real `RecorderTerminalStatus` the settlement hands
+    /// it; the daemon's application of the recorder's status event is the
+    /// status write it makes to the row. Real
+    /// SQLite, read back through a second connection. The progress channel is
+    /// pointed at the same test database, so nothing reaches the host's.
+    ///
+    /// @tag session-lifecycle
+    /// @tag unit
+    /// @spec specs/Session-Activity-States.md#a-stop-or-a-lost-execution-does-not-end-a-session
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_ni_od5_a_recorded_launch_keeps_its_recorders_dormant_status() {
+        use ah_rest_api_contract::types::SessionStatus;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let _database_path =
+            RestoredEnv::set("AH_DAEMON_DB_PATH", &directory.path().join("daemon.sqlite"));
+        let settlement_of = |sessions| LaunchSettlement {
+            session_id: String::new(),
+            unit: "claude",
+            run_dir: None,
+            started: Instant::now(),
+            sessions: Some(sessions),
+            final_message: None,
+            report_store: None,
+            report_path: None,
+            recorder_status: ah_tui::record::RecorderTerminalStatus::default(),
+        };
+
+        for (n, (recorded, kept)) in [
+            (SessionStatus::Interrupted, "interrupted"),
+            (SessionStatus::Stopped, "stopped"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let session_id = format!("6f1e5b0e-0000-4000-8000-0000000000c{n}");
+            let (sessions, database) = launch_row(&directory, &session_id).await;
+            let mut settlement = settlement_of(sessions);
+            settlement.session_id = session_id.clone();
+
+            // The recorder: it records its terminal status for the
+            // settlement, and the daemon applies the event to the row.
+            settlement.recorder_status().record(recorded);
+            ah_local_db::SessionStore::new(database.pool(), &ah_local_db::TenantContext::default())
+                .update_status(&session_id, kept, Some("2026-11-10T00:00:00+00:00"))
+                .await
+                .expect("the daemon applies the recorder's status");
+
+            // Then the launch settles, with the `Ok` its recorder returned.
+            settlement.settle(&Ok(())).await;
+            assert_eq!(
+                status_and_end(&database, &session_id).await.0,
+                kept,
+                "the recorder's {kept} survives the launch's settlement"
+            );
+        }
+
+        // A daemon's `interrupted` from before this execution, and a recorder
+        // that saw its agent complete: the launch's outcome replaces it.
+        let session_id = "6f1e5b0e-0000-4000-8000-0000000000cf";
+        let (sessions, database) = launch_row(&directory, session_id).await;
+        let mut settlement = settlement_of(sessions);
+        settlement.session_id = session_id.to_string();
+        ah_local_db::SessionStore::new(database.pool(), &ah_local_db::TenantContext::default())
+            .update_status(session_id, "interrupted", Some("2026-11-09T00:00:00+00:00"))
+            .await
+            .expect("the daemon's startup mark");
+        settlement.recorder_status().record(SessionStatus::Completed);
+        settlement.settle(&Ok(())).await;
+        assert_eq!(status_and_end(&database, session_id).await.0, "completed");
     }
 
     /// The attach viewer is opt-in: an unset variable and any value but `1`
