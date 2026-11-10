@@ -76,6 +76,10 @@ fn claude_quits_with_exit_typed_and_submitted_in_one_write() {
     let quit = declaration.quit.expect("claude declares its quit");
     assert_eq!(quit.line, "/exit");
     assert_eq!(quit.keystrokes(), b"/exit\r".to_vec());
+    assert!(
+        !quit.clear_input.is_empty(),
+        "the quit is typed on an emptied input line"
+    );
 }
 
 #[test]
