@@ -30,6 +30,13 @@
   An agent session that bumps a fork's hash cannot confirm it with the
   recipe as written.
 
+  Reproduced on 2026-11-10 at 2d16f8776 in an ah-lite session under the
+  shim: =python3 tests/cargo_registry_fod_contract.py= fails with the line
+  above. The variables are what the shim gives every child it starts, by
+  design: =specs/Command-Execution-Tracing.md= ("Propagation adds the shim
+  to a child's preload list") keeps a command traced when its parent built
+  a fresh environment for it. They are not the policy's to remove.
+
 * Expected
 
   The contract runs its checks in an agent session under the command-trace
