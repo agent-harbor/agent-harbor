@@ -35,6 +35,7 @@ pub mod speculation;
 pub mod sudo;
 pub mod suggestions;
 pub mod switch_os;
+pub mod telemetry_otel;
 pub mod types;
 pub mod validation;
 pub mod workflow;
@@ -77,6 +78,7 @@ pub use switch_os::{
     SwitchOsFence, SwitchOsFencedFile, SwitchOsMaterialization, SwitchOsRequest, SwitchOsResponse,
     SwitchOsTargetAccount, TargetAccountCandidate, plan_switch_os_account,
 };
+pub use telemetry_otel::*;
 pub use types::*;
 
 /// Generate OpenAPI schema for the API contract types

@@ -34,33 +34,10 @@ use ah_rest_api_contract::{SessionEvent, SessionLlmRequestEvent};
 use crate::prevented_halts::PreventedHaltsExporter;
 use crate::processor::SessionContext;
 
-/// Bucket boundaries of `gen_ai.client.token.usage`: the explicit buckets
-/// the OpenTelemetry GenAI metric conventions recommend
-/// (<https://opentelemetry.io/docs/specs/semconv/gen-ai/gen-ai-metrics/#metric-gen_aiclienttokenusage>).
-pub const TOKEN_USAGE_BUCKETS: &[f64] = &[
-    1.0, 4.0, 16.0, 64.0, 256.0, 1024.0, 4096.0, 16384.0, 65536.0, 262144.0, 1048576.0, 4194304.0,
-    16777216.0, 67108864.0,
-];
-
-/// `gen_ai.client.token.usage`: tokens per LLM request and token type.
-pub const TOKEN_USAGE: Instrument = Instrument {
-    name: "gen_ai.client.token.usage",
-    description: "Tokens used per LLM request, by token type",
-    unit: "{token}",
-    kind: InstrumentKind::Histogram {
-        bounds: TOKEN_USAGE_BUCKETS,
-    },
-    value_type: ValueType::Double,
-};
-
-/// `ah.llm.cost.usd`: cumulative priced LLM spend.
-pub const LLM_COST_USD: Instrument = Instrument {
-    name: "ah.llm.cost.usd",
-    description: "LLM spend priced with the built-in price table",
-    unit: "USD",
-    kind: InstrumentKind::Counter,
-    value_type: ValueType::Double,
-};
+// `gen_ai.client.token.usage` and `ah.llm.cost.usd` are declared once in
+// `ah_otel::semconv`, shared with the export self-test
+// (`ah_otel::self_test`), and re-exported here where they were first defined.
+pub use ah_otel::semconv::{LLM_COST_USD, TOKEN_USAGE, TOKEN_USAGE_BUCKETS};
 
 /// `ah.session.cpu.utilization`: CPU time over wall-clock time of the last
 /// sampling window (1.0 = one core busy for the whole window).

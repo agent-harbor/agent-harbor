@@ -800,8 +800,12 @@ async fn forward_captured_request(
     sink: Option<&mpsc::Sender<SessionEvent>>,
     usage: &mpsc::UnboundedSender<PassthroughUsageInput>,
 ) -> std::ops::ControlFlow<()> {
-    match request {
-        Ok(ah_core::expected_events_client::ExpectedEventRequest::LlmApiCall(data)) => {
+    use ah_core::expected_events_client::{
+        ExpectedEventRequest as Request, ExpectedEventsClientError,
+    };
+    use std::ops::ControlFlow;
+    let (event, what) = match request {
+        Ok(Request::LlmApiCall(data)) => {
             // LRC-AREQ1: the call's usage record goes through the live usage
             // feed, which writes it beside this `LlmRequest` unless another
             // feed already counted the request.
@@ -810,38 +814,41 @@ async fn forward_captured_request(
                 // A closed feed has ended with the session: nothing to count.
                 let _ = usage.send(PassthroughUsageInput::Proxy(record));
             }
-            let event = session_event_from_llm_api_call(data, session_id);
-            let tag = ah_recorder::format::session_event_kind_tag(&event);
-            if let Err(error) = forward_passthrough_session_event(feed, sink, event, tag).await {
-                warn!(%error, "Failed to record a captured LLM request");
-                return std::ops::ControlFlow::Break(());
-            }
-            std::ops::ControlFlow::Continue(())
+            (
+                session_event_from_llm_api_call(data, session_id),
+                "a captured LLM request",
+            )
         }
         // `specs/LLM-Traffic-Sources.md`: a wrapper's declaration and the
         // relay's records, for the recording and the daemon.
-        Ok(ah_core::expected_events_client::ExpectedEventRequest::TrafficSourceRecords(data)) => {
-            let Some(event) = traffic_source_event_from_wire(&data, session_id) else {
-                return std::ops::ControlFlow::Continue(());
-            };
-            let tag = ah_recorder::format::session_event_kind_tag(&event);
-            if let Err(error) = forward_passthrough_session_event(feed, sink, event, tag).await {
-                warn!(%error, "Failed to record a traffic-source record");
-                return std::ops::ControlFlow::Break(());
+        Ok(Request::TrafficSourceRecords(data)) => {
+            match traffic_source_event_from_wire(&data, session_id) {
+                Some(event) => (event, "a traffic-source record"),
+                None => return ControlFlow::Continue(()),
             }
-            std::ops::ControlFlow::Continue(())
         }
+        // An overload the capture absorbed: the prevented halt the foreground
+        // recorder records too (`specs/Prevented-Halts-Metric.md`), counted
+        // in `ah.anti_halting.recoveries`.
+        Ok(Request::RateLimitAbsorbed(data)) => (
+            session_event_from_rate_limit_absorbed(&data),
+            "an absorbed provider overload",
+        ),
         // Expected tool events and the rest belong to the snapshot
         // machinery, which the passthrough recorder does not run.
-        Ok(_) => std::ops::ControlFlow::Continue(()),
-        Err(ah_core::expected_events_client::ExpectedEventsClientError::ConnectionClosed) => {
-            std::ops::ControlFlow::Break(())
-        }
+        Ok(_) => return ControlFlow::Continue(()),
+        Err(ExpectedEventsClientError::ConnectionClosed) => return ControlFlow::Break(()),
         Err(error) => {
             warn!(%error, "Error receiving from the notification socket");
-            std::ops::ControlFlow::Break(())
+            return ControlFlow::Break(());
         }
+    };
+    let tag = ah_recorder::format::session_event_kind_tag(&event);
+    if let Err(error) = forward_passthrough_session_event(feed, sink, event, tag).await {
+        warn!(%error, "Failed to record {what}");
+        return ControlFlow::Break(());
     }
+    ControlFlow::Continue(())
 }
 
 fn agent_start_args_disable_monitoring(args: &[String]) -> bool {

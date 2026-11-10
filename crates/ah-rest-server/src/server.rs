@@ -1623,6 +1623,17 @@ impl Server {
             )
             // Session-Analytics M5 — Analytics screen rollups
             .route("/analytics", get(handlers::analytics::get_analytics))
+            // OpenTelemetry export health (OpenTelemetry-Observability-Export
+            // M5): the host's exporter status and the canary self-test, both
+            // host-administrator only. See handlers/telemetry_otel.rs.
+            .route(
+                "/telemetry/otel/status",
+                get(handlers::telemetry_otel::get_otel_status),
+            )
+            .route(
+                "/telemetry/otel/test-export",
+                post(handlers::telemetry_otel::post_otel_test_export),
+            )
             .route(
                 "/sessions/:id/moments",
                 post(handlers::sessions::create_session_moment),

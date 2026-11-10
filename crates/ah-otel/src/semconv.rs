@@ -11,6 +11,36 @@
 //! and the OpenTelemetry GenAI conventions
 //! (<https://opentelemetry.io/docs/specs/semconv/gen-ai/>).
 
+use crate::metrics::{Instrument, InstrumentKind, ValueType};
+
+/// Bucket boundaries of `gen_ai.client.token.usage`: the explicit buckets
+/// the OpenTelemetry GenAI metric conventions recommend
+/// (<https://opentelemetry.io/docs/specs/semconv/gen-ai/gen-ai-metrics/#metric-gen_aiclienttokenusage>).
+pub const TOKEN_USAGE_BUCKETS: &[f64] = &[
+    1.0, 4.0, 16.0, 64.0, 256.0, 1024.0, 4096.0, 16384.0, 65536.0, 262144.0, 1048576.0, 4194304.0,
+    16777216.0, 67108864.0,
+];
+
+/// `gen_ai.client.token.usage`: tokens per LLM request and token type.
+pub const TOKEN_USAGE: Instrument = Instrument {
+    name: "gen_ai.client.token.usage",
+    description: "Tokens used per LLM request, by token type",
+    unit: "{token}",
+    kind: InstrumentKind::Histogram {
+        bounds: TOKEN_USAGE_BUCKETS,
+    },
+    value_type: ValueType::Double,
+};
+
+/// `ah.llm.cost.usd`: cumulative priced LLM spend.
+pub const LLM_COST_USD: Instrument = Instrument {
+    name: "ah.llm.cost.usd",
+    description: "LLM spend priced with the built-in price table",
+    unit: "USD",
+    kind: InstrumentKind::Counter,
+    value_type: ValueType::Double,
+};
+
 /// `gen_ai.system` for the provider host an agent addressed
 /// (`api.anthropic.com` → `anthropic`), or `None` when the host names no
 /// known provider. A port and a trailing dot are ignored, and matching is by

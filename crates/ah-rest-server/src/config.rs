@@ -1129,6 +1129,17 @@ pub struct ServerConfig {
     /// (`specs/Inbox-Prioritization.md` § "Configuration"); the embedding
     /// daemon resolves them from its configuration layers.
     pub inbox: crate::inbox::InboxSettings,
+
+    /// The environment the OpenTelemetry health endpoints read
+    /// (`GET /api/v1/telemetry/otel/status`, `POST
+    /// /api/v1/telemetry/otel/test-export`): the server's own
+    /// `AH_TELEMETRY_OTEL` table (which the embedding daemon exports from the
+    /// host's layers at startup), the status directory
+    /// (`AH_TELEMETRY_STATUS_DIR`, `XDG_STATE_HOME`, `HOME`) and the
+    /// variables its credential references name. `None` (the default): the
+    /// process environment. Embedders and tests set it to read another
+    /// environment without mutating the process's.
+    pub telemetry_environment: Option<std::collections::BTreeMap<String, String>>,
 }
 
 impl ServerConfig {
@@ -1398,6 +1409,7 @@ impl Default for ServerConfig {
             #[cfg(feature = "test-support")]
             feedback_respond_probe: None,
             inbox: crate::inbox::InboxSettings::default(),
+            telemetry_environment: None,
         }
     }
 }

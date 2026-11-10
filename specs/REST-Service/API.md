@@ -5968,6 +5968,94 @@ not a marketplace-specific RPC.
     `remediationFile` (file reference) — reported under
     `disabled` — so a session in progress is never silently broken.
 
+#### OpenTelemetry Export Health
+
+The host's OpenTelemetry exporters, for the WebUI's telemetry health view
+([OpenTelemetry-Observability-Export.md](../OpenTelemetry-Observability-Export.md)
+§ "REST and WebUI Diagnostic Surface"). Both routes are **host-administrator
+only**: an administrator on a single-tenant server (its local owner is one), only
+a platform administrator on a multi-tenant server, because the status lists every
+exporter process on the host and the self-test sends traffic to the host's
+collector with the host's credentials. A refusal is `403` and audit-logged; an
+unauthenticated caller is `401`. Neither route is in the SDK token allowlist.
+Neither response carries a header, a credential value or the self-test's canary.
+
+- `GET /api/v1/telemetry/otel/status` → `200` `TelemetryOtelStatusResponse`, the
+  `ah telemetry status --json` document in camelCase:
+
+  ```json
+  {
+    "configured": {
+      "enabled": true,
+      "preset": "langfuse",
+      "protocol": "otlp-http",
+      "endpoint": "https://cloud.langfuse.com/api/public/otel",
+      "source": "configuration"
+    },
+    "processes": [
+      {
+        "component": "llm-api-proxy",
+        "pid": 4242,
+        "instance": 0,
+        "preset": "langfuse",
+        "protocol": "otlp-http",
+        "endpoint": "https://cloud.langfuse.com/api/public/otel",
+        "startedAtUnixMs": 1762700000000,
+        "updatedAtUnixMs": 1762700005000,
+        "state": "active",
+        "queueDepth": 3,
+        "maxQueueSize": 4096,
+        "exportedSpans": 120,
+        "exportedMetricPoints": 48,
+        "droppedItems": 7,
+        "dropped": [{ "signal": "spans", "reason": "queue_full", "count": 7 }],
+        "redactionsApplied": 2
+      }
+    ],
+    "totals": {
+      "activeExporters": 1,
+      "queueDepth": 3,
+      "exportedSpans": 120,
+      "exportedMetricPoints": 48,
+      "droppedItems": 7,
+      "redactionsApplied": 2
+    }
+  }
+  ```
+
+  `configured` is the daemon's own table (absent when none is configured; its
+  `error` names why it cannot export, such as a missing credential variable).
+  `state` is `active`, `stale` (the process died without stopping its exporter) or
+  `stopped`; `totals` sum the active exporters.
+
+- `POST /api/v1/telemetry/otel/test-export` (optional body `{ "timeoutSecs": 15 }`,
+  1–60) → run the canary self-test of `ah telemetry test-export` against the
+  daemon's table: a synthetic `ah.campaign` → `ah.session` → LLM span trace whose
+  prompt carries a fresh canary secret, shielded before serialization and sent to
+  the configured collector. `200` `TelemetryOtelTestExportResponse`:
+
+  ```json
+  {
+    "ok": true,
+    "accepted": true,
+    "canaryReplaced": true,
+    "endpoint": "http://127.0.0.1:4318",
+    "preset": "custom",
+    "exportedSpans": 3,
+    "expectedSpans": 3,
+    "exportedMetricPoints": 4,
+    "droppedItems": 0,
+    "canaryRedactions": 1,
+    "traceId": "0af7651916cd43dd8448eb211c80319c"
+  }
+  ```
+
+  `ok` is false, with `error` naming the failed check, when the collector did not
+  accept every span or the canary was not replaced. `400` for an out-of-range
+  `timeoutSecs`; `409` when no table is configured or a self-test is already
+  running; `422` when the table cannot export (validation error or missing
+  credential variable).
+
 #### Inbound Email
 
 - `POST /api/v1/inbound-email/messages` → the provider-neutral inbound message

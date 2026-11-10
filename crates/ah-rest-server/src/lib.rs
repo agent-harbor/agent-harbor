@@ -34,6 +34,7 @@ pub mod branch_resource_intent;
 pub mod branch_resume;
 pub mod budget;
 pub mod cache_warmth;
+pub(crate) mod campaign_telemetry;
 pub mod channel_inbound;
 pub mod chat_install_state;
 pub mod chat_rbac;

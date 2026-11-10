@@ -1,7 +1,7 @@
 ---
 title: Native OpenTelemetry (OTel) Span & Metric Export Bridge
 status: Draft
-last_updated: 2026-11-09
+last_updated: 2026-11-10
 ---
 
 <!-- cspell:ignore semconv forwardable rehydrator Langfuse llmobs Datadog Honeycomb OTLP otlp traceparent tracestate Mimir Arize datadoghq langfuse exemplars microdollar microdollars orgid ahcanary glc XDG LOCALAPPDATA honeycombio -->
@@ -15,7 +15,11 @@ last_updated: 2026-11-09
 > metrics and the analytics bridge) and M4 (vendor presets, the
 > `ah telemetry status` and `test-export` commands, backpressure, and the
 > per-process exporter lifecycle loaded from layered configuration)
-> implemented; M5 planned.
+> implemented; M5 partially implemented (the REST and WebUI health surface
+> and the `ah.campaign` span are implemented; its end-to-end campaign trace
+> cannot yet include the Active Proxy's transaction spans, which wait on
+> [Active-Proxy milestone M5](../milestones/Active-Proxy.milestones.org)
+> bringing the Active Proxy into `llm-api-proxy`'s request path).
 > Milestones M0–M5 in
 > [2026-10-22-OpenTelemetry-Observability-Export.milestones.org](../milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org).
 
@@ -129,7 +133,7 @@ Export Bridge**:
 ## Architecture & Distributed Trace Hierarchy
 
 ```text
-ah.campaign (ah-server / loop-driver)
+ah.campaign (ah-server's REST executor)
  │  attributes: ah.campaign_id, ah.milestone_id, ah.org_id, ah.team_id
  ├─► ah.session (ah-recorder / ah-server)
  │    │  attributes: ah.session_id, ah.role="implementer", ah.sandbox_type="incus-vm",
@@ -285,7 +289,10 @@ How the attributes are computed (`crates/llm-api-proxy/src/metrics/mod.rs`,
   duration is the correction latency). `crates/ah-active-proxy` (feature `otel`,
   `telemetry::settle_item_traced`) starts it as a child of the exchange's LLM span
   and returns it to the proxy, whose emitter scrubs and queues it. A session whose
-  Active Proxy mode is `off` runs no transaction and emits no such span. Attributes:
+  Active Proxy mode is `off` runs no transaction and emits no such span.
+  `llm-api-proxy` does not run the Active Proxy yet — that integration is
+  [Active-Proxy milestone M5](../milestones/Active-Proxy.milestones.org) — so no
+  production trace carries this span until it lands. Attributes:
   - `ah.active_proxy.status`: `corrected` (a committed correction was delivered),
     `validated` (every stage accepted the item unchanged), `passthrough` (`observe`
     mode delivered the original although a stage proposed a correction or a block),
@@ -352,6 +359,11 @@ The recorder (`ah agent record`) emits three span kinds through its session's
   `SpawnRequest` does, the local shim's `CommandStart` event does not),
   `process.command_args` (content: exported only with `include_command_args`) and the
   snapshot attributes below. A non-zero exit or a signal sets an error status.
+  Known limitation: the passthrough recorder takes the process it spawned as
+  the agent, which on a REST launch is the `ah <agent>` launcher, so there its
+  command spans are the launcher's children (the agent CLI and the capture
+  wrapper) rather than the agent's commands, and they carry no snapshot ids
+  (`issues/2026-11-10-the-recorder-takes-the-launcher-for-the-agent-so-commands-an-ah-launched-agent-runs-trigger-no-snapshots.org`).
 
 Snapshot association happens in the event fusion buffer
 (`EventFusionBuffer::attach_telemetry`), which sees every snapshot the recorder
@@ -631,8 +643,9 @@ exists between them.
   It installs its exporter from that table
   (`ah_cli::telemetry::DaemonTelemetry`, status component `ah-server`) and flushes
   it in the `otel-flush` shutdown phase, bounded at 2 s (the shutdown watchdog of
-  [Auto-Daemonization.md](Auto-Daemonization.md)). The daemon itself emits no span
-  yet: the `ah.campaign` span is emitted from M5, whose end-to-end trace needs it.
+  [Auto-Daemonization.md](Auto-Daemonization.md)). The daemon's only span is the
+  `ah.campaign` span its REST executor emits (below, "The campaign span"), and it
+  does not go through this exporter.
   Its REST executor (`TaskExecutor::session_telemetry_env`) adds to every session
   launch and relaunch, beside `AH_TRACEPARENT`:
   - `AH_TELEMETRY_SESSION` (`ah_otel::LaunchSessionAttributes`, JSON): the
@@ -656,6 +669,34 @@ exists between them.
   closed: its processes do not fall back to a resolution of their own, which
   lacks the database layers and their pins).
 
+- **The campaign span** (`ah.campaign`, `crates/ah-rest-server/src/campaign_telemetry.rs`):
+  the REST executor emits it for every campaign it runs — the spawn DAG of one
+  root session (a session with no parent), the Manager and every sub-session
+  created through `spawnSession` / `POST /api/v1/tasks/{id}/sub-sessions`. Its
+  context is the campaign context every session of the DAG derives
+  (`SessionTraceIds::derive(root, …).campaign`, the parent each recorder's
+  `ah.session` names) and it has no parent. It is emitted once, when the root
+  session ends — the executor observes its process exit, or stops or cancels it — and covers
+  the root's lifetime, from its creation (`created_at`) to its end (`ended_at`).
+  A sub-session that outlives the root still belongs to the trace (OpenTelemetry
+  lets a child end after its parent). Attributes: `ah.campaign_id` (the root
+  session id, the campaign key of `AH_TELEMETRY_SESSION`), `ah.session_id` of the
+  root, `ah.org_id`, `ah.team_id` when the root runs under a team, and an error
+  status when the root failed; no `ah.milestone_id` (the executor knows none). It
+  is exported with the **root session's own** `[telemetry.otel]` table — the table
+  its recorder and proxies use (`resolve_session_config`, the session's
+  organization and team database layers over its workspace files) — never the
+  daemon's host table, for the reason sessions never inherit the daemon's: one
+  repository's campaign must not reach a collector another repository, or the
+  host, configured. A root whose configuration sets no table, a disabled table or
+  one that fails validation emits no campaign span. The executor keeps one
+  exporter per distinct table (status component `ah-server`), started on first
+  use, scrubs the span with the recorder's telemetry shield (the executor holds no
+  session secret values) and flushes it, bounded at 5 s, in the background. A
+  campaign whose root was running when the daemon stopped is not emitted by the
+  next daemon (the executor that observes the root's end emits it). The loop
+  driver emits no campaign span: it neither propagates a trace context to the
+  sessions it launches nor runs an exporter.
 - **Recorder**: `ah agent record` (foreground and headless passthrough) and the
   direct launchers' in-process recorder set `RecordArgs::otel`
   (`ah_cli::telemetry::recorder_otel_setup`): an exporter of their own (component
@@ -800,4 +841,48 @@ shields the trace with a scanner that knows the canary as a session secret
 (replacement `[REDACTED]`); exports the prompt event for this trace only, so the
 replacement is visible at the collector; records the token and cost metrics inside
 the LLM span; flushes; and succeeds when the shield replaced the canary and the
-collector accepted all three spans with nothing dropped.
+collector accepted all three spans with nothing dropped. The self-test is
+`ah_otel::self_test::test_export`, which the REST route below runs too.
+
+### REST and WebUI Diagnostic Surface
+
+The daemon serves the same two diagnostics over REST, for the WebUI's telemetry
+health view (`crates/ah-rest-server/src/handlers/telemetry_otel.rs`; wire shapes in
+`crates/ah-rest-api-contract/src/telemetry_otel.rs`, camelCase; the route reference
+is [REST-Service/API.md](REST-Service/API.md) § "OpenTelemetry Export Health"):
+
+- `GET /api/v1/telemetry/otel/status` → the `ah telemetry status --json` document
+  (`ah_otel::status::status_document`) for the daemon: `configured` (its own
+  table, which the daemon exported from the host's layers at startup as
+  `AH_TELEMETRY_OTEL`, reported with source `configuration`), `processes` (every
+  status file in the daemon's status directory, each `active`, `stale` or
+  `stopped`) and `totals` over the active ones.
+- `POST /api/v1/telemetry/otel/test-export` (optional body `{ "timeoutSecs" }`,
+  1–60, default 15) → the self-test against the daemon's own table, with a
+  dedicated exporter reporting as `ah-server-test-export`; `200` with `ok`,
+  `accepted`, `canaryReplaced`, the exported, expected and dropped counts, the
+  canary's redaction count, the synthetic trace id and, when `ok` is false, which
+  check failed. `409` when no table is configured or a self-test is already
+  running (one at a time per daemon: each run starts an exporter and sends traffic
+  to the collector); `422` when the table cannot export (a validation error or a
+  missing credential variable, named, never its value).
+- **Authorization.** Both routes describe and drive the host's exporters: the
+  status lists every exporter process on the host whatever repository or
+  organization its session belongs to, and the self-test sends traffic to the
+  host's collector with the host's credentials. They are gated like the
+  admin-gated configuration reload's host-scoped `servers` subsystem: an
+  administrator (owner, admin, platform administrator, or a role that may manage
+  executors) on a single-tenant server — whose local owner is one — and only a
+  platform administrator on a multi-tenant server. A refusal is `403` and is
+  audit-logged; neither route is in the task-scoped SDK token's allowlist.
+- **What is returned.** Counters, presets, protocols and endpoints, which
+  validation guarantees carry no user-info. Never a header, a credential value or
+  the canary: the status files hold none, and the self-test reports only how many
+  times the canary was replaced.
+
+The WebUI's telemetry health view (Settings) polls the status route while it is
+visible and shows the configured exporter (preset, protocol, endpoint, source, and
+the error that stops it), every exporter's queue depth, exported span and metric
+point counts and redactions, an alert for any dropped items (by signal and reason)
+and for stale exporters, the totals, and a button that runs the self-test and
+shows its verdict.

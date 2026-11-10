@@ -5,7 +5,7 @@
   :recorded: 2026-11-10
   :observed_in: agent-harbor origin/agents 48abf70ad, Linux (nixos-ci-bare-003)
   :area: crates/ah-tui/src/record.rs (the command-trace task: DirectChildTracker, trace_direct_command), crates/ah-cli/src/agent/start.rs (the launch runs its command as a stand-in)
-  :related: issues/2026-11-09-snapshot-indicator-tests-for-codex-tui-cursor-tui-and-goose-record-no-snapshots-on-unchanged-code.org
+  :related: issues/2026-11-09-snapshot-indicator-tests-for-codex-tui-cursor-tui-and-goose-record-no-snapshots-on-unchanged-code.org, [[file:../milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org][OpenTelemetry-Observability-Export M5]]
   :END:
 
 * Observed
@@ -55,6 +55,19 @@
   claude --no-record ...=, as the REST server's executor and a task
   manager start a native agent), wherever snapshots or command spans come
   from the command trace rather than from hooks or tool-result events.
+
+  Seen again on the REST path by the OpenTelemetry M5 campaign test
+  (=e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_collector=,
+  =crates/ah-rest-server/tests/verification.rs=, 2026-11-10): every session
+  runs as =ah agent record --headless --passthrough -- ah claude …= (or
+  =ah codex …=), and the passthrough recorder takes =agent_pid= from
+  =PassthroughRecorder::child_pid()=, the =ah <agent>= launcher. Its exported
+  =ah.command_exec= spans are therefore =claude=, =codex= and the capture's
+  =llm-api-proxy=, none for the commands the agent ran (=sh -c 'echo … >
+  file'=), and none carries =ah.snapshot.pre_id= / =ah.snapshot.post_id=. The
+  test asserts only that every command span sits under a turn of a session of
+  the campaign, and the milestone's CoW-snapshot item stays open on this
+  issue.
 
 * Expected
 
