@@ -1534,6 +1534,12 @@ These points the decisions above leave to the implementation:
   the inbox and comes back under the same id while it is evaluated is not
   evaluated twice at once, and only a decision the Manager made counts toward
   the decision-time percentile of the fire margin.
+- **An evaluation that does not decide.** When the Manager or the store fails,
+  the operator opens the item while it is decided, or the wait changes under
+  it, the evaluation reached no decision on this wait and its point on the
+  schedule is not used up: it is retried a minute later (or when the item is
+  released), unlike an evaluation that defers. An ended turn is shown to the
+  Manager with no outstanding request: only a question is one.
 - **The hold.** The scheduler holds an item for as long as anything holds it
   open (`EvaluationHolds`): a viewing heartbeat for its session that has not
   lapsed ("What holds an item" above), or a hold taken in-process.

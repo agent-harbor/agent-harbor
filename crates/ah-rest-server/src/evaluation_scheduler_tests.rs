@@ -317,3 +317,27 @@ fn test_a_replan_inside_the_reach_margin_keeps_the_judged_deadline() {
         Some((2 * HOUR + 3 * MIN + 30_000, EvaluationReason::Elapsed))
     );
 }
+
+#[test]
+fn test_an_evaluation_that_did_not_decide_keeps_its_point() {
+    // The Manager failed at the acting bias (2 h): the point is not used up.
+    // The same evaluation is retried, not before the retry time, so a failure
+    // that repeats does not refire at once.
+    let mut timer = ItemTimer::new(ENTERED, AutoAnswerTiming::Elapsed);
+    let planned = timer.plan(&schedule(), None).expect("planned");
+    timer.start();
+    let retry_at = ENTERED + 2 * HOUR + millis(EVALUATION_RETRY);
+    timer.interrupted(planned, retry_at);
+    assert_eq!(
+        at(&timer),
+        Some((
+            2 * HOUR + millis(EVALUATION_RETRY),
+            EvaluationReason::Elapsed
+        ))
+    );
+    assert!(!timer.due(retry_at - 1));
+    assert!(timer.due(retry_at));
+    // When it is decided and deferred, the point is used up as usual.
+    defer(&mut timer, None);
+    assert_eq!(at(&timer), Some((3 * HOUR, EvaluationReason::Elapsed)));
+}

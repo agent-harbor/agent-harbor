@@ -88,6 +88,9 @@ const MESSAGE_CHARS: usize = 2_000;
 /// How soon a failed read of the inbox is retried.
 const INBOX_READ_RETRY: Duration = Duration::from_secs(5);
 
+/// How soon an evaluation that did not reach a decision is retried.
+pub const EVALUATION_RETRY: Duration = Duration::from_secs(60);
+
 // ---------------------------------------------------------------------------
 // Configuration
 
@@ -425,6 +428,21 @@ impl ItemTimer {
     }
 }
 
+impl ItemTimer {
+    /// The evaluation `planned` ended without reaching a decision on this
+    /// wait ([`EvaluationOutcome::NotEvaluated`]). Its point is not used up:
+    /// the same plan stands, not before `retry_at_ms`, so a failure that
+    /// repeats does not refire at once. A hold or a re-plan replaces it.
+    pub fn interrupted(&mut self, planned: PlannedEvaluation, retry_at_ms: u64) {
+        self.in_flight = false;
+        if !self.delivered {
+            let mut retry = planned;
+            retry.evaluation.at_ms = retry.evaluation.at_ms.max(retry_at_ms);
+            self.planned = Some(retry);
+        }
+    }
+}
+
 /// The earlier of two plans; a tie goes to the deadline, as in
 /// [`evaluation_at`].
 fn earliest(
@@ -499,8 +517,15 @@ impl DeadlineBasis {
 pub enum EvaluationOutcome {
     /// A decision was delivered to the session.
     Delivered,
-    /// Nothing was delivered; why, for the log.
+    /// The Manager decided and nothing was delivered: the boundary or the
+    /// held rule deferred it. The point is used up, and the item is planned
+    /// at its next one. Why, for the log.
     Deferred(String),
+    /// The evaluation did not reach a decision on this wait: the Manager or
+    /// the store failed, the operator opened the item, or the wait changed
+    /// under it. The point is not used up: the item is retried
+    /// ([`EVALUATION_RETRY`] later, or when it is released). Why, for the log.
+    NotEvaluated(String),
 }
 
 /// Decides an item and carries the decision out (module docs).
@@ -552,7 +577,7 @@ impl ManagerItemEvaluator {
         let outcome =
             match self.try_evaluate(item, planned, now_ms, elapsed, &mut decision_time).await {
                 Ok(outcome) => outcome,
-                Err(error) => EvaluationOutcome::Deferred(format!("failed: {error}")),
+                Err(error) => EvaluationOutcome::NotEvaluated(format!("failed: {error}")),
             };
         Evaluated {
             outcome,
@@ -569,7 +594,9 @@ impl ManagerItemEvaluator {
         decision_time: &mut Option<Duration>,
     ) -> anyhow::Result<EvaluationOutcome> {
         let Some(stored) = self.state.session_store.get_session(&item.session_id).await? else {
-            return Ok(EvaluationOutcome::Deferred("the session is gone".into()));
+            return Ok(EvaluationOutcome::NotEvaluated(
+                "the session is gone".into(),
+            ));
         };
         let categories = stored
             .manager_request
@@ -615,7 +642,9 @@ impl ManagerItemEvaluator {
         // The bias is the curve's at the elapsed schedule's time, which a
         // hold does not advance.
         let shown_now = entered_ms.saturating_add(millis(elapsed));
-        if let Some(request_id) = item.request_id.as_ref() {
+        // Only a question is an outstanding request: an ended turn's park
+        // carries the stop hook's id, which is not a request to answer.
+        if let Some(request_id) = item.request_id.as_ref().filter(|_| held) {
             context.outstanding_requests.push(OutstandingRequest::opened(
                 request_id.clone(),
                 item.question.clone().unwrap_or_default(),
@@ -656,14 +685,14 @@ impl ManagerItemEvaluator {
         // The operator may have opened the item while the Manager decided:
         // an open item is not acted on (the hold), whatever was decided.
         if self.holds.is_held(&item.id) {
-            return Ok(EvaluationOutcome::Deferred(
+            return Ok(EvaluationOutcome::NotEvaluated(
                 "the operator opened the item".into(),
             ));
         }
         // The operator may have answered while the Manager decided: their
         // answer ends the timeline, so deliver only to the same wait.
         if !self.still_waiting(item).await {
-            return Ok(EvaluationOutcome::Deferred(
+            return Ok(EvaluationOutcome::NotEvaluated(
                 "the session no longer waits on this item".into(),
             ));
         }
@@ -805,6 +834,21 @@ struct Finished {
     evaluated: Evaluated,
 }
 
+/// Sends its [`Finished`] when dropped: at the end of the evaluation, or
+/// while a panic unwinds it.
+struct FinishedReport {
+    tx: tokio::sync::mpsc::UnboundedSender<Finished>,
+    finished: Option<Finished>,
+}
+
+impl Drop for FinishedReport {
+    fn drop(&mut self) {
+        if let Some(finished) = self.finished.take() {
+            let _ = self.tx.send(finished);
+        }
+    }
+}
+
 /// Start the scheduler when the server was given a Manager LLM; `None`
 /// otherwise.
 pub fn start_evaluation_scheduler(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
@@ -888,18 +932,37 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
                 reason = ?planned.evaluation.reason,
                 "evaluation scheduler: evaluating"
             );
-            tokio::spawn(async move {
-                let evaluated = evaluator.evaluate(&item, planned, now_ms, elapsed).await;
-                let _ = finished_tx.send(Finished {
+            // The report is sent when it is dropped, at the evaluation's end
+            // or while a panic unwinds it, so the item is never left in
+            // flight for good.
+            let mut report = FinishedReport {
+                tx: finished_tx,
+                finished: Some(Finished {
                     item_id,
                     planned,
                     fired_at: elapsed,
-                    evaluated,
-                });
+                    evaluated: Evaluated {
+                        outcome: EvaluationOutcome::NotEvaluated("the evaluation panicked".into()),
+                        decision_time: None,
+                    },
+                }),
+            };
+            tokio::spawn(async move {
+                let evaluated = evaluator.evaluate(&item, planned, now_ms, elapsed).await;
+                if let Some(finished) = report.finished.as_mut() {
+                    finished.evaluated = evaluated;
+                }
             });
         }
+        // After a failed read only the retry wakes the loop: a planned time
+        // already past would otherwise return at once and spin. An item whose
+        // earlier evaluation is still running (it re-entered the inbox under
+        // the same id) waits for that evaluation's end, which wakes the loop.
         let next = tracked
-            .values()
+            .iter()
+            .filter(|_| read.is_some())
+            .filter(|(id, _)| !evaluating.contains(*id))
+            .map(|(_, entry)| entry)
             .filter(|entry| !entry.timer.is_held() && !entry.timer.in_flight)
             .filter_map(|entry| entry.timer.planned())
             .map(|planned| planned.evaluation.at_ms)
@@ -928,14 +991,24 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
                 if let Some(took) = done.evaluated.decision_time {
                     times.record(took);
                 }
-                let delivered = done.evaluated.outcome == EvaluationOutcome::Delivered;
-                if let EvaluationOutcome::Deferred(why) = &done.evaluated.outcome {
-                    tracing::info!(item = %done.item_id, %why, "evaluation scheduler: deferred");
-                }
-                if let Some(entry) = tracked.get_mut(&done.item_id) {
-                    entry.timer.finished(done.fired_at, done.planned, delivered);
-                    let schedule = Schedule { decision_p90: times.p90(), ..schedule };
-                    entry.replan(&schedule);
+                let Some(entry) = tracked.get_mut(&done.item_id) else {
+                    continue;
+                };
+                let schedule = Schedule { decision_p90: times.p90(), ..schedule };
+                match &done.evaluated.outcome {
+                    EvaluationOutcome::Delivered => {
+                        entry.timer.finished(done.fired_at, done.planned, true);
+                    }
+                    EvaluationOutcome::Deferred(why) => {
+                        tracing::info!(item = %done.item_id, %why, "evaluation scheduler: deferred");
+                        entry.timer.finished(done.fired_at, done.planned, false);
+                        entry.replan(&schedule);
+                    }
+                    EvaluationOutcome::NotEvaluated(why) => {
+                        tracing::warn!(item = %done.item_id, %why, "evaluation scheduler: not evaluated; retrying");
+                        let retry_at = unix_ms(clock.now()).saturating_add(millis(EVALUATION_RETRY));
+                        entry.timer.interrupted(done.planned, retry_at);
+                    }
                 }
             }
         }
