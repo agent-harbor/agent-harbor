@@ -1,0 +1,123 @@
+#+TITLE: The recorder takes the launcher for the agent, so the commands an ah-launched agent runs trigger no snapshots
+* Issue
+  :PROPERTIES:
+  :status: open (UX hunt, 2026-11-10; found while reproducing the snapshot-indicator issue of 2026-11-09)
+  :recorded: 2026-11-10
+  :observed_in: agent-harbor origin/agents 48abf70ad, Linux (nixos-ci-bare-003)
+  :area: crates/ah-tui/src/record.rs (the command-trace task: DirectChildTracker, trace_direct_command), crates/ah-cli/src/agent/start.rs (the launch runs its command as a stand-in)
+  :related: issues/2026-11-09-snapshot-indicator-tests-for-codex-tui-cursor-tui-and-goose-record-no-snapshots-on-unchanged-code.org
+  :END:
+
+* Observed
+
+  =snapshot_indicator_goose= fails on unchanged code:
+  =AHR replay for headless goose recording ... should contain at least 5
+  snapshots, found 1=. Its snapshot trace log shows why. The recorder takes
+  =agent_pid= from its own child, which is the recorded command
+  =ah goose ...=, and counts as the agent's commands only the processes
+  whose parent is that PID:
+
+  #+begin_example
+  [cmdtrace] task started, agent_pid=Some(1263914), ...
+  [cmdtrace] START exe=.../debug/ah pid=1263914 ppid=Some(1263559) direct=false
+  [cmdtrace] START exe=.../debug/ah pid=1263924 ppid=Some(1263914) direct=true
+  [cmdtrace] START exe=.../goose-1.50.1/bin/goose pid=1263924 ... SKIPPED(duplicate_start)
+  [expected #003] EXPECTED tool=developer__shell id=goose-shell-read-config may_modify_fs=true pending=2
+  [cmdtrace] START exe=.../debug/ah-command-relay pid=1227511 ppid=Some(1227370) direct=false
+  [cmdtrace] START exe=.../bash-5.3p9/bin/bash pid=1227511 ppid=Some(1227370) direct=false
+  ...
+  [cmdtrace] END 1263924 key=1263924:pid:1263924 exit=Some(0) ACCEPTED(pending_remaining=8)
+  #+end_example
+
+  In =ah agent record= (=execute()=) on Unix the recorder's child is the
+  command supervisor (a re-exec of =ah=, =ah_proc_contain::command_supervisor=,
+  =record.rs= around the supervisor spawn), not the recorded command. The
+  supervisor forks the recorded =ah goose ...=, which, with
+  =--working-copy in-place= and no request capture, =exec=s goose
+  (=crates/ah-cli/src/agent/start.rs=, =agent.exec(config)=): the fork is
+  reported three times as =ah= and then twice as goose, under one PID. So
+  goose is the supervisor's child, every command goose runs is a grandchild
+  of =agent_pid=, none is counted, and the one direct child, goose itself,
+  has its exit accepted as a tool's snapshot. Other launches put more
+  between the recorder and the agent: the =sh -c= stdin-prompt wrapper of
+  =ah claude=, =ah codex= and =ah gemini= in print mode
+  (=crates/ah-agents/src/prompt_stdin.rs=), =ah agent start='s stand-in when
+  it waits for its command, and the request-capture wrapper
+  (=llm-api-proxy raw-tls-mitm-launch=), which runs the agent as its child.
+  A run with =AH_REQUEST_CAPTURE=0= fails the same way.
+
+  The OpenTelemetry export's =ah.command_exec= spans use the same rule
+  (=trace_direct_command=), so an ah-launched agent exports its own
+  process as its one command and none of the commands it runs.
+
+  Every recording through the command supervisor is affected, an agent
+  recorded directly included, and every recording of =ah <agent>= (=ah agent record -- ah
+  claude --no-record ...=, as the REST server's executor and a task
+  manager start a native agent), wherever snapshots or command spans come
+  from the command trace rather than from hooks or tool-result events.
+
+* Expected
+
+  =specs/AHR-Event-Fusion.md=, "How the shim identifies top-level
+  executions": the top-level execution is the process spawned directly by
+  the agent. Agent Harbor's own launch processes between the recorder and
+  the agent (=ah agent start=, the capture wrapper) are not the agent, as
+  =specs/LLM-Request-Capture.md= requires a captured launch to look like
+  one in which the agent replaced the launcher. A command the agent runs
+  takes a snapshot; the agent's own exit does not.
+
+* What does not fix it (2026-11-10)
+
+  A classifier by program name was written and rejected by its adversarial
+  reviewer, and not pushed: the recorder's child was taken for a launcher
+  when its program was =ah=, a launcher's child running =llm-api-proxy= for
+  a launcher, and a launcher's child running anything else for the agent.
+  It made =snapshot_indicator_goose= pass, but only because the command
+  supervisor (also =ah=) was taken for the launcher, and it gets other real
+  trees wrong:
+
+  - an agent recorded directly: the supervisor is taken for the agent, as
+    before;
+  - a capture-wrapped launch under the supervisor (supervisor, =ah=,
+    =llm-api-proxy=, agent): the launcher stays =ah= and nothing below it
+    is classified;
+  - the stdin-prompt =sh -c= wrapper is taken for the agent;
+  - the Nix-installed =ah= is a =makeWrapper= script that runs
+    =.ah-wrapped= (=nix/packages.nix=), which the shim reports by
+    =current_exe()=, so no name test on =ah= matches it;
+  - =ah agent start='s own children before the agent (the =--version=
+    probes, =git=) are taken for the agent;
+  - it depends on the order in which processes report, each on its own
+    connection, and never re-judges a process.
+
+* Design decision needed
+
+  The anti-halting monitor already identifies the agent below Agent
+  Harbor's launch, and its rule is specified
+  (=crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs=, "What
+  a command is"): the recorded command, started by the recorder or by the
+  command supervisor; a process an Agent Harbor launcher marked with
+  =AH_AGENT_LAUNCHED_BY= (=ah <agent> --no-record=, the stdin-prompt
+  wrappers, the request-capture launcher and every ACP launch set it); and
+  what agent-side processes start that is not a command-string shell. The
+  recorder's snapshot trigger and its =ah.command_exec= spans should not
+  keep a second, weaker rule. =CoreSessionEvent::CommandStart= carries no
+  environment, so either the marker (or the agent-side verdict) is carried
+  to the recorder's command-trace task, or the task consumes the
+  anti-halting classifier's decisions.
+
+  Either way it decides whether a command-trace snapshot is taken for what
+  anti-halting calls a command (a command-string shell the agent starts)
+  or, as =specs/AHR-Event-Fusion.md= says now, for any process the agent
+  starts directly. That is a change to the spec's definition and needs a
+  human decision before the fix is written.
+
+* Reproduce
+
+  The cell spawns the =ah= the tree builds, so it needs the recipe that
+  builds the helper binaries (=test-rust-package-focused= does not):
+
+  #+begin_src sh
+  just test-rust-package ah-tui -E \
+    'binary(snapshot_indicator_integration) & test(=snapshot_indicator_goose)'
+  #+end_src
