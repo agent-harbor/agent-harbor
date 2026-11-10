@@ -3,9 +3,12 @@
 
 * Issue
   :PROPERTIES:
-  :status: THREE of the four gate causes FIXED here, plus three macOS defects
-           and one hook-wrapper defect the landing uncovered; one cause owned
-           upstream; one host/network
+  :status: lint, webui, both devshells and two deploys GREEN on e184414df9;
+           five tree defects FIXED here (stale hash + guard, the suite's
+           database bound, the inherited SKIP, BOTH contract readers of the
+           renamed hash map, and macOS's /bin/sh in the OTel passthrough test),
+           plus three macOS defects and one hook-wrapper defect; Build package
+           on macOS is m3's disk, Rust tests on Linux is the contended runner
   :gate: lint, Build package (both), Rust tests, Deploy WebUI (required on dev)
   :END:
 
@@ -437,3 +440,153 @@
   environmental, and they were a production bug that had been quietly disarming
   a commit gate on every Mac. "Passes in CI, fails here" is a thing to explain,
   not a thing to excuse.
+
+* The next head, e184414df9: six of ten green, and one of the four reds was mine
+
+  The gate settled on e184414df9 as *green=5 red=5*, and the watcher's last
+  block was misleading in one place: it recorded =lint= as =failure=, which was
+  an earlier attempt's check run. The authoritative rollup for PR #663 has
+  =lint= *green*, so the honest count is six conclusive greens:
+
+  | context                            | verdict   | cause                          |
+  |------------------------------------+-----------+--------------------------------|
+  | =lint=                             | green     | --                             |
+  | =webui=                            | green     | --                             |
+  | =Build devshell | x86_64-linux=    | green     | --                             |
+  | =Build devshell | aarch64-darwin=  | green     | --                             |
+  | =Deploy Docs site=                 | green     | --                             |
+  | =Deploy Website=                   | green     | --                             |
+  | =Build package | x86_64-linux=     | *red*     | my =gitDeps= rename, again     |
+  | =Build package | aarch64-darwin=   | *red*     | host: nix auto-GC mid-build    |
+  | =Rust tests=                       | *red*     | contended Linux runner         |
+  | =Deploy WebUI=                     | cancelled | --                             |
+
+  =lint= going green is the whole of what the previous head's work was for: the
+  batching fix, the three eslint errors it uncovered, and the registry-contract
+  parse all held on the first run that reached them.
+
+** The same rename broke a second contract test, and I had only looked for one
+
+  The Linux =Build package= failed in =Verify ah-migrate reproducibility=:
+
+  #+begin_example
+  ContractError: Nix SQLx fixed-output hash: expected 1 occurrence(s) of
+  '"sqlx-core-0.8.0" = "sha256-DmsUTGfKKF4rSQEJwfGQriKRT+0Lh8vlS6w/hGBJlcM=";',
+  got 0
+  #+end_example
+
+  =tests/ah_migrate_reproducibility_contract.py= reads the hash out of
+  =nix/packages.nix= in the flat =name = hash;= form the rename replaced --
+  exactly the break I had already found and fixed in
+  =tests/cargo_registry_contract.py=. Two readers, one shape; I fixed the one
+  the failing check named and did not go looking for the other.
+
+  The grep that would have found it in one line is the grep I should have run
+  before pushing the rename at all:
+
+  #+begin_src sh
+    git grep -lE 'sqlx-core-0\.8\.0|gitDepHashes|gitDeps'
+  #+end_src
+
+  It names eight files: =nix/packages.nix=, two docs, three issue/milestone
+  notes, and *both* contract tests. The lesson is not "run the tests" -- the
+  Nix gate needs a runner -- it is that *renaming a data shape is a
+  whole-repository edit*, and the set of readers is cheap to enumerate and
+  expensive to guess.
+
+  *Fixed* the same way as its sibling, and a little stronger: the parse now
+  requires the annotated form and checks the revision *and* the hash against
+  the two constants the file already carried (=SQLX_REV=, =SQLX_FOD=), so a
+  lock bump that moves one without the other is refused rather than reported as
+  a hash change. Verified red → green locally: the contract now prints
+  =validated production sources and gitlink-only advance regression; rejected 43
+  hostile mutations=, which is the same mutation count as before the change, so
+  nothing was traded away for the new parse.
+
+** The macOS =Build package= died inside a nix auto-GC, with the host at 96%
+
+  =ah-webui-csr= failed with =builder failed with exit code 1= and no message
+  of its own: its last log line is =Link step=, the yarn phase that writes the
+  2.7 GiB of =node_modules= the derivation needs. Thirty seconds earlier the
+  same job log reads:
+
+  #+begin_example
+  running auto-GC to free 81477894144 bytes
+  waiting for the big garbage collector lock...
+  #+end_example
+
+  m3's store is at *96% (78 GB free of 1.9T)*, so the nix daemon hit =min-free=
+  and started collecting while a build was linking tens of thousands of files
+  into it. This is the third time in this campaign that m3's disk has taken a
+  required check down, and the previous two were the same shape: a build that
+  fails with no diagnosis of its own, in a window where the store was being
+  reclaimed.
+
+  Deliberately *not* acted on here beyond reporting it: freeing space on m3 is
+  the operator's and =main-manager='s call, not this session's. The remedy for
+  the check is a re-run of that one job; the remedy for the class is headroom.
+
+  The control is on this branch rather than on dev: =Build package |
+  aarch64-darwin= was *green on head bdad106c01*, three heads earlier, so the
+  tree builds on macOS. The only other macOS failure of this leg on this branch
+  was babd3eff2e's, and that one named its cause out loud -- =error: Cannot
+  build vt100-0.16.2.drv=, the stale fixed-output hash this change fixed. A
+  build that fails *without* naming anything is the host's signature, not the
+  tree's.
+
+** =/bin/sh= cannot carry the command-trace shim on a Mac, and a test required it
+
+  =Rust tests | aarch64-darwin= had one failure:
+
+  #+begin_example
+  ah-tui record::passthrough_otel_tests::
+    passthrough_recorder_exports_its_session_turn_and_command_spans_and_hands_off_turns
+  panicked at crates/ah-tui/src/record.rs:21523:9:
+  the command-trace bridge runs
+  #+end_example
+
+  The test's stand-in agent reports =$AH_CMDTRACE_SOCKET=, and it was empty.
+  That is not a bridge that failed to start; it is a bridge the recorder
+  *correctly refused to inject*. The recorded command is =/bin/sh=, and on this
+  hardware:
+
+  #+begin_src sh
+    $ lipo -archs /bin/sh
+    x86_64 arm64e
+  #+end_src
+
+  An =arm64e= image the kernel runs with pointer authentication is
+  =Incompatibility::PointerAuthentication= to
+  =exec_image_compat::injection_verdict= -- dyld would terminate it under an
+  inserted library -- so =recorded_image_blocker_in= returns =Some=,
+  =inject_command_trace_shim= is false, and =record.rs= says so in a =warn!=
+  before handing the agent an environment with no socket in it. Every word of
+  that is already written down in =crates/ah-recorder/src/agent_shell.rs='s
+  module docs, which exist *because* =/bin/sh=, =/bin/bash= and =/bin/zsh= are
+  all unusable for this on macOS. The product is right and loud; the test
+  asserted the opposite.
+
+  It is also not flaky, and not the already-merged =01a543d451= ("every
+  launcher reuses the shim it runs under"), which is an ancestor of this head:
+  the condition is a property of the image on disk, so this test could never
+  have passed on an Apple Silicon Mac.
+
+  *Fixed* by asking for the shell the session itself would be routed onto
+  rather than naming one:
+
+  #+begin_src rust
+    let routing = ah_recorder::agent_shell::route_agent_shell(
+        std::path::Path::new("/bin/sh"),
+        std::env::var_os("PATH").as_deref(),
+    )
+    .expect("this host must have a shell the command-trace shim runs inside");
+    args.command = routing.shell.to_string_lossy().into_owned();
+  #+end_src
+
+  =route_agent_shell= is the product's own answer to this question, and
+  =crates/ah-recorder/tests/enforcement_self_test.rs= already uses it in a test
+  this way. Off macOS it returns the preferred shell unchanged, so the Linux
+  run of this test is byte-for-byte what it was. On macOS it picks a shell that
+  passes *both* questions -- one injection would not kill and one dyld would
+  not ignore -- and if the host has none, the failure says that instead of "the
+  command-trace bridge runs".

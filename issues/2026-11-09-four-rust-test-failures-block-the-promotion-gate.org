@@ -3,7 +3,13 @@
 
 * Issue
   :PROPERTIES:
-  :status: TWO FIXED here; one host-induced; one already filed elsewhere
+  :status: TWO test defects FIXED here; the Linux shard draws a different
+           failing set every run and has not been green since 2026-11-04, so
+           the cause is capacity -- and the four cells of the current head were
+           in no nextest resource group at all, which IS fixed here; the
+           config's own detector of ungrouped PTY suites is itself red about
+           four MORE of them and the gate has not been running it; one
+           host-induced; the rest already filed elsewhere
   :gate: Rust tests (required on dev)
   :END:
 
@@ -153,3 +159,148 @@
   The honest statement of the campaign's position is that *two more real test
   defects are fixed and the remaining Rust-test failures are either host-induced
   or already owned elsewhere* -- not that the gate is one push away.
+
+* The evidence that settles it: the Linux shard draws a different set every run
+
+  On e184414df9 the Linux shard failed with the *same four* tests as a9e5c3362f
+  -- which looked, for a moment, like a deterministic tree failure worth
+  reopening. It is not. Sampling =Rust tests | x86_64-linux= across five heads:
+
+  | head       | run         | failures on the Linux shard                              |
+  |------------+-------------+----------------------------------------------------------|
+  | e184414df9 | 42679569182 | the three =recorder_daemon_channel= cases + =unsandboxed_native_stop_reaps_agent_tree= |
+  | babd3eff2e | 42620664143 | 14 =ah-cli run_sessions::tests= / =session_report= cases |
+  | bdad106c01 | 42586252829 | 12 =ah-cli detach= / =run_sessions= cases               |
+  | a9e5c3362f | 42508069873 | the four of this issue                                   |
+  | 3a45bd4883 | 42480827856 | =ah-background audio=, =ah-cloud-vm enrollment=, =ah-rest-server vm_sessions= |
+  | 897c19db38 | 42459344820 | two =ah-cli agent::start::tests= sandbox-environment cases |
+
+  Six runs, six different sets, *no run green*, and the sets do not nest. The
+  =run_sessions= block is gone on the current head because 46f8fda9e1 raised
+  the launch-database bound the product keeps -- that one was a real tree
+  defect and it stayed fixed. What is left is a different draw from the same
+  hat each time, which is the signature of capacity rather than of code: these
+  are tests that launch real processes, real daemons and real tmux servers and
+  wait tens of seconds for them, on a runner that is also doing other work.
+
+  So =Rust tests= is not one bug away from green. The check has not been green
+  on this shard since at least 2026-11-04, and the way to a green run is a host
+  that can meet the suite's timings -- fewer concurrent jobs on
+  gpu-server-001, or this suite given a lane of its own -- not another round of
+  assertion rewrites. Converting more of these to orderings is still worth
+  doing where the assertion really is measuring the host (this campaign has
+  converted four of eight), but it cannot be the plan for the gate.
+
+* A smaller finding: this fixture cannot report why a launch failed
+
+  All three =recorder_daemon_channel= failures land in =wait_for_session_id=:
+
+  #+begin_src rust
+    assert!(
+        Instant::now() < deadline,
+        "the fake agent never started; launch log: {}",
+        self.log.display()
+    );
+  #+end_src
+
+  =self.log= is =AH_LOG_FILE=, which =ah= writes once it is running, and the
+  launch itself is spawned with =.stdout(Stdio::null()).stderr(Stdio::null())=.
+  So in the one case the message exists for -- the launch never getting far
+  enough to produce a session id -- there is nothing to read: the log it names
+  may not exist, and whatever =ah= printed on the way out was discarded. The
+  uploaded =test-logs= artifact for the run holds 936 files and none of them is
+  this launch.
+
+  Worth fixing (capture the launch's output to a file beside the log and quote
+  its tail in the panic), and deliberately *not* fixed here: it is a change to
+  a Linux-only fixture that this macOS session cannot run, in a file owned by
+  the two 2026-10-12 issues above. Recorded so that whoever takes those does
+  not start where I did, with a failure that names a file that is not there.
+
+* The lane these four were missing, from inside the repository
+
+  "A lane of its own" turned out to be available without touching a runner.
+  =.config/nextest.toml= already carries the mechanism and the reasoning for it:
+
+  #+begin_quote
+  PTY, editor, and rendered TUI stress tests all consume the same finite host
+  capacity: pseudo-terminals, GUI/Xvfb clients, multiplexer processes, daemon
+  trees, and several gigabytes of resident memory. [...] Keep one shared
+  capacity pool so at most two host-interactive processes overlap.
+  #+end_quote
+
+  =host-interactive-e2e = { max-threads = 2 }=, and some thirty overrides put
+  binaries into it -- =recorder_relay_e2e= among them, for running "the recorder
+  on a real pseudo-terminal". =recorder_daemon_channel= launches a real =ah=
+  session per cell (daemon, recorder, agent, and a *private tmux server* for the
+  tmux cells) and =unsandboxed_stop_reaps_agent_tree= launches a process tree and
+  waits for three pids to appear. Both were in **no group at all**, so they ran
+  fully parallel against a 22,000-test suite. Three cells of the first expiring
+  within 100 ms of each other is what that looks like from the outside.
+
+  They are invisible to the config's own guard, too:
+  =detected_pty_test_sources_are_accounted_for_by_resource_group= discovers
+  PTY-heavy sources and requires each one to be grouped, and neither file is in
+  =COVERED_PTY_SOURCES= or =PTY_SOURCES_IN_SERIALIZED_GROUPS= -- the detector
+  looks for direct pseudo-terminal use, and a test that drives a *tmux server*
+  owns a terminal without ever naming one. Worth widening; not widened here.
+
+  *Fixed* by adding both binaries to =host-interactive-e2e= with the house
+  style's one-clause-per-line filter. Not a single assertion is touched, which
+  is the point: =tmux_areq2_view_first_content_under_1s_private_tmux= measures
+  AREQ2 itself, so relaxing its budget would delete the requirement, while
+  giving it a host that is not starved is the only way the requirement can be
+  measured at all.
+
+  This is a hypothesis with a mechanism, not a proof: the evidence is the
+  simultaneity of the three expiries and the absence of any grouping, and the
+  verification is the next Linux shard. If these four come back on a run where
+  the pool held, the reading was wrong and the cause is outside the suite.
+
+* And the detector that would have said so has not been running
+
+  Adding the override above meant running the config's own guard,
+  =cargo-test-catalog::nextest_resource_config_tests=, and 64 of its 65 cases
+  pass. The one that fails is the one that matters here:
+
+  #+begin_example
+  detected_pty_test_sources_are_accounted_for_by_resource_group
+  found PTY/terminal-heavy test sources that are not listed in
+  COVERED_PTY_SOURCES (or PTY_SOURCES_IN_SERIALIZED_GROUPS) and therefore may
+  be missing nextest resource control:
+  crates/ah-agent-activity/tests/probe_tmux.rs
+  crates/ah-cli/src/run_sessions.rs
+  crates/ah-cli/tests/remote_llm_proxy_e2e.rs
+  crates/ah-cli/tests/session_state_scenarios_e2e.rs
+  #+end_example
+
+  None of those four is the two binaries grouped above, and the failure is not
+  caused by the grouping: stashing every working-tree change and running the
+  same binary at the committed head e184414df9 reports the identical four. It is
+  a pre-existing condition of the branch.
+
+  It is also a condition *the gate never reported*. The Linux shard of run
+  42679569182 uploaded its junit: 22,144 test cases, =failures="0"=, and the
+  string =nextest_resource_config_tests= appears in it **zero** times, while its
+  sibling lib tests appear 425 times. The binary was compiled in that job and
+  then not run. Nothing in =.config/nextest.toml= or the crate's =Cargo.toml=
+  excludes it, so why it is absent is still open -- but the consequence is not:
+  the detector whose whole job is to find PTY-heavy suites without resource
+  control has been failing, about four such suites, unobserved.
+
+  That is the third gate this campaign has found answering a narrower question
+  than it appeared to, after =verify-clippy-scope= (reporting on a hook deleted
+  out from under it) and =run-eslint.py= (reporting on a prefix of the file
+  list). It is also a direct explanation for this issue's main finding: the
+  Linux shard draws a different failing set every run partly because four
+  terminal-heavy sources are scheduled against everything else, and one of them
+  -- =crates/ah-cli/src/run_sessions.rs= -- is where babd3eff2e's fourteen
+  failures came from.
+
+  *Not fixed here, and named so it is not lost.* Grouping these four is not the
+  one-line change the two above were: =run_sessions.rs= is a =#[cfg(test)]=
+  module of hundreds of unit tests, and moving all of them into a two-slot pool
+  would trade a flake for a much longer run. It needs a selector narrow enough
+  to catch the launch-driving cases and leave the table-driven ones alone, and
+  the question of why the gate does not run the detector has to be answered
+  first -- a fix verified only locally would be a fix nothing watches.
