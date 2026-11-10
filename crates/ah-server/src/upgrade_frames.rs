@@ -15,7 +15,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use ah_core::task_manager_wire::{RunnerReplacingPayload, UpgradePreparedPayload};
+use ah_core::task_manager_wire::{
+    RunnerReplacingPayload, UpgradePrepareOutcome, UpgradePreparedPayload,
+};
 
 /// What one session's runner reported.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -39,7 +41,15 @@ impl UpgradeFrames {
 
     /// The runner answered `PrepareUpgrade`.
     pub fn note_prepared(&self, session_id: &str, payload: UpgradePreparedPayload) {
-        self.lock().entry(session_id.to_string()).or_default().prepared = Some(payload);
+        let mut sessions = self.lock();
+        let frames = sessions.entry(session_id.to_string()).or_default();
+        if payload.outcome() == UpgradePrepareOutcome::Aborted {
+            // The transition did not go on (an abort after the fence is
+            // answered `aborted` again): the fence the runner announced is
+            // over.
+            frames.replacing = None;
+        }
+        frames.prepared = Some(payload);
     }
 
     /// The runner announced its fence.
@@ -81,5 +91,22 @@ mod tests {
         );
         frames.forget("b");
         assert_eq!(frames.get("b"), None);
+    }
+
+    /// An aborted answer ends the fence the runner announced: the transition
+    /// did not go on, so the daemon must not read the session as replacing.
+    #[test]
+    fn an_aborted_answer_clears_the_announced_fence() {
+        let frames = UpgradeFrames::default();
+        frames.note_prepared("a", UpgradePreparedPayload::fenced());
+        frames.note_replacing("a", RunnerReplacingPayload::upgrade(1, "1", "2"));
+        assert!(frames.get("a").is_some_and(|f| f.replacing.is_some()));
+        frames.note_prepared("a", UpgradePreparedPayload::aborted("composer-not-cleared"));
+        let a = frames.get("a").expect("a is known");
+        assert_eq!(a.replacing, None, "the fence is over");
+        assert_eq!(
+            a.prepared,
+            Some(UpgradePreparedPayload::aborted("composer-not-cleared"))
+        );
     }
 }
