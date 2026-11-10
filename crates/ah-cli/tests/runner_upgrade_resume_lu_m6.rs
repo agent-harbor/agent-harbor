@@ -65,12 +65,24 @@ const SESSION: &str = "sess-resume";
 const PROMPT: &str = "do the task nobody must submit twice";
 const PATIENCE: Duration = Duration::from_secs(90);
 
+/// How the stand-in `claude` behaves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Agent {
+    /// Reads whole lines; `/exit` ends it, as Claude Code's does.
+    Plain,
+    /// As `Plain`, but never obeys `/exit`: the runner has to retire it.
+    IgnoresExit,
+    /// A composer that holds the text typed into it and edits it by key (a
+    /// bracketed paste, Backspace, Ctrl-U to clear it), submitting on Enter:
+    /// the shape of Claude Code's input line, to test unsent input.
+    Composer,
+}
+
 /// The stand-in `claude`: its argv and every line it is sent go to
-/// `agent.log`; `/exit` ends it, as Claude Code's does.
-fn agent_script(dir: &Path) -> String {
-    format!(
-        r#"#!/bin/sh
-if [ "$1" = "--version" ]; then echo "2.1.312 (Claude Code)"; exit 0; fi
+/// `agent.log`.
+fn agent_script(dir: &Path, agent: Agent) -> String {
+    let preamble = format!(
+        r#"if [ "$1" = "--version" ]; then echo "2.1.312 (Claude Code)"; exit 0; fi
 D='{dir}'
 echo "$$" >> "$D/agent.pids"
 {{ echo START; for a in "$@"; do echo "arg:$a"; done; }} >> "$D/agent.log"
@@ -83,16 +95,56 @@ echo "native:$id" >> "$D/agent.log"
 # The resumed conversation is named on the composer's own footer, so a screen
 # drawn later still shows it (a clear would erase a line printed before it).
 mark=""; [ "$resumed" = 1 ] && mark=" RESUMED-CONVERSATION"
-draw() {{ printf '\033[2J\033[H────────────────────────\r\n❯ \r\n────────────────────────\r\n  ? for shortcuts%s\r\n' "$mark"; }}
+"#,
+        dir = dir.display()
+    );
+    let body = match agent {
+        Agent::Plain | Agent::IgnoresExit => {
+            let on_exit = if agent == Agent::Plain {
+                r#"printf 'bye\r\n'; exit 0"#
+            } else {
+                "true"
+            };
+            format!(
+                r#"draw() {{ printf '\033[2J\033[H────────────────────────\r\n❯ \r\n────────────────────────\r\n  ? for shortcuts%s\r\n' "$mark"; }}
 draw
 while IFS= read -r line; do
   echo "got:$line" >> "$D/agent.log"
-  if [ "$line" = "/exit" ]; then printf 'bye\r\n'; exit 0; fi
+  if [ "$line" = "/exit" ]; then {on_exit}; fi
   draw
 done
-"#,
-        dir = dir.display()
-    )
+"#
+            )
+        }
+        Agent::Composer => r#"buf=""
+draw() {
+  printf '\033[2J\033[H────────────────────────\r\n❯ %s\r\n────────────────────────\r\n  ? for shortcuts%s\r\n' "$buf" "$mark"
+  echo "composer:$buf" >> "$D/agent.log"
+}
+stty raw -echo 2>/dev/null
+draw
+while IFS= read -rsn1 ch; do
+  case "$ch" in
+    $'\r'|$'\n'|"")
+      echo "got:$buf" >> "$D/agent.log"
+      if [ "$buf" = "/exit" ]; then printf 'bye\r\n'; exit 0; fi
+      buf=""; draw;;
+    $'\x15') buf=""; draw;;
+    $'\x05') ;;
+    $'\x7f') buf="${buf%?}"; draw;;
+    $'\x1b') IFS= read -rsn5 -t 1 _marker;;
+    *) buf="$buf$ch"; draw;;
+  esac
+done
+"#
+        .to_string(),
+    };
+    let interpreter = if agent == Agent::Composer {
+        "#!/usr/bin/env bash\n"
+    } else {
+        "#!/bin/sh\n"
+    };
+    format!("{interpreter}{preamble}{body}")
 }
 
 /// What the stand-in daemon saw.
@@ -100,6 +152,8 @@ struct Daemon {
     control: Arc<Mutex<Vec<TaskManagerMessage>>>,
     /// Every event other than an activity observation, as text.
     other_events: Arc<Mutex<Vec<String>>>,
+    /// Every activity observation, as `name:payload`.
+    observations: Arc<Mutex<Vec<String>>>,
     to_runner: mpsc::UnboundedSender<TaskManagerMessage>,
     /// How many control connections registered.
     registrations: Arc<Mutex<usize>>,
@@ -109,13 +163,15 @@ impl Daemon {
     fn start(socket: &Path) -> Self {
         let control = Arc::new(Mutex::new(Vec::new()));
         let other_events = Arc::new(Mutex::new(Vec::new()));
+        let observations = Arc::new(Mutex::new(Vec::new()));
         let registrations = Arc::new(Mutex::new(0usize));
         let (to_runner, from_test) = mpsc::unbounded_channel::<TaskManagerMessage>();
         let mut listener = ah_core::task_manager_ipc::IpcListener::bind(socket).expect("bind");
-        let (control_log, event_log, registered) = (
+        let (control_log, event_log, registered, observation_log) = (
             Arc::clone(&control),
             Arc::clone(&other_events),
             Arc::clone(&registrations),
+            Arc::clone(&observations),
         );
         tokio::spawn(async move {
             let mut from_test = Some(from_test);
@@ -151,15 +207,22 @@ impl Daemon {
                     }
                     other => {
                         let log = Arc::clone(&event_log);
+                        let observation_log = Arc::clone(&observation_log);
                         tokio::spawn(async move {
                             let mut frame = Some(other);
                             loop {
                                 if let Some(TaskManagerMessage::SessionEvent(event)) = frame.take()
                                 {
-                                    if !matches!(
-                                        event,
-                                        ah_rest_api_contract::SessionEvent::SessionActivityObservation(_)
-                                    ) {
+                                    if let ah_rest_api_contract::SessionEvent::SessionActivityObservation(
+                                        observed,
+                                    ) = &event
+                                    {
+                                        observation_log.lock().unwrap().push(format!(
+                                            "{}:{}",
+                                            String::from_utf8_lossy(&observed.name),
+                                            String::from_utf8_lossy(&observed.payload)
+                                        ));
+                                    } else {
                                         log.lock().unwrap().push(format!("{event:?}"));
                                     }
                                 }
@@ -176,6 +239,7 @@ impl Daemon {
         Self {
             control,
             other_events,
+            observations,
             to_runner,
             registrations,
         }
@@ -191,6 +255,15 @@ impl Daemon {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Whether an observation named `name` whose payload holds `needle` arrived.
+    fn observed(&self, name: &str, needle: &str) -> bool {
+        self.observations
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.starts_with(&format!("{name}:")) && line.contains(needle))
     }
 
     fn saw_exit_status(&self) -> bool {
@@ -298,7 +371,7 @@ impl Fixture {
         init(&["init", "-q"]);
         init(&["commit", "-q", "--allow-empty", "-m", "init"]);
         let mock = root.join("fake-claude");
-        std::fs::write(&mock, agent_script(&agent_dir)).unwrap();
+        std::fs::write(&mock, agent_script(&agent_dir, Agent::Plain)).unwrap();
         std::fs::set_permissions(&mock, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .unwrap();
         let runners = world.ah_home().join("s").join("runners");
@@ -438,6 +511,7 @@ impl Hooks {
 /// A viewer of the session socket.
 struct Follower {
     frames: Arc<Mutex<Vec<TaskManagerMessage>>>,
+    writer: Arc<tokio::sync::Mutex<Box<dyn tokio::io::AsyncWrite + Unpin + Send>>>,
 }
 
 impl Follower {
@@ -459,12 +533,23 @@ impl Follower {
         let frames = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&frames);
         tokio::spawn(async move {
-            let _writer = writer;
             while let Ok(frame) = TaskManagerMessage::read_from(&mut reader).await {
                 seen.lock().unwrap().push(frame);
             }
         });
-        Self { frames }
+        Self {
+            frames,
+            writer: Arc::new(tokio::sync::Mutex::new(Box::new(writer))),
+        }
+    }
+
+    /// Type `bytes` at the agent, as a viewer's keystrokes do.
+    async fn type_bytes(&self, bytes: &[u8]) {
+        let mut writer = self.writer.lock().await;
+        TaskManagerMessage::InjectInput(bytes.to_vec())
+            .write_to(&mut *writer)
+            .await
+            .expect("send keystrokes to the session socket");
     }
 
     fn was_told_replacing(&self) -> bool {
@@ -677,6 +762,12 @@ async fn stops_and_resumes(passthrough: bool, name: &str) {
         process_ended(old_pid)
     });
     fixture.log.note(&format!("agent log:\n{}", fixture.agent_log()));
+    // What only a rollback needs goes once the new runner is confirmed: the
+    // saved native session files, the capture and the draft.
+    assert!(
+        !fixture.runners.join(format!("{SESSION}.upgrade")).exists(),
+        "the upgrade state directory is deleted when the resume is confirmed"
+    );
 
     // The same session, resumed under the next generation.
     let second = manifest_json(&fixture.manifest(Some(2))).unwrap();
@@ -872,4 +963,284 @@ async fn a_runtime_root_as_the_target_runner_aborts_before_the_agent_is_quit() {
         "the agent was not quit: {}",
         fixture.agent_log()
     );
+}
+
+fn set_agent(fixture: &mut Fixture, agent: Agent) {
+    std::fs::write(&fixture.mock, agent_script(&fixture.agent_dir, agent)).unwrap();
+}
+
+/// Ask the runner to prepare an upgrade towards `runner` and report a turn end.
+async fn ask(fixture: &Fixture, hooks: &Hooks, runner: &str) {
+    fixture
+        .daemon
+        .to_runner
+        .send(TaskManagerMessage::PrepareUpgrade(
+            ah_core::task_manager_wire::PrepareUpgradePayload::new("/new/claude", runner),
+        ))
+        .unwrap();
+    hooks.turn_ended().await;
+}
+
+fn signal(pid: u32, signal: i32) {
+    // SAFETY: signals the runner this test started.
+    unsafe { libc::kill(pid as i32, signal) };
+}
+
+/// A Stop (here the SIGTERM a stopped session's runner gets) that reaches the
+/// runner after the fence ends the session: the agent's exit is then the
+/// session's exit and no new runner is started. Only the exit that the
+/// runner's own quit causes is the hand-over. The agent here ignores the quit,
+/// so the window stays open until the Stop arrives.
+async fn a_stop_after_the_fence_cancels_the_handover(passthrough: bool, name: &str) {
+    let Started {
+        mut fixture,
+        _running,
+        old_pid,
+        ..
+    } = start_session_with(passthrough, name, |f| set_agent(f, Agent::IgnoresExit)).await;
+    let hooks = Hooks::of(&fixture);
+    let follower = Follower::attach(&fixture.session_socket).await;
+    ask(&fixture, &hooks, &launcher_of_a_build(fixture.world.path())).await;
+    wait_for("the runner to fence", PATIENCE, || {
+        fixture.daemon.prepared().contains(&UPGRADE_PREPARED_FENCED)
+    });
+    wait_for("the quit to be typed", PATIENCE, || {
+        fixture.agent_log().contains("got:/exit")
+    });
+
+    signal(old_pid, libc::SIGTERM);
+    wait_for("the stopped runner to end", PATIENCE, || {
+        process_ended(old_pid)
+    });
+    // Whatever a hand-over would have started has had time to appear.
+    std::thread::sleep(Duration::from_secs(3));
+    fixture.log.note(&format!("agent log:\n{}", fixture.agent_log()));
+    assert!(
+        !fixture.manifest(Some(2)).exists(),
+        "a stopped session starts no new runner"
+    );
+    assert_eq!(agent_launches(&fixture.agent_log()).len(), 1);
+    assert!(
+        !fixture.runners.join(format!("{SESSION}.handoff.json")).exists(),
+        "the hand-off of a cancelled transition is deleted"
+    );
+    let _ = (&mut fixture, &follower);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_after_the_fence_cancels_the_handover_of_the_headless_runner() {
+    a_stop_after_the_fence_cancels_the_handover(true, "stop-passthrough").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_after_the_fence_cancels_the_handover_of_the_native_runner() {
+    a_stop_after_the_fence_cancels_the_handover(false, "stop-native").await;
+}
+
+/// Text typed at the composer and not sent is not part of the quit: the quit
+/// is typed on an emptied line, so the agent sees `/exit` and not
+/// `<draft>/exit`, and the draft is typed back after the resume.
+async fn unsent_input_is_kept_out_of_the_quit_and_restored(passthrough: bool, name: &str) {
+    let draft = "half typed thought";
+    let Started {
+        mut fixture,
+        _running,
+        old_pid,
+        ..
+    } = start_session_with(passthrough, name, |f| set_agent(f, Agent::Composer)).await;
+    let hooks = Hooks::of(&fixture);
+    let follower = Follower::attach(&fixture.session_socket).await;
+    follower.type_bytes(draft.as_bytes()).await;
+    wait_for("the composer to hold the draft", PATIENCE, || {
+        fixture.agent_log().contains(&format!("composer:{draft}"))
+    });
+    ask(&fixture, &hooks, &launcher_of_a_build(fixture.world.path())).await;
+    wait_for("the agent to be sent the quit", PATIENCE, || {
+        fixture
+            .agent_log()
+            .lines()
+            .any(|line| line.starts_with("got:") && line.ends_with("/exit"))
+    });
+    wait_for("the new runner to confirm the resume", PATIENCE, || {
+        manifest_json(&fixture.manifest(Some(2))).is_some_and(|m| m["state"] == "resumed")
+    });
+    wait_for("the old runner to exit", PATIENCE, || {
+        process_ended(old_pid)
+    });
+    let log = fixture.agent_log();
+    fixture.log.note(&format!("agent log:\n{log}"));
+    assert!(
+        log.lines().any(|line| line == "got:/exit"),
+        "the quit reached the agent as a line of its own:\n{log}"
+    );
+    assert!(
+        !log.lines().any(|line| line.starts_with("got:") && line.contains(draft)),
+        "the draft was submitted with the quit:\n{log}"
+    );
+    // The resumed agent's composer holds the draft again.
+    let after_resume = log.rsplit("START").next().unwrap_or_default();
+    assert!(
+        after_resume.contains(&format!("composer:{draft}")),
+        "the draft was not typed back after the resume:\n{log}"
+    );
+    let _ = &mut fixture;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unsent_input_is_kept_out_of_the_quit_by_the_headless_runner() {
+    unsent_input_is_kept_out_of_the_quit_and_restored(true, "draft-passthrough").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unsent_input_is_kept_out_of_the_quit_by_the_native_runner() {
+    unsent_input_is_kept_out_of_the_quit_and_restored(false, "draft-native").await;
+}
+
+/// A hand-off that cannot be written, after the fence and before the agent is
+/// quit, aborts the transition: the fence is released and the daemon told, the
+/// agent is not quit, and a later request runs the whole hand-over.
+async fn a_handoff_that_cannot_be_written_aborts_and_releases_the_fence(
+    passthrough: bool,
+    name: &str,
+) {
+    let Started {
+        mut fixture,
+        _running,
+        old_pid,
+        ..
+    } = start_session(passthrough, name).await;
+    let hooks = Hooks::of(&fixture);
+    let follower = Follower::attach(&fixture.session_socket).await;
+    // A directory where the hand-off file goes: the write fails.
+    let handoff = fixture.runners.join(format!("{SESSION}.handoff.json"));
+    std::fs::create_dir(&handoff).unwrap();
+    let launcher = launcher_of_a_build(fixture.world.path());
+    ask(&fixture, &hooks, &launcher).await;
+    wait_for("the runner to fence and then abort", PATIENCE, || {
+        fixture.daemon.prepared().len() >= 2
+    });
+    assert_eq!(
+        fixture.daemon.prepared(),
+        vec![
+            UPGRADE_PREPARED_FENCED,
+            ah_core::task_manager_wire::UPGRADE_PREPARED_ABORTED
+        ],
+        "fenced, then told the transition aborted"
+    );
+    assert!(follower.was_told_replacing());
+    assert!(
+        !fixture.agent_log().contains("got:/exit"),
+        "the agent is not quit when the hand-over cannot be set up"
+    );
+    assert!(!process_ended(old_pid), "the session goes on");
+    // The headless runner's events reach the stand-in daemon directly; the
+    // native runner's go through the daemon client to a daemon of the world,
+    // so for it the event is covered by the runner's unit tests
+    // (`an_abort_after_the_fence_releases_it_and_a_later_request_runs`).
+    if passthrough {
+        wait_for(
+            "the abort to be recorded with its reason code",
+            PATIENCE,
+            || fixture.daemon.observed("session.upgrade.aborted", "handoff-write-failed"),
+        );
+    }
+
+    // The fence was released: a later request runs the transition through.
+    std::fs::remove_dir(&handoff).unwrap();
+    ask(&fixture, &hooks, &launcher).await;
+    wait_for("the second request to fence", PATIENCE, || {
+        fixture.daemon.prepared().len() >= 3
+    });
+    wait_for("the new runner to confirm the resume", PATIENCE, || {
+        manifest_json(&fixture.manifest(Some(2))).is_some_and(|m| m["state"] == "resumed")
+    });
+    wait_for("the old runner to exit", PATIENCE, || {
+        process_ended(old_pid)
+    });
+    let _ = &mut fixture;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handoff_that_cannot_be_written_aborts_the_headless_runner_and_releases_the_fence() {
+    a_handoff_that_cannot_be_written_aborts_and_releases_the_fence(true, "handoff-passthrough")
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handoff_that_cannot_be_written_aborts_the_native_runner_and_releases_the_fence() {
+    a_handoff_that_cannot_be_written_aborts_and_releases_the_fence(false, "handoff-native").await;
+}
+
+/// A hand-over that fails after the agent has gone says why, with a reason
+/// code, from either recorder: the new runner ended before it said `resumed`,
+/// or could not be started at all.
+async fn a_failed_handover_is_recorded_with_a_reason_code(
+    passthrough: bool,
+    name: &str,
+    program: &str,
+    code: &str,
+) {
+    let Started {
+        mut fixture,
+        _running,
+        old_pid,
+        ..
+    } = start_session(passthrough, name).await;
+    let hooks = Hooks::of(&fixture);
+    let target = fixture.world.path().join("failing-ah");
+    std::fs::write(&target, program).unwrap();
+    std::fs::set_permissions(&target, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    ask(&fixture, &hooks, &target.display().to_string()).await;
+    if passthrough {
+        wait_for("the failure to be recorded", PATIENCE, || {
+            fixture.daemon.observed("session.upgrade.failed", code)
+        });
+    } else {
+        // The native runner's events go through the daemon client (covered by
+        // `a_failed_native_handover_sends_the_failed_event_and_closes_the_daemon_client`);
+        // here the runner says the code in its own log when it exits 75.
+        let log = fixture.world.path().join("ah.log");
+        wait_for("the runner to log the failure", PATIENCE, || {
+            std::fs::read_to_string(&log).is_ok_and(|text| text.contains(&format!("\"{code}\"")))
+        });
+    }
+    wait_for("the old runner to end", PATIENCE, || process_ended(old_pid));
+    fixture.log.note(&format!(
+        "observations: {:?}",
+        fixture.daemon.observations.lock().unwrap()
+    ));
+    let _ = &mut fixture;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_runner_that_ends_at_once_fails_the_handover_of_the_headless_runner() {
+    a_failed_handover_is_recorded_with_a_reason_code(
+        true,
+        "failed-exit-passthrough",
+        "#!/bin/sh\nexit 3\n",
+        "successor-exited",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_runner_that_ends_at_once_fails_the_handover_of_the_native_runner() {
+    a_failed_handover_is_recorded_with_a_reason_code(
+        false,
+        "failed-exit-native",
+        "#!/bin/sh\nexit 3\n",
+        "successor-exited",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_runner_that_cannot_be_started_fails_the_handover_of_the_native_runner() {
+    a_failed_handover_is_recorded_with_a_reason_code(
+        false,
+        "failed-spawn-native",
+        "#!/nonexistent/interpreter\n",
+        "successor-spawn-failed",
+    )
+    .await;
 }

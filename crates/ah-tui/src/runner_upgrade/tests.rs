@@ -677,3 +677,105 @@ fn a_target_runner_that_is_not_an_executable_file_aborts_before_the_fence() {
     ctx.target_runner = String::new();
     assert!(begin(ctx, &tracker(), &InputGate::new()).is_ok());
 }
+
+/// A draft left by an earlier preparation of the session is not the draft of
+/// this one: when the line is empty (or unreadable) at the checkpoint, the
+/// stale file goes, so the new runner does not type back an old line.
+#[test]
+fn a_stale_draft_is_removed_when_the_line_is_empty_at_the_next_checkpoint() {
+    let world = world();
+    let gate = InputGate::new();
+    let mut with_draft = checkpoint_tracker();
+    with_draft.apply(ah_agent_activity::Signal::Draft(
+        ah_agent_activity::Draft::Text("an old line".into()),
+    ));
+    let prepared = begin(context(&world), &with_draft, &gate).unwrap().copy().unwrap();
+    let draft_file = context(&world).state_dir.join(DRAFT_DIR).join("ah-1.draft");
+    assert!(draft_file.exists(), "the first preparation kept the line");
+    drop(prepared);
+
+    for draft in [
+        ah_agent_activity::Draft::Empty,
+        ah_agent_activity::Draft::Unreadable,
+    ] {
+        let mut tracker = checkpoint_tracker();
+        tracker.apply(ah_agent_activity::Signal::Draft(draft.clone()));
+        fs::create_dir_all(draft_file.parent().unwrap()).unwrap();
+        fs::write(&draft_file, "an old line").unwrap();
+        let prepared = begin(context(&world), &tracker, &gate).unwrap().copy().unwrap();
+        assert!(!prepared.draft_saved);
+        assert!(
+            !draft_file.exists(),
+            "{draft:?}: the stale draft of an earlier preparation is still there"
+        );
+    }
+}
+
+/// A session directory deeper than the copy follows is an error and not a
+/// silent partial copy that a rollback would later restore from.
+#[test]
+fn a_native_session_tree_deeper_than_the_copy_follows_aborts_the_preparation() {
+    let world = world();
+    let mut deep = world.transcript.with_file_name("native-1");
+    for level in 0..(MAX_COPY_DEPTH + 2) {
+        deep = deep.join(format!("level-{level}"));
+    }
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(deep.join("tool-result.txt"), "x").unwrap();
+    let abort = begin(context(&world), &tracker(), &InputGate::new())
+        .unwrap()
+        .copy()
+        .expect_err("a tree that cannot be copied whole must not be copied in part");
+    assert_eq!(abort.reason, ABORT_COPY_FAILED);
+    assert!(abort.detail.contains("deeper"), "{abort:?}");
+}
+
+/// A failure after the fence releases it: the daemon is told the transition
+/// aborted (it was told `fenced`), the abort is recorded with its reason code,
+/// the input gate is lifted, and a later request runs the whole preparation
+/// again.
+#[tokio::test]
+async fn an_abort_after_the_fence_releases_it_and_a_later_request_runs() {
+    let world = world();
+    let gate = InputGate::new();
+    let mut runner = UpgradeRunner::new(identity(&world), gate.clone(), 0);
+    let tracker = checkpoint_tracker();
+    runner.request(&prepare_payload());
+    runner.tick(&tracker, 0);
+    runner.tick(&tracker, QUIET_PERIOD_MS);
+    runner.completed().await;
+    let _fenced = runner.take_fenced().expect("the fence stands");
+    assert!(gate.is_fenced());
+
+    let effects = runner.abort_fenced(ABORT_HANDOFF_WRITE_FAILED, "disk full", 9);
+    assert!(!gate.is_fenced(), "the input gate's fence is lifted");
+    assert!(effects.followers.is_none());
+    assert_eq!(effects.events.len(), 1);
+    let ah_rest_api_contract::SessionEvent::SessionActivityObservation(event) = &effects.events[0]
+    else {
+        panic!("an activity observation");
+    };
+    assert_eq!(event.name, UPGRADE_ABORTED_EVENT.as_bytes());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&event.payload).unwrap(),
+        serde_json::json!({ "reason": "handoff-write-failed" })
+    );
+    let [TaskManagerMessage::UpgradePrepared(reply)] = effects.daemon.as_slice() else {
+        panic!("one answer for the daemon: {:?}", effects.daemon);
+    };
+    assert_eq!(reply.outcome(), UpgradePrepareOutcome::Aborted);
+    assert_eq!(reply.detail_text(), "handoff-write-failed");
+
+    // Not fenced any more: the next request is taken up and fences again.
+    assert!(runner.request(&prepare_payload()).daemon.is_empty());
+    runner.tick(&tracker, 100_000);
+    runner.tick(&tracker, 100_000 + QUIET_PERIOD_MS);
+    let again = runner.completed().await;
+    assert!(
+        again.daemon.iter().any(
+            |frame| matches!(frame, TaskManagerMessage::UpgradePrepared(r)
+            if r.outcome() == UpgradePrepareOutcome::Fenced)
+        ),
+        "{again:?}"
+    );
+}

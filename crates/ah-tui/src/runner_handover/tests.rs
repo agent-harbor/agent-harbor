@@ -15,8 +15,8 @@ use clap::Parser as _;
 
 use super::*;
 use crate::runner_upgrade::{
-    ABORT_EMBEDDED_VIEWER, ABORT_PRIVATE_SOCKET, ABORT_QUIT_UNKNOWN, ABORT_RESUME_UNSUPPORTED,
-    ABORT_UNIT_HOSTED, SavedNativeSession,
+    ABORT_EMBEDDED_VIEWER, ABORT_HANDOFF_WRITE_FAILED, ABORT_PRIVATE_SOCKET, ABORT_QUIT_UNKNOWN,
+    ABORT_RESUME_UNSUPPORTED, ABORT_UNIT_HOSTED, SavedNativeSession,
 };
 
 /// The host's resume derivation, reduced to its contract: the prompt is the
@@ -292,11 +292,31 @@ fn a_new_runner_that_cannot_be_started_is_reported() {
     );
 }
 
+/// The new runner as the tests start it: this process stands in for its pid.
+fn expected() -> ExpectedSuccessor {
+    ExpectedSuccessor {
+        session_id: "s1".into(),
+        generation: 2,
+        pid: std::process::id(),
+    }
+}
+
+fn running_manifest(path: &Path, extra: serde_json::Value) {
+    let mut value = serde_json::json!({
+        "pid": std::process::id(), "state": "running", "session_id": "s1",
+        "runner_generation": 2,
+    });
+    for (key, field) in extra.as_object().cloned().unwrap_or_default() {
+        value[key] = field;
+    }
+    std::fs::write(path, value.to_string()).unwrap();
+}
+
 #[tokio::test]
 async fn the_wait_ends_when_the_new_runners_manifest_says_resumed() {
     let dir = tempfile::tempdir().unwrap();
     let manifest = dir.path().join("s1.2.json");
-    std::fs::write(&manifest, r#"{"pid": 7, "state": "running"}"#).unwrap();
+    running_manifest(&manifest, serde_json::json!({}));
     let flip = manifest.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -304,6 +324,7 @@ async fn the_wait_ends_when_the_new_runners_manifest_says_resumed() {
     });
     let outcome = wait_resumed(
         &manifest,
+        &expected(),
         Duration::from_secs(20),
         Duration::from_millis(20),
         || true,
@@ -316,10 +337,11 @@ async fn the_wait_ends_when_the_new_runners_manifest_says_resumed() {
 async fn the_wait_gives_up_at_the_deadline_and_when_the_new_runner_ends() {
     let dir = tempfile::tempdir().unwrap();
     let manifest = dir.path().join("s1.2.json");
-    std::fs::write(&manifest, r#"{"pid": 7, "state": "running"}"#).unwrap();
+    running_manifest(&manifest, serde_json::json!({}));
     assert_eq!(
         wait_resumed(
             &manifest,
+            &expected(),
             Duration::from_millis(200),
             Duration::from_millis(20),
             || true
@@ -330,6 +352,7 @@ async fn the_wait_gives_up_at_the_deadline_and_when_the_new_runner_ends() {
     assert_eq!(
         wait_resumed(
             &manifest,
+            &expected(),
             Duration::from_secs(20),
             Duration::from_millis(20),
             || false
@@ -342,6 +365,7 @@ async fn the_wait_gives_up_at_the_deadline_and_when_the_new_runner_ends() {
     assert_eq!(
         wait_resumed(
             &missing,
+            &expected(),
             Duration::from_millis(100),
             Duration::from_millis(20),
             || true
@@ -354,6 +378,7 @@ async fn the_wait_gives_up_at_the_deadline_and_when_the_new_runner_ends() {
     assert_eq!(
         wait_resumed(
             &manifest,
+            &expected(),
             Duration::from_secs(20),
             Duration::from_millis(20),
             || false
@@ -361,6 +386,232 @@ async fn the_wait_gives_up_at_the_deadline_and_when_the_new_runner_ends() {
         .await,
         ResumeWait::Resumed
     );
+}
+
+/// `resumed` is believed only from the manifest of the runner that was started
+/// for this session and generation, and from a file this user owns: another
+/// session's, another generation's, another process's, and a link to a file
+/// elsewhere are not the new runner's word.
+#[test]
+fn only_the_expected_new_runners_resumed_manifest_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("s1.2.json");
+    let resumed = |extra: serde_json::Value| {
+        running_manifest(&manifest, serde_json::json!({"state": "resumed"}));
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        for (key, field) in extra.as_object().cloned().unwrap_or_default() {
+            value[key] = field;
+        }
+        std::fs::write(&manifest, value.to_string()).unwrap();
+        successor_has_resumed(&manifest, &expected())
+    };
+    assert!(resumed(serde_json::json!({})));
+    assert!(!resumed(serde_json::json!({"state": "running"})));
+    assert!(!resumed(serde_json::json!({"session_id": "s2"})));
+    assert!(!resumed(serde_json::json!({"runner_generation": 3})));
+    assert!(!resumed(serde_json::json!({"pid": 1})), "another process");
+    assert!(!resumed(serde_json::json!({"pid": "x"})));
+
+    // A launcher that does not exec the runner leaves the manifest's pid a
+    // descendant of the pid that was started.
+    #[cfg(target_os = "linux")]
+    {
+        let mut parent = std::process::Command::new("sh")
+            .args(["-c", "sleep 30 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(parent.stdout.take().unwrap()),
+            &mut line,
+        )
+        .unwrap();
+        let child: u64 = line.trim().parse().unwrap();
+        let wrapper = ExpectedSuccessor {
+            pid: parent.id(),
+            ..expected()
+        };
+        running_manifest(
+            &manifest,
+            serde_json::json!({"state": "resumed", "pid": child}),
+        );
+        assert!(successor_has_resumed(&manifest, &wrapper));
+        let mut unrelated = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let stranger = ExpectedSuccessor {
+            pid: unrelated.id(),
+            ..expected()
+        };
+        assert!(
+            !successor_has_resumed(&manifest, &stranger),
+            "a process that is not the started one's descendant"
+        );
+        let _ = unrelated.kill();
+        let _ = unrelated.wait();
+        let _ = parent.kill();
+        let _ = parent.wait();
+        // SAFETY: ends the background sleep this test started.
+        unsafe { libc::kill(child as i32, libc::SIGKILL) };
+    }
+
+    // A link to a manifest elsewhere is not the file the new runner wrote.
+    let elsewhere = dir.path().join("elsewhere.json");
+    running_manifest(&elsewhere, serde_json::json!({"state": "resumed"}));
+    let linked = dir.path().join("linked.json");
+    std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
+    assert!(!successor_has_resumed(&linked, &expected()));
+}
+
+/// The new runner that did not confirm in time is stopped, with its process
+/// group: `SIGTERM` first, and `SIGKILL` for one that ignores it.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unconfirmed_new_runner_is_stopped_with_its_group() {
+    use std::os::unix::process::CommandExt as _;
+    for (script, name) in [
+        ("sleep 60 & wait", "obeys SIGTERM"),
+        ("trap '' TERM; sleep 60 & wait", "ignores SIGTERM"),
+    ] {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", script])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let started = std::time::Instant::now();
+        stop_successor(pid, Duration::from_millis(500), || {
+            matches!(child.try_wait(), Ok(Some(_)))
+        })
+        .await;
+        assert!(
+            child.try_wait().unwrap().is_some() || child.wait().is_ok(),
+            "{name}: the new runner is gone"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10), "{name}");
+    }
+}
+
+/// The composer is emptied before the quit: nothing to do for an empty line,
+/// the keystrokes once for a line with text, and a failure when the line still
+/// reads text after the wait (the transition then aborts and the quit is never
+/// typed).
+#[test]
+fn the_input_line_is_emptied_before_the_quit_or_the_transition_aborts() {
+    use ah_agent_activity::Draft;
+    let t0 = std::time::Instant::now();
+    let mut empty = ComposerClear::new(b"\x05\x15");
+    assert_eq!(empty.step(t0, &Draft::Empty), ClearStep::Cleared);
+
+    let mut clear = ComposerClear::new(b"\x05\x15");
+    assert_eq!(
+        clear.step(t0, &Draft::Text("typed".into())),
+        ClearStep::Write(b"\x05\x15".to_vec())
+    );
+    assert_eq!(
+        clear.step(t0 + Duration::from_secs(1), &Draft::Text("typed".into())),
+        ClearStep::Wait,
+        "the keys are written once"
+    );
+    assert_eq!(
+        clear.step(t0 + Duration::from_secs(2), &Draft::Empty),
+        ClearStep::Cleared
+    );
+
+    let mut stuck = ComposerClear::new(b"\x05\x15");
+    stuck.step(t0, &Draft::Unreadable);
+    assert!(matches!(
+        stuck.step(t0 + COMPOSER_CLEAR_WAIT, &Draft::Unreadable),
+        ClearStep::Failed(_)
+    ));
+
+    let mut keyless = ComposerClear::new(b"");
+    assert!(matches!(
+        keyless.step(t0, &Draft::Text("typed".into())),
+        ClearStep::Failed(_)
+    ));
+}
+
+/// The plan carries the keys that empty the line, from the declaration.
+#[test]
+fn the_plan_names_the_keys_that_empty_the_input_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let plan = context(dir.path()).plan_stop(&fenced(dir.path(), "/new/ah")).unwrap();
+    assert!(!plan.clear_input.is_empty());
+}
+
+/// A hand-off that cannot be written is the abort reason the daemon is told,
+/// and the transition's files are deleted by `discard_transition`.
+#[test]
+fn a_handoff_write_failure_names_its_abort_reason_and_a_discard_deletes_the_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = context(dir.path());
+    // A directory where the file goes.
+    std::fs::create_dir(dir.path().join(handoff_file_name("s1"))).unwrap();
+    let error = context.plan_stop(&fenced(dir.path(), "/new/ah")).unwrap_err();
+    assert_eq!(error.abort_reason(), ABORT_HANDOFF_WRITE_FAILED);
+    std::fs::remove_dir(dir.path().join(handoff_file_name("s1"))).unwrap();
+
+    let plan = context.plan_stop(&fenced(dir.path(), "/new/ah")).unwrap();
+    let state = context.upgrade_state_dir();
+    std::fs::create_dir_all(state.join("native")).unwrap();
+    std::fs::write(state.join("native/t.jsonl"), "{}").unwrap();
+    context.discard_transition();
+    assert!(!plan.handoff_file.exists() && !state.exists());
+}
+
+/// Once the new runner is confirmed the old one deletes what only a failed
+/// hand-over needs: the hand-off, the upgrade state, and the files of its own
+/// generation the successor does not read. Its final manifest stays.
+#[test]
+fn after_the_resume_only_what_the_successor_needs_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = context(dir.path());
+    write_manifest(dir.path());
+    let plan = context.plan_stop(&fenced(dir.path(), "/new/ah")).unwrap();
+    let state = context.upgrade_state_dir();
+    std::fs::create_dir_all(state.join("draft")).unwrap();
+    std::fs::write(state.join("draft/s1.draft"), "kept").unwrap();
+    let claim = dir.path().join("s1.1.claim");
+    let previous = dir.path().join("s1.0.json");
+    std::fs::write(&claim, "7").unwrap();
+    std::fs::write(&previous, "{}").unwrap();
+
+    context.cleanup_after_resume(&plan, &[claim.clone(), previous.clone()]);
+
+    for gone in [&plan.handoff_file, &state, &claim, &previous] {
+        assert!(!gone.exists(), "{} should be deleted", gone.display());
+    }
+    assert!(
+        dir.path().join("s1.json").exists(),
+        "the final manifest stays"
+    );
+}
+
+/// The reason codes of a failed hand-over, and the event that carries one.
+#[test]
+fn a_failed_handover_is_recorded_with_a_code_and_not_a_sentence() {
+    for (failure, code) in [
+        (
+            HandoverFailure::SpawnFailed("no such file".into()),
+            "successor-spawn-failed",
+        ),
+        (HandoverFailure::SuccessorExited, "successor-exited"),
+        (HandoverFailure::ResumeNotConfirmed, "resume-not-confirmed"),
+    ] {
+        assert_eq!(failure.code(), code);
+        let ah_rest_api_contract::SessionEvent::SessionActivityObservation(event) =
+            failure.event(5)
+        else {
+            panic!("an activity observation");
+        };
+        assert_eq!(event.name, b"session.upgrade.failed");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&event.payload).unwrap(),
+            serde_json::json!({ "reason": code })
+        );
+    }
 }
 
 #[test]

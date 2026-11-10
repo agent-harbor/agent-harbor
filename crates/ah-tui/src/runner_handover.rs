@@ -32,18 +32,18 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ah_agent_activity::{
-    ActivityRecord, DraftStore, QuietPeriod, bracketed_paste, declaration_for_software,
+    ActivityRecord, Draft, DraftStore, QuietPeriod, bracketed_paste, declaration_for_software,
     is_resume_confirmed,
 };
 use ah_agents::runner_handoff::{
-    AdoptedResources, HANDOFF_SCHEMA, Handoff, RecorderLaunch, finalize_manifest,
-    handoff_file_name, manifest_state,
+    AdoptedResources, HANDOFF_SCHEMA, Handoff, RecorderLaunch, finalize_manifest, handoff_file_name,
 };
 
 use crate::record::RecordArgs;
 use crate::runner_upgrade::{
-    ABORT_EMBEDDED_VIEWER, ABORT_PRIVATE_SOCKET, ABORT_QUIT_UNKNOWN, ABORT_RESUME_UNSUPPORTED,
-    ABORT_UNIT_HOSTED, DRAFT_DIR, FencedUpgrade, StopRefusal,
+    ABORT_EMBEDDED_VIEWER, ABORT_HANDOFF_WRITE_FAILED, ABORT_PRIVATE_SOCKET, ABORT_QUIT_UNKNOWN,
+    ABORT_RESUME_UNSUPPORTED, ABORT_UNIT_HOSTED, DRAFT_DIR, FencedUpgrade, StopRefusal,
+    UPGRADE_FAILED_EVENT, upgrade_state_dir,
 };
 
 /// How long the agent has to end after its quit is typed
@@ -119,6 +119,9 @@ pub struct StopPlan {
     pub handoff_file: PathBuf,
     /// What to type at the agent's idle prompt.
     pub quit: Vec<u8>,
+    /// The keystrokes that empty the agent's input line first
+    /// ([`ComposerClear`]).
+    pub clear_input: Vec<u8>,
     /// The program of the new runner and of the resume command.
     pub program: String,
     /// The native session the new runner resumes.
@@ -140,6 +143,16 @@ pub enum HandoverError {
     Unsupported(String),
     #[error("the hand-off could not be written: {0}")]
     Io(#[from] io::Error),
+}
+
+impl HandoverError {
+    /// The `session.upgrade.aborted` reason this failure is recorded with.
+    pub fn abort_reason(&self) -> &'static str {
+        match self {
+            Self::Unsupported(_) => ABORT_RESUME_UNSUPPORTED,
+            Self::Io(_) => ABORT_HANDOFF_WRITE_FAILED,
+        }
+    }
 }
 
 impl HandoverContext {
@@ -298,14 +311,54 @@ impl HandoverContext {
             runner_manifest: Some(self.successor_manifest()),
         };
         let handoff_file = self.manifest_dir().join(handoff_file_name(&self.session_id));
-        std::fs::create_dir_all(self.manifest_dir())?;
+        // The runner's directory exists by now (this runner's manifest is in
+        // it); one that does not is made owner-only: the hand-off carries the
+        // launch environment, secrets included.
+        if !self.manifest_dir().is_dir() {
+            ah_agents::agent_record::create_owner_only_dir(&self.manifest_dir())?;
+        }
         handoff.write(&handoff_file)?;
         Ok(StopPlan {
             handoff_file,
             quit: quit.keystrokes(),
+            clear_input: quit.clear_input.to_vec(),
             program,
             native_session_id,
         })
+    }
+
+    /// The upgrade state directory of this session
+    /// ([`upgrade_state_dir`]).
+    pub fn upgrade_state_dir(&self) -> PathBuf {
+        upgrade_state_dir(&self.manifest_dir(), &self.session_id)
+    }
+
+    /// The transition ended without replacing this runner (it aborted after
+    /// the fence, or a stop request cancelled it): the hand-off file and the
+    /// upgrade state directory are of no use to anyone and go. Failures are
+    /// logged: a leftover is a nuisance, and nothing can be done about it here.
+    pub fn discard_transition(&self) {
+        let handoff = self.manifest_dir().join(handoff_file_name(&self.session_id));
+        remove_logged(&handoff, std::fs::remove_file(&handoff));
+        let state = self.upgrade_state_dir();
+        remove_logged(&state, std::fs::remove_dir_all(&state));
+    }
+
+    /// The new runner said `resumed`: delete what only a failed hand-over (or
+    /// the rollback of § Failure and rollback, which is not built yet) needs.
+    /// The hand-off file goes; so does the upgrade state directory (the
+    /// capture, the copied native session files and the draft); so do
+    /// `leftovers`, the files of this runner's own generation that its
+    /// successor does not read (its claim, the manifest of the generation
+    /// before it). This runner's final manifest and the agent file stay: the
+    /// successor reads the one and settles the other.
+    pub fn cleanup_after_resume(&self, plan: &StopPlan, leftovers: &[PathBuf]) {
+        remove_logged(&plan.handoff_file, std::fs::remove_file(&plan.handoff_file));
+        let state = self.upgrade_state_dir();
+        remove_logged(&state, std::fs::remove_dir_all(&state));
+        for path in leftovers {
+            remove_logged(path, std::fs::remove_file(path));
+        }
     }
 
     /// Steps 4 and 5, after the agent has ended and the recording and the
@@ -350,19 +403,99 @@ pub enum ResumeWait {
     SuccessorExited,
 }
 
-/// Watch the new runner's manifest for `resumed`, every `poll`, until
-/// `deadline`; `successor_alive` says whether the new runner still runs.
+/// The new runner as the old one started it: what its manifest has to say
+/// for the old runner to believe it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedSuccessor {
+    pub session_id: String,
+    pub generation: u64,
+    /// The pid the old runner started. The manifest's pid is this one, or a
+    /// descendant of it (a launcher that is a wrapper script and does not
+    /// `exec` the runner).
+    pub pid: u32,
+}
+
+/// Whether `manifest` is the expected new runner's and says `resumed`: its
+/// `session_id`, `runner_generation` and `pid` are the expected ones and the
+/// file is owned by the user this process runs as. A file anyone else could
+/// have written, or that names another session or process, is not the new
+/// runner's word.
+pub fn successor_has_resumed(manifest: &Path, expected: &ExpectedSuccessor) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(manifest) else {
+        return false;
+    };
+    if !meta.is_file() || !owned_by_this_user(&meta) {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(manifest) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    value["state"].as_str() == Some(ah_agents::runner_handoff::MANIFEST_STATE_RESUMED)
+        && value["session_id"].as_str() == Some(expected.session_id.as_str())
+        && value["runner_generation"].as_u64() == Some(expected.generation)
+        && value["pid"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .is_some_and(|pid| pid_is_or_descends_from(pid, expected.pid))
+}
+
+#[cfg(unix)]
+fn owned_by_this_user(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    meta.uid() == unsafe { libc::geteuid() }
+}
+
+#[cfg(not(unix))]
+fn owned_by_this_user(_meta: &std::fs::Metadata) -> bool {
+    true
+}
+
+/// Whether `pid` is `ancestor` or one of its descendants. Where the platform
+/// has no process parentage to read, only equality counts.
+fn pid_is_or_descends_from(pid: u32, ancestor: u32) -> bool {
+    let mut current = pid;
+    for _ in 0..16 {
+        if current == ancestor {
+            return true;
+        }
+        match parent_pid(current) {
+            Some(parent) if parent > 1 && parent != current => current = parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn parent_pid(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Field 4, counted from the last `)` because the command name may hold
+    // spaces and parentheses (proc(5)).
+    stat[stat.rfind(')')? + 1..].split_whitespace().nth(1)?.parse().ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn parent_pid(_pid: u32) -> Option<u32> {
+    None
+}
+
+/// Watch the new runner's manifest for `resumed` ([`successor_has_resumed`]),
+/// every `poll`, until `deadline`; `successor_alive` says whether the new
+/// runner still runs.
 pub async fn wait_resumed(
     manifest: &Path,
+    expected: &ExpectedSuccessor,
     deadline: Duration,
     poll: Duration,
     mut successor_alive: impl FnMut() -> bool,
 ) -> ResumeWait {
     let started = std::time::Instant::now();
     loop {
-        if manifest_state(manifest).as_deref()
-            == Some(ah_agents::runner_handoff::MANIFEST_STATE_RESUMED)
-        {
+        if successor_has_resumed(manifest, expected) {
             return ResumeWait::Resumed;
         }
         if !successor_alive() {
@@ -372,6 +505,157 @@ pub async fn wait_resumed(
             return ResumeWait::Deadline;
         }
         tokio::time::sleep(poll).await;
+    }
+}
+
+/// How long the new runner has to end after `SIGTERM` before it is killed.
+pub const SUCCESSOR_STOP_GRACE: Duration = Duration::from_secs(10);
+
+/// Stop the new runner this runner started (and its process group: it was
+/// started in one of its own, with the agent in it) because it did not confirm
+/// the resume in time, so that no two runners hold the session. `SIGTERM`
+/// first, `SIGKILL` after `grace`; `exited` says whether it has ended.
+pub async fn stop_successor(pid: u32, grace: Duration, mut exited: impl FnMut() -> bool) {
+    #[cfg(unix)]
+    {
+        let Ok(group) = i32::try_from(pid) else {
+            return;
+        };
+        let signal = |sig: i32| {
+            // SAFETY: signals the process group of the runner this process
+            // started; a group that is gone is `ESRCH`, which is ignored.
+            unsafe { libc::kill(-group, sig) }
+        };
+        signal(libc::SIGTERM);
+        let started = std::time::Instant::now();
+        while !exited() && started.elapsed() < grace {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if !exited() {
+            signal(libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, grace, &mut exited);
+    }
+}
+
+/// Why a hand-over failed after the agent had been stopped
+/// (`session.upgrade.failed { reason }`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandoverFailure {
+    /// The new runner could not be started (why).
+    SpawnFailed(String),
+    /// The new runner ended before it said `resumed`.
+    SuccessorExited,
+    /// [`RESUME_DEADLINE`] passed without `resumed`.
+    ResumeNotConfirmed,
+}
+
+impl HandoverFailure {
+    /// The reason code the event carries.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::SpawnFailed(_) => "successor-spawn-failed",
+            Self::SuccessorExited => "successor-exited",
+            Self::ResumeNotConfirmed => "resume-not-confirmed",
+        }
+    }
+
+    /// More for the log and the exit message.
+    pub fn detail(&self) -> String {
+        match self {
+            Self::SpawnFailed(why) => format!("the new runner could not be started: {why}"),
+            Self::SuccessorExited => "the new runner ended before it confirmed the resume".into(),
+            Self::ResumeNotConfirmed => format!(
+                "the new runner did not confirm the resume within {} s",
+                RESUME_DEADLINE.as_secs()
+            ),
+        }
+    }
+
+    /// `session.upgrade.failed { reason }`, with the code and not the detail.
+    pub fn event(&self, now_ms: u64) -> ah_rest_api_contract::SessionEvent {
+        ah_rest_api_contract::SessionEvent::session_activity_observation(
+            UPGRADE_FAILED_EVENT,
+            serde_json::json!({ "reason": self.code() }).to_string(),
+            now_ms,
+        )
+    }
+}
+
+/// Log a failed removal of `path` other than "it is not there".
+fn remove_logged(path: &Path, result: io::Result<()>) {
+    if let Err(error) = result {
+        if error.kind() != io::ErrorKind::NotFound {
+            tracing::warn!(path = %path.display(), %error, "could not delete a hand-over file");
+        }
+    }
+}
+
+/// What the old runner's wait for a composer to empty came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClearStep {
+    /// Write these keystrokes to the agent's terminal now.
+    Write(Vec<u8>),
+    /// The keystrokes are written; the line has not read empty yet.
+    Wait,
+    /// The input line reads empty: the quit may be typed.
+    Cleared,
+    /// It does not, in time: the transition aborts.
+    Failed(String),
+}
+
+/// How long the input line has to read empty after the clear keystrokes.
+pub const COMPOSER_CLEAR_WAIT: Duration = Duration::from_secs(3);
+
+/// Empties the agent's input line before its quit is typed
+/// (`specs/Live-Upgrades.md` § Stop and resume, step 3): the quit is a line
+/// typed at the prompt, so text left in the composer would become part of it
+/// and be submitted as a prompt. A state machine that owns no clock and no
+/// terminal: the host reads the input line with the declaration's `draft`
+/// method and calls [`Self::step`] with the reading until it says
+/// [`ClearStep::Cleared`] or [`ClearStep::Failed`].
+#[derive(Debug)]
+pub struct ComposerClear {
+    keys: Vec<u8>,
+    written_at: Option<std::time::Instant>,
+}
+
+impl ComposerClear {
+    pub fn new(keys: &[u8]) -> Self {
+        Self {
+            keys: keys.to_vec(),
+            written_at: None,
+        }
+    }
+
+    /// The next move, given the input line as read at `now`. A line that
+    /// already reads empty needs no keystrokes.
+    pub fn step(&mut self, now: std::time::Instant, composer: &Draft) -> ClearStep {
+        if matches!(composer, Draft::Empty) {
+            return ClearStep::Cleared;
+        }
+        match self.written_at {
+            None => {
+                if self.keys.is_empty() {
+                    return ClearStep::Failed(
+                        "the input line holds text and the declaration names no keys to empty it"
+                            .into(),
+                    );
+                }
+                self.written_at = Some(now);
+                ClearStep::Write(self.keys.clone())
+            }
+            Some(at) if now.duration_since(at) >= COMPOSER_CLEAR_WAIT => {
+                ClearStep::Failed(format!(
+                    "the input line did not read empty {} s after it was cleared (read {composer:?})",
+                    COMPOSER_CLEAR_WAIT.as_secs()
+                ))
+            }
+            Some(_) => ClearStep::Wait,
+        }
     }
 }
 

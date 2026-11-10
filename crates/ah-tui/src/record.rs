@@ -7828,14 +7828,26 @@ impl RuntimeRootPinStatus {
 #[must_use]
 pub struct RunnerFilesGuard {
     paths: Vec<PathBuf>,
+    /// What the successor of a hand-over reads or settles again, and so stays
+    /// when this runner hands the session over: this runner's own manifest and
+    /// the session's agent file.
+    kept_for_successor: Vec<PathBuf>,
 }
 
 impl RunnerFilesGuard {
     /// Leave the files where they are on this exit: the runner hands the
     /// session over, and its successor reads them
-    /// (`specs/Live-Upgrades.md` § Stop and resume, step 5).
-    pub fn disarm(&mut self) {
-        self.paths.clear();
+    /// (`specs/Live-Upgrades.md` § Stop and resume, step 5). Returns the files
+    /// of this runner that its successor does not read (the claim of its own
+    /// generation, the manifest of the generation before it): they are the old
+    /// runner's to delete once the successor says `resumed`, or they leak at
+    /// every hand-over after the first.
+    pub fn hand_over(&mut self) -> Vec<PathBuf> {
+        let kept = std::mem::take(&mut self.kept_for_successor);
+        std::mem::take(&mut self.paths)
+            .into_iter()
+            .filter(|path| !kept.contains(path))
+            .collect()
     }
 }
 
@@ -7938,7 +7950,12 @@ pub fn settle_runner_files(args: &mut RecordArgs) -> Option<RunnerFilesGuard> {
     }
     args.env_vars.push(assignment);
     record_directly_spawned_agent(args, &agent_file);
-    Some(RunnerFilesGuard { paths: placed })
+    let mut kept_for_successor = vec![agent_file.clone()];
+    kept_for_successor.extend(args.runner_manifest.clone());
+    Some(RunnerFilesGuard {
+        paths: placed,
+        kept_for_successor,
+    })
 }
 
 /// When this runner's command is the agent itself rather than an inner
@@ -8007,8 +8024,10 @@ fn write_runner_manifest(args: &RecordArgs, pin_status: &RuntimeRootPinStatus) -
         return Ok(());
     };
 
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
+    if let Some(parent) = path.parent().filter(|parent| !parent.is_dir()) {
+        // Owner-only when this has to make it: the manifest names the launch
+        // command line, and the hand-off beside it carries the environment.
+        ah_agents::agent_record::create_owner_only_dir(parent)
             .with_context(|| format!("creating runner manifest directory {}", parent.display()))?;
     }
 
@@ -8097,80 +8116,8 @@ pub fn direct_events_requested(args: &RecordArgs) -> bool {
             .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
 }
 
-/// The recorder's upgrade driver (`specs/Live-Upgrades.md` § Stop and resume,
-/// steps 1 and 2; [`crate::runner_upgrade`]), for a recording that has a
-/// session id. The ledger and the agent are those the recording's native
-/// session watcher lists its sessions under, so the driver finds the native
-/// session of this recording.
-fn upgrade_runner_for(
-    args: &RecordArgs,
-    stop_refusal: Option<crate::runner_upgrade::StopRefusal>,
-) -> Option<crate::runner_upgrade::UpgradeRunner> {
-    let session_id = args.session_id.clone()?;
-    let manifest_dir = args
-        .runner_manifest
-        .as_ref()
-        .and_then(|path| path.parent().map(Path::to_path_buf))
-        .unwrap_or_else(ah_core::task_manager_wire::runner_manifests_dir);
-    let software = args.agent_software.clone().unwrap_or_default();
-    let ledger_agent = software
-        .parse::<AgentSoftware>()
-        .ok()
-        .and_then(agent_software_to_watcher_agent_type)
-        .and_then(|agent| ah_agents::recorded_native_sessions::ledger_agent_name(&agent))
-        .map(str::to_string);
-    let ledger_path =
-        ah_agents::recorded_native_sessions::RecordedNativeSessionsLedger::for_session(
-            session_id.clone(),
-        )
-        .map(|ledger| ledger.path().to_path_buf());
-    let identity = crate::runner_upgrade::RunnerIdentity {
-        stop_refusal,
-        state_dir: crate::runner_upgrade::upgrade_state_dir(&manifest_dir, &session_id),
-        session_id,
-        ledger_path,
-        ledger_agent,
-        software,
-        agent_version: args.agent_version.clone(),
-        runner_generation: args.adoption.adopted.as_ref().map_or(1, |a| a.runner_generation),
-    };
-    Some(crate::runner_upgrade::UpgradeRunner::new(
-        identity,
-        ah_recorder::input_gate::InputGate::new(),
-        crate::runner_upgrade::configured_background_wait_ms(),
-    ))
-}
-
-/// Record the session events of an upgrade step, tell the followers and the
-/// daemon (the interactive recorder: the followers are its session socket's,
-/// the daemon is reached over its control link).
-async fn apply_upgrade_effects(
-    effects: crate::runner_upgrade::Effects,
-    session: &RecordingSession,
-    agent_event_idx: &mut u32,
-    sink: &mut impl SessionEventSink,
-    followers: Option<&SessionSocket>,
-    control_link: Option<&crate::recorder_control_link::RecorderControlLink>,
-) {
-    for event in effects.events {
-        if let Err(error) =
-            write_session_event_record(session, &event, *agent_event_idx, EVENT_TAG_SESSION_INFO)
-        {
-            warn!(%error, "Failed to record an upgrade event");
-        }
-        *agent_event_idx = agent_event_idx.saturating_add(1);
-        sink.deliver(event);
-    }
-    if let (Some(frame), Some(socket)) = (effects.followers, followers) {
-        // Not through the backlog: see `FollowerFeed::broadcast`.
-        let _ = socket.tx.send(frame.to_length_prefixed_bytes());
-    }
-    if let Some(link) = control_link {
-        for frame in effects.daemon {
-            link.send_frame(frame).await;
-        }
-    }
-}
+mod upgrade_stop;
+use self::upgrade_stop::*;
 
 struct RuntimeRootLiveReferenceGuard {
     store: ah_activation_store::ActivationStore,
@@ -8360,6 +8307,19 @@ impl DaemonEventForwarder {
             dropped: 0,
             emitted,
         }
+    }
+
+    /// Wait, up to five seconds, for the events already queued to reach the
+    /// daemon client, so that [`Self::emitted_counter`] covers them while the
+    /// connection stays open.
+    async fn drain(&self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while self.tx.capacity() < self.tx.max_capacity() && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The last event taken off the queue is being sent.
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
     /// The counter [`Self::new`] documents, readable after [`Self::close`].
@@ -10825,283 +10785,6 @@ async fn forward_passthrough_session_event(
     Ok(())
 }
 
-/// What the headless recording's upgrade task owns.
-struct PassthroughUpgradeDriver {
-    runner: UpgradeRunner,
-    requests: mpsc::UnboundedReceiver<ah_core::task_manager_wire::PrepareUpgradePayload>,
-    daemon_frames: mpsc::UnboundedSender<TaskManagerMessage>,
-    activity: std::sync::Arc<std::sync::Mutex<ah_agent_activity::ActivityTracker>>,
-    followers: Option<ah_recorder::passthrough_recorder::FollowerFeed>,
-    feed: PassthroughFeed,
-    events: Option<mpsc::Sender<SessionEvent>>,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    declaration: Option<&'static ah_agent_activity::LiveUpgradeDeclaration>,
-    /// What stopping the agent for the hand-over needs, once the fence stands.
-    handover: Option<HandoverParts>,
-    /// The resume this runner is confirming, when it adopted a session.
-    resume: Option<ResumeWatch>,
-    /// The agent's terminal, for typing the draft back.
-    resume_input: Option<mpsc::UnboundedSender<Vec<u8>>>,
-}
-
-/// What the old runner's stop step needs from the recorder.
-struct HandoverParts {
-    context: crate::runner_handover::HandoverContext,
-    signal: std::sync::Arc<ah_recorder::handover::HandoverSignal>,
-    /// The agent's terminal, through the path followers' keystrokes take.
-    input: mpsc::UnboundedSender<Vec<u8>>,
-    /// The upgrade's input gate, for the log of what arrived after the fence.
-    gate: std::sync::Arc<ah_recorder::input_gate::InputGate>,
-    /// Retires the agent's tree when the quit is not obeyed in time.
-    shutdown: ah_recorder::passthrough_recorder::PassthroughRecorderShutdown,
-    /// Where the stop step leaves what the end of the run needs.
-    slot: std::sync::Arc<std::sync::Mutex<Option<StopState>>>,
-}
-
-/// The stop, started: the plan, and the timer that retires the tree.
-struct StopState {
-    plan: crate::runner_handover::StopPlan,
-    timer: tokio::task::JoinHandle<()>,
-}
-
-/// A new runner's confirmation of its resumed agent.
-struct ResumeWatch {
-    confirmer: crate::runner_handover::ResumeConfirmer,
-    /// This runner's generation manifest, moved to `resumed` on confirmation.
-    manifest: PathBuf,
-    state_dir: PathBuf,
-    session_id: String,
-    /// The agent version before the upgrade, from the restart capture.
-    from: String,
-}
-
-/// The agent version the old runner's restart capture recorded, if it can be
-/// read.
-fn captured_agent_version(state_dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(state_dir.join(crate::runner_upgrade::CAPTURE_FILE)).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    value["agent"]["version"].as_str().map(str::to_string)
-}
-
-/// The screen as a generic signal of the record: its `ui`, and the input line.
-fn apply_screen_signals(
-    tracker: &mut ah_agent_activity::ActivityTracker,
-    screen: &str,
-    declaration: Option<&ah_agent_activity::LiveUpgradeDeclaration>,
-    question_on_screen: bool,
-) {
-    let (idle_prompt, frame) = declaration
-        .map_or(("", ah_agent_activity::PromptFrame::Bare), |d| {
-            (d.idle_prompt, d.prompt_frame)
-        });
-    let ui = ah_agent_activity::classify_screen(screen, idle_prompt, frame, question_on_screen);
-    let idle = ui == ah_agent_activity::Ui::IdlePrompt;
-    tracker.apply(ah_agent_activity::Signal::Screen(ui));
-    if let (true, Some(declaration)) = (idle, declaration) {
-        let rows: Vec<&str> = screen.lines().collect();
-        tracker.apply(ah_agent_activity::Signal::Draft(
-            ah_agent_activity::read_draft(declaration, &rows),
-        ));
-    }
-}
-
-/// One look of the headless upgrade task: while a request is active or a
-/// resume is being confirmed, read the modelled screen into the activity record
-/// (between turns only, as the foreground recorder's `checkpoint_look` does, so
-/// a question a park recorded is not overwritten by a weaker reading), then
-/// let the runner see the record. Synchronous, so the tracker's lock is never
-/// held across an await.
-fn passthrough_upgrade_look(
-    driver: &mut PassthroughUpgradeDriver,
-) -> crate::runner_upgrade::Effects {
-    let confirming = driver.resume.is_some();
-    if !driver.runner.is_active() && !confirming {
-        return crate::runner_upgrade::Effects::default();
-    }
-    let screen = driver.followers.as_ref().map(|feed| feed.screen_text());
-    let now_ms = chrono::Utc::now().timestamp_millis() as u64;
-    let mut tracker = driver.activity.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(screen) = screen {
-        if tracker.record().turn != ah_agent_activity::Turn::Running {
-            apply_screen_signals(&mut tracker, &screen, driver.declaration, false);
-        }
-    }
-    let mut effects = if driver.runner.is_active() {
-        driver.runner.tick(&tracker, now_ms)
-    } else {
-        crate::runner_upgrade::Effects::default()
-    };
-    if let Some(watch) = driver.resume.as_mut() {
-        if watch.confirmer.observe(now_ms, tracker.record()) {
-            let watch = driver.resume.take().expect("checked above");
-            let input = driver.resume_input.clone();
-            effects.events.extend(confirm_resume(&watch, now_ms, |bytes| {
-                input.is_some_and(|input| input.send(bytes.to_vec()).is_ok())
-            }));
-        }
-    }
-    effects
-}
-
-/// The resume is confirmed: type the draft back, tell the old runner by moving
-/// this manifest to `resumed`, and return the event to record
-/// (`specs/Live-Upgrades.md` § Stop and resume, step 6).
-fn confirm_resume(
-    watch: &ResumeWatch,
-    now_ms: u64,
-    write: impl FnOnce(&[u8]) -> bool,
-) -> Vec<SessionEvent> {
-    match crate::runner_handover::restore_draft(&watch.state_dir, &watch.session_id, write) {
-        crate::runner_handover::DraftRestore::Failed(reason) => {
-            warn!(session_id = %watch.session_id, %reason, "the draft was not restored");
-        }
-        crate::runner_handover::DraftRestore::Restored => {
-            info!(session_id = %watch.session_id, "the draft was typed back");
-        }
-        crate::runner_handover::DraftRestore::NothingKept => {}
-    }
-    if let Err(error) = ah_agents::runner_handoff::mark_manifest_resumed(&watch.manifest, now_ms) {
-        error!(%error, manifest = %watch.manifest.display(), "could not mark the resume confirmed");
-    } else {
-        info!(session_id = %watch.session_id, "the resumed agent is confirmed");
-    }
-    let payload =
-        serde_json::json!({ "from": watch.from, "to": crate::runner_upgrade::UNKNOWN_VERSION })
-            .to_string();
-    vec![SessionEvent::session_activity_observation(
-        crate::runner_upgrade::UPGRADE_COMPLETED_EVENT,
-        payload,
-        now_ms,
-    )]
-}
-
-/// The native recorder's stop step, at the fence: write the hand-off, type the
-/// agent's quit into its terminal and start the count to the tree's
-/// retirement ([`crate::runner_handover::QUIT_WAIT`]). Nothing happens until
-/// the runner's fence stands.
-fn native_begin_stop(
-    runner: Option<&mut UpgradeRunner>,
-    context: Option<&crate::runner_handover::HandoverContext>,
-    session: &mut RecordingSession,
-    stop: &mut Option<crate::runner_handover::StopPlan>,
-    quit_deadline: &mut Option<tokio::time::Instant>,
-) {
-    let Some(fenced) = runner.and_then(UpgradeRunner::take_fenced) else {
-        return;
-    };
-    let Some(context) = context else {
-        error!("the runner is fenced and has no way to hand the session over");
-        return;
-    };
-    let plan = match context.plan_stop(&fenced) {
-        Ok(plan) => plan,
-        Err(error) => {
-            error!(%error, "the runner is fenced but cannot stop its agent for the hand-over");
-            return;
-        }
-    };
-    info!(
-        session_id = %context.session_id,
-        handoff = %plan.handoff_file.display(),
-        "stopping the agent for the hand-over"
-    );
-    // The agent's exit from here is the hand-over, not the session's.
-    *quit_deadline = Some(tokio::time::Instant::now() + crate::runner_handover::QUIT_WAIT);
-    if let Err(error) = session.write_input(&plan.quit) {
-        error!(%error, "the quit could not be typed; the tree is retired when the time is up");
-        *quit_deadline = Some(tokio::time::Instant::now());
-    }
-    *stop = Some(plan);
-}
-
-/// The stop step of the old runner, at the fence: write the hand-off, arm the
-/// hand-over, type the agent's quit, and start the timer that retires the
-/// tree when the agent does not obey ([`crate::runner_handover::QUIT_WAIT`]).
-fn begin_stop(parts: &HandoverParts, fenced: &crate::runner_upgrade::FencedUpgrade) {
-    let plan = match parts.context.plan_stop(fenced) {
-        Ok(plan) => plan,
-        Err(error) => {
-            error!(%error, "the runner is fenced but cannot stop its agent for the hand-over");
-            return;
-        }
-    };
-    info!(
-        session_id = %parts.context.session_id,
-        handoff = %plan.handoff_file.display(),
-        late_input = parts.gate.late_writes(),
-        "stopping the agent for the hand-over"
-    );
-    let shutdown = parts.shutdown.clone();
-    let timer = tokio::spawn(async move {
-        tokio::time::sleep(crate::runner_handover::QUIT_WAIT).await;
-        warn!("the agent did not quit in time; retiring its tree");
-        shutdown.shutdown();
-    });
-    // The plan is in place before the quit is typed: the end of the run reads
-    // it, and the agent may end at once.
-    let quit = plan.quit.clone();
-    *parts.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Some(StopState { plan, timer });
-    // The agent's exit from here is the hand-over, not the session's.
-    parts.signal.arm();
-    if parts.input.send(quit).is_err() {
-        error!("the agent's terminal takes no input; the tree is retired instead");
-        parts.shutdown.shutdown();
-    }
-}
-
-/// Drive the upgrade preparation of a headless recording until its session
-/// ends. The headless recorder keeps no screen look of its own, so while a
-/// request is waiting for its checkpoint (or a resume for its confirmation)
-/// this task reads the screen the session socket models into the activity
-/// record, once a second, as the foreground recorder's `checkpoint_look` does
-/// between turns.
-async fn run_passthrough_upgrade_driver(mut driver: PassthroughUpgradeDriver) {
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        let effects = tokio::select! {
-            _ = tick.tick() => {
-                if driver.stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    return;
-                }
-                passthrough_upgrade_look(&mut driver)
-            }
-            request = driver.requests.recv() => match request {
-                Some(request) => driver.runner.request(&request),
-                None => return,
-            },
-            effects = driver.runner.completed() => effects,
-        };
-        for event in effects.events {
-            if let Err(error) = forward_passthrough_session_event(
-                &driver.feed,
-                driver.events.as_ref(),
-                event,
-                EVENT_TAG_SESSION_INFO,
-            )
-            .await
-            {
-                warn!(%error, "Failed to record an upgrade event");
-            }
-        }
-        if let (Some(frame), Some(feed)) = (effects.followers, driver.followers.as_ref()) {
-            feed.broadcast(&frame);
-        }
-        for frame in effects.daemon {
-            let _ = driver.daemon_frames.send(frame);
-        }
-        // The fence stands: stop the agent. This task has nothing more to do.
-        if let Some(fenced) = driver.runner.take_fenced() {
-            match driver.handover.as_ref() {
-                Some(parts) => begin_stop(parts, &fenced),
-                None => error!("the runner is fenced and has no way to hand the session over"),
-            }
-            return;
-        }
-    }
-}
-
 pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     crate::runner_adopt::apply(&mut args)?;
     // Where the manifest and the agent file go, before anything is written
@@ -12128,6 +11811,18 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     // Run until completion.
     let recorder_result = recorder.run().await;
     let handed_over = matches!(&recorder_result, Ok(result) if result.handed_over);
+    if !handed_over {
+        // A stop request after the fence cancelled the hand-over: the hand-off
+        // that was written for it is of no use, and the quit timer is moot.
+        let stopping =
+            handover_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(stopping) = stopping {
+            stopping.timer.abort();
+            if let Some(context) = handover_context.as_ref() {
+                context.discard_transition();
+            }
+        }
+    }
     if let Some(task) = control_bridge_task {
         if handed_over {
             // The session socket is the next runner's now: a bridge that
@@ -12308,146 +12003,6 @@ impl PassthroughSessionEventForwarder {
         }
         // The last event taken off the queue is being written.
         tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-/// Start the new runner of a hand-over: `ah agent record --adopt <file>`
-/// from `argv`, detached into a process group of its own (`setsid`) with its
-/// log in the run directory (`specs/Live-Upgrades.md` § Who starts the
-/// runner).
-fn spawn_successor(
-    context: &crate::runner_handover::HandoverContext,
-    argv: Vec<std::ffi::OsString>,
-) -> Result<ah_server::spawn::DetachedChild> {
-    let log = context.manifest_dir().join(format!(
-        "{}.runner.log",
-        ah_core::task_manager_wire::runner_manifest_file_name(&context.session_id)
-            .trim_end_matches(".json")
-    ));
-    ah_server::spawn::spawn_detached_with_output(
-        argv,
-        Vec::new(),
-        ah_server::spawn::DetachedOutput::SharedFile(log),
-    )
-}
-
-/// How the new runner's start came out.
-enum SuccessorOutcome {
-    /// It confirmed the resume: this runner is done.
-    Resumed,
-    /// It did not, or could not be started: why.
-    Failed(String),
-}
-
-/// The old runner's steps 4 to 6 once the agent has ended and the recording
-/// and the session socket are released: write the final manifest, start the
-/// new runner, wait for it to say `resumed` (the deadline is
-/// [`crate::runner_handover::RESUME_DEADLINE`]) and delete the hand-off file.
-async fn run_successor(
-    context: &crate::runner_handover::HandoverContext,
-    plan: &crate::runner_handover::StopPlan,
-    last_emitted: Option<u64>,
-) -> SuccessorOutcome {
-    let mut child = None;
-    let successor = context.finish_with(plan, last_emitted, |argv| {
-        let started = spawn_successor(context, argv).map_err(std::io::Error::other)?;
-        let pid = started.id();
-        child = Some(started);
-        Ok(pid)
-    });
-    let successor = match successor {
-        Ok(successor) => successor,
-        Err(error) => {
-            return SuccessorOutcome::Failed(format!(
-                "the new runner could not be started: {error}"
-            ));
-        }
-    };
-    info!(
-        pid = successor.pid,
-        "the new runner is started; waiting for it to confirm the resume"
-    );
-    let alive = || child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None)));
-    match crate::runner_handover::wait_resumed(
-        &successor.manifest,
-        crate::runner_handover::RESUME_DEADLINE,
-        Duration::from_millis(200),
-        alive,
-    )
-    .await
-    {
-        crate::runner_handover::ResumeWait::Resumed => {
-            let _ = std::fs::remove_file(&plan.handoff_file);
-            info!("the new runner confirmed the resume; this runner is done");
-            SuccessorOutcome::Resumed
-        }
-        crate::runner_handover::ResumeWait::Deadline => {
-            SuccessorOutcome::Failed("resume-not-confirmed".to_string())
-        }
-        crate::runner_handover::ResumeWait::SuccessorExited => SuccessorOutcome::Failed(
-            "the new runner ended before it confirmed the resume".to_string(),
-        ),
-    }
-}
-
-/// The failure of a hand-over: the old runner reports and ends `EX_TEMPFAIL`.
-/// TODO(LU-M6 slice 3): the rollback of `specs/Live-Upgrades.md` § Failure and
-/// rollback starts here; until it is built the old runner keeps its files.
-fn handover_failure(reason: String) -> anyhow::Error {
-    error!(%reason, "the hand-over did not complete");
-    crate::runner_handover::RunnerExit {
-        code: crate::runner_handover::EX_TEMPFAIL,
-        reason,
-    }
-    .into()
-}
-
-/// The headless old runner's end of a hand-over.
-async fn complete_handover(
-    context: Option<crate::runner_handover::HandoverContext>,
-    slot: std::sync::Arc<std::sync::Mutex<Option<StopState>>>,
-    forwarder: Option<PassthroughSessionEventForwarder>,
-    runner_files: Option<&mut RunnerFilesGuard>,
-) -> Result<()> {
-    // The successor reads these files, and the daemon's recovery reads them if
-    // this runner dies: they stay.
-    if let Some(files) = runner_files {
-        files.disarm();
-    }
-    let state = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-    let (Some(context), Some(state)) = (context, state) else {
-        anyhow::bail!("the agent ended as a hand-over, but none was planned");
-    };
-    state.timer.abort();
-    if let Some(forwarder) = &forwarder {
-        forwarder.drain().await;
-    }
-    let last_emitted =
-        forwarder.as_ref().map(PassthroughSessionEventForwarder::last_emitted_frame_seq);
-    match run_successor(&context, &state.plan, last_emitted).await {
-        SuccessorOutcome::Resumed => {
-            if let Some(forwarder) = forwarder {
-                forwarder.finish().await;
-            }
-            Ok(())
-        }
-        SuccessorOutcome::Failed(reason) => {
-            if let Some(forwarder) = forwarder {
-                let payload = serde_json::json!({ "reason": reason }).to_string();
-                forwarder
-                    .send(
-                        SessionEvent::session_activity_observation(
-                            crate::runner_upgrade::UPGRADE_FAILED_EVENT,
-                            payload,
-                            chrono::Utc::now().timestamp_millis() as u64,
-                        ),
-                        "upgrade failed event",
-                    )
-                    .await;
-                forwarder.finish().await;
-            }
-            Err(handover_failure(reason))
-        }
     }
 }
 
@@ -14654,6 +14209,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // The stop of an agent upgrade, once it has begun: the plan, and when the
     // agent's tree is retired if it has not quit.
     let mut native_stop: Option<crate::runner_handover::StopPlan> = None;
+    let mut native_pending: Option<NativePendingStop> = None;
     let mut quit_deadline: Option<tokio::time::Instant> = None;
     // A runner that adopted a session confirms the resume of its agent.
     let mut resume_watch: Option<ResumeWatch> = args
@@ -15282,6 +14838,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         // Check for shutdown signal first
         if !running.load(Ordering::SeqCst) {
             info!("Received shutdown signal, terminating session");
+            native_cancel_handover(
+                handover_context.as_ref(),
+                &mut native_pending,
+                &mut native_stop,
+                &mut quit_deadline,
+            );
             force_recorded_child_termination(&mut session, agent_pid, true);
             break;
         }
@@ -15292,665 +14854,35 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         let recording_flush_deadline = session.recording_flush_deadline();
         let tui_submit_due = tui_injection.submit_due();
         tokio::select! {
-            _ = async {
-                match recording_flush_deadline {
-                    Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
-                    None => future::pending::<()>().await,
-                }
-            } => {
-                if let Err(error) = session.flush_recording_if_due() {
-                    error!(%error, "Failed to flush due AHR recording block");
-                }
-            }
-            _ = sigterm.recv() => {
-                info!(agent_pid = ?agent_pid, "Received SIGTERM; terminating recorded process tree");
-                arm_recorded_child_termination(
-                    &mut session,
-                    agent_pid,
-                    15,
-                    &mut termination_deadline,
-                );
-            }
-            _ = sigint.recv() => {
-                debug!("Received SIGINT; forwarding Ctrl+C to recorded PTY");
-                // A forwarded SIGINT: the person pressed Ctrl-C in the recorder's
-                // own terminal.
-                write_operator_input(
-                    &mut session,
-                    &mut tui_injection,
-                    &attended_at_ns,
-                    OperatorInputSource::Human,
-                    &[0x03],
-                );
-            }
-            _ = async {
-                if let Some((deadline, _)) = termination_deadline {
-                    tokio::time::sleep_until(deadline).await;
-                } else {
-                    future::pending::<()>().await;
-                }
-            } => {
-                let graceful_signal = termination_deadline.map(|(_, signal)| signal);
-                warn!(agent_pid = ?agent_pid, ?graceful_signal, "Recorded process tree ignored graceful signal; escalating to SIGKILL");
-                force_recorded_child_termination(&mut session, agent_pid, true);
-                termination_deadline = None;
-            }
-            // Handle user input events when input reading is enabled.
-            input_event = async {
-                if let Some(rx) = &mut input_rx {
-                    rx.recv().await
-                } else {
-                    future::pending().await
-                }
-            } => {
-                if let Some(events) = input_event {
-                    for event in events {
-                    // A key is collected into the burst; anything else (a
-                    // paste, a mouse event, a resize, focus) writes the keys
-                    // collected so far first, so input keeps its order.
-                    if !matches!(event, Event::Key(_)) {
-                        flush_operator_keys(
+                    _ = async {
+                        match recording_flush_deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                            None => future::pending::<()>().await,
+                        }
+                    } => {
+                        if let Err(error) = session.flush_recording_if_due() {
+                            error!(%error, "Failed to flush due AHR recording block");
+                        }
+                    }
+                    _ = sigterm.recv() => {
+                        info!(agent_pid = ?agent_pid, "Received SIGTERM; terminating recorded process tree");
+                        native_cancel_handover(
+                        handover_context.as_ref(),
+                        &mut native_pending,
+                        &mut native_stop,
+                        &mut quit_deadline,
+        );
+                        arm_recorded_child_termination(
                             &mut session,
-                            &mut tui_injection,
-                            &attended_at_ns,
-                            &mut key_burst,
+                            agent_pid,
+                            15,
+                            &mut termination_deadline,
                         );
                     }
-                    // Only process input events if we have a viewer.
-                    if let Some((switchable, viewer_config, terminal)) = &mut viewer_setup {
-                        needs_redraw = true;
-                        match event {
-                            Event::Key(key) => {
-                                debug!(
-                                    key_code = ?key.code,
-                                    modifiers = ?key.modifiers,
-                                    key_kind = ?key.kind,
-                                    focus_element = ?switchable.native().focus_element,
-                                    active_ui = ?switchable.active(),
-                                    leader_pending = switchable.leader_pending(),
-                                    "Key event received in recorder"
-                                );
-                                let pressed = matches!(
-                                    key.kind,
-                                    crossterm::event::KeyEventKind::Press
-                                        | crossterm::event::KeyEventKind::Repeat
-                                );
-
-                                // The recorder's own overlays (the instruction overlay,
-                                // a search, the recorded-changes modal) take every key
-                                // while open (`specs/ah-agent-record.md` §6.0.5
-                                // LRK-AREQ1); none of it reaches the agent.
-                                let overlay_open = {
-                                    let vm = switchable.native();
-                                    switchable.active().is_native()
-                                        && switchable.palette().is_none()
-                                        && !switchable.leader_pending()
-                                        && (vm.task_entry_visible
-                                            || vm.search_state.is_some()
-                                            || vm.changes_modal_open())
-                                };
-                                if overlay_open {
-                                    let view_model = switchable.native_mut();
-                                    if !pressed {
-                                        // A release drives nothing.
-                                    } else if view_model.changes_modal_open() {
-                                        let _ = view_model.update(SessionViewerMsg::Key(key));
-                                    } else if key.code == crossterm::event::KeyCode::Esc {
-                                        match resolve_esc_action(
-                                            view_model.task_entry_visible,
-                                            view_model.search_state.is_some(),
-                                            exited,
-                                        ) {
-                                            EscAction::DismissTaskEntryOverlay => {
-                                                view_model.cancel_instruction_overlay();
-                                            }
-                                            EscAction::ExitSearch => view_model.exit_search(),
-                                            // Unreachable while an overlay is open.
-                                            EscAction::ExitRecorder | EscAction::ForwardToAgent => {}
-                                        }
-                                    } else if view_model.task_entry_visible {
-                                        if !view_model.handle_instruction_key(&key)
-                                            && key.code == crossterm::event::KeyCode::Enter
-                                        {
-                                            if let Some(instruction) = view_model.instruction_text() {
-                                                // Keys collected earlier in the burst go out
-                                                // before the launch is awaited.
-                                                flush_operator_keys(
-                                                    &mut session,
-                                                    &mut tui_injection,
-                                                    &attended_at_ns,
-                                                    &mut key_burst,
-                                                );
-                                                let recording_state =
-                                                    view_model.recording_terminal_state.clone();
-                                                view_model.cancel_instruction_overlay();
-                                                let task_manager = task_manager
-                                                    .as_ref()
-                                                    .expect("task manager available when viewer is active");
-                                                launch_task_from_instruction(
-                                                    recording_state,
-                                                    Arc::clone(task_manager),
-                                                    session_launcher.clone(),
-                                                    instruction,
-                                                    &view_model.task_entry.selected_agents,
-                                                )
-                                                .await;
-                                            }
-                                        }
-                                    } else {
-                                        // A search: viewer navigation keys still work.
-                                        let _ = view_model.update(SessionViewerMsg::Key(key));
-                                    }
-                                } else if pressed
-                                    && key.code == crossterm::event::KeyCode::Esc
-                                    && switchable.active().is_native()
-                                    && switchable.palette().is_none()
-                                    && !switchable.leader_pending()
-                                    && resolve_esc_action(false, false, exited)
-                                        == EscAction::ExitRecorder
-                                {
-                                    info!(
-                                        "ESC pressed after the agent exited, switching focus to dashboard and exiting recorder"
-                                    );
-                                    switch_to_dashboard_window_sync();
-                                    // ESC once the agent has exited closes the
-                                    // recorder (§ "Keys in the live recorder"); while
-                                    // it runs, ESC is the agent's like every other key.
-                                    flush_operator_keys(
-                                        &mut session,
-                                        &mut tui_injection,
-                                        &attended_at_ns,
-                                        &mut key_burst,
-                                    );
-                                    esc_exit_requested = true;
-                                    break 'relay;
-                                } else {
-                                // Every other key goes through the leader-key router
-                                // (§6.0.5): the agent's unless it follows the leader.
-                                let app_cursor_mode = session.term_features().app_cursor_1;
-                                let mut switch = WriterModeSwitch(terminal.backend_mut());
-                                match switchable.handle_live_key(key, app_cursor_mode, &mut switch) {
-                                    Ok(LiveKeyOutcome::Forward(key_bytes)) => {
-                                        // If the user is scrolled up, snap back to the live
-                                        // cursor so interactive input is visible immediately.
-                                        switchable.native_mut().refocus_on_agent_input();
-                                        debug!(?key_bytes, app_cursor_mode, "Collecting key input for the PTY");
-                                        key_burst.push(&key_bytes);
-                                    }
-                                    Ok(LiveKeyOutcome::Operation(
-                                        crate::settings::KeyboardOperation::CloseSessionToDashboard,
-                                    )) => {
-                                        info!(
-                                            "close-session-to-dashboard requested, switching focus to dashboard and exiting recorder"
-                                        );
-                                        switch_to_dashboard_window_sync();
-                                        // Keys typed before the close are queued ahead of the
-                                        // kill; an agent that dies first does not read them.
-                                        flush_operator_keys(
-                                            &mut session,
-                                            &mut tui_injection,
-                                            &attended_at_ns,
-                                            &mut key_burst,
-                                        );
-                                        if !exited {
-                                            if let Err(e) = session.kill_child() {
-                                                error!("Failed to kill child process: {}", e);
-                                            }
-                                        }
-                                        esc_exit_requested = true;
-                                        exited = true;
-                                        break 'relay;
-                                    }
-                                    Ok(LiveKeyOutcome::Operation(operation)) => {
-                                        let _ = switchable.native_mut().run_operation(operation);
-                                    }
-                                    Ok(LiveKeyOutcome::Activity(AgentSessionMsg::QuitRequested)) => {
-                                        // Leaving the AH view returns to the agent's
-                                        // terminal; it never closes the session.
-                                        if let Err(error) =
-                                            switchable.set_active(ActiveUi::Native, &mut switch)
-                                        {
-                                            warn!(%error, "Failed to return the live viewer to the agent's terminal");
-                                        }
-                                    }
-                                    Ok(outcome) => trace!(?outcome, "live viewer: key handled"),
-                                    Err(error) => warn!(%error, "live viewer: key handling failed"),
-                                }
-                                }
-                            }
-                            Event::Mouse(mouse_event) => {
-                                // The mouse follows the agent's mouse tracking
-                                // (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ8).
-                                let tracking = live_agent_mouse_tracking(&recording_terminal_state, exited);
-                                let mut switch = WriterModeSwitch(terminal.backend_mut());
-                                match switchable.handle_live_mouse(mouse_event, tracking, &mut switch) {
-                                    Ok(LiveMouseOutcome::Forward(bytes)) => {
-                                        switchable.native_mut().refocus_on_agent_input();
-                                        write_operator_input(
-                                            &mut session,
-                                            &mut tui_injection,
-                                            &attended_at_ns,
-                                            OperatorInputSource::Human,
-                                            &bytes,
-                                        );
-                                    }
-                                    Ok(LiveMouseOutcome::Activity(AgentSessionMsg::QuitRequested)) => {
-                                        if let Err(error) =
-                                            switchable.set_active(ActiveUi::Native, &mut switch)
-                                        {
-                                            warn!(%error, "Failed to return the live viewer to the agent's terminal");
-                                        }
-                                    }
-                                    Ok(outcome) => trace!(?outcome, "live viewer: mouse event handled"),
-                                    Err(error) => warn!(%error, "live viewer: mouse handling failed"),
-                                }
-                            }
-                            Event::Paste(text) => {
-                                // The command palette's search takes a paste, and
-                                // one after the leader is discarded
-                                // (`specs/ah-agent-record.md` §6.0.5).
-                                let taken_by_leader = switchable.handle_live_paste(&text);
-                                let activity_shown = switchable.active().is_activity();
-                                let view_model = switchable.native_mut();
-                                if taken_by_leader {
-                                    debug!("Paste taken by the command palette or leader mode");
-                                } else if activity_shown {
-                                    // The Agent Activity view has no composer and
-                                    // keys there never reach the agent.
-                                    debug!("Paste ignored while the Agent Activity view is shown");
-                                } else if view_model.task_entry_visible {
-                                    // Route paste to the task entry text field when the
-                                    // instruction overlay is focused. Normalize line endings
-                                    // because tmux converts \n → \r in raw-mode terminals.
-                                    if let Some(task_entry) = view_model.task_entry_overlay_mut() {
-                                        let normalized =
-                                            text.replace("\r\n", "\n").replace('\r', "\n");
-                                        task_entry.description.insert_str(&normalized);
-                                        task_entry.height = task_entry.full_height();
-                                        task_entry.on_content_changed();
-                                        needs_redraw = true;
-                                    }
-                                } else {
-                                    // Forward bracketed paste content to the agent's PTY.
-                                    //
-                                    // When the user pastes in the tmux pane, tmux converts
-                                    // \n to \r (standard terminal input behavior), wraps in
-                                    // ESC[200~/201~ if the pane program has enabled bracketed
-                                    // paste (which we do), and crossterm aggregates the content
-                                    // into Event::Paste(text).
-                                    //
-                                    // We re-wrap in bracketed paste markers if the agent itself
-                                    // has enabled bracketed paste (tracked via TermFeatures from
-                                    // the PTY output parser). This way TUI agents like Claude Code
-                                    // receive a proper paste event rather than character-by-character
-                                    // input (which would trigger per-keystroke processing, accidental
-                                    // submissions on \r, and extreme slowness for large pastes).
-                                    let feats = session.term_features();
-                                    let payload =
-                                        build_paste_payload(&text, feats.bracketed_paste_2004);
-                                    debug!(
-                                        len = text.len(),
-                                        bracketed = feats.bracketed_paste_2004,
-                                        "Forwarding paste to agent PTY"
-                                    );
-                                    view_model.refocus_on_agent_input();
-                                    write_operator_input(
-                                        &mut session,
-                                        &mut tui_injection,
-                                        &attended_at_ns,
-                                        OperatorInputSource::Human,
-                                        &payload,
-                                    );
-                                }
-                            }
-                            Event::Resize(width, height) => {
-                                // Clear and draw in full even at an unchanged
-                                // size: tmux may have changed the pane anyway
-                                // (`specs/ah-agent-record.md` §6).
-                                info!(width, height, "Outer terminal resized");
-                                if let Err(e) =
-                                    crate::terminal::redraw_in_full_after_resize(&mut **terminal)
-                                {
-                                    warn!(error = %e, "Failed to clear the terminal after a resize");
-                                    // The relay refused the clear: the next
-                                    // frame clears and draws in full instead.
-                                    if let Some(relay) = live_relay.as_mut() {
-                                        relay.frame_refused();
-                                    }
-                                }
-                                // The viewer now covers the resized terminal,
-                                // and the agent's PTY gets the area the viewer
-                                // gives it, as at the start: every column, and
-                                // every row but the status bar's.
-                                viewer_config.terminal_cols = width;
-                                viewer_config.terminal_rows = height;
-                                let view_model = switchable.native_mut();
-                                view_model.terminal_cols = width;
-                                view_model.terminal_rows = height;
-                                let (cols, rows) = compute_display_area_for_pty(width, height);
-                                if let Err(e) = pty_control.resize(cols, rows) {
-                                    warn!(error = %e, cols, rows, "Failed to propagate local resize to PTY");
-                                }
-                            }
-                            _ => {}
-                        }
-                    } else if headless_with_overlay {
-                        // Headless mode with overlay support.
-                        // F<N> toggles between headless passthrough and overlay view.
-                        match event {
-                            Event::Key(key) => {
-                                let is_overlay_toggle = is_headless_overlay_toggle(
-                                    &key,
-                                    overlay_key_num,
-                                    stdout_is_terminal,
-                                );
-
-                                if is_overlay_toggle {
-                                    match record_mode {
-                                        RecordMode::Headless => {
-                                            // Enter overlay: switch to alternate screen, create
-                                            // ratatui terminal and session viewer.
-                                            info!("F{} pressed — entering overlay mode", overlay_key_num);
-                                            record_mode = RecordMode::Overlay;
-
-                                            // Enter alternate screen so the native view is preserved
-                                            // underneath and will be restored on overlay exit.
-                                            let _ = crossterm::execute!(
-                                                std::io::stdout(),
-                                                crossterm::terminal::EnterAlternateScreen,
-                                                crossterm::event::EnableMouseCapture
-                                            );
-
-                                            // Create the overlay viewer from the live TerminalState.
-                                            let viewer_config = ViewerConfig {
-                                                terminal_cols: outer_cols,
-                                                terminal_rows: outer_rows,
-                                                scrollback: 1_000_000,
-                                                is_replay_mode: false,
-                                            };
-                                            let view_model = build_session_viewer_view_model(
-                                                recording_terminal_state.clone(),
-                                                &viewer_config,
-                                                Some(autocomplete_dependencies.clone()),
-                                                &theme,
-                                            );
-                                            let backend = ratatui::backend::CrosstermBackend::new(
-                                                std::io::stdout(),
-                                            );
-                                            match ratatui::Terminal::new(backend) {
-                                                Ok(terminal) => {
-                                                    overlay_viewer = Some((
-                                                        view_model,
-                                                        viewer_config,
-                                                        ManuallyDrop::new(terminal),
-                                                    ));
-                                                    needs_redraw = true;
-                                                }
-                                                Err(e) => {
-                                                    error!("Failed to create overlay terminal: {}", e);
-                                                    // Fall back to headless mode
-                                                    record_mode = RecordMode::Headless;
-                                                    let _ = crossterm::execute!(
-                                                        std::io::stdout(),
-                                                        crossterm::event::DisableMouseCapture,
-                                                        crossterm::terminal::LeaveAlternateScreen
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        RecordMode::Overlay => {
-                                            // Exit overlay: leave alternate screen, drop viewer,
-                                            // resume headless passthrough.
-                                            info!("F{} pressed — leaving overlay mode", overlay_key_num);
-                                            record_mode = RecordMode::Headless;
-
-                                            // Drop the overlay viewer before leaving alternate screen
-                                            // to avoid ratatui's Drop sending cursor commands into
-                                            // the alternate screen buffer.
-                                            overlay_viewer = None;
-
-                                            let _ = crossterm::execute!(
-                                                std::io::stdout(),
-                                                crossterm::event::DisableMouseCapture,
-                                                crossterm::terminal::LeaveAlternateScreen
-                                            );
-                                        }
-                                    }
-                                } else if record_mode == RecordMode::Overlay {
-                                    // Overlay is active — route keys to the session viewer.
-                                    if let Some((view_model, viewer_config, _terminal)) =
-                                        &mut overlay_viewer
-                                    {
-                                        needs_redraw = true;
-
-                                        // ESC in overlay mode exits the overlay (not the recorder)
-                                        if key.code == crossterm::event::KeyCode::Esc {
-                                            info!("ESC in overlay — leaving overlay mode");
-                                            record_mode = RecordMode::Headless;
-                                            overlay_viewer = None;
-                                            let _ = crossterm::execute!(
-                                                std::io::stdout(),
-                                                crossterm::event::DisableMouseCapture,
-                                                crossterm::terminal::LeaveAlternateScreen
-                                            );
-                                        } else {
-                                            // Let the session viewer handle scroll, search, etc.
-                                            let _ = view_model.update(SessionViewerMsg::Key(key));
-                                            update_row_metadata_with_autofollow(
-                                                view_model,
-                                                viewer_config,
-                                            );
-                                        }
-                                    }
-                                } else {
-                                    // Headless mode — forward the key to the agent's PTY,
-                                    // with the rest of its burst.
-                                    let app_cursor_mode = session.term_features().app_cursor_1;
-                                    if let Some(key_bytes) =
-                                        terminal::key_event_to_bytes_with_features(
-                                            &key,
-                                            app_cursor_mode,
-                                        )
-                                    {
-                                        key_burst.push(&key_bytes);
-                                    }
-                                }
-                            }
-                            Event::Mouse(mouse_event) => {
-                                if record_mode == RecordMode::Overlay {
-                                    if let Some((view_model, viewer_config, _)) = &mut overlay_viewer
-                                    {
-                                        needs_redraw = true;
-                                        match mouse_event.kind {
-                                            MouseEventKind::ScrollUp
-                                            | MouseEventKind::ScrollLeft => {
-                                                let _ = view_model
-                                                    .update(SessionViewerMsg::MouseScrollUp);
-                                                update_row_metadata_with_autofollow(
-                                                    view_model,
-                                                    viewer_config,
-                                                );
-                                            }
-                                            MouseEventKind::ScrollDown
-                                            | MouseEventKind::ScrollRight => {
-                                                let _ = view_model
-                                                    .update(SessionViewerMsg::MouseScrollDown);
-                                                update_row_metadata_with_autofollow(
-                                                    view_model,
-                                                    viewer_config,
-                                                );
-                                            }
-                                            MouseEventKind::Down(MouseButton::Left) => {
-                                                let _ =
-                                                    view_model.update(SessionViewerMsg::MouseDown {
-                                                        column: mouse_event.column,
-                                                        row: mouse_event.row,
-                                                    });
-                                            }
-                                            MouseEventKind::Drag(MouseButton::Left) => {
-                                                let _ =
-                                                    view_model.update(SessionViewerMsg::MouseDrag {
-                                                        column: mouse_event.column,
-                                                        row: mouse_event.row,
-                                                    });
-                                            }
-                                            MouseEventKind::Up(MouseButton::Left) => {
-                                                let _ =
-                                                    view_model.update(SessionViewerMsg::MouseUp {
-                                                        column: mouse_event.column,
-                                                        row: mouse_event.row,
-                                                    });
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                                // In headless mode, mouse events are handled by tmux natively
-                            }
-                            Event::Paste(text) => {
-                                if record_mode == RecordMode::Headless {
-                                    // Forward paste to agent PTY
-                                    let feats = session.term_features();
-                                    let payload =
-                                        build_paste_payload(&text, feats.bracketed_paste_2004);
-                                    write_operator_input(
-                                        &mut session,
-                                        &mut tui_injection,
-                                        &attended_at_ns,
-                                        OperatorInputSource::Human,
-                                        &payload,
-                                    );
-                                }
-                                // In overlay mode, paste is ignored (read-only view)
-                            }
-                            Event::Resize(_width, _height) => {
-                                if record_mode == RecordMode::Overlay {
-                                    if let Some((_, _, terminal)) = &mut overlay_viewer {
-                                        let _ = crate::terminal::redraw_in_full_after_resize(
-                                            &mut **terminal,
-                                        );
-                                        // The cleared screen needs its frame.
-                                        needs_redraw = true;
-                                    }
-                                }
-                                // In headless mode, tmux handles resize natively
-                            }
-                            _ => {}
-                        }
-                    }
-                    }
-                    // The burst is over: its keys reach the agent in one write.
-                    flush_operator_keys(
-                        &mut session,
-                        &mut tui_injection,
-                        &attended_at_ns,
-                        &mut key_burst,
-                    );
-                } else {
-                    debug!("Input event channel closed; disabling input handling");
-                    // IMPORTANT: when the crossterm reader thread exits, rx.recv().await returns
-                    // None immediately forever. If we keep input_rx=Some(rx), the select! loop
-                    // will spin on this branch and starve PTY processing + rendering.
-                    input_rx = None;
-                }
-            }
-            // TUI injection (Agent Notification Channel M6): while the gate is
-            // open, offer the injector a chance to deliver (the queue has no
-            // wake-up, so it is polled).
-            _ = tui_offer_tick.tick(), if tui_injection.is_armed() => {
-                let screen = || tui_injection_screen_facts(&session, question_pipe.as_ref());
-                tui_injection.maybe_offer(std::time::Instant::now(), screen);
-            }
-            // TUI injection: the injector claimed a notice. It is typed only if
-            // the gate is still open now — checked and written in this one
-            // step of the loop, so no operator keystroke lands in between —
-            // and on the same InjectInput path task-manager frames take.
-            Some(event) = tui_injection.next_event() => {
-                let screen = || tui_injection_screen_facts(&session, question_pipe.as_ref());
-                if let Some((paste, pending)) =
-                    tui_injection.handle_event(event, std::time::Instant::now(), screen)
-                {
-                    if let Some((switchable, viewer_config, _)) = &mut viewer_setup {
-                        let view_model = switchable.native_mut();
-                        view_model.refocus_on_agent_input();
-                        update_row_metadata_with_autofollow(view_model, viewer_config);
-                        needs_redraw = true;
-                    }
-                    let written = session.write_input(&paste).is_ok();
-                    tui_injection.paste_outcome(pending, written, tokio::time::Instant::now());
-                }
-            }
-            // TUI injection: the pasted notice's submit key is due.
-            _ = async {
-                match tui_submit_due {
-                    Some(due) => tokio::time::sleep_until(due).await,
-                    None => future::pending::<()>().await,
-                }
-            } => {
-                tui_injection.submit(std::time::Instant::now(), |bytes| session.write_input(bytes).is_ok());
-            }
-            // Handle injected bytes coming from task manager socket (e.g., ACP prompt injection)
-            injected = recv_until_closed(&mut tm_inject_rx, &mut tm_inject_open, "task manager inject") => {
-                if let Some((origin, bytes)) = injected {
-                    debug!(
-                        ?origin,
-                        "Received injected input from task manager ({} bytes)",
-                        bytes.len()
-                    );
-                    if let Some((switchable, viewer_config, _)) = &mut viewer_setup {
-                        let view_model = switchable.native_mut();
-                        view_model.refocus_on_agent_input();
-                        update_row_metadata_with_autofollow(view_model, viewer_config);
-                        needs_redraw = true;
-                    }
-                    write_injected_input(
-                        &mut session,
-                        &mut tui_injection,
-                        &attended_at_ns,
-                        origin,
-                        &bytes,
-                    );
-                }
-            }
-            // M14 human path: a human answer delivered for the currently PARKED
-            // native-TUI question. Routes through the question pipe's
-            // deliver_answer (recognize → drive → confirm), not a raw PTY write.
-            answer = recv_until_closed(&mut tm_answer_rx, &mut tm_answer_open, "task manager answer") => {
-                if let Some(bytes) = answer {
-                    // HD-AREQ2: the least ambiguous human signal the
-                    // recorder has. A person answered a question this
-                    // session parked, so the session is attended — even
-                    // though the answer reaches the PTY through the
-                    // question pipe's recognize/drive/confirm rather than
-                    // through `write_operator_input`.
-                    let answer = observe_question_answer(&attended_at_ns, &bytes);
-                    debug!(answer = %answer, "Received human question answer from task manager");
-                    if let Some(pipe) = question_pipe.as_mut() {
-                        if pipe.deliver_answer(&answer) {
-                            debug!("delivered human answer to parked native-TUI question");
-                        } else {
-                            debug!("no parked native-TUI question for the human answer");
-                        }
-                    }
-                }
-            }
-            // Stop/terminate signals coming from task manager (dashboard Stop button).
-            sig = recv_until_closed(&mut tm_signal_rx, &mut tm_signal_open, "task manager signal") => {
-                if let Some(sig) = sig {
-                    debug!(sig, "Received signal request from task manager");
-                    #[cfg(unix)]
-                    let is_non_terminating_lifecycle_signal =
-                        sig == libc::SIGSTOP as u32 || sig == libc::SIGCONT as u32;
-                    #[cfg(not(unix))]
-                    let is_non_terminating_lifecycle_signal = false;
-
-                    if sig == 2 {
-                        // SIGINT: best-effort emulate Ctrl+C in the PTY.
-                        // The dashboard's Stop button. A person clicked it,
-                        // so the session is attended — and, as with every
-                        // other frame on this socket, a follower or a
-                        // sandboxed CLI could have sent the same signal, so
-                        // the safe direction is the human one.
+                    _ = sigint.recv() => {
+                        debug!("Received SIGINT; forwarding Ctrl+C to recorded PTY");
+                        // A forwarded SIGINT: the person pressed Ctrl-C in the recorder's
+                        // own terminal.
                         write_operator_input(
                             &mut session,
                             &mut tui_injection,
@@ -15958,1011 +14890,928 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             OperatorInputSource::Human,
                             &[0x03],
                         );
-                    } else if is_non_terminating_lifecycle_signal {
-                        #[cfg(unix)]
-                        if let Err(e) = signal_recorded_child_process(agent_pid, sig) {
-                            error!(sig, error = %e, "Failed to signal recorded child process");
+                    }
+                    _ = async {
+                        if let Some((deadline, _)) = termination_deadline {
+                            tokio::time::sleep_until(deadline).await;
                         } else {
-                            debug!(
-                                sig,
-                                agent_pid = ?agent_pid,
-                                "Signalled recorded child process"
-                            );
+                            future::pending::<()>().await;
                         }
-
-                        #[cfg(not(unix))]
-                        debug!(
-                            sig,
-                            "Ignoring unsupported non-terminating lifecycle signal in recorder"
-                        );
-                    } else if sig == 1 || sig == 15 {
-                        task_manager_termination_requested = true;
-                        arm_recorded_child_termination(
-                            &mut session,
-                            agent_pid,
-                            sig,
-                            &mut termination_deadline,
-                        );
-                    } else {
-                        if let Err(error) =
-                            deliver_recorded_child_signal(&mut session, agent_pid, sig)
-                        {
-                            error!(sig, %error, "Failed to signal recorded process tree");
-                            if let Err(kill_error) = session.kill_child() {
-                                error!(error = %kill_error, "Fallback child kill failed");
+                    } => {
+                        let graceful_signal = termination_deadline.map(|(_, signal)| signal);
+                        warn!(agent_pid = ?agent_pid, ?graceful_signal, "Recorded process tree ignored graceful signal; escalating to SIGKILL");
+                        force_recorded_child_termination(&mut session, agent_pid, true);
+                        termination_deadline = None;
+                    }
+                    // Handle user input events when input reading is enabled.
+                    input_event = async {
+                        if let Some(rx) = &mut input_rx {
+                            rx.recv().await
+                        } else {
+                            future::pending().await
+                        }
+                    } => {
+                        if let Some(events) = input_event {
+                            for event in events {
+                            // A key is collected into the burst; anything else (a
+                            // paste, a mouse event, a resize, focus) writes the keys
+                            // collected so far first, so input keeps its order.
+                            if !matches!(event, Event::Key(_)) {
+                                flush_operator_keys(
+                                    &mut session,
+                                    &mut tui_injection,
+                                    &attended_at_ns,
+                                    &mut key_burst,
+                                );
                             }
-                        }
-                        if sig == 9 {
-                            task_manager_termination_requested = true;
-                            termination_deadline = None;
-                        }
-                    }
-                }
-            }
-            // Resizes coming from follower session socket (passthrough mode)
-            resize = recv_until_closed(&mut session_resize_rx, &mut session_resize_open, "follower resize") => {
-                if let Some((cols, rows)) = resize {
-                    if let Err(e) = pty_control.resize(cols, rows) {
-                        warn!(error = %e, cols, rows, "Failed to apply follower-driven resize");
-                    }
-                }
-            }
-            // M10: a live command's stall recovered — record it with the
-            // session like every other session event.
-            anti_halting_event = async {
-                if let Some(rx) = anti_halting_events_rx.as_mut() {
-                    rx.recv().await
-                } else {
-                    future::pending().await
-                }
-            } => {
-                match anti_halting_event {
-                    Some(event) => {
-                        record_anti_halting_event(&session, &mut daemon_client, &mut agent_event_idx, event).await;
-                    }
-                    // The monitor is gone: stop polling its channel.
-                    None => anti_halting_events_rx = None,
-                }
-            }
-            // The structured `SessionEvent` stream, for the live viewer's Agent
-            // Activity view (§6.0.2): ingested whichever view is shown, so the
-            // Activity view is caught up whenever it is opened.
-            live_view_event = async {
-                if let Some(rx) = live_view_events_rx.as_mut() {
-                    rx.recv().await
-                } else {
-                    future::pending().await
-                }
-            } => {
-                match live_view_event {
-                    Some(event) => {
-                        if let Some((switchable, _, _)) = &mut viewer_setup {
-                            let usage = match &event {
-                                SessionEvent::LlmUsage(record) => Some((
-                                    record.request_id_str().into_owned(),
-                                    String::from_utf8_lossy(&record.role).into_owned(),
-                                    String::from_utf8_lossy(&record.source).into_owned(),
-                                )),
-                                _ => None,
-                            };
-                            // Also redraws the native footer's `Context: N%`.
-                            if switchable.feed_contract_session_event(event) {
+                            // Only process input events if we have a viewer.
+                            if let Some((switchable, viewer_config, terminal)) = &mut viewer_setup {
                                 needs_redraw = true;
-                                // LRC-AREQ1: what the live view's usage ledger
-                                // counted, the record the status row's figures
-                                // are built on (also what the remote-proxy e2e
-                                // observes the live view by).
-                                if let Some((request_id, role, source)) = usage {
-                                    let ledger = switchable.usage_ledger();
-                                    info!(
-                                        target: LIVE_USAGE_LOG_TARGET,
-                                        %request_id,
-                                        %role,
-                                        %source,
-                                        counted = ledger.len(),
-                                        partial = ledger.figures_partial(),
-                                        estimated = ledger.figures_estimated(),
-                                        "live view counted a usage record"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    None => live_view_events_rx = None,
-                }
-            }
-            // HD-AREQ2: a session-silence incident — a session fact, written
-            // with the monitor's own tag and forwarded to the daemon.
-            silence_event = recv_until_closed(&mut silence_event_rx, &mut silence_event_open, "silence event") => {
-                if let Some(event) = silence_event {
-                    record_anti_halting_event(&session, &mut daemon_client, &mut agent_event_idx, event).await;
-                }
-            }
-            llm_request_event = recv_until_closed(&mut llm_request_event_rx, &mut llm_request_event_open, "LLM request event") => {
-                // LRC-AREQ1: a usage record the feed already counted is not
-                // passed on; everything else is.
-                let llm_request_event = match llm_request_event {
-                    Some(SessionEvent::LlmUsage(record)) => usage_feed.offer_proxy(record),
-                    other => other,
-                };
-                if let Some(event) = llm_request_event {
-                    // The live view gets it too (LRC-AREQ1), not only the
-                    // recording and the daemon.
-                    if let Err(error) = record_listener_event(
-                        &session,
-                        &mut daemon_client,
-                        &event,
-                        agent_event_idx,
-                    ) {
-                        warn!(%error, "Failed to write LLM request event to AHR");
-                    } else {
-                        agent_event_idx = agent_event_idx.saturating_add(1);
-                        // Only requests count (see the post-exit drain).
-                        if matches!(event, SessionEvent::LlmRequest(_)) {
-                            llm_request_events_written = llm_request_events_written.saturating_add(1);
-                        }
-                    }
-                }
-            }
-            // LRC-AREQ1: the remote proxy's usage records, as the hub forwards
-            // them on the session's event stream.
-            remote_usage = async {
-                if let Some(rx) = remote_usage_rx.as_mut() {
-                    rx.recv().await
-                } else {
-                    future::pending().await
-                }
-            } => {
-                match remote_usage {
-                    Some(record) => {
-                        if let Some(event) = usage_feed.offer_proxy(record) {
-                            write_usage_record(&session, &mut daemon_client, &event, &mut agent_event_idx);
-                        }
-                    }
-                    None => remote_usage_rx = None,
-                }
-            }
-            // LRC-AREQ1: transcript records whose grace ended with no proxy
-            // record of their request.
-            _ = usage_tick.tick(), if usage_feed.has_pending() => {
-                for event in usage_feed.due(std::time::Instant::now()) {
-                    write_usage_record(&session, &mut daemon_client, &event, &mut agent_event_idx);
-                }
-            }
-            // FM1: native session-file events parsed by the recorder's per-agent
-            // watcher — feed each into the EventFusionBuffer so the AHR gains
-            // correlated RecSnapshot + RecAgentEvent records (tool/thought/message).
-            session_file_event = async {
-                if let Some(rx) = session_file_event_rx.as_mut() {
-                    rx.recv().await
-                } else {
-                    future::pending().await
-                }
-            } => {
-                if let Some(ev) = session_file_event {
-                    // LRC-AREQ1's fallback: the transcript's usage of each
-                    // request, held for a proxy's record of it.
-                    if transcript_usage_agent {
-                        if let Some(record) =
-                            transcript_usage_record(&ev, usage_session_id.as_deref())
-                        {
-                            usage_feed.offer_transcript(record, std::time::Instant::now());
-                        }
-                    }
-                    // NI-M3: each transcript line reaches the task ledger.
-                    if let Some(feed) = state_feed.as_mut() {
-                        let emitted = feed.step(&mut activity, |feed, now_ms| feed.transcript_signals(&ev, now_ms));
-                        emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
-                    }
-                    // M10: the agent's own successful file edits are the live
-                    // Anti-Halting Monitor's file-write signal.
-                    if let (Some(input), Some(path)) =
-                        (anti_halting_input.as_ref(), agent_file_writes.observe(&ev.entry_type))
-                    {
-                        input.record_file_write(path, 0);
-                    }
-                    // M11: a command the agent left running in the background
-                    // is not a foreground tool call's, so its stall is
-                    // delivered on the queue.
-                    if let (Some(input), Some(launch)) = (
-                        anti_halting_input.as_ref(),
-                        background_launches.observe(&ev.entry_type),
-                    ) {
-                        input.record_background_launch(launch);
-                    }
-                    // M12: the agent's tool calls, reads and the human's
-                    // turns feed the session's behavioural detectors.
-                    if let Some(input) = anti_halting_input.as_ref() {
-                        for activity in agent_activity.observe(&ev.entry_type) {
-                            input.record_agent_activity(activity);
-                        }
-                    }
-                    if use_settle_heuristic {
-                        if let Some(event) = turn_settle.observe(&ev, std::time::Instant::now()) {
-                            tui_injection.turn_started();
-                            let _ = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_AGENT_MESSAGE);
-                            agent_event_idx = agent_event_idx.saturating_add(1);
-                            if let Err(error) = send_sse_event(&mut daemon_client, event).await {
-                                warn!(%error, "Failed to forward estimated turn resume");
-                            }
-                        }
-                    }
-                    report_agent_model(
-                        &session,
-                        &mut daemon_client,
-                        &mut agent_event_idx,
-                        reported_model.as_mut(),
-                        args.session_id.as_deref(),
-                        &ev,
-                    ).await;
-                    feed_direct_session_file_event(
-                        &mut session,
-                        &mut fusion_tool_names,
-                        &mut direct_api_projector,
-                        &mut daemon_client,
-                        &ev,
-                    ).await;
-                } else {
-                    // The watcher ended (stopped, drained, or failed closed on a
-                    // session it could not follow). Without clearing the
-                    // receiver this arm answers `None` on every turn and spins
-                    // the loop: the defect that held quiet `ah claude --resume`
-                    // recorders at one to two cores.
-                    debug!("session file watcher ended; the recorder stops receiving from it");
-                    session_file_event_rx = None;
-                }
-            }
-            // FM1: periodically flush fusion items whose correlation counterpart
-            // never arrived (e.g. a ToolUse with no shim snapshot for a read-only
-            // tool), so they are not stranded until session end.
-            _ = one_shot_tick.tick(), if one_shot_watch.is_some() && !exited => {
-                let verdict = one_shot_watch
-                    .as_mut()
-                    .and_then(|watch| watch.silence(std::time::Instant::now()));
-                match verdict {
-                    // An agent whose one-shot mode streams its output and has
-                    // printed nothing is stuck: stop it and fail the launch
-                    // with the message, as for a login prompt.
-                    Some(ah_agents::one_shot::OneShotSilence::Stop(message)) => {
-                        if one_shot_refusal.is_none() {
-                            warn!(agent_pid = ?agent_pid, "{message}");
-                            arm_recorded_child_termination(
-                                &mut session,
-                                agent_pid,
-                                15,
-                                &mut termination_deadline,
-                            );
-                            one_shot_refusal = Some(message);
-                        }
-                    }
-                    Some(ah_agents::one_shot::OneShotSilence::Report(diagnostic)) => {
-                        warn!("{diagnostic}");
-                        // Written beside the agent's output only when no viewer
-                        // owns the terminal.
-                        // The user's notice (the "CLI user interface output"
-                        // escape hatch of `specs/Logging-Guidelines.md`).
-                        // Best effort: the terminal may be gone (a closed
-                        // pane), and a failed write must not panic.
-                        if viewer_setup.is_none() {
-                            let _ = std::io::Write::write_fmt(
-                                &mut std::io::stderr(),
-                                format_args!("{diagnostic}\n"),
-                            );
-                        }
-                    }
-                    None => {}
-                }
-            }
-            Some(signals) = tree_rx.recv() => {
-                match state_feed.as_mut() {
-                    Some(feed) => {
-                        let emitted = feed.step(&mut activity, |_, _| signals);
-                        emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
-                    }
-                    None => signals.into_iter().for_each(|signal| activity.apply(signal)),
-                }
-            }
-            _ = checkpoint_tick.tick() => {
-                let now_ms = chrono::Utc::now().timestamp_millis() as u64;
-                let emitted = checkpoint_look(
-                    &mut activity,
-                    &mut checkpoint_publisher,
-                    &mut snapshot_publisher,
-                    &session.visible_text(),
-                    (idle_prompt, prompt_frame),
-                    question_pipe.as_ref().is_some_and(|pipe| pipe.question_on_screen()),
-                    now_ms,
-                );
-                emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
-                // The input line the screen shows, kept for the resume of an
-                // upgrade (OD-4).
-                if activity.record().ui == ah_agent_activity::Ui::IdlePrompt {
-                    if let Some(declaration) = recorded_declaration {
-                        let screen = session.visible_text();
-                        let rows: Vec<&str> = screen.lines().collect();
-                        activity.apply(ah_agent_activity::Signal::Draft(
-                            ah_agent_activity::read_draft(declaration, &rows),
-                        ));
-                    }
-                }
-                if let Some(runner) = upgrade_runner.as_mut() {
-                    let effects = runner.tick(&activity, now_ms);
-                    apply_upgrade_effects(
-                        effects,
-                        &session,
-                        &mut agent_event_idx,
-                        &mut daemon_client,
-                        session_socket_broadcast.as_ref(),
-                        control_link.as_ref(),
-                    )
-                    .await;
-                }
-                native_begin_stop(
-                    upgrade_runner.as_mut(),
-                    handover_context.as_ref(),
-                    &mut session,
-                    &mut native_stop,
-                    &mut quit_deadline,
-                );
-                if let Some(watch) = resume_watch.as_mut() {
-                    if watch.confirmer.observe(now_ms, activity.record()) {
-                        let watch = resume_watch.take().expect("checked above");
-                        let confirmed = confirm_resume(&watch, now_ms, |bytes| {
-                            session.write_input(bytes).is_ok()
-                        });
-                        emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, confirmed);
-                    }
-                }
-            }
-            // The agent has had its time to obey the quit of the hand-over:
-            // the supervisor retires its tree, SIGTERM first.
-            _ = async {
-                match quit_deadline {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
-                    None => future::pending::<()>().await,
-                }
-            } => {
-                quit_deadline = None;
-                warn!("the agent did not quit in time; retiring its tree");
-                arm_recorded_child_termination(
-                    &mut session,
-                    agent_pid,
-                    15, // SIGTERM
-                    &mut termination_deadline,
-                );
-            }
-            // The daemon asks to prepare an agent upgrade.
-            Some(request) = tm_prepare_rx.recv() => {
-                match upgrade_runner.as_mut() {
-                    Some(runner) => {
-                        let effects = runner.request(&request);
-                        apply_upgrade_effects(
-                            effects,
-                            &session,
-                            &mut agent_event_idx,
-                            &mut daemon_client,
-                            session_socket_broadcast.as_ref(),
-                            control_link.as_ref(),
-                        )
-                        .await;
-                        native_begin_stop(
-                            upgrade_runner.as_mut(),
-                            handover_context.as_ref(),
-                            &mut session,
-                            &mut native_stop,
-                            &mut quit_deadline,
-                        );
-                    }
-                    None => warn!("PrepareUpgrade for a recording with no session id; ignored"),
-                }
-            }
-            // The preparation's file work ended: fence, or abort.
-            effects = async {
-                match upgrade_runner.as_mut() {
-                    Some(runner) => runner.completed().await,
-                    None => future::pending().await,
-                }
-            } => {
-                apply_upgrade_effects(
-                    effects,
-                    &session,
-                    &mut agent_event_idx,
-                    &mut daemon_client,
-                    session_socket_broadcast.as_ref(),
-                    control_link.as_ref(),
-                )
-                .await;
-                native_begin_stop(
-                    upgrade_runner.as_mut(),
-                    handover_context.as_ref(),
-                    &mut session,
-                    &mut native_stop,
-                    &mut quit_deadline,
-                );
-            }
-            _ = fusion_flush_tick.tick(), if session_watcher_active => {
-                if let Some(feed) = state_feed.as_mut() {
-                    let emitted = feed.step(&mut activity, |feed, now_ms| feed.tick(now_ms).into_iter().collect());
-                    emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
-                }
-                if use_settle_heuristic {
-                    if let Some(events) = turn_settle.settled(std::time::Instant::now()) {
-                        tui_injection.turn_ended(std::time::Instant::now());
-                        activity.apply(ah_agent_activity::Signal::Parked(ah_agent_activity::ParkKind::TurnEnded));
-                        for event in events {
-                            let _ = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_AGENT_MESSAGE);
-                            agent_event_idx = agent_event_idx.saturating_add(1);
-                            if let Err(error) = send_sse_event(&mut daemon_client, event).await {
-                                warn!(%error, "Failed to forward estimated turn end");
-                            }
-                        }
-                    }
-                }
-                if let Err(error) = session.flush_fusion_timed_out() {
-                    warn!(%error, "Failed to flush timed-out fusion items");
-                }
-            }
-            // Native-TUI question pipe: fire once the agent's terminal output
-            // has settled (debounced from the last `PtyEvent::Data`). Drives
-            // detection/park/answer/confirm and forwards the resulting
-            // lifecycle events (`SessionAwaitingInput` + `AgentQuestion` on a
-            // park, `SessionResumed` on a confirmed answer) to the daemon.
-            _ = async {
-                if question_pipe.is_some() && question_settle_pending {
-                    if let Some(t) = last_pty_output_at {
-                        let elapsed = t.elapsed();
-                        if elapsed < QUESTION_SETTLE_DEBOUNCE {
-                            tokio::time::sleep(QUESTION_SETTLE_DEBOUNCE - elapsed).await;
-                        }
-                    } else {
-                        future::pending::<()>().await;
-                    }
-                } else {
-                    future::pending::<()>().await;
-                }
-            } => {
-                question_settle_pending = false;
-                if let Some(pipe) = question_pipe.as_mut() {
-                    let emitted = pipe.on_settled();
-                    emit_question_pipe_events(&session, &mut agent_event_idx, &mut daemon_client, state_feed.as_mut(), &mut activity, emitted);
-                }
-            }
-            // Native-TUI question pipe SAFETY TICK (see `question_safety_tick`
-            // above): periodically re-run the pipe's settle so a question the
-            // debounced settle missed (e.g. cursor's dialog arriving as a final
-            // burst after the rolling buffer capped) is still recognized + answered.
-            _ = question_safety_tick.tick(), if question_pipe.is_some() => {
-                if let Some(pipe) = question_pipe.as_mut() {
-                    let emitted = pipe.on_settled();
-                    emit_question_pipe_events(&session, &mut agent_event_idx, &mut daemon_client, state_feed.as_mut(), &mut activity, emitted);
-                }
-            }
-            // Authoritative question content from the proxy's upfront tool-call
-            // signal (the earliest signal). Hand it to the native-TUI question
-            // pipe so the NEXT park uses the proxy's exact prompt/options; the
-            // recognizer is left to signal readiness + confirmation.
-            Some(question_data) = question_content_rx.recv() => {
-                if let Some(pipe) = question_pipe.as_mut() {
-                    let proxy_question =
-                        crate::native_tui_question_pipe::ProxyQuestion::from_question_event(
-                            &question_data,
-                        );
-                    pipe.set_proxy_question(proxy_question);
-                } else {
-                    debug!("received proxy question content but no question pipe is active");
-                }
-            }
-            // Process PTY events directly from the session
-            pty_event = session.next_event() => {
-                match pty_event {
-                    Some(PtyEvent::Exit { code }) if native_stop.is_some() => {
-                        // The agent was asked to quit for an upgrade: its end
-                        // is the hand-over, not the session's. No follower, no
-                        // daemon and no state feed is told the session ended.
-                        info!(?code, "The agent ended as the hand-over of an upgrade");
-                        handed_over = true;
-                        exited = true;
-                        break;
-                    }
-                    Some(PtyEvent::Exit { code }) => {
-                        info!(?code, "Process exited");
+                                match event {
+                                    Event::Key(key) => {
+                                        debug!(
+                                            key_code = ?key.code,
+                                            modifiers = ?key.modifiers,
+                                            key_kind = ?key.kind,
+                                            focus_element = ?switchable.native().focus_element,
+                                            active_ui = ?switchable.active(),
+                                            leader_pending = switchable.leader_pending(),
+                                            "Key event received in recorder"
+                                        );
+                                        let pressed = matches!(
+                                            key.kind,
+                                            crossterm::event::KeyEventKind::Press
+                                                | crossterm::event::KeyEventKind::Repeat
+                                        );
 
-                        let exit_code = code.unwrap_or(u32::MAX);
-                        process_exit_code = Some(exit_code);
-                        // Snapshot process evidence before exit notifications can
-                        // trigger teardown elsewhere, as well as our finalizer.
-                        if let Some((id, observe)) = args.session_id.as_deref().zip(args.before_teardown.as_ref()) {
-                            (observe.observe)(&observe.context, id);
-                        }
-
-
-                        // Always notify the task manager of the child exit status. This is more
-                        // robust than relying on higher-level Status SessionEvents alone because it
-                        // guarantees the local task manager can transition the dashboard card into
-                        // a terminal state (Stop → Clear) even when the agent doesn't emit an
-                        // explicit completion status.
-                        if let Some(link) = control_link.as_ref() {
-                            link.send_frame(TaskManagerMessage::ExitStatus(exit_code)).await;
-                        }
-
-                        // Followers (passthrough mode) should exit immediately rather than waiting
-                        // for the socket grace period to elapse.
-                        if let Some(sock) = session_socket_broadcast.as_ref() {
-                            let msg = TaskManagerMessage::PtyExit(exit_code);
-                            sock.broadcast(&msg);
-                        }
-
-                        // NI-M3: the agent's exit ends every task of its
-                        // process (rule T6, specs/Session-Activity-States.md),
-                        // so the last state published is `ended` with nothing
-                        // running, before the terminal status.
-                        if let Some(feed) = state_feed.as_mut() {
-                            let emitted = feed.step(&mut activity, |_, _| vec![ah_agent_activity::Signal::AgentExited]);
-                            emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
-                        }
-
-                        // Send exit status event if SSE streaming is enabled
-                        if daemon_client.daemon.is_some() {
-                            use ah_domain_types::TaskState;
-                            let status_event = recorder_status_event(if code == Some(0) {
-                                TaskState::Completed
-                            } else {
-                                TaskState::Failed
-                            });
-                            if let Err(e) = send_sse_event(&mut daemon_client, status_event).await {
-                                warn!("Failed to send exit status event: {}", e);
-                            }
-                        }
-
-                        exited = true;
-                        break;
-                    }
-                    Some(PtyEvent::Error(err)) => {
-                        tracing::error!(error = %err, "PTY error");
-                        needs_redraw = true;
-                    }
-                    Some(pty_event) => {
-                        if let Err(error) = validate_runtime_pty_event(&pty_event) {
-                            warn!(%error, "Ignoring invalid PTY resize event");
-                            continue;
-                        }
-                        // Where this output lands in the recording's PTY stream:
-                        // every branch below records all of it, in order.
-                        let pty_offset_before = session.current_byte_offset();
-                        needs_redraw = true;
-                        if let PtyEvent::Data(ref data) = pty_event {
-                            last_pty_output_at = Some(std::time::Instant::now());
-                            // Feed the agent's terminal output into the native-TUI
-                            // question pipe's rolling window, and mark a settle
-                            // boundary so detection runs once the output quiesces.
-                            if let Some(pipe) = question_pipe.as_mut() {
-                                pipe.observe(data);
-                                question_settle_pending = true;
-                            }
-                            let markers =
-                                if !hooks_active.load(std::sync::atomic::Ordering::Relaxed)
-                                    && has_notification_socket
-                                {
-                                    copilot_terminal_marker_detector.observe(data)
-                                } else {
-                                    Vec::new()
-                                };
-
-                            if markers.is_empty() {
-                                if let Err(e) = session.process_pty_event(pty_event.clone()) {
-                                    error!(error = %e, "Failed to process PTY event");
-                                }
-                            } else {
-                                let mut cursor = 0usize;
-                                for marker in markers {
-                                    let marker_kind = marker.kind;
-                                    let marker_line = marker.line;
-                                    let marker_processed = if marker.end < cursor {
-                                        false
-                                    } else if marker.end > cursor {
-                                        match session.process_pty_event(PtyEvent::Data(
-                                            data[cursor..marker.end].to_vec(),
-                                        )) {
-                                            Ok(()) => true,
-                                            Err(e) => {
-                                                error!(
-                                                    error = %e,
-                                                    marker_kind = marker_kind.trace_name(),
-                                                    "Failed to process PTY data through terminal marker row"
+                                        // The recorder's own overlays (the instruction overlay,
+                                        // a search, the recorded-changes modal) take every key
+                                        // while open (`specs/ah-agent-record.md` §6.0.5
+                                        // LRK-AREQ1); none of it reaches the agent.
+                                        let overlay_open = {
+                                            let vm = switchable.native();
+                                            switchable.active().is_native()
+                                                && switchable.palette().is_none()
+                                                && !switchable.leader_pending()
+                                                && (vm.task_entry_visible
+                                                    || vm.search_state.is_some()
+                                                    || vm.changes_modal_open())
+                                        };
+                                        if overlay_open {
+                                            let view_model = switchable.native_mut();
+                                            if !pressed {
+                                                // A release drives nothing.
+                                            } else if view_model.changes_modal_open() {
+                                                let _ = view_model.update(SessionViewerMsg::Key(key));
+                                            } else if key.code == crossterm::event::KeyCode::Esc {
+                                                match resolve_esc_action(
+                                                    view_model.task_entry_visible,
+                                                    view_model.search_state.is_some(),
+                                                    exited,
+                                                ) {
+                                                    EscAction::DismissTaskEntryOverlay => {
+                                                        view_model.cancel_instruction_overlay();
+                                                    }
+                                                    EscAction::ExitSearch => view_model.exit_search(),
+                                                    // Unreachable while an overlay is open.
+                                                    EscAction::ExitRecorder | EscAction::ForwardToAgent => {}
+                                                }
+                                            } else if view_model.task_entry_visible {
+                                                if !view_model.handle_instruction_key(&key)
+                                                    && key.code == crossterm::event::KeyCode::Enter
+                                                {
+                                                    if let Some(instruction) = view_model.instruction_text() {
+                                                        // Keys collected earlier in the burst go out
+                                                        // before the launch is awaited.
+                                                        flush_operator_keys(
+                                                            &mut session,
+                                                            &mut tui_injection,
+                                                            &attended_at_ns,
+                                                            &mut key_burst,
+                                                        );
+                                                        let recording_state =
+                                                            view_model.recording_terminal_state.clone();
+                                                        view_model.cancel_instruction_overlay();
+                                                        let task_manager = task_manager
+                                                            .as_ref()
+                                                            .expect("task manager available when viewer is active");
+                                                        launch_task_from_instruction(
+                                                            recording_state,
+                                                            Arc::clone(task_manager),
+                                                            session_launcher.clone(),
+                                                            instruction,
+                                                            &view_model.task_entry.selected_agents,
+                                                        )
+                                                        .await;
+                                                    }
+                                                }
+                                            } else {
+                                                // A search: viewer navigation keys still work.
+                                                let _ = view_model.update(SessionViewerMsg::Key(key));
+                                            }
+                                        } else if pressed
+                                            && key.code == crossterm::event::KeyCode::Esc
+                                            && switchable.active().is_native()
+                                            && switchable.palette().is_none()
+                                            && !switchable.leader_pending()
+                                            && resolve_esc_action(false, false, exited)
+                                                == EscAction::ExitRecorder
+                                        {
+                                            info!(
+                                                "ESC pressed after the agent exited, switching focus to dashboard and exiting recorder"
+                                            );
+                                            switch_to_dashboard_window_sync();
+                                            // ESC once the agent has exited closes the
+                                            // recorder (§ "Keys in the live recorder"); while
+                                            // it runs, ESC is the agent's like every other key.
+                                            flush_operator_keys(
+                                                &mut session,
+                                                &mut tui_injection,
+                                                &attended_at_ns,
+                                                &mut key_burst,
+                                            );
+                                            esc_exit_requested = true;
+                                            break 'relay;
+                                        } else {
+                                        // Every other key goes through the leader-key router
+                                        // (§6.0.5): the agent's unless it follows the leader.
+                                        let app_cursor_mode = session.term_features().app_cursor_1;
+                                        let mut switch = WriterModeSwitch(terminal.backend_mut());
+                                        match switchable.handle_live_key(key, app_cursor_mode, &mut switch) {
+                                            Ok(LiveKeyOutcome::Forward(key_bytes)) => {
+                                                // If the user is scrolled up, snap back to the live
+                                                // cursor so interactive input is visible immediately.
+                                                switchable.native_mut().refocus_on_agent_input();
+                                                debug!(?key_bytes, app_cursor_mode, "Collecting key input for the PTY");
+                                                key_burst.push(&key_bytes);
+                                            }
+                                            Ok(LiveKeyOutcome::Operation(
+                                                crate::settings::KeyboardOperation::CloseSessionToDashboard,
+                                            )) => {
+                                                info!(
+                                                    "close-session-to-dashboard requested, switching focus to dashboard and exiting recorder"
                                                 );
-                                                false
+                                                switch_to_dashboard_window_sync();
+                                                // Keys typed before the close are queued ahead of the
+                                                // kill; an agent that dies first does not read them.
+                                                flush_operator_keys(
+                                                    &mut session,
+                                                    &mut tui_injection,
+                                                    &attended_at_ns,
+                                                    &mut key_burst,
+                                                );
+                                                native_cancel_handover(
+                                                handover_context.as_ref(),
+                                                &mut native_pending,
+                                                &mut native_stop,
+                                                &mut quit_deadline,
+        );
+                                                if !exited {
+                                                    if let Err(e) = session.kill_child() {
+                                                        error!("Failed to kill child process: {}", e);
+                                                    }
+                                                }
+                                                esc_exit_requested = true;
+                                                exited = true;
+                                                break 'relay;
+                                            }
+                                            Ok(LiveKeyOutcome::Operation(operation)) => {
+                                                let _ = switchable.native_mut().run_operation(operation);
+                                            }
+                                            Ok(LiveKeyOutcome::Activity(AgentSessionMsg::QuitRequested)) => {
+                                                // Leaving the AH view returns to the agent's
+                                                // terminal; it never closes the session.
+                                                if let Err(error) =
+                                                    switchable.set_active(ActiveUi::Native, &mut switch)
+                                                {
+                                                    warn!(%error, "Failed to return the live viewer to the agent's terminal");
+                                                }
+                                            }
+                                            Ok(outcome) => trace!(?outcome, "live viewer: key handled"),
+                                            Err(error) => warn!(%error, "live viewer: key handling failed"),
+                                        }
+                                        }
+                                    }
+                                    Event::Mouse(mouse_event) => {
+                                        // The mouse follows the agent's mouse tracking
+                                        // (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ8).
+                                        let tracking = live_agent_mouse_tracking(&recording_terminal_state, exited);
+                                        let mut switch = WriterModeSwitch(terminal.backend_mut());
+                                        match switchable.handle_live_mouse(mouse_event, tracking, &mut switch) {
+                                            Ok(LiveMouseOutcome::Forward(bytes)) => {
+                                                switchable.native_mut().refocus_on_agent_input();
+                                                write_operator_input(
+                                                    &mut session,
+                                                    &mut tui_injection,
+                                                    &attended_at_ns,
+                                                    OperatorInputSource::Human,
+                                                    &bytes,
+                                                );
+                                            }
+                                            Ok(LiveMouseOutcome::Activity(AgentSessionMsg::QuitRequested)) => {
+                                                if let Err(error) =
+                                                    switchable.set_active(ActiveUi::Native, &mut switch)
+                                                {
+                                                    warn!(%error, "Failed to return the live viewer to the agent's terminal");
+                                                }
+                                            }
+                                            Ok(outcome) => trace!(?outcome, "live viewer: mouse event handled"),
+                                            Err(error) => warn!(%error, "live viewer: mouse handling failed"),
+                                        }
+                                    }
+                                    Event::Paste(text) => {
+                                        // The command palette's search takes a paste, and
+                                        // one after the leader is discarded
+                                        // (`specs/ah-agent-record.md` §6.0.5).
+                                        let taken_by_leader = switchable.handle_live_paste(&text);
+                                        let activity_shown = switchable.active().is_activity();
+                                        let view_model = switchable.native_mut();
+                                        if taken_by_leader {
+                                            debug!("Paste taken by the command palette or leader mode");
+                                        } else if activity_shown {
+                                            // The Agent Activity view has no composer and
+                                            // keys there never reach the agent.
+                                            debug!("Paste ignored while the Agent Activity view is shown");
+                                        } else if view_model.task_entry_visible {
+                                            // Route paste to the task entry text field when the
+                                            // instruction overlay is focused. Normalize line endings
+                                            // because tmux converts \n → \r in raw-mode terminals.
+                                            if let Some(task_entry) = view_model.task_entry_overlay_mut() {
+                                                let normalized =
+                                                    text.replace("\r\n", "\n").replace('\r', "\n");
+                                                task_entry.description.insert_str(&normalized);
+                                                task_entry.height = task_entry.full_height();
+                                                task_entry.on_content_changed();
+                                                needs_redraw = true;
+                                            }
+                                        } else {
+                                            // Forward bracketed paste content to the agent's PTY.
+                                            //
+                                            // When the user pastes in the tmux pane, tmux converts
+                                            // \n to \r (standard terminal input behavior), wraps in
+                                            // ESC[200~/201~ if the pane program has enabled bracketed
+                                            // paste (which we do), and crossterm aggregates the content
+                                            // into Event::Paste(text).
+                                            //
+                                            // We re-wrap in bracketed paste markers if the agent itself
+                                            // has enabled bracketed paste (tracked via TermFeatures from
+                                            // the PTY output parser). This way TUI agents like Claude Code
+                                            // receive a proper paste event rather than character-by-character
+                                            // input (which would trigger per-keystroke processing, accidental
+                                            // submissions on \r, and extreme slowness for large pastes).
+                                            let feats = session.term_features();
+                                            let payload =
+                                                build_paste_payload(&text, feats.bracketed_paste_2004);
+                                            debug!(
+                                                len = text.len(),
+                                                bracketed = feats.bracketed_paste_2004,
+                                                "Forwarding paste to agent PTY"
+                                            );
+                                            view_model.refocus_on_agent_input();
+                                            write_operator_input(
+                                                &mut session,
+                                                &mut tui_injection,
+                                                &attended_at_ns,
+                                                OperatorInputSource::Human,
+                                                &payload,
+                                            );
+                                        }
+                                    }
+                                    Event::Resize(width, height) => {
+                                        // Clear and draw in full even at an unchanged
+                                        // size: tmux may have changed the pane anyway
+                                        // (`specs/ah-agent-record.md` §6).
+                                        info!(width, height, "Outer terminal resized");
+                                        if let Err(e) =
+                                            crate::terminal::redraw_in_full_after_resize(&mut **terminal)
+                                        {
+                                            warn!(error = %e, "Failed to clear the terminal after a resize");
+                                            // The relay refused the clear: the next
+                                            // frame clears and draws in full instead.
+                                            if let Some(relay) = live_relay.as_mut() {
+                                                relay.frame_refused();
                                             }
                                         }
-                                    } else {
-                                        true
-                                    };
+                                        // The viewer now covers the resized terminal,
+                                        // and the agent's PTY gets the area the viewer
+                                        // gives it, as at the start: every column, and
+                                        // every row but the status bar's.
+                                        viewer_config.terminal_cols = width;
+                                        viewer_config.terminal_rows = height;
+                                        let view_model = switchable.native_mut();
+                                        view_model.terminal_cols = width;
+                                        view_model.terminal_rows = height;
+                                        let (cols, rows) = compute_display_area_for_pty(width, height);
+                                        if let Err(e) = pty_control.resize(cols, rows) {
+                                            warn!(error = %e, cols, rows, "Failed to propagate local resize to PTY");
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            } else if headless_with_overlay {
+                                // Headless mode with overlay support.
+                                // F<N> toggles between headless passthrough and overlay view.
+                                match event {
+                                    Event::Key(key) => {
+                                        let is_overlay_toggle = is_headless_overlay_toggle(
+                                            &key,
+                                            overlay_key_num,
+                                            stdout_is_terminal,
+                                        );
 
-                                    if !marker_processed {
-                                        write_terminal_marker_trace(&format!(
-                                            "{} line={:?} REJECTED(process_marker_failed)",
-                                            marker_kind.trace_name(),
-                                            marker_line
-                                        ));
-                                    } else if wait_for_pending_expected_event(
-                                        &pending_expected_events,
-                                    )
-                                    .await
-                                    {
-                                        let accepted_pending_remaining =
-                                            with_snapshot_trace_log_lock(|| {
-                                                if let Some(reason) =
-                                                    terminal_marker_expected_mismatch_reason(
-                                                        &pending_expected_tool_snapshots,
-                                                        marker_kind,
-                                                        &marker_line,
-                                                    )
-                                                {
-                                                    append_snapshot_trace_line_unlocked(
-                                                        terminal_marker_trace_path.as_deref(),
-                                                        "terminal-marker",
-                                                        &format!(
-                                                            "{} line={:?} REJECTED({})",
-                                                            marker_kind.trace_name(),
-                                                            marker_line,
-                                                            reason
-                                                        ),
+                                        if is_overlay_toggle {
+                                            match record_mode {
+                                                RecordMode::Headless => {
+                                                    // Enter overlay: switch to alternate screen, create
+                                                    // ratatui terminal and session viewer.
+                                                    info!("F{} pressed — entering overlay mode", overlay_key_num);
+                                                    record_mode = RecordMode::Overlay;
+
+                                                    // Enter alternate screen so the native view is preserved
+                                                    // underneath and will be restored on overlay exit.
+                                                    let _ = crossterm::execute!(
+                                                        std::io::stdout(),
+                                                        crossterm::terminal::EnterAlternateScreen,
+                                                        crossterm::event::EnableMouseCapture
                                                     );
-                                                    None
-                                                } else if let Some(pending_remaining) =
-                                                    try_consume_pending_expected_event(
-                                                        &pending_expected_events,
-                                                    )
-                                                {
-                                                    if let Some(expected) =
-                                                        pop_expected_tool_snapshot(
-                                                            &pending_expected_tool_snapshots,
-                                                        )
-                                                    {
-                                                        mark_snapshotted_tool_result_id(
-                                                            &snapshotted_tool_result_ids,
-                                                            &expected.tool_use_id,
-                                                        );
+
+                                                    // Create the overlay viewer from the live TerminalState.
+                                                    let viewer_config = ViewerConfig {
+                                                        terminal_cols: outer_cols,
+                                                        terminal_rows: outer_rows,
+                                                        scrollback: 1_000_000,
+                                                        is_replay_mode: false,
+                                                    };
+                                                    let view_model = build_session_viewer_view_model(
+                                                        recording_terminal_state.clone(),
+                                                        &viewer_config,
+                                                        Some(autocomplete_dependencies.clone()),
+                                                        &theme,
+                                                    );
+                                                    let backend = ratatui::backend::CrosstermBackend::new(
+                                                        std::io::stdout(),
+                                                    );
+                                                    match ratatui::Terminal::new(backend) {
+                                                        Ok(terminal) => {
+                                                            overlay_viewer = Some((
+                                                                view_model,
+                                                                viewer_config,
+                                                                ManuallyDrop::new(terminal),
+                                                            ));
+                                                            needs_redraw = true;
+                                                        }
+                                                        Err(e) => {
+                                                            error!("Failed to create overlay terminal: {}", e);
+                                                            // Fall back to headless mode
+                                                            record_mode = RecordMode::Headless;
+                                                            let _ = crossterm::execute!(
+                                                                std::io::stdout(),
+                                                                crossterm::event::DisableMouseCapture,
+                                                                crossterm::terminal::LeaveAlternateScreen
+                                                            );
+                                                        }
                                                     }
-                                                    append_snapshot_trace_line_unlocked(
-                                                        terminal_marker_trace_path.as_deref(),
-                                                        "terminal-marker",
-                                                        &format!(
-                                                            "{} line={:?} ACCEPTED(pending_remaining={})",
-                                                            marker_kind.trace_name(),
-                                                            marker_line,
-                                                            pending_remaining
-                                                        ),
-                                                    );
-                                                    Some(pending_remaining)
-                                                } else {
-                                                    append_snapshot_trace_line_unlocked(
-                                                        terminal_marker_trace_path.as_deref(),
-                                                        "terminal-marker",
-                                                        &format!(
-                                                            "{} line={:?} REJECTED(no_pending_expected_after_wait)",
-                                                            marker_kind.trace_name(),
-                                                            marker_line
-                                                        ),
-                                                    );
-                                                    None
                                                 }
-                                            });
+                                                RecordMode::Overlay => {
+                                                    // Exit overlay: leave alternate screen, drop viewer,
+                                                    // resume headless passthrough.
+                                                    info!("F{} pressed — leaving overlay mode", overlay_key_num);
+                                                    record_mode = RecordMode::Headless;
 
-                                        if accepted_pending_remaining.is_some() {
-                                            let snapshot_id = terminal_marker_snapshot_id_counter;
-                                            terminal_marker_snapshot_id_counter += 1;
-                                            let ts_ns = ah_recorder::now_ns();
-                                            let label = format!(
-                                                "{}-{}",
-                                                marker_kind.snapshot_label_prefix(),
-                                                snapshot_id
-                                            );
+                                                    // Drop the overlay viewer before leaving alternate screen
+                                                    // to avoid ratatui's Drop sending cursor commands into
+                                                    // the alternate screen buffer.
+                                                    overlay_viewer = None;
 
-                                            if let Err(e) =
-                                                session.process_snapshot_event_with_correlation(
-                                                    snapshot_id,
-                                                    Some(&label),
-                                                    ts_ns,
-                                                    None,
-                                                    0,
+                                                    let _ = crossterm::execute!(
+                                                        std::io::stdout(),
+                                                        crossterm::event::DisableMouseCapture,
+                                                        crossterm::terminal::LeaveAlternateScreen
+                                                    );
+                                                }
+                                            }
+                                        } else if record_mode == RecordMode::Overlay {
+                                            // Overlay is active — route keys to the session viewer.
+                                            if let Some((view_model, viewer_config, _terminal)) =
+                                                &mut overlay_viewer
+                                            {
+                                                needs_redraw = true;
+
+                                                // ESC in overlay mode exits the overlay (not the recorder)
+                                                if key.code == crossterm::event::KeyCode::Esc {
+                                                    info!("ESC in overlay — leaving overlay mode");
+                                                    record_mode = RecordMode::Headless;
+                                                    overlay_viewer = None;
+                                                    let _ = crossterm::execute!(
+                                                        std::io::stdout(),
+                                                        crossterm::event::DisableMouseCapture,
+                                                        crossterm::terminal::LeaveAlternateScreen
+                                                    );
+                                                } else {
+                                                    // Let the session viewer handle scroll, search, etc.
+                                                    let _ = view_model.update(SessionViewerMsg::Key(key));
+                                                    update_row_metadata_with_autofollow(
+                                                        view_model,
+                                                        viewer_config,
+                                                    );
+                                                }
+                                            }
+                                        } else {
+                                            // Headless mode — forward the key to the agent's PTY,
+                                            // with the rest of its burst.
+                                            let app_cursor_mode = session.term_features().app_cursor_1;
+                                            if let Some(key_bytes) =
+                                                terminal::key_event_to_bytes_with_features(
+                                                    &key,
+                                                    app_cursor_mode,
                                                 )
                                             {
-                                                error!(error = %e, "Failed to process Copilot terminal-marker snapshot");
+                                                key_burst.push(&key_bytes);
                                             }
-                                            needs_redraw = true;
                                         }
-                                    } else {
-                                        write_terminal_marker_trace(&format!(
-                                            "{} line={:?} REJECTED(no_pending_expected)",
-                                            marker_kind.trace_name(),
-                                            marker_line
-                                        ));
                                     }
-
-                                    cursor = marker.end;
-                                }
-
-                                if cursor < data.len() {
-                                    let segment = data[cursor..].to_vec();
-                                    if let Err(e) =
-                                        session.process_pty_event(PtyEvent::Data(segment))
-                                    {
-                                        error!(error = %e, "Failed to process PTY data segment after terminal marker");
-                                    }
-                                }
-                            }
-
-                            if !hooks_active.load(std::sync::atomic::Ordering::Relaxed)
-                                && has_notification_socket
-                                && codex_tui_tool_boundary_snapshots_enabled
-                            {
-                                let completed_blocks = {
-                                    let terminal_state = recording_terminal_state.borrow();
-                                    codex_rendered_tool_block_detector.observe(&terminal_state)
-                                };
-
-                                let mut emitted_blocks = 0usize;
-                                for block in completed_blocks {
-                                    if let Some(req) = pop_pending_cmdtrace_snapshot(
-                                        &pending_tui_tool_boundary_snapshots,
-                                    ) {
-                                        write_terminal_marker_trace(&format!(
-                                            "CODEX_TUI_TOOL_BOUNDARY line={:?} ACCEPTED(ordinal={})",
-                                            block.marker_line,
-                                            block.ordinal
-                                        ));
-                                        if process_cmdtrace_snapshot_request(
-                                            &mut session,
-                                            &hooks_active,
-                                            &mut shim_snapshot_id_counter,
-                                            &mut agent_event_idx,
-                                            req,
-                                        ) {
-                                            needs_redraw = true;
+                                    Event::Mouse(mouse_event) => {
+                                        if record_mode == RecordMode::Overlay {
+                                            if let Some((view_model, viewer_config, _)) = &mut overlay_viewer
+                                            {
+                                                needs_redraw = true;
+                                                match mouse_event.kind {
+                                                    MouseEventKind::ScrollUp
+                                                    | MouseEventKind::ScrollLeft => {
+                                                        let _ = view_model
+                                                            .update(SessionViewerMsg::MouseScrollUp);
+                                                        update_row_metadata_with_autofollow(
+                                                            view_model,
+                                                            viewer_config,
+                                                        );
+                                                    }
+                                                    MouseEventKind::ScrollDown
+                                                    | MouseEventKind::ScrollRight => {
+                                                        let _ = view_model
+                                                            .update(SessionViewerMsg::MouseScrollDown);
+                                                        update_row_metadata_with_autofollow(
+                                                            view_model,
+                                                            viewer_config,
+                                                        );
+                                                    }
+                                                    MouseEventKind::Down(MouseButton::Left) => {
+                                                        let _ =
+                                                            view_model.update(SessionViewerMsg::MouseDown {
+                                                                column: mouse_event.column,
+                                                                row: mouse_event.row,
+                                                            });
+                                                    }
+                                                    MouseEventKind::Drag(MouseButton::Left) => {
+                                                        let _ =
+                                                            view_model.update(SessionViewerMsg::MouseDrag {
+                                                                column: mouse_event.column,
+                                                                row: mouse_event.row,
+                                                            });
+                                                    }
+                                                    MouseEventKind::Up(MouseButton::Left) => {
+                                                        let _ =
+                                                            view_model.update(SessionViewerMsg::MouseUp {
+                                                                column: mouse_event.column,
+                                                                row: mouse_event.row,
+                                                            });
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
                                         }
-                                        emitted_blocks += 1;
-                                    } else {
-                                        write_terminal_marker_trace(&format!(
-                                            "CODEX_TUI_TOOL_BOUNDARY line={:?} REJECTED(no_pending_tool_result)",
-                                            block.marker_line
-                                        ));
-                                        break;
+                                        // In headless mode, mouse events are handled by tmux natively
                                     }
-                                }
-                                codex_rendered_tool_block_detector.mark_emitted(emitted_blocks);
-                            }
-
-                            if !hooks_active.load(std::sync::atomic::Ordering::Relaxed)
-                                && has_notification_socket
-                                && gemini_tui_tool_boundary_snapshots_enabled
-                            {
-                                // Match each rendered `✓ <Tool>` block against the
-                                // tool name of the next deferred ToolResult
-                                // snapshot. Gemini interleaves read-only tool rows
-                                // (FindFiles/ReadFile) that never carry a deferred
-                                // snapshot, so — unlike Codex — we pop only on a
-                                // name match and consume the read-only rows that
-                                // precede it. This fires the write_file snapshot
-                                // exactly when its durable marker is on screen.
-                                let completed_blocks = {
-                                    let terminal_state = recording_terminal_state.borrow();
-                                    gemini_rendered_tool_block_detector.observe(&terminal_state)
-                                };
-
-                                let mut emitted_blocks = 0usize;
-                                for block in completed_blocks {
-                                    let Some(expected_tool) =
-                                        peek_pending_cmdtrace_snapshot_tool_name(
-                                            &pending_tui_tool_boundary_snapshots,
-                                        )
-                                    else {
-                                        // No deferred snapshot is waiting yet; stop
-                                        // and re-scan on the next PTY segment once
-                                        // the ToolResult notification has arrived.
-                                        break;
-                                    };
-
-                                    if TerminalState::completed_gemini_tui_tool_marker_matches_tool_name(
-                                        &block.marker_line,
-                                        &expected_tool,
-                                    ) {
-                                        if let Some(req) = pop_pending_cmdtrace_snapshot(
-                                            &pending_tui_tool_boundary_snapshots,
-                                        ) {
-                                            write_terminal_marker_trace(&format!(
-                                                "GEMINI_TUI_TOOL_BOUNDARY line={:?} ACCEPTED(ordinal={}, tool={})",
-                                                block.marker_line, block.ordinal, expected_tool
-                                            ));
-                                            if process_cmdtrace_snapshot_request(
+                                    Event::Paste(text) => {
+                                        if record_mode == RecordMode::Headless {
+                                            // Forward paste to agent PTY
+                                            let feats = session.term_features();
+                                            let payload =
+                                                build_paste_payload(&text, feats.bracketed_paste_2004);
+                                            write_operator_input(
                                                 &mut session,
-                                                &hooks_active,
-                                                &mut shim_snapshot_id_counter,
-                                                &mut agent_event_idx,
-                                                req,
-                                            ) {
+                                                &mut tui_injection,
+                                                &attended_at_ns,
+                                                OperatorInputSource::Human,
+                                                &payload,
+                                            );
+                                        }
+                                        // In overlay mode, paste is ignored (read-only view)
+                                    }
+                                    Event::Resize(_width, _height) => {
+                                        if record_mode == RecordMode::Overlay {
+                                            if let Some((_, _, terminal)) = &mut overlay_viewer {
+                                                let _ = crate::terminal::redraw_in_full_after_resize(
+                                                    &mut **terminal,
+                                                );
+                                                // The cleared screen needs its frame.
                                                 needs_redraw = true;
                                             }
                                         }
-                                        emitted_blocks += 1;
-                                    } else {
-                                        // Read-only / non-matching row rendered
-                                        // before the awaited tool block: consume it
-                                        // so we don't rescan it, but keep the
-                                        // pending snapshot for its real marker.
-                                        write_terminal_marker_trace(&format!(
-                                            "GEMINI_TUI_TOOL_BOUNDARY line={:?} SKIPPED(no_tool_match, expected={})",
-                                            block.marker_line, expected_tool
-                                        ));
-                                        emitted_blocks += 1;
+                                        // In headless mode, tmux handles resize natively
                                     }
-                                }
-                                gemini_rendered_tool_block_detector.mark_emitted(emitted_blocks);
-                            }
-
-                            if !hooks_active.load(std::sync::atomic::Ordering::Relaxed)
-                                && has_notification_socket
-                                && goose_terminal_marker_snapshots_enabled
-                            {
-                                let completed_blocks = {
-                                    let terminal_state = recording_terminal_state.borrow();
-                                    goose_rendered_tool_block_detector.observe(&terminal_state)
-                                };
-
-                                for block in completed_blocks {
-                                    let marker_kind =
-                                        TerminalToolMarkerKind::GooseDeveloperToolBlock;
-                                    let marker_line = block.header_line;
-                                    if wait_for_pending_expected_event(&pending_expected_events)
-                                        .await
-                                    {
-                                        let accepted_pending_remaining =
-                                            with_snapshot_trace_log_lock(|| {
-                                                if let Some(reason) =
-                                                    terminal_marker_expected_mismatch_reason(
-                                                        &pending_expected_tool_snapshots,
-                                                        marker_kind,
-                                                        &marker_line,
-                                                    )
-                                                {
-                                                    append_snapshot_trace_line_unlocked(
-                                                        terminal_marker_trace_path.as_deref(),
-                                                        "terminal-marker",
-                                                        &format!(
-                                                            "{} line={:?} REJECTED({})",
-                                                            marker_kind.trace_name(),
-                                                            marker_line,
-                                                            reason
-                                                        ),
-                                                    );
-                                                    None
-                                                } else if let Some(pending_remaining) =
-                                                    try_consume_pending_expected_event(
-                                                        &pending_expected_events,
-                                                    )
-                                                {
-                                                    if let Some(expected) =
-                                                        pop_expected_tool_snapshot(
-                                                            &pending_expected_tool_snapshots,
-                                                        )
-                                                    {
-                                                        mark_snapshotted_tool_result_id(
-                                                            &snapshotted_tool_result_ids,
-                                                            &expected.tool_use_id,
-                                                        );
-                                                    }
-                                                    append_snapshot_trace_line_unlocked(
-                                                        terminal_marker_trace_path.as_deref(),
-                                                        "terminal-marker",
-                                                        &format!(
-                                                            "{} line={:?} ACCEPTED(pending_remaining={})",
-                                                            marker_kind.trace_name(),
-                                                            marker_line,
-                                                            pending_remaining
-                                                        ),
-                                                    );
-                                                    Some(pending_remaining)
-                                                } else {
-                                                    append_snapshot_trace_line_unlocked(
-                                                        terminal_marker_trace_path.as_deref(),
-                                                        "terminal-marker",
-                                                        &format!(
-                                                            "{} line={:?} REJECTED(no_pending_expected_after_wait)",
-                                                            marker_kind.trace_name(),
-                                                            marker_line
-                                                        ),
-                                                    );
-                                                    None
-                                                }
-                                            });
-
-                                        if accepted_pending_remaining.is_some() {
-                                            let snapshot_id = terminal_marker_snapshot_id_counter;
-                                            terminal_marker_snapshot_id_counter += 1;
-                                            let ts_ns = ah_recorder::now_ns();
-                                            let label = format!(
-                                                "{}-{}-{}",
-                                                marker_kind.snapshot_label_prefix(),
-                                                block.ordinal,
-                                                snapshot_id
-                                            );
-
-                                            if let Err(e) =
-                                                session.process_snapshot_event_with_correlation(
-                                                    snapshot_id,
-                                                    Some(&label),
-                                                    ts_ns,
-                                                    None,
-                                                    0,
-                                                )
-                                            {
-                                                error!(error = %e, "Failed to process Goose terminal-marker snapshot");
-                                            }
-                                            needs_redraw = true;
-                                        }
-                                    } else {
-                                        write_terminal_marker_trace(&format!(
-                                            "{} line={:?} REJECTED(no_pending_expected)",
-                                            marker_kind.trace_name(),
-                                            marker_line
-                                        ));
-                                    }
+                                    _ => {}
                                 }
                             }
-                        } else if let Err(e) = session.process_pty_event(pty_event.clone()) {
-                            error!(error = %e, "Failed to process PTY event");
-                        }
-
-                        // Keep the native-TUI question emulator matched to the
-                        // agent's current geometry (M13 screen-size-adaptive): a
-                        // resized agent repaints its question at the new
-                        // width/height, so the recognizer's vt100 emulation must
-                        // follow — otherwise a question below the old row count
-                        // would scroll off the emulated screen.
-                        if let PtyEvent::Resize { cols, rows } = &pty_event {
-                            // The headless mirror's model of the pane follows
-                            // it too: the redraw at an alternate-screen leave
-                            // is of the pane's size.
-                            headless_mirror.resize(*rows, *cols);
-                            if let Some(pipe) = question_pipe.as_mut() {
-                                pipe.resize(*cols, *rows);
                             }
+                            // The burst is over: its keys reach the agent in one write.
+                            flush_operator_keys(
+                                &mut session,
+                                &mut tui_injection,
+                                &attended_at_ns,
+                                &mut key_burst,
+                            );
+                        } else {
+                            debug!("Input event channel closed; disabling input handling");
+                            // IMPORTANT: when the crossterm reader thread exits, rx.recv().await returns
+                            // None immediately forever. If we keep input_rx=Some(rx), the select! loop
+                            // will spin on this branch and starve PTY processing + rendering.
+                            input_rx = None;
                         }
-
-                        // Forward PTY data over task manager socket for followers,
-                        // with the PTY offset it was recorded at.
-                        if let Some(link) = control_link.as_ref() {
-                            match &pty_event {
-                                PtyEvent::Data(data) => link.forward_pty(pty_offset_before, data),
-                                PtyEvent::Resize { cols, rows } => link
-                                    .forward_frame(TaskManagerMessage::PtyResize((*cols, *rows))),
-                                _ => {}
-                            }
-                        }
-
-                        // Broadcast PTY events to session socket followers (passthrough mode)
-                        if let Some(sock) = session_socket_broadcast.as_ref() {
-                            match &pty_event {
-                                PtyEvent::Data(data) => {
-                                    let msg = TaskManagerMessage::PtyData(data.clone());
-                                    sock.broadcast(&msg);
-                                }
-                                PtyEvent::Resize { cols, rows } => {
-                                    let msg = TaskManagerMessage::PtyResize((*cols, *rows));
-                                    sock.broadcast(&msg);
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        if let (Some(watch), PtyEvent::Data(data)) =
-                            (one_shot_watch.as_mut(), &pty_event)
+                    }
+                    // TUI injection (Agent Notification Channel M6): while the gate is
+                    // open, offer the injector a chance to deliver (the queue has no
+                    // wake-up, so it is polled).
+                    _ = tui_offer_tick.tick(), if tui_injection.is_armed() => {
+                        let screen = || tui_injection_screen_facts(&session, question_pipe.as_ref());
+                        tui_injection.maybe_offer(std::time::Instant::now(), screen);
+                    }
+                    // TUI injection: the injector claimed a notice. It is typed only if
+                    // the gate is still open now — checked and written in this one
+                    // step of the loop, so no operator keystroke lands in between —
+                    // and on the same InjectInput path task-manager frames take.
+                    Some(event) = tui_injection.next_event() => {
+                        let screen = || tui_injection_screen_facts(&session, question_pipe.as_ref());
+                        if let Some((paste, pending)) =
+                            tui_injection.handle_event(event, std::time::Instant::now(), screen)
                         {
-                            if let Some(message) = watch.observe(data, std::time::Instant::now()) {
-                                if one_shot_refusal.is_none() && !exited {
-                                    warn!(
+                            if let Some((switchable, viewer_config, _)) = &mut viewer_setup {
+                                let view_model = switchable.native_mut();
+                                view_model.refocus_on_agent_input();
+                                update_row_metadata_with_autofollow(view_model, viewer_config);
+                                needs_redraw = true;
+                            }
+                            let written = session.write_input(&paste).is_ok();
+                            tui_injection.paste_outcome(pending, written, tokio::time::Instant::now());
+                        }
+                    }
+                    // TUI injection: the pasted notice's submit key is due.
+                    _ = async {
+                        match tui_submit_due {
+                            Some(due) => tokio::time::sleep_until(due).await,
+                            None => future::pending::<()>().await,
+                        }
+                    } => {
+                        tui_injection.submit(std::time::Instant::now(), |bytes| session.write_input(bytes).is_ok());
+                    }
+                    // Handle injected bytes coming from task manager socket (e.g., ACP prompt injection)
+                    injected = recv_until_closed(&mut tm_inject_rx, &mut tm_inject_open, "task manager inject") => {
+                        if let Some((origin, bytes)) = injected {
+                            debug!(
+                                ?origin,
+                                "Received injected input from task manager ({} bytes)",
+                                bytes.len()
+                            );
+                            if let Some((switchable, viewer_config, _)) = &mut viewer_setup {
+                                let view_model = switchable.native_mut();
+                                view_model.refocus_on_agent_input();
+                                update_row_metadata_with_autofollow(view_model, viewer_config);
+                                needs_redraw = true;
+                            }
+                            write_injected_input(
+                                &mut session,
+                                &mut tui_injection,
+                                &attended_at_ns,
+                                origin,
+                                &bytes,
+                            );
+                        }
+                    }
+                    // M14 human path: a human answer delivered for the currently PARKED
+                    // native-TUI question. Routes through the question pipe's
+                    // deliver_answer (recognize → drive → confirm), not a raw PTY write.
+                    answer = recv_until_closed(&mut tm_answer_rx, &mut tm_answer_open, "task manager answer") => {
+                        if let Some(bytes) = answer {
+                            // HD-AREQ2: the least ambiguous human signal the
+                            // recorder has. A person answered a question this
+                            // session parked, so the session is attended — even
+                            // though the answer reaches the PTY through the
+                            // question pipe's recognize/drive/confirm rather than
+                            // through `write_operator_input`.
+                            let answer = observe_question_answer(&attended_at_ns, &bytes);
+                            debug!(answer = %answer, "Received human question answer from task manager");
+                            if let Some(pipe) = question_pipe.as_mut() {
+                                if pipe.deliver_answer(&answer) {
+                                    debug!("delivered human answer to parked native-TUI question");
+                                } else {
+                                    debug!("no parked native-TUI question for the human answer");
+                                }
+                            }
+                        }
+                    }
+                    // Stop/terminate signals coming from task manager (dashboard Stop button).
+                    sig = recv_until_closed(&mut tm_signal_rx, &mut tm_signal_open, "task manager signal") => {
+                        if let Some(sig) = sig {
+                            debug!(sig, "Received signal request from task manager");
+                            #[cfg(unix)]
+                            let is_non_terminating_lifecycle_signal =
+                                sig == libc::SIGSTOP as u32 || sig == libc::SIGCONT as u32;
+                            #[cfg(not(unix))]
+                            let is_non_terminating_lifecycle_signal = false;
+
+                            if sig == 2 {
+                                // SIGINT: best-effort emulate Ctrl+C in the PTY.
+                                // The dashboard's Stop button. A person clicked it,
+                                // so the session is attended — and, as with every
+                                // other frame on this socket, a follower or a
+                                // sandboxed CLI could have sent the same signal, so
+                                // the safe direction is the human one.
+                                write_operator_input(
+                                    &mut session,
+                                    &mut tui_injection,
+                                    &attended_at_ns,
+                                    OperatorInputSource::Human,
+                                    &[0x03],
+                                );
+                            } else if is_non_terminating_lifecycle_signal {
+                                #[cfg(unix)]
+                                if let Err(e) = signal_recorded_child_process(agent_pid, sig) {
+                                    error!(sig, error = %e, "Failed to signal recorded child process");
+                                } else {
+                                    debug!(
+                                        sig,
                                         agent_pid = ?agent_pid,
-                                        "{message}; stopping the one-shot launch"
+                                        "Signalled recorded child process"
                                     );
+                                }
+
+                                #[cfg(not(unix))]
+                                debug!(
+                                    sig,
+                                    "Ignoring unsupported non-terminating lifecycle signal in recorder"
+                                );
+                            } else if sig == 1 || sig == 15 {
+                                native_cancel_handover(
+                                handover_context.as_ref(),
+                                &mut native_pending,
+                                &mut native_stop,
+                                &mut quit_deadline,
+        );
+                                task_manager_termination_requested = true;
+                                arm_recorded_child_termination(
+                                    &mut session,
+                                    agent_pid,
+                                    sig,
+                                    &mut termination_deadline,
+                                );
+                            } else {
+                                if let Err(error) =
+                                    deliver_recorded_child_signal(&mut session, agent_pid, sig)
+                                {
+                                    error!(sig, %error, "Failed to signal recorded process tree");
+                                    if let Err(kill_error) = session.kill_child() {
+                                        error!(error = %kill_error, "Fallback child kill failed");
+                                    }
+                                }
+                                if sig == 9 {
+                                    native_cancel_handover(
+                                    handover_context.as_ref(),
+                                    &mut native_pending,
+                                    &mut native_stop,
+                                    &mut quit_deadline,
+        );
+                                    task_manager_termination_requested = true;
+                                    termination_deadline = None;
+                                }
+                            }
+                        }
+                    }
+                    // Resizes coming from follower session socket (passthrough mode)
+                    resize = recv_until_closed(&mut session_resize_rx, &mut session_resize_open, "follower resize") => {
+                        if let Some((cols, rows)) = resize {
+                            if let Err(e) = pty_control.resize(cols, rows) {
+                                warn!(error = %e, cols, rows, "Failed to apply follower-driven resize");
+                            }
+                        }
+                    }
+                    // M10: a live command's stall recovered — record it with the
+                    // session like every other session event.
+                    anti_halting_event = async {
+                        if let Some(rx) = anti_halting_events_rx.as_mut() {
+                            rx.recv().await
+                        } else {
+                            future::pending().await
+                        }
+                    } => {
+                        match anti_halting_event {
+                            Some(event) => {
+                                record_anti_halting_event(&session, &mut daemon_client, &mut agent_event_idx, event).await;
+                            }
+                            // The monitor is gone: stop polling its channel.
+                            None => anti_halting_events_rx = None,
+                        }
+                    }
+                    // The structured `SessionEvent` stream, for the live viewer's Agent
+                    // Activity view (§6.0.2): ingested whichever view is shown, so the
+                    // Activity view is caught up whenever it is opened.
+                    live_view_event = async {
+                        if let Some(rx) = live_view_events_rx.as_mut() {
+                            rx.recv().await
+                        } else {
+                            future::pending().await
+                        }
+                    } => {
+                        match live_view_event {
+                            Some(event) => {
+                                if let Some((switchable, _, _)) = &mut viewer_setup {
+                                    let usage = match &event {
+                                        SessionEvent::LlmUsage(record) => Some((
+                                            record.request_id_str().into_owned(),
+                                            String::from_utf8_lossy(&record.role).into_owned(),
+                                            String::from_utf8_lossy(&record.source).into_owned(),
+                                        )),
+                                        _ => None,
+                                    };
+                                    // Also redraws the native footer's `Context: N%`.
+                                    if switchable.feed_contract_session_event(event) {
+                                        needs_redraw = true;
+                                        // LRC-AREQ1: what the live view's usage ledger
+                                        // counted, the record the status row's figures
+                                        // are built on (also what the remote-proxy e2e
+                                        // observes the live view by).
+                                        if let Some((request_id, role, source)) = usage {
+                                            let ledger = switchable.usage_ledger();
+                                            info!(
+                                                target: LIVE_USAGE_LOG_TARGET,
+                                                %request_id,
+                                                %role,
+                                                %source,
+                                                counted = ledger.len(),
+                                                partial = ledger.figures_partial(),
+                                                estimated = ledger.figures_estimated(),
+                                                "live view counted a usage record"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            None => live_view_events_rx = None,
+                        }
+                    }
+                    // HD-AREQ2: a session-silence incident — a session fact, written
+                    // with the monitor's own tag and forwarded to the daemon.
+                    silence_event = recv_until_closed(&mut silence_event_rx, &mut silence_event_open, "silence event") => {
+                        if let Some(event) = silence_event {
+                            record_anti_halting_event(&session, &mut daemon_client, &mut agent_event_idx, event).await;
+                        }
+                    }
+                    llm_request_event = recv_until_closed(&mut llm_request_event_rx, &mut llm_request_event_open, "LLM request event") => {
+                        // LRC-AREQ1: a usage record the feed already counted is not
+                        // passed on; everything else is.
+                        let llm_request_event = match llm_request_event {
+                            Some(SessionEvent::LlmUsage(record)) => usage_feed.offer_proxy(record),
+                            other => other,
+                        };
+                        if let Some(event) = llm_request_event {
+                            // The live view gets it too (LRC-AREQ1), not only the
+                            // recording and the daemon.
+                            if let Err(error) = record_listener_event(
+                                &session,
+                                &mut daemon_client,
+                                &event,
+                                agent_event_idx,
+                            ) {
+                                warn!(%error, "Failed to write LLM request event to AHR");
+                            } else {
+                                agent_event_idx = agent_event_idx.saturating_add(1);
+                                // Only requests count (see the post-exit drain).
+                                if matches!(event, SessionEvent::LlmRequest(_)) {
+                                    llm_request_events_written = llm_request_events_written.saturating_add(1);
+                                }
+                            }
+                        }
+                    }
+                    // LRC-AREQ1: the remote proxy's usage records, as the hub forwards
+                    // them on the session's event stream.
+                    remote_usage = async {
+                        if let Some(rx) = remote_usage_rx.as_mut() {
+                            rx.recv().await
+                        } else {
+                            future::pending().await
+                        }
+                    } => {
+                        match remote_usage {
+                            Some(record) => {
+                                if let Some(event) = usage_feed.offer_proxy(record) {
+                                    write_usage_record(&session, &mut daemon_client, &event, &mut agent_event_idx);
+                                }
+                            }
+                            None => remote_usage_rx = None,
+                        }
+                    }
+                    // LRC-AREQ1: transcript records whose grace ended with no proxy
+                    // record of their request.
+                    _ = usage_tick.tick(), if usage_feed.has_pending() => {
+                        for event in usage_feed.due(std::time::Instant::now()) {
+                            write_usage_record(&session, &mut daemon_client, &event, &mut agent_event_idx);
+                        }
+                    }
+                    // FM1: native session-file events parsed by the recorder's per-agent
+                    // watcher — feed each into the EventFusionBuffer so the AHR gains
+                    // correlated RecSnapshot + RecAgentEvent records (tool/thought/message).
+                    session_file_event = async {
+                        if let Some(rx) = session_file_event_rx.as_mut() {
+                            rx.recv().await
+                        } else {
+                            future::pending().await
+                        }
+                    } => {
+                        if let Some(ev) = session_file_event {
+                            // LRC-AREQ1's fallback: the transcript's usage of each
+                            // request, held for a proxy's record of it.
+                            if transcript_usage_agent {
+                                if let Some(record) =
+                                    transcript_usage_record(&ev, usage_session_id.as_deref())
+                                {
+                                    usage_feed.offer_transcript(record, std::time::Instant::now());
+                                }
+                            }
+                            // NI-M3: each transcript line reaches the task ledger.
+                            if let Some(feed) = state_feed.as_mut() {
+                                let emitted = feed.step(&mut activity, |feed, now_ms| feed.transcript_signals(&ev, now_ms));
+                                emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
+                            }
+                            // M10: the agent's own successful file edits are the live
+                            // Anti-Halting Monitor's file-write signal.
+                            if let (Some(input), Some(path)) =
+                                (anti_halting_input.as_ref(), agent_file_writes.observe(&ev.entry_type))
+                            {
+                                input.record_file_write(path, 0);
+                            }
+                            // M11: a command the agent left running in the background
+                            // is not a foreground tool call's, so its stall is
+                            // delivered on the queue.
+                            if let (Some(input), Some(launch)) = (
+                                anti_halting_input.as_ref(),
+                                background_launches.observe(&ev.entry_type),
+                            ) {
+                                input.record_background_launch(launch);
+                            }
+                            // M12: the agent's tool calls, reads and the human's
+                            // turns feed the session's behavioural detectors.
+                            if let Some(input) = anti_halting_input.as_ref() {
+                                for activity in agent_activity.observe(&ev.entry_type) {
+                                    input.record_agent_activity(activity);
+                                }
+                            }
+                            if use_settle_heuristic {
+                                if let Some(event) = turn_settle.observe(&ev, std::time::Instant::now()) {
+                                    tui_injection.turn_started();
+                                    let _ = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_AGENT_MESSAGE);
+                                    agent_event_idx = agent_event_idx.saturating_add(1);
+                                    if let Err(error) = send_sse_event(&mut daemon_client, event).await {
+                                        warn!(%error, "Failed to forward estimated turn resume");
+                                    }
+                                }
+                            }
+                            report_agent_model(
+                                &session,
+                                &mut daemon_client,
+                                &mut agent_event_idx,
+                                reported_model.as_mut(),
+                                args.session_id.as_deref(),
+                                &ev,
+                            ).await;
+                            feed_direct_session_file_event(
+                                &mut session,
+                                &mut fusion_tool_names,
+                                &mut direct_api_projector,
+                                &mut daemon_client,
+                                &ev,
+                            ).await;
+                        } else {
+                            // The watcher ended (stopped, drained, or failed closed on a
+                            // session it could not follow). Without clearing the
+                            // receiver this arm answers `None` on every turn and spins
+                            // the loop: the defect that held quiet `ah claude --resume`
+                            // recorders at one to two cores.
+                            debug!("session file watcher ended; the recorder stops receiving from it");
+                            session_file_event_rx = None;
+                        }
+                    }
+                    // FM1: periodically flush fusion items whose correlation counterpart
+                    // never arrived (e.g. a ToolUse with no shim snapshot for a read-only
+                    // tool), so they are not stranded until session end.
+                    _ = one_shot_tick.tick(), if one_shot_watch.is_some() && !exited => {
+                        let verdict = one_shot_watch
+                            .as_mut()
+                            .and_then(|watch| watch.silence(std::time::Instant::now()));
+                        match verdict {
+                            // An agent whose one-shot mode streams its output and has
+                            // printed nothing is stuck: stop it and fail the launch
+                            // with the message, as for a login prompt.
+                            Some(ah_agents::one_shot::OneShotSilence::Stop(message)) => {
+                                if one_shot_refusal.is_none() {
+                                    warn!(agent_pid = ?agent_pid, "{message}");
                                     arm_recorded_child_termination(
                                         &mut session,
                                         agent_pid,
@@ -16972,302 +15821,1082 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                     one_shot_refusal = Some(message);
                                 }
                             }
-                        }
-
-                        // Mirror PTY output to stdout only in headless mode when the overlay
-                        // is NOT active. When the session viewer or overlay is rendering via
-                        // ratatui, mirroring would cause double rendering. When the overlay
-                        // is active, PTY output still feeds TerminalState (above) but is not
-                        // written to stdout — the overlay will show it on next redraw.
-                        if viewer_setup.is_none() && record_mode == RecordMode::Headless {
-                            if let PtyEvent::Data(data) = &pty_event {
-                                filtered_buf.clear();
-                                headless_mirror.mirror_chunk(data, &mut filtered_buf);
-                                if !filtered_buf.is_empty() {
-                                    let _ = std::io::stdout().write_all(&filtered_buf);
-                                    let _ = std::io::stdout().flush();
+                            Some(ah_agents::one_shot::OneShotSilence::Report(diagnostic)) => {
+                                warn!("{diagnostic}");
+                                // Written beside the agent's output only when no viewer
+                                // owns the terminal.
+                                // The user's notice (the "CLI user interface output"
+                                // escape hatch of `specs/Logging-Guidelines.md`).
+                                // Best effort: the terminal may be gone (a closed
+                                // pane), and a failed write must not panic.
+                                if viewer_setup.is_none() {
+                                    let _ = std::io::Write::write_fmt(
+                                        &mut std::io::stderr(),
+                                        format_args!("{diagnostic}\n"),
+                                    );
                                 }
                             }
+                            None => {}
                         }
-
-                        // Maintain the Agent Activity retain-tail for EVERY recorded
-                        // session, regardless of the active UI (Session-Viewer-UI-
-                        // Extensions M1). Decoupled from `args.agent_activity_ui` so the
-                        // Activity UI can be opened for an already-running session and
-                        // catch up from this bounded tail. The buffer is bounded to
-                        // `ACTIVITY_RETAIN_TAIL_MAX`, evicting oldest rows from the front.
-                        if let PtyEvent::Data(data) = &pty_event {
-                            if let Ok(text) = std::str::from_utf8(data) {
-                                let snippet = text.trim();
-                                if !snippet.is_empty() {
-                                    let elapsed = activity_started_at.elapsed().as_millis() as u64;
-                                    activity_entries.push((
-                                        elapsed,
-                                        AgentActivityRow::AgentThought {
-                                            thought: snippet.to_string(),
-                                        },
-                                    ));
-                                    if activity_entries.len() > ACTIVITY_RETAIN_TAIL_MAX {
-                                        let drop = activity_entries
-                                            .len()
-                                            .saturating_sub(ACTIVITY_RETAIN_TAIL_MAX);
-                                        activity_entries.drain(0..drop);
+                    }
+                    Some(signals) = tree_rx.recv() => {
+                        match state_feed.as_mut() {
+                            Some(feed) => {
+                                let emitted = feed.step(&mut activity, |_, _| signals);
+                                emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
+                            }
+                            None => signals.into_iter().for_each(|signal| activity.apply(signal)),
+                        }
+                    }
+                    _ = checkpoint_tick.tick() => {
+                        let now_ms = chrono::Utc::now().timestamp_millis() as u64;
+                        let emitted = checkpoint_look(
+                            &mut activity,
+                            &mut checkpoint_publisher,
+                            &mut snapshot_publisher,
+                            &session.visible_text(),
+                            (idle_prompt, prompt_frame),
+                            question_pipe.as_ref().is_some_and(|pipe| pipe.question_on_screen()),
+                            now_ms,
+                        );
+                        emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
+                        // The input line the screen shows, kept for the resume of an
+                        // upgrade (OD-4).
+                        if activity.record().ui == ah_agent_activity::Ui::IdlePrompt {
+                            if let Some(declaration) = recorded_declaration {
+                                let screen = session.visible_text();
+                                let rows: Vec<&str> = screen.lines().collect();
+                                activity.apply(ah_agent_activity::Signal::Draft(
+                                    ah_agent_activity::read_draft(declaration, &rows),
+                                ));
+                            }
+                        }
+                        if let Some(runner) = upgrade_runner.as_mut() {
+                            let effects = runner.tick(&activity, now_ms);
+                            apply_upgrade_effects(
+                                effects,
+                                &session,
+                                &mut agent_event_idx,
+                                &mut daemon_client,
+                                session_socket_broadcast.as_ref(),
+                                control_link.as_ref(),
+                            )
+                            .await;
+                        }
+                        if let Some(effects) = native_stop_step(
+                            upgrade_runner.as_mut(),
+                            handover_context.as_ref(),
+                            recorded_declaration,
+                            &mut session,
+                            &mut native_pending,
+                            &mut native_stop,
+                            &mut quit_deadline,
+                        ) {
+                            apply_upgrade_effects(
+                                effects,
+                                &session,
+                                &mut agent_event_idx,
+                                &mut daemon_client,
+                                session_socket_broadcast.as_ref(),
+                                control_link.as_ref(),
+                            )
+                            .await;
+                        }
+                        if let Some(watch) = resume_watch.as_mut() {
+                            if watch.confirmer.observe(now_ms, activity.record()) {
+                                let watch = resume_watch.take().expect("checked above");
+                                let confirmed = confirm_resume(&watch, now_ms, |bytes| {
+                                    session.write_input(bytes).is_ok()
+                                });
+                                emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, confirmed);
+                            }
+                        }
+                    }
+                    // The agent has had its time to obey the quit of the hand-over:
+                    // the supervisor retires its tree, SIGTERM first.
+                    _ = async {
+                        match quit_deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => future::pending::<()>().await,
+                        }
+                    } => {
+                        quit_deadline = None;
+                        warn!("the agent did not quit in time; retiring its tree");
+                        arm_recorded_child_termination(
+                            &mut session,
+                            agent_pid,
+                            15, // SIGTERM
+                            &mut termination_deadline,
+                        );
+                    }
+                    // The daemon asks to prepare an agent upgrade.
+                    Some(request) = tm_prepare_rx.recv() => {
+                        match upgrade_runner.as_mut() {
+                            Some(runner) => {
+                                let effects = runner.request(&request);
+                                apply_upgrade_effects(
+                                    effects,
+                                    &session,
+                                    &mut agent_event_idx,
+                                    &mut daemon_client,
+                                    session_socket_broadcast.as_ref(),
+                                    control_link.as_ref(),
+                                )
+                                .await;
+                                if let Some(effects) = native_stop_step(
+                                    upgrade_runner.as_mut(),
+                                    handover_context.as_ref(),
+                                    recorded_declaration,
+                                    &mut session,
+                                    &mut native_pending,
+                                    &mut native_stop,
+                                    &mut quit_deadline,
+                                ) {
+                                    apply_upgrade_effects(
+                                        effects,
+                                        &session,
+                                        &mut agent_event_idx,
+                                        &mut daemon_client,
+                                        session_socket_broadcast.as_ref(),
+                                        control_link.as_ref(),
+                                    )
+                                    .await;
+                                }
+                            }
+                            None => warn!("PrepareUpgrade for a recording with no session id; ignored"),
+                        }
+                    }
+                    // The preparation's file work ended: fence, or abort.
+                    effects = async {
+                        match upgrade_runner.as_mut() {
+                            Some(runner) => runner.completed().await,
+                            None => future::pending().await,
+                        }
+                    } => {
+                        apply_upgrade_effects(
+                            effects,
+                            &session,
+                            &mut agent_event_idx,
+                            &mut daemon_client,
+                            session_socket_broadcast.as_ref(),
+                            control_link.as_ref(),
+                        )
+                        .await;
+                        if let Some(effects) = native_stop_step(
+                            upgrade_runner.as_mut(),
+                            handover_context.as_ref(),
+                            recorded_declaration,
+                            &mut session,
+                            &mut native_pending,
+                            &mut native_stop,
+                            &mut quit_deadline,
+                        ) {
+                            apply_upgrade_effects(
+                                effects,
+                                &session,
+                                &mut agent_event_idx,
+                                &mut daemon_client,
+                                session_socket_broadcast.as_ref(),
+                                control_link.as_ref(),
+                            )
+                            .await;
+                        }
+                    }
+                    _ = fusion_flush_tick.tick(), if session_watcher_active => {
+                        if let Some(feed) = state_feed.as_mut() {
+                            let emitted = feed.step(&mut activity, |feed, now_ms| feed.tick(now_ms).into_iter().collect());
+                            emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
+                        }
+                        if use_settle_heuristic {
+                            if let Some(events) = turn_settle.settled(std::time::Instant::now()) {
+                                tui_injection.turn_ended(std::time::Instant::now());
+                                activity.apply(ah_agent_activity::Signal::Parked(ah_agent_activity::ParkKind::TurnEnded));
+                                for event in events {
+                                    let _ = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_AGENT_MESSAGE);
+                                    agent_event_idx = agent_event_idx.saturating_add(1);
+                                    if let Err(error) = send_sse_event(&mut daemon_client, event).await {
+                                        warn!(%error, "Failed to forward estimated turn end");
                                     }
                                 }
                             }
                         }
+                        if let Err(error) = session.flush_fusion_timed_out() {
+                            warn!(%error, "Failed to flush timed-out fusion items");
+                        }
                     }
-                    None => {
-                        warn!("PTY event channel closed without Exit event — recorder may have been killed");
-                        if !exited {
-                            // Best-effort: ensure the task doesn't remain stuck in a running state
-                            // if the PTY event stream closes without delivering an Exit event.
-                            let exit_code = u32::MAX;
-
-                            if let Some(link) = control_link.as_ref() {
-                                link.send_frame(TaskManagerMessage::ExitStatus(exit_code)).await;
+                    // Native-TUI question pipe: fire once the agent's terminal output
+                    // has settled (debounced from the last `PtyEvent::Data`). Drives
+                    // detection/park/answer/confirm and forwards the resulting
+                    // lifecycle events (`SessionAwaitingInput` + `AgentQuestion` on a
+                    // park, `SessionResumed` on a confirmed answer) to the daemon.
+                    _ = async {
+                        if question_pipe.is_some() && question_settle_pending {
+                            if let Some(t) = last_pty_output_at {
+                                let elapsed = t.elapsed();
+                                if elapsed < QUESTION_SETTLE_DEBOUNCE {
+                                    tokio::time::sleep(QUESTION_SETTLE_DEBOUNCE - elapsed).await;
+                                }
+                            } else {
+                                future::pending::<()>().await;
                             }
-
-                            if let Some(sock) = session_socket_broadcast.as_ref() {
-                                let msg = TaskManagerMessage::PtyExit(exit_code);
-                                sock.broadcast(&msg);
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
-            // The live relay (`crate::live_relay`): re-evaluate the footer's
-            // relay notice, which also keeps the heartbeat going while the
-            // loop is otherwise idle.
-            _ = relay_tick.tick(), if live_relay.is_some() => {
-                if let (Some(relay), Some((switchable, _, _))) = (live_relay.as_mut(), &mut viewer_setup) {
-                    if let Some(notice) = relay.refresh_notice() {
-                        switchable.native_mut().relay_notice = notice.clone();
-                        switchable.activity_mut().set_relay_notice(notice);
-                        needs_redraw = true;
-                    }
-                }
-            }
-            // The terminal took everything queued: draw the frame skipped
-            // while it was busy.
-            _ = async {
-                match &relay_drained {
-                    Some(drained) => drained.notified().await,
-                    None => future::pending::<()>().await,
-                }
-            }, if relay_redraw_deferred => {
-                needs_redraw = true;
-            }
-            // Process IPC snapshot commands
-            ipc_cmd = ipc_rx.recv() => {
-                match ipc_cmd {
-                    Some(ah_recorder::ipc::IpcCommand::SubAgent { response_tx, .. }) => {
-                        // Sub-agent signals feed the activity tracker, which the native
-                        // recorder does not host; refuse rather than report a signal that
-                        // was never applied.
-                        let _ = response_tx.send(ah_recorder::ipc::Response::error(
-                            "the native recorder does not track sub-agents".to_string(),
-                        ));
-                    }
-                    Some(ah_recorder::ipc::IpcCommand::Snapshot { snapshot_id, label, tool_use_id, provider_snapshot_id, reclaimable_bytes, response_tx }) => {
-                        let ts_ns = ah_recorder::now_ns();
-                        // OpenTelemetry (M3): the snapshot service's usage
-                        // report, and the pending (id 0) snapshot it names,
-                        // reach the command spans this snapshot closes.
-                        if let Some(telemetry) = session.telemetry() {
-                            telemetry.snapshot_taken(snapshot_id, provider_snapshot_id.as_deref(), reclaimable_bytes);
-                        }
-                        debug!("Processing snapshot notification: id={}, label={}, tool_use_id={:?}", snapshot_id, label, tool_use_id);
-                        info!(snapshot_id, label = %label, tool_use_id = ?tool_use_id, "Processing snapshot notification");
-
-                        // Mark hooks as active — this suppresses shim-triggered
-                        // snapshots since hooks are more precise.
-                        hooks_active.store(true, std::sync::atomic::Ordering::Relaxed);
-
-                        // Process snapshot through the pipeline: AHR writer -> TerminalState -> viewer
-                        // Use correlation-aware method when tool_use_id is available
-                        if let Err(e) = session.process_snapshot_event_with_correlation(
-                            snapshot_id,
-                            Some(&label),
-                            ts_ns,
-                            tool_use_id.as_deref(),
-                            0, // observed_event_idx: not yet resolved by fusion buffer
-                        ) {
-                            error!(error = %e, "Failed to process snapshot event");
-                        }
-                        needs_redraw = true;
-
-                        // Get current byte offset for IPC response
-                        let current_offset = session.current_byte_offset();
-
-                        // Send response with anchor byte
-                        debug!("Sending IPC response: snapshot_id={}, anchor_byte={}", snapshot_id, current_offset);
-                        let _ = response_tx.send(ah_recorder::ipc::Response::Success((
-                            snapshot_id,
-                            current_offset,
-                            ts_ns,
-                        )));
-                    }
-                    Some(ah_recorder::ipc::IpcCommand::Activity { awaiting_input, response_tx }) => {
-                        let now = session_state_clock_ms();
-                        let events = if awaiting_input && state_feed.is_some() {
-                            // The state feed parks once the turn end has held
-                            // for the quiet period, and not while
-                            // self-resuming work runs (NI-AREQ1).
-                            tui_injection.turn_ended(std::time::Instant::now());
-                            Vec::new()
-                        } else if awaiting_input {
-                            tui_injection.turn_ended(std::time::Instant::now());
-                            SessionEvent::awaiting_input_pair(
-                                "claude-stop-hook",
-                                ah_rest_api_contract::AwaitingInputKind::TurnEnded,
-                                now,
-                            )
                         } else {
-                            tui_injection.turn_started();
-                            vec![SessionEvent::session_resumed(ah_rest_api_contract::SessionDeliverer::Human, now)]
-                        };
-                        let emitted = apply_hook_boundary(state_feed.as_mut(), &mut activity, awaiting_input, now);
-                        emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
-                        // The park and its kind are recorded and sent in order; the first
-                        // failure answers the hook, so the pair is never half-sent silently.
-                        let mut failure = None;
-                        for event in events {
-                            let result = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_AGENT_MESSAGE);
-                            agent_event_idx = agent_event_idx.saturating_add(1);
-                            if let Err(error) = result {
-                                failure = Some(error.to_string());
+                            future::pending::<()>().await;
+                        }
+                    } => {
+                        question_settle_pending = false;
+                        if let Some(pipe) = question_pipe.as_mut() {
+                            let emitted = pipe.on_settled();
+                            emit_question_pipe_events(&session, &mut agent_event_idx, &mut daemon_client, state_feed.as_mut(), &mut activity, emitted);
+                        }
+                    }
+                    // Native-TUI question pipe SAFETY TICK (see `question_safety_tick`
+                    // above): periodically re-run the pipe's settle so a question the
+                    // debounced settle missed (e.g. cursor's dialog arriving as a final
+                    // burst after the rolling buffer capped) is still recognized + answered.
+                    _ = question_safety_tick.tick(), if question_pipe.is_some() => {
+                        if let Some(pipe) = question_pipe.as_mut() {
+                            let emitted = pipe.on_settled();
+                            emit_question_pipe_events(&session, &mut agent_event_idx, &mut daemon_client, state_feed.as_mut(), &mut activity, emitted);
+                        }
+                    }
+                    // Authoritative question content from the proxy's upfront tool-call
+                    // signal (the earliest signal). Hand it to the native-TUI question
+                    // pipe so the NEXT park uses the proxy's exact prompt/options; the
+                    // recognizer is left to signal readiness + confirmation.
+                    Some(question_data) = question_content_rx.recv() => {
+                        if let Some(pipe) = question_pipe.as_mut() {
+                            let proxy_question =
+                                crate::native_tui_question_pipe::ProxyQuestion::from_question_event(
+                                    &question_data,
+                                );
+                            pipe.set_proxy_question(proxy_question);
+                        } else {
+                            debug!("received proxy question content but no question pipe is active");
+                        }
+                    }
+                    // Process PTY events directly from the session
+                    pty_event = session.next_event() => {
+                        match pty_event {
+                            Some(PtyEvent::Exit { code }) if native_stop.is_some() => {
+                                // The agent was asked to quit for an upgrade: its end
+                                // is the hand-over, not the session's. No follower, no
+                                // daemon and no state feed is told the session ended.
+                                info!(?code, "The agent ended as the hand-over of an upgrade");
+                                handed_over = true;
+                                exited = true;
                                 break;
                             }
-                            if let Err(error) = send_sse_event(&mut daemon_client, event).await {
-                                failure = Some(error.to_string());
+                            Some(PtyEvent::Exit { code }) => {
+                                info!(?code, "Process exited");
+
+                                let exit_code = code.unwrap_or(u32::MAX);
+                                process_exit_code = Some(exit_code);
+                                // Snapshot process evidence before exit notifications can
+                                // trigger teardown elsewhere, as well as our finalizer.
+                                if let Some((id, observe)) = args.session_id.as_deref().zip(args.before_teardown.as_ref()) {
+                                    (observe.observe)(&observe.context, id);
+                                }
+
+
+                                // Always notify the task manager of the child exit status. This is more
+                                // robust than relying on higher-level Status SessionEvents alone because it
+                                // guarantees the local task manager can transition the dashboard card into
+                                // a terminal state (Stop → Clear) even when the agent doesn't emit an
+                                // explicit completion status.
+                                if let Some(link) = control_link.as_ref() {
+                                    link.send_frame(TaskManagerMessage::ExitStatus(exit_code)).await;
+                                }
+
+                                // Followers (passthrough mode) should exit immediately rather than waiting
+                                // for the socket grace period to elapse.
+                                if let Some(sock) = session_socket_broadcast.as_ref() {
+                                    let msg = TaskManagerMessage::PtyExit(exit_code);
+                                    sock.broadcast(&msg);
+                                }
+
+                                // NI-M3: the agent's exit ends every task of its
+                                // process (rule T6, specs/Session-Activity-States.md),
+                                // so the last state published is `ended` with nothing
+                                // running, before the terminal status.
+                                if let Some(feed) = state_feed.as_mut() {
+                                    let emitted = feed.step(&mut activity, |_, _| vec![ah_agent_activity::Signal::AgentExited]);
+                                    emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
+                                }
+
+                                // Send exit status event if SSE streaming is enabled
+                                if daemon_client.daemon.is_some() {
+                                    use ah_domain_types::TaskState;
+                                    let status_event = recorder_status_event(if code == Some(0) {
+                                        TaskState::Completed
+                                    } else {
+                                        TaskState::Failed
+                                    });
+                                    if let Err(e) = send_sse_event(&mut daemon_client, status_event).await {
+                                        warn!("Failed to send exit status event: {}", e);
+                                    }
+                                }
+
+                                exited = true;
+                                break;
+                            }
+                            Some(PtyEvent::Error(err)) => {
+                                tracing::error!(error = %err, "PTY error");
+                                needs_redraw = true;
+                            }
+                            Some(pty_event) => {
+                                if let Err(error) = validate_runtime_pty_event(&pty_event) {
+                                    warn!(%error, "Ignoring invalid PTY resize event");
+                                    continue;
+                                }
+                                // Where this output lands in the recording's PTY stream:
+                                // every branch below records all of it, in order.
+                                let pty_offset_before = session.current_byte_offset();
+                                needs_redraw = true;
+                                if let PtyEvent::Data(ref data) = pty_event {
+                                    last_pty_output_at = Some(std::time::Instant::now());
+                                    // Feed the agent's terminal output into the native-TUI
+                                    // question pipe's rolling window, and mark a settle
+                                    // boundary so detection runs once the output quiesces.
+                                    if let Some(pipe) = question_pipe.as_mut() {
+                                        pipe.observe(data);
+                                        question_settle_pending = true;
+                                    }
+                                    let markers =
+                                        if !hooks_active.load(std::sync::atomic::Ordering::Relaxed)
+                                            && has_notification_socket
+                                        {
+                                            copilot_terminal_marker_detector.observe(data)
+                                        } else {
+                                            Vec::new()
+                                        };
+
+                                    if markers.is_empty() {
+                                        if let Err(e) = session.process_pty_event(pty_event.clone()) {
+                                            error!(error = %e, "Failed to process PTY event");
+                                        }
+                                    } else {
+                                        let mut cursor = 0usize;
+                                        for marker in markers {
+                                            let marker_kind = marker.kind;
+                                            let marker_line = marker.line;
+                                            let marker_processed = if marker.end < cursor {
+                                                false
+                                            } else if marker.end > cursor {
+                                                match session.process_pty_event(PtyEvent::Data(
+                                                    data[cursor..marker.end].to_vec(),
+                                                )) {
+                                                    Ok(()) => true,
+                                                    Err(e) => {
+                                                        error!(
+                                                            error = %e,
+                                                            marker_kind = marker_kind.trace_name(),
+                                                            "Failed to process PTY data through terminal marker row"
+                                                        );
+                                                        false
+                                                    }
+                                                }
+                                            } else {
+                                                true
+                                            };
+
+                                            if !marker_processed {
+                                                write_terminal_marker_trace(&format!(
+                                                    "{} line={:?} REJECTED(process_marker_failed)",
+                                                    marker_kind.trace_name(),
+                                                    marker_line
+                                                ));
+                                            } else if wait_for_pending_expected_event(
+                                                &pending_expected_events,
+                                            )
+                                            .await
+                                            {
+                                                let accepted_pending_remaining =
+                                                    with_snapshot_trace_log_lock(|| {
+                                                        if let Some(reason) =
+                                                            terminal_marker_expected_mismatch_reason(
+                                                                &pending_expected_tool_snapshots,
+                                                                marker_kind,
+                                                                &marker_line,
+                                                            )
+                                                        {
+                                                            append_snapshot_trace_line_unlocked(
+                                                                terminal_marker_trace_path.as_deref(),
+                                                                "terminal-marker",
+                                                                &format!(
+                                                                    "{} line={:?} REJECTED({})",
+                                                                    marker_kind.trace_name(),
+                                                                    marker_line,
+                                                                    reason
+                                                                ),
+                                                            );
+                                                            None
+                                                        } else if let Some(pending_remaining) =
+                                                            try_consume_pending_expected_event(
+                                                                &pending_expected_events,
+                                                            )
+                                                        {
+                                                            if let Some(expected) =
+                                                                pop_expected_tool_snapshot(
+                                                                    &pending_expected_tool_snapshots,
+                                                                )
+                                                            {
+                                                                mark_snapshotted_tool_result_id(
+                                                                    &snapshotted_tool_result_ids,
+                                                                    &expected.tool_use_id,
+                                                                );
+                                                            }
+                                                            append_snapshot_trace_line_unlocked(
+                                                                terminal_marker_trace_path.as_deref(),
+                                                                "terminal-marker",
+                                                                &format!(
+                                                                    "{} line={:?} ACCEPTED(pending_remaining={})",
+                                                                    marker_kind.trace_name(),
+                                                                    marker_line,
+                                                                    pending_remaining
+                                                                ),
+                                                            );
+                                                            Some(pending_remaining)
+                                                        } else {
+                                                            append_snapshot_trace_line_unlocked(
+                                                                terminal_marker_trace_path.as_deref(),
+                                                                "terminal-marker",
+                                                                &format!(
+                                                                    "{} line={:?} REJECTED(no_pending_expected_after_wait)",
+                                                                    marker_kind.trace_name(),
+                                                                    marker_line
+                                                                ),
+                                                            );
+                                                            None
+                                                        }
+                                                    });
+
+                                                if accepted_pending_remaining.is_some() {
+                                                    let snapshot_id = terminal_marker_snapshot_id_counter;
+                                                    terminal_marker_snapshot_id_counter += 1;
+                                                    let ts_ns = ah_recorder::now_ns();
+                                                    let label = format!(
+                                                        "{}-{}",
+                                                        marker_kind.snapshot_label_prefix(),
+                                                        snapshot_id
+                                                    );
+
+                                                    if let Err(e) =
+                                                        session.process_snapshot_event_with_correlation(
+                                                            snapshot_id,
+                                                            Some(&label),
+                                                            ts_ns,
+                                                            None,
+                                                            0,
+                                                        )
+                                                    {
+                                                        error!(error = %e, "Failed to process Copilot terminal-marker snapshot");
+                                                    }
+                                                    needs_redraw = true;
+                                                }
+                                            } else {
+                                                write_terminal_marker_trace(&format!(
+                                                    "{} line={:?} REJECTED(no_pending_expected)",
+                                                    marker_kind.trace_name(),
+                                                    marker_line
+                                                ));
+                                            }
+
+                                            cursor = marker.end;
+                                        }
+
+                                        if cursor < data.len() {
+                                            let segment = data[cursor..].to_vec();
+                                            if let Err(e) =
+                                                session.process_pty_event(PtyEvent::Data(segment))
+                                            {
+                                                error!(error = %e, "Failed to process PTY data segment after terminal marker");
+                                            }
+                                        }
+                                    }
+
+                                    if !hooks_active.load(std::sync::atomic::Ordering::Relaxed)
+                                        && has_notification_socket
+                                        && codex_tui_tool_boundary_snapshots_enabled
+                                    {
+                                        let completed_blocks = {
+                                            let terminal_state = recording_terminal_state.borrow();
+                                            codex_rendered_tool_block_detector.observe(&terminal_state)
+                                        };
+
+                                        let mut emitted_blocks = 0usize;
+                                        for block in completed_blocks {
+                                            if let Some(req) = pop_pending_cmdtrace_snapshot(
+                                                &pending_tui_tool_boundary_snapshots,
+                                            ) {
+                                                write_terminal_marker_trace(&format!(
+                                                    "CODEX_TUI_TOOL_BOUNDARY line={:?} ACCEPTED(ordinal={})",
+                                                    block.marker_line,
+                                                    block.ordinal
+                                                ));
+                                                if process_cmdtrace_snapshot_request(
+                                                    &mut session,
+                                                    &hooks_active,
+                                                    &mut shim_snapshot_id_counter,
+                                                    &mut agent_event_idx,
+                                                    req,
+                                                ) {
+                                                    needs_redraw = true;
+                                                }
+                                                emitted_blocks += 1;
+                                            } else {
+                                                write_terminal_marker_trace(&format!(
+                                                    "CODEX_TUI_TOOL_BOUNDARY line={:?} REJECTED(no_pending_tool_result)",
+                                                    block.marker_line
+                                                ));
+                                                break;
+                                            }
+                                        }
+                                        codex_rendered_tool_block_detector.mark_emitted(emitted_blocks);
+                                    }
+
+                                    if !hooks_active.load(std::sync::atomic::Ordering::Relaxed)
+                                        && has_notification_socket
+                                        && gemini_tui_tool_boundary_snapshots_enabled
+                                    {
+                                        // Match each rendered `✓ <Tool>` block against the
+                                        // tool name of the next deferred ToolResult
+                                        // snapshot. Gemini interleaves read-only tool rows
+                                        // (FindFiles/ReadFile) that never carry a deferred
+                                        // snapshot, so — unlike Codex — we pop only on a
+                                        // name match and consume the read-only rows that
+                                        // precede it. This fires the write_file snapshot
+                                        // exactly when its durable marker is on screen.
+                                        let completed_blocks = {
+                                            let terminal_state = recording_terminal_state.borrow();
+                                            gemini_rendered_tool_block_detector.observe(&terminal_state)
+                                        };
+
+                                        let mut emitted_blocks = 0usize;
+                                        for block in completed_blocks {
+                                            let Some(expected_tool) =
+                                                peek_pending_cmdtrace_snapshot_tool_name(
+                                                    &pending_tui_tool_boundary_snapshots,
+                                                )
+                                            else {
+                                                // No deferred snapshot is waiting yet; stop
+                                                // and re-scan on the next PTY segment once
+                                                // the ToolResult notification has arrived.
+                                                break;
+                                            };
+
+                                            if TerminalState::completed_gemini_tui_tool_marker_matches_tool_name(
+                                                &block.marker_line,
+                                                &expected_tool,
+                                            ) {
+                                                if let Some(req) = pop_pending_cmdtrace_snapshot(
+                                                    &pending_tui_tool_boundary_snapshots,
+                                                ) {
+                                                    write_terminal_marker_trace(&format!(
+                                                        "GEMINI_TUI_TOOL_BOUNDARY line={:?} ACCEPTED(ordinal={}, tool={})",
+                                                        block.marker_line, block.ordinal, expected_tool
+                                                    ));
+                                                    if process_cmdtrace_snapshot_request(
+                                                        &mut session,
+                                                        &hooks_active,
+                                                        &mut shim_snapshot_id_counter,
+                                                        &mut agent_event_idx,
+                                                        req,
+                                                    ) {
+                                                        needs_redraw = true;
+                                                    }
+                                                }
+                                                emitted_blocks += 1;
+                                            } else {
+                                                // Read-only / non-matching row rendered
+                                                // before the awaited tool block: consume it
+                                                // so we don't rescan it, but keep the
+                                                // pending snapshot for its real marker.
+                                                write_terminal_marker_trace(&format!(
+                                                    "GEMINI_TUI_TOOL_BOUNDARY line={:?} SKIPPED(no_tool_match, expected={})",
+                                                    block.marker_line, expected_tool
+                                                ));
+                                                emitted_blocks += 1;
+                                            }
+                                        }
+                                        gemini_rendered_tool_block_detector.mark_emitted(emitted_blocks);
+                                    }
+
+                                    if !hooks_active.load(std::sync::atomic::Ordering::Relaxed)
+                                        && has_notification_socket
+                                        && goose_terminal_marker_snapshots_enabled
+                                    {
+                                        let completed_blocks = {
+                                            let terminal_state = recording_terminal_state.borrow();
+                                            goose_rendered_tool_block_detector.observe(&terminal_state)
+                                        };
+
+                                        for block in completed_blocks {
+                                            let marker_kind =
+                                                TerminalToolMarkerKind::GooseDeveloperToolBlock;
+                                            let marker_line = block.header_line;
+                                            if wait_for_pending_expected_event(&pending_expected_events)
+                                                .await
+                                            {
+                                                let accepted_pending_remaining =
+                                                    with_snapshot_trace_log_lock(|| {
+                                                        if let Some(reason) =
+                                                            terminal_marker_expected_mismatch_reason(
+                                                                &pending_expected_tool_snapshots,
+                                                                marker_kind,
+                                                                &marker_line,
+                                                            )
+                                                        {
+                                                            append_snapshot_trace_line_unlocked(
+                                                                terminal_marker_trace_path.as_deref(),
+                                                                "terminal-marker",
+                                                                &format!(
+                                                                    "{} line={:?} REJECTED({})",
+                                                                    marker_kind.trace_name(),
+                                                                    marker_line,
+                                                                    reason
+                                                                ),
+                                                            );
+                                                            None
+                                                        } else if let Some(pending_remaining) =
+                                                            try_consume_pending_expected_event(
+                                                                &pending_expected_events,
+                                                            )
+                                                        {
+                                                            if let Some(expected) =
+                                                                pop_expected_tool_snapshot(
+                                                                    &pending_expected_tool_snapshots,
+                                                                )
+                                                            {
+                                                                mark_snapshotted_tool_result_id(
+                                                                    &snapshotted_tool_result_ids,
+                                                                    &expected.tool_use_id,
+                                                                );
+                                                            }
+                                                            append_snapshot_trace_line_unlocked(
+                                                                terminal_marker_trace_path.as_deref(),
+                                                                "terminal-marker",
+                                                                &format!(
+                                                                    "{} line={:?} ACCEPTED(pending_remaining={})",
+                                                                    marker_kind.trace_name(),
+                                                                    marker_line,
+                                                                    pending_remaining
+                                                                ),
+                                                            );
+                                                            Some(pending_remaining)
+                                                        } else {
+                                                            append_snapshot_trace_line_unlocked(
+                                                                terminal_marker_trace_path.as_deref(),
+                                                                "terminal-marker",
+                                                                &format!(
+                                                                    "{} line={:?} REJECTED(no_pending_expected_after_wait)",
+                                                                    marker_kind.trace_name(),
+                                                                    marker_line
+                                                                ),
+                                                            );
+                                                            None
+                                                        }
+                                                    });
+
+                                                if accepted_pending_remaining.is_some() {
+                                                    let snapshot_id = terminal_marker_snapshot_id_counter;
+                                                    terminal_marker_snapshot_id_counter += 1;
+                                                    let ts_ns = ah_recorder::now_ns();
+                                                    let label = format!(
+                                                        "{}-{}-{}",
+                                                        marker_kind.snapshot_label_prefix(),
+                                                        block.ordinal,
+                                                        snapshot_id
+                                                    );
+
+                                                    if let Err(e) =
+                                                        session.process_snapshot_event_with_correlation(
+                                                            snapshot_id,
+                                                            Some(&label),
+                                                            ts_ns,
+                                                            None,
+                                                            0,
+                                                        )
+                                                    {
+                                                        error!(error = %e, "Failed to process Goose terminal-marker snapshot");
+                                                    }
+                                                    needs_redraw = true;
+                                                }
+                                            } else {
+                                                write_terminal_marker_trace(&format!(
+                                                    "{} line={:?} REJECTED(no_pending_expected)",
+                                                    marker_kind.trace_name(),
+                                                    marker_line
+                                                ));
+                                            }
+                                        }
+                                    }
+                                } else if let Err(e) = session.process_pty_event(pty_event.clone()) {
+                                    error!(error = %e, "Failed to process PTY event");
+                                }
+
+                                // Keep the native-TUI question emulator matched to the
+                                // agent's current geometry (M13 screen-size-adaptive): a
+                                // resized agent repaints its question at the new
+                                // width/height, so the recognizer's vt100 emulation must
+                                // follow — otherwise a question below the old row count
+                                // would scroll off the emulated screen.
+                                if let PtyEvent::Resize { cols, rows } = &pty_event {
+                                    // The headless mirror's model of the pane follows
+                                    // it too: the redraw at an alternate-screen leave
+                                    // is of the pane's size.
+                                    headless_mirror.resize(*rows, *cols);
+                                    if let Some(pipe) = question_pipe.as_mut() {
+                                        pipe.resize(*cols, *rows);
+                                    }
+                                }
+
+                                // Forward PTY data over task manager socket for followers,
+                                // with the PTY offset it was recorded at.
+                                if let Some(link) = control_link.as_ref() {
+                                    match &pty_event {
+                                        PtyEvent::Data(data) => link.forward_pty(pty_offset_before, data),
+                                        PtyEvent::Resize { cols, rows } => link
+                                            .forward_frame(TaskManagerMessage::PtyResize((*cols, *rows))),
+                                        _ => {}
+                                    }
+                                }
+
+                                // Broadcast PTY events to session socket followers (passthrough mode)
+                                if let Some(sock) = session_socket_broadcast.as_ref() {
+                                    match &pty_event {
+                                        PtyEvent::Data(data) => {
+                                            let msg = TaskManagerMessage::PtyData(data.clone());
+                                            sock.broadcast(&msg);
+                                        }
+                                        PtyEvent::Resize { cols, rows } => {
+                                            let msg = TaskManagerMessage::PtyResize((*cols, *rows));
+                                            sock.broadcast(&msg);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+
+                                if let (Some(watch), PtyEvent::Data(data)) =
+                                    (one_shot_watch.as_mut(), &pty_event)
+                                {
+                                    if let Some(message) = watch.observe(data, std::time::Instant::now()) {
+                                        if one_shot_refusal.is_none() && !exited {
+                                            warn!(
+                                                agent_pid = ?agent_pid,
+                                                "{message}; stopping the one-shot launch"
+                                            );
+                                            arm_recorded_child_termination(
+                                                &mut session,
+                                                agent_pid,
+                                                15,
+                                                &mut termination_deadline,
+                                            );
+                                            one_shot_refusal = Some(message);
+                                        }
+                                    }
+                                }
+
+                                // Mirror PTY output to stdout only in headless mode when the overlay
+                                // is NOT active. When the session viewer or overlay is rendering via
+                                // ratatui, mirroring would cause double rendering. When the overlay
+                                // is active, PTY output still feeds TerminalState (above) but is not
+                                // written to stdout — the overlay will show it on next redraw.
+                                if viewer_setup.is_none() && record_mode == RecordMode::Headless {
+                                    if let PtyEvent::Data(data) = &pty_event {
+                                        filtered_buf.clear();
+                                        headless_mirror.mirror_chunk(data, &mut filtered_buf);
+                                        if !filtered_buf.is_empty() {
+                                            let _ = std::io::stdout().write_all(&filtered_buf);
+                                            let _ = std::io::stdout().flush();
+                                        }
+                                    }
+                                }
+
+                                // Maintain the Agent Activity retain-tail for EVERY recorded
+                                // session, regardless of the active UI (Session-Viewer-UI-
+                                // Extensions M1). Decoupled from `args.agent_activity_ui` so the
+                                // Activity UI can be opened for an already-running session and
+                                // catch up from this bounded tail. The buffer is bounded to
+                                // `ACTIVITY_RETAIN_TAIL_MAX`, evicting oldest rows from the front.
+                                if let PtyEvent::Data(data) = &pty_event {
+                                    if let Ok(text) = std::str::from_utf8(data) {
+                                        let snippet = text.trim();
+                                        if !snippet.is_empty() {
+                                            let elapsed = activity_started_at.elapsed().as_millis() as u64;
+                                            activity_entries.push((
+                                                elapsed,
+                                                AgentActivityRow::AgentThought {
+                                                    thought: snippet.to_string(),
+                                                },
+                                            ));
+                                            if activity_entries.len() > ACTIVITY_RETAIN_TAIL_MAX {
+                                                let drop = activity_entries
+                                                    .len()
+                                                    .saturating_sub(ACTIVITY_RETAIN_TAIL_MAX);
+                                                activity_entries.drain(0..drop);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            None => {
+                                warn!("PTY event channel closed without Exit event — recorder may have been killed");
+                                if !exited {
+                                    // Best-effort: ensure the task doesn't remain stuck in a running state
+                                    // if the PTY event stream closes without delivering an Exit event.
+                                    let exit_code = u32::MAX;
+
+                                    if let Some(link) = control_link.as_ref() {
+                                        link.send_frame(TaskManagerMessage::ExitStatus(exit_code)).await;
+                                    }
+
+                                    if let Some(sock) = session_socket_broadcast.as_ref() {
+                                        let msg = TaskManagerMessage::PtyExit(exit_code);
+                                        sock.broadcast(&msg);
+                                    }
+                                }
                                 break;
                             }
                         }
-                        let response = match failure {
-                            Some(error) => ah_recorder::ipc::Response::error(error),
-                            None => ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns()),
-                        };
-                        let _ = response_tx.send(response);
                     }
-                    Some(ah_recorder::ipc::IpcCommand::TuiInjection { decision, response_tx }) => {
-                        // The launch's TUI-injection decision (Agent
-                        // Notification Channel M6), sent by `ah agent start`
-                        // before the agent starts; one per recording. The
-                        // queue scope is this recording's own session and
-                        // environment, never anything the decision names.
-                        let accepted = tui_injection.accept(
-                            &decision,
-                            args.session_id.as_deref(),
-                            |session_id| {
-                                let database = ah_local_db::Database::default_daemon_path().ok()?;
-                                crate::notification_inject::InjectionScope::resolve(
-                                    session_id,
-                                    &database,
-                                    |name| env::var(name).ok(),
-                                )
-                            },
-                        );
-                        let response = match accepted {
-                            Ok(_) => ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns()),
-                            Err(reason) => {
-                                warn!(component = "ah-tui", operation = "tui_inject", %reason, "refused a TUI injection decision");
-                                ah_recorder::ipc::Response::error(reason)
+                    // The live relay (`crate::live_relay`): re-evaluate the footer's
+                    // relay notice, which also keeps the heartbeat going while the
+                    // loop is otherwise idle.
+                    _ = relay_tick.tick(), if live_relay.is_some() => {
+                        if let (Some(relay), Some((switchable, _, _))) = (live_relay.as_mut(), &mut viewer_setup) {
+                            if let Some(notice) = relay.refresh_notice() {
+                                switchable.native_mut().relay_notice = notice.clone();
+                                switchable.activity_mut().set_relay_notice(notice);
+                                needs_redraw = true;
                             }
-                        };
-                        let _ = response_tx.send(response);
+                        }
                     }
-                    Some(ah_recorder::ipc::IpcCommand::DeepResearchCompleted { provider, brief_id, completed_at, response_tx }) => {
-                        // A deep-research brief of this session
-                        // (Public-Telemetry-Badges): recorded with the
-                        // recorder's own session id, never one the sender
-                        // supplied.
-                        let response = match deep_research_event(args.session_id.as_deref(), provider, &brief_id, completed_at) {
-                            Ok(event) => {
+                    // The terminal took everything queued: draw the frame skipped
+                    // while it was busy.
+                    _ = async {
+                        match &relay_drained {
+                            Some(drained) => drained.notified().await,
+                            None => future::pending::<()>().await,
+                        }
+                    }, if relay_redraw_deferred => {
+                        needs_redraw = true;
+                    }
+                    // Process IPC snapshot commands
+                    ipc_cmd = ipc_rx.recv() => {
+                        match ipc_cmd {
+                            Some(ah_recorder::ipc::IpcCommand::SubAgent { response_tx, .. }) => {
+                                // Sub-agent signals feed the activity tracker, which the native
+                                // recorder does not host; refuse rather than report a signal that
+                                // was never applied.
+                                let _ = response_tx.send(ah_recorder::ipc::Response::error(
+                                    "the native recorder does not track sub-agents".to_string(),
+                                ));
+                            }
+                            Some(ah_recorder::ipc::IpcCommand::Snapshot { snapshot_id, label, tool_use_id, provider_snapshot_id, reclaimable_bytes, response_tx }) => {
+                                let ts_ns = ah_recorder::now_ns();
+                                // OpenTelemetry (M3): the snapshot service's usage
+                                // report, and the pending (id 0) snapshot it names,
+                                // reach the command spans this snapshot closes.
+                                if let Some(telemetry) = session.telemetry() {
+                                    telemetry.snapshot_taken(snapshot_id, provider_snapshot_id.as_deref(), reclaimable_bytes);
+                                }
+                                debug!("Processing snapshot notification: id={}, label={}, tool_use_id={:?}", snapshot_id, label, tool_use_id);
+                                info!(snapshot_id, label = %label, tool_use_id = ?tool_use_id, "Processing snapshot notification");
+
+                                // Mark hooks as active — this suppresses shim-triggered
+                                // snapshots since hooks are more precise.
+                                hooks_active.store(true, std::sync::atomic::Ordering::Relaxed);
+
+                                // Process snapshot through the pipeline: AHR writer -> TerminalState -> viewer
+                                // Use correlation-aware method when tool_use_id is available
+                                if let Err(e) = session.process_snapshot_event_with_correlation(
+                                    snapshot_id,
+                                    Some(&label),
+                                    ts_ns,
+                                    tool_use_id.as_deref(),
+                                    0, // observed_event_idx: not yet resolved by fusion buffer
+                                ) {
+                                    error!(error = %e, "Failed to process snapshot event");
+                                }
+                                needs_redraw = true;
+
+                                // Get current byte offset for IPC response
+                                let current_offset = session.current_byte_offset();
+
+                                // Send response with anchor byte
+                                debug!("Sending IPC response: snapshot_id={}, anchor_byte={}", snapshot_id, current_offset);
+                                let _ = response_tx.send(ah_recorder::ipc::Response::Success((
+                                    snapshot_id,
+                                    current_offset,
+                                    ts_ns,
+                                )));
+                            }
+                            Some(ah_recorder::ipc::IpcCommand::Activity { awaiting_input, response_tx }) => {
+                                let now = session_state_clock_ms();
+                                let events = if awaiting_input && state_feed.is_some() {
+                                    // The state feed parks once the turn end has held
+                                    // for the quiet period, and not while
+                                    // self-resuming work runs (NI-AREQ1).
+                                    tui_injection.turn_ended(std::time::Instant::now());
+                                    Vec::new()
+                                } else if awaiting_input {
+                                    tui_injection.turn_ended(std::time::Instant::now());
+                                    SessionEvent::awaiting_input_pair(
+                                        "claude-stop-hook",
+                                        ah_rest_api_contract::AwaitingInputKind::TurnEnded,
+                                        now,
+                                    )
+                                } else {
+                                    tui_injection.turn_started();
+                                    vec![SessionEvent::session_resumed(ah_rest_api_contract::SessionDeliverer::Human, now)]
+                                };
+                                let emitted = apply_hook_boundary(state_feed.as_mut(), &mut activity, awaiting_input, now);
+                                emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
+                                // The park and its kind are recorded and sent in order; the first
+                                // failure answers the hook, so the pair is never half-sent silently.
+                                let mut failure = None;
+                                for event in events {
+                                    let result = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_AGENT_MESSAGE);
+                                    agent_event_idx = agent_event_idx.saturating_add(1);
+                                    if let Err(error) = result {
+                                        failure = Some(error.to_string());
+                                        break;
+                                    }
+                                    if let Err(error) = send_sse_event(&mut daemon_client, event).await {
+                                        failure = Some(error.to_string());
+                                        break;
+                                    }
+                                }
+                                let response = match failure {
+                                    Some(error) => ah_recorder::ipc::Response::error(error),
+                                    None => ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns()),
+                                };
+                                let _ = response_tx.send(response);
+                            }
+                            Some(ah_recorder::ipc::IpcCommand::TuiInjection { decision, response_tx }) => {
+                                // The launch's TUI-injection decision (Agent
+                                // Notification Channel M6), sent by `ah agent start`
+                                // before the agent starts; one per recording. The
+                                // queue scope is this recording's own session and
+                                // environment, never anything the decision names.
+                                let accepted = tui_injection.accept(
+                                    &decision,
+                                    args.session_id.as_deref(),
+                                    |session_id| {
+                                        let database = ah_local_db::Database::default_daemon_path().ok()?;
+                                        crate::notification_inject::InjectionScope::resolve(
+                                            session_id,
+                                            &database,
+                                            |name| env::var(name).ok(),
+                                        )
+                                    },
+                                );
+                                let response = match accepted {
+                                    Ok(_) => ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns()),
+                                    Err(reason) => {
+                                        warn!(component = "ah-tui", operation = "tui_inject", %reason, "refused a TUI injection decision");
+                                        ah_recorder::ipc::Response::error(reason)
+                                    }
+                                };
+                                let _ = response_tx.send(response);
+                            }
+                            Some(ah_recorder::ipc::IpcCommand::DeepResearchCompleted { provider, brief_id, completed_at, response_tx }) => {
+                                // A deep-research brief of this session
+                                // (Public-Telemetry-Badges): recorded with the
+                                // recorder's own session id, never one the sender
+                                // supplied.
+                                let response = match deep_research_event(args.session_id.as_deref(), provider, &brief_id, completed_at) {
+                                    Ok(event) => {
+                                        let written = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_SESSION_INFO);
+                                        agent_event_idx = agent_event_idx.saturating_add(1);
+                                        match written {
+                                            Ok(()) => match send_sse_event(&mut daemon_client, event).await {
+                                                Ok(()) => ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns()),
+                                                Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                                            },
+                                            Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                                        }
+                                    }
+                                    Err(reason) => ah_recorder::ipc::Response::error(reason),
+                                };
+                                let _ = response_tx.send(response);
+                            }
+                            Some(ah_recorder::ipc::IpcCommand::CacheReport { report, response_tx }) => {
+                                // The agent's prompt-cache report (Claude Code's
+                                // status line), recorded as this session's event.
+                                if !ah_recorder::ipc::cache_report_changed(last_cache_report.as_ref(), &report) {
+                                    let _ = response_tx.send(ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns()));
+                                    continue;
+                                }
+                                // Remembered once recorded: a report that failed to
+                                // record is not a repeat when it comes again.
+                                let recorded = report.clone();
+                                let event = SessionEvent::AgentCacheReport(report);
                                 let written = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_SESSION_INFO);
                                 agent_event_idx = agent_event_idx.saturating_add(1);
-                                match written {
+                                let response = match written {
                                     Ok(()) => match send_sse_event(&mut daemon_client, event).await {
-                                        Ok(()) => ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns()),
+                                        Ok(()) => {
+                                            last_cache_report = Some(recorded);
+                                            ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns())
+                                        }
                                         Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
                                     },
                                     Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
-                                }
+                                };
+                                let _ = response_tx.send(response);
                             }
-                            Err(reason) => ah_recorder::ipc::Response::error(reason),
-                        };
-                        let _ = response_tx.send(response);
-                    }
-                    Some(ah_recorder::ipc::IpcCommand::CacheReport { report, response_tx }) => {
-                        // The agent's prompt-cache report (Claude Code's
-                        // status line), recorded as this session's event.
-                        if !ah_recorder::ipc::cache_report_changed(last_cache_report.as_ref(), &report) {
-                            let _ = response_tx.send(ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns()));
-                            continue;
+                            Some(ah_recorder::ipc::IpcCommand::Shutdown) => {
+                                info!("Received IPC shutdown command");
+                                break;
+                            }
+                            None => {
+                                debug!("IPC command channel closed");
+                                break;
+                            }
                         }
-                        // Remembered once recorded: a report that failed to
-                        // record is not a repeat when it comes again.
-                        let recorded = report.clone();
-                        let event = SessionEvent::AgentCacheReport(report);
-                        let written = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_SESSION_INFO);
-                        agent_event_idx = agent_event_idx.saturating_add(1);
-                        let response = match written {
-                            Ok(()) => match send_sse_event(&mut daemon_client, event).await {
-                                Ok(()) => {
-                                    last_cache_report = Some(recorded);
-                                    ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns())
-                                }
-                                Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
-                            },
-                            Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
-                        };
-                        let _ = response_tx.send(response);
                     }
-                    Some(ah_recorder::ipc::IpcCommand::Shutdown) => {
-                        info!("Received IPC shutdown command");
-                        break;
+                    // Process shim-triggered snapshots (CommandEnd from command trace bridge).
+                    // Every top-level tool process exit detected by the interpose shim
+                    // triggers a filesystem snapshot here, making snapshots agent-agnostic.
+                    cmdtrace_req = recv_until_closed(&mut cmdtrace_snapshot_rx, &mut cmdtrace_snapshot_open, "command-trace snapshot") => {
+                        if let Some(req) = cmdtrace_req {
+                            if process_cmdtrace_snapshot_request(
+                                &mut session,
+                                &hooks_active,
+                                &mut shim_snapshot_id_counter,
+                                &mut agent_event_idx,
+                                req,
+                            ) {
+                                needs_redraw = true;
+                            }
+                        }
                     }
-                    None => {
-                        debug!("IPC command channel closed");
-                        break;
+                    // SIGHUP — sent by the kernel when the controlling terminal (tmux pane)
+                    // is closed.  Without this handler the recorder would die silently,
+                    // making post-mortem analysis impossible.  Log the event, kill the
+                    // child, then keep the recorder alive through the bounded grace
+                    // window so an uncooperative process is escalated to SIGKILL.
+                    _ = sighup.recv() => {
+                        error!(
+                            session_id = args.session_id.as_deref().unwrap_or("unknown"),
+                            "Received SIGHUP — tmux pane was likely closed or killed"
+                        );
+                        native_cancel_handover(
+                        handover_context.as_ref(),
+                        &mut native_pending,
+                        &mut native_stop,
+                        &mut quit_deadline,
+        );
+
+                        arm_recorded_child_termination(
+                            &mut session,
+                            agent_pid,
+                            1,
+                            &mut termination_deadline,
+                        );
                     }
                 }
-            }
-            // Process shim-triggered snapshots (CommandEnd from command trace bridge).
-            // Every top-level tool process exit detected by the interpose shim
-            // triggers a filesystem snapshot here, making snapshots agent-agnostic.
-            cmdtrace_req = recv_until_closed(&mut cmdtrace_snapshot_rx, &mut cmdtrace_snapshot_open, "command-trace snapshot") => {
-                if let Some(req) = cmdtrace_req {
-                    if process_cmdtrace_snapshot_request(
-                        &mut session,
-                        &hooks_active,
-                        &mut shim_snapshot_id_counter,
-                        &mut agent_event_idx,
-                        req,
-                    ) {
-                        needs_redraw = true;
-                    }
-                }
-            }
-            // SIGHUP — sent by the kernel when the controlling terminal (tmux pane)
-            // is closed.  Without this handler the recorder would die silently,
-            // making post-mortem analysis impossible.  Log the event, kill the
-            // child, then keep the recorder alive through the bounded grace
-            // window so an uncooperative process is escalated to SIGKILL.
-            _ = sighup.recv() => {
-                error!(
-                    session_id = args.session_id.as_deref().unwrap_or("unknown"),
-                    "Received SIGHUP — tmux pane was likely closed or killed"
-                );
-                arm_recorded_child_termination(
-                    &mut session,
-                    agent_pid,
-                    1,
-                    &mut termination_deadline,
-                );
-            }
-        }
 
         if let Some((_, _, terminal)) = &mut viewer_setup {
             // Follow the agent's mouse modes as its output changes them.
@@ -17767,27 +17396,34 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
 
     info!(ahr_file = ?out_file, "Recording complete");
 
-    // Drain any pending SessionEvents to the daemon before returning.
+    // Drain any pending SessionEvents to the daemon before returning. A
+    // hand-over keeps the connection until the new runner has said `resumed`
+    // (as the headless runner does): the daemon marks a session whose
+    // recorder connections have all closed stopped after a short grace, which
+    // the new runner's start could outlast.
     let mut last_emitted = None;
+    let mut held_daemon_client = None;
     if let Some(client) = daemon_client.daemon.take() {
         let emitted = client.emitted_counter();
-        let _ = client.close().await;
-        last_emitted = Some(emitted.load(std::sync::atomic::Ordering::SeqCst));
+        if handed_over {
+            client.drain().await;
+            last_emitted = Some(emitted.load(std::sync::atomic::Ordering::SeqCst));
+            held_daemon_client = Some(client);
+        } else {
+            let _ = client.close().await;
+            last_emitted = Some(emitted.load(std::sync::atomic::Ordering::SeqCst));
+        }
     }
 
     // The agent's end was the hand-over: start the new runner and wait for it
     // to confirm the resume (steps 4 to 6 of Stop and resume).
     if handed_over {
-        if let Some(files) = runner_files.as_mut() {
-            files.disarm();
-        }
+        let leftovers = runner_files.as_mut().map(|files| files.hand_over()).unwrap_or_default();
         let (Some(context), Some(plan)) = (handover_context.as_ref(), native_stop.as_ref()) else {
             anyhow::bail!("the agent ended as a hand-over, but none was planned");
         };
-        return match run_successor(context, plan, last_emitted).await {
-            SuccessorOutcome::Resumed => Ok(()),
-            SuccessorOutcome::Failed(reason) => Err(handover_failure(reason)),
-        };
+        let outcome = run_successor(context, plan, last_emitted, &leftovers).await;
+        return conclude_native_handover(held_daemon_client, outcome).await;
     }
 
     // The agent was stopped at its login prompt, or after a long silence in a
@@ -18728,6 +18364,35 @@ mod runner_manifest_tests {
     use std::time::SystemTime;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// A runner that hands its session over leaves the files its successor
+    /// reads (its own manifest, the session's agent file) and returns the ones
+    /// only it needs (the claim of its generation, the manifest of the one
+    /// before), for it to delete once the successor is confirmed; the guard
+    /// then deletes nothing on drop.
+    #[test]
+    fn a_hand_over_returns_the_files_the_successor_does_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent_file = dir.path().join("s.agent.json");
+        let manifest = dir.path().join("s.2.json");
+        let claim = dir.path().join("s.2.claim");
+        let previous = dir.path().join("s.json");
+        for path in [&agent_file, &manifest, &claim, &previous] {
+            std::fs::write(path, "x").unwrap();
+        }
+        let mut guard = super::RunnerFilesGuard {
+            paths: vec![
+                agent_file.clone(),
+                manifest.clone(),
+                claim.clone(),
+                previous.clone(),
+            ],
+            kept_for_successor: vec![agent_file.clone(), manifest.clone()],
+        };
+        assert_eq!(guard.hand_over(), vec![claim.clone(), previous.clone()]);
+        drop(guard);
+        assert!(agent_file.exists() && manifest.exists() && claim.exists() && previous.exists());
+    }
 
     struct EnvGuard {
         key: &'static str,
@@ -21985,6 +21650,66 @@ mod daemon_session_client_migration_tests {
             events.iter().any(|event| matches!(event, SessionEvent::Log(_))),
             "agent log missing; log={}",
             log.display()
+        );
+    }
+
+    /// The native old runner of a failed hand-over keeps its daemon connection
+    /// until the outcome is known (so the daemon's disconnected-recorder grace
+    /// does not stop the session while the new runner starts), says why it
+    /// failed with a reason code on that connection, and then closes it and
+    /// exits `EX_TEMPFAIL`. The daemon is the real aggregator and event writer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_native_handover_sends_the_failed_event_and_closes_the_daemon_client() {
+        let env = InProcDaemon::new();
+        let session_id = "sess-handover-failed";
+        let mut forwarder =
+            super::DaemonEventForwarder::new(make_inproc_client(&env, session_id), None);
+        let emitted = forwarder.emitted_counter();
+        forwarder.send(SessionEvent::status(SessionStatus::Running, 1));
+        // What the manifest's last sequence is read from: the queue has reached
+        // the client, and the connection is still open.
+        forwarder.drain().await;
+        assert!(emitted.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+
+        let outcome = super::SuccessorOutcome::Failed(
+            crate::runner_handover::HandoverFailure::SuccessorExited,
+        );
+        let error = super::conclude_native_handover(Some(forwarder), outcome)
+            .await
+            .expect_err("a failed hand-over is an error");
+        let exit = error
+            .downcast_ref::<crate::runner_handover::RunnerExit>()
+            .expect("it ends the runner with EX_TEMPFAIL");
+        assert_eq!(exit.code, crate::runner_handover::EX_TEMPFAIL);
+
+        let events_path = events_ahr_path(&env.recordings_dir, session_id);
+        let events = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let events = reconstruct_session_events(&events_path).unwrap_or_default();
+                if events.iter().any(|event| matches!(event,
+                    SessionEvent::SessionActivityObservation(o) if o.name == b"session.upgrade.failed"))
+                {
+                    break events;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the daemon must record the failure");
+        let payload = events
+            .iter()
+            .find_map(|event| match event {
+                SessionEvent::SessionActivityObservation(o)
+                    if o.name == b"session.upgrade.failed" =>
+                {
+                    Some(o.payload.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&payload).unwrap(),
+            serde_json::json!({ "reason": "successor-exited" })
         );
     }
 

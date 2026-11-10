@@ -81,6 +81,12 @@ pub const ABORT_PRIVATE_SOCKET: &str = "private-session-socket";
 /// Abort reason: the runner is a transient user service, which would stop the
 /// successor with it.
 pub const ABORT_UNIT_HOSTED: &str = "unit-hosted-runner";
+/// The hand-off file could not be written, after the fence and before the agent
+/// was quit.
+pub const ABORT_HANDOFF_WRITE_FAILED: &str = "handoff-write-failed";
+/// The agent's input line did not read empty after the runner cleared it, so
+/// the quit would have been typed after text and submitted with it.
+pub const ABORT_COMPOSER_NOT_CLEARED: &str = "composer-not-cleared";
 /// The request's `target_runner` is not an executable file, so the new runner
 /// could not be started once the agent had been quit.
 pub const ABORT_TARGET_RUNNER_UNUSABLE: &str = "target-runner-unusable";
@@ -498,6 +504,18 @@ impl Preparation {
             }
             _ => false,
         };
+        if !draft_saved {
+            // A draft an earlier preparation of this session kept is not this
+            // checkpoint's: with an empty (or unreadable) line now, the new
+            // runner must not type the old line back.
+            match ah_agent_activity::DraftStore::new(self.ctx.state_dir.join(DRAFT_DIR))
+                .remove(&self.ctx.session_id)
+            {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(failed("removing a stale draft", error)),
+            }
+        }
         Ok(Prepared {
             ctx: self.ctx,
             mark: self.mark,
@@ -575,7 +593,13 @@ fn copy_regular(from: &Path, to: &Path, files: &mut Vec<SavedFile>) -> io::Resul
 
 fn copy_tree(from: &Path, to: &Path, depth: usize, files: &mut Vec<SavedFile>) -> io::Result<()> {
     if depth > MAX_COPY_DEPTH {
-        return Ok(());
+        // Not a quiet stop: a rollback restores from this copy, and a copy
+        // that silently lacks the deeper files would restore a different
+        // session than the one that was running.
+        return Err(io::Error::other(format!(
+            "{} is deeper than the {MAX_COPY_DEPTH} levels the copy follows",
+            from.display()
+        )));
     }
     create_private_dir(to)?;
     for entry in fs::read_dir(from)? {
@@ -769,6 +793,39 @@ impl UpgradeRunner {
     /// (stopping the agent and handing the session over) takes.
     pub fn take_fenced(&mut self) -> Option<Box<FencedUpgrade>> {
         self.fenced.take()
+    }
+
+    /// A failure after the fence and before the agent was quit
+    /// (`specs/Live-Upgrades.md` § Stop and resume, step 3): the transition
+    /// aborts. The input gate's fence is lifted, the runner is ready for a later
+    /// request, and the effects record `session.upgrade.aborted { reason }` and
+    /// answer the daemon `aborted` again (it was answered `fenced`). The
+    /// caller deletes the hand-off and the state directory
+    /// ([`crate::runner_handover::HandoverContext::discard_transition`]).
+    pub fn abort_fenced(&mut self, reason: &'static str, detail: &str, now_ms: u64) -> Effects {
+        tracing::warn!(
+            reason,
+            detail,
+            "the fenced upgrade is aborted before the agent is quit"
+        );
+        self.fenced = None;
+        self.driver.release();
+        self.gate.lift();
+        match aborted_outcome(
+            PrepareAbort {
+                reason,
+                retry: false,
+                detail: detail.to_string(),
+            },
+            now_ms,
+        ) {
+            PrepareOutcome::Aborted(aborted) => Effects {
+                events: aborted.events,
+                followers: None,
+                daemon: vec![aborted.reply],
+            },
+            PrepareOutcome::Fenced(_) => Effects::default(),
+        }
     }
 
     /// The daemon asked. A repeat of a request under way changes nothing; one
