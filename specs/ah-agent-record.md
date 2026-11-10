@@ -1157,6 +1157,16 @@ alternate-screen switches among them, before its model):
   was formatted at, so a line never wraps in it: a line of the frame
   scrollback keeps the width the agent's terminal had when it was captured
   (`issues/2026-11-09-the-session-viewers-line-parser-panics-on-a-row-wider-than-1000-columns.org`).
+  A snapshot of the terminal replayed into a parser as wide as the
+  terminal is now (`TerminalState::snapshot_formatted`, which seeds the
+  native session viewer and the tool-execution follower pane) has one row
+  per held line, so it cuts such a line to the width now, as the viewer
+  draws it: the line is parsed again at its own width and only its first
+  columns are formatted, without a wide character whose second column
+  falls past the cut
+  (`issues/2026-11-09-the-terminal-snapshot-replays-wrap-a-frame-scrollback-line-wider-than-the-terminal-now.org`).
+  Each line of the snapshot ends with an SGR reset, so the colours a line
+  ends in, at a cut or in its last column, do not carry into the next line.
 
 **Alternate screen in the headless mirror.** With `--no-viewer` the
 recorder mirrors the agent's output to its own terminal (normally a tmux

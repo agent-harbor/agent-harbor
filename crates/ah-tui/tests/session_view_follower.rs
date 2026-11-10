@@ -613,3 +613,54 @@ fn switching_screens_draws_the_whole_frame_on_the_new_screen() {
         "the native view must be drawn whole on the alternate screen; got:\n{shown}"
     );
 }
+
+/// The native view of a session with no live follower starts from a snapshot
+/// of its recorded terminal (`native_terminal_seed`), replayed into a grid as
+/// wide as the terminal is now. `build_follower_session_view_deps` is the
+/// builder at hand; without its live PTY channel the seed path is the one a
+/// recorded session takes. Lines of the frame scrollback captured wider than
+/// the terminal are cut to its width, so the grid has one line per held line.
+/// Before, a wider line wrapped into an extra line
+/// (`issues/2026-11-09-the-terminal-snapshot-replays-wrap-a-frame-scrollback-line-wider-than-the-terminal-now.org`).
+#[test]
+fn the_native_view_seed_cuts_a_frame_line_wider_than_the_terminal_now() {
+    let mut follower = follower_deps();
+    follower.deps.live_pty_rx = None;
+    follower.deps.viewer_config.terminal_cols = 20;
+    follower.deps.viewer_config.terminal_rows = 4;
+    let mut recorded = TerminalState::new_with_scrollback(3, 40, 100);
+    // A 40-column frame, `中` across column 20 in the first line and ending
+    // at it in the second, kept 40 columns wide by a full reset.
+    recorded.process_data(
+        format!(
+            "{}\u{4e2d}{}\r\n{}\u{4e2d}{}\r\nshort",
+            "a".repeat(19),
+            "b".repeat(19),
+            "c".repeat(18),
+            "d".repeat(20)
+        )
+        .as_bytes(),
+    );
+    recorded.process_data(b"\x1bc");
+    // Now 20 columns and one row: the frame's three lines and `after`.
+    recorded.resize(20, 1);
+    recorded.process_data(b"after");
+    assert_eq!(recorded.total_output_lines_in_memory(), 4);
+    follower.deps.recording_terminal_state = Rc::new(RefCell::new(recorded));
+
+    let session = build_session_viewer_switchable(&follower.deps);
+    let native = session.native().recording_terminal_state.borrow();
+    let lines: Vec<String> = (0..native.total_output_lines_in_memory())
+        .map(|i| native.line_content(ah_recorder::InMemoryLineIndex(i)))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "a".repeat(19),
+            format!("{}\u{4e2d}", "c".repeat(18)),
+            "short".to_string(),
+            "after".to_string(),
+        ],
+        "one grid line per held line, cut to the terminal's width now"
+    );
+}

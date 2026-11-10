@@ -1,7 +1,7 @@
 #+TITLE: The terminal snapshot replays wrap a frame-scrollback line wider than the terminal now
 * Issue
   :PROPERTIES:
-  :status: filed (UX hunt, 2026-11-09; found by the adversarial review of the viewer's 1000-column line parser fix, not reproduced by a test)
+  :status: reproduced (UX hunt, 2026-11-09; found by the adversarial review of the viewer's 1000-column line parser fix; reproduced by tests 2026-11-10)
   :recorded: 2026-11-09
   :observed_in: agent-harbor origin/agents edbc59dea plus the 1000-column fix (TerminalState::line_formatted_cols)
   :area: crates/ah-tui/src/agent_session_loop.rs (dump_terminal_state_bytes), crates/ah-tui/src/switchable.rs (native_terminal_snapshot_bytes)
@@ -17,7 +17,28 @@
   when it was captured (=TerminalState::line_formatted_cols=), which can be
   wider than the terminal is now. Read from the code: in a parser as wide
   as the terminal now, such a line wraps into an extra row, and every row
-  after it moves down one. Not reproduced by a test.
+  after it moves down one.
+
+  Reproduced on 2026-11-10 by
+  =a_snapshot_cuts_a_frame_line_wider_than_the_terminal_now=
+  (=crates/ah-recorder/src/terminal_state.rs=),
+  =the_follower_pane_cuts_a_frame_line_wider_than_the_terminal_now=
+  (=crates/ah-tui/tests/view_composition.rs=) and
+  =the_native_view_seed_cuts_a_frame_line_wider_than_the_terminal_now=
+  (=crates/ah-tui/tests/session_view_follower.rs=): a 40-column frame of
+  three lines, held after a full reset, then the terminal narrowed to 20
+  columns and one row. The replay has more rows than held lines, and the
+  screen's line is not on the row after the frame.
+
+  The review of the fix found that the replay also carries a line's last
+  attributes into the next line: the formatter writes each line's
+  attributes as changes from the defaults and leaves its last ones set, so
+  the next line's default cells, and the blanks it erases, take the colours
+  a line ended in. A line cut inside coloured text always ends in them; a
+  line as wide as the terminal with coloured last cells (a status bar) did
+  before the cut too. Reproduced by
+  =a_snapshot_resets_the_attributes_after_each_line=
+  (=crates/ah-recorder/src/terminal_state.rs=).
 
 * Expected
 
