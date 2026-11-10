@@ -1081,4 +1081,87 @@ impl Cli {
     }
 }
 
+/// For a command that runs a daemon (`ah server [start|executor-gateway]`,
+/// the `ah server` access point, `ah daemon serve`), the PID file its command
+/// line names, if any; `None` for every other command.
+pub fn daemon_run_pid_file(command: &Option<Commands>) -> Option<Option<&std::path::Path>> {
+    use crate::daemon::DaemonSubcommands;
+    use crate::server::ServerCommands;
+    match command {
+        Some(Commands::Server(args)) => match &args.command {
+            None => Some(args.access_point.pid_file.as_deref()),
+            Some(ServerCommands::Start(start) | ServerCommands::ExecutorGateway(start)) => {
+                Some(start.pid_file.as_deref())
+            }
+            Some(_) => None,
+        },
+        Some(Commands::Daemon(args)) => match &args.command {
+            DaemonSubcommands::Serve(serve) => Some(serve.pid_file.as_deref()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `command` runs the daemon (its REST executor launches sessions of
+/// every repository on the host): `ah server start` / `executor-gateway`, the
+/// `ah server` access point, `ah daemon serve`, the legacy
+/// `ah acp server --daemon-child` and `ah agent access-point`. Such a process
+/// takes its `[telemetry.otel]` from the host's own layers, never from the
+/// launcher or the directory it was started in
+/// ([`telemetry::export_daemon_launch_env`]); `ah`'s `main` routes on it.
+pub fn runs_the_daemon(command: &Option<Commands>) -> bool {
+    daemon_run_pid_file(command).is_some()
+        || matches!(
+            command,
+            Some(Commands::Acp(args))
+                if matches!(&args.command, acp::AcpSubcommands::Server(server) if server.daemon_child)
+        )
+        || matches!(
+            command,
+            Some(Commands::Agent { subcommand })
+                if matches!(subcommand.as_ref(), AgentCommands::AccessPoint(_))
+        )
+}
+
 pub use clap::Parser;
+
+#[cfg(test)]
+mod daemon_entry_point_tests {
+    /// Every command line that starts the daemon is recognised as one, so it
+    /// drops the telemetry table it inherited and exports the host's own
+    /// (`runs_the_daemon` → `telemetry::export_daemon_launch_env`); an
+    /// ordinary command keeps the launcher's table. The argv goes through the
+    /// real `Cli` grammar, so these are the command lines a user, a service
+    /// unit or an auto-spawning CLI types. No mock: the decision reads the
+    /// parsed command line.
+    #[test]
+    fn the_daemon_entry_points_take_the_hosts_telemetry_table() {
+        let runs_the_daemon = |argv: &[&str]| {
+            let cli = crate::try_parse_on_ah_main_stack(argv)
+                .unwrap_or_else(|error| panic!("{argv:?} did not parse: {error}"));
+            super::runs_the_daemon(&cli.command)
+        };
+        let daemons: [&[&str]; 6] = [
+            &["ah", "server"],
+            &["ah", "server", "start"],
+            &["ah", "server", "executor-gateway"],
+            &["ah", "daemon", "serve"],
+            &["ah", "acp", "server", "--daemon-child"],
+            &["ah", "agent", "access-point"],
+        ];
+        for argv in daemons {
+            assert!(runs_the_daemon(argv), "{argv:?} runs the daemon");
+        }
+        let ordinary: [&[&str]; 5] = [
+            &["ah", "tui"],
+            &["ah", "agent", "start"],
+            &["ah", "acp", "server"],
+            &["ah", "daemon", "status"],
+            &["ah", "server", "enrollment-agent"],
+        ];
+        for argv in ordinary {
+            assert!(!runs_the_daemon(argv), "{argv:?} does not run the daemon");
+        }
+    }
+}

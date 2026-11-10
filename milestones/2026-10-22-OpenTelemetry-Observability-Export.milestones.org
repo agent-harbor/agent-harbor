@@ -539,6 +539,27 @@
         a daemon that keeps its inherited variables, and one that resolves from
         its working directory, each fail
         =a_workspace_cannot_choose_the_daemons_telemetry_table=.
+      - Test gaps the review of the fix found, closed (2026-11-10):
+        =ah_rest_server::executor::tests::a_first_launch_never_inherits_the_daemons_telemetry_table=
+        drives the first launch (=start_task= → =start_task_inner=, an
+        =in_place= session created as =POST /api/v1/tasks= creates it) into a
+        real spawn through an =AH_BIN= stand-in that records its environment:
+        with repository A's table in the daemon's environment, a session of
+        repository B (no table) gets no =AH_TELEMETRY_OTEL= and nothing
+        reaches A's collector; a session of repository C gets exactly C's
+        table. =runs_the_daemon= and =daemon_run_pid_file= moved from
+        =main.rs= into the library (=ah_cli::runs_the_daemon=, still called by
+        =main=), and
+        =ah_cli::daemon_entry_point_tests::the_daemon_entry_points_take_the_hosts_telemetry_table=
+        parses each daemon entry point through the real =Cli= grammar (=ah
+        server=, =ah server start=, =ah server executor-gateway=, =ah daemon
+        serve=, =ah acp server --daemon-child=, =ah agent access-point=) and
+        five ordinary commands (=ah tui=, =ah agent start=, =ah acp server=,
+        =ah daemon status=, =ah server enrollment-agent=). Falsifying
+        mutations, restored byte-exactly (=cmp=): removing
+        =env_remove.extend(telemetry_remove)= from =start_task_inner= fails
+        the first (MUTATION-1); dropping the =ah agent access-point= arm from
+        =runs_the_daemon= fails the second (MUTATION-2).
       - Not done, needs a human: whether =[telemetry.otel]= endpoint, credential
         references and =include_*= are security-critical
         (=issues/2026-11-10-a-repository-telemetry-otel-table-chooses-where-its-sessions-export-and-which-secrets-they-send.org=).
