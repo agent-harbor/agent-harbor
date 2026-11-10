@@ -666,6 +666,16 @@ pub fn load_config_with_injected(
     load_config_in_workspace(repo_path, cli_config, cli_overrides, injected, workspace)
 }
 
+/// The configuration of the host's own layers — system, user, environment —
+/// with no workspace and no repository: what a process shared by every
+/// repository on the host (the daemon) reads its own settings from, so that
+/// the directory it happened to be started in decides nothing
+/// (`daemon.idle-timeout-secs`, the daemon's `[telemetry.otel]`).
+/// [`load_config`] would detect a workspace from the working directory.
+pub fn load_host_config() -> Result<ConfigResult> {
+    load_config_in_workspace(None, None, None, &[], None)
+}
+
 /// [`load_config_with_injected`] in an already-resolved workspace.
 ///
 /// The one resolution path. The workspace file of the selected source — and only

@@ -313,6 +313,27 @@ fn daemon_run_pid_file(command: &Option<Commands>) -> Option<Option<&std::path::
     }
 }
 
+/// Whether `command` runs the daemon (its REST executor launches sessions of
+/// every repository on the host): `ah server start` / `executor-gateway`, the
+/// `ah server` access point, `ah daemon serve`, the legacy
+/// `ah acp server --daemon-child` and `ah agent access-point`. Such a process
+/// takes its `[telemetry.otel]` from the host's own layers, never from the
+/// launcher or the directory it was started in
+/// (`ah_cli::telemetry::export_daemon_launch_env`).
+fn runs_the_daemon(command: &Option<Commands>) -> bool {
+    daemon_run_pid_file(command).is_some()
+        || matches!(
+            command,
+            Some(Commands::Acp(args))
+                if matches!(&args.command, ah_cli::acp::AcpSubcommands::Server(server) if server.daemon_child)
+        )
+        || matches!(
+            command,
+            Some(Commands::Agent { subcommand })
+                if matches!(subcommand.as_ref(), AgentCommands::AccessPoint(_))
+        )
+}
+
 async fn run() -> Result<()> {
     // Install the default rustls CryptoProvider before any code path
     // tries to build a rustls ClientConfig / ServerConfig (M14 + LR4
@@ -602,9 +623,19 @@ async fn run() -> Result<()> {
 
     // OpenTelemetry export (M4): hand this process's `[telemetry.otel]` table
     // to every process it launches (`AH_TELEMETRY_OTEL`), unless a launcher
-    // already handed it one. After the logger, so a refused table is
-    // reported; before any agent, proxy or recorder is launched.
-    ah_cli::telemetry::export_launch_env(&config_result.resolved_json);
+    // already handed it one (then re-apply this host's enforced pins to it).
+    // A process that runs the daemon serves every repository on the host: it
+    // drops what it inherited and exports the host's own table. After the
+    // logger, so a refused table is reported; before any agent, proxy or
+    // recorder is launched.
+    if runs_the_daemon(&cli.command) {
+        ah_cli::telemetry::export_daemon_launch_env();
+    } else {
+        ah_cli::telemetry::export_launch_env(
+            &config_result.resolved_json,
+            &config_result.provenance,
+        );
+    }
 
     // Reap what a crashed Agent Harbor left running, before this command does
     // anything of its own (`specs/Agent-Anti-Halting.md` § "Cleanup Safety

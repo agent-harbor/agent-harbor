@@ -2728,6 +2728,40 @@ force-on. `AH_DISABLE_BREAKAGE_REPORTS` (any value) and `DO_NOT_TRACK=1`
 disable reporting in a process; both are read by hand, since the `AH_*`
 mapping does not map nested keys.
 
+### `[telemetry]` Section
+
+OpenTelemetry export (`[telemetry.otel]`, `OtelConfig`,
+`crates/ah-config-types/src/telemetry.rs`). The keys, validation and
+behaviour are
+[OpenTelemetry-Observability-Export.md](OpenTelemetry-Observability-Export.md)
+§ "Turnkey Vendor Presets & Configuration" and § "Exporter Lifecycle". Which
+layers decide the table depends on the process:
+
+- **An `ah` command** resolves it from its layered configuration and hands it
+  to what it launches (`AH_TELEMETRY_OTEL`). A table it inherited instead is
+  still bound by the `enforced` pins of its own `configured`-tier layers
+  ([Non-overridable pins](#non-overridable-pins-generalized)), so an
+  `AH_TELEMETRY_OTEL` exported in a shell cannot override an organization's
+  pinned endpoint.
+- **The daemon** reads it once, at startup, from the host's own layers
+  (system, user, environment), never from a workspace or repository its
+  working directory is in, and ignores an inherited `AH_TELEMETRY_OTEL`: it
+  is shared by every repository on the host (the rule
+  `daemon.idle-timeout-secs` follows).
+- **A session the daemon launches** gets the table of its own configuration
+  (its organization's and team's database layers over its workspace's file
+  layers, with their pins), and never the daemon's.
+
+The table is an ordinary preference, not a
+[security-critical key](#security-critical-keys-and-the-monotonic-policy-floor):
+a repository's `.agents/config.toml` may set it for its own sessions,
+credential references included. Whether its endpoint, credential references
+and content switches should be, as `breakage-reports.endpoint` is, is an open
+policy question
+(`issues/2026-11-10-a-repository-telemetry-otel-table-chooses-where-its-sessions-export-and-which-secrets-they-send.org`).
+Until it is settled, an organization that must control the export route pins
+the table (`enforced = ["telemetry.otel"]`) in a trusted layer.
+
 ### `[plugin-host]` Section
 
 The trusted plugin-host policy (Plugin Framework X10;

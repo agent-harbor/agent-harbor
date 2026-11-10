@@ -1108,6 +1108,18 @@ fn allowed_tools_cli_args(session: &Session) -> Vec<String> {
 /// platform and keeps every prompt under every platform's limit.
 const PROMPT_ARGV_LIMIT_BYTES: usize = 64 * 1024;
 
+/// The OpenTelemetry part of a session launch
+/// ([`TaskExecutor::session_telemetry_env`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SessionTelemetryEnv {
+    /// Variables the launched process gets.
+    set: Vec<(String, String)>,
+    /// Inherited variables it must not see: the daemon's own
+    /// [`ah_otel::LAUNCHER_SCOPED_VARIABLES`], always. Removed before `set`
+    /// is applied, so a variable in both is the session's value.
+    remove: Vec<String>,
+}
+
 /// What a launch adds because its session's task declared a launch envelope.
 ///
 /// THE one rendering of a launch plan onto a process, shared by a session's
@@ -2379,13 +2391,23 @@ impl TaskExecutor {
     ///   its sandbox type;
     /// - `AH_TELEMETRY_OTEL`: the session's `[telemetry.otel]` table, when the
     ///   session's own configuration — its organization's and team's database
-    ///   layers over the file layers of its workspace — sets one. Otherwise
-    ///   the launched process inherits the daemon's table (exported by the
-    ///   daemon at startup from its own layered configuration), if any.
+    ///   layers over the file layers of its workspace, with their `enforced`
+    ///   pins applied — sets one.
     ///
-    /// Telemetry never stops a launch: a configuration that cannot be read,
-    /// or a table that fails validation, is logged and left out.
-    async fn session_telemetry_env(&self, session: &Session) -> Vec<(String, String)> {
+    /// The launched process never inherits the daemon's own
+    /// [`ah_otel::LAUNCHER_SCOPED_VARIABLES`]: they are always in
+    /// [`SessionTelemetryEnv::remove`] (removal happens before `set` is
+    /// applied). A daemon serves every repository on the host, so its table
+    /// must not choose where another repository's session exports, or what
+    /// content it carries; a session whose configuration sets no table
+    /// exports nothing.
+    ///
+    /// Telemetry never stops a launch, and fails closed: a configuration that
+    /// cannot be read, or a table that fails validation, is logged and the
+    /// session is handed a disabled table, so that its processes do not fall
+    /// back to a resolution of their own that lacks the database layers'
+    /// pins.
+    async fn session_telemetry_env(&self, session: &Session) -> SessionTelemetryEnv {
         let root = self.campaign_root(&session.id, &session.parent_session_ids).await;
         let org_id = session
             .org_id
@@ -2439,23 +2461,47 @@ impl TaskExecutor {
                 .transpose()
                 .map_err(|error| error.to_string())
         });
-        match table {
+        let refused = match table {
             Ok(Some(table)) => match ah_otel::launch::launch_env(&table, None) {
-                Ok(pairs) => env.extend(pairs),
-                Err(error) => warn!(
+                Ok(pairs) => {
+                    env.extend(pairs);
+                    false
+                }
+                Err(error) => {
+                    warn!(
+                        session_id = %session.id,
+                        %error,
+                        "the session's [telemetry.otel] table is refused; its processes export nothing"
+                    );
+                    true
+                }
+            },
+            Ok(None) => false,
+            Err(error) => {
+                warn!(
                     session_id = %session.id,
                     %error,
-                    "the session's [telemetry.otel] table is refused; its processes export nothing of it"
-                ),
-            },
-            Ok(None) => {}
-            Err(error) => warn!(
-                session_id = %session.id,
-                %error,
-                "cannot resolve the session's [telemetry.otel] configuration"
-            ),
+                    "cannot resolve the session's [telemetry.otel] configuration; its processes export nothing"
+                );
+                true
+            }
+        };
+        if refused {
+            env.extend(
+                ah_otel::launch::launch_env(
+                    &ah_config_types::telemetry::OtelConfig::default(),
+                    None,
+                )
+                .expect("the default, disabled table is valid"),
+            );
         }
-        env
+        SessionTelemetryEnv {
+            set: env,
+            remove: ah_otel::LAUNCHER_SCOPED_VARIABLES
+                .iter()
+                .map(|name| name.to_string())
+                .collect(),
+        }
     }
 
     /// The session capability environment for `session_id`, appended after
@@ -4023,10 +4069,13 @@ impl TaskExecutor {
         // and its telemetry (M4).
         env_vars
             .extend(self.session_trace_env(session_id, &session.session.parent_session_ids).await);
-        env_vars.extend(self.session_telemetry_env(&session.session).await);
+        let telemetry = self.session_telemetry_env(&session.session).await;
+        env_vars.extend(telemetry.set);
         env_vars.push(("AH_TASK_MANAGER_DIRECT_SOCKET".to_string(), "1".to_string()));
 
-        let envelope = envelope_launch(launch_context.plan.as_ref(), &agent_type, &mut env_vars);
+        let mut envelope =
+            envelope_launch(launch_context.plan.as_ref(), &agent_type, &mut env_vars);
+        envelope.env_remove.extend(telemetry.remove);
         // The relaunch runs under the same sandbox and tool allow-list as the
         // first launch (`start_task_inner`); before the sandbox flags were
         // rendered here too, a relaunched direct-launcher session kept the
@@ -5709,8 +5758,11 @@ impl TaskExecutor {
                 .await,
         );
         // OpenTelemetry (M4): the session's telemetry table and the session
-        // attributes its recorder exports with.
-        env_vars.extend(self.session_telemetry_env(&internal_session.session).await);
+        // attributes its recorder exports with; the daemon's own are withheld
+        // (`telemetry_remove`, applied with the envelope's removals below).
+        let telemetry = self.session_telemetry_env(&internal_session.session).await;
+        env_vars.extend(telemetry.set);
+        let telemetry_remove = telemetry.remove;
         env_vars.push((
             "AH_LAUNCH_REPORTING_CONTEXT".into(),
             serde_json::json!({
@@ -6086,8 +6138,10 @@ impl TaskExecutor {
         }
 
         // A session launched under its task's launch envelope gets its OWN
-        // agent's credentials and no others (`envelope_launch`).
-        let env_remove = envelope.env_remove;
+        // agent's credentials and no others (`envelope_launch`); no session
+        // inherits the daemon's own telemetry variables (`session_telemetry_env`).
+        let mut env_remove = envelope.env_remove;
+        env_remove.extend(telemetry_remove);
 
         // The last check, held across the spawn and the registration: a stop
         // or cancel either reached the launch before this point, and the agent

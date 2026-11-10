@@ -503,6 +503,45 @@
       org/team layers over its workspace files set one, the session's
       =AH_TELEMETRY_OTEL=, on launch and relaunch. Loop driver: campaign id,
       milestone and role for the implementation session.
+    - Review fix (2026-11-10), closing the cross-repository route the M4 review
+      found (an auto-spawned daemon inherited the table of the repository it was
+      spawned from, and handed it to every session whose own configuration set
+      none):
+      - Sessions: =session_telemetry_env= returns the variables to set and
+        =ah_otel::LAUNCHER_SCOPED_VARIABLES= (=AH_TELEMETRY_OTEL=,
+        =AH_TELEMETRY_SESSION=) to remove; both launch paths add them to the
+        launch's =env_remove=, which =process::run= applies before the
+        session's variables. The fallback to the daemon's table is gone: a
+        session with no table of its own exports nothing; an unresolvable
+        configuration or a refused table hands a disabled table (fail closed).
+      - Daemon: =main.rs= =runs_the_daemon= (=ah server start= /
+        =executor-gateway=, the =ah server= access point, =ah daemon serve=,
+        =ah acp server --daemon-child=, =ah agent access-point=) calls
+        =export_daemon_launch_env=, which discards the inherited variables and
+        exports the table of the host's own layers (=config::load_host_config=:
+        system, user, environment; the loader =daemon.idle-timeout-secs= already
+        used, now shared).
+      - Pins: =export_launch_env= re-applies the =enforced= pins of the
+        process's =configured=-tier layers (system, user, database, enrolled
+        workspace file) to an inherited table (=pinned_inherited_table=) and
+        re-exports it; untrusted and invoking-user pins are not applied.
+      - Falsifying mutations, each run once against its test and restored
+        byte-exactly (=cmp=): an empty removal list in =session_telemetry_env=
+        (the fallback to the daemon's table) fails
+        =a_session_never_inherits_the_daemons_telemetry_table= ("session B
+        inherited the daemon's table"); leaving a refused table out instead of
+        handing a disabled one fails
+        =the_launch_environment_carries_the_sessions_telemetry=; resolving the
+        session without its organization's layers fails
+        =an_enforced_org_pin_wins_over_the_repositorys_telemetry_endpoint=
+        (the repository's endpoint); not re-applying pins, and re-applying
+        untrusted ones, each fail =an_enforced_pin_wins_over_an_inherited_table=;
+        a daemon that keeps its inherited variables, and one that resolves from
+        its working directory, each fail
+        =a_workspace_cannot_choose_the_daemons_telemetry_table=.
+      - Not done, needs a human: whether =[telemetry.otel]= endpoint, credential
+        references and =include_*= are security-critical
+        (=issues/2026-11-10-a-repository-telemetry-otel-table-chooses-where-its-sessions-export-and-which-secrets-they-send.org=).
     - The plan named =crates/ah-server/src/lifecycle.rs=; it holds only the accept /
       idle loop. The daemon lifecycle is =crates/ah-cli/src/daemon/runtime.rs=.
     - Not in M4: the daemon emits no span of its own yet (=ah.campaign= emission
@@ -512,11 +551,15 @@
       launches carry no =AH_TELEMETRY_SESSION= (only its implementation sessions,
       role =implementer=); a foreground =ah <agent>= started from a shell exports
       only the recorder's own attributes; status files are pruned (24 h) only when
-      =ah telemetry status= reads the directory. The daemon resolves its table
-      like any =ah= process, so an auto-spawned daemon inherits the table of the
-      repository it was spawned from, and a REST session whose own configuration
-      sets no table inherits that one (open question for a human, see the M4
-      review).
+      =ah telemetry status= reads the directory. A repository's
+      =.agents/config.toml= still configures export for its own sessions —
+      endpoint, content switches and the =*_env= / =*_file= / =headers_env=
+      credential references — because =[telemetry.otel]= is not
+      security-critical; that is an open policy question
+      (=issues/2026-11-10-a-repository-telemetry-otel-table-chooses-where-its-sessions-export-and-which-secrets-they-send.org=).
+      An =ah acp server= run inline (=--daemonize=never=) resolves its table like
+      any =ah= command; the sessions its executor launches still get only their
+      own table.
     - Verification beyond the two named tests: the recorder's own backpressure test
       (=ah_recorder::telemetry::backpressure_tests::recorder_telemetry_never_blocks_on_a_blackholed_collector=,
       which also reads the drops from the status file); the production wiring from
@@ -528,6 +571,20 @@
       --headless --passthrough= of a real PTY child exports =ah.session= /
       =ah.turn= with the launcher's attributes; both report status);
       =no_exporter_is_installed_when_telemetry_is_disabled=;
+      the review fix's
+      =ah_rest_server::executor::tests::a_session_never_inherits_the_daemons_telemetry_table=
+      (a daemon environment carrying repository A's table; a session of
+      repository B, which sets none, launched through =resumed_launch_inputs= into
+      a real child: no =AH_TELEMETRY_OTEL=, its own =AH_TELEMETRY_SESSION=, and
+      nothing reaches A's collector; a session of repository C gets exactly C's
+      table), =an_enforced_org_pin_wins_over_the_repositorys_telemetry_endpoint=
+      (a DB org fragment's pin over the repository's endpoint),
+      =ah_cli::telemetry::tests::an_enforced_pin_wins_over_an_inherited_table=
+      (a system pin over an inherited table, through =export_launch_env=; a
+      repository pin not applied; a whole-table pin) and
+      =daemon_idle_host_config::a_workspace_cannot_choose_the_daemons_telemetry_table=
+      (=export_daemon_launch_env= from inside a workspace whose file sets a table,
+      with an inherited table: neither reaches the daemon; the user file's does);
       =test_export_verifies_acceptance_and_canary_replacement= (2xx, canary bytes
       absent at the collector, a 503 collector fails the verdict, =ah telemetry
       status --json= sees both runs); the REST executor's
@@ -561,7 +618,8 @@
     - =crates/ah-otel/src/pipeline.rs= — status reporting from the export worker
     - =crates/llm-api-proxy/src/metrics/mod.rs= — backpressure and fault-isolation verification
     - =crates/ah-cli/src/daemon/runtime.rs= — daemon-level OTel exporter lifecycle and graceful shutdown flush
-    - =crates/ah-rest-server/src/executor.rs= — per-session telemetry environment
+    - =crates/ah-rest-server/src/executor.rs= — per-session telemetry environment (the daemon's own variables withheld)
+    - =crates/ah-cli/tests/daemon_idle_host_config.rs= — the daemon's table comes from the host's layers only
     - =crates/config-core/src/schema.rs= — =[telemetry]= in the configuration schema
 
 ** M5: WebUI Telemetry Health View & End-to-End Multi-Agent Campaign Trace Verification

@@ -526,7 +526,14 @@ real secret`). When `include_prompts = true` is enabled:
 ## Turnkey Vendor Presets & Configuration
 
 Configuration lives under `[telemetry.otel]` in `.agents/config.toml` (and layered
-org/team DB configuration).
+org/team DB configuration). Which layers decide the table for the daemon, for
+the sessions it launches and for an inherited table is in "Exporter Lifecycle"
+and [Configuration.md](Configuration.md) § "`[telemetry]` Section". The table is
+an ordinary preference, so a repository's file configures export for its own
+sessions; whether its endpoint, credential references and content switches
+should instead be security-critical (as `breakage-reports.endpoint` is) is an
+open policy question
+(`issues/2026-11-10-a-repository-telemetry-otel-table-chooses-where-its-sessions-export-and-which-secrets-they-send.org`).
 
 ```toml
 [telemetry.otel]
@@ -591,7 +598,17 @@ exists between them.
 - **Which table a process uses** (`ah_otel::launch::effective_table`): an inherited
   `AH_TELEMETRY_OTEL` wins; otherwise the process's own layered configuration.
   The launcher is authoritative because it resolved layers its children may not
-  see (the daemon's organization and team database layers). `ah` resolves
+  see (the daemon's organization and team database layers). An inherited table
+  is still bound by the `enforced` pins of the process's own **trusted** layers
+  (tier `configured`: the system and user files, the database layers, an
+  enrolled workspace file; [Configuration.md](Configuration.md) § "Non-overridable
+  pins (generalized)"): at startup `ah` re-applies each such pin on
+  `[telemetry.otel]`, on a table containing it or on a key inside it — the pinned
+  value, or none for a key pinned at its default — and re-exports the result
+  (`ah_cli::telemetry::pinned_inherited_table`), so an `AH_TELEMETRY_OTEL` set in
+  a user's shell cannot override an organization's pinned endpoint or content
+  switches. Untrusted (repository) and invoking-user pins are not re-applied: a
+  repository's pin must not rewrite a launcher's endpoint. `ah` resolves
   `[telemetry.otel]` from its layered configuration (system, user, workspace file,
   repository `.agents/config.toml`, repo-user, DB workspace layer, `AH_*`, CLI) at
   startup and, unless it inherited a table, exports it — also a disabled one, so a
@@ -602,7 +619,16 @@ exists between them.
   fails validation is logged and never exported. `[telemetry]` is a section of the
   configuration schema root (`config_core::schema::SchemaRoot`), so a file that
   sets it still loads.
-- **Daemon** (`ah server start`): installs its exporter at startup
+- **Daemon** (`ah server start`, `ah daemon serve`, the access point): the daemon
+  serves every repository on the host, so neither the repository whose `ah`
+  auto-spawned it nor the environment it inherited chooses its table. At startup
+  it discards the inherited `AH_TELEMETRY_OTEL` and `AH_TELEMETRY_SESSION`
+  (`ah_otel::LAUNCHER_SCOPED_VARIABLES`) and exports the `[telemetry.otel]` table
+  of the host's own layers — system, user, environment; never the workspace or
+  repository of its working directory — (`ah_cli::telemetry::export_daemon_launch_env`),
+  the rule `daemon.idle-timeout-secs` already follows
+  ([Auto-Daemonization.md](Auto-Daemonization.md) § "Activity and idle shutdown").
+  It installs its exporter from that table
   (`ah_cli::telemetry::DaemonTelemetry`, status component `ah-server`) and flushes
   it in the `otel-flush` shutdown phase, bounded at 2 s (the shutdown watchdog of
   [Auto-Daemonization.md](Auto-Daemonization.md)). The daemon itself emits no span
@@ -618,8 +644,18 @@ exists between them.
     not know one;
   - `AH_TELEMETRY_OTEL`, when the session's own configuration — its organization's
     and team's database layers over the file layers of its workspace
-    (`resolve_session_config`) — sets a table; otherwise the session inherits the
-    daemon's.
+    (`resolve_session_config`), their `enforced` pins applied — sets a table.
+
+  A session never inherits the daemon's own `AH_TELEMETRY_OTEL` or
+  `AH_TELEMETRY_SESSION`: both are removed from every launch and relaunch
+  before the session's variables are applied. Otherwise one repository's
+  configuration would choose where another repository's sessions export and
+  what content they carry. A session whose configuration sets no table exports
+  nothing. A session configuration that cannot be resolved, or whose table
+  fails validation, is logged and the session is handed a disabled table (fail
+  closed: its processes do not fall back to a resolution of their own, which
+  lacks the database layers and their pins).
+
 - **Recorder**: `ah agent record` (foreground and headless passthrough) and the
   direct launchers' in-process recorder set `RecordArgs::otel`
   (`ah_cli::telemetry::recorder_otel_setup`): an exporter of their own (component

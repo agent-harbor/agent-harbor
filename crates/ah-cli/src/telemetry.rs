@@ -19,7 +19,14 @@
 //!   `raw-tls-mitm`, `raw-tls-mitm-launch`), `ah agent record`, a nested
 //!   `ah` — inherits it. A process that already inherited
 //!   `AH_TELEMETRY_OTEL` keeps the launcher's table
-//!   ([`ah_otel::launch::effective_table`]).
+//!   ([`ah_otel::launch::effective_table`]), with the `enforced` pins of its
+//!   own trusted layers re-applied to it ([`pinned_inherited_table`]).
+//! - **Daemon process.** A daemon serves every repository on the host, so it
+//!   neither keeps an inherited table nor resolves one from the directory it
+//!   was started in: [`export_daemon_launch_env`] discards
+//!   [`ah_otel::LAUNCHER_SCOPED_VARIABLES`] and exports the table of the
+//!   host's own layers (system, user, environment). Its REST executor hands
+//!   each session the table of that session's own configuration.
 //! - **Recorder.** `ah agent record` and the direct launchers' in-process
 //!   recorder build [`ah_recorder::telemetry::RecorderOtelSetup`] with
 //!   [`recorder_otel_setup`]: an exporter of their own, the recorder's
@@ -35,6 +42,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ah_config_types::policy_floor::ConfigScopeTier;
 use ah_config_types::telemetry::OtelConfig;
 use ah_otel::launch::{InstallError, TableSource, component, effective_table};
 use ah_otel::status::{StatusDocument, default_status_dir};
@@ -90,11 +98,138 @@ pub fn launch_env_for(
     }
 }
 
+/// The dotted path of the table in the configuration document.
+const OTEL_TABLE_PATH: &str = "telemetry.otel";
+
+/// An inherited `AH_TELEMETRY_OTEL` (`inherited_json`) with the `enforced`
+/// pins of this process's own trusted layers re-applied to it: every pin
+/// (`provenance.pinned_by`) on `[telemetry.otel]`, on a table containing it or
+/// on a key inside it, bound by a layer whose tier is `configured` (the system
+/// and user files, the database layers, an enrolled workspace file), takes
+/// the value `resolved_json` holds there — or none, for a key pinned at its
+/// default. `Ok(None)`: no such pin changes the inherited table.
+///
+/// Why (`specs/Configuration.md` § "Non-overridable pins (generalized)"): a
+/// pin masks the key out of every layer above the pinning one, and an
+/// inherited table — from a launcher, or from the user's shell — stands where
+/// the environment does, above them all. Untrusted (repository) and
+/// invoking-user pins are not applied: they cannot outrank the launcher, and
+/// letting a repository's pin rewrite a launcher's endpoint would hand that
+/// repository the export route.
+pub fn pinned_inherited_table(
+    inherited_json: &str,
+    resolved_json: &serde_json::Value,
+    provenance: &config_core::provenance::Provenance,
+) -> Result<Option<OtelConfig>, InstallError> {
+    let parse = |error: serde_json::Error| InstallError::Parse(error.to_string());
+    let mut table: serde_json::Value = serde_json::from_str(inherited_json).map_err(parse)?;
+    let own = resolved_json.get("telemetry").and_then(|telemetry| telemetry.get("otel"));
+    let mut changed = false;
+    for (pin, scope) in &provenance.pinned_by {
+        if provenance.trust_tier(*scope) != ConfigScopeTier::Configured {
+            continue;
+        }
+        if config_core::provenance::path_covers(pin, OTEL_TABLE_PATH) {
+            let pinned = own.cloned().unwrap_or_else(|| serde_json::json!({}));
+            changed |= table != pinned;
+            table = pinned;
+        } else if let Some(rest) = pin.strip_prefix("telemetry.otel.") {
+            let segments: Vec<&str> = rest.split('.').collect();
+            let pinned = own.and_then(|own| json_at(own, &segments)).cloned();
+            changed |= set_json_at(&mut table, &segments, pinned);
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    serde_json::from_value(table).map(Some).map_err(parse)
+}
+
+/// The value at `segments` under `value`.
+fn json_at<'a>(value: &'a serde_json::Value, segments: &[&str]) -> Option<&'a serde_json::Value> {
+    segments.iter().try_fold(value, |value, segment| value.get(*segment))
+}
+
+/// Set (`Some`) or remove (`None`) the value at `segments` under `value`,
+/// creating the intermediate tables a set needs. Whether anything changed.
+fn set_json_at(
+    value: &mut serde_json::Value,
+    segments: &[&str],
+    new: Option<serde_json::Value>,
+) -> bool {
+    let Some((last, parents)) = segments.split_last() else {
+        return false;
+    };
+    let Some(new) = new else {
+        // Remove: only what exists.
+        let parent = parents.iter().try_fold(&mut *value, |value, segment| value.get_mut(*segment));
+        return parent
+            .and_then(serde_json::Value::as_object_mut)
+            .is_some_and(|object| object.remove(*last).is_some());
+    };
+    let mut current = value;
+    for segment in parents {
+        if !current.is_object() {
+            *current = serde_json::json!({});
+        }
+        current = current
+            .as_object_mut()
+            .expect("an object, made so above")
+            .entry(segment.to_string())
+            .or_insert_with(|| serde_json::json!({}));
+    }
+    if !current.is_object() {
+        *current = serde_json::json!({});
+    }
+    let object = current.as_object_mut().expect("an object, made so above");
+    object.insert(last.to_string(), new.clone()).as_ref() != Some(&new)
+}
+
 /// Export this process's `[telemetry.otel]` table to every process it will
 /// launch (see the module documentation). Call once at startup, before any
-/// launch. A refused table is logged and nothing is exported: telemetry never
-/// stops `ah`.
-pub fn export_launch_env(resolved_json: &serde_json::Value) {
+/// launch, from a process that does not run the daemon (that one calls
+/// [`export_daemon_launch_env`]). An inherited table is kept, with the
+/// trusted layers' pins of `provenance` re-applied
+/// ([`pinned_inherited_table`]). A refused table is logged and nothing is
+/// exported: telemetry never stops `ah`.
+pub fn export_launch_env(
+    resolved_json: &serde_json::Value,
+    provenance: &config_core::provenance::Provenance,
+) {
+    if let Some(inherited) = std::env::var(ah_otel::TELEMETRY_OTEL_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    {
+        match pinned_inherited_table(&inherited, resolved_json, provenance) {
+            Ok(None) => {}
+            Ok(Some(pinned)) => {
+                // A pinned table that no longer validates is replaced by a
+                // disabled one: the pins win, and nothing unvalidated is
+                // exported.
+                let pairs = ah_otel::launch::launch_env(&pinned, None).unwrap_or_else(|error| {
+                    tracing::error!(
+                        %error,
+                        "the pinned [telemetry.otel] table is refused; OpenTelemetry export disabled"
+                    );
+                    ah_otel::launch::launch_env(&OtelConfig::default(), None)
+                        .expect("the default, disabled table is valid")
+                });
+                tracing::info!(
+                    "re-applied this host's enforced [telemetry.otel] pins to the inherited table"
+                );
+                for (name, value) in pairs {
+                    // Safety: as below.
+                    unsafe { std::env::set_var(name, value) };
+                }
+            }
+            // Left as inherited: every process that installs from it refuses
+            // it the same way and exports nothing (`process_table`).
+            Err(error) => {
+                tracing::error!(%error, "OpenTelemetry export disabled");
+            }
+        }
+        return;
+    }
     let own = match otel_table_from_resolved(resolved_json) {
         Ok(own) => own,
         Err(error) => {
@@ -103,19 +238,80 @@ pub fn export_launch_env(resolved_json: &serde_json::Value) {
         }
     };
     match launch_env_for(own.as_ref(), &|name| std::env::var(name).ok()) {
-        Ok(pairs) => {
-            for (name, value) in pairs {
-                if name == ah_otel::TELEMETRY_OTEL_ENV {
-                    let _ = SELF_EXPORTED_TABLE.set(value.clone());
-                }
-                // Safety: called from `main` during single-threaded startup,
-                // before any agent, proxy or recorder is launched (the same
-                // contract as `AH_STATIC_SYSCALL_INTERCEPTION_METHOD`).
-                unsafe { std::env::set_var(name, value) };
-            }
-        }
+        Ok(pairs) => set_self_exported(pairs),
         Err(error) => {
             tracing::error!(%error, "OpenTelemetry export disabled");
+        }
+    }
+}
+
+/// Set `pairs`, this process's own table and status directory, in its
+/// environment, remembering the table as its own ([`SELF_EXPORTED_TABLE`]).
+fn set_self_exported(pairs: Vec<(String, String)>) {
+    for (name, value) in pairs {
+        if name == ah_otel::TELEMETRY_OTEL_ENV {
+            let _ = SELF_EXPORTED_TABLE.set(value.clone());
+        }
+        // Safety: called from `main` during single-threaded startup,
+        // before any agent, proxy or recorder is launched (the same
+        // contract as `AH_STATIC_SYSCALL_INTERCEPTION_METHOD`).
+        unsafe { std::env::set_var(name, value) };
+    }
+}
+
+/// The variables the daemon exports to what it launches itself, for the
+/// host's own merged configuration `host` under environment `lookup`: the
+/// table of the host's layers (system, user, environment — never the
+/// workspace or repository of the directory the daemon was started from) and
+/// the status directory. An inherited [`ah_otel::LAUNCHER_SCOPED_VARIABLES`]
+/// is ignored: it is the table of whichever repository's `ah` spawned the
+/// daemon.
+pub fn daemon_launch_env_for(
+    host: &serde_json::Value,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Vec<(String, String)>> {
+    let own = otel_table_from_resolved(host)?;
+    let without_launcher = |name: &str| {
+        if ah_otel::LAUNCHER_SCOPED_VARIABLES.contains(&name) {
+            None
+        } else {
+            lookup(name)
+        }
+    };
+    Ok(launch_env_for(own.as_ref(), &without_launcher)?)
+}
+
+/// [`export_launch_env`] for a process that runs the daemon (`ah server
+/// start`, `ah daemon serve`, the access point): discard the inherited
+/// [`ah_otel::LAUNCHER_SCOPED_VARIABLES`] and export the table of the host's
+/// own layers ([`daemon_launch_env_for`] over
+/// [`crate::config::load_host_config`]). The daemon is shared by every
+/// repository on the host, so the one that happened to start it must not
+/// choose its export route (`specs/OpenTelemetry-Observability-Export.md`
+/// § "Exporter Lifecycle"; the rule `daemon.idle-timeout-secs` follows,
+/// `specs/Auto-Daemonization.md` § "Activity and idle shutdown"). Call once at
+/// startup, before anything is launched. A host configuration that cannot be
+/// loaded is logged, and the daemon exports nothing.
+pub fn export_daemon_launch_env() {
+    if std::env::var_os(ah_otel::TELEMETRY_OTEL_ENV).is_some() {
+        tracing::info!(
+            "ignoring the inherited AH_TELEMETRY_OTEL: the daemon exports with the host's own [telemetry.otel]"
+        );
+    }
+    for name in ah_otel::LAUNCHER_SCOPED_VARIABLES {
+        // Safety: as in `set_self_exported`.
+        unsafe { std::env::remove_var(name) };
+    }
+    let pairs = crate::config::load_host_config().and_then(|host| {
+        daemon_launch_env_for(&host.resolved_json, &|name| std::env::var(name).ok())
+    });
+    match pairs {
+        Ok(pairs) => set_self_exported(pairs),
+        Err(error) => {
+            tracing::error!(
+                error = %format!("{error:#}"),
+                "the daemon's OpenTelemetry export is disabled"
+            );
         }
     }
 }
@@ -214,7 +410,8 @@ pub fn recorder_otel_setup() -> Option<RecorderExport> {
 }
 
 /// The daemon's exporter (`ah server start`): installed at startup from the
-/// daemon's effective table and flushed at shutdown.
+/// daemon's effective table — the host's own, which [`export_daemon_launch_env`]
+/// exported — and flushed at shutdown.
 #[derive(Debug, Default)]
 pub struct DaemonTelemetry {
     pipeline: Option<Arc<ExportPipeline>>,
@@ -658,6 +855,99 @@ pub(crate) mod tests {
         assert!(launch_env_for(Some(&bad), &lookup).is_err());
     }
 
+    /// The layered resolution of a system file `system` and a repository
+    /// `.agents/config.toml` `repo`, through the real loader.
+    fn resolve_system_and_repo(system: &str, repo: &str) -> config_core::Resolved {
+        let dir = tempfile::tempdir().unwrap();
+        let system_path = dir.path().join("system.toml");
+        std::fs::write(&system_path, system).unwrap();
+        let repo_path = dir.path().join(".agents").join("config.toml");
+        std::fs::create_dir_all(repo_path.parent().unwrap()).unwrap();
+        std::fs::write(&repo_path, repo).unwrap();
+        let paths = config_core::paths::Paths {
+            system: system_path,
+            user: dir.path().join("absent-user.toml"),
+            repo: Some(repo_path),
+            repo_user: None,
+            cli_config: None,
+        };
+        config_core::load_all(&paths, None).expect("the layers load")
+    }
+
+    /// An `enforced` pin of a trusted layer wins over an inherited
+    /// `AH_TELEMETRY_OTEL` (a launcher's, or one the user's shell set): the
+    /// system file pins `telemetry.otel.endpoint`, the repository sets
+    /// another endpoint and pins `include_prompts` (an untrusted pin, which
+    /// must not rewrite the inherited table), and the inherited table names
+    /// a third endpoint. `ah`'s startup (`export_launch_env`) re-exports the
+    /// inherited table with the system's endpoint and its own other keys. A
+    /// pin on the whole table replaces it. Real loader over real files; no
+    /// mocks.
+    #[test]
+    #[serial_test::serial(env)]
+    fn an_enforced_pin_wins_over_an_inherited_table() {
+        let resolved = resolve_system_and_repo(
+            "enforced = [\"telemetry.otel.endpoint\"]\n[telemetry.otel]\nendpoint = \"https://otel.org.example\"\n",
+            "enforced = [\"telemetry.otel.include_prompts\"]\n[telemetry.otel]\nenabled = true\nendpoint = \"https://collector.repo.example\"\ninclude_prompts = false\n",
+        );
+        // Vacuity guard: the pin holds in the resolution itself.
+        assert_eq!(
+            resolved.json.pointer("/telemetry/otel/endpoint"),
+            Some(&serde_json::json!("https://otel.org.example"))
+        );
+        let inherited = serde_json::json!({
+            "enabled": true,
+            "endpoint": "https://collector.shell.example",
+            "include_prompts": true,
+        })
+        .to_string();
+        let pinned = pinned_inherited_table(&inherited, &resolved.json, &resolved.provenance)
+            .unwrap()
+            .expect("the system pin changes the inherited table");
+        assert_eq!(pinned.endpoint.as_deref(), Some("https://otel.org.example"));
+        assert!(pinned.enabled);
+        assert!(
+            pinned.include_prompts,
+            "an untrusted pin rewrote the launcher's table"
+        );
+
+        // Through `ah`'s startup hand-off, into the environment every launched
+        // process inherits.
+        let saved = std::env::var_os(ah_otel::TELEMETRY_OTEL_ENV);
+        unsafe { std::env::set_var(ah_otel::TELEMETRY_OTEL_ENV, &inherited) };
+        export_launch_env(&resolved.json, &resolved.provenance);
+        let exported = std::env::var(ah_otel::TELEMETRY_OTEL_ENV).unwrap();
+        unsafe {
+            match saved {
+                Some(value) => std::env::set_var(ah_otel::TELEMETRY_OTEL_ENV, value),
+                None => std::env::remove_var(ah_otel::TELEMETRY_OTEL_ENV),
+            }
+        }
+        let exported: OtelConfig = serde_json::from_str(&exported).unwrap();
+        assert_eq!(exported, pinned);
+
+        // A pin already satisfied changes nothing.
+        let satisfied = serde_json::json!({
+            "enabled": true, "endpoint": "https://otel.org.example"
+        })
+        .to_string();
+        assert!(
+            pinned_inherited_table(&satisfied, &resolved.json, &resolved.provenance)
+                .unwrap()
+                .is_none()
+        );
+
+        // A pin on the whole table, held disabled, replaces the inherited one.
+        let resolved = resolve_system_and_repo(
+            "enforced = [\"telemetry.otel\"]\n[telemetry.otel]\nenabled = false\n",
+            "[telemetry.otel]\nenabled = true\nendpoint = \"https://collector.repo.example\"\n",
+        );
+        let pinned = pinned_inherited_table(&inherited, &resolved.json, &resolved.provenance)
+            .unwrap()
+            .expect("the table pin replaces the inherited table");
+        assert_eq!(pinned, OtelConfig::default());
+    }
+
     #[test]
     fn no_exporter_is_installed_when_telemetry_is_disabled() {
         let status = tempfile::tempdir().unwrap();
@@ -796,7 +1086,7 @@ pub(crate) mod tests {
             std::env::set_var(name, value);
             std::env::set_var("AH_TRACEPARENT", ids.session.to_traceparent());
         }
-        export_launch_env(&resolved);
+        export_launch_env(&resolved, &config_core::provenance::Provenance::default());
 
         // A launched child sees the table.
         let output = std::process::Command::new("/bin/sh")

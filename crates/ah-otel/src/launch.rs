@@ -34,6 +34,18 @@ pub const TELEMETRY_OTEL_ENV: &str = "AH_TELEMETRY_OTEL";
 /// The launcher-known session attributes, as JSON.
 pub const TELEMETRY_SESSION_ENV: &str = "AH_TELEMETRY_SESSION";
 
+/// The variables a launcher sets for the one launch it makes, and which a
+/// process that serves many repositories must therefore never inherit or pass
+/// on: the daemon discards them at startup and resolves its own table from the
+/// host's layers, and its REST executor withholds them from every session it
+/// launches, handing each session only the table resolved for that session
+/// (`specs/OpenTelemetry-Observability-Export.md` § "Exporter Lifecycle").
+/// Otherwise the repository an auto-spawned daemon was started from would
+/// choose the export endpoint and content of every other repository's
+/// sessions. `AH_TELEMETRY_STATUS_DIR` is not among them: it names a host-local
+/// directory and routes nothing.
+pub const LAUNCHER_SCOPED_VARIABLES: [&str; 2] = [TELEMETRY_OTEL_ENV, TELEMETRY_SESSION_ENV];
+
 /// Component names reported in exporter status.
 pub mod component {
     /// The `ah-server` daemon.
@@ -73,6 +85,11 @@ pub enum TableSource {
 /// set (the launcher already resolved the layers, including some this
 /// process cannot read), else `own`, the `[telemetry.otel]` table of its own
 /// layered configuration. `Ok(None)`: no table at all.
+///
+/// The daemon never reaches this with an inherited table (it discards
+/// [`LAUNCHER_SCOPED_VARIABLES`] at startup), and `ah` re-applies its trusted
+/// layers' `enforced` pins to an inherited table before anything installs
+/// from it (`ah_cli::telemetry::export_launch_env`).
 pub fn effective_table(
     own: Option<OtelConfig>,
     lookup: impl Fn(&str) -> Option<String>,

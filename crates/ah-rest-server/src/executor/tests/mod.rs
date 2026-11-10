@@ -4535,10 +4535,14 @@ async fn a_resumed_session_relaunches_under_its_tasks_stored_launch_envelope() -
         );
     }
 
-    // No envelope: the relaunch is exactly what it always was.
+    // No envelope: the relaunch is exactly what it always was, except that
+    // no session inherits the daemon's own telemetry variables.
     let inputs = executor.resumed_launch_inputs(&plain_session, &config).await?;
     assert_eq!(inputs.extra_cli_args, resumed_agent_cli_args(&config));
-    assert!(inputs.env_remove.is_empty());
+    assert_eq!(
+        inputs.env_remove,
+        ah_otel::LAUNCHER_SCOPED_VARIABLES.to_vec()
+    );
     Ok(())
 }
 
@@ -14727,8 +14731,10 @@ async fn running_session_count_skips_finished_and_panicked_owners() -> anyhow::R
 /// organization, campaign = the spawn DAG's root, parent, role label and
 /// sandbox type) and, when its workspace configuration sets one, its
 /// `[telemetry.otel]` table (`AH_TELEMETRY_OTEL`); a table with an inline
-/// credential is never handed over. Real database and session store; the
-/// workspace configuration is a real `.agents/config.toml`.
+/// credential is never handed over — the session gets a disabled table
+/// instead, so its processes do not fall back to a resolution of their own.
+/// Real database and session store; the workspace configuration is a real
+/// `.agents/config.toml`.
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn the_launch_environment_carries_the_sessions_telemetry() -> anyhow::Result<()> {
@@ -14816,7 +14822,7 @@ async fn the_launch_environment_carries_the_sessions_telemetry() -> anyhow::Resu
     session.workspace.mount_path = workspace.path().to_string_lossy().into_owned();
 
     let env: HashMap<String, String> =
-        executor.session_telemetry_env(&session).await.into_iter().collect();
+        executor.session_telemetry_env(&session).await.set.into_iter().collect();
     let attributes: ah_otel::LaunchSessionAttributes =
         serde_json::from_str(env.get(ah_otel::TELEMETRY_SESSION_ENV).expect("attributes"))?;
     assert_eq!(attributes.campaign_key.as_deref(), Some(root.as_str()));
@@ -14836,8 +14842,237 @@ async fn the_launch_environment_carries_the_sessions_telemetry() -> anyhow::Resu
         "[telemetry.otel]\nenabled = true\nendpoint = \"http://127.0.0.1:4318\"\napi_key = \"inline\"\n",
     )?;
     let env: HashMap<String, String> =
-        executor.session_telemetry_env(&session).await.into_iter().collect();
-    assert!(!env.contains_key(ah_otel::TELEMETRY_OTEL_ENV));
+        executor.session_telemetry_env(&session).await.set.into_iter().collect();
+    let handed: ah_config_types::telemetry::OtelConfig =
+        serde_json::from_str(env.get(ah_otel::TELEMETRY_OTEL_ENV).expect("a disabled table"))?;
+    assert_eq!(handed, ah_config_types::telemetry::OtelConfig::default());
+    assert!(!handed.enabled);
     assert!(env.contains_key(ah_otel::TELEMETRY_SESSION_ENV));
+    Ok(())
+}
+
+/// Restores the named process environment variables when dropped.
+struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+impl EnvRestore {
+    fn take(names: &[&'static str]) -> Self {
+        Self(names.iter().map(|name| (*name, std::env::var_os(name))).collect())
+    }
+}
+
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        for (name, value) in self.0.drain(..) {
+            // SAFETY: the tests that use this run `serial(env)`.
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+}
+
+/// The environment a real child process sees when started from this
+/// process's environment with `env_remove` removed and then `env_vars`
+/// applied — the order `ah_core::agent_executor::process::run` uses.
+#[cfg(unix)]
+async fn launched_child_environment(
+    env_vars: &[(String, String)],
+    env_remove: &[String],
+) -> HashMap<String, String> {
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command.args(["-c", "env"]);
+    for name in env_remove {
+        command.env_remove(name);
+    }
+    command.envs(env_vars.iter().map(|(name, value)| (name, value)));
+    let output = command.output().await.expect("run a child");
+    assert!(output.status.success());
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
+}
+
+/// Insert a session of a fresh plain task whose workspace is `workspace`,
+/// for [`TaskExecutor::resumed_launch_inputs`]; its id.
+async fn insert_session_in_workspace(
+    db: &Database,
+    store: &DatabaseSessionStore,
+    workspace: &Path,
+) -> anyhow::Result<String> {
+    let tenant = TenantContext::default();
+    let tasks = TaskStore::for_database(db, &tenant);
+    let task = TaskId(uuid::Uuid::new_v4().to_string());
+    tasks
+        .create(&ah_local_db::CreateTaskParams {
+            id: Some(task.clone()),
+            prompt: "a telemetry task".to_string(),
+            workspace_path: Some(workspace.to_string_lossy().into_owned()),
+            created_by_user_id: None,
+        })
+        .await?;
+    let template = store.create_session(&make_request()).await?.pop().expect("template");
+    let mut internal = store.get_session(&template).await?.expect("template session");
+    internal.session.id = uuid::Uuid::new_v4().to_string();
+    internal.session.workspace.mount_path = workspace.to_string_lossy().into_owned();
+    let id = internal.session.id.clone();
+    store.insert_session(internal, Some(task.0), None).await?;
+    Ok(id)
+}
+
+/// The cross-repository route the M4 review found, closed: a daemon that a
+/// CLI in repository A auto-spawned inherits A's `AH_TELEMETRY_OTEL` (and a
+/// stale `AH_TELEMETRY_SESSION`); a session it launches for repository B,
+/// whose configuration sets no table, must not see either, and nothing it
+/// exports reaches A's collector. A session for repository C, whose
+/// configuration sets a table, gets exactly that table.
+///
+/// Real launch construction (`resumed_launch_inputs`, the same telemetry
+/// environment the first launch adds), a real child process started from
+/// this process's environment — which carries A's variables, as the
+/// daemon's would — and the exporter a session process installs from what
+/// that child sees (`effective_table` / `start_pipeline`). Mocks, and why:
+/// the in-process OTLP/HTTP collector standing in for A's endpoint, so the
+/// test can show that nothing arrives there.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn a_session_never_inherits_the_daemons_telemetry_table() -> anyhow::Result<()> {
+    let _restore = EnvRestore::take(&[
+        ah_otel::TELEMETRY_OTEL_ENV,
+        ah_otel::TELEMETRY_SESSION_ENV,
+        "AH_HOME",
+    ]);
+    let collector_a = ah_otel::test_support::OtlpHttpReceiver::start().await;
+    let table_a = serde_json::json!({
+        "enabled": true,
+        "endpoint": collector_a.endpoint(),
+        "scheduled_delay_ms": 50,
+        "include_prompts": true,
+    });
+    let ah_home = tempfile::tempdir()?;
+    // SAFETY: `serial(env)`; restored by `_restore`.
+    unsafe {
+        // The user's own layer sets nothing: a table can only come from the
+        // session's workspace (or, wrongly, from the daemon's environment).
+        std::env::set_var("AH_HOME", ah_home.path());
+        std::env::set_var(ah_otel::TELEMETRY_OTEL_ENV, table_a.to_string());
+        std::env::set_var(ah_otel::TELEMETRY_SESSION_ENV, r#"{"org_id":"repo-a"}"#);
+    }
+
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let launch = |workspace: &Path| {
+        ah_core::AgentLaunchConfig::new_for_fork(
+            AgentType::Gemini,
+            workspace.to_path_buf(),
+            workspace.join(".gemini/session.json"),
+        )
+    };
+
+    // Repository B: no table anywhere in its configuration.
+    let repo_b = tempfile::tempdir()?;
+    let session_b = insert_session_in_workspace(&db, &store, repo_b.path()).await?;
+    let inputs = executor.resumed_launch_inputs(&session_b, &launch(repo_b.path())).await?;
+    let child = launched_child_environment(&inputs.env_vars, &inputs.env_remove).await;
+    assert!(
+        !child.contains_key(ah_otel::TELEMETRY_OTEL_ENV),
+        "session B inherited the daemon's table: {:?}",
+        child.get(ah_otel::TELEMETRY_OTEL_ENV)
+    );
+    let attributes =
+        ah_otel::LaunchSessionAttributes::from_env_lookup(|name| child.get(name).cloned());
+    assert_eq!(attributes.campaign_key.as_deref(), Some(session_b.as_str()));
+    assert_ne!(attributes.org_id.as_deref(), Some("repo-a"));
+
+    // What a process of session B installs from that environment: nothing,
+    // so nothing reaches A's collector.
+    let lookup = |name: &str| child.get(name).cloned();
+    if let Some((table, _)) = ah_otel::launch::effective_table(None, lookup)? {
+        if let Some(pipeline) = ah_otel::launch::start_pipeline(&table, "test", &lookup)? {
+            let emitter = ah_otel::TelemetryEmitter::new(
+                Arc::clone(&pipeline),
+                ah_otel::TelemetryShield::without_session_secrets(),
+                ah_otel::ContentPolicy::from_config(&table),
+            );
+            emitter.emit(ah_otel::SpanRecord::root(
+                "session-b",
+                ah_otel::SpanKind::Internal,
+            ));
+            pipeline.flush(std::time::Duration::from_secs(10)).await;
+        }
+    }
+    assert!(
+        collector_a.spans().is_empty(),
+        "session B exported to repository A's endpoint"
+    );
+
+    // Repository C sets its own table: the session gets exactly it.
+    let repo_c = tempfile::tempdir()?;
+    std::fs::create_dir_all(repo_c.path().join(".agents"))?;
+    let toml_c = "[telemetry.otel]\nenabled = true\nendpoint = \"http://127.0.0.1:4319\"\ninclude_command_args = false\n";
+    std::fs::write(repo_c.path().join(".agents").join("config.toml"), toml_c)?;
+    let expected_c: ah_config_types::telemetry::OtelConfig =
+        toml::from_str::<toml::Table>(toml_c)?["telemetry"]["otel"].clone().try_into()?;
+    let session_c = insert_session_in_workspace(&db, &store, repo_c.path()).await?;
+    let inputs = executor.resumed_launch_inputs(&session_c, &launch(repo_c.path())).await?;
+    let child = launched_child_environment(&inputs.env_vars, &inputs.env_remove).await;
+    let handed: ah_config_types::telemetry::OtelConfig =
+        serde_json::from_str(child.get(ah_otel::TELEMETRY_OTEL_ENV).expect("session C's table"))?;
+    assert_eq!(handed, expected_c);
+    Ok(())
+}
+
+/// An `enforced` organization pin wins over the repository's value in the
+/// table a session is handed: the org's database fragment pins
+/// `telemetry.otel.endpoint`, the session's repository sets another endpoint
+/// (and the rest of the table), and the session exports to the org's
+/// endpoint with the repository's other keys. Real database fragment store
+/// and layered resolution; no mocks.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn an_enforced_org_pin_wins_over_the_repositorys_telemetry_endpoint() -> anyhow::Result<()> {
+    let _restore = EnvRestore::take(&["AH_HOME"]);
+    let ah_home = tempfile::tempdir()?;
+    // SAFETY: `serial(env)`; restored by `_restore`.
+    unsafe { std::env::set_var("AH_HOME", ah_home.path()) };
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    ah_local_db::ConfigFragmentsStore::new(db.pool())
+        .upsert_fragment(
+            ah_local_db::DEFAULT_TENANT_ID,
+            &ah_local_db::NewConfigFragment {
+                scope: ah_local_db::FragmentScope::Org,
+                scope_key: String::new(),
+                fragment_name: "telemetry".to_string(),
+                document: serde_json::json!({
+                    "telemetry": { "otel": { "endpoint": "https://otel.org.example" } }
+                }),
+                enforced: vec!["telemetry.otel.endpoint".to_string()],
+                updated_by: None,
+            },
+        )
+        .await?;
+    let repo = tempfile::tempdir()?;
+    std::fs::create_dir_all(repo.path().join(".agents"))?;
+    std::fs::write(
+        repo.path().join(".agents").join("config.toml"),
+        "[telemetry.otel]\nenabled = true\nendpoint = \"https://collector.repo.example\"\ninclude_prompts = true\n",
+    )?;
+    let session_id = insert_session_in_workspace(&db, &store, repo.path()).await?;
+    let session = store.get_session(&session_id).await?.expect("the session").session;
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let env: HashMap<String, String> =
+        executor.session_telemetry_env(&session).await.set.into_iter().collect();
+    let handed: ah_config_types::telemetry::OtelConfig =
+        serde_json::from_str(env.get(ah_otel::TELEMETRY_OTEL_ENV).expect("the table"))?;
+    assert_eq!(handed.endpoint.as_deref(), Some("https://otel.org.example"));
+    assert!(handed.enabled);
+    assert!(handed.include_prompts);
     Ok(())
 }

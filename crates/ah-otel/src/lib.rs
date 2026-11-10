@@ -47,7 +47,9 @@ pub mod trace_context;
 pub mod vendor;
 
 pub use emitter::TelemetryEmitter;
-pub use launch::{LaunchSessionAttributes, TELEMETRY_OTEL_ENV, TELEMETRY_SESSION_ENV};
+pub use launch::{
+    LAUNCHER_SCOPED_VARIABLES, LaunchSessionAttributes, TELEMETRY_OTEL_ENV, TELEMETRY_SESSION_ENV,
+};
 pub use metrics::{Instrument, InstrumentKind, RecordOutcome, ValueType};
 pub use pipeline::{
     DropReason, ExportPipeline, ExporterSettings, PipelineStats, SettingsError, Signal,
