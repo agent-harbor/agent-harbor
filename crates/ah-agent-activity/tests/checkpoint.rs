@@ -9,7 +9,7 @@
 
 use ah_agent_activity::{
     ActivityItem, ActivityRecord, Blocker, Observed, QUIET_PERIOD_MS, QuietPeriod, Turn, Ui,
-    checkpoint_blockers, is_safe_checkpoint,
+    checkpoint_blockers, is_resume_confirmed, is_safe_checkpoint,
 };
 
 fn item(source: &str) -> ActivityItem {
@@ -125,4 +125,90 @@ fn quiet_period_recovers_from_clock_regression() {
         "the clock went back: a new period starts"
     );
     assert!(quiet.observe(55_000, true));
+}
+
+/// A resumed agent is confirmed when it is back at its idle prompt with
+/// nothing running. It has had no turn since the resume, so a `turn` nothing
+/// can observe does not count against it (LU-M6, step 6 of Stop and resume).
+#[test]
+fn a_resumed_agent_at_its_idle_prompt_is_confirmed_without_a_turn() {
+    let mut record = ActivityRecord::idle();
+    record.turn = Turn::Unobservable;
+    assert!(
+        !is_safe_checkpoint(&record),
+        "the checkpoint predicate itself still needs the turn"
+    );
+    assert!(is_resume_confirmed(&record, false));
+}
+
+#[test]
+fn a_resume_is_not_confirmed_while_anything_else_is_open() {
+    let blocked: Vec<(&str, ActivityRecord)> = vec![
+        ("running turn", {
+            let mut record = ActivityRecord::idle();
+            record.turn = Turn::Running;
+            record
+        }),
+        ("running tool", {
+            let mut record = ActivityRecord::idle();
+            record.turn = Turn::Unobservable;
+            record.tool_executions = Observed::Known(vec![item("relay")]);
+            record
+        }),
+        ("sub-agent", {
+            let mut record = ActivityRecord::idle();
+            record.turn = Turn::Unobservable;
+            record.sub_agents = Observed::Known(vec![item("task")]);
+            record
+        }),
+        ("menu", {
+            let mut record = ActivityRecord::idle();
+            record.turn = Turn::Unobservable;
+            record.ui = Ui::Menu("rate-limit".into());
+            record
+        }),
+        ("dialog", {
+            let mut record = ActivityRecord::idle();
+            record.turn = Turn::Unobservable;
+            record.ui = Ui::Dialog("trust this folder".into());
+            record
+        }),
+        ("question", {
+            let mut record = ActivityRecord::idle();
+            record.turn = Turn::Unobservable;
+            record.ui = Ui::Question;
+            record
+        }),
+        ("a screen nobody could read", {
+            let mut record = ActivityRecord::idle();
+            record.turn = Turn::Unobservable;
+            record.ui = Ui::Unknown;
+            record
+        }),
+        ("tool executions nothing can observe", {
+            let mut record = ActivityRecord::idle();
+            record.turn = Turn::Unobservable;
+            record.tool_executions = Observed::Unobservable;
+            record
+        }),
+    ];
+    for (name, record) in blocked {
+        assert!(!is_resume_confirmed(&record, false), "{name}");
+    }
+}
+
+/// An agent that continues an interrupted turn by itself is confirmed by that
+/// turn running, not by an idle prompt it will not show.
+#[test]
+fn an_agent_that_starts_a_turn_itself_is_confirmed_by_the_turn() {
+    let mut running = ActivityRecord::idle();
+    running.turn = Turn::Running;
+    running.ui = Ui::Unknown;
+    assert!(is_resume_confirmed(&running, true));
+
+    let idle = ActivityRecord::idle();
+    assert!(
+        !is_resume_confirmed(&idle, true),
+        "an idle prompt is not the turn the agent was to start"
+    );
 }
