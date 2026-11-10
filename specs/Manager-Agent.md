@@ -1411,6 +1411,27 @@ was given, and so it does not schedule evaluations.
     scheduled; the server logs why. The proposed `[fleet_manager] agent` and
     `model` keys are these two keys: the fleet manager is the Manager session
     the scheduler uses when one runs.
+- **What holds an item: viewer heartbeats** (operator decision, 2026-11-10).
+  Every surface that shows an item to the operator sends the server a short-lived
+  "viewing" heartbeat for the item's session while it shows it: the WebUI task
+  page, the TUI (the dashboard's focused card and its task view), the inbox
+  detail, and `ah session attach`. The server holds the session's waiting item
+  while any heartbeat for it is live, and the hold lapses about 60 seconds after
+  the last one, so a closed tab, a killed terminal or a lost connection releases
+  the item without a goodbye.
+  - The heartbeat is `PUT /api/v1/sessions/{id}/viewing` with no body
+    ([API.md → Viewing heartbeat](REST-Service/API.md#viewing-heartbeat)); it answers
+    `204 No Content`, `404` for a session the caller cannot see. It names the
+    session, not the item: a surface shows a session, and the hold applies to
+    whichever item the session is waiting on.
+  - ☐ Proposed for the operator to confirm: the hold lasts **60 s** after the
+    last heartbeat, and a surface sends one every **20 s** while the item is
+    visible (a hidden browser tab, a TUI view that is not on screen and a
+    detached terminal send none), so two lost heartbeats in a row do not
+    release it.
+  - A heartbeat is not an answer: it moves no timeline and records nothing on
+    the session. The elapsed schedule does not advance while the item is held
+    (§ The hold), and a cache deadline does not move.
 
 **How it is built** (`crates/ah-rest-server/src/evaluation_scheduler.rs`).
 These points the decisions above leave to the implementation:
@@ -1440,10 +1461,8 @@ These points the decisions above leave to the implementation:
   evaluated twice at once, and only a decision the Manager made counts toward
   the decision-time percentile of the fire margin.
 - **The hold.** The scheduler holds an item for as long as anything holds it
-  open (`EvaluationHolds`). ☐ Open: nothing reports that the operator has an
-  item open yet. The task-details page tells the server nothing about what it
-  shows, so in production no item is held until a page or terminal reports
-  one.
+  open (`EvaluationHolds`): a viewing heartbeat for its session that has not
+  lapsed ("What holds an item" above), or a hold taken in-process.
 - **What the Manager is shown.** The item's question and the session's last
   five agent messages; the autonomy bias at the time on the elapsed schedule,
   which a hold does not advance; and for a deadline evaluation, the deadline it

@@ -1830,6 +1830,28 @@ and `project_id` query filters.
   fetches again then (and the WebUI when its session list changes) instead of
   polling.
 
+<a id="viewing-heartbeat"></a>
+
+#### Viewing heartbeat
+
+- `PUT /api/v1/sessions/{id}/viewing`
+
+Tells the server that the operator is looking at the session now (operator
+decision, 2026-11-10;
+[Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler)).
+Every surface that shows a session's waiting item sends it while the item is
+visible: the WebUI task page, the TUI, the inbox detail and
+`ah session attach`. While a heartbeat for the session is live, the Manager's
+evaluation scheduler holds the item the session waits on, and the hold lapses
+about 60 seconds after the last heartbeat.
+
+- No request body. `204 No Content`; `404 Not Found` for a session the caller
+  cannot see (the session list's scoping). It is idempotent and records
+  nothing on the session's timeline: it is not an answer and moves no
+  timeline.
+- ☐ Proposed for the operator to confirm: the hold lasts 60 s after the last
+  heartbeat, and a surface sends one every 20 s while the item is visible.
+
 #### Send Prompt to Existing Session
 
 - `POST /api/v1/sessions/{id}/prompt`
