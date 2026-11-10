@@ -40,6 +40,12 @@
 //!   [`ExportPipeline::stats`], and exported as a cumulative monotonic OTLP
 //!   `Sum` whenever it changed.
 //!
+//! - **Status.** A pipeline started with a [`StatusTarget`] has its worker
+//!   write the process's exporter status (queue depth, export and drop
+//!   counters, redactions) to a status file at least every
+//!   [`crate::status::STATUS_INTERVAL`] and once more, `stopped`, at
+//!   shutdown; `ah telemetry status` reads those files ([`crate::status`]).
+//!
 //! Nothing in this module scrubs: the only way into the queue is
 //! `pub(crate)` and is used solely by [`crate::TelemetryEmitter`], which
 //! scrubs first.
@@ -63,6 +69,9 @@ use tokio::sync::{Notify, oneshot};
 
 use crate::metrics::{Instrument, MetricStore, RecordOutcome, point_count};
 use crate::span::{Attribute, SpanRecord, now_unix_nanos};
+use crate::status::{DroppedCount, ProcessStatus, STATUS_INTERVAL, StatusTarget};
+use crate::trace_context::TraceContext;
+use crate::vendor::VendorProfile;
 
 /// Metric name of the drop counter.
 pub const DROPPED_ITEMS_METRIC: &str = "ah.otel.exporter.dropped_items";
@@ -141,6 +150,10 @@ pub struct ExporterSettings {
     pub scheduled_delay: Duration,
     /// Per-request timeout.
     pub export_timeout: Duration,
+    /// The preset's attribute mappings and metric decorations.
+    pub vendor: VendorProfile,
+    /// Where the worker reports this pipeline's status (`None`: nowhere).
+    pub status: Option<StatusTarget>,
 }
 
 impl std::fmt::Debug for ExporterSettings {
@@ -155,6 +168,8 @@ impl std::fmt::Debug for ExporterSettings {
             )
             .field("service_name", &self.service_name)
             .field("max_queue_size", &self.max_queue_size)
+            .field("vendor", &self.vendor)
+            .field("status", &self.status)
             .finish_non_exhaustive()
     }
 }
@@ -176,40 +191,59 @@ pub enum SettingsError {
         /// The variable.
         var: String,
     },
+    /// A referenced secret file could not be read or is empty.
+    #[error("[telemetry.otel] `{key}` names secret file `{path}`, which cannot be used: {reason}")]
+    SecretFile {
+        /// The config key.
+        key: String,
+        /// The file.
+        path: String,
+        /// Why.
+        reason: String,
+    },
+    /// An environment variable a preset reads has an unusable value.
+    #[error("[telemetry.otel] environment variable `{var}` is invalid: {reason}")]
+    InvalidEnv {
+        /// The variable.
+        var: String,
+        /// Why.
+        reason: String,
+    },
 }
 
 impl ExporterSettings {
-    /// Resolve a validated `[telemetry.otel]` table. `env` looks up
-    /// environment variables (the process environment in production).
-    ///
-    /// M1 resolves `headers_env`; the presets' own credential headers are
-    /// resolved by the preset resolvers (milestone M4).
+    /// Resolve a `[telemetry.otel]` table: validate it, then resolve its
+    /// preset's endpoint, protocol and credential headers
+    /// ([`crate::vendor::resolve_preset`]; secret files are read with
+    /// `std::fs`). `env` looks up environment variables (the process
+    /// environment in production). The result reports no status; see
+    /// [`Self::with_status`].
     pub fn from_config(
         config: &OtelConfig,
         env: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, SettingsError> {
         config.validate()?;
-        let endpoint = config.effective_endpoint().ok_or(SettingsError::NoEndpoint)?.to_string();
-        let mut headers = Vec::new();
-        for (header, var) in &config.headers_env {
-            let value =
-                env(var).filter(|v| !v.is_empty()).ok_or_else(|| SettingsError::MissingEnv {
-                    key: format!("headers_env.{header}"),
-                    var: var.clone(),
-                })?;
-            headers.push((header.to_ascii_lowercase(), value));
-        }
+        let resolved =
+            crate::vendor::resolve_preset(config, &env, &|path| std::fs::read_to_string(path))?;
         Ok(Self {
-            protocol: config.effective_protocol(),
-            endpoint,
-            headers,
+            protocol: resolved.protocol,
+            endpoint: resolved.endpoint,
+            headers: resolved.headers,
             service_name: config.effective_service_name().to_string(),
             environment: config.environment.clone(),
             max_queue_size: config.effective_max_queue_size(),
             max_export_batch_size: config.effective_max_export_batch_size(),
             scheduled_delay: Duration::from_millis(config.effective_scheduled_delay_ms()),
             export_timeout: Duration::from_millis(config.effective_export_timeout_ms()),
+            vendor: VendorProfile::from_config(config),
+            status: None,
         })
+    }
+
+    /// Report this pipeline's status to `status` (see [`crate::status`]).
+    pub fn with_status(mut self, status: Option<StatusTarget>) -> Self {
+        self.status = status;
+        self
     }
 
     fn http_url(&self, signal_path: &str) -> String {
@@ -298,6 +332,22 @@ struct Shared {
     batch: usize,
 }
 
+impl Shared {
+    fn stats(&self) -> PipelineStats {
+        PipelineStats {
+            queue_depth: self.queue.lock().map(|q| q.len()).unwrap_or(0),
+            exported_spans: self.counters.exported_spans.load(Ordering::Relaxed),
+            exported_metric_points: self.counters.exported_metric_points.load(Ordering::Relaxed),
+            metric_series: self.metrics.lock().map(|m| m.len()).unwrap_or(0),
+            dropped: self.counters.snapshot(),
+            redactions_applied: self.counters.redactions.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Numbers the pipelines of one process in their status files.
+static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(0);
+
 /// The process-wide OTLP span exporter. Cheap to share (`Arc`); dropping the
 /// last handle stops the worker after one final best-effort export.
 pub struct ExportPipeline {
@@ -328,7 +378,8 @@ pub enum StartError {
 impl ExportPipeline {
     /// Start the pipeline and its worker thread.
     pub fn start(settings: ExporterSettings) -> Result<Arc<Self>, StartError> {
-        let (pipeline, worker) = Self::build(settings)?;
+        let (pipeline, mut worker) = Self::build(settings)?;
+        worker.write_status(false, true);
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         std::thread::Builder::new()
             .name("ah-otel-export".into())
@@ -356,6 +407,36 @@ impl ExportPipeline {
             export_timeout: settings.export_timeout,
             start_unix_nanos: now_unix_nanos(),
             last_metrics: BTreeMap::new(),
+            status: settings.status.clone().map(|target| StatusWriter {
+                template: ProcessStatus {
+                    component: target.component.clone(),
+                    pid: std::process::id(),
+                    instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
+                    preset: preset_name(&settings.vendor),
+                    protocol: match settings.protocol {
+                        OtelProtocol::OtlpHttp => "otlp-http".into(),
+                        OtelProtocol::OtlpGrpc => "otlp-grpc".into(),
+                    },
+                    endpoint: settings.endpoint.clone(),
+                    started_at_unix_ms: crate::status::now_unix_ms(),
+                    updated_at_unix_ms: 0,
+                    // Every export request is bounded by the timeout, and a
+                    // cycle makes at most three before refreshing the file.
+                    stale_after_ms: (STATUS_INTERVAL + settings.export_timeout * 3)
+                        .as_millis()
+                        .saturating_add(10_000) as u64,
+                    stopped: false,
+                    queue_depth: 0,
+                    max_queue_size: settings.max_queue_size,
+                    exported_spans: 0,
+                    exported_metric_points: 0,
+                    dropped_items: 0,
+                    dropped: Vec::new(),
+                    redactions_applied: 0,
+                },
+                target,
+                last_write: None,
+            }),
         };
         Ok((Arc::new(Self { shared, settings }), worker))
     }
@@ -384,19 +465,23 @@ impl ExportPipeline {
 
     /// Fold one (already scrubbed) measurement into its metric series.
     /// Never blocks on I/O; a measurement past the series bound is dropped
-    /// and counted (`metrics` / `queue_full`).
+    /// and counted (`metrics` / `queue_full`). `exemplar` is the trace the
+    /// measurement was taken in; it is attached to the series' point only
+    /// when the preset asks for exemplars ([`VendorProfile::exemplars`]).
     pub(crate) fn record_metric(
         &self,
         instrument: &Instrument,
         value: f64,
         attributes: Vec<Attribute>,
+        exemplar: Option<&TraceContext>,
     ) -> RecordOutcome {
-        let outcome = self.shared.metrics.lock().unwrap_or_else(|p| p.into_inner()).record(
-            instrument,
-            value,
-            attributes,
-            now_unix_nanos(),
-        );
+        let exemplar = exemplar.filter(|_| self.settings.vendor.exemplars());
+        let outcome = self
+            .shared
+            .metrics
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .record_with_exemplar(instrument, value, attributes, now_unix_nanos(), exemplar);
         match outcome {
             RecordOutcome::DroppedSeriesLimit => {
                 self.shared.counters.drop_items(Signal::Metrics, DropReason::QueueFull, 1)
@@ -415,18 +500,7 @@ impl ExportPipeline {
 
     /// Current queue depth, export and drop counters.
     pub fn stats(&self) -> PipelineStats {
-        PipelineStats {
-            queue_depth: self.shared.queue.lock().map(|q| q.len()).unwrap_or(0),
-            exported_spans: self.shared.counters.exported_spans.load(Ordering::Relaxed),
-            exported_metric_points: self
-                .shared
-                .counters
-                .exported_metric_points
-                .load(Ordering::Relaxed),
-            metric_series: self.shared.metrics.lock().map(|m| m.len()).unwrap_or(0),
-            dropped: self.shared.counters.snapshot(),
-            redactions_applied: self.shared.counters.redactions.load(Ordering::Relaxed),
-        }
+        self.shared.stats()
     }
 
     /// Account scrubber redactions for [`Self::stats`].
@@ -457,6 +531,25 @@ impl Drop for ExportPipeline {
         self.shared.shutdown.store(true, Ordering::Release);
         self.shared.wake.notify_one();
     }
+}
+
+fn preset_name(vendor: &VendorProfile) -> String {
+    use ah_config_types::telemetry::OtelPreset;
+    match vendor.preset() {
+        OtelPreset::Langfuse => "langfuse",
+        OtelPreset::Datadog => "datadog",
+        OtelPreset::Grafana => "grafana",
+        OtelPreset::Honeycomb => "honeycomb",
+        OtelPreset::Custom => "custom",
+    }
+    .to_string()
+}
+
+/// Writes one pipeline's status file (worker thread only).
+struct StatusWriter {
+    target: StatusTarget,
+    template: ProcessStatus,
+    last_write: Option<std::time::Instant>,
 }
 
 fn string_kv(key: &str, value: &str) -> KeyValue {
@@ -651,34 +744,83 @@ struct Worker {
     export_timeout: Duration,
     start_unix_nanos: u64,
     last_metrics: BTreeMap<(Signal, DropReason), u64>,
+    status: Option<StatusWriter>,
 }
 
 impl Worker {
+    /// Write the status file. After an export cycle (`after_cycle`) or at
+    /// shutdown (`stopped`) it is always written, so a flush returns only
+    /// once the file shows that cycle's counters; an idle wake-up writes at
+    /// most every quarter [`STATUS_INTERVAL`] (a flood of wake-ups while
+    /// backing off must not turn into a flood of writes). A write error is
+    /// logged and never stops the worker.
+    fn write_status(&mut self, stopped: bool, after_cycle: bool) {
+        let stats = self.shared.stats();
+        let Some(writer) = self.status.as_mut() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if !stopped
+            && !after_cycle
+            && writer
+                .last_write
+                .is_some_and(|last| now.duration_since(last) < STATUS_INTERVAL / 4)
+        {
+            return;
+        }
+        writer.last_write = Some(now);
+        let mut status = writer.template.clone();
+        status.updated_at_unix_ms = crate::status::now_unix_ms();
+        status.stopped = stopped;
+        status.queue_depth = stats.queue_depth;
+        status.exported_spans = stats.exported_spans;
+        status.exported_metric_points = stats.exported_metric_points;
+        status.redactions_applied = stats.redactions_applied;
+        status.dropped_items = stats.dropped.values().sum();
+        status.dropped = stats
+            .dropped
+            .iter()
+            .map(|((signal, reason), count)| DroppedCount {
+                signal: signal.as_str().into(),
+                reason: reason.as_str().into(),
+                count: *count,
+            })
+            .collect();
+        if let Err(error) = crate::status::write_status(&writer.target.dir, &status) {
+            tracing::debug!(%error, dir = %writer.target.dir.display(), "cannot write the OTLP exporter status file");
+        }
+    }
+
     async fn run(mut self) {
         // While backing off after a failure, no export is attempted before
         // `retry_at` unless a flush or shutdown forces one; the queue keeps
-        // absorbing (and dropping oldest) in the meantime.
+        // absorbing (and dropping oldest) in the meantime. The worker wakes
+        // at least every `STATUS_INTERVAL` to refresh its status file.
         let mut backoff: Option<Duration> = None;
         let mut retry_at = tokio::time::Instant::now();
+        let mut next_export = tokio::time::Instant::now() + self.scheduled_delay;
         loop {
             let now = tokio::time::Instant::now();
-            let wait = if retry_at > now {
-                retry_at - now
-            } else {
-                self.scheduled_delay
-            };
-            let _ = tokio::time::timeout(wait, self.shared.wake.notified()).await;
+            let due = next_export.max(retry_at);
+            let wait = due.saturating_duration_since(now).min(STATUS_INTERVAL);
+            let notified = tokio::time::timeout(wait, self.shared.wake.notified()).await.is_ok();
             let shutdown = self.shared.shutdown.load(Ordering::Acquire);
             let flushes: Vec<Control> =
                 std::mem::take(&mut *self.shared.control.lock().unwrap_or_else(|p| p.into_inner()));
             let forced = shutdown || !flushes.is_empty();
-            if !forced && tokio::time::Instant::now() < retry_at {
+            let now = tokio::time::Instant::now();
+            // A wake-up without a flush or shutdown means a full batch is
+            // waiting: export it now rather than at the scheduled time.
+            let due = now >= next_export || notified;
+            if !forced && (now < retry_at || !due) {
+                self.write_status(false, false);
                 continue;
             }
             let spans_ok = self.export_queued().await;
             let metrics_ok = self.export_instruments().await;
             self.export_drop_metric().await;
             let ok = spans_ok && metrics_ok;
+            next_export = tokio::time::Instant::now() + self.scheduled_delay;
             if ok {
                 backoff = None;
             } else {
@@ -688,6 +830,7 @@ impl Worker {
                 backoff = Some(next);
                 retry_at = tokio::time::Instant::now() + next;
             }
+            self.write_status(shutdown, true);
             for Control::Flush(ack) in flushes {
                 let _ = ack.send(());
             }
@@ -879,7 +1022,33 @@ mod tests {
             max_export_batch_size: capacity,
             scheduled_delay: Duration::from_millis(50),
             export_timeout: Duration::from_millis(300),
+            vendor: VendorProfile::Generic,
+            status: None,
         }
+    }
+
+    /// The test receiver (`test_support::OtlpHttpReceiver`) accepts any
+    /// path ending in the signal path (Langfuse's base path), so the exact
+    /// URL the exporter posts to is pinned here.
+    #[test]
+    fn http_url_appends_the_signal_path_once() {
+        let url = |endpoint: &str| settings(endpoint.into(), 1).http_url("/v1/traces");
+        assert_eq!(
+            url("http://127.0.0.1:4318"),
+            "http://127.0.0.1:4318/v1/traces"
+        );
+        assert_eq!(
+            url("http://127.0.0.1:4318/"),
+            "http://127.0.0.1:4318/v1/traces"
+        );
+        assert_eq!(
+            url("https://cloud.langfuse.com/api/public/otel"),
+            "https://cloud.langfuse.com/api/public/otel/v1/traces"
+        );
+        assert_eq!(
+            url("http://collector:4318/v1/traces"),
+            "http://collector:4318/v1/traces"
+        );
     }
 
     #[tokio::test]

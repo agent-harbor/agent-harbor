@@ -8,7 +8,7 @@
 //! Layer: the real `SwitchableSession` the live recorder builds
 //! (`SwitchableSession::for_live_recording`) and the one the post-record
 //! viewer builds (`SwitchableSession::new`), fed the way their loops feed
-//! them (PTY bytes, a `TurnComplete` session event, the halts and snapshot
+//! them (PTY bytes, a usage record, the halts and snapshot
 //! figures, the session's agent and snapshot mode) and rendered through the
 //! real renderer into a `TestBackend`. Nothing is mocked; the only stand-in
 //! is the terminal, a `TestBackend` instead of a TTY.
@@ -83,7 +83,7 @@ const HALTS_COMPACT: &str = "\u{26E8} 3";
 const CHANGES: &str = "\u{25F3} 5 changes recorded \u{00B7} 412 MB";
 const CHANGES_COMPACT: &str = "\u{25F3} 5 \u{00B7} 412 MB";
 const CHANGES_NO_DISK: &str = "\u{25F3} 5";
-const CONTEXT: &str = "Context: 30%";
+const CONTEXT: &str = "30% ctx";
 const CAPTION: &str = "Ctrl+^ to execute AH commands";
 const CAPTION_SHORT: &str = "Ctrl+^ AH commands";
 const CAPTION_KEY: &str = "Ctrl+^";
@@ -209,13 +209,9 @@ fn feed_busy_session(
     for i in 0..200 {
         session.feed_pty_bytes(format!("output line {i}\r\n").as_bytes());
     }
-    // 60K of a 200K window: 30%.
-    session.feed_session_event(&ah_core::SessionEvent::TurnComplete {
-        stop_reason: "end_turn".to_string(),
-        input_tokens: 50_000,
-        output_tokens: 10_000,
-        ts: chrono::Utc::now(),
-    });
+    // A main request of 60K tokens on a 200K-window model: 30%
+    // (LRC-AREQ3). The record attaches the usage source (SVSB-AREQ3).
+    session.feed_contract_session_event(main_request("req_main-1", 60_000));
     session.native_mut().set_halts_prevented(3);
     session.native_mut().set_snapshot_footprint(SessionSnapshotFootprint {
         snapshot_count: 5,
@@ -230,6 +226,24 @@ fn feed_busy_session(
         total_reclaimable_bytes: 0,
         reclaimable_reportable: false,
     });
+}
+
+/// A main request's usage record (LRC-AREQ1) of `tokens` uncached input
+/// tokens on a 200K-window model: the live feed `N% ctx` is built from.
+fn main_request(id: &str, tokens: u64) -> ah_rest_api_contract::SessionEvent {
+    ah_rest_api_contract::SessionEvent::LlmUsage(ah_rest_api_contract::SessionLlmUsageEvent {
+        request_id: id.as_bytes().to_vec(),
+        role: b"main".to_vec(),
+        model: b"claude-sonnet-4-5".to_vec(),
+        usage: Some(std::sync::Arc::new(ah_rest_api_contract::TokenUsage {
+            input_tokens: Some(tokens),
+            output_tokens: Some(0),
+            ..ah_rest_api_contract::TokenUsage::default()
+        })),
+        source: b"local-proxy".to_vec(),
+        completed_at_ms: 1,
+        ..Default::default()
+    })
 }
 
 /// The status row (the screen's last row) at `width`, one string of every
@@ -276,7 +290,7 @@ const AGENTS: [(AgentSoftware, usize); 2] = [(AgentSoftware::Claude, 2), (AgentS
 /// {context} {leader}`, for Claude Code (gutter 2) and Codex (gutter 1), with
 /// snapshots on and off, at 80, 120 and 202 columns: exact rows.
 ///
-/// With snapshots the full row needs 100 columns for Claude Code and 98 for
+/// With snapshots the full row needs 95 columns for Claude Code and 93 for
 /// Codex, so 120 and 202 show it whole; 80 shortens the caption (step 1) and,
 /// that not being enough, takes the halts and changes' compact forms (step 3).
 /// Without snapshots there is no changes segment (SVSB-AREQ1) and even 80
@@ -362,72 +376,72 @@ fn native_live_row_gutters_match_the_agent_at_202_columns() {
 /// range calls for, in the order the spec gives up segments — the caption's
 /// short form, the halts and changes' compact forms, the changes without its
 /// disk size, the caption's key-only form, then the changes, the halts and
-/// `Context: N%` dropping, and nothing on a row too narrow for the caption.
+/// `N% ctx` dropping, and nothing on a row too narrow for the caption.
 #[test]
 fn native_live_row_narrows_in_the_specified_order() {
     let mut log = TestLog::new("native_live_row_narrows_in_the_specified_order");
     let with_snapshots: Vec<(u16, u16, String)> = vec![
         (
-            100,
+            95,
             202,
             words(&format!("{} {CONTEXT} {CAPTION}", sep(HALTS, CHANGES))),
         ),
         (
-            89,
-            99,
+            84,
+            94,
             words(&format!(
                 "{} {CONTEXT} {CAPTION_SHORT}",
                 sep(HALTS, CHANGES)
             )),
         ),
         (
-            56,
-            88,
+            51,
+            83,
             words(&format!(
                 "{} {CONTEXT} {CAPTION_SHORT}",
                 sep(HALTS_COMPACT, CHANGES_COMPACT)
             )),
         ),
         (
-            47,
-            55,
+            42,
+            50,
             words(&format!(
                 "{} {CONTEXT} {CAPTION_SHORT}",
                 sep(HALTS_COMPACT, CHANGES_NO_DISK)
             )),
         ),
         (
-            35,
-            46,
+            30,
+            41,
             words(&format!(
                 "{} {CONTEXT} {CAPTION_KEY}",
                 sep(HALTS_COMPACT, CHANGES_NO_DISK)
             )),
         ),
         (
+            24,
             29,
-            34,
             words(&format!("{HALTS_COMPACT} {CONTEXT} {CAPTION_KEY}")),
         ),
-        (24, 28, words(&format!("{CONTEXT} {CAPTION_KEY}"))),
-        (10, 23, CAPTION_KEY.to_string()),
+        (19, 23, words(&format!("{CONTEXT} {CAPTION_KEY}"))),
+        (10, 18, CAPTION_KEY.to_string()),
         (1, 9, String::new()),
     ];
     let without_snapshots: Vec<(u16, u16, String)> = vec![
-        (68, 202, words(&format!("{HALTS} {CONTEXT} {CAPTION}"))),
-        (57, 67, words(&format!("{HALTS} {CONTEXT} {CAPTION_SHORT}"))),
+        (63, 202, words(&format!("{HALTS} {CONTEXT} {CAPTION}"))),
+        (52, 62, words(&format!("{HALTS} {CONTEXT} {CAPTION_SHORT}"))),
         (
-            41,
-            56,
+            36,
+            51,
             words(&format!("{HALTS_COMPACT} {CONTEXT} {CAPTION_SHORT}")),
         ),
         (
-            29,
-            40,
+            24,
+            35,
             words(&format!("{HALTS_COMPACT} {CONTEXT} {CAPTION_KEY}")),
         ),
-        (24, 28, words(&format!("{CONTEXT} {CAPTION_KEY}"))),
-        (10, 23, CAPTION_KEY.to_string()),
+        (19, 23, words(&format!("{CONTEXT} {CAPTION_KEY}"))),
+        (10, 18, CAPTION_KEY.to_string()),
         (1, 9, String::new()),
     ];
     for (snapshots, ranges) in [
@@ -467,7 +481,7 @@ fn native_live_row_narrows_in_the_specified_order() {
 // ---------------------------------------------------------------------------
 
 /// The post-record viewer keeps its switch affordance (SVSB-AREQ4), docked
-/// after `Context: N%` by two spaces, in the gutter of the session's agent
+/// after `N% ctx` by two spaces, in the gutter of the session's agent
 /// (§ Gutters); its changes segment follows the snapshot mode too.
 #[test]
 fn post_record_viewer_row_keeps_the_switch_affordance() {

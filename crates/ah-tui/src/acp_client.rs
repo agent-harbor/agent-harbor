@@ -506,6 +506,8 @@ fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
         CoreSessionEvent::PriorityChanged { from, to, by, .. } => {
             Some(format!("[priority] {from} -> {to} (by {by})"))
         }
+        // A usage record is ledger data, not output.
+        CoreSessionEvent::LlmUsage { .. } => None,
     }
 }
 
@@ -1215,7 +1217,9 @@ pub(crate) fn task_event_to_activity_row(
         | CoreSessionEvent::TurnComplete { .. }
         | CoreSessionEvent::LlmRequest { .. }
         | CoreSessionEvent::SessionAccount { .. }
-        | CoreSessionEvent::PriorityChanged { .. } => None,
+        | CoreSessionEvent::PriorityChanged { .. }
+        // A usage record feeds the usage ledger, not the timeline.
+        | CoreSessionEvent::LlmUsage { .. } => None,
     }
 }
 
@@ -1464,6 +1468,9 @@ fn task_event_to_session_event(session_id: &str, event: &CoreSessionEvent) -> Op
         CoreSessionEvent::PriorityChanged { from, to, by, ts } => Some(
             SessionEvent::priority_changed(*from, *to, by, ts.timestamp_millis() as u64),
         ),
+        CoreSessionEvent::LlmUsage { record, .. } => Some(SessionEvent::LlmUsage(
+            ah_rest_api_contract::SessionLlmUsageEvent::from(&**record),
+        )),
     }
 }
 

@@ -1300,6 +1300,72 @@ yet produced one, it performs the **same heavy web research** at that point to m
 decision. The small per-request state records whether a recommendation already exists so the
 Manager doesn't redo the work.
 
+### The evaluation scheduler
+
+**Operator decision (2026-11-10).** The evaluation scheduler lives in Rust, in
+the REST server and the daemon (both run `ah-rest-server`). It keeps one timer
+per waiting item, and at the fire time that the item's timing mode computes it
+calls `DecisionFramework::decide` and carries out the decision. It does this for
+every session the server sees: sessions it launched, and the direct sessions that
+daemons register with it.
+
+Before this decision, the timing mode
+([Inbox-Prioritization.md → Deadline-anchored timing](Inbox-Prioritization.md#deadline-anchored-timing))
+was resolved and carried to the executor, but nothing fired it. The TypeScript
+loop driver's `ManagerHeartbeatRunner` runs when a phase ends, not at a time it
+was given, and so it does not schedule evaluations.
+
+- **The schedule.** The fire time is
+  `ah_manager_agent::decision::timing::evaluation_at`. Its inputs are the item's
+  entry time, the item's
+  [answering timeline](Agent-Question-Automation.md#the-answering-timeline)
+  (`time-to-answer`, or an explicit autonomy curve), the server's cache-warmth
+  estimate and stake for the session, and the recorded decision times
+  (`DecisionTimes`).
+- **Re-planning and cancelling.** A timer is re-planned when the session's
+  warmth estimate changes. It is cancelled when the operator answers, which ends
+  the timeline. It is held while the operator has the item open, as the
+  answering timeline says.
+- **At the fire time** the scheduler runs the decision under the item's
+  `--auto-answer` boundary and delivers it through `Session::deliver`
+  (§ How a decision is delivered). A deadline evaluation obeys the rule of
+  `deadline_step`: a category that is not permitted may only `continue`, and a
+  session held on its question receives nothing.
+
+- **An evaluation that defers** (operator decision, 2026-11-10). An evaluation
+  that delivers nothing re-plans the item at the next scheduled point on its
+  elapsed schedule: the next point at which the autonomy curve or the warmth
+  estimate changes. The curve changes where its defer window ends and where its
+  ramp ends; past its plateau it never changes again, so only a new warmth
+  estimate plans the item again. A deadline the item was already evaluated at
+  is not evaluated a second time. Without this rule nothing would evaluate the
+  item again.
+
+- **When warmth is judged** (operator decision, 2026-11-10). Warmth is judged
+  when the evaluation is planned or re-planned, not when it fires. An evaluation
+  fires at its planned time even if the estimate now reads `expiring`. For
+  lifetimes of ten minutes or less the fire time falls inside the estimate's
+  reach margin, where the state reads `expiring`, so a check made at fire time
+  would drop the deadline the evaluation was scheduled on.
+- **The bias the elapsed schedule waits for** (operator decision, 2026-11-10).
+  The scheduler waits for a named threshold, the **acting bias**: the autonomy
+  bias at which the Manager acts. When an autonomy curve governs an item, its
+  elapsed evaluation fires at the first moment the curve reaches the acting
+  bias (`AutonomyCurve::time_to_reach`), measured from the item's entry into
+  the inbox. A curve that never reaches it plans no elapsed evaluation; the
+  item is then evaluated only at a cache deadline, under `cache-deadline` or
+  `earliest`. `time-to-answer` is not built
+  ([answering timeline](Agent-Question-Automation.md#the-answering-timeline),
+  still proposed), so until it is every item is governed by the autonomy curve:
+  the default curve of [Autonomy bias](#autonomy-bias) (`initial` 0.1 for the
+  first hour, then a two-hour ramp to a `plateau` of 0.9), as no configuration
+  sets another yet.
+  - ☐ Proposed for the operator to confirm: the acting bias is configured as
+    `manager.acting-bias`, a number in `0.0..=1.0`, default **`0.5`**. On the
+    default curve that is 2 hours after the item entered the inbox, the middle
+    of the ramp between deferring and deciding. An evaluation that defers there
+    is planned again at 3 hours, where the ramp ends.
+
 ### How a decision is delivered
 
 When the Manager acts on a session, it delivers through the [`Session`](Session-Lifecycle.md)

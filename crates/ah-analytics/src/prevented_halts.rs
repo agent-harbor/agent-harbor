@@ -263,6 +263,19 @@ mod otel_export {
             event: &SessionEvent,
             emitter: Option<&ah_otel::TelemetryEmitter>,
         ) -> Option<&'static str> {
+            self.observe_in(ctx, event, emitter, None)
+        }
+
+        /// [`Self::observe`] for an event recorded inside the trace
+        /// `exemplar` (the session's current turn): presets that ask for
+        /// exemplars attach it to the counter's point.
+        pub fn observe_in(
+            &self,
+            ctx: &SessionContext,
+            event: &SessionEvent,
+            emitter: Option<&ah_otel::TelemetryEmitter>,
+            exemplar: Option<&ah_otel::TraceContext>,
+        ) -> Option<&'static str> {
             let kind = self.derivation.first_sighting(ctx, event)?;
             let source = recovery_source(kind);
             self.recoveries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -271,7 +284,7 @@ mod otel_export {
                 if let Some(role) = &ctx.role {
                     attributes.push(ah_otel::Attribute::new("ah.role", role.as_str()));
                 }
-                emitter.record_metric(&PREVENTED_HALTS_COUNT, 1.0, attributes);
+                emitter.record_metric_in(&PREVENTED_HALTS_COUNT, 1.0, attributes, exemplar);
             }
             Some(source)
         }

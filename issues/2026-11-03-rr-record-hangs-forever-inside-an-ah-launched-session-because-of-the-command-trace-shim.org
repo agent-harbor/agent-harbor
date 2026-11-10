@@ -156,3 +156,29 @@
   =CommandTraceClient<IO>::connect= in =libah_command_trace_shim.so=, which is
   the loop described above. The same command with
   =env -u LD_PRELOAD -u AH_CMDTRACE_SOCKET= finished in under a minute.
+
+* 2026-11-09: under the 0.6.17 shim, rr replay fails, and a recording made under the shim does not replay without it
+
+  Observed on nixos-ci-bare-002 (Intel i9-13900K) from a session whose
+  =LD_PRELOAD= carries =/nix/store/cf2j2y9cddn4z95vhmz24h091is79qn3-agent-harbor-cli-0.6.17/lib/libah_command_trace_shim.so=,
+  while re-grading CodeTracer's mutation harnesses (codetracer =agents= at =1471ea29b=
+  plus test-only changes). With both nixpkgs' rr 5.9.0 and the
+  codetracer-rr fork, recording a short program succeeds (no hang, unlike
+  the 0.6.16 record above), but replay dies:
+
+  #+begin_example
+  [FATAL src/ReplayTask.cc:164:write_data_with_holes() errno: EIO]
+   (task … at time 30)
+   -> Assertion `ok || buf.size_validation == MemWriteSizeValidation::CONSERVATIVE' failed to hold. Should have written 73 bytes to …, but only wrote -1
+  #+end_example
+
+  so CodeTracer's replay worker reports
+  =Failed to determine RR port from output= and every rr-backed suite
+  (e.g. =src/frontend/tui/tests/test_plat60_native_low_level_code.nim=)
+  fails. =env -u LD_PRELOAD= does not help: the shim re-injects itself on
+  exec. Run instead in a transient =systemd-run --user --pipe --wait=
+  service (no shim in =/proc/self/maps=), the same suite passes 4/4 with
+  either rr — but only after deleting the =native_sudoku_c= recording that
+  had been made earlier under the shim: replaying that recording without
+  the shim fails at the same point. So a recording taken inside an agent
+  session is not portable to an ordinary replay.

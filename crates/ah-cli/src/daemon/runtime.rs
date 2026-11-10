@@ -919,6 +919,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // before slow startup steps finish. On Unix we catch SIGTERM/SIGINT;
     // on Windows we catch the console control events (see `ShutdownSignals`).
     let mut shutdown_signals = ShutdownSignals::install()?;
+    // OpenTelemetry M4: the daemon's own exporter, from its effective
+    // `[telemetry.otel]` table (exported into this process's environment by
+    // `ah`'s startup, so the sessions it launches inherit the same table);
+    // flushed at the end of the shutdown sequence below.
+    let daemon_telemetry = crate::telemetry::DaemonTelemetry::install();
     // Before any descriptor is opened: the daemon holds one per SQLite
     // connection and per socket, and a macOS login starts it with a soft limit
     // of 256 (`daemon::nofile`). A failed raise is logged, not fatal: the
@@ -3619,6 +3624,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     if let Some(uploader) = shutdown_uploader.take() {
         uploader.flush_all_for_shutdown(Duration::from_secs(5)).await;
     }
+
+    watchdog.phase("otel-flush");
+    daemon_telemetry.shutdown().await;
 
     watchdog.phase("rest-stop");
     if !rest_join_completed {

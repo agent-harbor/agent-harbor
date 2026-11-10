@@ -4,7 +4,7 @@
 > [NI-AREQ1 and NI-AREQ2](WebUI-PRD.md#needs-input-authoritative-requirements)
 > and the safe checkpoint of
 > [LU-AREQ8](Live-Upgrades.md#lu-areq8-a-safe-checkpoint-is-the-end-of-a-turn).
-> Open decisions: [NI-OD1 to NI-OD4](#open-decisions). Plan:
+> Open decisions: [NI-OD1 to NI-OD6](#open-decisions). Plan:
 > [`milestones/2026-11-05-Needs-Input-Classifier.milestones.org`](../milestones/2026-11-05-Needs-Input-Classifier.milestones.org).
 
 ## Overview
@@ -31,15 +31,16 @@ REST server (the hub) and the inbox, and the scenario files that prove it.
 
 ## States
 
-A session is in exactly one state at a time. The first row that holds wins.
+A session is in exactly one state at a time. The first row that holds wins:
+an open question (a) ranks above `ended`, a turn end (b) below it.
 
-| State                   | Holds when                                                                                                                                                     | Needs input |
-| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
-| `ended`                 | the agent process has exited (a final session status is applied by the REST server, which keeps the status beside the state)                                   | no          |
-| `waiting_on_operator`   | (a) a question, permission prompt, menu or login request is open, **whatever else runs**; or (b) the turn has ended and the record holds no self-resuming work | **yes**     |
-| `waiting_on_background` | the turn has ended and self-resuming work runs: sub-agents, tool executions, background commands, watchers, pending schedules                                  | no          |
-| `working`               | a turn is running                                                                                                                                              | no          |
-| `idle`                  | the agent sits at its prompt and no turn has run since it started: a session launched without a task, or not yet given one                                     | no          |
+| State                   | Holds when                                                                                                                                                                                                                                                                      | Needs input |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
+| `waiting_on_operator`   | (a) a question, permission prompt, menu or login request is open, **whatever else runs**, and also after the agent process has exited ([§ A question outlives its agent](#a-question-outlives-its-agent)); or (b) the turn has ended and the record holds no self-resuming work | **yes**     |
+| `ended`                 | the agent process has exited (a final session status is applied by the REST server, which keeps the status beside the state)                                                                                                                                                    | no          |
+| `waiting_on_background` | the turn has ended and self-resuming work runs: sub-agents, tool executions, background commands, watchers, pending schedules                                                                                                                                                   | no          |
+| `working`               | a turn is running                                                                                                                                                                                                                                                               | no          |
+| `idle`                  | the agent sits at its prompt and no turn has run since it started: a session launched without a task, or not yet given one                                                                                                                                                      | no          |
 
 **Self-resuming work** is work whose completion, event or deadline starts a
 new turn of the agent by itself. It is read from the activity record:
@@ -70,6 +71,58 @@ lasts, so `needs_input` errs toward showing it: for an agent that reports no
 sub-agents (Codex today), "needs input" stays what its turn-end signal says.
 The state still carries which classes were unobservable, so a surface can
 say "may still be working".
+
+### A question outlives its agent
+
+> **Operator decision, 2026-11-10.** A session that stopped on an open
+> question shows as waiting. Before it, this table ranked `ended` first, so
+> the session view read such a session as `ended` (`awaiting_input: false`)
+> while the inbox kept its question as an item
+> ([Inbox-Prioritization.md § How the server serves it](Inbox-Prioritization.md#how-the-server-serves-it),
+> [Agent-Question-Automation.md § Human Fallback](Agent-Question-Automation.md#human-fallback-inline-card--inbox-on-stop)).
+
+A wait of kind (a), an open question, permission prompt, menu, dialog or
+login request, holds until it is **answered** or **dismissed**, whether or not the agent
+process still runs. The session reads `waiting_on_operator`
+(`awaiting_input: true`, `state_source: native-question`, unless the
+recorder's own `waiting_on_operator` names another source) through:
+
+- the agent's exit: the recorder publishes `waiting_on_operator`, not
+  `ended`, when a question is open as the agent exits, and a published
+  `ended` (a recorder that predates this decision) does not end the wait;
+- the final statuses that only say the process ended: `stopped`,
+  `completed`, `failed` and `finished`. None of them answers the question,
+  and answering a stopped session restores it
+  ([Agent-Question-Automation.md § Human Fallback](Agent-Question-Automation.md#human-fallback-inline-card--inbox-on-stop)).
+
+It is **answered** by a resume (`SessionResumed`, the delivery of an
+answer), or by a published state other than `waiting_on_operator` and
+`ended` (the restored agent working, idle or waiting on background work),
+and, for a session whose recorder publishes no state, by user input or a
+tool call (§ Where the state is computed and how it travels). It is
+**dismissed** by a status that ends the session for good: `cancelled`, or
+`reclaimed` (the session's resources are released, so no answer can be
+delivered). No other dismissal exists yet; an explicit one from the inbox
+would be a new release event of the same fold.
+
+A wait of kind (b), a turn end, does not outlive the agent in the session
+view: the agent's exit, a published `ended` or any final status ends it,
+as the table says. The inbox keeps it through `stopped`, as it did before
+this decision; whether the two should agree there is open
+([NI-OD5](#ni-od5-a-turn-end-whose-session-is-stopped)).
+
+On a single-user server (a workstation's daemon or a hub), the session view
+(the REST session list and detail, `ah session list` / `show`) and the inbox
+read this rule from one fold over the session's timeline
+(`crates/ah-rest-server/src/inbox.rs`, `WaitFold`), so a session stopped on a
+question is waiting in all of them or in none. Two exceptions remain: the
+session list replays only a recording's session-info events, so for a
+recorder that publishes no state, user input after a question releases it in
+the detail and the inbox but not in the list; and a multi-tenant server's
+session list carries none of these fields (§ Where the state is computed and
+how it travels). A question on a session that will not be resumed stays an inbox
+item until it is cancelled
+([NI-OD6](#ni-od6-dismissing-a-question-whose-session-will-not-be-resumed)).
 
 ### Why "idle" is separate
 
@@ -302,15 +355,18 @@ gains a sub-agent report moves that agent onto the full rule.
 waiting_on_operator`); a consumer keys on `state` and falls back to
   `awaiting_input` where it is absent.
 
-  The inbox fold (`crates/ah-rest-server/src/inbox.rs`) and the session
-  view's `awaiting_input` release a park the same way, except on a final
-  status. Once a session has published a `session.activity.state`, its park
-  is released only by `SessionResumed`, a published state other than
+  On a single-user server, the inbox and the session view's
+  `awaiting_input` and `state` read one fold (`crates/ah-rest-server/src/inbox.rs`,
+  `WaitFold`). Once a session has published a `session.activity.state`, its
+  park is released only by `SessionResumed`, a published state other than
   `waiting_on_operator`, or a final status; a `tool_use` or `user_input`
-  event releases nothing. The session view releases on every final status,
-  since an exited agent reads `ended` (§ States); the inbox keeps a park
-  through `stopped`, as [Inbox-Prioritization.md](Inbox-Prioritization.md)
-  requires. Reconciling the two for a session stopped on a question is open. The
+  event releases nothing. An open question's park is the exception of
+  [§ A question outlives its agent](#a-question-outlives-its-agent): a
+  published `ended` and the final statuses `stopped`, `completed`, `failed`
+  and `finished` do not release it, and only `cancelled` and `reclaimed`
+  of the final statuses do (operator decision, 2026-11-10). The inbox keeps a
+  turn end's park through `stopped`, which the session view reads as ended
+  ([NI-OD5](#ni-od5-a-turn-end-whose-session-is-stopped)). The
   session watcher forwards the sub-agents' transcripts as well as the main
   one, so a running sub-agent's tool calls arrive as `tool_use` while the
   main agent's question is open, and a question needs input whatever else
@@ -319,6 +375,11 @@ waiting_on_operator`); a consumer keys on `state` and falls back to
   A session whose recorder publishes no state (a recorder that predates
   this change, or an agent without the feed) keeps the earlier rule: any
   tool call or user input after the park releases it.
+
+  A hub's session list and detail project these fields from the recording
+  each direct session's origin uploads, through the same fold. (The session
+  list of a multi-tenant server replays no recordings and carries none of
+  them.)
 
 - **Hub registration.** A session registered with the hub carries its last
   `state` (coordinated with the hub-session-identity work), so a
@@ -487,3 +548,25 @@ The operator's request names sub-agents but not questions. NI-AREQ1's last
 clause is this design's reading, to be confirmed: a question, permission or
 login prompt needs input at once, even while sub-agents run, because
 nothing but the operator answers it.
+
+### NI-OD5: A turn end whose session is `stopped`
+
+The operator decision of 2026-11-10 covers questions
+([§ A question outlives its agent](#a-question-outlives-its-agent)). For a
+turn end whose session is `stopped` without its recorder publishing `ended`
+(a stop written by the store, a dormant session, a host that died), the
+session view reads `ended` (§ States) while the inbox keeps the item, as
+Inbox-Prioritization.md's items table and cache-warmth boost assume for
+stopped sessions. **Proposed:** keep both as they are until the operator
+decides which one the other follows. Either choice changes a channel beyond
+that decision.
+
+### NI-OD6: Dismissing a question whose session will not be resumed
+
+A question outlives `completed`, `failed` and `finished`, and only
+`cancelled` or `reclaimed` dismiss it. No dismissal action exists yet, and
+a session already in a final status cannot always be cancelled, so the
+question of a session nobody will resume stays an inbox item, including
+those of sessions that ended before the decision. **Proposed:** an explicit
+dismissal from the inbox (a new release event of the same fold), or a bound
+on the age of such an item; for the operator to choose.

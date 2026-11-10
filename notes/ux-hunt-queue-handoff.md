@@ -1,4 +1,4 @@
-# UX-hunt queue: hand-off (2026-11-08, updated 2026-11-09)
+# UX-hunt queue: hand-off (2026-11-08, updated 2026-11-10 twice)
 
 State of the UX-hunt queue when its session stopped at its context limit,
 for the session that picks it up. Each item is an open issue under
@@ -78,6 +78,45 @@ when that build ends. Arm a Monitor on the repo's HEAD (it fires on the
 reviewer's commit) and, when it expires, read the reviewer's logs and
 resume it with the result.
 
+Third and fourth sessions (ux-hunt4, ux-hunt5, 2026-11-09/10):
+
+| Item                                                                                           | Commits                                                           |
+| ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| 1: one-row screen / wide-line panic                                                            | fork fb1bf65; def985f24, 0d30bdcea, fc9cabe97 (close)             |
+| 2: DCH-moved VS16 cell closed as matching tmux's client (manager decision)                     | 50d2c07c3 (record), ab8c0ce23 (close)                             |
+| 3: emoji cells written apart stay apart on replay                                              | fork 2f692e5; 134b09402, 7f3a85172 (new issue), 238b0b5ef (close) |
+| 4: plugin frames draw a wide cell whole; spec rule first, shared `cell_symbol` with the viewer | a8374c055 (spec), 644effcff, 7d0adf8d7 (close)                    |
+
+Item 3's fork change: the formatter never prints a joinable cell right
+after the cell it would join (erase, print, reprint). A pair ending in the
+last column defers its other cells until after all rows, and a pending
+cursor there is reached by line feeds from a row above. Saving and restoring the cursor is only
+the fallback, because tmux 3.6a restores a saved cursor into the last
+column (found by the reviewer replaying output into tmux).
+
+Fifth session (ux-hunt6, 2026-11-10):
+
+| Item                                                                                           | Commits on `agents`                                    |
+| ---------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| 5: snapshots cut a frame line wider than the terminal now; one `snapshot_formatted`; SGR reset | 0607bcca3, 7ad7b218d (close)                           |
+| 6: the cargo registry contract tells the shim's variables from inherited ones                  | 362c15aee, d5721d999 (close)                           |
+| 7: a cluster completed in the last column of a wrapped row is replayed                         | fork 93f3159; 697a4ef01 (bump), d268a38db (close)      |
+| 8: a row formatted on its own moves back with CHA, so snapshot lines keep their rows           | fork bdca3e6; 697a4ef01 (same bump), 78468c692 (close) |
+
+Item 8 was found by item 5's reviewer. 697a4ef01 moves Cargo.lock, the
+vt100 gitDeps rev and hash in `nix/packages.nix` and the copy in
+`tests/cargo_registry_contract.py` together; `nix build .#ah` passed.
+`nix flake prefetch --json "git+https://github.com/blocksense-network/vt100-rust?rev=<rev>"`
+gives the gitDeps hash directly (it reproduced 2f692e5's hash exactly).
+
+Known, not filed (recorded in the close messages): `Screen::rows_diff`
+positions a row whose wrap state changes with an absolute move (upstream's
+end-of-row redraw); nothing in agent-harbor calls it. A held last-column
+cell moved mid-row by DCH cannot be rebuilt (the closed DCH-moved VS16
+case). With no row above to reach a cursor waiting on a held cell's row,
+the replay saves and restores the cursor, and tmux
+restores it into the last column.
+
 ## Open issues from this queue
 
 - `issues/2026-11-06-the-live-viewer-shows-scattered-letters-and-shifted-wrapped-lines-after-claude-repaints-a-long-scrollback-pane.org`
@@ -86,12 +125,6 @@ resume it with the result.
   symptom, but it is not confirmed as the cause of the fleet incident.
   Recording 003 is another user's content; keep its bytes out of the repo.
 - `issues/2026-11-09-snapshot-indicator-tests-for-codex-tui-cursor-tui-and-goose-record-no-snapshots-on-unchanged-code.org`.
-- `issues/2026-11-09-a-replayed-screen-joins-emoji-cells-the-program-wrote-apart.org`
-  (a limit of the fork's cluster join, 449605d).
-- `issues/2026-11-09-the-session-viewer-widens-a-vs16-character-that-dch-moved-out-of-the-last-column.org`.
-- `issues/2026-11-09-the-session-viewers-line-parser-panics-on-a-row-wider-than-1000-columns.org`.
-- `issues/2026-11-09-the-plugin-compositor-draws-only-the-first-character-of-a-cell.org`
-  (no spec governs plugin frames yet).
 - `issues/2026-11-08-llm-api-proxy-commands-other-than-the-terminal-sharing-launch-log-to-their-own-stdout.org`.
   The ANSI codes in file logs stay as they are, by decision.
 - `issues/2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent.org`.
@@ -145,3 +178,31 @@ git commit ...`). Outside the dev shell the clippy hook fails with
 - Pushes race with other agents on `agents`. On a rejection, rebase (no
   conflicts so far) and amend the close commit's "fixed by" hash.
 - Next in the queue: the open issues above, in the order listed.
+
+### For the session after ux-hunt6 (2026-11-10)
+
+- Next: the open issues above, from the g37 issue down. The snapshot,
+  cargo-contract and last-column items are landed (table above).
+- The vt100 fork's own tests run through agent-harbor's wrapper from the
+  agent-harbor checkout:
+  `nix develop -c env CARGO_TARGET_DIR=<own> scripts/run-test-suite.sh cargo nextest run --manifest-path <fork clone>/Cargo.toml`
+  (`cargo test` is disabled in the dev shell, and the dev shell refuses to
+  start outside the checkout).
+- The pre-commit `cargo fmt` hook rewrites unformatted test code and
+  refuses the commit; a script that commits several times in a row must
+  stop at the first refusal.
+- To compare against a second checkout of the vt100 fork, give it its own
+  `CARGO_TARGET_DIR`. The shared one hands it the other tree's artifacts:
+  cargo hashes both as root package `vt100 0.16.2` at `.`.
+- More tests fail on unchanged code, checked at the old pin on 2026-11-10:
+  - in ah-tui, `dashboard_integration_tests` (ds011_draft_card_text_entry,
+    e2e_tui_analytics_screen_from_dashboard, settings_dialog_via_options_click,
+    shift_enter_multiline_pty), `prd_input_tests`
+    mouse::deselect_agent_enter_preserves_remaining_selection and
+    `test_grok_monitoring_capability_full`;
+  - in ah-cli,
+    `direct_launch_is_listed_shown_logged_diffed_and_attached_through_the_hub`.
+- A plugin PTY test in a git worktree needs `node_modules` linked in, or
+  the plugin host cannot start.
+- Shell waits: the anti-halt wrapper detaches a foreground `until` loop
+  that runs too long. Wait on a Monitor instead.

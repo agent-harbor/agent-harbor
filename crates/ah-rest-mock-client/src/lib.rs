@@ -578,6 +578,7 @@ impl ah_core::RestApiClient for MockRestClient {
                         ah_core::SessionEvent::AgentQuestion { ts, .. } => ts.timestamp() as u64,
                         ah_core::SessionEvent::SessionAccount { ts, .. } => ts.timestamp() as u64,
                         ah_core::SessionEvent::PriorityChanged { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::LlmUsage { ts, .. } => ts.timestamp() as u64,
                     };
 
                     let session_event = match task_event {
@@ -1017,6 +1018,11 @@ impl ah_core::RestApiClient for MockRestClient {
                         ah_core::SessionEvent::PriorityChanged { from, to, by, .. } => {
                             ah_rest_api_contract::SessionEvent::priority_changed(
                                 from, to, &by, timestamp,
+                            )
+                        }
+                        ah_core::SessionEvent::LlmUsage { record, .. } => {
+                            ah_rest_api_contract::SessionEvent::LlmUsage(
+                                ah_rest_api_contract::SessionLlmUsageEvent::from(&*record),
                             )
                         }
                     };

@@ -3644,6 +3644,13 @@ impl AgentLaunch {
             )
             .then_some(agent),
         };
+        // OpenTelemetry M4: the in-process recorder's exporter, from this
+        // process's `[telemetry.otel]` table and the session attributes a
+        // launcher (the daemon's executor) handed over; flushed below when
+        // the recording ends.
+        let otel_export = crate::telemetry::recorder_otel_setup();
+        record_args.otel = otel_export.as_ref().map(|export| export.setup.clone());
+
         // M10: the session's live Anti-Halting Monitor (the recorder's
         // command-trace bridge runs it over the agent's commands).
         record_args.anti_halting = crate::live_anti_halting::setup_for_recording(
@@ -3796,6 +3803,9 @@ impl AgentLaunch {
                 Err(error) => Err(error),
             }
         };
+        if let Some(export) = &otel_export {
+            export.finish().await;
+        }
 
         // The row this launch registered, and its report, reach a terminal
         // state whichever way the recorder ended — an agent's exit, a signal

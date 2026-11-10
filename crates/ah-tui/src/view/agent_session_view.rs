@@ -1382,10 +1382,12 @@ fn render_search_footer(frame: &mut Frame, area: Rect, vm: &AgentSessionViewMode
     frame.render_widget(footer, area);
 }
 
-/// Render the context files sidebar.
-///
-/// Groups files by reason (agents_md, referenced_guide, requested) and
-/// displays them in a bordered panel with a header showing the file count.
+/// Render the context sidebar (`keys:toggle-context-sidebar`,
+/// `specs/Agent-Activity-TUI-PRD.md` § Context Sidebar): the context
+/// breakdown, the same content as the status row's `N% ctx` popup
+/// (`specs/Session-Viewer-Status-Bar.md` § Context breakdown), then the
+/// files loaded into the agent's context grouped by why they were loaded
+/// (agents_md, referenced_guide, requested).
 fn render_context_sidebar(
     frame: &mut Frame,
     area: Rect,
@@ -1404,77 +1406,33 @@ fn render_context_sidebar(
     if inner.height == 0 || inner.width < 4 {
         return;
     }
-
-    let files = vm.context_files();
-    let file_count = files.len();
-
-    // Header line
-    let header_text = format!(" Context Files ({})", file_count);
-    let header = Paragraph::new(Line::from(vec![Span::styled(
-        header_text,
-        Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
-    )]))
-    .style(Style::default().bg(theme.surface));
-    let header_area = Rect {
-        x: inner.x,
-        y: inner.y,
-        width: inner.width,
-        height: 1,
+    let width = inner.width as usize;
+    let heading = |text: String| {
+        Line::from(Span::styled(
+            text,
+            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+        ))
     };
-    frame.render_widget(header, header_area);
 
-    if inner.height < 3 {
-        return;
+    // The context breakdown, one column in from each side.
+    let mut lines: Vec<Line<'_>> = vec![heading(" Context".to_string())];
+    for line in crate::view::context_breakdown::breakdown_lines(
+        vm.context_breakdown(),
+        width.saturating_sub(2),
+        theme,
+    ) {
+        let mut spans = vec![Span::raw(" ")];
+        spans.extend(line.spans);
+        lines.push(Line::from(spans));
     }
-
-    // Token usage line
-    let tokens_used = vm.context_tokens_used();
-    let tokens_total = vm.context_tokens_total();
-    let token_line = if tokens_total > 0 {
-        format!(
-            " Tokens: {}/{}",
-            format_token_count(tokens_used),
-            format_token_count(tokens_total)
-        )
-    } else {
-        let pct = vm.context_percent();
-        format!(" Context usage: {pct}%")
-    };
-    let token_para = Paragraph::new(Line::from(vec![Span::styled(
-        token_line,
-        Style::default().fg(theme.muted),
-    )]))
-    .style(Style::default().bg(theme.surface));
-    let token_area = Rect {
-        x: inner.x,
-        y: inner.y + 1,
-        width: inner.width,
-        height: 1,
-    };
-    frame.render_widget(token_para, token_area);
-
-    // File list area starts after header + token line + separator
-    let list_y = inner.y + 3;
-    let list_height = inner.height.saturating_sub(3);
-    if list_height == 0 {
-        return;
-    }
-
-    // Separator line
-    let sep_area = Rect {
-        x: inner.x,
-        y: inner.y + 2,
-        width: inner.width,
-        height: 1,
-    };
-    let sep = Paragraph::new(Line::from(Span::styled(
-        "\u{2500}".repeat(inner.width as usize),
+    lines.push(Line::from(Span::styled(
+        "\u{2500}".repeat(width),
         Style::default().fg(theme.border),
-    )))
-    .style(Style::default().bg(theme.surface));
-    frame.render_widget(sep, sep_area);
+    )));
 
-    // Group files by reason
+    // The files loaded into the context, grouped by reason.
+    let files = vm.context_files();
+    lines.push(heading(format!(" Context Files ({})", files.len())));
     let mut agents_md: Vec<&str> = Vec::new();
     let mut guides: Vec<&str> = Vec::new();
     let mut requested: Vec<&str> = Vec::new();
@@ -1485,8 +1443,6 @@ fn render_context_sidebar(
             _ => requested.push(&f.path),
         }
     }
-
-    let mut lines: Vec<Line<'_>> = Vec::new();
     let groups: &[(&str, &[&str])] = &[
         ("Agent Instructions", &agents_md),
         ("Referenced Guides", &guides),
@@ -1502,9 +1458,8 @@ fn render_context_sidebar(
             Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
         )));
         for path in *paths {
-            let display = if path.len() > (inner.width as usize).saturating_sub(4) {
-                let truncated =
-                    &path[path.len().saturating_sub((inner.width as usize).saturating_sub(7))..];
+            let display = if path.len() > width.saturating_sub(4) {
+                let truncated = &path[path.len().saturating_sub(width.saturating_sub(7))..];
                 format!("   ...{truncated}")
             } else {
                 format!("   {path}")
@@ -1517,25 +1472,8 @@ fn render_context_sidebar(
         lines.push(Line::from("")); // blank separator between groups
     }
 
-    let list_area = Rect {
-        x: inner.x,
-        y: list_y,
-        width: inner.width,
-        height: list_height,
-    };
     let list = Paragraph::new(lines).style(Style::default().bg(theme.surface));
-    frame.render_widget(list, list_area);
-}
-
-/// Format a token count for display (e.g., 125000 -> "125k")
-fn format_token_count(count: u64) -> String {
-    if count >= 1_000_000 {
-        format!("{:.1}M", count as f64 / 1_000_000.0)
-    } else if count >= 1_000 {
-        format!("{:.0}k", count as f64 / 1_000.0)
-    } else {
-        count.to_string()
-    }
+    frame.render_widget(list, inner);
 }
 
 #[allow(clippy::needless_option_as_deref)]
@@ -1884,7 +1822,13 @@ pub fn render_agent_session(
                 StatusWidget::changes(&indicators, theme),
             ],
             [
-                vm.context_percent_opt().map(|percent| StatusWidget::context(percent, theme)),
+                vm.context_percent_opt().map(|percent| {
+                    StatusWidget::context(
+                        percent,
+                        theme,
+                        AgentSessionMouseAction::OpenContextBreakdown,
+                    )
+                }),
                 switch,
                 acp,
             ],

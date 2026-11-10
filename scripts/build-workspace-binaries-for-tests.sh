@@ -30,6 +30,10 @@
 # <package>` alone resolves a different feature set, recompiles most of the
 # dependency graph the first time, and overwrites the binary
 # `build-rust-test-binaries` left, so the two builds would keep relinking it.
+# For the same reason this is the ONLY setup script that builds a given
+# binary: every test that runs another package's `ah` (the command-trace e2e
+# tests, `ah-tui`'s account limits hub test) takes it from here, and relies on
+# the selection's `ah-cli/account-limits-test-support`.
 # The profile is the caller's: nextest runs this with the environment of the
 # `just` recipe (`CARGO_DEBUG_ENV`).
 #

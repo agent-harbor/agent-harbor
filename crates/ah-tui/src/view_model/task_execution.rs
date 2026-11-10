@@ -2473,6 +2473,9 @@ pub fn process_activity_event_with_clock(
         // A priority change re-sorts the dashboard (Inbox-Prioritization M7);
         // it adds no row to the agent's activity.
         SessionEvent::PriorityChanged { .. } => {}
+        // A usage record (LRC-AREQ1) feeds the usage ledger
+        // (`AgentSessionViewModel::handle_session_event`); it adds no row.
+        SessionEvent::LlmUsage { .. } => {}
     };
 
     // Keep only the most recent N events

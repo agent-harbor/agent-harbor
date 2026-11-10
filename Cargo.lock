@@ -1393,6 +1393,7 @@ dependencies = [
  "ah-native-root",
  "ah-notification-routing",
  "ah-org-context",
+ "ah-otel",
  "ah-passthrough-protocol",
  "ah-platform-api",
  "ah-plugin-host",
@@ -3221,11 +3222,14 @@ dependencies = [
  "ah-otel",
  "aho-corasick",
  "axum 0.8.9",
+ "base64 0.22.1",
  "hex",
  "opentelemetry-proto",
  "prost",
  "rand 0.9.4",
  "reqwest 0.12.28",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
@@ -4485,6 +4489,7 @@ dependencies = [
  "ah-scenario-format",
  "ah-server",
  "ah-sudo-broker",
+ "ah-test-paths",
  "ah-test-process-tree",
  "ah-test-scenarios",
  "ah-tui-multiplexer",
@@ -12579,6 +12584,7 @@ dependencies = [
  "ah-fs-snapshots",
  "ah-fs-snapshots-traits",
  "ah-lib-loader",
+ "ah-otel",
  "ah-rest-api-contract",
  "anyhow",
  "chrono",
@@ -20044,7 +20050,7 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 [[package]]
 name = "vt100"
 version = "0.16.2"
-source = "git+https://github.com/blocksense-network/vt100-rust?branch=agent-harbor#fb1bf6565840deabbef62f042e5c33baf359a3db"
+source = "git+https://github.com/blocksense-network/vt100-rust?branch=agent-harbor#bdca3e6f0502bed2cc3cf0e520e254c1ea84034e"
 dependencies = [
  "itoa",
  "unicode-segmentation",

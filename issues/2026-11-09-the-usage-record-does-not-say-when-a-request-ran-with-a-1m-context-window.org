@@ -1,0 +1,52 @@
+#+TITLE: The usage record does not say when a request ran with a 1M context window, and non-Anthropic models have no window
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-09
+  :observed_in: agent-harbor @ 990866adb (status-bar, Status-Row-And-Cost-Meter M3)
+  :area: crates/ah-llm-cost/data/price-table.toml (context_window), crates/ah-llm-cost/src/occupancy.rs, crates/ah-llm-usage
+  :END:
+
+* Observed
+
+  LRC-AREQ3 measures occupancy against "the context window of the model that
+  served it (the =[1m]= variants' 1M window included; per-model windows from
+  the model catalog, 200K when unknown)". M3 reads the window from a new
+  =context_window= column of the price table, which it filled for every
+  Anthropic row from the provider's "Context window sizes by model" (retrieved
+  2026-11-09), and gives a model id ending in =[1m]= a 1M window.
+
+  Two cases still read against the wrong window:
+  - A =[1m]= session on a model whose default window is 200K (Claude Sonnet
+    4.5 and Sonnet 4 with Anthropic's 1M-context beta). Claude Code's =[1m]=
+    is a client alias: the request names the bare model and asks for the
+    larger window in its =anthropic-beta= header. The usage record carries
+    only the model, so such a request is measured against 200K.
+  - Every OpenAI, Gemini and other model in the table: no =context_window=
+    was filled for them (no cited source was checked), so they are measured
+    against the 200K default. GPT-5 family windows are larger.
+
+* Expected
+
+  specs/LLM-Request-Capture.md LRC-AREQ3: the =[1m]= variants' 1M window and
+  per-model windows for the model that served the request.
+
+* Evidence
+
+  - =occupancy_tests::windows_come_from_the_price_table_with_1m_variants_and_a_200k_default=
+    (=gpt-5.5= reads the default).
+  - =ah_llm_usage::usage_event= takes the model from the capture's model
+    field; the request's headers are not in the record.
+
+* Suggested direction
+
+  The proxy that holds the request (LRC-AREQ1) could record the window it
+  asked for, e.g. name the model =<id>[1m]= in a new record field when the
+  request carries a =context-1m-*= beta (not in =model=, which prices the
+  request). That is a change to the =llm_usage= wire record. The other
+  providers' windows need their own cited source in the price table.
+
+* Related
+
+  - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (M3; M4 computes the breakdown at the proxy, where the beta header is visible)

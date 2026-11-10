@@ -144,6 +144,9 @@ ah-otel = { workspace = true, features = ["test-support"] }
 ah-rest-mock-client = { workspace = true }
 ah-rest-server = { workspace = true }
 ah-server = { workspace = true, features = ["test-support"] }
+# `tests/account_limits_page_hub.rs` runs the `ah` binary the nextest setup
+# script `build-workspace-bin-ah` names (`ah_test_paths::require_workspace_binary`).
+ah-test-paths = { workspace = true }
 ah-test-scenarios = { workspace = true }
 axum = "0.7"
 # `tests/account_limits_page_hub.rs` includes `ah-cli`'s account limits fleet

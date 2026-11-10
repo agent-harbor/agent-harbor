@@ -292,11 +292,36 @@ async fn run_viewer_mode(ahr_path: &PathBuf) -> Result<()> {
     let mut event_loop =
         ViewerEventLoop::new(view_model, config.clone(), task_manager, Theme::default())
             .context("Failed to create viewer event loop")?;
+    // The recording's usage records are the view's usage source
+    // (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3): `N% ctx` is the last
+    // main request of the recording (LLM-Request-Capture.md LRC-AREQ3), and
+    // it opens the breakdown popup. A recording without usage records shows
+    // no segment.
+    event_loop.set_session_usage(recording_usage(&replay_result.events));
 
     // Run the viewer event loop
     event_loop.run().await?;
 
     Ok(())
+}
+
+/// A recording's usage source: its usage records fed through the viewers'
+/// one usage source ([`crate::view_model::context_breakdown::SessionUsage`]);
+/// not attached when the recording holds none.
+pub fn recording_usage(
+    events: &[ah_recorder::AhrEvent],
+) -> crate::view_model::context_breakdown::SessionUsage {
+    let mut usage = crate::view_model::context_breakdown::SessionUsage::default();
+    for event in crate::view_model::recorded_usage_events(events) {
+        usage.ingest_event(&event);
+    }
+    usage
+}
+
+/// The `N% ctx` of a recording ([`recording_usage`]); `None` when it holds no
+/// usage records.
+pub fn recording_context_percent(events: &[ah_recorder::AhrEvent]) -> Option<u8> {
+    recording_usage(events).context_percent()
 }
 
 /// Strip ANSI escape sequences from text

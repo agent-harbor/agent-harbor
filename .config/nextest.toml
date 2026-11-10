@@ -214,22 +214,6 @@ slow-timeout = { period = "300s" }
 filter = 'package(cargo-test-catalog) & test(/^e2e_/)'
 setup = 'prebuild-nested-cargo-catalog-targets'
 
-# ── the `ah` binary of other packages' account limits fleet tests ────────
-# Account Limits AL43: the `ah tui` limits page's hub test
-# (`crates/ah-tui/tests/account_limits_page_hub.rs`) runs a real hub and real
-# workstation daemons, each an `ah` process, through `ah-cli`'s fleet harness.
-# `cargo nextest run -p ah-tui` does not build `ah`; built here with
-# `account-limits-test-support`, as `ah-cli`'s own fleet tests run it, and
-# handed over as `AH_TEST_AH_BINARY`. Same rationale as
-# `build-standalone-cli-binaries` above.
-[scripts.setup.build-ah-for-account-limits-tests]
-command = ['bash', 'scripts/build-ah-for-account-limits-tests.sh']
-slow-timeout = { period = "120s", terminate-after = 10 }
-
-[[profile.default.scripts]]
-filter = 'package(=ah-tui) & binary(=account_limits_page_hub)'
-setup = 'build-ah-for-account-limits-tests'
-
 # ── other packages' binaries run by the command-trace e2e tests ─────────
 # `ah-command-trace-e2e-tests` runs `llm-api-proxy`, `ah` and `fake_agent_cli`
 # as the code under test, yet depends on their packages as libraries at most,
@@ -280,6 +264,22 @@ setup = 'build-workspace-bin-ah'
 [[profile.default.scripts]]
 filter = 'package(=ah-command-trace-e2e-tests) & (binary(=host_home_credential_capture) | binary(=transparent_capture_ahr))'
 setup = 'build-workspace-bin-fake-agent-cli'
+
+# Account Limits AL43: the `ah tui` limits page's hub test
+# (`crates/ah-tui/tests/account_limits_page_hub.rs`) runs a real hub and real
+# workstation daemons, each an `ah` process, through `ah-cli`'s fleet harness
+# (`private_daemon::ah_binary`). It takes the same `ah` as the command-trace
+# tests above: the workspace test build's selection enables
+# `ah-cli/account-limits-test-support` (its daemon collectors call only a
+# loopback fixture, and the fleet harness's device-id and clock overrides
+# apply) together with `ah-cli/attach-tui-seam` (read only by the attached
+# viewer's `Ctrl+^ F4`, which the hub test never drives). One script and one
+# feature set, so a run selecting both kinds of test builds and links `ah`
+# once; a second script building `-p ah-cli` alone resolved other features
+# and relinked `target/debug/ah` under the other script's tests.
+[[profile.default.scripts]]
+filter = 'package(=ah-tui) & binary(=account_limits_page_hub)'
+setup = 'build-workspace-bin-ah'
 
 # The command-trace shim is another package's artifact too, and nearly every
 # test of this package loads it, so the whole package gets the
@@ -1870,12 +1870,13 @@ setup = 'prebuild-nested-cargo-catalog-targets'
 
 # Account Limits AL43: `just test-rust-package-focused ah-tui <filter>` runs
 # this profile and builds no helper binary, so without the setup script the
-# limits page's hub test would fall back to whatever `target/debug/ah` holds
-# (stale, or built without `account-limits-test-support`, whose collectors
-# then call a real provider with the test's invented credentials).
+# limits page's hub test has no `AH_TEST_WORKSPACE_BIN_ah` and fails naming
+# this fix (it never falls back to whatever `target/debug/ah` holds, which
+# may be stale, or built without `account-limits-test-support`, whose
+# collectors then call a real provider with the test's invented credentials).
 [[profile.single.scripts]]
 filter = 'package(=ah-tui) & binary(=account_limits_page_hub)'
-setup = 'build-ah-for-account-limits-tests'
+setup = 'build-workspace-bin-ah'
 
 # NOTE: the resource-guard script definition in [scripts.setup.resource-guard]
 # is shared across all profiles.

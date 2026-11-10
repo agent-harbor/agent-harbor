@@ -1135,7 +1135,9 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   accessible to group or others, whose key does not belong to `ca.pem`, whose
   `ca.pem` holds anything besides the one certificate (it is served
   verbatim), whose `ca.json` does not describe `ca.pem`, or whose CA does not
-  permit every public name.
+  permit every public name. With the server verifier the directory also
+  holds `device-token-answers.json`, the last good answers of decision Q117
+  ([§ Hub outages](#device-token-hub-outages)); no other file is needed.
 - `serve-remote rotate-ca` replaces the key, certificate and metadata, each
   written to a temporary file at its final mode and renamed into place
   (`ca.json` last). With the OS store the new key is stored (and read back)
@@ -1159,8 +1161,9 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   user-name part names a capture session, see below). The token is checked
   on the request head, before the body is read and before any route lookup or
   upstream connection: a missing header is answered
-  `407`, a malformed, unknown, revoked or expired token `401`, and a verifier
-  that cannot decide `503`. `--device-tokens` names a file of
+  `407`, a malformed, unknown, revoked or expired token `401`, and a token
+  the verifier cannot decide on and has never accepted `503` (decision Q117,
+  below). `--device-tokens` names a file of
   `<sha256-hex-of-token> <device-id>` lines (`#` comments allowed); only token
   digests are stored (`--token-verifier file:FILE` is the same).
 - `--token-verifier server:URL` verifies tokens with the Agent Harbor server at
@@ -1174,7 +1177,9 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   line). A positive answer is cached for `--token-cache-ttl` seconds (default
   30, 0 disables the cache, never past the token's expiry); a negative answer
   is never cached. When the server is unreachable or answers anything but an
-  introspection result, the request is refused (`503`): there is no fallback.
+  introspection result, a token the server has accepted before is accepted
+  on its last good answer, and a token it never accepted is refused `503`
+  (decision Q117, below): there is no fallback to an unauthenticated path.
   A rejected token closes every capture session issued under it that the
   proxy holds in memory, so a tunnel opened earlier carries nothing more (a
   session only on disk, not used since the proxy started, is not closed; it
@@ -1182,10 +1187,8 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   needs), and the tokens of open connections are
   verified again every `--token-revalidate-interval` seconds (default 30; 0
   disables), so a revoked token stops even without a new connection.
-  Revalidation fails closed as admission does: when the server cannot be
-  reached and no positive answer younger than the cache TTL is held, the
-  token's capture sessions are closed too, and the device opens a new one once
-  the server answers again. With the
+  Revalidation the server does not answer changes nothing: the token's
+  capture sessions stay open and keep serving (decision Q117). With the
   server verifier the proxy also pushes its CA fingerprint report
   (`PUT /api/v1/llm-proxy/registration`: `--advertised-url`, default
   `https://<first --public-name>:<port>`, and the `ca.json` fields; never the
@@ -1193,6 +1196,127 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   accepts it. Devices read that report over their own session
   (`ah servers proxy status`). `--server-ca-cert` adds a root certificate
   trusted for the server only.
+- <a id="device-token-hub-outages"></a>**Hub outages (decision Q117).** _Operator decision, 2026-11-10 (fleet
+  issue
+  [2026-11-08 a stalled device-token verifier closes the capture sessions of valid tokens](../issues/2026-11-08-a-stalled-device-token-verifier-closes-the-capture-sessions-of-valid-tokens.org)):_
+  a server that does not answer says nothing about a token, so it never
+  ends one. Only the server's answer does.
+  - **The last good answer.** The server verifier keeps, for each token
+    digest, the server's latest answer that accepted the token: the device
+    id and the `expires_at` it carried. The positive cache is unchanged: past
+    `--token-cache-ttl` the token is asked about again, at admission and at
+    revalidation. Only an ask that gets no introspection result (the server
+    unreachable, the request timed out, a non-success status, a malformed
+    answer) falls back to the last good answer, and it does so for as long
+    as the server does not answer: there is no grace limit and no
+    suspension. A token answered from it is accepted like a fresh one, so
+    a hub outage never closes a capture session and never refuses a request
+    of a token the server has accepted before.
+  - **What ends a token.** An introspection result that says the token is
+    not active (revoked, expired or unknown), at admission or at
+    revalidation, ends it at once: the request is refused `401`, every
+    capture session issued under the token is closed, and its last good
+    answer is dropped. A result whose `active` is `false` is such an answer
+    whatever else it holds (a `reason` the proxy does not know counts as
+    `unknown`), never a malformed one. Of two asks about one token in
+    flight together, the answer to the later one decides: an `active`
+    answer that arrives after a later ask was answered revoked neither
+    restores the last good answer nor admits the request it answers. The
+    `expires_at` of the last good answer is the
+    server's own answer too: once it has passed, an ask the server does not
+    answer treats the token as expired (`401`, its sessions closed), as the
+    server would (the decision leaves this implicit; it is followed here because the
+    expiry is the server's statement, not an assumption).
+  - **A token never accepted.** A token without a last good answer, asked
+    about while the server does not answer, is refused `503` with a JSON
+    body whose `error` is `remote_proxy_token_verifier_unavailable` and
+    whose `message` names the cause; it is asked about again on its next
+    use.
+  - **Bounds.** The last good answers are bounded by the positive cache's
+    limit (4096 tokens). When the limit is reached the oldest answer goes
+    first, but never the answer of a token an open connection holds (the
+    decision leaves this implicit too; evicting one would turn an outage
+    into a refusal of a working tunnel). With more open tokens than the
+    limit, every held answer is kept and nothing new is added until one is
+    released.
+  - **Kept across restarts** (operator decision, 2026-11-10, answering the
+    restart question of the first Q117 record). The last good answers are
+    written to `device-token-answers.json` in `--state-dir` and loaded at
+    start, so a proxy restarted while the server is unreachable still
+    serves the tokens it had accepted before the restart, both new
+    connections and the capture sessions they held before it. Only the
+    server verifier keeps the file; a file verifier (`--device-tokens`,
+    `--token-verifier file:`) neither reads nor writes it.
+  - **The file's contents.** One JSON document,
+    `{"format": "ah-device-token-answers/v1", "answers": [...]}`, each
+    answer `{"token_sha256", "device_id", "expires_at", "accepted_at"}`: the
+    lowercase hex SHA-256 of the token, the device id the server named, the
+    expiry it gave (`null` for none) and when the server last gave an answer
+    with these values (RFC 3339). It names no token and holds nothing a
+    client can present: the proxy hashes whatever a client sends, so a
+    digest read from the file is not a token. The digest is the one the
+    positive cache, the capture sessions (`token_sha256`) and the server
+    already use, an unkeyed SHA-256. That is sufficient because a device
+    token carries 256 bits from the operating system's secure random
+    generator (decision Q1; the server mints it with `OsRng`): neither a
+    dictionary nor a brute-force search of the digest is feasible, so a key
+    or salt would add nothing, and the server stores the same digest.
+  - **Its permissions.** The file has mode `0600` and is owned by the
+    proxy's user, in the owner-only state directory. Every write creates a
+    new temporary file beside it with `O_CREAT | O_EXCL` and mode `0600` (so
+    it never exists at a wider mode and never follows a planted symlink),
+    writes the document, `fsync`s it, renames it over the file and syncs
+    the directory, as `ca.json` is written. The proxy reads the file
+    through `O_NOFOLLOW` and checks the open descriptor: a symlink, a file
+    that is not regular, a file owned by another user, or one with any
+    group or other permission bit is not loaded. That is logged at `warn`,
+    naming the path and the mode, and the file is treated as empty. The
+    next write repairs it: the rename replaces the symlink or the file
+    itself with a fresh `0600` file and never writes through it.
+  - **When it is written.** An answer that is added, or whose device id or
+    expiry changed, is written at most 5 seconds after the change, with
+    every change of those 5 seconds in one write. A refreshed answer whose
+    values are unchanged does not trigger a write, so the file is not
+    rewritten on every request or every cache lapse. A removal (the server
+    answered revoked, expired or unknown, or the expiry passed) is written
+    at once, before the refusal is answered, so a rejected token is never
+    in the file a later start loads. A write that fails is logged at `warn`
+    and tried again with the next change. A crash can lose at most the
+    additions of the last 5 seconds; each lost token is asked about again
+    at its next use, and is refused `503` only if the server is also
+    unreachable then.
+  - **At start.** Entries whose `expires_at` has passed are dropped at
+    load, and so are malformed ones (a digest that is not 64 lowercase hex
+    characters, an empty device id), each logged at `warn` without naming
+    the token or its digest. The newest 4096 by `accepted_at` are kept. A
+    file that does not exist, cannot be read or parsed, is larger than
+    16 MiB (far more than 4096 answers need; it is not read past that), or
+    has another `format` is treated as empty and logged (except when it does not
+    exist); it never stops the start. A loaded answer is a last good answer
+    like any other, not a fresh one: the token is asked about at its first
+    use, and the loaded answer is used only when that ask gets no answer.
+  - **Recorded.** The first answer from a last good answer in an outage is
+    logged once at `warn` ("the Agent Harbor server does not answer device
+    token introspection; accepting tokens on their last good answer"), and
+    the first answered introspection after it at `info`; neither names a
+    token or its digest. The status document's `verifier` and the
+    `token_verifier_*` metrics count them
+    ([Remote-LLM-Proxy.md § Observability](Remote-LLM-Proxy.md#observability-the-admin-surface)).
+  - **The cost.** During a server outage a revoked token keeps working
+    until the server answers again, and a token revoked while the server
+    could not be reached is refused only from then on. That holds across a
+    proxy restart too: a token revoked on the server while the proxy could
+    not reach it is served from the file after a restart until the server
+    answers. With the server
+    answering, a revocation is seen within `--token-cache-ttl`, as before.
+  - _Rationale:_ revoking a device credential is extremely rare, while hub
+    downtime is common, especially during development. Before Q117 one
+    unanswered revalidation closed every capture session of the token, and
+    the closed sessions stayed closed after the hub recovered (Q1 as first
+    written: "outage fails closed"); on 2026-11-06 and 2026-11-07 hub stalls under load
+    closed dozens of sessions across the fleet, whose agents then needed a
+    relaunch. Revocation is issued through the same server, so closing a
+    valid device's sessions while that server is down protected nothing.
 - `POST /.well-known/agent-harbor/capture-sessions` (token-authenticated,
   never forwarded) opens a **capture session**. Its JSON body is
   `{"ah_session_id": "...", "agent": "claude", "account": "work"}`, with
@@ -1769,8 +1893,9 @@ can be correlated with the AHR recording.
 below; not yet approved by a human.) When the remote proxy answers a
 provider `CONNECT` of a running relay `403` with
 `remote_proxy_capture_session_expired` (the session was closed: expired,
-evicted, or closed because the proxy could not revalidate the token it was
-opened with) or `remote_proxy_capture_session_rejected` (the proxy does not
+evicted, or closed because the server answered that the token it was opened
+with is no longer active; before decision Q117 also because the proxy could
+not reach the server to revalidate it) or `remote_proxy_capture_session_rejected` (the proxy does not
 know the session, for example after its state was lost), the relay opens a
 new capture session itself and repeats that `CONNECT` once under it, before
 it answers the agent. The agent sees an opened tunnel, not
@@ -1817,7 +1942,8 @@ it answers the agent. The agent sees an opened tunnel, not
 - **The cause the agent is told** (decision Q118). When the proxy refuses
   the request itself (`403` `remote_proxy_no_account` when no account can
   serve the session, another `403` policy refusal, `401` for a rejected
-  token, a `503` from a verifier it cannot reach), the agent's tunnel is
+  token, a `503` from a verifier it cannot reach for a token it never
+  accepted, decision Q117), the agent's tunnel is
   answered with that refusal (its status, its JSON body and its
   `Retry-After`), and so is every tunnel refused for the closed session
   before the relay's next request, so the agent learns why no session
@@ -1877,7 +2003,9 @@ session sat idle after `ERR_PROXY_TUNNEL` until it was relaunched. The
 relays whose sessions were only on disk at the time (not used since the
 proxy's last start) were not closed, which is why the failure looked
 intermittent across a device's sessions. This section already said that
-the device opens a new session, but no relay did. _Observed_:
+the device opens a new session, but no relay did. (Decision Q117 has since
+removed that cause: an unanswered revalidation no longer closes a session,
+[§ Hub outages](#device-token-hub-outages).) _Observed_:
 `device_relay_reopens_a_capture_session_the_proxy_closed_mid_session`
 (`crates/llm-api-proxy/tests/device_relay.rs`): the proxy evicts a running
 relay's session, and the agent's next two requests are both served, under
@@ -2274,6 +2402,25 @@ the size of the first request that follows. It replaces the sum of per-turn
 `TurnComplete` counts, which over-counts across turns and, for Anthropic,
 omits the cached prompt. _Observed_: a fixture where the turn sum and the last
 request differ shows the last request.
+
+**As implemented (M3 of the status-row campaign, 2026-11-09).**
+`ah_llm_cost::occupancy` reads it off the session's `UsageLedger`:
+
+- **The last main request** is the `main` record with the latest
+  `completedAtMs` (ties: the one seen later) that reported usage; a main
+  request whose response reported none (an error) does not replace it.
+- **The size** is every input token, cached, written or not, plus the output
+  (`UsageBreakdown::prompt` + `output`), in whole percent of the window,
+  rounded, at most 100.
+- **The window** is the price table's `context_window` column (filled for
+  every Anthropic row from the provider's "Context window sizes by model",
+  retrieved 2026-11-09), the price table being the model catalog the code
+  has; a model id ending in `[1m]` has 1M; any other model 200K. A record
+  names the model the request named, so a request that asked for the 1M
+  window by a beta header on a 200K model is measured against 200K
+  (issues/2026-11-09-the-usage-record-does-not-say-when-a-request-ran-with-a-1m-context-window.org).
+- **Compactions** are listed with the occupancy of the main request that
+  completed last before each and first after it.
 
 <a id="lrc-areq4"></a>
 

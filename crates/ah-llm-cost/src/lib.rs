@@ -29,6 +29,7 @@
 pub mod classify;
 pub mod live_usage;
 pub mod observation;
+pub mod occupancy;
 pub mod prices;
 pub mod prompt;
 pub mod quota;

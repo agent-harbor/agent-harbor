@@ -20,6 +20,13 @@
 //!   aggregated cumulatively and exported by the same pipeline;
 //! - [`semconv`]: semantic-convention helpers shared by the exporting
 //!   components (`gen_ai.system` from a provider host);
+//! - [`vendor`]: the turnkey presets (Langfuse, Datadog, Grafana,
+//!   Honeycomb): endpoints, credential headers and attribute mappings;
+//! - [`status`]: per-process exporter status files, read by
+//!   `ah telemetry status`;
+//! - [`launch`]: the environment a launcher hands the processes it starts
+//!   (`AH_TELEMETRY_OTEL`, `AH_TELEMETRY_SESSION`) and per-process exporter
+//!   installation;
 //! - [`TelemetryEmitter`]: the only way into the queue, scrubbing first.
 //!
 //! This crate deliberately carries no OpenTelemetry SDK: Agent Harbor's
@@ -27,16 +34,22 @@
 //! the scrubber sit in front of it and the drop counter carry reasons.
 
 pub mod emitter;
+pub mod launch;
 pub mod metrics;
 pub mod pipeline;
 pub mod semconv;
 pub mod shield;
 pub mod span;
+pub mod status;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 pub mod trace_context;
+pub mod vendor;
 
 pub use emitter::TelemetryEmitter;
+pub use launch::{
+    LAUNCHER_SCOPED_VARIABLES, LaunchSessionAttributes, TELEMETRY_OTEL_ENV, TELEMETRY_SESSION_ENV,
+};
 pub use metrics::{Instrument, InstrumentKind, RecordOutcome, ValueType};
 pub use pipeline::{
     DropReason, ExportPipeline, ExporterSettings, PipelineStats, SettingsError, Signal,
@@ -46,7 +59,9 @@ pub use shield::{
     scrub_telemetry_attributes,
 };
 pub use span::{Attribute, AttributeValue, SpanKind, SpanRecord, SpanStatus};
+pub use status::StatusTarget;
 pub use trace_context::{SessionTraceIds, SpanId, TraceContext, TraceId, TraceparentError};
+pub use vendor::VendorProfile;
 
 /// The OTLP protobuf messages, re-exported so tests and later milestones
 /// decode exactly what the exporter encodes.

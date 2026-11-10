@@ -501,7 +501,8 @@ ah-prompt-assembly = { workspace = true }
 
 # UI and TUI dependencies
 ah-agent-activity = { workspace = true }
-ah-analytics = { workspace = true }
+# `otel`: the token and cost instruments of `ah telemetry test-export`.
+ah-analytics = { workspace = true, features = ["otel"] }
 # `ah agent pty-snapshot|send-keys|kill|list-background`: the recorder control
 # protocol they speak, the key sequences they render, and the crash-recovery
 # sweep `ah` runs at startup (Agent Notification Channel M11 phase 3).
@@ -527,6 +528,9 @@ ah-native-root = { workspace = true }
 # per-session event queue this crate owns (queue, event shape, and the
 # session-record resolver that scopes a session id to its own organization).
 ah-notification-routing = { workspace = true }
+# `[telemetry.otel]`: vendor presets, exporter installation and status
+# (`ah telemetry`).
+ah-otel = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
 # Plugin Framework X10: `main` calls `ah_plugin_host::reaper::main_if_requested()`
 # first, so the `ah` binary (daemon and foreground proxy alike) serves as its own
@@ -771,6 +775,8 @@ ah-manager-agent = { workspace = true }
 # access point's executor connection handler against a hosted catalog that
 # `ah-migrate` converges, through the platform's restricted-login fixtures.
 ah-migrate = { path = "../ah-migrate" }
+# OpenTelemetry M4: in-process OTLP/HTTP and OTLP/gRPC collectors.
+ah-otel = { workspace = true, features = ["test-support"] }
 ah-platform-api = { path = "../../platform/crates/ah-platform-api" }
 # SDS15 `desktop_snapshot_cli`: the private headless session, fixture scene
 # and fake operator desktop `ah desktop snapshot` is tested in.

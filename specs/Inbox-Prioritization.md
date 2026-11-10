@@ -345,7 +345,21 @@ How the REST server does it (`crates/ah-rest-server/src/cache_warmth.rs`):
   when the recorder read that record. The auth
   mode is API key when the session names its own endpoint and key, else the mode
   of the request's serving credentials account, else API key when the server
-  hands the agent its provider's API-key variable. The account's mode is its
+  hands the agent its provider's API-key variable. A direct session (one a
+  daemon registers, AD-AREQ6) takes its mode from its registration's
+  `authMode` (operator decision, 2026-11-10). The registration carries no plan
+  or plan state: the server takes those from its account-limits ledger. A
+  direct session whose registration names no mode has an unknown mode, and so
+  an `unknown` estimate. The server does not infer one from the agent, host or
+  model. No account is fixed for a direct session (operator decision,
+  2026-11-10): any account may serve it, and the repository and other resource
+  access rules govern which accounts take part. Its plan and plan state are
+  those of the account that served its latest request, as the proxy's usage
+  feed records it (the serving credentials account of the latest captured
+  `LlmRequest`), and they follow that account when a later request is served
+  by another. Until a request is recorded, the estimate uses the registered
+  mode alone, with no plan state. The serving account supplies the plan, not
+  the mode: the registration's `authMode` stays the session's mode. The account's mode is its
   limit provider: in the server's own credential registry, else in the account
   limits its database holds. On a hub the second covers the accounts a
   remote proxy host pushed ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md),
@@ -463,7 +477,13 @@ A session is a candidate only in the `waiting_on_operator` state of
 [WebUI-PRD.md](WebUI-PRD.md#needs-input-authoritative-requirements)): a
 turn end while sub-agents or background work run is not a wait. The
 recorder emits the park only in that state, and a `session.activity.state`
-other than `waiting_on_operator` releases a wait (☐ NI-M3).
+other than `waiting_on_operator` releases a wait (☐ NI-M3), except that an
+open question outlives its agent: a published `ended` does not release it
+([Session-Activity-States.md § A question outlives its agent](Session-Activity-States.md#a-question-outlives-its-agent),
+operator decision, 2026-11-10). On a single-user server the session view
+reads the same fold, so a session stopped on a question is an inbox item
+when the session view shows it waiting, with the exceptions that section
+names.
 
 `GET /api/v1/inbox` ([REST-Service/API.md](REST-Service/API.md#inbox)) is computed
 in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inbox`:
@@ -476,16 +496,22 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
   of the newest ones: the inbox has no pages, and a parked session stops writing
   to its recording. It parses only the recordings of sessions the store does
   not hold, so the active sessions' growing recordings are not re-read on each
-  park and release. A `stopped`
-  session is not final: one that stopped or went dormant on an unanswered question
-  stays in the inbox, as
+  park and release. An agent's exit is not final for an unanswered question: a
+  session that stopped, exited or went dormant on one stays in the inbox, as
   [Agent-Question-Automation.md](Agent-Question-Automation.md#human-fallback-inline-card--inbox-on-stop)
-  requires. No event marks a wait answered, so a fold
+  requires, until it is answered or dismissed (`cancelled`, `reclaimed`)
+  ([Session-Activity-States.md § A question outlives its agent](Session-Activity-States.md#a-question-outlives-its-agent)).
+  An ended turn leaves the inbox on the agent's published `ended` and on any
+  final status but `stopped`
+  ([NI-OD5](Session-Activity-States.md#ni-od5-a-turn-end-whose-session-is-stopped)).
+  No event marks a wait answered, so a fold
   over the timeline decides it: the agent parks (`session_awaiting_input`, its
   `session_awaiting_input_kind` refinement, `agent_question`, `login_required`) and
   is released by a resume, a `session.activity.state` other than
-  `waiting_on_operator` or a final status, and, for a session whose recorder
-  publishes no state, by user input or a tool call too
+  `waiting_on_operator` (and, for a question, other than `ended`) or a final
+  status (for a question, only `cancelled` or `reclaimed`; for a turn end, not
+  `stopped`), and, for a session
+  whose recorder publishes no state, by user input or a tool call too
   ([Session-Activity-States.md](Session-Activity-States.md#where-the-state-is-computed-and-how-it-travels)). The fold is
   kept per session, hydrated from the session's history (store and recording) the
   first time the inbox reads it and then fed each live event: the store's, and
@@ -750,7 +776,9 @@ knows about the cache.
 ### Deadline-anchored timing
 
 `--auto-answer-timing` selects when the Manager's decision for a waiting item is
-evaluated:
+evaluated by the server's
+[evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler) (operator
+decision, 2026-11-10):
 
 | Value            | Evaluated                                                                                                                                                                                       |
 | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
