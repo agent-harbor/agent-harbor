@@ -1543,6 +1543,27 @@ test-group = 'host-interactive-e2e'
 filter = 'package(ah-cli) & binary(recorder_relay_e2e)'
 test-group = 'host-interactive-e2e'
 
+[[profile.default.overrides]]
+# Each of these launches a whole `ah` session of its own -- daemon, recorder,
+# agent, and for the tmux cells a private tmux server -- and then waits up to
+# 120s for the agent to report a session id. They were in no group at all, so
+# they ran against the whole 22,000-test suite, and on the Linux shard of
+# e184414df9 three `recorder_daemon_channel` cells expired within 100ms of each
+# other with "the fake agent never started". That is not three faults; it is one
+# host that could not get three sessions started at once. They have exactly the
+# shape this group was sized for ("multiplexer processes, daemon trees"), so
+# they share its two slots instead of competing with it.
+#
+# No assertion changes, which matters for one of them in particular:
+# `tmux_areq2_view_first_content_under_1s_private_tmux` measures the AREQ2
+# requirement itself, so its budget is the specification and must not be
+# relaxed -- it can only be measured on a host that is not starved.
+filter = '''
+package(ah-cli) & binary(recorder_daemon_channel)
+| package(ah-cli) & binary(unsandboxed_stop_reaps_agent_tree)
+'''
+test-group = 'host-interactive-e2e'
+
 # The one heavy outlier in the AgentHarborFS sandbox family:
 # `e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises`
 # does a full csources_v3 git fetch + mingw gcc compile inside the sandbox and
