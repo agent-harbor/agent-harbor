@@ -153,13 +153,22 @@ A process can be given two copies of the shim: two files of one build (cargo's `
   `arm64` library is **not** a property of its file: the kernel decides at `exec` whether to run
   it with pointer authentication disabled and passes that to dyld as the `ptrauth_disabled=1`
   apple string; dyld then loads `arm64` libraries, and otherwise requires `arm64e` ones
-  ("incompatible architecture (have 'arm64', need 'arm64e')"). The shells and plugin hosts
-  (`/bin/sh`, `/bin/bash`, `/bin/zsh`, `/bin/ksh`, `perl`, `ruby`, `tclsh`, …) run with it
-  disabled; `env`, `ls`, `cat`, `date`, `git`, `security`, `/bin/dash`, … do not, and propagating
+  ("incompatible architecture (have 'arm64', need 'arm64e')"). Which tools run with it disabled is
+  Apple's choice and changes between macOS releases. Before macOS 26.5.1 the shells and plugin
+  hosts (`/bin/sh`, `/bin/bash`, `/bin/zsh`, `/bin/ksh`, `perl`, `ruby`, `tclsh`, …) ran with it
+  disabled; `env`, `ls`, `cat`, `date`, `git`, `security`, `/bin/dash`, … did not, and propagating
   the shim into them aborted them (exit 134) — including an agent's `#!/usr/bin/env node`
   launcher. Mach-O headers, CPU subtypes, code-signature flags and entitlements are identical
-  across the two groups. A Node.js single executable application (`NODE_SEA` segment, e.g. GitHub
-  Copilot CLI) aborts as well when a library is inserted ahead of it.
+  across the two groups. On macOS 26.5.1 the kernel runs `/bin/sh`, `/bin/bash`, `/bin/zsh` and
+  `perl` with pointer authentication **enabled** as well, as it does every one of the ten Apple
+  tools `exec_image_compat`'s system-tools test measures. So there the shim is withheld from
+  Apple's shells too: a command a system shell runs is traced only by its start and end from its
+  parent's hooks, and what the shell executes is not traced. A system shell given to the recorder
+  or the ACP client as the agent is started without the shim, and they warn that the live monitor
+  cannot observe its commands. Nothing here is keyed on the macOS version: the verdict is the
+  kernel's decision, observed per image (below). A Node.js single executable application
+  (`NODE_SEA` segment, e.g. GitHub Copilot CLI) aborts as well when a library is inserted ahead of
+  it.
 - The `stackable-hooks` exec/spawn propagation hooks therefore ask `exec_image_compat`
   (`injection_verdict`) before they propagate: it reads the target's Mach-O header (following a
   `#!` interpreter once, opening the target non-blocking and only if it is a regular file), and for

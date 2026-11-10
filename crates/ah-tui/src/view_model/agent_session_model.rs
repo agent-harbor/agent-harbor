@@ -152,7 +152,10 @@ pub struct AgentSessionViewModel {
     settings: Settings,
     task_entry: TaskEntryViewModel,
     theme: crate::theme::Theme,
-    context_percent: u8,
+    /// A pinned `N% ctx` figure, set by [`Self::set_context_percent`] for
+    /// renders that have no usage feed (the color-threshold goldens); it
+    /// wins over the ledger's figure.
+    context_percent_override: Option<u8>,
     search_query: Option<String>,
     search_matches: Vec<usize>,
     search_cursor: Option<usize>,
@@ -204,11 +207,12 @@ pub struct AgentSessionViewModel {
     context_sidebar_visible: bool,
     /// List of files currently in context
     context_files: Vec<ContextFileInfo>,
-    /// Live LLM token-usage accumulator (fed from real `SessionEvent::TurnComplete`
-    /// events). The footer `Context: N%` metric and the context-sidebar token line
-    /// are both derived from this, so the percentage reflects actual consumption
-    /// rather than a hardcoded default.
-    token_usage: crate::view_model::token_usage::TokenUsageVM,
+    /// The session's usage source (`specs/Session-Viewer-Status-Bar.md`
+    /// SVSB-AREQ3): its usage ledger (LRC-AREQ1) and the context occupancy
+    /// and breakdown built from it (LRC-AREQ3), what the status row's
+    /// `N% ctx`, the native views' breakdown popup and the `F2` context
+    /// sidebar all show.
+    usage: crate::view_model::context_breakdown::SessionUsage,
     /// Prevented-halts count for this session (Session-Analytics M1), surfaced
     /// by the footer "N halts prevented" indicator.
     halts_prevented: usize,
@@ -286,6 +290,11 @@ pub enum AgentSessionMouseAction {
     /// Footer switch affordance click — flip to the native SessionViewer TUI
     /// (Session-Viewer-UI-Extensions M2).
     SwitchUi,
+    /// Click on `N% ctx`: open the context breakdown
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3). The switchable
+    /// session opens its popup; a standalone Activity view shows the same
+    /// content in its context sidebar.
+    OpenContextBreakdown,
 }
 
 /// Minor-mode table for the Agent Activity timeline. Public so the runtime
@@ -348,7 +357,7 @@ impl AgentSessionViewModel {
             settings,
             task_entry,
             theme,
-            context_percent: 0,
+            context_percent_override: None,
             search_query: None,
             search_matches: Vec::new(),
             search_cursor: None,
@@ -365,7 +374,7 @@ impl AgentSessionViewModel {
             is_hero_docked: false, // Hero card starts undocked
             context_sidebar_visible: false,
             context_files: Vec::new(),
-            token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
+            usage: Default::default(),
             halts_prevented: 0,
             snapshot_footprint: ah_rest_api_contract::types::SessionSnapshotFootprint::default(),
             render_now: None,
@@ -571,19 +580,14 @@ impl AgentSessionViewModel {
         {
             self.apply_context_files_event(kind, files_json, *total_count);
         }
-        // Accumulate real LLM token usage so the footer `Context: N%` reflects
-        // actual consumption. `TurnComplete` carries the per-turn input/output
-        // token counts sourced from the LLM API response.
-        let mut token_changed = false;
-        if let SessionEvent::TurnComplete {
-            input_tokens,
-            output_tokens,
-            ..
-        } = event
-        {
-            self.token_usage.handle_turn_complete(*input_tokens, *output_tokens);
-            self.refresh_context_percent();
-            token_changed = true;
+        // A usage record feeds the usage ledger, whichever source the events
+        // come from (the live recorder, the daemon or the hub's stream, a
+        // recording); it is not a timeline item. A `TurnComplete`'s token
+        // counts do not move `N% ctx`: the occupancy is the last main
+        // request's usage record, not a sum over turns
+        // (`specs/LLM-Request-Capture.md` LRC-AREQ3).
+        if let Some(changed) = self.usage.ingest_event(event) {
+            return changed;
         }
         if process_activity_event_with_clock(
             &mut self.activity,
@@ -606,9 +610,28 @@ impl AgentSessionViewModel {
             }
             return true;
         }
-        // A token-only update (TurnComplete with no new activity row) still needs
-        // a redraw so the footer `Context: N%` refreshes.
-        token_changed
+        false
+    }
+
+    /// Declare that a usage feed serves this session (the live recorder's),
+    /// so the status row shows `N% ctx` from the start, 0% until the first
+    /// main request completes (SVSB-AREQ3).
+    pub fn attach_usage_source(&mut self) {
+        self.usage.attach();
+    }
+
+    /// The session's usage records as this view received them, each provider
+    /// request once (LRC-AREQ1).
+    pub fn usage_ledger(&self) -> &ah_llm_usage::UsageLedger {
+        self.usage.ledger()
+    }
+
+    /// The context occupancy and breakdown: what the status row's `N% ctx`,
+    /// the native breakdown popup and the `F2` context sidebar show.
+    pub fn context_breakdown(
+        &self,
+    ) -> &crate::view_model::context_breakdown::ContextBreakdownViewModel {
+        self.usage.breakdown()
     }
 
     pub fn scroll_up(&mut self, delta: usize) {
@@ -732,30 +755,26 @@ impl AgentSessionViewModel {
         &self.activity
     }
 
-    /// Current context-window usage percentage (0-100). Derived from the live
-    /// [`TokenUsageVM`] when real `TurnComplete` events have been ingested;
-    /// otherwise reflects any explicit override set via [`set_context_percent`]
-    /// (used by color-threshold tests).
+    /// The `N` of `N% ctx` (0-100): a pinned figure
+    /// ([`Self::set_context_percent`]), else the last main request's
+    /// occupancy of its model's window (LRC-AREQ3), 0 before one.
     pub fn context_percent(&self) -> u8 {
-        self.context_percent
+        self.context_percent_override
+            .unwrap_or_else(|| self.usage.breakdown().percent())
     }
 
-    /// Context percentage for the footer, or `None` when it should be hidden.
-    ///
-    /// The context-window total is always known (the model's context limit,
-    /// defaulting to [`crate::view_model::token_usage::DEFAULT_MODEL_CONTEXT_LIMIT`]),
-    /// so the metric is always available and honest (0% before any turn
-    /// completes). Kept as an `Option` so the shared footer renderer can uniformly
-    /// support views with no token source (which pass `None`).
+    /// `N% ctx` for the status row, or `None` when it is not shown: it is
+    /// shown whenever a usage source is attached (SVSB-AREQ3), or a figure
+    /// was pinned.
     pub fn context_percent_opt(&self) -> Option<u8> {
-        Some(self.context_percent)
+        (self.usage.attached() || self.context_percent_override.is_some())
+            .then(|| self.context_percent())
     }
 
-    /// Explicit override for the context percentage. Real sessions drive this from
-    /// [`TokenUsageVM`] via `TurnComplete` events; tests use it to pin a specific
-    /// value for color-threshold assertions.
+    /// Pin the `N% ctx` figure, for renders without a usage feed (the
+    /// color-threshold goldens). It wins over the ledger's figure.
     pub fn set_context_percent(&mut self, pct: u8) {
-        self.context_percent = pct;
+        self.context_percent_override = Some(pct);
     }
 
     /// Whether the `?` shortcut-help modal is open.
@@ -773,11 +792,6 @@ impl AgentSessionViewModel {
         self.show_shortcut_help = false;
     }
 
-    /// Recompute the stored context percentage from the live token accumulator.
-    fn refresh_context_percent(&mut self) {
-        self.context_percent = self.token_usage.usage_percentage_u8();
-    }
-
     pub fn toggle_context_sidebar(&mut self) {
         self.context_sidebar_visible = !self.context_sidebar_visible;
     }
@@ -792,21 +806,6 @@ impl AgentSessionViewModel {
 
     pub fn context_file_count(&self) -> usize {
         self.context_files.len()
-    }
-
-    pub fn context_tokens_used(&self) -> u64 {
-        self.token_usage.total_tokens()
-    }
-
-    pub fn context_tokens_total(&self) -> u64 {
-        self.token_usage.model_context_limit
-    }
-
-    /// Set the model context-window limit used to compute `Context: N%`
-    /// (e.g. from the resolved agent model). Refreshes the derived percentage.
-    pub fn set_context_window_limit(&mut self, limit: u64) {
-        self.token_usage.set_model_context_limit(limit);
-        self.refresh_context_percent();
     }
 
     /// Update context files from a ContextFiles SSE event.
@@ -1458,6 +1457,10 @@ impl AgentSessionViewModel {
                 Some(AgentSessionMsg::ForkAt(idx))
             }
             SwitchUi => Some(AgentSessionMsg::ToggleAgentActivityUi),
+            OpenContextBreakdown => {
+                self.context_sidebar_visible = true;
+                None
+            }
         }
     }
 

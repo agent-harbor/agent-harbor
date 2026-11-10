@@ -85,8 +85,11 @@ const fn follower(operation: KeyboardOperation, label: &'static str) -> LiveComm
 /// palette order: every command the session viewer's native view bound to a
 /// bare key before §6.0.5, except the ones that stayed the agent's (the
 /// arrows, `Tab`, `Enter`: `AGENT_PTY_PASSTHROUGH_OPERATIONS`) and `Esc`,
-/// which cancels leader mode. A follower is resolved against this table only,
-/// so a command missing here is unreachable in the live recorder. The
+/// which cancels leader mode; and the context breakdown
+/// (`keys:toggle-context-sidebar`, `specs/Session-Viewer-Status-Bar.md`
+/// SVSB-AREQ3), which opens its popup over the native view. A follower is
+/// resolved against this table only, so a command missing here is
+/// unreachable in the live recorder. The
 /// leader-mode status row lists the ones with a [`FollowerHint`], in this
 /// order (LRK-AREQ5: toggle, close, views, scroll).
 ///
@@ -118,6 +121,7 @@ pub const LIVE_RECORDER_COMMANDS: &[LiveCommand] = &[
     command(KeyboardOperation::ScrollDownThreeLines),
     command(KeyboardOperation::DraftNewTask),
     command(KeyboardOperation::ShowExecutionFollower),
+    command(KeyboardOperation::ToggleContextSidebar),
 ];
 
 /// The inbox commands, offered without the leader while an inbox source is

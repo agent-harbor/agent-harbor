@@ -208,6 +208,133 @@ pub(crate) fn render_view_frame(
     render_session_viewer(frame, view_model, &mut hit_registry, theme);
 }
 
+/// The standalone viewer's context figure and its breakdown popup
+/// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3, § Context breakdown,
+/// § Popups), for the `.ahr` replay viewer (`ah agent replay --viewer`).
+///
+/// It owns the view's usage source (the recording's records, counted by
+/// [`SessionUsage`], the one place a viewer counts them) and the status row's
+/// hit zones of the last frame, as the row registered them
+/// (`render_session_viewer`), so a click on `N% ctx` lands on exactly the
+/// cells it is drawn in. The popup is the one the switchable views draw
+/// ([`crate::view::context_breakdown::render_context_popup`]) from the same
+/// [`crate::view_model::context_breakdown::ContextBreakdownViewModel`]: while
+/// it is open it takes every key, and `Esc` or a click outside closes it.
+#[derive(Debug)]
+pub struct ViewerContextBreakdown {
+    usage: crate::view_model::context_breakdown::SessionUsage,
+    hits: HitTestRegistry<SessionViewerMouseAction>,
+    popup: bool,
+    popup_rect: Option<ratatui::layout::Rect>,
+}
+
+impl Default for ViewerContextBreakdown {
+    /// No usage source: no `N% ctx`, no popup.
+    fn default() -> Self {
+        Self::new(Default::default())
+    }
+}
+
+impl ViewerContextBreakdown {
+    /// The breakdown of the view whose usage source is `usage`.
+    pub fn new(usage: crate::view_model::context_breakdown::SessionUsage) -> Self {
+        Self {
+            usage,
+            hits: HitTestRegistry::new(),
+            popup: false,
+            popup_rect: None,
+        }
+    }
+
+    /// Show the usage source's `N% ctx` in `view_model`'s status row (none
+    /// when no source is attached).
+    pub fn apply_to(&self, view_model: &mut SessionViewerViewModel) {
+        view_model.set_footer_context_percent(self.usage.context_percent());
+    }
+
+    /// Whether the popup is open.
+    pub fn popup_open(&self) -> bool {
+        self.popup
+    }
+
+    /// Draw `view_model`'s frame, keeping its status row's hit zones, then
+    /// the popup above `N% ctx` while it is open.
+    pub fn render(
+        &mut self,
+        frame: &mut Frame,
+        view_model: &mut SessionViewerViewModel,
+        theme: &Theme,
+    ) {
+        self.hits.clear();
+        render_session_viewer(frame, view_model, &mut self.hits, theme);
+        self.popup_rect = None;
+        if self.popup {
+            let anchor = self
+                .hits
+                .zones()
+                .iter()
+                .find(|zone| matches!(zone.action, SessionViewerMouseAction::OpenContextBreakdown))
+                .map(|zone| zone.rect);
+            self.popup_rect = Some(crate::view::context_breakdown::render_context_popup(
+                frame,
+                frame.area(),
+                anchor,
+                self.usage.breakdown(),
+                theme,
+            ));
+        }
+    }
+
+    /// A left click at (`column`, `row`): on `N% ctx` it opens the popup;
+    /// while the popup is open, a click outside it closes it and one inside
+    /// does nothing else. Returns whether the click was taken.
+    pub fn handle_click(&mut self, column: u16, row: u16) -> bool {
+        if self.popup {
+            let inside = self.popup_rect.is_some_and(|r| {
+                column >= r.x && column < r.x + r.width && row >= r.y && row < r.y + r.height
+            });
+            if !inside {
+                self.close();
+            }
+            return true;
+        }
+        match self.hits.hit_test(column, row) {
+            Some(hit) if matches!(hit.action, SessionViewerMouseAction::OpenContextBreakdown) => {
+                self.popup = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A key: while the popup is open it takes every key and `Esc` closes
+    /// it; otherwise `keys:toggle-context-sidebar` (`F2`) opens it when the
+    /// row shows `N% ctx` (the post-record viewer keeps its bare keys,
+    /// `specs/ah-agent-record.md` §6.0.5). Returns whether the key was taken.
+    pub fn handle_key(&mut self, key: &KeyEvent) -> bool {
+        if self.popup {
+            if key.code == KeyCode::Esc {
+                self.close();
+            }
+            return true;
+        }
+        let opens = Settings::default().keymap().matches(
+            crate::settings::KeyboardOperation::ToggleContextSidebar,
+            key,
+        );
+        if opens && self.usage.attached() {
+            self.popup = true;
+            return true;
+        }
+        false
+    }
+
+    fn close(&mut self) {
+        self.popup = false;
+        self.popup_rect = None;
+    }
+}
+
 // TODO(M6): Replace `ah agent start --agent <type>` with the direct launcher
 // command `ah <type>` once the unified E2E test passes with the new flow.
 // See: milestones/CLI-Direct-Launchers.milestones.org M6
@@ -308,6 +435,8 @@ pub struct ViewerEventLoop {
     session_launcher:
         Option<std::sync::Arc<crate::view_model::dashboard_model::DashboardSessionLauncher>>,
     theme: Theme,
+    /// `N% ctx` and its breakdown popup (SVSB-AREQ3).
+    context: ViewerContextBreakdown,
 }
 
 impl ViewerEventLoop {
@@ -350,7 +479,15 @@ impl ViewerEventLoop {
             task_manager,
             session_launcher: None,
             theme,
+            context: ViewerContextBreakdown::default(),
         })
+    }
+
+    /// Attach the view's usage source (the recording's usage records): the
+    /// status row shows its `N% ctx`, which opens the breakdown.
+    pub fn set_session_usage(&mut self, usage: crate::view_model::context_breakdown::SessionUsage) {
+        self.context = ViewerContextBreakdown::new(usage);
+        self.context.apply_to(&mut self.view_model);
     }
 
     /// Configure the multiplexer-backed session launcher used by the
@@ -369,21 +506,10 @@ impl ViewerEventLoop {
             update_row_metadata_with_autofollow(&mut self.view_model, &self.config);
 
             // Draw the UI
-            let config_ref = &self.config;
-            let exit_confirmation = self.view_model.exit_confirmation_armed;
-            let recorded_dims = self.view_model.recording_dims();
             let view_model_ptr = &mut self.view_model;
             let theme = &self.theme;
-            self.terminal.draw(|f| {
-                render_view_frame(
-                    f,
-                    view_model_ptr,
-                    config_ref,
-                    exit_confirmation,
-                    recorded_dims,
-                    theme,
-                );
-            })?;
+            let context = &mut self.context;
+            self.terminal.draw(|f| context.render(f, view_model_ptr, theme))?;
 
             // Handle input with timeout
             if event::poll(Duration::from_millis(100))? {
@@ -444,6 +570,10 @@ impl ViewerEventLoop {
 
     /// Handle keyboard input, returns true if should quit
     async fn handle_key(&mut self, key: KeyEvent) -> io::Result<bool> {
+        // The context breakdown popup takes every key while open (§ Popups).
+        if self.context.handle_key(&key) {
+            return Ok(false);
+        }
         // Clear exit confirmation on any non-ESC key
         if !matches!(key.code, ratatui::crossterm::event::KeyCode::Esc) {
             self.view_model.exit_confirmation_armed = false;
@@ -555,6 +685,9 @@ impl ViewerEventLoop {
     /// Handle mouse input (the scroll wheel)
     fn handle_mouse(&mut self, mouse: MouseEvent) {
         match mouse.kind {
+            event::MouseEventKind::Down(event::MouseButton::Left) => {
+                self.context.handle_click(mouse.column, mouse.row);
+            }
             event::MouseEventKind::ScrollUp | event::MouseEventKind::ScrollLeft => {
                 // ScrollLeft included: Ghostty+tmux 3.6 encodes vertical wheel as
                 // SGR buttons 6/7 (horizontal) instead of 4/5 (vertical).

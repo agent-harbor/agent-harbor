@@ -259,6 +259,9 @@ pub enum SessionViewerMouseAction {
     /// Click on the inbox segment's `‹` / `›` (LRK-AREQ7).
     InboxPrev,
     InboxNext,
+    /// Click on `N% ctx`: open the context breakdown popup
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3).
+    OpenContextBreakdown,
 }
 
 /// What the live recorder's native status row shows besides the session
@@ -617,8 +620,8 @@ pub struct SessionViewerViewModel {
 
     /// Context-window usage percentage for the unified footer, propagated from
     /// the co-owned Agent Activity model by the switchable session loop (which is
-    /// the only component with a live token source). `None` when no token source
-    /// is attached (standalone native renders), which hides `Context: N%`.
+    /// the only component with a live usage source). `None` when no token source
+    /// is attached (standalone native renders), which hides `N% ctx`.
     pub footer_context_percent: Option<u8>,
 
     /// Whether the `?` keyboard-shortcut help modal is open. Mirrors the Agent
@@ -1777,8 +1780,8 @@ impl SessionViewerViewModel {
     }
 
     /// Context-window usage percentage for the unified footer, or `None` to hide
-    /// `Context: N%` (no token source attached). Set by the switchable session
-    /// loop from the co-owned Agent Activity model's live token usage.
+    /// `N% ctx` (no usage source attached). Set by the switchable session
+    /// loop from the co-owned Agent Activity model's `N% ctx` (LRC-AREQ3).
     pub fn footer_context_percent(&self) -> Option<u8> {
         self.footer_context_percent
     }

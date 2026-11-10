@@ -185,8 +185,10 @@ binary (e.g., `/bin/cat`, `/usr/bin/env`), the hooks will not propagate to that 
 With SIP disabled those binaries honour `DYLD_*`, but most of them are `arm64e` images
 the kernel runs with pointer authentication enabled, and dyld terminates them rather
 than load an `arm64` library. The propagation hooks never propagate into an image that
-cannot take the libraries (`exec_image_compat`); the shells and plugin hosts (`/bin/bash`,
-`/bin/zsh`, `perl`, …) run with pointer authentication disabled and keep them.
+cannot take the libraries (`exec_image_compat`). Before macOS 26.5.1 the shells and plugin
+hosts (`/bin/bash`, `/bin/zsh`, `perl`, …) ran with pointer authentication disabled and kept
+them; on macOS 26.5.1 the kernel enables it for `/bin/sh`, `/bin/bash`, `/bin/zsh` and `perl`
+as well, so they are withheld the libraries too, and what they execute runs unhooked.
 
 A `#!/usr/bin/env NAME` script (how npm installs Node.js tools) is executed through `NAME`
 directly — `[NAME, script, args…]`, what `env` would run — when `NAME`, found in the

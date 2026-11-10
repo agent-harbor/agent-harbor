@@ -288,6 +288,36 @@ For a local launch, native discovery is fail-closed and requires all of:
    inspect. A concurrent launch against the same workspace and shared native
    home fails before spawn. Concurrent launches against different workspaces,
    or the same workspace with distinct isolated native homes, remain valid.
+   The lease is Agent Harbor state and is never written into the native home:
+   with `--home-isolation host` that home is the caller's own (Agent Harbor
+   writes nothing under it; Credentials-Management.md § "Stored accounts with
+   the host HOME"). It is a lock file in one per-user directory that no
+   environment variable moves, so recorders with different `AH_HOME`s, state
+   roots, `TMPDIR`s or build channels still contend on it (the native home it
+   guards is shared by every channel; Local-State-Channels.md § "State
+   roots"):
+   - macOS: `ah-native-session-leases/` in the per-user temporary directory
+     `confstr(_CS_DARWIN_USER_TEMP_DIR)` reports (`/var/folders/…/T/`), which
+     the system creates for that user alone;
+   - other Unix: `/tmp/ah-native-session-leases-<euid>/`, created `0700`. A
+     symlink there, or a directory another account owns, is refused and the
+     launch fails before spawn. There is no fallback location: any location
+     the user could compute instead, the other account could create first
+     too, and one that only some recorders use would not exclude the others;
+   - Windows: `<FOLDERID_LocalAppData>\ah-native-session-leases\`.
+
+   The file is named by a digest of the agent, the root's canonical path and
+   the canonical workspace. The root is keyed by path rather than filesystem
+   identity because it may not exist yet: a launch before the agent first
+   creates it and a launch after must contend on one lease. Lease files are
+   not removed on release, since removing a lock file races with the next
+   locker. Temporary-directory cleaners remove files by age
+   (`systemd-tmpfiles` at 10 days by default for `/tmp`; macOS `dirhelper` at
+   3 days), so a lease is held only while its path still names the locked
+   file: the recorder checks this after locking, and a running watcher
+   refreshes the file's times hourly and fails closed if the file was removed
+   or replaced.
+
 4. A pre-spawn baseline limits replay and descriptor use, but is only an
    additional boundary and never ownership proof by itself. Without an expected
    native session ID supplied by the launcher, every ordinary session file in
@@ -328,7 +358,12 @@ For a local launch, native discovery is fail-closed and requires all of:
    forwarding stops. The lease remains held until all per-file forwarders stop.
 5. Discovery canonicalizes roots, pins each root's filesystem identity while
    acquiring its lease, and rejects session-file symlinks. A replaced root
-   terminates discovery. A forwarder revalidates the pinned file identity and
+   terminates discovery. The recorder never creates a root: one that does not
+   exist yet is watched at its prospective canonical path (its deepest
+   existing ancestor, canonicalized, joined with the plain names below it),
+   has no pre-spawn baseline, and is pinned when discovery first finds it, as
+   a real directory still reached at that path; from then on it is held to
+   that identity like any other root. A forwarder revalidates the pinned file identity and
    ownership metadata before emitting each event, and stops if the path is
    replaced or its proof changes. A shared store present in the pre-spawn
    baseline must also retain that exact filesystem identity; replacing the

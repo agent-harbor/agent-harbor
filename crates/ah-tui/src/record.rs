@@ -2607,6 +2607,31 @@ mod session_metadata_tests {
     }
 }
 
+/// The usage records of the finalized recording at `path`, queued as the
+/// session events a viewer folds in (`crate::view_model::recorded_usage_events`);
+/// `None` when the recording cannot be read or holds none.
+pub fn recorded_usage_event_feed(
+    path: &std::path::Path,
+) -> Option<crossbeam_channel::Receiver<ah_core::SessionEvent>> {
+    let events = match ah_recorder::AhrReader::new(path).and_then(|mut r| r.read_all_events()) {
+        Ok(events) => events,
+        Err(error) => {
+            warn!(%error, path = %path.display(), "cannot read the recording's usage records");
+            return None;
+        }
+    };
+    let usage = crate::view_model::recorded_usage_events(&events);
+    if usage.is_empty() {
+        return None;
+    }
+    let (tx, rx) = crossbeam_channel::unbounded();
+    for event in usage {
+        // The receiver is held right here; a send cannot fail.
+        let _ = tx.send(event);
+    }
+    Some(rx)
+}
+
 fn write_session_event_record(
     session: &RecordingSession,
     event: &SessionEvent,
@@ -15217,7 +15242,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 )),
                                 _ => None,
                             };
-                            // Also redraws the native footer's `Context: N%`.
+                            // Also redraws the native footer's `N% ctx`.
                             if switchable.feed_contract_session_event(event) {
                                 needs_redraw = true;
                                 // LRC-AREQ1: what the live view's usage ledger
@@ -16807,8 +16832,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             earliest_buffered_byte: 0,
             backlog_floor_rx: None,
             follower_updates_rx: None,
-            // Post-record playback is not a joined shared session.
-            live_session_event_rx: None,
+            // The recording's usage records (LRC-AREQ1), read back from the
+            // finalized AHR, are the viewer's usage source: they reach the
+            // Agent Activity model the way every view's events do, so the
+            // status row shows `N% ctx` (`specs/Session-Viewer-Status-Bar.md`
+            // SVSB-AREQ3). Post-record playback is not a joined shared session.
+            live_session_event_rx: out_file.as_deref().and_then(recorded_usage_event_feed),
             shared_view_banner: None,
             has_native_view: true,
         };
@@ -21387,6 +21416,38 @@ mod passthrough_otel_tests {
         }
     }
 
+    /// A POSIX shell to record as the agent that the recorder will give the
+    /// command-trace shim, so the live Anti-Halting Monitor starts its
+    /// command-trace bridge and exports `AH_CMDTRACE_SOCKET` to it.
+    ///
+    /// The recorder starts no bridge for an agent it may not inject the shim
+    /// into (`execute_with_passthrough_api`, `passthrough_image_blocker`), and
+    /// on macOS whether that holds for Apple's own shells is the kernel's
+    /// per-version decision: `/bin/sh` is an `arm64e` image, and since macOS
+    /// 26.5.1 the kernel runs it with pointer authentication enabled, so dyld
+    /// would terminate it with the `arm64` shim inserted
+    /// (`specs/Command-Execution-Tracing.md` § 7; measured in
+    /// `exec_image_compat`'s system-tools test). So the shell is chosen by the
+    /// recorder's own verdict ([`ah_agents::recorded_image_blocker`]) rather
+    /// than hardcoded: `/bin/sh` wherever it can take the shim (always off
+    /// macOS), else the development shell's `sh` or `bash` from `PATH`.
+    fn shim_injectable_shell() -> PathBuf {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        std::iter::once(PathBuf::from("/bin/sh"))
+            .chain(std::env::split_paths(&path).flat_map(|dir| [dir.join("sh"), dir.join("bash")]))
+            .find(|shell| {
+                shell.is_file()
+                    && ah_agents::recorded_image_blocker(&shell.to_string_lossy()).is_none()
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "no shell the command-trace shim can be injected into: /bin/sh cannot take \
+                     it here, and no other sh or bash is on PATH; run inside the development \
+                     shell"
+                )
+            })
+    }
+
     fn emitter(receiver: &OtlpHttpReceiver) -> ah_otel::TelemetryEmitter {
         let config: ah_config_types::telemetry::OtelConfig =
             serde_json::from_value(serde_json::json!({
@@ -21473,7 +21534,7 @@ mod passthrough_otel_tests {
 
         let telemetry_emitter = emitter(&receiver);
         let mut args = super::session_metadata_tests::minimal_record_args();
-        args.command = "/bin/sh".to_string();
+        args.command = shim_injectable_shell().to_string_lossy().into_owned();
         args.args = vec!["-c".to_string(), script];
         args.headless = true;
         args.passthrough = true;

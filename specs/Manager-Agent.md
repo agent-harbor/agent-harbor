@@ -1300,6 +1300,53 @@ yet produced one, it performs the **same heavy web research** at that point to m
 decision. The small per-request state records whether a recommendation already exists so the
 Manager doesn't redo the work.
 
+### The evaluation scheduler
+
+**Operator decision (2026-11-10).** The evaluation scheduler lives in Rust, in
+the REST server and the daemon (both run `ah-rest-server`). It keeps one timer
+per waiting item, and at the fire time that the item's timing mode computes it
+calls `DecisionFramework::decide` and carries out the decision. It does this for
+every session the server sees: sessions it launched, and the direct sessions that
+daemons register with it.
+
+Before this decision, the timing mode
+([Inbox-Prioritization.md → Deadline-anchored timing](Inbox-Prioritization.md#deadline-anchored-timing))
+was resolved and carried to the executor, but nothing fired it. The TypeScript
+loop driver's `ManagerHeartbeatRunner` runs when a phase ends, not at a time it
+was given, and so it does not schedule evaluations.
+
+- **The schedule.** The fire time is
+  `ah_manager_agent::decision::timing::evaluation_at`. Its inputs are the item's
+  entry time, the item's
+  [answering timeline](Agent-Question-Automation.md#the-answering-timeline)
+  (`time-to-answer`, or an explicit autonomy curve), the server's cache-warmth
+  estimate and stake for the session, and the recorded decision times
+  (`DecisionTimes`).
+- **Re-planning and cancelling.** A timer is re-planned when the session's
+  warmth estimate changes. It is cancelled when the operator answers, which ends
+  the timeline. It is held while the operator has the item open, as the
+  answering timeline says.
+- **At the fire time** the scheduler runs the decision under the item's
+  `--auto-answer` boundary and delivers it through `Session::deliver`
+  (§ How a decision is delivered). A deadline evaluation obeys the rule of
+  `deadline_step`: a category that is not permitted may only `continue`, and a
+  session held on its question receives nothing.
+
+The operator's decision leaves three questions open. These are proposed and not
+approved:
+
+- ☐ _An evaluation that defers._ Under `cache-deadline`, a deadline evaluation
+  that defers re-plans the item on the elapsed schedule. Without that, nothing
+  would evaluate the item again.
+- ☐ _When warmth is judged._ Warmth is judged when the evaluation is planned or
+  re-planned, not when it fires. For lifetimes of ten minutes or less, the fire
+  time falls inside the estimate's reach margin, where the state reads
+  `expiring`. A check made at fire time would therefore drop the deadline it
+  was scheduled on.
+- ☐ _The bias the elapsed schedule waits for._ When an autonomy curve governs an
+  item, no spec yet names the bias at which the Manager acts, so the scheduler
+  cannot turn the curve into a fire time.
+
 ### How a decision is delivered
 
 When the Manager acts on a session, it delivers through the [`Session`](Session-Lifecycle.md)

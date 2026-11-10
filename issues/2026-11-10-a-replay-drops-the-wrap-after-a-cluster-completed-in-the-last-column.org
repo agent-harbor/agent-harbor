@@ -1,0 +1,39 @@
+#+TITLE: A replay does not rebuild a cluster completed in the last column of a row that then wraps
+* Issue
+  :PROPERTIES:
+  :status: filed (UX hunt, 2026-11-10; found by a sweep while landing the replayed-join fix)
+  :recorded: 2026-11-10
+  :observed_in: vt100 fork blocksense-network/vt100-rust agent-harbor fb1bf65 and 2f692e5
+  :area: the vt100 fork's formatted output (contents_formatted, rows_formatted, contents_diff) for a narrow last-column cell whose contents are two columns wide
+  :related: specs/ah-agent-record.md §7.2 ("A character with VS16 is two columns wide", "An emoji cluster is one cell")
+  :END:
+
+* Observed
+
+  A cluster completed in the agent's last column (a second regional
+  indicator after a first, or VS16 after an emoji base) stays one column
+  wide there, with the cursor on it rather than waiting to wrap (§7.2). When
+  the row later wraps, the parser's formatted output does not rebuild the
+  screen: replayed, the row's cells or its wrap differ. A minimal input
+  found by a randomized sweep, on an 80x24 screen:
+
+  =ESC[3;47H ESC[2;78H 👍 ESC[P 🇬 ESC[X 🇬 BS ESC[C 🔥 BS CR a=
+
+  leaves the flag 🇬🇬 in column 79 of row 1, the row wrapped, and
+  =contents_formatted=, =rows_formatted= and =contents_diff= all fail to
+  reproduce it (=helpers::assert_reproduces_state= in the fork's tests).
+  The same input with =x= in place of each regional indicator is rebuilt
+  exactly. It fails the same way at fb1bf65, before the fix for emoji
+  cells written apart, so it is a separate limit.
+
+* Expected
+
+  Formatted output rebuilds the screen it came from.
+
+* Not yet known
+
+  - Whether any agent completes a cluster in its last column and then
+    wraps the row.
+  - Whether it is the same family as the closed DCH-moved VS16 cell (a
+    narrow cell holding two-column contents), which was closed as
+    matching tmux's client.

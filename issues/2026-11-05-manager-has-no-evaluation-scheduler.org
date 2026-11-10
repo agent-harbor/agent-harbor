@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: decided (operator, 2026-11-10); implementation pending
   :recorded: 2026-11-05
   :observed_in: agent-harbor inbox @ cc8554b6df5 (code read)
   :area: packages/loop-driver (ManagerHeartbeatRunner, smart-loop strategy), crates/ah-manager-agent/src/decision (DecisionFramework, timing), crates/ah-core/src/task_executor.rs (ExecutorConfig)
@@ -74,3 +74,12 @@
     gives the time for a bias, but no spec names the bias at which the
     Manager acts, so the elapsed delay for an item governed by a curve is
     undefined.
+
+* Decision (2026-11-10)
+
+  The operator decided where the scheduler lives: in Rust, in the REST
+  server and the daemon. It keeps one timer per waiting item, and at the
+  fire time computed by the item's timing mode it calls
+  =DecisionFramework::decide=, for every session the server sees. This is
+  written into =specs/Manager-Agent.md= § The evaluation scheduler. The
+  three questions above are recorded there as proposals, not yet approved.

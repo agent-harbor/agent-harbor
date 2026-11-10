@@ -15,7 +15,7 @@
 //! mid-word. Native live recorder of a Claude Code session:
 //!
 //! ```text
-//!   ⛨ 0 halts prevented • ◳ 5 changes recorded · 412 MB      Context: 34%  Ctrl+^ to execute AH commands
+//!   ⛨ 0 halts prevented • ◳ 5 changes recorded · 412 MB      34% ctx  Ctrl+^ to execute AH commands
 //! ```
 //!
 //! View-specific overlays that replace the row (the native exit-confirmation
@@ -64,8 +64,8 @@ pub fn status_row_inset(agent: Option<AgentSoftware>) -> u16 {
         .unwrap_or(DEFAULT_STATUS_ROW_INSET)
 }
 
-/// Threshold-based color for the `Context: N%` figure, shared with the context
-/// sidebar's usage line:
+/// Threshold-based color for the `N% ctx` figure, shared with the context
+/// breakdown's occupancy row:
 /// - `< 80%` → normal text; `80–94%` → warning; `>= 95%` → error.
 pub fn context_color(pct: u8, theme: &Theme) -> Color {
     if pct >= 95 {
@@ -95,7 +95,7 @@ pub enum WidgetKind {
     Halts,
     /// `◳ N changes recorded · S MB` (SVSB-AREQ1).
     Changes,
-    /// `Context: N%`.
+    /// `N% ctx` (SVSB-AREQ3).
     Context,
     /// `<key> Switch to <destination> TUI` (SVSB-AREQ4).
     Switch,
@@ -199,14 +199,15 @@ impl<K> StatusWidget<K> {
         })
     }
 
-    /// `Context: N%`, colored by [`context_color`].
-    pub fn context(percent: u8, theme: &Theme) -> Self {
+    /// `N% ctx`, colored by [`context_color`]; a click on it opens the
+    /// context breakdown (SVSB-AREQ3).
+    pub fn context(percent: u8, theme: &Theme, hit: K) -> Self {
         Self {
             kind: WidgetKind::Context,
             forms: vec![vec![Piece::new(
-                format!("Context: {percent}%"),
+                format!("{percent}% ctx"),
                 Style::default().fg(context_color(percent, theme)),
-                None,
+                Some(hit),
             )]],
         }
     }
@@ -346,7 +347,7 @@ const NARROWING_STEPS: &[&[(WidgetKind, Level)]] = &[
     // 10. The changes segment, then the halts segment.
     &[(WidgetKind::Changes, Level::Dropped)],
     &[(WidgetKind::Halts, Level::Dropped)],
-    // 12. `Context: N%`, last of all.
+    // 12. `N% ctx`, last of all.
     &[(WidgetKind::Context, Level::Dropped)],
 ];
 
@@ -623,7 +624,7 @@ mod tests {
     }
 
     /// A row of every widget the views use: inbox (optional), halts, changes,
-    /// then `Context: 45%`, the switch affordance and the leader caption.
+    /// then `45% ctx`, the switch affordance and the leader caption.
     fn full_row(inset: u16, inbox: bool, snapshots: FsSnapshotMode) -> StatusRow<&'static str> {
         let theme = Theme::default();
         let vm = indicators(snapshots);
@@ -635,7 +636,7 @@ mod tests {
                 StatusWidget::changes(&vm, &theme),
             ],
             [
-                Some(StatusWidget::context(45, &theme)),
+                Some(StatusWidget::context(45, &theme, "context")),
                 StatusWidget::switch(SWITCH, SWITCH_SHORT, &theme, "switch"),
                 StatusWidget::leader(&[CAPTION, CAPTION_SHORT, CAPTION_KEY], &theme, "leader"),
             ],
@@ -676,7 +677,7 @@ mod tests {
     fn vocabulary() -> Vec<String> {
         let vm = indicators(FsSnapshotMode::Enabled);
         let all = format!(
-            "{} {} Context: 45% {SWITCH} {CAPTION} \u{2022} \u{2039} 3 \u{203a}",
+            "{} {} 45% ctx {SWITCH} {CAPTION} \u{2022} \u{2039} 3 \u{203a}",
             vm.halts_label(),
             vm.changes_label(),
         );
@@ -715,6 +716,7 @@ mod tests {
                                 "leader" => &[CAPTION, CAPTION_SHORT, CAPTION_KEY],
                                 "prev" => &["\u{2039}"],
                                 "next" => &["\u{203a}"],
+                                "context" => &["45% ctx"],
                                 other => panic!("unexpected hit zone {other}"),
                             };
                             assert!(
@@ -734,7 +736,7 @@ mod tests {
     /// shortens, then the switch affordance, then the halts and changes take
     /// their compact forms, the changes its disk size off, the caption its
     /// key-only form; then the changes and halts segments drop and
-    /// `Context: N%` last. A row too narrow for that gives up the switch
+    /// `N% ctx` last. A row too narrow for that gives up the switch
     /// affordance and lays the rest out afresh, then the caption.
     #[test]
     fn status_row_narrows_in_the_specified_order() {
@@ -744,36 +746,34 @@ mod tests {
         let compact = "\u{26E8} 3 \u{2022} \u{25F3} 5 \u{00B7} 412 MB";
         let cases: &[(u16, String)] = &[
             (
-                130,
-                format!("{halts} \u{2022} {changes} Context: 45% {SWITCH} {CAPTION}"),
+                125,
+                format!("{halts} \u{2022} {changes} 45% ctx {SWITCH} {CAPTION}"),
             ),
             (
-                115,
-                format!("{halts} \u{2022} {changes} Context: 45% {SWITCH} {CAPTION_SHORT}"),
+                110,
+                format!("{halts} \u{2022} {changes} 45% ctx {SWITCH} {CAPTION_SHORT}"),
             ),
             (
-                102,
-                format!("{halts} \u{2022} {changes} Context: 45% {SWITCH_SHORT} {CAPTION_SHORT}"),
+                97,
+                format!("{halts} \u{2022} {changes} 45% ctx {SWITCH_SHORT} {CAPTION_SHORT}"),
             ),
             (
-                70,
-                format!("{compact} Context: 45% {SWITCH_SHORT} {CAPTION_SHORT}"),
+                65,
+                format!("{compact} 45% ctx {SWITCH_SHORT} {CAPTION_SHORT}"),
             ),
             (
-                60,
-                format!(
-                    "\u{26E8} 3 \u{2022} \u{25F3} 5 Context: 45% {SWITCH_SHORT} {CAPTION_SHORT}"
-                ),
+                55,
+                format!("\u{26E8} 3 \u{2022} \u{25F3} 5 45% ctx {SWITCH_SHORT} {CAPTION_SHORT}"),
             ),
             (
-                45,
-                format!("\u{26E8} 3 \u{2022} \u{25F3} 5 Context: 45% {SWITCH_SHORT} {CAPTION_KEY}"),
+                40,
+                format!("\u{26E8} 3 \u{2022} \u{25F3} 5 45% ctx {SWITCH_SHORT} {CAPTION_KEY}"),
             ),
             (
-                38,
-                format!("\u{26E8} 3 Context: 45% {SWITCH_SHORT} {CAPTION_KEY}"),
+                33,
+                format!("\u{26E8} 3 45% ctx {SWITCH_SHORT} {CAPTION_KEY}"),
             ),
-            (32, format!("Context: 45% {SWITCH_SHORT} {CAPTION_KEY}")),
+            (27, format!("45% ctx {SWITCH_SHORT} {CAPTION_KEY}")),
             (16, format!("{SWITCH_SHORT} {CAPTION_KEY}")),
             // Too narrow for the switch affordance: it is given up and the
             // rest lays out afresh in the room left.
@@ -805,7 +805,7 @@ mod tests {
         let (cells, _) = render(130, &row);
         assert_eq!(
             words(&cells),
-            format!("\u{26E8} 3 halts prevented Context: 45% {SWITCH} {CAPTION}")
+            format!("\u{26E8} 3 halts prevented 45% ctx {SWITCH} {CAPTION}")
         );
     }
 
@@ -822,7 +822,7 @@ mod tests {
                 "{pad}\u{2039} 3 \u{203a} \u{2022} \u{26E8} 3 halts prevented \u{2022} \
                  \u{25F3} 5 changes recorded \u{00B7} 412 MB"
             );
-            let right = format!("Context: 45%  {SWITCH}  {CAPTION}{pad}");
+            let right = format!("45% ctx  {SWITCH}  {CAPTION}{pad}");
             let spacer = 160 - left.width() - right.width();
             assert_eq!(
                 text(&cells),
@@ -888,7 +888,7 @@ mod tests {
 
     /// The live recorder's relay notice takes the left edge after the gutter
     /// and leaves the rest of the row to the widgets, which still show
-    /// `Context: N%`.
+    /// `N% ctx`.
     #[test]
     fn the_relay_notice_takes_the_left_edge_and_keeps_the_row() {
         let row = full_row(2, false, FsSnapshotMode::Enabled);
@@ -909,6 +909,6 @@ mod tests {
             text.starts_with("  \u{26a0} terminal not draining "),
             "{text}"
         );
-        assert!(words(&cells).contains("Context: 45%"), "{text}");
+        assert!(words(&cells).contains("45% ctx"), "{text}");
     }
 }

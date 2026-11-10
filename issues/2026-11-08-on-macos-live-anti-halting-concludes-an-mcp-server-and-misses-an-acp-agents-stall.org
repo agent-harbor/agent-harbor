@@ -135,6 +135,41 @@
   regression test =crates/ah-command-trace-shim/tests/stacked_shim_copies_macos.rs=.
   The cell passes on m3 since. It never depended on the SIP decision above.
 
+** macOS 26.5.1: turning SIP off no longer restores system-shell tracing (2026-11-10)
+
+  A second, independent reason the system shells cannot carry the shim. On
+  macOS 26.5.1 (Darwin 25.5.0, m3) the kernel runs =/bin/sh=, =/bin/bash=,
+  =/bin/zsh= and =/usr/bin/perl= with pointer authentication *enabled*
+  (measured by =exec_image_compat='s
+  =test_system_tools_follow_the_kernels_pointer_authentication_decision=: all
+  ten Apple tools it probes now answer =PointerAuthentication=). dyld would
+  terminate such an =arm64e= process with the =arm64= shim inserted, so
+  =injection_verdict= withholds the shim from them *whatever the SIP state*.
+  Before 26.5.1 those four ran with it disabled, and the specs said they were
+  traced; a SIP-disabled Mac (=ah-vm-provision= =sipoff=) therefore used to
+  trace what a system shell =exec=s and no longer does.
+
+  Consequences, observed rather than inferred:
+
+  - =ah_agents::recorded_image_blocker("/bin/sh")= is =Some= on m3, so the
+    passthrough recorder warns and starts no command-trace bridge for an agent
+    recorded as =/bin/sh= (=record.rs= =passthrough_image_blocker=); the ACP
+    client likewise gives such an agent no shim. The ah-tui test
+    =passthrough_recorder_exports_its_session_turn_and_command_spans_and_hands_off_turns=
+    failed on this for that reason and now records a shell the recorder can
+    inject into (the dev shell's =sh= / =bash=).
+  - For the decision above: option 3 now describes every 26.5.1 host, not only
+    SIP-enabled ones, and option 1 would only help with copies the kernel
+    lets load an =arm64= library. A plain =arm64= build (the dev shell's Nix
+    =bash= is one; =recorded_image_blocker= accepts it) qualifies; whether a
+    copied Apple =arm64e= shell would be run with pointer authentication
+    disabled was not measured.
+
+  The specs were corrected to state the per-release behaviour
+  (=specs/Command-Execution-Tracing.md= § 7, =specs/Agent-Anti-Halting.md=
+  "Shim safety"); they still promise nothing that compensates, which is this
+  issue's open decision.
+
 * Related
 
   - [[file:2026-10-20-macos-withholds-another-process-environment.org][2026-10-20-macos-withholds-another-process-environment]]: once suspected as the cause of the first failure; ruled out by the root cause above.

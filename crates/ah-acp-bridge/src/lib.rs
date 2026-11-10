@@ -816,6 +816,21 @@ pub fn task_event_to_notification(
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
+        // The same projection as the wire `LlmUsage` arm of
+        // `session_event_to_notification`.
+        CoreSessionEvent::LlmUsage { record, ts } => (
+            agent_chunk(&format!("[llm_usage] {} {}", record.model, record.role)),
+            json!({
+                "type": "llm_usage",
+                "requestId": record.request_id,
+                "role": record.role,
+                "model": record.model,
+                "usage": record.usage,
+                "estimated": record.estimated,
+                "source": record.source,
+                "timestamp": ts.timestamp_millis(),
+            }),
+        ),
     };
 
     SessionNotification {

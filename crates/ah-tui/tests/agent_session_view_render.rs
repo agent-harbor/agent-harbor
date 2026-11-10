@@ -661,34 +661,60 @@ fn test_background_fills_entire_area_when_task_entry_hidden() {
     }
 }
 
-/// Verifies the footer `Context: N%` is sourced from live token usage: after a
-/// `TurnComplete` event carrying real input/output token counts, the percentage
-/// equals round(100 * used / context_window) — and is NOT the former hardcoded
-/// constant 45.
+/// Verifies the footer `N% ctx` is the last main request's usage record over
+/// its model's window (`specs/LLM-Request-Capture.md` LRC-AREQ3), not the sum
+/// of `TurnComplete` counts it replaced, and is hidden until a usage source
+/// is attached (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3).
 #[test]
-fn test_render_footer_context_reflects_token_usage() {
+fn test_render_footer_context_reflects_the_last_main_request() {
     let theme = Theme::default();
-    // 60,000 total tokens against the default 200K context window → 30%.
+    // The agent's turn counts sum to 60,000 tokens (30% of 200K) ...
     let events = vec![ah_core::SessionEvent::TurnComplete {
         stop_reason: "end_turn".into(),
         input_tokens: 50_000,
         output_tokens: 10_000,
         ts: chrono::Utc::now(),
     }];
-    let vm = support::vm_with_events("footer-tokens", events, 3);
-    assert_eq!(vm.context_percent(), 30, "60K/200K rounds to 30%");
-    assert_eq!(vm.context_tokens_used(), 60_000);
-    assert_eq!(vm.context_tokens_total(), 200_000);
-
+    let mut vm = support::vm_with_events("footer-tokens", events, 3);
+    // ... which no longer make a figure, and without a usage source none is shown.
+    assert_eq!(vm.context_percent_opt(), None);
     let buffer = render_buffer(&vm, 100, 12, &theme);
     assert!(
-        find_text(&buffer, "Context: 30%").is_some(),
-        "footer shows the live token-derived context percentage"
+        find_text(&buffer, "% ctx").is_none(),
+        "no usage source, no `N% ctx`"
     );
+
+    // The last main request: 20,000 cached + 4,000 uncached input + 2,000
+    // output on a 200K-window model, 13%.
+    let record = ah_rest_api_contract::SessionLlmUsageEvent {
+        request_id: b"req_main-1".to_vec(),
+        role: b"main".to_vec(),
+        model: b"claude-sonnet-4-5".to_vec(),
+        usage: Some(std::sync::Arc::new(ah_rest_api_contract::TokenUsage {
+            input_tokens: Some(4_000),
+            cache_read_input_tokens: Some(20_000),
+            cache_creation_input_tokens: Some(0),
+            output_tokens: Some(2_000),
+            ..ah_rest_api_contract::TokenUsage::default()
+        })),
+        source: b"local-proxy".to_vec(),
+        completed_at_ms: 1,
+        ..Default::default()
+    };
+    // The record arrives as every view's events do: the contract event,
+    // through the shared conversion.
     assert!(
-        find_text(&buffer, "Context: 45%").is_none(),
-        "the old hardcoded 45% must not appear"
+        vm.handle_session_event(&ah_core::session_event_from_contract(
+            ah_rest_api_contract::SessionEvent::LlmUsage(record)
+        ))
     );
+    assert_eq!(vm.context_percent(), 13, "26K/200K rounds to 13%");
+    let buffer = render_buffer(&vm, 100, 12, &theme);
+    assert!(
+        find_text(&buffer, "13% ctx").is_some(),
+        "footer shows the last request"
+    );
+    assert!(find_text(&buffer, "30% ctx").is_none(), "not the turn sum");
 }
 
 /// Verifies `?` opens the keyboard-shortcut help modal and that it lists the
@@ -729,7 +755,7 @@ fn test_render_footer_context_critical() {
     let mut vm = support::vm_with_events("footer-critical", vec![], 3);
     vm.set_context_percent(96);
     let buffer = render_buffer(&vm, 80, 12, &theme);
-    let (rx, ry) = find_text(&buffer, "Context: 96%").expect("critical context text visible");
+    let (rx, ry) = find_text(&buffer, "96% ctx").expect("critical context text visible");
     let style = style_at(&buffer, rx, ry);
     assert_eq!(style.fg, Some(theme.error));
 }
@@ -758,10 +784,11 @@ fn test_render_footer_health_indicators_when_wide() {
         find_text(&buffer, "5 changes recorded").is_some(),
         "footer shows the changes-recorded indicator on a wide terminal"
     );
-    // The context status remains visible alongside the health indicators. With
-    // no TurnComplete events ingested the live token usage is 0, so the metric
-    // honestly reads 0% (rather than the former hardcoded 45%).
-    assert!(find_text(&buffer, "Context: 0%").is_some());
+    // `N% ctx` is shown alongside the health indicators once a usage source
+    // is attached (SVSB-AREQ3); before any request it honestly reads 0%.
+    vm.attach_usage_source();
+    let buffer = render_buffer(&vm, 160, 12, &theme);
+    assert!(find_text(&buffer, "0% ctx").is_some());
 }
 
 /// Verifies hero card renders below fork tooltip when active.

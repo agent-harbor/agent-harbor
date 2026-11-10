@@ -1,4 +1,4 @@
-# UX-hunt queue: hand-off (2026-11-08, updated 2026-11-09)
+# UX-hunt queue: hand-off (2026-11-08, updated 2026-11-10)
 
 State of the UX-hunt queue when its session stopped at its context limit,
 for the session that picks it up. Each item is an open issue under
@@ -78,20 +78,36 @@ when that build ends. Arm a Monitor on the repo's HEAD (it fires on the
 reviewer's commit) and, when it expires, read the reviewer's logs and
 resume it with the result.
 
+Third and fourth sessions (ux-hunt4, ux-hunt5, 2026-11-09/10):
+
+| Item                                                                                           | Commits                                                           |
+| ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| 1: one-row screen / wide-line panic                                                            | fork fb1bf65; def985f24, 0d30bdcea, fc9cabe97 (close)             |
+| 2: DCH-moved VS16 cell closed as matching tmux's client (manager decision)                     | 50d2c07c3 (record), ab8c0ce23 (close)                             |
+| 3: emoji cells written apart stay apart on replay                                              | fork 2f692e5; 134b09402, 7f3a85172 (new issue), 238b0b5ef (close) |
+| 4: plugin frames draw a wide cell whole; spec rule first, shared `cell_symbol` with the viewer | a8374c055 (spec), 644effcff, 7d0adf8d7 (close)                    |
+
+Item 3's fork change: the formatter never prints a joinable cell right
+after the cell it would join (erase, print, reprint). A pair ending in the
+last column defers its other cells until after all rows, and a pending
+cursor there is reached by line feeds from a row above. Saving and restoring the cursor is only
+the fallback, because tmux 3.6a restores a saved cursor into the last
+column (found by the reviewer replaying output into tmux).
+
 ## Open issues from this queue
 
+- `issues/2026-11-09-the-terminal-snapshot-replays-wrap-a-frame-scrollback-line-wider-than-the-terminal-now.org`
+  (next; in progress, see "Notes for the next session").
+- `issues/2026-11-09-the-cargo-registry-contract-fails-on-every-tree-under-the-command-trace-shim.org`
+  (after the snapshot item).
+- `issues/2026-11-10-a-replay-drops-the-wrap-after-a-cluster-completed-in-the-last-column.org`
+  (found by item 3's sweep; older than item 3; not yet prioritized).
 - `issues/2026-11-06-the-live-viewer-shows-scattered-letters-and-shifted-wrapped-lines-after-claude-repaints-a-long-scrollback-pane.org`
   (g37). Two parts have landed: the emulator part (3bac70d89e) and the
   redraw on every resize (7ed68b465). Keep it open: the fix fits the
   symptom, but it is not confirmed as the cause of the fleet incident.
   Recording 003 is another user's content; keep its bytes out of the repo.
 - `issues/2026-11-09-snapshot-indicator-tests-for-codex-tui-cursor-tui-and-goose-record-no-snapshots-on-unchanged-code.org`.
-- `issues/2026-11-09-a-replayed-screen-joins-emoji-cells-the-program-wrote-apart.org`
-  (a limit of the fork's cluster join, 449605d).
-- `issues/2026-11-09-the-session-viewer-widens-a-vs16-character-that-dch-moved-out-of-the-last-column.org`.
-- `issues/2026-11-09-the-session-viewers-line-parser-panics-on-a-row-wider-than-1000-columns.org`.
-- `issues/2026-11-09-the-plugin-compositor-draws-only-the-first-character-of-a-cell.org`
-  (no spec governs plugin frames yet).
 - `issues/2026-11-08-llm-api-proxy-commands-other-than-the-terminal-sharing-launch-log-to-their-own-stdout.org`.
   The ANSI codes in file logs stay as they are, by decision.
 - `issues/2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent.org`.
@@ -145,3 +161,34 @@ git commit ...`). Outside the dev shell the clippy hook fails with
 - Pushes race with other agents on `agents`. On a rejection, rebase (no
   conflicts so far) and amend the close commit's "fixed by" hash.
 - Next in the queue: the open issues above, in the order listed.
+
+### For the session after ux-hunt5 (2026-11-10)
+
+- Next is the snapshot item. ux-hunt5 started it but did not land it. The
+  idea: one `TerminalState::snapshot_formatted()` replaces the two copies,
+  `dump_terminal_state_bytes` (agent_session_loop.rs) and
+  `native_terminal_snapshot_bytes` (switchable.rs). It cuts a frame line
+  wider than the terminal now: re-parse the line in a 1-row parser at its
+  `line_formatted_cols`, take `rows_formatted(0, cols)`, and use one column
+  less when a wide character straddles the cut.
+- A draft patch with a test (`a_snapshot_cuts_a_frame_line_wider_than_the_terminal_now`)
+  is at
+  `/tmp/claude-1013/-home-zahary-ah-fixes-ux-hunt2/96b38dba-de26-4006-9d15-5faf40d00cb6/scratchpad/item5.patch`,
+  if it still exists. A reviewer reported that it did not compile, and
+  nobody has checked it since. The issue has no failing test yet. Prove
+  the test red with a script that restores the old body.
+- To compare against a second checkout of the vt100 fork, give it its own
+  `CARGO_TARGET_DIR`. The shared one hands it the other tree's artifacts:
+  cargo hashes both as root package `vt100 0.16.2` at `.`.
+- More tests fail on unchanged code, checked at the old pin on 2026-11-10:
+  - in ah-tui, `dashboard_integration_tests` (ds011_draft_card_text_entry,
+    e2e_tui_analytics_screen_from_dashboard, settings_dialog_via_options_click,
+    shift_enter_multiline_pty), `prd_input_tests`
+    mouse::deselect_agent_enter_preserves_remaining_selection and
+    `test_grok_monitoring_capability_full`;
+  - in ah-cli,
+    `direct_launch_is_listed_shown_logged_diffed_and_attached_through_the_hub`.
+- A plugin PTY test in a git worktree needs `node_modules` linked in, or
+  the plugin host cannot start.
+- Shell waits: the anti-halt wrapper detaches a foreground `until` loop
+  that runs too long. Wait on a Monitor instead.
