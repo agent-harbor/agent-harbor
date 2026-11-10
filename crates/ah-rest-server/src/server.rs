@@ -106,6 +106,7 @@ mod task_names {
     pub(super) const BRANCH_MAINTENANCE: &str = "branch maintenance worker";
     pub(super) const FEEDBACK_DELIVERY_RECOVERY: &str = "feedback delivery recovery";
     pub(super) const INBOX_CACHE_EXPIRY_NOTIFIER: &str = "inbox cache-expiry notifier";
+    pub(super) const MANAGER_EVALUATION_SCHEDULER: &str = "manager evaluation scheduler";
 }
 
 /// Prefix used when announcing the server's listening port.
@@ -367,6 +368,16 @@ impl Server {
             dependency_tasks.push(
                 task_names::INBOX_CACHE_EXPIRY_NOTIFIER,
                 notifier.abort_handle(),
+            );
+        }
+
+        // Inbox Prioritization M6: the Manager's evaluation scheduler
+        // (`specs/Manager-Agent.md` § The evaluation scheduler). Started only
+        // when the server was given a Manager LLM.
+        if let Some(scheduler) = crate::evaluation_scheduler::start_evaluation_scheduler(&state) {
+            dependency_tasks.push(
+                task_names::MANAGER_EVALUATION_SCHEDULER,
+                scheduler.abort_handle(),
             );
         }
 

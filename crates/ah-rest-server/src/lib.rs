@@ -58,6 +58,7 @@ pub mod email_inbound;
 pub mod endpoint_brokers;
 pub mod enrollment;
 pub mod error;
+pub mod evaluation_scheduler;
 pub mod executor;
 pub mod executor_presence;
 pub mod executor_routing;

@@ -3109,6 +3109,7 @@ fn legacy_internal_session_from_summary_and_recorders(
 
     let mut internal = InternalSession {
         extras_request: None,
+        manager_request: None,
         provisioned_workspace_cleanup: None,
         session: Session {
             id: session_id.to_string(),
@@ -4322,6 +4323,7 @@ pub async fn create_session(
     let now = chrono::Utc::now();
     let internal_session = InternalSession {
         extras_request: None,
+        manager_request: None,
         provisioned_workspace_cleanup: None,
         session: Session {
             id: session_id.clone(),
@@ -5885,6 +5887,7 @@ async fn create_hosted_session_branch(
     child_events.extend(context_reconstruction_events);
     let child_internal = InternalSession {
         extras_request: None,
+        manager_request: None,
         provisioned_workspace_cleanup: None,
         session: child_session,
         logs: vec![],
@@ -6427,6 +6430,7 @@ async fn create_session_branch_from_request(
     child_events.extend(context_reconstruction_events);
     let child_internal = InternalSession {
         extras_request: None,
+        manager_request: None,
         provisioned_workspace_cleanup: None,
         session: child_session,
         logs: vec![],
@@ -16324,6 +16328,7 @@ mod tests {
 
         let parent = InternalSession {
             extras_request: None,
+            manager_request: None,
             provisioned_workspace_cleanup: None,
             session: parent_session,
             logs: Vec::new(),
@@ -17195,6 +17200,7 @@ mod tests {
         session.updated_at = completed_at;
         let internal = InternalSession {
             extras_request: None,
+            manager_request: None,
             provisioned_workspace_cleanup: None,
             session,
             logs: Vec::new(),
@@ -17347,6 +17353,7 @@ mod tests {
         session.updated_at = stopped_at;
         let internal = InternalSession {
             extras_request: None,
+            manager_request: None,
             provisioned_workspace_cleanup: None,
             session,
             logs: Vec::new(),
@@ -17691,6 +17698,7 @@ mod tests {
         let event = SessionEvent::status(SessionStatus::Running, event_timestamp);
         let internal_session = InternalSession {
             extras_request: None,
+            manager_request: None,
             provisioned_workspace_cleanup: None,
             session: test_session(
                 "second-precision-live-timeline",

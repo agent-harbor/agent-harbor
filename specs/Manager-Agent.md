@@ -1366,6 +1366,35 @@ was given, and so it does not schedule evaluations.
     of the ramp between deferring and deciding. An evaluation that defers there
     is planned again at 3 hours, where the ramp ends.
 
+**How it is built** (`crates/ah-rest-server/src/evaluation_scheduler.rs`).
+These points the decisions above leave to the implementation:
+
+- **What it decides with.** The scheduler runs only when the server is given a
+  Manager LLM. Without one nothing can decide, so nothing is scheduled.
+  ☐ Open: no production configuration gives the REST server or the daemon a
+  Manager LLM yet. Until the operator decides which model and account it uses,
+  the scheduler runs only where a test installs one.
+- **Which boundary.** A task's Manager settings (`CreateTaskRequest.manager`:
+  its `--auto-answer` set and `--auto-answer-timing`) are stored with its
+  session, so they apply after a restart too. A session with no stored set
+  is evaluated under the narrowest boundary, which allows only `continue`.
+  That covers a direct session and a task that named no set. The
+  engine-derived default of `all` is not applied: the server does not know the
+  engine a session ran under. A session with no stored timing mode is
+  evaluated as `elapsed`.
+- **What it does not evaluate.** A login request is never evaluated: the
+  Manager cannot log in for the operator.
+- **The hold.** The scheduler holds an item for as long as anything holds it
+  open (`EvaluationHolds`). ☐ Open: nothing reports that the operator has an
+  item open yet. The task-details page tells the server nothing about what it
+  shows, so in production no item is held until a page or terminal reports
+  one.
+- **What the Manager is shown.** The item's question and the session's last
+  five agent messages; the autonomy bias at the time on the elapsed schedule,
+  which a hold does not advance; and for a deadline evaluation, the deadline it
+  was planned on. The server does not know where a session's specs are, so it
+  injects no spec root.
+
 ### How a decision is delivered
 
 When the Manager acts on a session, it delivers through the [`Session`](Session-Lifecycle.md)

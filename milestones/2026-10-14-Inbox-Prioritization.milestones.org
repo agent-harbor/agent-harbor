@@ -1026,17 +1026,30 @@
    :complexity: medium
    :END:
 
-   Blocked on deliverable 2's firing half only: no Manager scheduler exists to
-   act at a computed time (see Outstanding Tasks). Everything else is landed
-   and tested.
+   The evaluation scheduler is built (2026-11-10): one timer per waiting
+   item in ah-rest-server, firing DecisionFramework::decide and delivering
+   through Session::deliver. It changes no shipped daemon or hub until the
+   operator settles which Manager LLM the server uses (see Outstanding
+   Tasks).
 
 *** Deliverables
     - [x] --auto-answer-timing <elapsed|cache-deadline|earliest>, env AH_AUTO_ANSWER_TIMING, [manager] auto-answer-timing, REST manager.autoAnswerTiming; default elapsed, applied after merge. (The flag is on =ah task=, the command that carries a Manager; the direct launchers run the native engine. Carried to =ExecutorConfig::auto_answer_timing=.)
-    - [ ] The Manager schedules an evaluation at deadline minus fire margin (the larger of 60 s and 10% of the lifetime, plus the observed 90th percentile of its decision time) for warm sessions with exact or estimated confidence and a stake at or above the threshold; other surfaces fall back to elapsed. (The schedule is done: =ah_manager_agent::decision::timing::evaluation_at=, =fire_margin=, =DecisionTimes=, =AutonomyCurve::time_to_reach=. Nothing fires it: see Outstanding Tasks.)
+    - [ ] The Manager schedules an evaluation at deadline minus fire margin (the larger of 60 s and 10% of the lifetime, plus the observed 90th percentile of its decision time) for warm sessions with exact or estimated confidence and a stake at or above the threshold; other surfaces fall back to elapsed. (The schedule: =ah_manager_agent::decision::timing::evaluation_at=, =fire_margin=, =DecisionTimes=, =AutonomyCurve::time_to_reach=. The scheduler that fires it: =crates/ah-rest-server/src/evaluation_scheduler.rs=, started only on a server given a Manager LLM: see Outstanding Tasks.)
     - [x] At that evaluation a permitted category may be answered; otherwise only the continue action is allowed, and nothing happens when there is no independent work. (=deadline_step=; a session held on its question has no independent work, so it receives only a permitted answer: see Deviations.)
     - [x] Configuration.md, Agent-Question-Automation.md and the inventory document the option.
 
 *** Verification
+    - test_name: test_first_evaluation_per_timing_mode / test_acting_bias_the_curve_never_reaches_plans_no_elapsed_evaluation / test_an_evaluation_that_defers_replans_on_the_elapsed_schedule / test_a_hold_pauses_the_elapsed_schedule_and_not_the_deadline / test_a_delivered_evaluation_plans_nothing_more / test_warmth_is_judged_when_planned_not_when_fired
+      file: crates/ah-rest-server/src/evaluation_scheduler_tests.rs
+      description: Unit. The scheduler's timer rules (specs/Manager-Agent.md § The evaluation scheduler): the first evaluation per mode and when a deadline does not apply; an acting bias the curve never reaches; a deferred evaluation re-planned at the acting bias, then the curve's next change, never the same deadline twice, a new deadline taken; a hold pausing the elapsed schedule but not the deadline; nothing after a delivery; a timed move to expiring does not re-plan, a new deadline or a cold cache does.
+      status: passing 2026-11-10
+      falsifying_mutation: Planning the elapsed schedule from the entry, ignoring the time held, fails the hold test; dropping the evaluated-deadline filter fails the defer test; marking a cache alive only while warm (re-planning on the timed move to expiring) fails the warmth test (each applied 2026-11-10: red; reverted)
+    - test_name: e2e_scheduler_continues_an_ended_turn_at_the_acting_bias / e2e_scheduler_cancels_the_evaluation_when_the_operator_answers / e2e_scheduler_holds_the_item_while_the_operator_has_it_open
+      file: crates/ah-rest-server/tests/evaluation_scheduler_rest.rs
+      description: Higher layer. A real server with its scheduler started, a live session parked at an ended turn, the server clock moved: the Manager's continue is delivered at 2 h (the acting bias on the default curve) and not 1 s before; an operator answer at 1 h cancels it; a 30-minute hold moves it to 2 h 30. Passed three runs in a row.
+      status: passing 2026-11-10
+      allowed_mocks: ScriptedManagerLlm for the LLM; the harness's TestTaskController as the runtime backend (justified in the file header)
+      falsifying_mutation: A scheduler that never starts fails the acting-bias and hold tests; not dropping the timers of items that left the inbox fails the cancel test, which checks the Manager is never asked (before that check was added it stayed green, the delivery's re-check of the wait refusing the stale delivery); ignoring the time held fails the hold test (each applied 2026-11-10: red; reverted)
     - test_name: test_evaluation_schedule_per_timing_mode
       description: Unit, crates/ah-manager-agent/src/decision. For elapsed, cache-deadline and earliest, the scheduled evaluation times for a given curve, deadline, lifetime and decision-time percentile; neutral, learned and capacity surfaces produce the elapsed schedule under every mode.
       status: passing 2026-11-05
@@ -1074,10 +1087,14 @@
       status: passing 2026-11-05 (red with {{CACHE_DEADLINE}} unfilled before the fix)
 
 *** Outstanding Tasks
-    - No Manager scheduler fires an evaluation at a computed time: the TS loop driver's ManagerHeartbeatRunner runs after each phase, and DecisionFramework::decide has no production caller. The mode is resolved, validated and carried to the executor, but changes no running session yet. The operator decided on 2026-11-10 that it lives in Rust, in the REST server and the daemon (specs/Manager-Agent.md § The evaluation scheduler); it is not built yet. issues/2026-11-05-manager-has-no-evaluation-scheduler.org also records what it must settle: a second evaluation after a deferred deadline one, when warmth is judged, and the bias the elapsed schedule waits for.
+    - The evaluation scheduler starts only on a server given a Manager LLM (=ServerConfig::manager_evaluation=), and no production configuration gives one: the operator must decide which model and account the server's Manager uses (specs/Manager-Agent.md § The evaluation scheduler, "How it is built", ☐ Open). Until then it runs only where a test installs one.
+    - Nothing reports that the operator has an item open, so no item is held in production (=EvaluationHolds= has no producer). The task-details page or the terminal must report the item it shows; the API for that needs a spec (☐ Open in the same section).
+    - manager.acting-bias (0.5) is proposed, for the operator to confirm; the key is not read from configuration yet (the default is built in).
+    - The loop driver's TS Manager also answers questions of agent-harbor-engine tasks. The server's scheduler may now evaluate the same item; the delivery's re-check of the wait keeps the second from delivering after the first, but the two can race while both decide. The operator should say whether the scheduler skips sessions a loop driver manages.
     - A Manager steer to a session held on an approval gate approves the gated operation, and a permitted answer always approves whatever it says; =questions= alone also permits answering a permission gate. The deadline evaluation avoids the first; the delivery seam must fix all three. issues/2026-11-05-a-manager-steer-to-a-session-held-on-an-approval-gate-approves-it.org.
 
 *** Deviations
+    - Evaluation scheduler (2026-11-10): a session with no stored --auto-answer set (a direct session, or a task that named none) is evaluated under the narrowest boundary (continue only), not the engine-derived default of all: the server does not know the engine a session ran under. Recorded in specs/Manager-Agent.md § The evaluation scheduler, "How it is built".
     - specs/Inbox-Prioritization.md § Deadline-anchored timing: a session held on its question has no independent work (any message would be its reply), so it receives nothing at a deadline evaluation unless the category is permitted. An elaboration of "nothing happens when there is no independent work", which the code had to decide.
     - specs/Agent-Question-Automation.md § The answering timeline: "under cache-deadline or earliest the answer fires at the cache deadline … when that comes first" now reads as the Inbox-Prioritization table: cache-deadline waits for the deadline, earliest takes whichever comes first.
     - --priority (M0) shared the env-over-file ranking bug found in review: the environment ranked above the --config file, and a file's top-level key posed as the environment. Both resolvers now rank by layer through crate::layered_setting.

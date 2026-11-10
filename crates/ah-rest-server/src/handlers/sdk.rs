@@ -1614,6 +1614,7 @@ async fn admit_sub_session(
 
     let mut internal = InternalSession {
         extras_request: None,
+        manager_request: None,
         provisioned_workspace_cleanup: None,
         session: session.clone(),
         logs: Vec::new(),
@@ -3677,6 +3678,7 @@ async fn record_ask_session(
 
     let internal = InternalSession {
         extras_request: None,
+        manager_request: None,
         provisioned_workspace_cleanup: None,
         session,
         logs: Vec::new(),
