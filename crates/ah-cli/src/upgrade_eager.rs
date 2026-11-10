@@ -74,9 +74,6 @@ pub(crate) struct TickReport {
     pub sent: Vec<(String, String)>,
     /// Policy errors reported on this tick (not those already reported).
     pub unreadable: Vec<String>,
-    /// `(session id, agent)` of each session skipped because its agent is not
-    /// upgraded eagerly, the first time it is skipped.
-    pub skipped: Vec<(String, String)>,
 }
 
 /// Which sessions were asked about which change, and which policy errors were
@@ -85,15 +82,7 @@ pub(crate) struct TickReport {
 pub(crate) struct EagerTrigger {
     asked: HashMap<String, String>,
     reported: HashSet<String>,
-    /// The sessions already said to be skipped ([`EAGER_SKIPPED_AGENTS`]).
-    skipped: HashSet<String>,
 }
-
-/// Agents whose sessions an `eager` policy does not reach. The recheck that
-/// tells whether a new launch would run another executable is not reliable
-/// for Codex, and what to do about it is an operator decision that is still
-/// pending, so the daemon asks no Codex runner to prepare an upgrade.
-const EAGER_SKIPPED_AGENTS: &[&str] = &["codex"];
 
 impl EagerTrigger {
     /// Of `errors`, the ones not reported yet; and forget the reported ones
@@ -102,11 +91,6 @@ impl EagerTrigger {
         let current: HashSet<String> = errors.iter().cloned().collect();
         self.reported.retain(|error| current.contains(error));
         errors.into_iter().filter(|error| self.reported.insert(error.clone())).collect()
-    }
-
-    /// Whether this is the first time `session_id` is skipped.
-    fn newly_skipped(&mut self, session_id: &str) -> bool {
-        self.skipped.insert(session_id.to_string())
     }
 
     fn already_asked(&self, session_id: &str, change: &str) -> bool {
@@ -169,8 +153,6 @@ impl EagerUpgrades {
             self.recheck().store(judged, installed.as_deref(), now);
         }
         self.trigger.retain_pending(&pending);
-        // Said once per session, for as long as the session runs.
-        self.trigger.skipped.retain(|session_id| ids.contains(session_id));
 
         let agents: HashMap<&str, &str> = sessions
             .iter()
@@ -188,19 +170,6 @@ impl EagerUpgrades {
         }
         let target_runner = installed.map(|root| root.display().to_string()).unwrap_or_default();
         for session_id in due.into_iter().filter(|id| agents.contains_key(id.as_str())) {
-            let agent = agents.get(session_id.as_str()).copied().unwrap_or_default();
-            if EAGER_SKIPPED_AGENTS.contains(&agent) {
-                if self.trigger.newly_skipped(&session_id) {
-                    info!(
-                        %session_id,
-                        %agent,
-                        "an eager upgrade policy does not reach this agent: the recheck is not \
-                         reliable for it, and an operator decision is pending"
-                    );
-                    report.skipped.push((session_id, agent.to_string()));
-                }
-                continue;
-            }
             let lookup = session_id.clone();
             let change =
                 tokio::task::spawn_blocking(move || pending_change_without_running(&lookup))
