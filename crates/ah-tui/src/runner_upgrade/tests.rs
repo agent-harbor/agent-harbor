@@ -218,6 +218,8 @@ fn context(world: &World) -> PrepareContext {
         software: "claude".into(),
         agent_version: Some("2.1.312".into()),
         runner_generation: 1,
+        target_runner: "/new/ah".into(),
+        stop_refusal: None,
         now_ms: 1_000,
         now_rfc3339: "2026-11-10T10:00:00Z".into(),
     }
@@ -414,6 +416,7 @@ fn identity(world: &World) -> RunnerIdentity {
         software: ctx.software,
         agent_version: ctx.agent_version,
         runner_generation: 1,
+        stop_refusal: None,
     }
 }
 
@@ -546,4 +549,100 @@ async fn a_request_the_runner_cannot_prepare_is_answered_aborted_without_retry()
         )]
     );
     assert!(!runner.is_active());
+}
+
+/// A runner that cannot be stopped for an upgrade refuses at the checkpoint,
+/// before the fence: the daemon is told why, no viewer is fenced, nothing is
+/// saved, and the runner does not retry (LU-M6 step 3 amendment).
+#[tokio::test]
+async fn a_runner_that_cannot_be_replaced_aborts_before_it_fences() {
+    let world = world();
+    for reason in [
+        ABORT_QUIT_UNKNOWN,
+        ABORT_RESUME_UNSUPPORTED,
+        ABORT_EMBEDDED_VIEWER,
+        ABORT_PRIVATE_SOCKET,
+        ABORT_UNIT_HOSTED,
+    ] {
+        let mut identity = identity(&world);
+        identity.stop_refusal = Some(StopRefusal {
+            reason,
+            detail: "for the log".into(),
+        });
+        let state_dir = identity.state_dir.clone();
+        let gate = InputGate::new();
+        let mut runner = UpgradeRunner::new(identity, gate.clone(), 0);
+        let tracker = checkpoint_tracker();
+        runner.request(&prepare_payload());
+        runner.tick(&tracker, 0);
+        let effects = runner.tick(&tracker, QUIET_PERIOD_MS);
+        assert_eq!(
+            effects.daemon,
+            [TaskManagerMessage::UpgradePrepared(
+                UpgradePreparedPayload::aborted(reason)
+            )],
+            "{reason}"
+        );
+        assert!(effects.followers.is_none(), "{reason}: no viewer is fenced");
+        assert!(!gate.is_fenced(), "{reason}");
+        assert!(!state_dir.exists(), "{reason}: nothing is saved");
+        assert!(!runner.is_active(), "{reason}: and nothing is retried");
+        assert!(runner.take_fenced().is_none());
+    }
+}
+
+/// The request's target runner travels to the stop step.
+#[tokio::test]
+async fn the_fenced_upgrade_names_the_requested_runner() {
+    let world = world();
+    let mut runner = UpgradeRunner::new(identity(&world), InputGate::new(), 0);
+    let tracker = checkpoint_tracker();
+    runner.request(&prepare_payload());
+    runner.tick(&tracker, 0);
+    runner.tick(&tracker, QUIET_PERIOD_MS);
+    runner.completed().await;
+    let fenced = runner.take_fenced().expect("the fence stands");
+    assert_eq!(fenced.target_runner, "/new/ah");
+}
+
+/// The input line at the checkpoint is kept for the new runner, privately,
+/// when the screen showed it whole; an empty or unreadable line keeps nothing.
+#[test]
+fn the_draft_at_the_checkpoint_is_kept_for_the_resume() {
+    let world = world();
+    for (draft, kept) in [
+        (
+            ah_agent_activity::Draft::Text("half a sentence".into()),
+            true,
+        ),
+        (ah_agent_activity::Draft::Empty, false),
+        (ah_agent_activity::Draft::Unreadable, false),
+    ] {
+        let mut tracker = checkpoint_tracker();
+        tracker.apply(ah_agent_activity::Signal::Draft(draft.clone()));
+        let gate = InputGate::new();
+        let prepared = begin(context(&world), &tracker, &gate).unwrap().copy().unwrap();
+        let PrepareOutcome::Fenced(fenced) = prepared.fence(&gate) else {
+            panic!("the fence must rise");
+        };
+        assert_eq!(fenced.draft_saved, kept, "{draft:?}");
+        let store = ah_agent_activity::DraftStore::new(fenced.state_dir.join(DRAFT_DIR));
+        match (kept, store.read("ah-1")) {
+            (true, Ok(text)) => assert_eq!(text, "half a sentence"),
+            (false, Err(_)) => {}
+            (kept, other) => panic!("{draft:?}: kept={kept} but read {other:?}"),
+        }
+        #[cfg(unix)]
+        if kept {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(fenced.state_dir.join(DRAFT_DIR).join("ah-1.draft"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // The next case starts clean.
+        let _ = fs::remove_dir_all(&fenced.state_dir);
+    }
 }

@@ -34,6 +34,7 @@ pub mod record;
 pub mod recorder_control_link;
 pub mod replay;
 pub mod runner_adopt;
+pub mod runner_handover;
 pub mod runner_upgrade;
 pub mod scheduled_tasks;
 /// The recorded session's safety machinery: its removal policy, its

@@ -51,6 +51,11 @@ use serde::Serialize;
 
 /// The event written when the fence rises.
 pub const UPGRADE_STARTED_EVENT: &str = "session.upgrade.started";
+/// The event the new runner writes when the resume is confirmed.
+pub const UPGRADE_COMPLETED_EVENT: &str = "session.upgrade.completed";
+/// The event the old runner writes when the new runner does not confirm the
+/// resume in time (until the rollback exists).
+pub const UPGRADE_FAILED_EVENT: &str = "session.upgrade.failed";
 /// The event written when the transition aborts.
 pub const UPGRADE_ABORTED_EVENT: &str = "session.upgrade.aborted";
 /// The abort reason for input that reached the agent before the fence.
@@ -60,6 +65,22 @@ pub const ABORT_INPUT: &str = "input";
 pub const ABORT_NATIVE_SESSION_UNKNOWN: &str = "native-session-unknown";
 /// Abort reason: the capture or the native session files could not be saved.
 pub const ABORT_COPY_FAILED: &str = "copy-failed";
+
+/// Abort reason: the agent's declaration names no quit, so it cannot be
+/// stopped for an upgrade.
+pub const ABORT_QUIT_UNKNOWN: &str = "quit-unknown";
+/// Abort reason: the runner's command is not an `ah <agent> --no-record`
+/// launch a resume argv can be derived from.
+pub const ABORT_RESUME_UNSUPPORTED: &str = "resume-unsupported";
+/// Abort reason: the recorder draws its viewer in its own process, so it is
+/// the viewer and a viewer is not replaced.
+pub const ABORT_EMBEDDED_VIEWER: &str = "embedded-viewer";
+/// Abort reason: the recorder serves a session socket of its own because it
+/// is nested in another recording; a successor could not take that over.
+pub const ABORT_PRIVATE_SOCKET: &str = "private-session-socket";
+/// Abort reason: the runner is a transient user service, which would stop the
+/// successor with it.
+pub const ABORT_UNIT_HOSTED: &str = "unit-hosted-runner";
 
 /// The version shown for one that is not known.
 pub const UNKNOWN_VERSION: &str = "?";
@@ -221,6 +242,18 @@ fn has_background_work(record: &ActivityRecord) -> bool {
         .any(|class| matches!(class, Observed::Known(items) if !items.is_empty()))
 }
 
+/// Why this runner cannot be replaced, known before it waits for anything
+/// (`specs/Live-Upgrades.md` § Stop and resume, step 3 amendment): the
+/// preparation aborts with `reason` before it fences, instead of leaving the
+/// session behind a placeholder it can never lift.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StopRefusal {
+    /// One of the `ABORT_*` reasons.
+    pub reason: &'static str,
+    /// More for the log.
+    pub detail: String,
+}
+
 /// What the runner knows about itself and its recording.
 #[derive(Debug, Clone)]
 pub struct PrepareContext {
@@ -235,6 +268,10 @@ pub struct PrepareContext {
     pub software: String,
     pub agent_version: Option<String>,
     pub runner_generation: u64,
+    /// The `target_runner` of the request: the build that starts next.
+    pub target_runner: String,
+    /// Why the runner cannot be stopped for an upgrade, if it cannot.
+    pub stop_refusal: Option<StopRefusal>,
     pub now_ms: u64,
     pub now_rfc3339: String,
 }
@@ -267,6 +304,8 @@ pub struct Preparation {
     mark: u64,
     capture_json: String,
     native: RecordedNativeSessionEntry,
+    /// The input line at the checkpoint, kept for the resume.
+    draft: ah_agent_activity::Draft,
 }
 
 /// A preparation's files, saved; the fence is next.
@@ -276,6 +315,8 @@ pub struct Prepared {
     mark: u64,
     capture_json: String,
     native: SavedNativeSession,
+    /// Whether a draft was saved for the new runner to type back.
+    draft_saved: bool,
 }
 
 /// The native session files saved for a rollback, and where they came from.
@@ -295,6 +336,9 @@ pub struct SavedFile {
 
 /// The file in the state directory that lists [`SavedNativeSession`].
 pub const NATIVE_COPY_MANIFEST: &str = "native-session.json";
+/// The directory in the state directory that holds the draft
+/// ([`ah_agent_activity::DraftStore`]).
+pub const DRAFT_DIR: &str = "draft";
 /// The file in the state directory that holds the restart capture.
 pub const CAPTURE_FILE: &str = "restart-capture.json";
 
@@ -310,6 +354,13 @@ pub fn begin(
     tracker: &ActivityTracker,
     gate: &InputGate,
 ) -> Result<Preparation, PrepareAbort> {
+    if let Some(refusal) = &ctx.stop_refusal {
+        return Err(PrepareAbort {
+            reason: refusal.reason,
+            retry: false,
+            detail: refusal.detail.clone(),
+        });
+    }
     let mark = gate.mark();
     let version = ctx.agent_version.as_deref().unwrap_or(UNKNOWN_VERSION);
     let capture = RestartCapture::at_stop(
@@ -326,11 +377,13 @@ pub fn begin(
         detail: format!("the restart capture could not be serialized: {error}"),
     })?;
     let native = find_native_session(&ctx)?;
+    let draft = tracker.record().draft.clone();
     Ok(Preparation {
         ctx,
         mark,
         capture_json,
         native,
+        draft,
     })
 }
 
@@ -395,11 +448,31 @@ impl Preparation {
             &manifest,
         )
         .map_err(|error| failed("listing the copied files", error))?;
+        // The input line, if the screen showed it whole, for the new runner to
+        // type back after the resume (OD-4). A line that was not readable is
+        // not kept: the log says so, and it is never restored truncated.
+        let draft_saved = match &self.draft {
+            ah_agent_activity::Draft::Text(text) if !text.is_empty() => {
+                ah_agent_activity::DraftStore::new(self.ctx.state_dir.join(DRAFT_DIR))
+                    .write(&self.ctx.session_id, text)
+                    .map_err(|error| failed("saving the draft", error))?;
+                true
+            }
+            ah_agent_activity::Draft::Unreadable => {
+                tracing::warn!(
+                    session_id = %self.ctx.session_id,
+                    "the input line at the checkpoint could not be read whole; it is not restored"
+                );
+                false
+            }
+            _ => false,
+        };
         Ok(Prepared {
             ctx: self.ctx,
             mark: self.mark,
             capture_json: self.capture_json,
             native: saved,
+            draft_saved,
         })
     }
 }
@@ -507,6 +580,11 @@ pub struct FencedUpgrade {
     pub generation: u64,
     pub from: String,
     pub to: String,
+    /// The `target_runner` of the request: the program of the new runner and
+    /// of the resume command. Empty when the request named none.
+    pub target_runner: String,
+    /// Whether the input line was readable and is kept for the new runner.
+    pub draft_saved: bool,
 }
 
 /// A preparation that did not reach the fence, and what to do about it.
@@ -582,6 +660,8 @@ impl Prepared {
             generation: self.ctx.runner_generation,
             from,
             to,
+            target_runner: self.ctx.target_runner,
+            draft_saved: self.draft_saved,
         }))
     }
 }
@@ -598,6 +678,8 @@ pub struct RunnerIdentity {
     pub software: String,
     pub agent_version: Option<String>,
     pub runner_generation: u64,
+    /// Why this runner cannot be stopped for an upgrade, if it cannot.
+    pub stop_refusal: Option<StopRefusal>,
 }
 
 /// What the host recorder does after a step of the [`UpgradeRunner`].
@@ -672,7 +754,7 @@ impl UpgradeRunner {
         }
     }
 
-    fn context(&self, now_ms: u64) -> PrepareContext {
+    fn context(&self, now_ms: u64, target_runner: String) -> PrepareContext {
         let identity = &self.identity;
         PrepareContext {
             session_id: identity.session_id.clone(),
@@ -682,6 +764,8 @@ impl UpgradeRunner {
             software: identity.software.clone(),
             agent_version: identity.agent_version.clone(),
             runner_generation: identity.runner_generation,
+            target_runner,
+            stop_refusal: identity.stop_refusal.clone(),
             now_ms,
             now_rfc3339: chrono::DateTime::from_timestamp_millis(
                 i64::try_from(now_ms).unwrap_or(0),
@@ -699,12 +783,16 @@ impl UpgradeRunner {
         if self.inflight.is_some() {
             return Effects::default();
         }
-        let Some(_request) =
+        let Some(request) =
             self.driver.observe(now_ms, tracker.record(), self.wait_for_background_ms)
         else {
             return Effects::default();
         };
-        match begin(self.context(now_ms), tracker, &self.gate) {
+        match begin(
+            self.context(now_ms, request.target_runner),
+            tracker,
+            &self.gate,
+        ) {
             Ok(preparation) => {
                 self.inflight = Some(tokio::task::spawn_blocking(move || preparation.copy()));
                 Effects::default()

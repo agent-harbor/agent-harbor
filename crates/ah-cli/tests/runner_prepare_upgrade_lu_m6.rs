@@ -64,10 +64,15 @@ const SESSION: &str = "sess-prepare";
 
 /// The agent: draws Claude Code's idle composer, records where the recorder's
 /// hook socket is, and answers every line it is sent by logging it and
-/// drawing the composer again.
+/// drawing the composer again. It is the executable `ah claude` launches
+/// (pinned through `AH_CLAUDE_BINARY`), so the runner's command is the real
+/// shape of one: `ah claude --no-record …`, which a runner can be replaced
+/// from (`specs/Live-Upgrades.md` § Stop and resume, step 4).
 fn agent_script(dir: &Path) -> String {
     format!(
-        "printf '%s' \"$AH_RECORDER_IPC_SOCKET\" > '{dir}/ipc.txt'; \
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"--version\" ]; then echo '2.1.312 (Claude Code)'; exit 0; fi\n\
+         printf '%s' \"$AH_RECORDER_IPC_SOCKET\" > '{dir}/ipc.txt'; \
          draw() {{ printf '\\033[2J\\033[H────────────────────────\\r\\n❯ \\r\\n────────────────────────\\r\\n  ? for shortcuts\\r\\n'; }}; \
          draw; echo started >> '{dir}/agent.log'; \
          while IFS= read -r line; do echo \"got:$line\" >> '{dir}/agent.log'; draw; done",
@@ -191,6 +196,9 @@ struct Fixture {
     state_dir: PathBuf,
     agent_dir: PathBuf,
     transcript: PathBuf,
+    /// The repository the launch runs in, and the executable it launches.
+    repo: PathBuf,
+    mock: PathBuf,
 }
 
 impl Drop for Fixture {
@@ -245,6 +253,27 @@ impl Fixture {
         )
         .record(&ah_core::AgentType::ClaudeCode, "native-1", &transcript)
         .unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["commit", "-q", "--allow-empty", "-m", "init"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        }
+        let mock = root.join("fake-claude");
+        std::fs::write(&mock, agent_script(&agent_dir)).unwrap();
+        std::fs::set_permissions(&mock, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
         let daemon = Daemon::start(&root.join("tm.sock"));
         Self {
             session_socket: root.join("ses.sock"),
@@ -254,17 +283,22 @@ impl Fixture {
             daemon,
             agent_dir,
             transcript,
+            repo,
+            mock,
         }
     }
 
     /// `ah agent record` of the stand-in agent, headless or on a terminal.
-    fn recorder(&self, headless: bool) -> std::process::Command {
+    fn recorder(&self, headless: bool, passthrough: bool) -> std::process::Command {
         let root = self.world.path();
         let mut command = self.world.command(env!("CARGO_BIN_EXE_ah"));
         command
             .args(["--log-level", "debug", "--log-file"])
             .arg(root.join("ah.log"))
-            .args(["agent", "record", "--passthrough"]);
+            .args(["agent", "record"]);
+        if passthrough {
+            command.arg("--passthrough");
+        }
         if headless {
             command.arg("--headless");
         }
@@ -279,8 +313,23 @@ impl Fixture {
             .arg(root.join("runners").join(format!("{SESSION}.json")))
             .arg("--out-file")
             .arg(root.join("rec.ahr"))
-            .args(["--", "sh", "-c", &agent_script(&self.agent_dir)])
+            .arg("--")
+            .arg(env!("CARGO_BIN_EXE_ah"))
+            .args([
+                "claude",
+                "--no-record",
+                "--no-sandbox",
+                "--working-copy",
+                "in-place",
+            ])
+            .arg("--cwd")
+            .arg(&self.repo)
             .env("AH_TASK_MANAGER_DIRECT_SOCKET", "1")
+            .env("AH_CLAUDE_BINARY", &self.mock)
+            .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
+            .env_remove("AH_BRANCH_ID")
+            .env_remove("AH_BRANCH_PATH")
+            .env_remove("IN_AGENT_SHELL")
             .env("CLAUDE_CONFIG_DIR", root.join("claude"))
             .env_remove("AH_SESSION_ID")
             .env_remove("AH_RUNNER_AGENT_FILE")
@@ -423,8 +472,8 @@ struct Running {
     _terminal: Option<std::thread::JoinHandle<()>>,
 }
 
-fn start_recorder(fixture: &Fixture, headless: bool, label: &str) -> Running {
-    let mut command = fixture.recorder(headless);
+fn start_recorder(fixture: &Fixture, headless: bool, passthrough: bool, label: &str) -> Running {
+    let mut command = fixture.recorder(headless, passthrough);
     let log = std::fs::File::create(fixture.world.path().join("recorder.log")).unwrap();
     command.stderr(Stdio::from(log.try_clone().unwrap()));
     let mut tree = headless.then(|| ah_test_process_tree::ProcessTree::new(label));
@@ -519,9 +568,9 @@ const PATIENCE: Duration = Duration::from_secs(90);
 /// The runner waits for the checkpoint and fences at it, saving what the
 /// spec lists, telling the follower and the daemon, and leaving the agent
 /// running.
-async fn prepares_and_fences_at_the_checkpoint(headless: bool, name: &str) {
+async fn prepares_and_fences_at_the_checkpoint(headless: bool, passthrough: bool, name: &str) {
     let mut fixture = Fixture::new(name);
-    let running = start_recorder(&fixture, headless, name);
+    let running = start_recorder(&fixture, headless, passthrough, name);
     let client = ipc_client(&fixture);
     let mut follower = Follower::attach(&fixture.session_socket).await;
 
@@ -573,7 +622,7 @@ async fn prepares_and_fences_at_the_checkpoint(headless: bool, name: &str) {
     // What it records and says. The headless recorder sends its events to the
     // task manager socket it was given; the interactive one to the daemon its
     // environment names, so its events are read from its recording.
-    if headless {
+    if passthrough {
         wait_for("the events to arrive", PATIENCE, || {
             fixture.daemon.saw_event("session.upgrade.started")
         });
@@ -615,12 +664,46 @@ async fn prepares_and_fences_at_the_checkpoint(headless: bool, name: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_headless_runner_prepares_and_fences_at_the_checkpoint() {
-    prepares_and_fences_at_the_checkpoint(true, "fence-headless").await;
+    prepares_and_fences_at_the_checkpoint(true, true, "fence-headless").await;
 }
 
+/// The native recorder with no viewer of its own (`ah agent record --headless`)
+/// is a runner like the passthrough one. The one that draws its viewer is not
+/// (`a_recorder_that_draws_its_viewer_refuses_to_be_replaced`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_interactive_runner_prepares_and_fences_at_the_checkpoint() {
-    prepares_and_fences_at_the_checkpoint(false, "fence-interactive").await;
+async fn the_native_runner_prepares_and_fences_at_the_checkpoint() {
+    prepares_and_fences_at_the_checkpoint(true, false, "fence-native").await;
+}
+
+/// A recorder that draws its viewer in its own process is the viewer, and a
+/// viewer is not replaced: asked to prepare, it answers `aborted` with reason
+/// `embedded-viewer` at its checkpoint, fences nothing and tells no follower
+/// (`specs/Live-Upgrades.md` § Stop and resume, step 3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recorder_that_draws_its_viewer_refuses_to_be_replaced() {
+    let fixture = Fixture::new("refuse-viewer");
+    let running = start_recorder(&fixture, false, true, "refuse-viewer");
+    let client = ipc_client(&fixture);
+    let follower = Follower::attach(&fixture.session_socket).await;
+    fixture
+        .daemon
+        .to_runner
+        .send(TaskManagerMessage::PrepareUpgrade(
+            ah_core::task_manager_wire::PrepareUpgradePayload::new("/new/claude", "/new/ah"),
+        ))
+        .unwrap();
+    client.notify_activity(true).await;
+    wait_for("the refusal", PATIENCE, || {
+        !fixture.daemon.prepared().is_empty()
+    });
+    assert_eq!(
+        fixture.daemon.prepared(),
+        [(UPGRADE_PREPARED_ABORTED, "embedded-viewer".to_string())]
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!follower.was_told_replacing(), "nothing was fenced");
+    assert!(!fixture.state_dir.exists(), "nothing was saved");
+    running.stop();
 }
 
 /// Input that reaches the agent while the runner saves the native session
@@ -628,7 +711,7 @@ async fn the_interactive_runner_prepares_and_fences_at_the_checkpoint() {
 /// daemon is told `aborted input`, the follower is not told the runner is
 /// being replaced, the input reaches the agent, and the runner fences at the
 /// next checkpoint.
-async fn input_before_the_fence_aborts(headless: bool, name: &str) {
+async fn input_before_the_fence_aborts(headless: bool, passthrough: bool, name: &str) {
     let mut fixture = Fixture::new(name);
     // A session with a lot of native files, so that saving them takes a
     // while: a keystroke typed as the copy starts lands before the fence.
@@ -640,7 +723,7 @@ async fn input_before_the_fence_aborts(headless: bool, name: &str) {
             std::fs::write(dir.join(format!("f{file}")), "x").unwrap();
         }
     }
-    let running = start_recorder(&fixture, headless, name);
+    let running = start_recorder(&fixture, headless, passthrough, name);
     let client = ipc_client(&fixture);
     let mut follower = Follower::attach(&fixture.session_socket).await;
     fixture
@@ -691,10 +774,10 @@ async fn input_before_the_fence_aborts(headless: bool, name: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn input_before_the_fence_aborts_the_headless_runners_transition() {
-    input_before_the_fence_aborts(true, "abort-headless").await;
+    input_before_the_fence_aborts(true, true, "abort-headless").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn input_before_the_fence_aborts_the_interactive_runners_transition() {
-    input_before_the_fence_aborts(false, "abort-interactive").await;
+async fn input_before_the_fence_aborts_the_native_runners_transition() {
+    input_before_the_fence_aborts(true, false, "abort-native").await;
 }

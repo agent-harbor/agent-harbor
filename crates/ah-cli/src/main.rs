@@ -242,6 +242,13 @@ fn main() -> Result<()> {
     // exits with its own status (CLI/server.md § `ah server start`), which the
     // per-user login unit counts as success.
     if let Err(error) = &result {
+        // A runner whose hand-over to a new runner did not complete ends with
+        // `EX_TEMPFAIL` (`specs/Live-Upgrades.md` § Stop and resume, step 6).
+        if let Some(exit) = error.downcast_ref::<ah_tui::runner_handover::RunnerExit>() {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "Error: {error}");
+            std::process::exit(exit.code);
+        }
         if error.downcast_ref::<ah_cli::daemon::runtime::DaemonAlreadyRunning>().is_some() {
             use std::io::Write as _;
             let _ = writeln!(std::io::stderr(), "Error: {error:?}");
@@ -855,6 +862,11 @@ async fn run() -> Result<()> {
                 // M10: the recorded session's live Anti-Halting Monitor, from
                 // the `[anti_halting]` configuration and the session's queue.
                 let mut args = args.clone();
+                // A runner started with `--adopt` takes its session, command
+                // and recorder settings from the hand-off file; the monitor
+                // below is built from them, so they are applied first. (The
+                // recorder applies them again: idempotent.)
+                ah_tui::runner_adopt::apply(&mut args)?;
                 args.anti_halting = ah_cli::live_anti_halting::setup_for_recording(
                     args.session_id.as_deref(),
                     args.no_monitoring,
@@ -886,6 +898,7 @@ async fn run() -> Result<()> {
                         );
                     }
                 }
+                args.resume_launch = Some(ah_cli::resume_launch::resume_args);
                 // For headless passthrough mode, skip expensive TuiDependencies initialization
                 // since execute_with_passthrough_api doesn't use them. This avoids blocking
                 // operations like VcsRepo::new() and DatabaseManager::new() that can fail

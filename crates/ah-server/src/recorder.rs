@@ -2312,11 +2312,32 @@ impl DaemonSessionClient {
         self.confirmed_seq
     }
 
+    /// The next sequence number, which the event being queued takes.
+    fn next_sequence(&mut self) -> u64 {
+        self.next_seq += 1;
+        self.next_seq
+    }
+
+    /// The highest sequence number this client has assigned: the
+    /// `last_emitted_frame_seq` a runner leaves in its final manifest
+    /// (`specs/Live-Upgrades.md` § Stop and resume, step 5).
+    pub fn last_assigned_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// Continue the numbering of a runner this one replaces: the next event
+    /// takes `last_emitted + 1`, and everything up to `last_emitted` counts as
+    /// delivered. The daemon drops a sequence it has already seen, so a new
+    /// runner that began again at 1 would have its events dropped.
+    pub fn continue_from(&mut self, last_emitted: u64) {
+        self.next_seq = self.next_seq.max(last_emitted);
+        self.confirmed_seq = self.confirmed_seq.max(last_emitted);
+    }
+
     /// Append an event. Assigns the next monotonic seq, queues it, and
     /// attempts to flush. Reconnects on transport failure.
     pub async fn send(&mut self, event: SessionEvent) -> Result<()> {
-        self.next_seq += 1;
-        let seq = self.next_seq;
+        let seq = self.next_sequence();
         self.pending.push_back((seq, event));
         self.flush_pending().await
     }
@@ -2700,6 +2721,53 @@ where
 
 #[cfg(test)]
 mod logging_tests;
+
+#[cfg(test)]
+mod continue_tests {
+    use super::*;
+
+    fn client() -> DaemonSessionClient {
+        DaemonSessionClient::open(
+            "s1".into(),
+            PathBuf::from("/nonexistent/pid"),
+            PathBuf::from("/nonexistent/control.sock"),
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    /// A new runner continues the old one's numbering: its first event takes
+    /// the next number and it registers having confirmed everything before.
+    #[test]
+    fn a_continued_client_numbers_after_the_runner_it_replaces() {
+        let mut fresh = client();
+        assert_eq!(fresh.next_sequence(), 1);
+        assert_eq!(fresh.next_sequence(), 2);
+        assert_eq!(fresh.last_assigned_seq(), 2);
+
+        let mut continued = client();
+        continued.continue_from(41);
+        assert_eq!(
+            continued.confirmed_seq(),
+            41,
+            "it registers with what is confirmed"
+        );
+        assert_eq!(continued.last_assigned_seq(), 41);
+        assert_eq!(continued.next_sequence(), 42);
+        assert_eq!(continued.last_assigned_seq(), 42);
+    }
+
+    /// Continuing never moves the numbering back.
+    #[test]
+    fn continuing_never_goes_backwards() {
+        let mut c = client();
+        c.next_sequence();
+        c.next_sequence();
+        c.next_sequence();
+        c.continue_from(1);
+        assert_eq!(c.last_assigned_seq(), 3);
+    }
+}
 
 #[cfg(test)]
 mod tests {

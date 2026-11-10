@@ -1941,6 +1941,8 @@ mod session_metadata_tests {
             anti_halting: None,
             command: "echo".to_string(),
             adoption: Default::default(),
+            resume_launch: None,
+            direct_events: false,
             args: Vec::new(),
             env_vars: Vec::new(),
             out_file: None,
@@ -6934,6 +6936,19 @@ pub struct RecordArgs {
     #[command(flatten)]
     pub adoption: crate::runner_adopt::AdoptArgs,
 
+    /// Derives the resume arguments of this launch for an agent upgrade
+    /// (`specs/Live-Upgrades.md` § Stop and resume, step 4). Set by the CLI,
+    /// which owns the `ah <agent>` command definition it parses with; without
+    /// it a runner cannot be replaced and refuses the preparation.
+    #[arg(skip)]
+    pub resume_launch: Option<crate::runner_handover::ResumeLaunchFn>,
+
+    /// Deliver events on the task manager's socket directly, as
+    /// `AH_TASK_MANAGER_DIRECT_SOCKET=1` asks. Set by `--adopt` from the old
+    /// runner's choice, because the successor's spawn withholds the variable.
+    #[arg(skip)]
+    pub direct_events: bool,
+
     /// Arguments to pass to the command
     #[arg(trailing_var_arg = true)]
     pub args: Vec<String>,
@@ -7642,6 +7657,11 @@ async fn send_daemon_session_event_best_effort(
 struct PassthroughSessionEventForwarder {
     sender: mpsc::Sender<SessionEvent>,
     task: tokio::task::JoinHandle<()>,
+    /// How many frames this runner's uplink has assigned a sequence: the
+    /// daemon client's `SessionEventSeq` counter, or, delivering directly (no
+    /// counter on the wire), the events written. It is the
+    /// `last_emitted_frame_seq` of the runner's final manifest.
+    emitted: Arc<std::sync::atomic::AtomicU64>,
 }
 
 const PASSTHROUGH_EVENT_FORWARDER_CAPACITY: usize = 512;
@@ -7651,15 +7671,15 @@ impl PassthroughSessionEventForwarder {
         task_manager_socket: &str,
         session_id: &str,
         daemon_unreachable_after: Option<std::time::Duration>,
+        prefer_direct: bool,
+        continue_from: Option<u64>,
     ) -> Result<Self> {
-        let prefer_direct = std::env::var("AH_TASK_MANAGER_DIRECT_SOCKET")
-            .ok()
-            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
         Self::start_with_mode(
             task_manager_socket,
             session_id,
             prefer_direct,
             daemon_unreachable_after,
+            continue_from,
         )
         .await
     }
@@ -7669,7 +7689,13 @@ impl PassthroughSessionEventForwarder {
         session_id: &str,
         prefer_direct: bool,
         daemon_unreachable_after: Option<std::time::Duration>,
+        continue_from: Option<u64>,
     ) -> Result<Self> {
+        // A runner that adopted a session continues the numbering of the one
+        // it replaced (`specs/Live-Upgrades.md` § Stop and resume, step 5).
+        let emitted = Arc::new(std::sync::atomic::AtomicU64::new(
+            continue_from.unwrap_or(0),
+        ));
         let (sender, mut receiver) =
             mpsc::channel::<SessionEvent>(PASSTHROUGH_EVENT_FORWARDER_CAPACITY);
 
@@ -7699,6 +7725,7 @@ impl PassthroughSessionEventForwarder {
             .await
             .context("register direct passthrough event runner")?;
             let session_id = session_id.to_owned();
+            let emitted = Arc::clone(&emitted);
             tokio::spawn(async move {
                 while let Some(event) = receiver.recv().await {
                     if let Err(error) =
@@ -7707,11 +7734,16 @@ impl PassthroughSessionEventForwarder {
                         warn!(%error, %session_id, "Direct passthrough event forwarding stopped");
                         break;
                     }
+                    emitted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
             })
         } else {
             let mut client = open_daemon_session_client(session_id, daemon_unreachable_after);
+            if let Some(last_emitted) = continue_from {
+                client.continue_from(last_emitted);
+            }
             let session_id = session_id.to_owned();
+            let emitted = Arc::clone(&emitted);
             tokio::spawn(async move {
                 while let Some(event) = receiver.recv().await {
                     send_daemon_session_event_best_effort(
@@ -7720,6 +7752,10 @@ impl PassthroughSessionEventForwarder {
                         "queued passthrough event",
                     )
                     .await;
+                    emitted.store(
+                        client.last_assigned_seq(),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
                 }
                 if let Err(error) = client.close().await {
                     warn!(
@@ -7731,7 +7767,16 @@ impl PassthroughSessionEventForwarder {
             })
         };
 
-        Ok(Self { sender, task })
+        Ok(Self {
+            sender,
+            task,
+            emitted,
+        })
+    }
+
+    /// The last frame sequence this runner's uplink assigned.
+    fn last_emitted_frame_seq(&self) -> u64 {
+        self.emitted.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     async fn send(&self, event: SessionEvent, description: &str) {
@@ -7783,6 +7828,15 @@ impl RuntimeRootPinStatus {
 #[must_use]
 pub struct RunnerFilesGuard {
     paths: Vec<PathBuf>,
+}
+
+impl RunnerFilesGuard {
+    /// Leave the files where they are on this exit: the runner hands the
+    /// session over, and its successor reads them
+    /// (`specs/Live-Upgrades.md` § Stop and resume, step 5).
+    pub fn disarm(&mut self) {
+        self.paths.clear();
+    }
 }
 
 impl Drop for RunnerFilesGuard {
@@ -7870,6 +7924,11 @@ pub fn settle_runner_files(args: &mut RecordArgs) -> Option<RunnerFilesGuard> {
         // the default directory, and goes when it exits.
         placed.extend(args.runner_manifest.clone());
         placed.extend(args.adoption.adopted.as_ref().map(|adopted| adopted.claim.clone()));
+        // The generation before this one left its final manifest for this
+        // runner to read; it goes with this runner's own.
+        placed.extend(
+            args.adoption.adopted.as_ref().map(|adopted| adopted.previous_manifest.clone()),
+        );
     }
     // The claim the first launch in this runner's tree writes
     // ([`ah_agents::agent_record::record_this_launch`]); this runner writes
@@ -8002,12 +8061,47 @@ fn write_runner_manifest(args: &RecordArgs, pin_status: &RuntimeRootPinStatus) -
     Ok(())
 }
 
+/// Why this recorder cannot be replaced, if it cannot: what the handover
+/// context finds, or that there is no context at all (no session socket or no
+/// manifest to hand over).
+fn stop_refusal_for(
+    context: Option<&crate::runner_handover::HandoverContext>,
+    host: &crate::runner_handover::HostFacts,
+) -> Option<crate::runner_upgrade::StopRefusal> {
+    match context {
+        Some(context) => context.refusal(host),
+        None => Some(crate::runner_upgrade::StopRefusal {
+            reason: crate::runner_upgrade::ABORT_RESUME_UNSUPPORTED,
+            detail: "this recording has no session socket or runner manifest to hand over".into(),
+        }),
+    }
+}
+
+/// Whether this process is a transient `ah-runner-*` user service.
+fn runner_is_unit_hosted() -> bool {
+    std::fs::read_to_string("/proc/self/cgroup")
+        .is_ok_and(|text| crate::runner_handover::unit_hosted_from_cgroup(&text))
+}
+
+/// Whether this recording delivers its events on the task manager's socket
+/// directly: `AH_TASK_MANAGER_DIRECT_SOCKET=1`, or the choice the runner it
+/// replaces handed over.
+pub fn direct_events_requested(args: &RecordArgs) -> bool {
+    args.direct_events
+        || std::env::var("AH_TASK_MANAGER_DIRECT_SOCKET")
+            .ok()
+            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
 /// The recorder's upgrade driver (`specs/Live-Upgrades.md` § Stop and resume,
 /// steps 1 and 2; [`crate::runner_upgrade`]), for a recording that has a
 /// session id. The ledger and the agent are those the recording's native
 /// session watcher lists its sessions under, so the driver finds the native
 /// session of this recording.
-fn upgrade_runner_for(args: &RecordArgs) -> Option<crate::runner_upgrade::UpgradeRunner> {
+fn upgrade_runner_for(
+    args: &RecordArgs,
+    stop_refusal: Option<crate::runner_upgrade::StopRefusal>,
+) -> Option<crate::runner_upgrade::UpgradeRunner> {
     let session_id = args.session_id.clone()?;
     let manifest_dir = args
         .runner_manifest
@@ -8027,6 +8121,7 @@ fn upgrade_runner_for(args: &RecordArgs) -> Option<crate::runner_upgrade::Upgrad
         )
         .map(|ledger| ledger.path().to_path_buf());
     let identity = crate::runner_upgrade::RunnerIdentity {
+        stop_refusal,
         state_dir: crate::runner_upgrade::upgrade_state_dir(&manifest_dir, &session_id),
         session_id,
         ledger_path,
@@ -8214,17 +8309,36 @@ struct DaemonEventForwarder {
     tx: tokio::sync::mpsc::Sender<SessionEvent>,
     worker: tokio::task::JoinHandle<()>,
     dropped: u64,
+    /// The highest sequence the daemon client assigned: the
+    /// `last_emitted_frame_seq` of the runner's final manifest.
+    emitted: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl DaemonEventForwarder {
-    fn new(mut client: ah_server::recorder::DaemonSessionClient) -> Self {
+    /// `continue_from`: the last sequence of the runner this one replaces.
+    fn new(
+        mut client: ah_server::recorder::DaemonSessionClient,
+        continue_from: Option<u64>,
+    ) -> Self {
+        if let Some(last_emitted) = continue_from {
+            client.continue_from(last_emitted);
+        }
+        let emitted = Arc::new(std::sync::atomic::AtomicU64::new(
+            client.last_assigned_seq(),
+        ));
+        let worker_emitted = Arc::clone(&emitted);
         let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
         let worker = tokio::spawn(async move {
             while let Some(event) = rx.recv().await {
                 // Retry the queued event before accepting another, keeping the
                 // client's replay queue bounded too. This worker may wait on
                 // the daemon; the PTY producer never does. close() bounds drain.
-                if let Err(error) = client.send(event).await {
+                let sent = client.send(event).await;
+                worker_emitted.store(
+                    client.last_assigned_seq(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                if let Err(error) = sent {
                     warn!(%error, "Daemon projection paused; retrying pending event");
                     loop {
                         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -8240,7 +8354,13 @@ impl DaemonEventForwarder {
             tx,
             worker,
             dropped: 0,
+            emitted,
         }
+    }
+
+    /// The counter [`Self::new`] documents, readable after [`Self::close`].
+    fn emitted_counter(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        Arc::clone(&self.emitted)
     }
 
     fn send(&mut self, event: SessionEvent) {
@@ -10286,6 +10406,22 @@ struct SessionSocketServer {
 }
 
 impl SessionSocketServer {
+    /// Hand the socket to the next runner of the session
+    /// (`specs/Live-Upgrades.md` § Stop and resume, step 5): stop accepting,
+    /// close the listener and the followers' connections, and leave the path
+    /// where it is, so the next runner finds no live server there and binds it.
+    async fn release_without_unlink(&mut self) {
+        // Neither `shutdown` nor `Drop` removes the path from here on.
+        self.path = PathBuf::new();
+        self.shutdown_tx.take();
+        if let Some(handle) = self.handle.take() {
+            // Aborting drops the listener and the follower tasks with it;
+            // awaiting makes sure that has happened.
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+
     async fn shutdown(&mut self) {
         if let Some(shutdown_tx) = self.shutdown_tx.take() {
             let _ = shutdown_tx.send(());
@@ -10297,7 +10433,9 @@ impl SessionSocketServer {
                 let _ = handle.await;
             }
         }
-        let _ = std::fs::remove_file(&self.path);
+        if !self.path.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -10309,7 +10447,9 @@ impl Drop for SessionSocketServer {
         if let Some(handle) = self.handle.take() {
             handle.abort();
         }
-        let _ = std::fs::remove_file(&self.path);
+        if !self.path.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -10691,20 +10831,87 @@ struct PassthroughUpgradeDriver {
     feed: PassthroughFeed,
     events: Option<mpsc::Sender<SessionEvent>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    idle_prompt: &'static str,
-    prompt_frame: ah_agent_activity::PromptFrame,
+    declaration: Option<&'static ah_agent_activity::LiveUpgradeDeclaration>,
+    /// What stopping the agent for the hand-over needs, once the fence stands.
+    handover: Option<HandoverParts>,
+    /// The resume this runner is confirming, when it adopted a session.
+    resume: Option<ResumeWatch>,
+    /// The agent's terminal, for typing the draft back.
+    resume_input: Option<mpsc::UnboundedSender<Vec<u8>>>,
 }
 
-/// One look of the headless upgrade task: while a request is active, read
-/// the modelled screen into the activity record (between turns only, as the
-/// foreground recorder's `checkpoint_look` does, so a question a park
-/// recorded is not overwritten by a weaker reading), then let the runner see
-/// the record. Synchronous, so the tracker's lock is never held across an
-/// await.
+/// What the old runner's stop step needs from the recorder.
+struct HandoverParts {
+    context: crate::runner_handover::HandoverContext,
+    signal: std::sync::Arc<ah_recorder::handover::HandoverSignal>,
+    /// The agent's terminal, through the path followers' keystrokes take.
+    input: mpsc::UnboundedSender<Vec<u8>>,
+    /// The upgrade's input gate, for the log of what arrived after the fence.
+    gate: std::sync::Arc<ah_recorder::input_gate::InputGate>,
+    /// Retires the agent's tree when the quit is not obeyed in time.
+    shutdown: ah_recorder::passthrough_recorder::PassthroughRecorderShutdown,
+    /// Where the stop step leaves what the end of the run needs.
+    slot: std::sync::Arc<std::sync::Mutex<Option<StopState>>>,
+}
+
+/// The stop, started: the plan, and the timer that retires the tree.
+struct StopState {
+    plan: crate::runner_handover::StopPlan,
+    timer: tokio::task::JoinHandle<()>,
+}
+
+/// A new runner's confirmation of its resumed agent.
+struct ResumeWatch {
+    confirmer: crate::runner_handover::ResumeConfirmer,
+    /// This runner's generation manifest, moved to `resumed` on confirmation.
+    manifest: PathBuf,
+    state_dir: PathBuf,
+    session_id: String,
+    /// The agent version before the upgrade, from the restart capture.
+    from: String,
+}
+
+/// The agent version the old runner's restart capture recorded, if it can be
+/// read.
+fn captured_agent_version(state_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(state_dir.join(crate::runner_upgrade::CAPTURE_FILE)).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value["agent"]["version"].as_str().map(str::to_string)
+}
+
+/// The screen as a generic signal of the record: its `ui`, and the input line.
+fn apply_screen_signals(
+    tracker: &mut ah_agent_activity::ActivityTracker,
+    screen: &str,
+    declaration: Option<&ah_agent_activity::LiveUpgradeDeclaration>,
+    question_on_screen: bool,
+) {
+    let (idle_prompt, frame) = declaration
+        .map_or(("", ah_agent_activity::PromptFrame::Bare), |d| {
+            (d.idle_prompt, d.prompt_frame)
+        });
+    let ui = ah_agent_activity::classify_screen(screen, idle_prompt, frame, question_on_screen);
+    let idle = ui == ah_agent_activity::Ui::IdlePrompt;
+    tracker.apply(ah_agent_activity::Signal::Screen(ui));
+    if let (true, Some(declaration)) = (idle, declaration) {
+        let rows: Vec<&str> = screen.lines().collect();
+        tracker.apply(ah_agent_activity::Signal::Draft(
+            ah_agent_activity::read_draft(declaration, &rows),
+        ));
+    }
+}
+
+/// One look of the headless upgrade task: while a request is active or a
+/// resume is being confirmed, read the modelled screen into the activity record
+/// (between turns only, as the foreground recorder's `checkpoint_look` does, so
+/// a question a park recorded is not overwritten by a weaker reading), then
+/// let the runner see the record. Synchronous, so the tracker's lock is never
+/// held across an await.
 fn passthrough_upgrade_look(
     driver: &mut PassthroughUpgradeDriver,
 ) -> crate::runner_upgrade::Effects {
-    if !driver.runner.is_active() {
+    let confirming = driver.resume.is_some();
+    if !driver.runner.is_active() && !confirming {
         return crate::runner_upgrade::Effects::default();
     }
     let screen = driver.followers.as_ref().map(|feed| feed.screen_text());
@@ -10712,24 +10919,139 @@ fn passthrough_upgrade_look(
     let mut tracker = driver.activity.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(screen) = screen {
         if tracker.record().turn != ah_agent_activity::Turn::Running {
-            tracker.apply(ah_agent_activity::Signal::Screen(
-                ah_agent_activity::classify_screen(
-                    &screen,
-                    driver.idle_prompt,
-                    driver.prompt_frame,
-                    false,
-                ),
-            ));
+            apply_screen_signals(&mut tracker, &screen, driver.declaration, false);
         }
     }
-    driver.runner.tick(&tracker, now_ms)
+    let mut effects = if driver.runner.is_active() {
+        driver.runner.tick(&tracker, now_ms)
+    } else {
+        crate::runner_upgrade::Effects::default()
+    };
+    if let Some(watch) = driver.resume.as_mut() {
+        if watch.confirmer.observe(now_ms, tracker.record()) {
+            let watch = driver.resume.take().expect("checked above");
+            let input = driver.resume_input.clone();
+            effects.events.extend(confirm_resume(&watch, now_ms, |bytes| {
+                input.is_some_and(|input| input.send(bytes.to_vec()).is_ok())
+            }));
+        }
+    }
+    effects
+}
+
+/// The resume is confirmed: type the draft back, tell the old runner by moving
+/// this manifest to `resumed`, and return the event to record
+/// (`specs/Live-Upgrades.md` § Stop and resume, step 6).
+fn confirm_resume(
+    watch: &ResumeWatch,
+    now_ms: u64,
+    write: impl FnOnce(&[u8]) -> bool,
+) -> Vec<SessionEvent> {
+    match crate::runner_handover::restore_draft(&watch.state_dir, &watch.session_id, write) {
+        crate::runner_handover::DraftRestore::Failed(reason) => {
+            warn!(session_id = %watch.session_id, %reason, "the draft was not restored");
+        }
+        crate::runner_handover::DraftRestore::Restored => {
+            info!(session_id = %watch.session_id, "the draft was typed back");
+        }
+        crate::runner_handover::DraftRestore::NothingKept => {}
+    }
+    if let Err(error) = ah_agents::runner_handoff::mark_manifest_resumed(&watch.manifest, now_ms) {
+        error!(%error, manifest = %watch.manifest.display(), "could not mark the resume confirmed");
+    } else {
+        info!(session_id = %watch.session_id, "the resumed agent is confirmed");
+    }
+    let payload =
+        serde_json::json!({ "from": watch.from, "to": crate::runner_upgrade::UNKNOWN_VERSION })
+            .to_string();
+    vec![SessionEvent::session_activity_observation(
+        crate::runner_upgrade::UPGRADE_COMPLETED_EVENT,
+        payload,
+        now_ms,
+    )]
+}
+
+/// The native recorder's stop step, at the fence: write the hand-off, type the
+/// agent's quit into its terminal and start the count to the tree's
+/// retirement ([`crate::runner_handover::QUIT_WAIT`]). Nothing happens until
+/// the runner's fence stands.
+fn native_begin_stop(
+    runner: Option<&mut UpgradeRunner>,
+    context: Option<&crate::runner_handover::HandoverContext>,
+    session: &mut RecordingSession,
+    stop: &mut Option<crate::runner_handover::StopPlan>,
+    quit_deadline: &mut Option<tokio::time::Instant>,
+) {
+    let Some(fenced) = runner.and_then(UpgradeRunner::take_fenced) else {
+        return;
+    };
+    let Some(context) = context else {
+        error!("the runner is fenced and has no way to hand the session over");
+        return;
+    };
+    let plan = match context.plan_stop(&fenced) {
+        Ok(plan) => plan,
+        Err(error) => {
+            error!(%error, "the runner is fenced but cannot stop its agent for the hand-over");
+            return;
+        }
+    };
+    info!(
+        session_id = %context.session_id,
+        handoff = %plan.handoff_file.display(),
+        "stopping the agent for the hand-over"
+    );
+    // The agent's exit from here is the hand-over, not the session's.
+    *quit_deadline = Some(tokio::time::Instant::now() + crate::runner_handover::QUIT_WAIT);
+    if let Err(error) = session.write_input(&plan.quit) {
+        error!(%error, "the quit could not be typed; the tree is retired when the time is up");
+        *quit_deadline = Some(tokio::time::Instant::now());
+    }
+    *stop = Some(plan);
+}
+
+/// The stop step of the old runner, at the fence: write the hand-off, arm the
+/// hand-over, type the agent's quit, and start the timer that retires the
+/// tree when the agent does not obey ([`crate::runner_handover::QUIT_WAIT`]).
+fn begin_stop(parts: &HandoverParts, fenced: &crate::runner_upgrade::FencedUpgrade) {
+    let plan = match parts.context.plan_stop(fenced) {
+        Ok(plan) => plan,
+        Err(error) => {
+            error!(%error, "the runner is fenced but cannot stop its agent for the hand-over");
+            return;
+        }
+    };
+    info!(
+        session_id = %parts.context.session_id,
+        handoff = %plan.handoff_file.display(),
+        late_input = parts.gate.late_writes(),
+        "stopping the agent for the hand-over"
+    );
+    let shutdown = parts.shutdown.clone();
+    let timer = tokio::spawn(async move {
+        tokio::time::sleep(crate::runner_handover::QUIT_WAIT).await;
+        warn!("the agent did not quit in time; retiring its tree");
+        shutdown.shutdown();
+    });
+    // The plan is in place before the quit is typed: the end of the run reads
+    // it, and the agent may end at once.
+    let quit = plan.quit.clone();
+    *parts.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some(StopState { plan, timer });
+    // The agent's exit from here is the hand-over, not the session's.
+    parts.signal.arm();
+    if parts.input.send(quit).is_err() {
+        error!("the agent's terminal takes no input; the tree is retired instead");
+        parts.shutdown.shutdown();
+    }
 }
 
 /// Drive the upgrade preparation of a headless recording until its session
 /// ends. The headless recorder keeps no screen look of its own, so while a
-/// request is waiting for its checkpoint this task reads the screen the
-/// session socket models into the activity record, once a second, as the
-/// foreground recorder's `checkpoint_look` does between turns.
+/// request is waiting for its checkpoint (or a resume for its confirmation)
+/// this task reads the screen the session socket models into the activity
+/// record, once a second, as the foreground recorder's `checkpoint_look` does
+/// between turns.
 async fn run_passthrough_upgrade_driver(mut driver: PassthroughUpgradeDriver) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -10765,6 +11087,14 @@ async fn run_passthrough_upgrade_driver(mut driver: PassthroughUpgradeDriver) {
         for frame in effects.daemon {
             let _ = driver.daemon_frames.send(frame);
         }
+        // The fence stands: stop the agent. This task has nothing more to do.
+        if let Some(fenced) = driver.runner.take_fenced() {
+            match driver.handover.as_ref() {
+                Some(parts) => begin_stop(parts, &fenced),
+                None => error!("the runner is fenced and has no way to hand the session over"),
+            }
+            return;
+        }
     }
 }
 
@@ -10772,7 +11102,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     crate::runner_adopt::apply(&mut args)?;
     // Where the manifest and the agent file go, before anything is written
     // or spawned; removed again when this runner exits.
-    let _runner_files = settle_runner_files(&mut args);
+    let mut runner_files = settle_runner_files(&mut args);
     // A nested recording never takes over its enclosing recorder's socket.
     let (session_socket, _own_session_socket) = claim_session_socket(args.session_socket.take())?;
     args.session_socket = session_socket;
@@ -10790,8 +11120,21 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     // package hooks can observe the process that owns the long-lived session.
     let (_runtime_root_pin, pin_status) = pin_runner_runtime_root_for_manifest(&args);
     write_runner_manifest(&args, &pin_status)?;
-    // The upgrade driver (Live-Upgrades "Stop and resume", steps 1 and 2).
-    let upgrade_runner = upgrade_runner_for(&args);
+    // The upgrade driver (Live-Upgrades "Stop and resume").
+    let handover_context =
+        crate::runner_handover::HandoverContext::from_args(&args, (pty_cols, pty_rows));
+    let stop_refusal = stop_refusal_for(
+        handover_context.as_ref(),
+        &crate::runner_handover::HostFacts {
+            embedded_viewer: false,
+            private_session_socket: _own_session_socket.is_some(),
+            unit_hosted: runner_is_unit_hosted(),
+        },
+    );
+    let upgrade_runner = upgrade_runner_for(&args, stop_refusal);
+    let handover_signal =
+        upgrade_runner.as_ref().map(|_| ah_recorder::handover::HandoverSignal::new());
+    let handover_slot: std::sync::Arc<std::sync::Mutex<Option<StopState>>> = Default::default();
     let (upgrade_requests_tx, upgrade_requests_rx) =
         mpsc::unbounded_channel::<ah_core::task_manager_wire::PrepareUpgradePayload>();
     let (upgrade_frames_tx, upgrade_frames_rx) = mpsc::unbounded_channel::<TaskManagerMessage>();
@@ -10886,6 +11229,11 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                 socket,
                 args.session_id.as_deref().unwrap_or("unknown"),
                 args.daemon_unreachable_after,
+                direct_events_requested(&args),
+                args.adoption
+                    .adopted
+                    .as_ref()
+                    .and_then(|adopted| adopted.last_emitted_frame_seq),
             )
             .await?,
         ),
@@ -11139,6 +11487,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         non_interactive: recorded_session_non_interactive(args.non_interactive),
         telemetry: passthrough_telemetry.clone(),
         input_gate: upgrade_runner.as_ref().map(UpgradeRunner::gate),
+        handover: handover_signal.clone(),
         ..Default::default()
     };
 
@@ -11710,13 +12059,46 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     // 2). It ends with the session, on the same signal as the other producers
     // holding a feed sender.
     if let Some(runner) = upgrade_runner {
-        let (idle_prompt, prompt_frame) = args
+        let declaration = args
             .agent_software
             .as_deref()
-            .and_then(ah_agent_activity::declaration_for_software)
-            .map_or(("", ah_agent_activity::PromptFrame::Bare), |declaration| {
-                (declaration.idle_prompt, declaration.prompt_frame)
+            .and_then(ah_agent_activity::declaration_for_software);
+        let handover =
+            handover_context.clone().zip(handover_signal.clone()).map(|(context, signal)| {
+                HandoverParts {
+                    context,
+                    signal,
+                    input: recorder.input_sender(),
+                    gate: runner.gate(),
+                    shutdown: recorder.shutdown_handle(),
+                    slot: handover_slot.clone(),
+                }
             });
+        // A runner that adopted a session confirms the resume of its agent.
+        let resume = args.adoption.adopted.as_ref().zip(handover_context.as_ref()).and_then(
+            |(_, context)| {
+                let manifest = args.runner_manifest.clone()?;
+                let state_dir = crate::runner_upgrade::upgrade_state_dir(
+                    &context.manifest_dir(),
+                    &context.session_id,
+                );
+                let starts_turn_itself = declaration.is_some_and(|declaration| {
+                    matches!(
+                        declaration.resume_behavior,
+                        ah_agent_activity::Measured::Measured(behavior)
+                            if behavior.turn_after_checkpoint
+                    )
+                });
+                Some(ResumeWatch {
+                    confirmer: crate::runner_handover::ResumeConfirmer::new(starts_turn_itself),
+                    manifest,
+                    from: captured_agent_version(&state_dir)
+                        .unwrap_or_else(|| crate::runner_upgrade::UNKNOWN_VERSION.to_string()),
+                    state_dir,
+                    session_id: context.session_id.clone(),
+                })
+            },
+        );
         tokio::spawn(run_passthrough_upgrade_driver(PassthroughUpgradeDriver {
             runner,
             requests: upgrade_requests_rx,
@@ -11726,8 +12108,10 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             feed: feed_tx.clone(),
             events: event_forwarder.as_ref().map(|sink| sink.sender()),
             stop: session_watcher_stop.clone(),
-            idle_prompt,
-            prompt_frame,
+            declaration,
+            handover,
+            resume_input: resume.as_ref().map(|_| recorder.input_sender()),
+            resume,
         }));
     }
     // Only the producers retain feed senders during finalization; the usage
@@ -11739,10 +12123,20 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         control_bridge.map(|config| tokio::spawn(crate::passthrough_control_bridge::run(config)));
     // Run until completion.
     let recorder_result = recorder.run().await;
-    // The bridge ends with the session socket; give its link the time to
-    // deliver what is queued, but never hold the recording's exit for it.
+    let handed_over = matches!(&recorder_result, Ok(result) if result.handed_over);
     if let Some(task) = control_bridge_task {
-        let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+        if handed_over {
+            // The session socket is the next runner's now: a bridge that
+            // reconnected to it would forward the next runner's terminal over
+            // this runner's link.
+            task.abort();
+            let _ = task.await;
+        } else {
+            // The bridge ends with the session socket; give its link the time
+            // to deliver what is queued, but never hold the recording's exit
+            // for it.
+            let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+        }
     }
     session_watcher_stop.store(true, std::sync::atomic::Ordering::SeqCst);
     hook_server.shutdown().await;
@@ -11811,6 +12205,18 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     // `ended` with nothing running, before the terminal status. The
     // recording's feed closed with the recorder, so like the status it goes
     // to the daemon only.
+    if handed_over {
+        // The agent's end is the hand-over, not the session's: no exit state
+        // and no terminal status (`specs/Live-Upgrades.md` § Stop and resume,
+        // step 3). The recording is closed and the socket released.
+        return complete_handover(
+            handover_context,
+            handover_slot,
+            event_forwarder,
+            runner_files.as_mut(),
+        )
+        .await;
+    }
     let exit_state = apply_to_state_feed(state_feed.as_deref(), &activity, |_, _| {
         vec![ah_agent_activity::Signal::AgentExited]
     });
@@ -11883,6 +12289,162 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+impl PassthroughSessionEventForwarder {
+    /// Wait, up to five seconds, for the events already handed to the
+    /// forwarder to be written, so that [`Self::last_emitted_frame_seq`]
+    /// covers them.
+    async fn drain(&self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while self.sender.capacity() < self.sender.max_capacity()
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The last event taken off the queue is being written.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Start the new runner of a hand-over: `ah agent record --adopt <file>`
+/// from `argv`, detached into a process group of its own (`setsid`) with its
+/// log in the run directory (`specs/Live-Upgrades.md` § Who starts the
+/// runner).
+fn spawn_successor(
+    context: &crate::runner_handover::HandoverContext,
+    argv: Vec<std::ffi::OsString>,
+) -> Result<ah_server::spawn::DetachedChild> {
+    let log = context.manifest_dir().join(format!(
+        "{}.runner.log",
+        ah_core::task_manager_wire::runner_manifest_file_name(&context.session_id)
+            .trim_end_matches(".json")
+    ));
+    ah_server::spawn::spawn_detached_with_output(
+        argv,
+        Vec::new(),
+        ah_server::spawn::DetachedOutput::SharedFile(log),
+    )
+}
+
+/// How the new runner's start came out.
+enum SuccessorOutcome {
+    /// It confirmed the resume: this runner is done.
+    Resumed,
+    /// It did not, or could not be started: why.
+    Failed(String),
+}
+
+/// The old runner's steps 4 to 6 once the agent has ended and the recording
+/// and the session socket are released: write the final manifest, start the
+/// new runner, wait for it to say `resumed` (the deadline is
+/// [`crate::runner_handover::RESUME_DEADLINE`]) and delete the hand-off file.
+async fn run_successor(
+    context: &crate::runner_handover::HandoverContext,
+    plan: &crate::runner_handover::StopPlan,
+    last_emitted: Option<u64>,
+) -> SuccessorOutcome {
+    let mut child = None;
+    let successor = context.finish_with(plan, last_emitted, |argv| {
+        let started = spawn_successor(context, argv).map_err(std::io::Error::other)?;
+        let pid = started.id();
+        child = Some(started);
+        Ok(pid)
+    });
+    let successor = match successor {
+        Ok(successor) => successor,
+        Err(error) => {
+            return SuccessorOutcome::Failed(format!(
+                "the new runner could not be started: {error}"
+            ));
+        }
+    };
+    info!(
+        pid = successor.pid,
+        "the new runner is started; waiting for it to confirm the resume"
+    );
+    let alive = || child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+    match crate::runner_handover::wait_resumed(
+        &successor.manifest,
+        crate::runner_handover::RESUME_DEADLINE,
+        Duration::from_millis(200),
+        alive,
+    )
+    .await
+    {
+        crate::runner_handover::ResumeWait::Resumed => {
+            let _ = std::fs::remove_file(&plan.handoff_file);
+            info!("the new runner confirmed the resume; this runner is done");
+            SuccessorOutcome::Resumed
+        }
+        crate::runner_handover::ResumeWait::Deadline => {
+            SuccessorOutcome::Failed("resume-not-confirmed".to_string())
+        }
+        crate::runner_handover::ResumeWait::SuccessorExited => SuccessorOutcome::Failed(
+            "the new runner ended before it confirmed the resume".to_string(),
+        ),
+    }
+}
+
+/// The failure of a hand-over: the old runner reports and ends `EX_TEMPFAIL`.
+/// TODO(LU-M6 slice 3): the rollback of `specs/Live-Upgrades.md` § Failure and
+/// rollback starts here; until it is built the old runner keeps its files.
+fn handover_failure(reason: String) -> anyhow::Error {
+    error!(%reason, "the hand-over did not complete");
+    crate::runner_handover::RunnerExit {
+        code: crate::runner_handover::EX_TEMPFAIL,
+        reason,
+    }
+    .into()
+}
+
+/// The headless old runner's end of a hand-over.
+async fn complete_handover(
+    context: Option<crate::runner_handover::HandoverContext>,
+    slot: std::sync::Arc<std::sync::Mutex<Option<StopState>>>,
+    forwarder: Option<PassthroughSessionEventForwarder>,
+    runner_files: Option<&mut RunnerFilesGuard>,
+) -> Result<()> {
+    // The successor reads these files, and the daemon's recovery reads them if
+    // this runner dies: they stay.
+    if let Some(files) = runner_files {
+        files.disarm();
+    }
+    let state = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    let (Some(context), Some(state)) = (context, state) else {
+        anyhow::bail!("the agent ended as a hand-over, but none was planned");
+    };
+    state.timer.abort();
+    if let Some(forwarder) = &forwarder {
+        forwarder.drain().await;
+    }
+    let last_emitted =
+        forwarder.as_ref().map(PassthroughSessionEventForwarder::last_emitted_frame_seq);
+    match run_successor(&context, &state.plan, last_emitted).await {
+        SuccessorOutcome::Resumed => {
+            if let Some(forwarder) = forwarder {
+                forwarder.finish().await;
+            }
+            Ok(())
+        }
+        SuccessorOutcome::Failed(reason) => {
+            if let Some(forwarder) = forwarder {
+                let payload = serde_json::json!({ "reason": reason }).to_string();
+                forwarder
+                    .send(
+                        SessionEvent::session_activity_observation(
+                            crate::runner_upgrade::UPGRADE_FAILED_EVENT,
+                            payload,
+                            chrono::Utc::now().timestamp_millis() as u64,
+                        ),
+                        "upgrade failed event",
+                    )
+                    .await;
+                forwarder.finish().await;
+            }
+            Err(handover_failure(reason))
+        }
+    }
 }
 
 /// DEC private mode numbers stripped from headless stdout by [`HeadlessPaneFilter`].
@@ -12378,7 +12940,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     crate::runner_adopt::apply(&mut args)?;
     // Where the manifest and the agent file go, before anything is written
     // or spawned; removed again when this runner exits.
-    let _runner_files = settle_runner_files(&mut args);
+    let mut runner_files = settle_runner_files(&mut args);
     // Reject programmatically constructed invalid arguments before trace files,
     // manifests, terminal setup, sockets, or child processes are touched.
     let explicit_dimensions = explicit_recording_terminal_dimensions(args.cols, args.rows)?;
@@ -13056,10 +13618,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // InjectInput / Signal messages from the task manager.
     let daemon = if args.task_manager_socket.is_some() {
         let session_id = args.session_id.as_ref().cloned().unwrap_or_else(|| "unknown".to_string());
-        Some(DaemonEventForwarder::new(open_daemon_session_client(
-            &session_id,
-            args.daemon_unreachable_after,
-        )))
+        Some(DaemonEventForwarder::new(
+            open_daemon_session_client(&session_id, args.daemon_unreachable_after),
+            args.adoption
+                .adopted
+                .as_ref()
+                .and_then(|adopted| adopted.last_emitted_frame_seq),
+        ))
     } else {
         None
     };
@@ -14067,10 +14632,57 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     debug!("RecordingSession created");
     // The upgrade driver counts every write to the agent's PTY (the input rule
     // of Live-Upgrades "Stop and resume", step 2).
-    let mut upgrade_runner = upgrade_runner_for(&args);
+    let handover_context =
+        crate::runner_handover::HandoverContext::from_args(&args, (outer_cols, outer_rows));
+    let stop_refusal = stop_refusal_for(
+        handover_context.as_ref(),
+        &crate::runner_handover::HostFacts {
+            // A recorder that draws its viewer is the viewer: nothing replaces it.
+            embedded_viewer: !args.headless,
+            private_session_socket: _own_session_socket.is_some(),
+            unit_hosted: runner_is_unit_hosted(),
+        },
+    );
+    let mut upgrade_runner = upgrade_runner_for(&args, stop_refusal);
     if let Some(runner) = &upgrade_runner {
         session.set_input_gate(runner.gate());
     }
+    // The stop of an agent upgrade, once it has begun: the plan, and when the
+    // agent's tree is retired if it has not quit.
+    let mut native_stop: Option<crate::runner_handover::StopPlan> = None;
+    let mut quit_deadline: Option<tokio::time::Instant> = None;
+    // A runner that adopted a session confirms the resume of its agent.
+    let mut resume_watch: Option<ResumeWatch> = args
+        .adoption
+        .adopted
+        .as_ref()
+        .zip(handover_context.as_ref())
+        .and_then(|(_, context)| {
+            let manifest = args.runner_manifest.clone()?;
+            let state_dir = crate::runner_upgrade::upgrade_state_dir(
+                &context.manifest_dir(),
+                &context.session_id,
+            );
+            let starts_turn_itself = args
+                .agent_software
+                .as_deref()
+                .and_then(ah_agent_activity::declaration_for_software)
+                .is_some_and(|declaration| {
+                    matches!(
+                        declaration.resume_behavior,
+                        ah_agent_activity::Measured::Measured(behavior)
+                            if behavior.turn_after_checkpoint
+                    )
+                });
+            Some(ResumeWatch {
+                confirmer: crate::runner_handover::ResumeConfirmer::new(starts_turn_itself),
+                manifest,
+                from: captured_agent_version(&state_dir)
+                    .unwrap_or_else(|| crate::runner_upgrade::UNKNOWN_VERSION.to_string()),
+                state_dir,
+                session_id: context.session_id.clone(),
+            })
+        });
     if let Some(telemetry) = recorder_telemetry.as_ref() {
         session.attach_telemetry(telemetry.clone());
     }
@@ -14145,6 +14757,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         .map_or(("", ah_agent_activity::PromptFrame::Bare), |declaration| {
             (declaration.idle_prompt, declaration.prompt_frame)
         });
+    let recorded_declaration = args
+        .agent_software
+        .as_deref()
+        .and_then(ah_agent_activity::declaration_for_software);
     // LU-M5: the checkpoint the daemon can query, published on every change.
     let mut checkpoint_publisher = ah_agent_activity::CheckpointPublisher::new();
     let mut snapshot_publisher = ah_agent_activity::SnapshotPublisher::new();
@@ -14520,6 +15136,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
 
     // Main event loop - process events sequentially through unified pipeline
     let mut exited = false;
+    // The agent ended as the hand-over of an upgrade (`native_stop`).
+    let mut handed_over = false;
     let mut process_exit_code: Option<u32> = None;
     // Set when the user explicitly closes the recorder (ESC after the agent
     // exited, or `keys:close-session-to-dashboard`). Skips the post-recording activity UI
@@ -15652,6 +16270,17 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     now_ms,
                 );
                 emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
+                // The input line the screen shows, kept for the resume of an
+                // upgrade (OD-4).
+                if activity.record().ui == ah_agent_activity::Ui::IdlePrompt {
+                    if let Some(declaration) = recorded_declaration {
+                        let screen = session.visible_text();
+                        let rows: Vec<&str> = screen.lines().collect();
+                        activity.apply(ah_agent_activity::Signal::Draft(
+                            ah_agent_activity::read_draft(declaration, &rows),
+                        ));
+                    }
+                }
                 if let Some(runner) = upgrade_runner.as_mut() {
                     let effects = runner.tick(&activity, now_ms);
                     apply_upgrade_effects(
@@ -15664,6 +16293,39 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     )
                     .await;
                 }
+                native_begin_stop(
+                    upgrade_runner.as_mut(),
+                    handover_context.as_ref(),
+                    &mut session,
+                    &mut native_stop,
+                    &mut quit_deadline,
+                );
+                if let Some(watch) = resume_watch.as_mut() {
+                    if watch.confirmer.observe(now_ms, activity.record()) {
+                        let watch = resume_watch.take().expect("checked above");
+                        let confirmed = confirm_resume(&watch, now_ms, |bytes| {
+                            session.write_input(bytes).is_ok()
+                        });
+                        emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, confirmed);
+                    }
+                }
+            }
+            // The agent has had its time to obey the quit of the hand-over:
+            // the supervisor retires its tree, SIGTERM first.
+            _ = async {
+                match quit_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => future::pending::<()>().await,
+                }
+            } => {
+                quit_deadline = None;
+                warn!("the agent did not quit in time; retiring its tree");
+                arm_recorded_child_termination(
+                    &mut session,
+                    agent_pid,
+                    15, // SIGTERM
+                    &mut termination_deadline,
+                );
             }
             // The daemon asks to prepare an agent upgrade.
             Some(request) = tm_prepare_rx.recv() => {
@@ -15679,6 +16341,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             control_link.as_ref(),
                         )
                         .await;
+                        native_begin_stop(
+                            upgrade_runner.as_mut(),
+                            handover_context.as_ref(),
+                            &mut session,
+                            &mut native_stop,
+                            &mut quit_deadline,
+                        );
                     }
                     None => warn!("PrepareUpgrade for a recording with no session id; ignored"),
                 }
@@ -15699,6 +16368,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     control_link.as_ref(),
                 )
                 .await;
+                native_begin_stop(
+                    upgrade_runner.as_mut(),
+                    handover_context.as_ref(),
+                    &mut session,
+                    &mut native_stop,
+                    &mut quit_deadline,
+                );
             }
             _ = fusion_flush_tick.tick(), if session_watcher_active => {
                 if let Some(feed) = state_feed.as_mut() {
@@ -15775,6 +16451,15 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             // Process PTY events directly from the session
             pty_event = session.next_event() => {
                 match pty_event {
+                    Some(PtyEvent::Exit { code }) if native_stop.is_some() => {
+                        // The agent was asked to quit for an upgrade: its end
+                        // is the hand-over, not the session's. No follower, no
+                        // daemon and no state feed is told the session ended.
+                        info!(?code, "The agent ended as the hand-over of an upgrade");
+                        handed_over = true;
+                        exited = true;
+                        break;
+                    }
                     Some(PtyEvent::Exit { code }) => {
                         info!(?code, "Process exited");
 
@@ -16910,7 +17595,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     info!("Shutting down IPC server");
     ipc_server.shutdown().await;
     if let Some(mut server) = session_socket_server.take() {
-        server.shutdown().await;
+        if handed_over {
+            // The next runner binds this path: stop serving it, leave it.
+            server.release_without_unlink().await;
+        } else {
+            server.shutdown().await;
+        }
     }
 
     // Deliver the control link's last frames (the child's exit) and close it:
@@ -17074,8 +17764,26 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     info!(ahr_file = ?out_file, "Recording complete");
 
     // Drain any pending SessionEvents to the daemon before returning.
+    let mut last_emitted = None;
     if let Some(client) = daemon_client.daemon.take() {
+        let emitted = client.emitted_counter();
         let _ = client.close().await;
+        last_emitted = Some(emitted.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    // The agent's end was the hand-over: start the new runner and wait for it
+    // to confirm the resume (steps 4 to 6 of Stop and resume).
+    if handed_over {
+        if let Some(files) = runner_files.as_mut() {
+            files.disarm();
+        }
+        let (Some(context), Some(plan)) = (handover_context.as_ref(), native_stop.as_ref()) else {
+            anyhow::bail!("the agent ended as a hand-over, but none was planned");
+        };
+        return match run_successor(context, plan, last_emitted).await {
+            SuccessorOutcome::Resumed => Ok(()),
+            SuccessorOutcome::Failed(reason) => Err(handover_failure(reason)),
+        };
     }
 
     // The agent was stopped at its login prompt, or after a long silence in a
@@ -20942,6 +21650,7 @@ mod passthrough_session_event_forwarder_tests {
             session_id,
             true,
             None,
+            None,
         )
         .await?;
         let mut stream = listener.accept().await?;
@@ -21187,9 +21896,10 @@ mod daemon_session_client_migration_tests {
         use ah_recorder::{AhrWriter, PtyEvent, RecordingSession, WriterConfig};
         let env = InProcDaemon::new();
         let session_id = "sess-direct-fusion";
-        let mut client = Some(super::DaemonEventForwarder::new(make_inproc_client(
-            &env, session_id,
-        )));
+        let mut client = Some(super::DaemonEventForwarder::new(
+            make_inproc_client(&env, session_id),
+            None,
+        ));
         let writer = AhrWriter::create(
             env._tmp.path().join("recording.ahr"),
             WriterConfig::default(),
@@ -21272,6 +21982,7 @@ mod daemon_session_client_migration_tests {
             tx,
             worker: tokio::spawn(async {}),
             dropped: 0,
+            emitted: Default::default(),
         };
         for _ in 0..100 {
             client.send(SessionEvent::status(SessionStatus::Running, 1));
@@ -21285,9 +21996,10 @@ mod daemon_session_client_migration_tests {
     async fn record_send_sse_event_routes_status_into_daemon_events_ahr() {
         let env = InProcDaemon::new();
         let session_id = "sess-record-1";
-        let mut client = Some(super::DaemonEventForwarder::new(make_inproc_client(
-            &env, session_id,
-        )));
+        let mut client = Some(super::DaemonEventForwarder::new(
+            make_inproc_client(&env, session_id),
+            None,
+        ));
 
         let status_event =
             SessionEvent::status(SessionStatus::Running, Utc::now().timestamp_millis() as u64);

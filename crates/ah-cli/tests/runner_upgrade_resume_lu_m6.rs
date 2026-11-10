@@ -1,0 +1,784 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! LU-M6, slice 2b part 2: a running recorded session's runner stops its agent
+//! and hands the session to a new runner, which resumes the conversation
+//! (`specs/Live-Upgrades.md` § Stop and resume, steps 3 to 6), for Claude Code.
+//!
+//! One test per recorder that can be replaced (the headless passthrough
+//! recorder fleet sessions use, and the native recorder with no viewer of its
+//! own), each against the real `ah` binary, in a scratch world:
+//!
+//! * the session is running under `ah agent record -- ah claude --no-record …`,
+//!   the runner's command in production, with a mock `claude` pinned through
+//!   the `AH_CLAUDE_BINARY` seam;
+//! * the stand-in daemon sends `PrepareUpgrade`; the runner waits for the
+//!   checkpoint, fences, writes the hand-off, types the agent's quit, and the
+//!   agent exits;
+//! * a new runner is started from the hand-off and resumes: **the same session
+//!   id**, **one `.ahr`** that continues (the new generation's output follows
+//!   the old one's), the **session socket served by the new runner**, the
+//!   agent restarted with `--resume <native id>` and **no prompt**, the new
+//!   manifest `resumed`, the old runner gone and its hand-off file deleted;
+//! * the session **did not end**: followers saw `RunnerReplacing` and never
+//!   `PtyExit`, and the daemon was sent no `ExitStatus` and no terminal status;
+//! * the frame sequence continues: the final manifest of the old runner says
+//!   where it ended and the new runner's manifest says where it continued.
+//!
+//! Stand-ins, and why each is allowed here: the **daemon** is a listener this
+//! test owns that speaks the recorder-control protocol (the daemon's side has
+//! its own tests); the **agent** is a shell script that draws Claude Code's
+//! idle composer, logs its arguments and the lines it is sent, and exits on
+//! `/exit` (no provider is reachable: the world has no credentials and no
+//! network use); the **native session ledger** line that Claude Code's
+//! session watcher would write is written by the test, because the script
+//! writes no transcript for a watcher to pin. The turn end that Claude's `Stop`
+//! hook reports is sent to the recorder's hook socket by the test. Everything
+//! under test (both runners, the session socket and control link, the input
+//! gate, the files, the process start) is real.
+//!
+//! @tag live-upgrades
+//! @tag integration
+
+#![cfg(unix)]
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ah_core::task_manager_wire::{TaskManagerMessage, UPGRADE_PREPARED_FENCED};
+use tokio::sync::mpsc;
+
+#[path = "common/failure_log.rs"]
+mod failure_log;
+#[path = "common/private_daemon.rs"]
+mod private_daemon;
+#[path = "common/scratch_home.rs"]
+mod scratch_home;
+
+use failure_log::FailureLog;
+use scratch_home::ScratchWorld;
+
+const SUITE: &str = "runner-upgrade-resume-lu-m6";
+const SESSION: &str = "sess-resume";
+const PROMPT: &str = "do the task nobody must submit twice";
+const PATIENCE: Duration = Duration::from_secs(90);
+
+/// The stand-in `claude`: its argv and every line it is sent go to
+/// `agent.log`; `/exit` ends it, as Claude Code's does.
+fn agent_script(dir: &Path) -> String {
+    format!(
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "2.1.312 (Claude Code)"; exit 0; fi
+D='{dir}'
+echo "$$" >> "$D/agent.pids"
+{{ echo START; for a in "$@"; do echo "arg:$a"; done; }} >> "$D/agent.log"
+printf '%s' "$AH_RECORDER_IPC_SOCKET" > "$D/ipc.txt"
+resumed=0; prev=""; id=""
+for a in "$@"; do [ "$prev" = "--resume" ] && {{ resumed=1; id="$a"; }}; prev="$a"; done
+# Claude Code names its native session itself unless it resumes one.
+[ -z "$id" ] && id=$(cat /proc/sys/kernel/random/uuid)
+echo "native:$id" >> "$D/agent.log"
+# The resumed conversation is named on the composer's own footer, so a screen
+# drawn later still shows it (a clear would erase a line printed before it).
+mark=""; [ "$resumed" = 1 ] && mark=" RESUMED-CONVERSATION"
+draw() {{ printf '\033[2J\033[H────────────────────────\r\n❯ \r\n────────────────────────\r\n  ? for shortcuts%s\r\n' "$mark"; }}
+draw
+while IFS= read -r line; do
+  echo "got:$line" >> "$D/agent.log"
+  if [ "$line" = "/exit" ]; then printf 'bye\r\n'; exit 0; fi
+  draw
+done
+"#,
+        dir = dir.display()
+    )
+}
+
+/// What the stand-in daemon saw.
+struct Daemon {
+    control: Arc<Mutex<Vec<TaskManagerMessage>>>,
+    /// Every event other than an activity observation, as text.
+    other_events: Arc<Mutex<Vec<String>>>,
+    to_runner: mpsc::UnboundedSender<TaskManagerMessage>,
+    /// How many control connections registered.
+    registrations: Arc<Mutex<usize>>,
+}
+
+impl Daemon {
+    fn start(socket: &Path) -> Self {
+        let control = Arc::new(Mutex::new(Vec::new()));
+        let other_events = Arc::new(Mutex::new(Vec::new()));
+        let registrations = Arc::new(Mutex::new(0usize));
+        let (to_runner, from_test) = mpsc::unbounded_channel::<TaskManagerMessage>();
+        let mut listener = ah_core::task_manager_ipc::IpcListener::bind(socket).expect("bind");
+        let (control_log, event_log, registered) = (
+            Arc::clone(&control),
+            Arc::clone(&other_events),
+            Arc::clone(&registrations),
+        );
+        tokio::spawn(async move {
+            let mut from_test = Some(from_test);
+            while let Ok(mut stream) = listener.accept().await {
+                let Ok(first) = TaskManagerMessage::read_from(&mut stream).await else {
+                    continue;
+                };
+                match first {
+                    TaskManagerMessage::RegisterRecorderControl(_) => {
+                        *registered.lock().unwrap() += 1;
+                        let outbound = from_test.take();
+                        let _ = TaskManagerMessage::RecorderControlVerdict(
+                            ah_core::task_manager_wire::RECORDER_CONTROL_ACCEPTED,
+                        )
+                        .write_to(&mut stream)
+                        .await;
+                        let (mut reader, mut writer) = tokio::io::split(stream);
+                        let log = Arc::clone(&control_log);
+                        tokio::spawn(async move {
+                            while let Ok(frame) = TaskManagerMessage::read_from(&mut reader).await {
+                                log.lock().unwrap().push(frame);
+                            }
+                        });
+                        if let Some(mut outbound) = outbound {
+                            tokio::spawn(async move {
+                                while let Some(frame) = outbound.recv().await {
+                                    if frame.write_to(&mut writer).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    other => {
+                        let log = Arc::clone(&event_log);
+                        tokio::spawn(async move {
+                            let mut frame = Some(other);
+                            loop {
+                                if let Some(TaskManagerMessage::SessionEvent(event)) = frame.take()
+                                {
+                                    if !matches!(
+                                        event,
+                                        ah_rest_api_contract::SessionEvent::SessionActivityObservation(_)
+                                    ) {
+                                        log.lock().unwrap().push(format!("{event:?}"));
+                                    }
+                                }
+                                match TaskManagerMessage::read_from(&mut stream).await {
+                                    Ok(next) => frame = Some(next),
+                                    Err(_) => break,
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        Self {
+            control,
+            other_events,
+            to_runner,
+            registrations,
+        }
+    }
+
+    fn prepared(&self) -> Vec<u8> {
+        self.control
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|frame| match frame {
+                TaskManagerMessage::UpgradePrepared(reply) => Some(reply.outcome),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn saw_exit_status(&self) -> bool {
+        self.control
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|frame| matches!(frame, TaskManagerMessage::ExitStatus(_)))
+    }
+}
+
+struct Fixture {
+    world: ScratchWorld,
+    log: FailureLog,
+    daemon: Daemon,
+    runners: PathBuf,
+    session_socket: PathBuf,
+    agent_dir: PathBuf,
+    repo: PathBuf,
+    mock: PathBuf,
+}
+
+impl Drop for Fixture {
+    /// A failed test keeps what the agent and the runners said.
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let kept = self.log.path().with_extension("agent.log");
+            let _ = std::fs::copy(self.agent_dir.join("agent.log"), &kept);
+            let _ = std::fs::copy(
+                self.world.path().join("recorder.log"),
+                self.log.path().with_extension("recorder.log"),
+            );
+            let _ = std::fs::copy(
+                self.world.path().join("ah.log"),
+                self.log.path().with_extension("ah.log"),
+            );
+            let _ = std::fs::write(
+                self.log.path().with_extension("daemon.txt"),
+                format!(
+                    "control frames: {:?}\nother events: {:?}\nregistrations: {}\n",
+                    self.daemon.control.lock().unwrap(),
+                    self.daemon.other_events.lock().unwrap(),
+                    self.daemon.registrations.lock().unwrap()
+                ),
+            );
+            let listing = std::process::Command::new("find")
+                .arg(self.world.ah_home().join("s"))
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            let _ = std::fs::write(
+                self.log.path().with_extension("sockets.txt"),
+                format!(
+                    "ipc.txt: {:?}\n{listing}",
+                    std::fs::read_to_string(self.agent_dir.join("ipc.txt"))
+                ),
+            );
+            // What the recording holds of the runners' own events.
+            let mut dump = String::new();
+            if let Ok(mut reader) = ah_recorder::AhrReader::new(self.ahr()) {
+                for event in reader.read_all_events().unwrap_or_default() {
+                    if let ah_recorder::AhrEvent::AgentEvent { payload, .. } = event {
+                        dump.push_str(&String::from_utf8_lossy(&payload));
+                        dump.push('\n');
+                    }
+                }
+            }
+            let _ = std::fs::write(self.log.path().with_extension("events.txt"), dump);
+            let runners = self.log.path().with_extension("runners");
+            let _ = std::fs::create_dir_all(&runners);
+            for entry in std::fs::read_dir(&self.runners).into_iter().flatten().flatten() {
+                if entry.path().is_file() {
+                    let _ = std::fs::copy(entry.path(), runners.join(entry.file_name()));
+                }
+            }
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr().lock(),
+                format_args!("logs kept next to {}\n", self.log.path().display()),
+            );
+        }
+    }
+}
+
+impl Fixture {
+    fn new(test: &str) -> Self {
+        let world = ScratchWorld::new("ah-res-").expect("scratch world");
+        let log = FailureLog::new(SUITE, test);
+        let root = world.path().to_path_buf();
+        let agent_dir = root.join("agent");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let init = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        };
+        init(&["init", "-q"]);
+        init(&["commit", "-q", "--allow-empty", "-m", "init"]);
+        let mock = root.join("fake-claude");
+        std::fs::write(&mock, agent_script(&agent_dir)).unwrap();
+        std::fs::set_permissions(&mock, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let runners = world.ah_home().join("s").join("runners");
+        std::fs::create_dir_all(&runners).unwrap();
+        let daemon = Daemon::start(&root.join("tm.sock"));
+        Self {
+            session_socket: root.join("ses.sock"),
+            runners,
+            world,
+            log,
+            daemon,
+            agent_dir,
+            repo,
+            mock,
+        }
+    }
+
+    fn ahr(&self) -> PathBuf {
+        self.world.path().join("rec.ahr")
+    }
+
+    fn manifest(&self, generation: Option<u64>) -> PathBuf {
+        match generation {
+            None => self.runners.join(format!("{SESSION}.json")),
+            Some(generation) => self.runners.join(format!("{SESSION}.{generation}.json")),
+        }
+    }
+
+    fn agent_log(&self) -> String {
+        std::fs::read_to_string(self.agent_dir.join("agent.log")).unwrap_or_default()
+    }
+
+    /// `ah agent record` of a real-shaped launch (`ah claude --no-record …`).
+    fn recorder(&self, passthrough: bool) -> std::process::Command {
+        let root = self.world.path();
+        let mut command = self.world.command(env!("CARGO_BIN_EXE_ah"));
+        command
+            .args(["--log-level", "debug", "--log-file"])
+            .arg(root.join("ah.log"))
+            .args(["agent", "record", "--headless"]);
+        if passthrough {
+            command.arg("--passthrough");
+        }
+        command
+            .args(["--session-id", SESSION, "--agent-software", "claude"])
+            .args(["--agent-version", "2.1.312"])
+            .arg("--session-socket")
+            .arg(&self.session_socket)
+            .arg("--task-manager-socket")
+            .arg(root.join("tm.sock"))
+            .arg("--runner-manifest")
+            .arg(self.manifest(None))
+            .arg("--out-file")
+            .arg(self.ahr())
+            .arg("--repo")
+            .arg(&self.repo)
+            .arg("--")
+            .arg(env!("CARGO_BIN_EXE_ah"))
+            .args([
+                "claude",
+                "--no-record",
+                "--no-sandbox",
+                "--working-copy",
+                "in-place",
+            ])
+            .arg("--cwd")
+            .arg(&self.repo)
+            .arg(PROMPT)
+            .env("AH_TASK_MANAGER_DIRECT_SOCKET", "1")
+            .env("AH_CLAUDE_BINARY", &self.mock)
+            .env("CLAUDE_CONFIG_DIR", root.join("claude"))
+            .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
+            .env("AH_LOG_LEVEL", "error")
+            .env_remove("AH_BRANCH_ID")
+            .env_remove("AH_BRANCH_PATH")
+            .env_remove("IN_AGENT_SHELL");
+        // Nothing of an enclosing agent session's `AH_*` reaches the runner,
+        // except what this world sets for it (its home, daemon namespace and
+        // socket directory).
+        let set_here: Vec<std::ffi::OsString> =
+            command.get_envs().map(|(name, _)| name.to_os_string()).collect();
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("AH_") && !set_here.contains(&name) {
+                command.env_remove(&name);
+            }
+        }
+        command
+    }
+}
+
+fn wait_for(what: &str, timeout: Duration, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while !ready() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The recorder's hook endpoint, reached through every recorder socket of the
+/// world (the nested launches each have one).
+struct Hooks(Vec<ah_recorder::ipc::IpcClient>);
+
+impl Hooks {
+    fn of(fixture: &Fixture) -> Self {
+        let sockets = fixture.world.ah_home().join("s");
+        let mut clients = Vec::new();
+        // The hook socket the agent was handed, and every recorder socket of
+        // the world: the nested launches each have one.
+        if let Ok(path) = std::fs::read_to_string(fixture.agent_dir.join("ipc.txt")) {
+            if !path.is_empty() && Path::new(&path).exists() {
+                clients.push(ah_recorder::ipc::IpcClient::new(PathBuf::from(path)));
+            }
+        }
+        for entry in std::fs::read_dir(&sockets).into_iter().flatten().flatten() {
+            let socket = entry.path().join("recorder.sock");
+            if entry.file_name().to_string_lossy().starts_with("rec-") && socket.exists() {
+                clients.push(ah_recorder::ipc::IpcClient::new(socket));
+            }
+        }
+        assert!(
+            !clients.is_empty(),
+            "no recorder socket: the agent saw {:?}; {} holds {:?}",
+            std::fs::read_to_string(fixture.agent_dir.join("ipc.txt")),
+            sockets.display(),
+            std::fs::read_dir(&sockets).map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>())
+        );
+        Self(clients)
+    }
+
+    async fn turn_ended(&self) {
+        for client in &self.0 {
+            client.notify_activity(true).await.expect("report to a recorder");
+        }
+    }
+}
+
+/// A viewer of the session socket.
+struct Follower {
+    frames: Arc<Mutex<Vec<TaskManagerMessage>>>,
+}
+
+impl Follower {
+    async fn attach(socket: &Path) -> Self {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let stream = loop {
+            match ah_core::task_manager_ipc::connect(socket).await {
+                Ok(stream) => break stream,
+                Err(error) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the session socket never came up: {error}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        };
+        let (mut reader, writer) = tokio::io::split(stream);
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&frames);
+        tokio::spawn(async move {
+            let _writer = writer;
+            while let Ok(frame) = TaskManagerMessage::read_from(&mut reader).await {
+                seen.lock().unwrap().push(frame);
+            }
+        });
+        Self { frames }
+    }
+
+    fn was_told_replacing(&self) -> bool {
+        self.frames
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|frame| matches!(frame, TaskManagerMessage::RunnerReplacing(_)))
+    }
+
+    fn saw_exit(&self) -> bool {
+        self.frames
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|frame| matches!(frame, TaskManagerMessage::PtyExit(_)))
+    }
+
+    fn output(&self) -> String {
+        let mut bytes = Vec::new();
+        for frame in self.frames.lock().unwrap().iter() {
+            if let TaskManagerMessage::PtyData(data) = frame {
+                bytes.extend_from_slice(data);
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+fn manifest_json(path: &Path) -> Option<serde_json::Value> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// Whether the process has ended (gone, or a zombie nobody has reaped yet).
+fn process_ended(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(_) => true,
+        Ok(stat) => stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .is_some_and(|state| state == "Z" || state == "X"),
+    }
+}
+
+/// Stops the processes the test started: the recorder's tree, and the new
+/// runner (started by the old one, outside the tree) by the pid its manifest
+/// names.
+struct Running {
+    tree: ah_test_process_tree::ProcessTree,
+    successor_manifest: PathBuf,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(pid) = manifest_json(&self.successor_manifest)
+            .and_then(|manifest| manifest["pid"].as_u64())
+            .and_then(|pid| i32::try_from(pid).ok())
+        {
+            // SAFETY: signals the runner this test's runner started.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !process_ended(pid as u32) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            // SAFETY: as above.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        self.tree.teardown();
+    }
+}
+
+/// The native session id the first launch of the agent named itself.
+fn first_native_id(log: &str) -> Option<String> {
+    log.lines().find_map(|line| line.strip_prefix("native:")).map(str::to_string)
+}
+
+async fn stops_and_resumes(passthrough: bool, name: &str) {
+    let mut fixture = Fixture::new(name);
+    let mut tree = ah_test_process_tree::ProcessTree::new(name);
+    let log_file = std::fs::File::create(fixture.world.path().join("recorder.log")).unwrap();
+    let mut command = fixture.recorder(passthrough);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file.try_clone().unwrap()))
+        .stderr(Stdio::from(log_file));
+    tree.spawn(&mut command).expect("start the recorder");
+    let _running = Running {
+        tree,
+        successor_manifest: fixture.manifest(Some(2)),
+    };
+
+    // The agent starts under the real launch; the native session it created is
+    // the one the recording's ledger lists (what the session watcher writes).
+    wait_for("the agent to start", PATIENCE, || {
+        fixture.agent_log().contains("native:")
+    });
+    let first_log = fixture.agent_log();
+    let native = first_native_id(&first_log).expect("the agent names its native session");
+    assert!(
+        first_log.contains(&format!("arg:{PROMPT}")),
+        "the launch submits its prompt once"
+    );
+    let transcript = fixture
+        .world
+        .path()
+        .join("claude/projects/-work")
+        .join(format!("{native}.jsonl"));
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(&transcript, "{\"type\":\"user\"}\n").unwrap();
+    ah_agents::recorded_native_sessions::RecordedNativeSessionsLedger::new(
+        fixture
+            .world
+            .ah_home()
+            .join(ah_agents::recorded_native_sessions::LEDGER_FILE_NAME),
+        SESSION,
+    )
+    .record(&ah_core::AgentType::ClaudeCode, &native, &transcript)
+    .unwrap();
+
+    wait_for("the old runner's manifest", PATIENCE, || {
+        manifest_json(&fixture.manifest(None)).is_some()
+    });
+    let old_pid = manifest_json(&fixture.manifest(None)).unwrap()["pid"].as_u64().unwrap() as u32;
+    assert_eq!(
+        manifest_json(&fixture.manifest(None)).unwrap()["state"],
+        "running"
+    );
+    let hooks = Hooks::of(&fixture);
+    let follower = Follower::attach(&fixture.session_socket).await;
+
+    // The daemon asks; the agent's turn ends; the runner prepares and fences.
+    fixture
+        .daemon
+        .to_runner
+        .send(TaskManagerMessage::PrepareUpgrade(
+            ah_core::task_manager_wire::PrepareUpgradePayload::new(
+                "/new/claude",
+                env!("CARGO_BIN_EXE_ah"),
+            ),
+        ))
+        .unwrap();
+    hooks.turn_ended().await;
+    wait_for("the runner to fence", PATIENCE, || {
+        fixture.daemon.prepared().contains(&UPGRADE_PREPARED_FENCED)
+    });
+    wait_for("the follower to be told", PATIENCE, || {
+        follower.was_told_replacing()
+    });
+
+    // The agent is asked to quit, and the new runner resumes the conversation.
+    wait_for("the agent to be sent /exit", PATIENCE, || {
+        fixture.agent_log().contains("got:/exit")
+    });
+    wait_for("the new runner to confirm the resume", PATIENCE, || {
+        manifest_json(&fixture.manifest(Some(2))).is_some_and(|m| m["state"] == "resumed")
+    });
+    wait_for("the old runner to exit", PATIENCE, || {
+        process_ended(old_pid)
+    });
+    fixture.log.note(&format!("agent log:\n{}", fixture.agent_log()));
+
+    // The same session, resumed under the next generation.
+    let second = manifest_json(&fixture.manifest(Some(2))).unwrap();
+    assert_eq!(second["session_id"], SESSION);
+    assert_eq!(second["runner_generation"], 2);
+    assert_ne!(second["pid"].as_u64().unwrap() as u32, old_pid);
+    // The old runner's exit takes no file the new one reads with it: the agent
+    // file stays (the new runner's launch records the new executable in it).
+    assert!(
+        fixture.runners.join(format!("{SESSION}.agent.json")).exists(),
+        "the session's agent file stays"
+    );
+    let first = manifest_json(&fixture.manifest(None)).expect("the old manifest stays");
+    assert_eq!(first["state"], "final");
+    let last = first["last_emitted_frame_seq"]
+        .as_u64()
+        .expect("the old runner's last frame sequence");
+    assert!(last > 0, "the old runner emitted frames: {first}");
+    assert_eq!(
+        second["adopted"]["last_emitted_frame_seq"].as_u64(),
+        Some(last)
+    );
+
+    // The resume argv: the conversation, and no prompt.
+    let log = agent_launches(&fixture.agent_log());
+    assert_eq!(log.len(), 2, "the agent started twice: {log:?}");
+    assert!(log[0].iter().any(|a| a == PROMPT), "{:?}", log[0]);
+    assert!(
+        !log[1].iter().any(|a| a == PROMPT || a == "do"),
+        "the resume submits no prompt: {:?}",
+        log[1]
+    );
+    let resume = log[1].iter().position(|a| a == "--resume").expect("--resume");
+    assert_eq!(
+        log[1][resume + 1],
+        native,
+        "it resumes the pinned native session"
+    );
+    assert!(
+        !log[1].iter().any(|a| a == "--session-id"),
+        "and pins and forks nothing"
+    );
+
+    // One recording that continues across the generations.
+    let ahrs: Vec<_> = std::fs::read_dir(fixture.world.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "ahr"))
+        .collect();
+    assert_eq!(ahrs.len(), 1, "one .ahr: {ahrs:?}");
+
+    // The session did not end.
+    assert!(follower.was_told_replacing());
+    assert!(
+        !follower.saw_exit(),
+        "followers keep the placeholder; they are not told the session ended"
+    );
+    assert!(
+        !fixture.daemon.saw_exit_status(),
+        "the daemon is told no exit"
+    );
+    let others = fixture.daemon.other_events.lock().unwrap().clone();
+    assert!(
+        !others
+            .iter()
+            .any(|e| e.contains("Completed") || e.contains("Failed") || e.contains("Stopped")),
+        "no terminal status was sent: {others:?}"
+    );
+
+    // The new runner serves the session socket: a viewer attaching now is
+    // painted with the resumed conversation.
+    let viewer = Follower::attach(&fixture.session_socket).await;
+    wait_for("the new runner's screen", PATIENCE, || {
+        viewer.output().contains("RESUMED-CONVERSATION")
+    });
+
+    // The hand-off file is the old runner's to delete, once resumed.
+    wait_for("the hand-off file to be deleted", PATIENCE, || {
+        !fixture.runners.join(format!("{SESSION}.handoff.json")).exists()
+    });
+    assert!(
+        *fixture.daemon.registrations.lock().unwrap() >= 2,
+        "the new runner registered its control link"
+    );
+
+    // Stop the new runner; the recording is then whole and holds both
+    // generations in order.
+    let successor_pid = second["pid"].as_u64().unwrap() as i32;
+    // SAFETY: signals the runner the old runner started for this test.
+    unsafe { libc::kill(successor_pid, libc::SIGTERM) };
+    wait_for("the new runner to end", PATIENCE, || {
+        process_ended(successor_pid as u32)
+    });
+    let names_and_text = recording(&fixture.ahr());
+    fixture.log.note(&format!("recording: {names_and_text:?}"));
+    let started = names_and_text.iter().position(|e| e == "event:session.upgrade.started");
+    let resumed_output = names_and_text
+        .iter()
+        .position(|e| e.starts_with("data:") && e.contains("RESUMED-CONVERSATION"));
+    let first_output = names_and_text.iter().position(|e| e.starts_with("data:"));
+    assert!(
+        first_output.is_some() && started.is_some() && resumed_output.is_some(),
+        "{names_and_text:?}"
+    );
+    assert!(
+        first_output < started && started < resumed_output,
+        "the first generation's output, the upgrade, then the second's: {names_and_text:?}"
+    );
+}
+
+/// The agent's launches, as argument lists, from its log.
+fn agent_launches(log: &str) -> Vec<Vec<String>> {
+    let mut launches: Vec<Vec<String>> = Vec::new();
+    for line in log.lines() {
+        if line == "START" {
+            launches.push(Vec::new());
+        } else if let (Some(arg), Some(current)) = (line.strip_prefix("arg:"), launches.last_mut())
+        {
+            current.push(arg.to_string());
+        }
+    }
+    launches
+}
+
+/// The recording's PTY output and activity observations, in order, as text.
+fn recording(path: &Path) -> Vec<String> {
+    let mut reader = ah_recorder::AhrReader::new(path).expect("open the recording");
+    let mut out = Vec::new();
+    for event in reader.read_all_events().expect("read the recording") {
+        match event {
+            ah_recorder::AhrEvent::Data { data, .. } => {
+                out.push(format!("data:{}", String::from_utf8_lossy(&data)));
+            }
+            ah_recorder::AhrEvent::AgentEvent { payload, .. } => {
+                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                    if value["type"] == "session_activity_observation" {
+                        if let Some(name) = value["name"].as_str() {
+                            out.push(format!("event:{name}"));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_headless_runner_stops_its_agent_and_a_new_runner_resumes_the_conversation() {
+    stops_and_resumes(true, "resume-passthrough").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_native_runner_stops_its_agent_and_a_new_runner_resumes_the_conversation() {
+    stops_and_resumes(false, "resume-native").await;
+}

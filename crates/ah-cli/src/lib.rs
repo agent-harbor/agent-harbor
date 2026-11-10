@@ -109,6 +109,7 @@ pub mod repo;
 pub mod research_cmd;
 pub mod rest_branch_cmd;
 pub mod rest_cli;
+pub mod resume_launch;
 pub mod review;
 pub mod role_extras;
 pub mod run_sessions;
