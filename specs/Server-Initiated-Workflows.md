@@ -131,7 +131,14 @@ follows the Metacraft
    required checks and approvals; repair failures and reverify. Merge only with a
    merge commit on an up-to-date branch. A pull request closed without merging
    does not discharge the promotion: it is reported, and neither reopened nor
-   deleted without direction.
+   deleted without direction. Waiting means waiting on checks that belong to the
+   current tip: `cancel-in-progress` cancels runs that are _in progress_, so two
+   pushes in quick succession to a saturated self-hosted pool can leave the
+   superseded push's run still queued, holding the concurrency group while the
+   new tip's run sits pending behind it indefinitely. Required contexts that
+   stay absent while a run for an older head is queued are that state, not a
+   slow gate, and the superseded run is cancelled explicitly before the new
+   one can start.
 5. Confirm the merge on the remote, merge `dev` back into the current `agents`
    (preserving features landed since the cut), verify containment, and delete the
    landed promotion branch.
