@@ -180,6 +180,11 @@ fn an_abort_for_input_waits_for_the_next_checkpoint_and_another_ends_the_request
     );
 }
 
+/// An executable file to stand for the new build's launcher.
+fn usable_runner() -> String {
+    std::env::current_exe().expect("this test binary").display().to_string()
+}
+
 struct World {
     dir: tempfile::TempDir,
     ledger: PathBuf,
@@ -218,7 +223,7 @@ fn context(world: &World) -> PrepareContext {
         software: "claude".into(),
         agent_version: Some("2.1.312".into()),
         runner_generation: 1,
-        target_runner: "/new/ah".into(),
+        target_runner: usable_runner(),
         stop_refusal: None,
         now_ms: 1_000,
         now_rfc3339: "2026-11-10T10:00:00Z".into(),
@@ -435,7 +440,7 @@ fn checkpoint_tracker() -> ActivityTracker {
 }
 
 fn prepare_payload() -> PrepareUpgradePayload {
-    PrepareUpgradePayload::new("/new/claude", "/new/ah")
+    PrepareUpgradePayload::new("/new/claude", &usable_runner())
 }
 
 /// The runner end to end, as a recorder drives it: nothing happens until the
@@ -602,7 +607,7 @@ async fn the_fenced_upgrade_names_the_requested_runner() {
     runner.tick(&tracker, QUIET_PERIOD_MS);
     runner.completed().await;
     let fenced = runner.take_fenced().expect("the fence stands");
-    assert_eq!(fenced.target_runner, "/new/ah");
+    assert_eq!(fenced.target_runner, usable_runner());
 }
 
 /// The input line at the checkpoint is kept for the new runner, privately,
@@ -645,4 +650,30 @@ fn the_draft_at_the_checkpoint_is_kept_for_the_resume() {
         // The next case starts clean.
         let _ = fs::remove_dir_all(&fenced.state_dir);
     }
+}
+
+/// A `target_runner` that is a directory (the runtime root the daemon used to
+/// send) or a missing file aborts before the fence, with a reason, instead of
+/// failing to spawn after the agent has been quit.
+#[test]
+fn a_target_runner_that_is_not_an_executable_file_aborts_before_the_fence() {
+    let mut log = TestLog::new("target-runner-unusable");
+    let world = world();
+    let root = world.dir.path().join("runtime-root");
+    fs::create_dir_all(root.join("bin")).unwrap();
+    for target in [
+        root.display().to_string(),
+        root.join("bin/ah").display().to_string(),
+    ] {
+        let mut ctx = context(&world);
+        ctx.target_runner = target.clone();
+        let abort = begin(ctx, &tracker(), &InputGate::new()).expect_err("must abort");
+        log.record(format!("{target}: {abort:?}"));
+        assert_eq!(abort.reason, ABORT_TARGET_RUNNER_UNUSABLE);
+        assert!(!abort.retry);
+    }
+    // No target at all is the old runner's own executable: not refused.
+    let mut ctx = context(&world);
+    ctx.target_runner = String::new();
+    assert!(begin(ctx, &tracker(), &InputGate::new()).is_ok());
 }

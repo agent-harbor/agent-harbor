@@ -81,6 +81,9 @@ pub const ABORT_PRIVATE_SOCKET: &str = "private-session-socket";
 /// Abort reason: the runner is a transient user service, which would stop the
 /// successor with it.
 pub const ABORT_UNIT_HOSTED: &str = "unit-hosted-runner";
+/// The request's `target_runner` is not an executable file, so the new runner
+/// could not be started once the agent had been quit.
+pub const ABORT_TARGET_RUNNER_UNUSABLE: &str = "target-runner-unusable";
 
 /// The version shown for one that is not known.
 pub const UNKNOWN_VERSION: &str = "?";
@@ -361,6 +364,17 @@ pub fn begin(
             detail: refusal.detail.clone(),
         });
     }
+    if !ctx.target_runner.is_empty() && !is_executable_file(Path::new(&ctx.target_runner)) {
+        return Err(PrepareAbort {
+            reason: ABORT_TARGET_RUNNER_UNUSABLE,
+            retry: false,
+            detail: format!(
+                "the target runner {} is not an executable file (a runtime root is a \
+                 directory: the request names the build's `ah` launcher)",
+                ctx.target_runner
+            ),
+        });
+    }
     let mark = gate.mark();
     let version = ctx.agent_version.as_deref().unwrap_or(UNKNOWN_VERSION);
     let capture = RestartCapture::at_stop(
@@ -385,6 +399,23 @@ pub fn begin(
         native,
         draft,
     })
+}
+
+/// Whether `path` is a regular file the owner may execute (a link is followed:
+/// a build's launcher may be a link out of its root).
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
 }
 
 fn find_native_session(ctx: &PrepareContext) -> Result<RecordedNativeSessionEntry, PrepareAbort> {

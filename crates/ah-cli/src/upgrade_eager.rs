@@ -58,6 +58,12 @@ pub(crate) trait EagerHost: Send + Sync {
     async fn running_sessions(&self) -> Vec<RunningSession>;
     /// The root of the installed build, when known.
     fn installed_root(&self) -> Option<PathBuf>;
+    /// The executable the new runner is started from: the installed build's
+    /// `ah` launcher, an executable file. `None` when there is no installed
+    /// build or it has no launcher; the request then names none and the old
+    /// runner starts its successor from its own executable
+    /// (`specs/Live-Upgrades.md` § Stop and resume, step 4).
+    fn installed_launcher(&self) -> Option<PathBuf>;
     /// Send `PrepareUpgrade` to the session's runner.
     async fn send_prepare_upgrade(
         &self,
@@ -168,7 +174,12 @@ impl EagerUpgrades {
         for error in &report.unreadable {
             warn!(%error, "the [upgrades] policy cannot be read; no session is upgraded eagerly");
         }
-        let target_runner = installed.map(|root| root.display().to_string()).unwrap_or_default();
+        // The `target_runner` is the program the runner spawns, so the build's
+        // launcher executable and not its runtime root (a directory).
+        let target_runner = host
+            .installed_launcher()
+            .map(|launcher| launcher.display().to_string())
+            .unwrap_or_default();
         for session_id in due.into_iter().filter(|id| agents.contains_key(id.as_str())) {
             let lookup = session_id.clone();
             let change =
@@ -266,6 +277,12 @@ impl EagerHost for DaemonEagerHost {
         }
     }
 
+    fn installed_launcher(&self) -> Option<PathBuf> {
+        launcher_of(&ah_server::current_build::CurrentBuild::lookup_for_daemon(
+            &self.pid_file,
+        ))
+    }
+
     async fn send_prepare_upgrade(
         &self,
         session_id: &str,
@@ -273,6 +290,17 @@ impl EagerHost for DaemonEagerHost {
         target_runner: &str,
     ) -> anyhow::Result<()> {
         self.controller.prepare_upgrade(session_id, target_agent, target_runner).await
+    }
+}
+
+/// The `ah` launcher (`<runtime root>/bin/ah`) of the build `lookup` found:
+/// the program the runner starts its successor from. It is the executable
+/// file and not the runtime root: the root is a directory, and spawning it
+/// failed every real eager upgrade after the agent had been quit.
+pub(crate) fn launcher_of(lookup: &ah_server::current_build::CurrentLookup) -> Option<PathBuf> {
+    match lookup {
+        ah_server::current_build::CurrentLookup::Current(build) => build.launcher(),
+        _ => None,
     }
 }
 

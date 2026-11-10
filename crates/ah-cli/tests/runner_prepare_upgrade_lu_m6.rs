@@ -578,7 +578,10 @@ async fn prepares_and_fences_at_the_checkpoint(headless: bool, passthrough: bool
         .daemon
         .to_runner
         .send(TaskManagerMessage::PrepareUpgrade(
-            ah_core::task_manager_wire::PrepareUpgradePayload::new("/new/claude", "/new/ah"),
+            ah_core::task_manager_wire::PrepareUpgradePayload::new(
+                "/new/claude",
+                env!("CARGO_BIN_EXE_ah"),
+            ),
         ))
         .unwrap();
 
@@ -689,7 +692,10 @@ async fn a_recorder_that_draws_its_viewer_refuses_to_be_replaced() {
         .daemon
         .to_runner
         .send(TaskManagerMessage::PrepareUpgrade(
-            ah_core::task_manager_wire::PrepareUpgradePayload::new("/new/claude", "/new/ah"),
+            ah_core::task_manager_wire::PrepareUpgradePayload::new(
+                "/new/claude",
+                env!("CARGO_BIN_EXE_ah"),
+            ),
         ))
         .unwrap();
     client.notify_activity(true).await;
@@ -730,7 +736,10 @@ async fn input_before_the_fence_aborts(headless: bool, passthrough: bool, name: 
         .daemon
         .to_runner
         .send(TaskManagerMessage::PrepareUpgrade(
-            ah_core::task_manager_wire::PrepareUpgradePayload::new("/new/claude", "/new/ah"),
+            ah_core::task_manager_wire::PrepareUpgradePayload::new(
+                "/new/claude",
+                env!("CARGO_BIN_EXE_ah"),
+            ),
         ))
         .unwrap();
     client.notify_activity(true).await;

@@ -541,8 +541,30 @@ fn first_native_id(log: &str) -> Option<String> {
     log.lines().find_map(|line| line.strip_prefix("native:")).map(str::to_string)
 }
 
-async fn stops_and_resumes(passthrough: bool, name: &str) {
+/// A session that is running and has a native session in the ledger.
+struct Started {
+    fixture: Fixture,
+    _running: Running,
+    native: String,
+    old_pid: u32,
+}
+
+/// Start the runner of a session, wait for its agent, list the agent's native
+/// session in the recording's ledger (what the session watcher writes) and
+/// wait for the runner's manifest.
+async fn start_session(passthrough: bool, name: &str) -> Started {
+    start_session_with(passthrough, name, |_| {}).await
+}
+
+/// [`start_session`] with a hook on the fixture before the runner starts (the
+/// agent's script can be replaced there).
+async fn start_session_with(
+    passthrough: bool,
+    name: &str,
+    prepare: impl FnOnce(&mut Fixture),
+) -> Started {
     let mut fixture = Fixture::new(name);
+    prepare(&mut fixture);
     let mut tree = ah_test_process_tree::ProcessTree::new(name);
     let log_file = std::fs::File::create(fixture.world.path().join("recorder.log")).unwrap();
     let mut command = fixture.recorder(passthrough);
@@ -551,7 +573,7 @@ async fn stops_and_resumes(passthrough: bool, name: &str) {
         .stdout(Stdio::from(log_file.try_clone().unwrap()))
         .stderr(Stdio::from(log_file));
     tree.spawn(&mut command).expect("start the recorder");
-    let _running = Running {
+    let running = Running {
         tree,
         successor_manifest: fixture.manifest(Some(2)),
     };
@@ -592,6 +614,36 @@ async fn stops_and_resumes(passthrough: bool, name: &str) {
         manifest_json(&fixture.manifest(None)).unwrap()["state"],
         "running"
     );
+    Started {
+        fixture,
+        _running: running,
+        native,
+        old_pid,
+    }
+}
+
+/// What the daemon would send as the new runner's program: the `ah` launcher
+/// of a runtime root, found the way the trigger finds it
+/// (`CurrentBuild::launcher`). The launcher here links to the real `ah`.
+fn launcher_of_a_build(world: &Path) -> String {
+    use std::os::unix::fs::symlink;
+    let root = world.join("runtime-root");
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    symlink(env!("CARGO_BIN_EXE_ah"), root.join("bin/ah")).unwrap();
+    ah_server::current_build::CurrentBuild::from_root(&root)
+        .and_then(|build| build.launcher())
+        .expect("the build has a launcher")
+        .display()
+        .to_string()
+}
+
+async fn stops_and_resumes(passthrough: bool, name: &str) {
+    let Started {
+        mut fixture,
+        _running,
+        native,
+        old_pid,
+    } = start_session(passthrough, name).await;
     let hooks = Hooks::of(&fixture);
     let follower = Follower::attach(&fixture.session_socket).await;
 
@@ -602,7 +654,7 @@ async fn stops_and_resumes(passthrough: bool, name: &str) {
         .send(TaskManagerMessage::PrepareUpgrade(
             ah_core::task_manager_wire::PrepareUpgradePayload::new(
                 "/new/claude",
-                env!("CARGO_BIN_EXE_ah"),
+                &launcher_of_a_build(fixture.world.path()),
             ),
         ))
         .unwrap();
@@ -781,4 +833,43 @@ async fn the_headless_runner_stops_its_agent_and_a_new_runner_resumes_the_conver
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_native_runner_stops_its_agent_and_a_new_runner_resumes_the_conversation() {
     stops_and_resumes(false, "resume-native").await;
+}
+
+/// What the daemon used to send (the build's runtime root, a directory) is
+/// refused before the fence: the agent is not quit and no viewer is told the
+/// session is being replaced, so a request the successor could never be
+/// started from does not end the conversation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_runtime_root_as_the_target_runner_aborts_before_the_agent_is_quit() {
+    let Started {
+        fixture, _running, ..
+    } = start_session(true, "resume-root-target").await;
+    let hooks = Hooks::of(&fixture);
+    let follower = Follower::attach(&fixture.session_socket).await;
+    let root = fixture.world.path().join("runtime-root");
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    fixture
+        .daemon
+        .to_runner
+        .send(TaskManagerMessage::PrepareUpgrade(
+            ah_core::task_manager_wire::PrepareUpgradePayload::new(
+                "/new/claude",
+                &root.display().to_string(),
+            ),
+        ))
+        .unwrap();
+    hooks.turn_ended().await;
+    wait_for("the runner to answer", PATIENCE, || {
+        !fixture.daemon.prepared().is_empty()
+    });
+    assert_eq!(
+        fixture.daemon.prepared(),
+        vec![ah_core::task_manager_wire::UPGRADE_PREPARED_ABORTED]
+    );
+    assert!(!follower.was_told_replacing());
+    assert!(
+        !fixture.agent_log().contains("got:/exit"),
+        "the agent was not quit: {}",
+        fixture.agent_log()
+    );
 }

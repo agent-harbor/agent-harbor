@@ -88,6 +88,7 @@ struct Host {
     sessions: StdMutex<Vec<RunningSession>>,
     sent: StdMutex<Vec<(String, String, String)>>,
     refuse: std::sync::atomic::AtomicBool,
+    launcher: StdMutex<Option<PathBuf>>,
 }
 
 #[async_trait]
@@ -98,6 +99,10 @@ impl EagerHost for Host {
 
     fn installed_root(&self) -> Option<PathBuf> {
         Some(PathBuf::from("/installed/v1"))
+    }
+
+    fn installed_launcher(&self) -> Option<PathBuf> {
+        self.launcher.lock().unwrap().clone()
     }
 
     async fn send_prepare_upgrade(
@@ -193,6 +198,8 @@ async fn an_eager_policy_asks_the_runner_once_per_pending_change() {
         &old,
     );
     let host = Host::default();
+    let launcher = executable(dir.path(), "installed-ah");
+    *host.launcher.lock().unwrap() = Some(launcher.clone());
     host.sessions.lock().unwrap().push(session("s1", "codex"));
     let mut driver = EagerUpgrades::new(Default::default());
     let now = Instant::now();
@@ -210,7 +217,11 @@ async fn an_eager_policy_asks_the_runner_once_per_pending_change() {
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0, "s1");
         assert!(sent[0].1.ends_with("agent-new"), "{:?}", sent[0]);
-        assert_eq!(sent[0].2, "/installed/v1");
+        assert_eq!(
+            sent[0].2,
+            launcher.display().to_string(),
+            "the request names the installed build's launcher"
+        );
     }
     for round in 1..=3 {
         let at = later + AGENT_RECHECK_INTERVAL * round;
@@ -424,4 +435,36 @@ async fn an_eager_codex_session_is_asked_like_any_other() {
         ["s-codex"]
     );
     assert_eq!(host.sent.lock().unwrap().len(), 1);
+}
+
+/// What the daemon sends as the new runner's program is an executable file:
+/// the build's `ah` launcher, never the runtime root that holds it (the runner
+/// spawns this path, and a directory cannot be spawned).
+#[test]
+fn the_daemon_names_the_launcher_executable_of_the_installed_build() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut log = TestLog::new("launcher-of-build");
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("bin")).unwrap();
+    let build = ah_server::current_build::CurrentBuild::from_root(root.path()).unwrap();
+
+    // A build with no launcher names none: the runner then uses its own.
+    let lookup = ah_server::current_build::CurrentLookup::Current(build.clone());
+    assert_eq!(launcher_of(&lookup), None);
+
+    executable(&root.path().join("bin"), "ah");
+    let sent = launcher_of(&lookup).expect("the build has a launcher now");
+    log.record(format!("sent {}", sent.display()));
+    assert!(sent.is_file(), "{} is not a file", sent.display());
+    assert_ne!(sent, build.root(), "the runtime root is not a program");
+    assert!(
+        std::fs::metadata(&sent).unwrap().permissions().mode() & 0o111 != 0,
+        "{} is not executable",
+        sent.display()
+    );
+    assert_eq!(Some(sent), build.launcher());
+    assert_eq!(
+        launcher_of(&ah_server::current_build::CurrentLookup::None),
+        None
+    );
 }

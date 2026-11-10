@@ -249,9 +249,13 @@ pub enum TaskManagerMessage {
     /// checkpoint, captures the session, copies the agent's native session
     /// files, fences its viewers and answers with [`Self::UpgradePrepared`].
     /// It does not stop the agent. A recorder that predates this frame fails
-    /// to decode it, logs it as an unknown payload and goes on, so the daemon
-    /// may send it to any runner. Appended last to keep every prior SSZ union
-    /// selector stable.
+    /// to decode it, and its control link
+    /// (`ah_tui::recorder_control_link::read_inbound`) reads a decode error as
+    /// a lost connection: it drops the link and reconnects with backoff, so
+    /// the request is lost and the session's control link flaps once. Nothing
+    /// else happens to the session, and the daemon asks once for each pending
+    /// change, so it does not repeat. Appended last to keep every prior SSZ
+    /// union selector stable.
     PrepareUpgrade(PrepareUpgradePayload),
     /// Recorder → follower (and the task manager, which follows the session):
     /// the runner is about to replace the agent (Live-Upgrades step 2, the
@@ -279,7 +283,11 @@ pub const SCREEN_BACKLOG_REQUEST_CURRENT: u8 = 1;
 pub struct PrepareUpgradePayload {
     /// The agent executable a new launch would run now.
     pub target_agent: Vec<u8>,
-    /// The Agent Harbor build the new runner starts from (its runtime root).
+    /// The program the new runner (and the resume command) is started from:
+    /// the `ah` launcher executable of the Agent Harbor build to move to
+    /// (`<runtime root>/bin/ah`), an executable file and not the runtime root.
+    /// Empty when the request names none: the old runner then uses its own
+    /// executable.
     pub target_runner: Vec<u8>,
 }
 
