@@ -1489,8 +1489,14 @@ from, to }`. From this frame on, viewers draw the placeholder
      `--prompt-file <path>` are removed; every argument after `--` stays; the
      resume option and the native session id are appended after the `--`
      (`-- --resume <id>`), after any `--` arguments the launch already had,
-     except an earlier `--resume` among them: the launch of a runner that a
-     hand-over started carries one, and it is replaced, not repeated.
+     except an earlier selection of a conversation among them: the launch of
+     a runner that a hand-over started carries a `--resume`, and it is replaced,
+     not repeated. _Amendment (review fixes, proposed; awaiting approval):_
+     every option that selects which conversation the agent continues is
+     removed, not only `--resume`: `--resume [id]` and `-r [id]` (the id is
+     optional, so a following word that starts with `-` is the agent's own
+     option and stays), `--continue` and `-c`, `--session-id <id>` and
+     `--fork-session`. Of all of them only the resume this step adds remains.
    - **The recorder.** The hand-off also carries `recorder`, the old runner's
      recorder settings (passthrough or not, headless, the task manager socket,
      the agent's software, model and monitoring flags, and whether it delivers
