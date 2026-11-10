@@ -1542,6 +1542,16 @@ higher layer overrides it. The modes, the fire margin and what the Manager may d
 deadline are specified in
 [Inbox-Prioritization.md → Deadline-anchored timing](Inbox-Prioritization.md#deadline-anchored-timing).
 
+☐ Proposed for the operator to confirm: `manager.acting-bias` is the autonomy bias at which the
+Manager acts, the threshold the evaluation scheduler waits for on an item's elapsed schedule
+([Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler); the
+threshold itself is an operator decision of 2026-11-10, its name, key and value are proposed):
+
+```toml
+[manager]
+acting-bias = 0.5   # 0.0..=1.0; the elapsed evaluation fires when the autonomy curve reaches it
+```
+
 ☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in
 [Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):
 
