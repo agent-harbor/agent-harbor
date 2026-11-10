@@ -1,0 +1,25 @@
+#+TITLE: A dim suggestion in Claude Code's empty composer may read as a draft
+* Issue
+  :PROPERTIES:
+  :status: filed (LU-M6 slice 2b review fixes)
+  :recorded: 2026-11-10
+  :observed_in: agent-harbor lu-m6
+  :area: crates/ah-tui, specs/Live-Upgrades.md § Stop and resume
+  :END:
+
+* Observed
+
+  Claude Code can draw a dim suggestion after the prompt of an empty input
+  line. The recorder reads the screen as text (=read_draft= over
+  =RecordingSession::visible_text=), which carries no attributes, so the
+  suggestion reads as =Draft::Text=. At the checkpoint it would be kept as a
+  draft and typed back after the resume, and before the quit the runner would
+  find the line never reading empty after clearing, aborting every upgrade of
+  such a session with =composer-not-cleared=. Not checked against the lab's
+  Claude Code: the appearance of the suggestion is not measured.
+
+* Expected
+
+  An empty composer with a suggestion reads as empty. The terminal model would
+  have to expose the cell attributes (dim) to the draft reader, as codex's
+  placeholder is matched by =DraftSource::EmptyOnly=.

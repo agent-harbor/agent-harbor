@@ -1357,7 +1357,7 @@ target_runner }`. The runner waits for a safe checkpoint (§ Safe
    resumed or rolled back, so the runner **aborts** the preparation with
    reason `native-session-unknown` (it also aborts with `copy-failed` when
    the files cannot be saved) and neither fences nor retries. The session's
-   state directory is `{id}.upgrade/` beside the runner manifest (0700):
+   state directory is `{id}.{generation}.upgrade/` beside the runner manifest (0700; `generation` is the preparing runner's, so the directory of an upgrade that has just resumed, which the old runner deletes, is never the one the new runner's own next preparation writes):
    `restart-capture.json`, and under `native/` the copied files (the
    transcript and the directory of the same stem beside it; links are not
    followed) with `native-session.json` listing each original and its copy.
@@ -1438,6 +1438,18 @@ from, to }`. From this frame on, viewers draw the placeholder
      cleared too. When the line does not read empty the transition aborts:
      `session.upgrade.aborted { reason: "composer-not-cleared" }`, and the quit
      is never typed.
+     _Amendment (second review, proposed; awaiting approval):_ the keys are
+     written only to a line the runner reads whole (empty, or one row of text).
+     A line the screen shows only in part (more than one row, a collapsed
+     paste) aborts with `draft-unreadable` **before any key is typed**, since
+     clearing it could destroy text that was never kept. The line must read
+     empty on two samples at least 200 ms apart before the quit is typed (a
+     redraw in progress is not an empty line). When the transition aborts after
+     keys were written, the text the runner cleared is typed back as one
+     bracketed paste before the state directory is deleted; when the line does
+     not then read as that text (it was altered, or cannot be read), the draft
+     is kept in the state directory (`{id}.{generation}.upgrade/draft/`) and the
+     log says where.
    - **A failure after the fence and before the quit aborts the transition.**
      When the hand-off cannot be written (`handoff-write-failed`), the resume
      argv cannot be derived or the composer is not cleared, the runner deletes
@@ -1446,6 +1458,11 @@ from, to }`. From this frame on, viewers draw the placeholder
 { reason }` and answers the daemon `UpgradePrepared { aborted, reason }`
      again. The followers' placeholder is lifted by the viewer-side handling
      of `RunnerReplacing`, which is an open issue and not built here.
+   - **Every exit deletes what was not handed over.** A runner whose session
+     ends in any way other than the hand-over (the agent exits on its own while
+     the stop is under way, a Stop, a signal) deletes the hand-off file and the
+     upgrade state directory it wrote: the hand-off carries the launch
+     environment, secrets included.
    - **A stop request cancels the hand-over.** A `Stop`, a termination signal
      or the daemon's shutdown reaching the runner after the fence ends the
      session normally: the agent's exit is then the session's exit, the
@@ -1495,8 +1512,8 @@ from, to }`. From this frame on, viewers draw the placeholder
      every option that selects which conversation the agent continues is
      removed, not only `--resume`: `--resume [id]` and `-r [id]` (the id is
      optional, so a following word that starts with `-` is the agent's own
-     option and stays), `--continue` and `-c`, `--session-id <id>` and
-     `--fork-session`. Of all of them only the resume this step adds remains.
+     option and stays), `--continue` and `-c`, `--session-id <id>`,
+     `--fork-session` and `--from-pr [value]`. Of all of them only the resume this step adds remains.
    - **The recorder.** The hand-off also carries `recorder`, the old runner's
      recorder settings (passthrough or not, headless, the task manager socket,
      the agent's software, model and monitoring flags, and whether it delivers
@@ -1539,7 +1556,7 @@ from, to }`. From this frame on, viewers draw the placeholder
      exits, with that runner's own.
      _Amendment (review fixes, proposed; awaiting approval):_ on seeing
      `resumed` the old runner also deletes the upgrade state directory
-     (`{id}.upgrade/`: the capture, the copied native session files and the
+     (`{id}.{generation}.upgrade/`: the capture, the copied native session files and the
      draft), which only a rollback needs and the rollback of § Failure and
      rollback reads until then; its own gen-N claim file goes with it, and the
      manifest of the generation before it. The `.upgrade/` directory of an
@@ -1574,7 +1591,7 @@ from, to }`. From this frame on, viewers draw the placeholder
      says it starts a turn after a stop, confirmed is that turn running.
    - **The draft** is read from the screen at the checkpoint with the
      declaration's `draft` method and kept in the upgrade state directory
-     (`{id}.upgrade/draft/`, 0600). After the confirmation the new runner types
+     (`{id}.{generation}.upgrade/draft/`, 0600). After the confirmation the new runner types
      it back as one bracketed paste, without submitting it, and deletes the
      file. A draft that was not readable whole is not restored; the log says so.
    - **At the resume deadline** (120 s without `resumed`) the old runner,
@@ -1591,7 +1608,16 @@ from, to }`. From this frame on, viewers draw the placeholder
    - **Reading `resumed`.** The old runner accepts the new runner's manifest
      only when its `session_id`, `runner_generation` and `pid` are the ones it
      expects and the file is owned by the user running the old runner; the
-     runner directory is created owner-only (0700).
+     runner directory is created owner-only (0700). The pid may be a
+     descendant of the one started, which a launcher that does not `exec` the
+     runner needs; where the platform offers no process parentage to read
+     (anything but Linux for now) only a launcher that `exec`s the runner is
+     accepted. The Windows hand-over is LU-W3.
+   - **A successor that ended leaves nothing behind.** When the new runner ends
+     before `resumed`, the old runner also stops what is left of its process
+     group (the agent it started), as at the deadline: the group is checked
+     as a whole, so a member that ignores `SIGTERM` is killed even when the
+     group leader has already gone.
    - **The daemon connection stays** in the old native runner, as in the
      headless one, until the new runner says `resumed`, so the daemon's
      disconnected-recorder grace does not end the session while the new runner
