@@ -1830,6 +1830,30 @@ and `project_id` query filters.
   fetches again then (and the WebUI when its session list changes) instead of
   polling.
 
+<a id="claim-an-inbox-item"></a>
+
+#### Claim an inbox item
+
+- `POST /api/v1/inbox/items/{itemId}/claim`
+- `DELETE /api/v1/inbox/items/{itemId}/claim`
+
+A Manager about to decide a waiting item claims it, so that no other Manager
+decides the same wait at the same time (operator decision, 2026-11-10;
+[Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler),
+"Which Manager evaluates which item"). The evaluation scheduler, a `smart`
+loop's decision point and an agentic campaign manager all claim here.
+
+- Body: `{ "claimant": "<session id of the deciding Manager>" }`.
+- `200 OK` with `{ "claimant", "expiresAt" }` when the item was unclaimed, or
+  already claimed by the same claimant (which renews it); `409 Conflict` with
+  the current claim when another Manager holds it; `404 Not Found` when the
+  item is not waiting (it was answered, or never existed).
+- `DELETE` releases the caller's claim (`204`); a Manager releases it when its
+  decision is delivered or it defers. A claim lapses on its own after
+  ☐ 10 minutes (proposed).
+- A claim never refuses the operator: their answer ends the item and the
+  claim with it.
+
 <a id="viewing-heartbeat"></a>
 
 #### Viewing heartbeat

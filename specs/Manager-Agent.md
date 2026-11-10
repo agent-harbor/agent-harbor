@@ -1417,6 +1417,46 @@ was given, and so it does not schedule evaluations.
     the deciding bias (the end of the defer window at 1 hour) plans nothing:
     the bias there is the one the Manager just deferred at.
 
+- **Which Manager evaluates which item** (operator decision, 2026-11-10: the
+  scheduler skips no session; sessions a loop driver manages are covered too).
+  Under [`ah implement`](Long-Horizon-Task-Execution.md#axis-a--the-rigiddynamic-spectrum-the-outer-loop)
+  campaigns, both the inner implementation sessions and, under `agentic`, the
+  outer agentic Manager session can ask the operator a question or end a turn
+  that needs input. The roles of [Manager Roles](#manager-roles) decide who
+  evaluates such an item first; the global Manager — the fleet manager, the
+  session the scheduler evaluates with — may always step in to unstick it:
+
+  | The waiting session                                          | Evaluated first by                                                                                                                                | The scheduler steps in                                                 |
+  | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+  | A session of a `smart` campaign                              | the global Manager: `smart` forks the canonical Manager at each decision point, so the loop's decision and the scheduler's are the same Manager's | at the item's fire time, if the loop's decision point has not taken it |
+  | An inner session of an `agentic` or `program` campaign       | its campaign manager, the outer session that started it                                                                                           | at the item's fire time                                                |
+  | The outer Manager session of an `agentic` campaign           | the global Manager                                                                                                                                | at the item's fire time                                                |
+  | A `rigid` campaign's session, a direct or standalone session | the global Manager                                                                                                                                | at the item's fire time                                                |
+
+  The fire time is the item's own (its timing mode, its elapsed schedule), so
+  a campaign manager that acts on its sessions sooner has acted before the
+  global Manager ever looks; one that does not is stepped over at the fire
+  time, which is the "unstick" the decision asks for.
+
+  **No double decisions.** Each wait is decided once:
+  - **A claim per evaluation.** A Manager about to decide an item claims it
+    on the server ([`POST /api/v1/inbox/items/{itemId}/claim`](REST-Service/API.md#claim-an-inbox-item), naming the
+    claiming session) and releases the claim when its decision is delivered or
+    it defers. While an item is claimed no other Manager evaluates it: the
+    scheduler claims before it evaluates and passes over a claimed item. A
+    claim lapses on its own after ☐ **10 minutes** (proposed), so a Manager
+    that died while deciding does not hold the item for good. The loop
+    driver's decision point (`smart`) and an agentic campaign manager claim
+    through the same endpoint.
+  - **Delivery to the same wait.** A decision is delivered only while the
+    session still waits on the item it was made for (the same item id, the
+    same kind, and a status that does not end the wait). The first delivery
+    releases the wait, so any later decision about it finds the item gone and
+    delivers nothing.
+  - **A claim is not a hold.** The operator's own answer is never refused
+    for a claim: the operator outranks every Manager, and their answer ends
+    the item and with it the claim.
+
 - **The Manager is a regular session** (operator decision, 2026-11-10). The
   scheduler does not decide with an in-process LLM client. Its Manager is an
   ordinary agent session, launched through one of the supported third-party
