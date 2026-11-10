@@ -1562,14 +1562,16 @@ model = "opus"     # default: that default-agents entry's model, else the agent'
   With neither key set and no installed `default-agents` entry there is no Manager session, and
   the scheduler does not run; the server logs why.
 
-☐ Proposed for the operator to confirm: `manager.acting-bias` is the autonomy bias at which the
-Manager acts, the threshold the evaluation scheduler waits for on an item's elapsed schedule
-([Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler); the
-threshold itself is an operator decision of 2026-11-10, its name, key and value are proposed):
+The Manager acts in time to use the warm cache (operator decision, 2026-11-10;
+[Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler)): an
+item's first elapsed evaluation fires at its cache lifetime minus the fire margin after it entered
+the inbox, about 50 minutes for a Claude Code subscription's 1-hour cache. ☐ Proposed for the
+operator to confirm, the two keys of that schedule:
 
 ```toml
 [manager]
-acting-bias = 0.5   # 0.0..=1.0; the elapsed evaluation fires when the autonomy curve reaches it
+acting-lifetime = "1h"   # the cache lifetime acted within when the server has no estimate
+acting-bias = 0.5        # 0.0..=1.0; after an evaluation that defers, the bias it waits for next
 ```
 
 ☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in

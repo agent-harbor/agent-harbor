@@ -1378,11 +1378,45 @@ was given, and so it does not schedule evaluations.
   the default curve of [Autonomy bias](#autonomy-bias) (`initial` 0.1 for the
   first hour, then a two-hour ramp to a `plateau` of 0.9), as no configuration
   sets another yet.
-  - ☐ Proposed for the operator to confirm: the acting bias is configured as
-    `manager.acting-bias`, a number in `0.0..=1.0`, default **`0.5`**. On the
-    default curve that is 2 hours after the item entered the inbox, the middle
-    of the ramp between deferring and deciding. An evaluation that defers there
-    is planned again at 3 hours, where the ramp ends.
+  - Superseded for the first evaluation by the next decision: the elapsed
+    schedule now first fires at the acting point, before the cache expires,
+    and the acting bias sets where an item that deferred is planned again.
+- **When the Manager acts: before the cache expires** (operator decision,
+  2026-11-10; it replaces the proposed `manager.acting-bias = 0.5`, which put
+  the first evaluation at 2 hours, an hour after a Claude Code subscription's
+  cache has gone cold). The Manager acts in time to use the warm cache. The
+  first evaluation on an item's elapsed schedule fires at the **acting point**:
+  the session's cache lifetime minus the fire margin, measured from the item's
+  entry into the inbox,
+
+  ```text
+  acting point = entry + L − fire_margin(L, decision p90)
+  fire_margin(L, p90) = max(60 s, L / 10) + p90   (Deadline-anchored timing)
+  ```
+
+  where `L` is the session's cache lifetime as the server's warmth estimate
+  reads it (`ttl`), and the default below when the server has no estimate for
+  the session. The bias the Manager is shown there is the autonomy curve's at
+  that time, so on the default curve it acts at low autonomy: it keeps the
+  session moving without deciding what depends on the operator
+  (§ Autonomy bias), within the item's `--auto-answer` boundary.
+
+  Derivation for the typical case. A Claude Code subscription's cache lives
+  1 hour, so `L` = 60 min, and its fire margin is max(60 s, 6 min) = 6 min plus
+  the Manager's decision p90. With no decision history (p90 = 0) the Manager
+  acts at **54 min**; with a decision p90 of about 4 minutes, at about
+  **50 min**. Both are inside the warm hour.
+  - ☐ Proposed for the operator to confirm: `manager.acting-lifetime`
+    (default **`1h`**), the `L` used when the server has no estimate for the
+    session; and the rule itself for short caches, where it acts early: a
+    5-minute API cache gives an acting point about 4 minutes after entry.
+  - After an evaluation that defers, the item is planned again where the
+    curve reaches the **deciding bias**, `manager.acting-bias` (☐ proposed,
+    default **`0.5`**, 2 hours on the default curve), and then at the curve's
+    later changes (3 hours, where the ramp ends). A change of the curve before
+    the deciding bias (the end of the defer window at 1 hour) plans nothing:
+    the bias there is the one the Manager just deferred at.
+
 - **The Manager is a regular session** (operator decision, 2026-11-10). The
   scheduler does not decide with an in-process LLM client. Its Manager is an
   ordinary agent session, launched through one of the supported third-party
