@@ -329,6 +329,74 @@ mod tests {
         assert!(painted.screen().contents().contains("counter 00199"));
     }
 
+    /// Two emoji cells that would join into one cluster when printed one
+    /// after the other (`👍` and a skin-tone modifier) stay apart when the
+    /// program writes them apart, as in tmux, because the parser joins on the
+    /// cursor's position alone (`specs/ah-agent-record.md` § 7.2, "An emoji
+    /// cluster is one cell"). The snapshot keeps them apart too: the modifier
+    /// written before its base, a pair in the last cells of a wrapped row, and
+    /// a modifier moved to the first column of the row a wrapped row
+    /// continues. Fails with the vt100 fork at fb1bf65, whose formatted
+    /// contents printed each pair in order, so the receiving terminal joined
+    /// them.
+    #[test]
+    fn a_snapshot_keeps_emoji_cells_the_program_wrote_apart() {
+        let stream = "\x1b[1;3H\u{1f3fd}\x1b[1;1H\u{1f44d}\x1b[1;5HZ\
+            \x1b[3;19H\u{1f3fd}x\x1b[3;17H\u{1f44d}\
+            \x1b[5;1Habcdefghijklmnopqr\u{1f44d}x\r\u{1f3fd}Z";
+        let source = replay(20, 6, stream.as_bytes());
+        let snapshot = source.snapshot();
+        // The snapshot's bytes, for a failure to point at.
+        let log = std::env::temp_dir().join(format!(
+            "ah-recorder-a-snapshot-keeps-emoji-cells-apart-{}.log",
+            std::process::id()
+        ));
+        std::fs::write(
+            &log,
+            format!("snapshot: {:?}\n", String::from_utf8_lossy(&snapshot)),
+        )
+        .expect("write the test log");
+        let painted = replay(20, 6, &snapshot);
+        assert_same_terminal(&source, &painted);
+
+        // The cells tmux 3.6a lays the stream out in, measured in a detached
+        // 20x6 pane written with `stty -opost`, as (row, column, contents,
+        // two columns wide); rows 2 and 4 are wrapped (`capture-pane -J`
+        // joins them) and the cursor ends at row 5, column 3.
+        let mut tmux = vec![
+            (0, 0, "\u{1f44d}".to_string(), true),
+            (0, 2, "\u{1f3fd}".to_string(), true),
+            (0, 4, "Z".to_string(), false),
+            (2, 16, "\u{1f44d}".to_string(), true),
+            (2, 18, "\u{1f3fd}".to_string(), true),
+            (3, 0, "x".to_string(), false),
+        ];
+        tmux.extend(('a'..='r').zip(0..).map(|(c, col)| (4, col, c.to_string(), false)));
+        tmux.extend([
+            (4, 18, "\u{1f44d}".to_string(), true),
+            (5, 0, "\u{1f3fd}".to_string(), true),
+            (5, 2, "Z".to_string(), false),
+        ]);
+        let screen = painted.screen();
+        let mut cells = Vec::new();
+        for row in 0..6 {
+            for col in 0..20 {
+                if let Some(cell) = screen.cell(row, col).filter(|cell| cell.has_contents()) {
+                    cells.push((row, col, cell.contents().to_string(), cell.is_wide()));
+                }
+            }
+        }
+        assert_eq!(
+            cells,
+            tmux,
+            "the painted cells, as (row, column, contents, wide); log: {}",
+            log.display()
+        );
+        let wrapped: Vec<u16> = (0..6).filter(|&row| screen.row_wrapped(row)).collect();
+        assert_eq!(wrapped, [2, 4], "the wrapped rows");
+        assert_eq!(screen.cursor_position(), (5, 3), "the cursor");
+    }
+
     /// On the alternate screen the snapshot enters it, so the program's
     /// eventual leave works as the program expects.
     #[test]

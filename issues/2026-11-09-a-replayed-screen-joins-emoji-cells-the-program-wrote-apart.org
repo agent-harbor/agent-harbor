@@ -37,3 +37,33 @@
     not scanned for this case.
   - Which consumers rebuild screens from formatted output in a way where
     the difference shows (the viewer's per-line re-parse, snapshots).
+
+* Findings (2026-11-10)
+
+  - tmux 3.6a keeps every such screen apart (detached panes written with
+    =stty -opost=): a skin-tone modifier written before its base, a cell
+    ending in a ZWJ with FIRE written after it beforehand, three regional
+    indicators written right to left, a pair in the last cells of a row
+    (wrapped or not), a modifier moved to the first column of the row a
+    wrapped row continues, and a cursor left waiting to wrap after such a
+    pair by a line feed.
+  - The consumers that rebuild a screen from formatted output: the
+    recorder's screen snapshot (=ah session attach=, the WebUI, a late
+    screen follower), the headless mirror's redraw, the attach repaint,
+    and the session viewer's per-line parse (a row formatted on its own).
+  - A deterministic sweep of 30,000 random sequences of emoji cluster
+    pieces, text, erases, inserts, deletes and cursor moves failed 92
+    times on the fork at fb1bf65. Its one other failure, which also fails
+    there, is a different limit: a cluster completed in the last column of
+    a row that then wraps stays one column wide with the cursor on it (as
+    for VS16, §7.2), and a replay does not rebuild it. It is not a pair
+    written apart.
+  - tmux 3.6a restores a cursor saved past the end of a row (DECSC, then
+    DECRC) into the row's last column, so the next character is printed
+    over the last cell instead of wrapping. The formatter therefore does
+    not keep a pending wrap that way where another route exists (found by
+    the landing's reviewer, who replayed the fork's output for twelve such
+    screens into a tmux pane). The fork's own fallback for a cursor left
+    past the end of a row with nothing in the last column already relied
+    on DECRC.
+

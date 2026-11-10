@@ -1111,12 +1111,26 @@ alternate-screen switches among them, before its model):
   two. A cell holds at most 21 bytes of UTF-8, so a longer cluster (a family
   of four, 25 bytes) is split into two wide cells, four columns (two in
   tmux), and the ZWJ between them, which the first cell has no room for, is
-  dropped. The join depends only on where the cursor is, as in tmux, so two
-  cells that would join but were written apart (the cursor moved between
-  them, or they sit on either side of a wrapped row's end) are joined when
-  the parser's formatted contents are replayed; that replay does not
-  reproduce such a screen exactly
-  (`issues/2026-11-09-a-replayed-screen-joins-emoji-cells-the-program-wrote-apart.org`).
+  dropped. The join depends only on where the cursor is, as in tmux, so a
+  program can leave two cells that would join apart (it writes the second
+  one first, or they sit on either side of a wrapped row's end), and tmux
+  3.6a keeps them apart too. The parser's formatted contents (a full
+  redraw, a row and a diff, which snapshots, repaints and the viewer's
+  lines are made of) never print the second cell right after the first,
+  so replayed into the parser or into tmux 3.6a they rebuild such a
+  screen. They erase the first, print the second, then print the first
+  again. When the second ends in the last column, the cursor must still
+  wait to wrap after it, for the next row's first character to wrap the
+  row. In a full redraw and a diff the first is printed after all the
+  rows, and a cursor left waiting there is reached from the last cell of a
+  row above and line feeds, as for an empty last cell; only with no such
+  row above is the cursor saved and restored around the first. A row
+  formatted on its own saves and restores the cursor around the first.
+  The parser restores a saved cursor past the end of the row, but tmux
+  restores it into the last column, so those two cases are rebuilt
+  exactly only in the parser. A row's first cell that would join the last
+  cell of the wrapped row above is printed after a space and a backspace
+  that wrap the row, not right after that cell.
 - **IND and NEL move down a row.** IND (`ESC D`) moves the cursor down one
   row in its column and scrolls the scroll region at its bottom margin, as
   LF does; NEL (`ESC E`) is a carriage return and an IND
