@@ -210,9 +210,10 @@ pub struct WaitFold {
     state_published: bool,
     /// The last `session.activity.state` the recorder published.
     published: Option<PublishedState>,
-    /// The last one it published that was not `ended`: what a wait that
-    /// holds through a published `ended` shows (NI-OD5), so the source,
-    /// start and counts beside `waiting_on_operator` are the wait's own.
+    /// The last one this execution published that was not `ended`: what a
+    /// wait that holds through a published `ended` shows (NI-OD5), so the
+    /// source, start and counts beside `waiting_on_operator` are the wait's
+    /// own. Cleared by `SessionResumed`, which starts a new execution.
     published_before_end: Option<PublishedState>,
     /// The state of a session whose recorder publishes none, read from its
     /// parks and releases (`legacy-park`), with when it was entered.
@@ -296,6 +297,12 @@ impl WaitFold {
                     Some(ah_agent_activity::NATIVE_QUESTION_SOURCE.to_owned())
                 } else if let Some(published) = published {
                     published.source.clone()
+                } else if self.state_published {
+                    // A recorder that publishes state, but published nothing
+                    // in this execution before its `ended`: the park holding
+                    // the wait came from the turn-end hook. `legacy-park`
+                    // names a recorder that publishes no state at all.
+                    Some(ah_agent_activity::StateSource::TurnEndHook.as_str().to_owned())
                 } else {
                     Some("legacy-park".to_owned())
                 };
@@ -375,6 +382,9 @@ impl WaitFold {
             // The releases (module docs).
             SessionEvent::SessionResumed(_) => {
                 self.waiting = None;
+                // A new execution: what the previous one published before its
+                // `ended` is not the state of a wait this one opens.
+                self.published_before_end = None;
                 self.legacy_state(SessionState::Working, event.timestamp());
             }
             SessionEvent::UserInput(_) | SessionEvent::ToolUse(_) if !self.state_published => {

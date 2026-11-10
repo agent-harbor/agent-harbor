@@ -670,6 +670,68 @@ fn test_ni_od5_a_turn_end_outlives_a_stop_and_a_lost_execution() {
     }
 }
 
+/// NI-OD5: the state a wait shows through a published `ended` is its own
+/// execution's. A resume starts a new execution, so the publication before
+/// an earlier execution's `ended` (its source and counts) is not the new
+/// wait's. And a recorder that published state, but nothing in this
+/// execution before its `ended`, did publish: the park that holds the wait
+/// came from its turn-end hook, so the source is `turn-end-hook`, never
+/// `legacy-park` (which names a recorder that publishes no state), and no
+/// counts are claimed, since the only ones are the `ended` publication's.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Session-Activity-States.md#a-stop-or-a-lost-execution-does-not-end-a-session
+#[test]
+fn test_ni_od5_a_wait_shows_its_own_executions_state_through_ended() {
+    let published = |offset: u64, state: &str, counts: &str| {
+        SessionEvent::session_activity_observation(
+            ah_agent_activity::STATE_EVENT,
+            format!(
+                r#"{{"state":"{state}","source":"claude-task-ledger","since":{},"counts":{counts}}}"#,
+                at(offset)
+            ),
+            at(offset),
+        )
+    };
+    let view = |fold: &WaitFold, status: &SessionStatus| {
+        let mut activity = ah_rest_api_contract::SessionActivity::default();
+        fold.project(&mut activity, Some(status));
+        activity
+    };
+    let resumed = SessionEvent::session_resumed(SessionDeliverer::Human, at(10));
+    let execution_1 = [
+        published(5, "working", r#"{"watchers":3}"#),
+        published(8, "ended", r#"{"watchers":0}"#),
+    ];
+    let execution_2 = [parked(20), published(30, "ended", r#"{"watchers":0}"#)];
+    let resumed_fold = WaitFold::of(execution_1.iter().chain([&resumed]).chain(execution_2.iter()));
+    // `ended` is the only publication the recorder ever made.
+    let only_ended = WaitFold::of(&execution_2);
+    for (name, fold) in [("resumed", &resumed_fold), ("only-ended", &only_ended)] {
+        for dormant in [SessionStatus::Stopped, SessionStatus::Interrupted] {
+            let activity = view(fold, &dormant);
+            assert_eq!(
+                (
+                    activity.awaiting_input,
+                    activity.state.as_deref(),
+                    activity.state_source.as_deref(),
+                    activity.state_since,
+                    activity.state_counts.clone(),
+                ),
+                (
+                    true,
+                    Some("waiting_on_operator"),
+                    Some("turn-end-hook"),
+                    Some(at(20)),
+                    None,
+                ),
+                "{name}, {dormant}"
+            );
+        }
+    }
+}
+
 /// Each park starts a wait at its time, each release ends it, and a wait
 /// keeps its start while later reports make it more specific.
 ///

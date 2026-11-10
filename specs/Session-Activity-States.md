@@ -261,8 +261,13 @@ is `waiting_on_operator`, and the session's `status` beside it says that
 the execution is stopped or interrupted, so a surface can say "stopped,
 waiting for you" or "host lost, waiting for you". Its `state_source`,
 `state_since` and `state_counts` are the wait's own, from the last state
-published before the execution's `ended`, never from the `ended`
-publication.
+the same execution published before its `ended`, never from the `ended`
+publication and never from an earlier execution's (a `SessionResumed`
+starts a new execution). When that execution published nothing before its
+`ended`, the park holding the wait came from the agent's turn-end hook:
+`state_source` is `turn-end-hook`, `state_since` the park's time, and no
+`state_counts` are given. `legacy-park` stays the source of a recorder
+that publishes no state at all.
 
 ### Why "idle" is separate
 
