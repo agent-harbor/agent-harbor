@@ -1039,8 +1039,10 @@ impl RecordingAggregator {
         let ts = chrono::Utc::now().timestamp_millis() as u64;
         let event = SessionEvent::status(disconnected_status, ts);
         self.write_event(session_id, &event);
-        // The marker is terminal: the session has ended, so its writer closes.
+        // The marker is terminal: the session has ended, so its writer closes
+        // and what its runner said about an upgrade is dropped.
         self.inner.registry.finalize_session(session_id);
+        self.inner.upgrade_frames.forget(session_id);
         self.sync_recordings_index(session_id).await;
     }
 
@@ -1365,6 +1367,11 @@ impl RecordingAggregator {
         }
         let previous = state.last_status.replace(status.clone());
         drop(guard);
+        if is_terminal_status(&status) {
+            // The session has ended: what its runner said about an upgrade
+            // is of no use any more.
+            self.inner.upgrade_frames.forget(session_id);
+        }
         // A recorder resends its status after a reconnect; only a change is
         // logged (specs/Fleet-Observability.md § 3.2).
         let previous = previous.map_or_else(|| "not reported".to_string(), |s| s.to_string());
@@ -4298,6 +4305,81 @@ mod tests {
             vec![SessionStatus::Running, SessionStatus::Stopped],
             "closing a recorder with no terminal status must not leave a forever-running legacy session"
         );
+    }
+
+    /// What a runner told the daemon about an upgrade is kept while the session
+    /// lives and freed when it ends (a terminal status, or the marker the daemon
+    /// writes for a recorder that vanished), so the map does not grow by one
+    /// entry per session for the daemon's lifetime.
+    #[tokio::test]
+    async fn the_upgrade_frames_of_a_session_are_freed_when_it_ends() {
+        use ah_core::task_manager_wire::{RunnerReplacingPayload, UpgradePreparedPayload};
+        let tmp = tempfile::tempdir().unwrap();
+        let agg = RecordingAggregator::with_disconnect_grace_for_tests(
+            tmp.path().to_path_buf(),
+            Duration::from_millis(10),
+        );
+        let sock_path = tmp.path().join("agg.sock");
+        let mut listener = IpcListener::bind(&sock_path).unwrap();
+        let agg_clone = agg.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, peer) = listener.accept_with_peer().await.unwrap();
+                agg_clone.handle_connection_from(stream, peer).await.unwrap();
+            }
+        });
+
+        for (session_id, terminal) in [
+            ("sess-completed", Some(SessionStatus::Completed)),
+            ("sess-vanished", None),
+        ] {
+            let mut client = ah_ipc::connect(&sock_path).await.unwrap();
+            TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+                session_id: session_id.as_bytes().to_vec(),
+                last_event_seq: 0,
+            })
+            .write_to(&mut client)
+            .await
+            .unwrap();
+            TaskManagerMessage::SessionEvent(SessionEvent::status(SessionStatus::Running, 1))
+                .write_to(&mut client)
+                .await
+                .unwrap();
+            TaskManagerMessage::UpgradePrepared(UpgradePreparedPayload::fenced())
+                .write_to(&mut client)
+                .await
+                .unwrap();
+            TaskManagerMessage::RunnerReplacing(RunnerReplacingPayload::upgrade(1, "1", "2"))
+                .write_to(&mut client)
+                .await
+                .unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while agg.upgrade_frames().get(session_id).is_none_or(|f| f.replacing.is_none()) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{session_id}: frames never noted"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if let Some(status) = terminal {
+                TaskManagerMessage::SessionEvent(SessionEvent::status(status, 2))
+                    .write_to(&mut client)
+                    .await
+                    .unwrap();
+            }
+            client.shutdown().await.ok();
+            drop(client);
+            // The grace of the marker is 10 ms; the entry goes at the latest then.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while agg.upgrade_frames().get(session_id).is_some() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{session_id}: the frames of an ended session are still held"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        server.await.unwrap();
     }
 
     /// The descriptors this process holds open on `path`, from

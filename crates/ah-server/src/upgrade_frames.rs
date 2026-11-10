@@ -7,9 +7,10 @@
 //! fence. The recording aggregator notes them as the frames arrive on the
 //! recorder's control connection; the daemon's upgrade driver reads them.
 //!
-//! Only the latest of each is kept per session, and [`UpgradeFrames::expect_answer`]
-//! clears the previous answer when the driver sends a new request, so an old
-//! answer is never read as the new one's.
+//! Only the latest of each is kept per session, and a session's entry is
+//! dropped when the session ends ([`UpgradeFrames::forget`], called by the
+//! aggregator at a terminal status and at the disconnected-recorder marker),
+//! so the map does not grow with the sessions a daemon has seen.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -34,13 +35,6 @@ pub struct UpgradeFrames {
 impl UpgradeFrames {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, SessionUpgradeFrames>> {
         self.sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// A `PrepareUpgrade` was sent to `session_id`: forget the last answer.
-    pub fn expect_answer(&self, session_id: &str) {
-        if let Some(frames) = self.lock().get_mut(session_id) {
-            frames.prepared = None;
-        }
     }
 
     /// The runner answered `PrepareUpgrade`.
@@ -68,10 +62,9 @@ impl UpgradeFrames {
 mod tests {
     use super::*;
 
-    /// An answer is kept per session, a new request clears the last answer
-    /// (and not the fence), and a forgotten session reports nothing.
+    /// An answer is kept per session, and a forgotten session reports nothing.
     #[test]
-    fn answers_are_kept_per_session_and_cleared_by_a_new_request() {
+    fn answers_are_kept_per_session_and_a_forgotten_session_reports_nothing() {
         let frames = UpgradeFrames::default();
         assert_eq!(frames.get("a"), None);
         frames.note_prepared("a", UpgradePreparedPayload::fenced());
@@ -81,10 +74,7 @@ mod tests {
             frames.get("a").and_then(|f| f.prepared),
             Some(UpgradePreparedPayload::fenced())
         );
-        frames.expect_answer("a");
-        let a = frames.get("a").expect("a is known");
-        assert_eq!(a.prepared, None);
-        assert!(a.replacing.is_some(), "the fence is not an answer");
+        assert!(frames.get("a").is_some_and(|a| a.replacing.is_some()));
         assert_eq!(
             frames.get("b").and_then(|f| f.prepared),
             Some(UpgradePreparedPayload::aborted("input"))
