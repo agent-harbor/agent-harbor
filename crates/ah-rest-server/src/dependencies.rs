@@ -4110,9 +4110,10 @@ async fn build_enrollment_service(
         && crate::config::is_postgres(&config.database_path);
 
     if !real_hosted {
-        return Ok(Some(crate::enrollment::EnrollmentService::new_for_tests(
-            db,
-        )));
+        return Ok(Some(
+            crate::enrollment::EnrollmentService::new_for_tests(db)
+                .with_svid_lifetime_secs(config.platform.executor_svid_lifetime_secs()),
+        ));
     }
 
     let cert_path = config.platform.executor_svid_ca_cert_path.as_ref();
@@ -4154,7 +4155,9 @@ async fn build_enrollment_service(
                 trust_domain,
                 "hosted executor enrollment enabled with replica-stable identity"
             );
-            Ok(Some(service))
+            Ok(Some(service.with_svid_lifetime_secs(
+                config.platform.executor_svid_lifetime_secs(),
+            )))
         }
         _ => anyhow::bail!(
             "hosted executor enrollment configuration is partial: set all of \

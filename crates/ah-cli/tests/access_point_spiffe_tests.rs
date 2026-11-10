@@ -1679,7 +1679,7 @@ async fn access_point_handshake_accepts_bootstrap_jwt() -> Result<()> {
         ),
         db: Arc::clone(&state.db),
         trust_domain: trust_domain.clone(),
-        svid_ttl_secs: ah_rest_server::enrollment::DEFAULT_SVID_TTL_SECS,
+        svid_lifetime_secs: None,
     };
     state.enrollment_service = Some(enrollment.clone());
 
