@@ -1426,6 +1426,32 @@ from, to }`. From this frame on, viewers draw the placeholder
      `unit-hosted-runner` (the runner is a transient `ah-runner-*` user
      service, which would stop the successor with it: starting the successor
      as a unit of its own is not built yet).
+     _Amendment (LU-M6 slice 2b part 2 review fixes, proposed; awaiting approval):_
+   - **The composer is emptied first.** The quit is a line typed at the idle
+     prompt, so text already in the composer would become part of it
+     (`<draft>/exit` submitted as a prompt). After the fence, and before the
+     quit, the runner writes the declaration's `clear_input` keystrokes (the
+     quit's `clear_input`: the keys that empty the agent's input line) and
+     waits up to 3 s for the input line to read empty with the declaration's
+     `draft` method. A draft read at the checkpoint is already kept (step 6),
+     so nothing is lost; text typed later, or a draft that was not readable, is
+     cleared too. When the line does not read empty the transition aborts:
+     `session.upgrade.aborted { reason: "composer-not-cleared" }`, and the quit
+     is never typed.
+   - **A failure after the fence and before the quit aborts the transition.**
+     When the hand-off cannot be written (`handoff-write-failed`), the resume
+     argv cannot be derived or the composer is not cleared, the runner deletes
+     the hand-off file and the upgrade state directory, releases the fence
+     (a later `PrepareUpgrade` runs), records `session.upgrade.aborted
+{ reason }` and answers the daemon `UpgradePrepared { aborted, reason }`
+     again. The followers' placeholder is lifted by the viewer-side handling
+     of `RunnerReplacing`, which is an open issue and not built here.
+   - **A stop request cancels the hand-over.** A `Stop`, a termination signal
+     or the daemon's shutdown reaching the runner after the fence ends the
+     session normally: the agent's exit is then the session's exit, the
+     hand-off file is deleted and no new runner is started. Only the exit that
+     the runner's own quit, or its own retirement after the 30 s, causes is the
+     hand-over.
 4. **Start the new runner.** The old runner spawns the new runner from the
    current build with `ah agent record --adopt <handoff file>`, outside its
    own process group, in the parenting model of § Who starts the runner. The
@@ -1449,8 +1475,12 @@ from, to }`. From this frame on, viewers draw the placeholder
    _Amendment (LU-M6 slice 2b part 2, proposed by the LU-M6 session; awaiting
    approval):_
    - **Where the program comes from.** The new runner, and the program of the
-     resume command, are the `target_runner` of `PrepareUpgrade` (the current
-     build); a request that names none uses the old runner's own executable.
+     resume command, are the `target_runner` of `PrepareUpgrade`: the **`ah`
+     launcher executable of the current build** (`<runtime root>/bin/ah`), an
+     executable file, not the build's runtime root. The daemon sends it only
+     for a build that has one; a request that names none uses the old runner's
+     own executable. A `target_runner` that is not an executable file aborts
+     the preparation before it fences, with reason `target-runner-unusable`.
      The successor is started with the detached-spawn primitive the daemon
      uses (`setsid`, no terminal, its log appended to the run directory), so it
      is in a process group of its own.
@@ -1501,6 +1531,14 @@ from, to }`. From this frame on, viewers draw the placeholder
      hand-off reads it); the old runner deletes it when it sees `resumed`. The
      previous generation's final manifest goes when the session's last runner
      exits, with that runner's own.
+     _Amendment (review fixes, proposed; awaiting approval):_ on seeing
+     `resumed` the old runner also deletes the upgrade state directory
+     (`{id}.upgrade/`: the capture, the copied native session files and the
+     draft), which only a rollback needs and the rollback of § Failure and
+     rollback reads until then; its own gen-N claim file goes with it, and the
+     manifest of the generation before it. The `.upgrade/` directory of an
+     abort is deleted at the abort. The hand-off file stays only where recovery
+     may still need it (a failure).
 6. **Resume.** Followers reconnect with backoff, with their reconnect window
    covering the stop and resume budgets (30 s + 120 s). When the resume is
    **confirmed** (the agent runs the resumed native session and is back at
@@ -1537,6 +1575,21 @@ from, to }`. From this frame on, viewers draw the placeholder
      until the rollback of § Failure and rollback is built, records
      `session.upgrade.failed { reason: "resume-not-confirmed" }`, deletes
      nothing, and exits with status 75 (`EX_TEMPFAIL`).
+   - **Failure reasons.** `session.upgrade.failed { reason }` carries a code,
+     from both recorders (the headless runner and the native one):
+     `resume-not-confirmed` (the deadline), `successor-spawn-failed` (the new
+     runner could not be started) and `successor-exited` (it ended before it
+     said `resumed`). At the deadline the old runner first stops the new runner
+     it started (`SIGTERM`, then `SIGKILL`), so no two runners hold the session;
+     rolling back is § Failure and rollback's.
+   - **Reading `resumed`.** The old runner accepts the new runner's manifest
+     only when its `session_id`, `runner_generation` and `pid` are the ones it
+     expects and the file is owned by the user running the old runner; the
+     runner directory is created owner-only (0700).
+   - **The daemon connection stays** in the old native runner, as in the
+     headless one, until the new runner says `resumed`, so the daemon's
+     disconnected-recorder grace does not end the session while the new runner
+     starts.
 
 The session keeps its id, row, recording (one `.ahr` continues across
 runner generations, with the upgrade events between them), hub identity and
