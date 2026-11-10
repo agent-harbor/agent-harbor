@@ -249,6 +249,28 @@ Manager's four actions, and accepting an agent's own safety confirmation is none
 not a decision made from a question's text. Code therefore reads the category directly, with
 `ah_domain_types::safety_prompts_enabled`, and `consent_boundary_from_categories` ignores it.
 
+<a id="delivering-to-a-held-question"></a>
+
+### Delivering to a held question
+
+A session **held on its question** (a blocking `request_permission` or question RPC
+the agent is waiting on) takes whatever is delivered to it as the question's reply:
+the release bridge resolves the held RPC with the first message that arrives, and
+on an approval gate it selects the allow option. A Manager steer to such a session
+would therefore decide the question, and on an approval gate approve the gated
+operation, although `continue` is allowed under every `--auto-answer` set.
+
+So a session held on its question receives **only an answer to the question**
+(`answer_blocking_question`, and only when the boundary allows it). Every other
+action — `continue`, `continue_while_asking_async`, `make_product_decision` — is
+refused at the delivery seam (`ManagerDelivery::carry_out` returns
+`HeldOnQuestion`), whichever Manager chose it and whenever it was evaluated, and the
+question stays open for the operator. The
+[evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler) applies the same
+rule before it delivers, so it records such an evaluation as deferred. This is the
+rule [Inbox-Prioritization.md → Deadline-anchored timing](Inbox-Prioritization.md#deadline-anchored-timing)
+states for the deadline evaluation, applied to every Manager delivery.
+
 ### Surfaces (standard precedence chain)
 
 Documented per [`Configuration.md`](Configuration.md) conventions; the value is a set of enum

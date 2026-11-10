@@ -1152,6 +1152,12 @@ the user to act. (The exception is a continuation the loop driver would have mad
 automatically without any user action — that is not Manager-driven and is the
 `dispatcher_restart` source instead.)
 
+A session **held on its question** — waiting on the blocking RPC that asked it —
+takes whatever it is sent as the question's reply, so it can receive case 3 only.
+A `continue`, an async-feedback steer or a product decision chosen for it is not
+delivered, and the question stays open for the operator
+([Agent-Question-Automation.md → Delivering to a held question](Agent-Question-Automation.md#delivering-to-a-held-question)).
+
 ### Autonomy bias
 
 How freely the Manager acts is governed by a configurable **autonomy bias**, anchored to the
@@ -1328,9 +1334,11 @@ was given, and so it does not schedule evaluations.
   answering timeline says.
 - **At the fire time** the scheduler runs the decision under the item's
   `--auto-answer` boundary and delivers it through `Session::deliver`
-  (§ How a decision is delivered). A deadline evaluation obeys the rule of
-  `deadline_step`: a category that is not permitted may only `continue`, and a
-  session held on its question receives nothing.
+  (§ How a decision is delivered). Every evaluation, on the elapsed schedule
+  or at a deadline, obeys the rule of `deadline_step`: a category that is not
+  permitted may only `continue`, and a session held on its question receives
+  nothing but a permitted answer
+  ([Delivering to a held question](Agent-Question-Automation.md#delivering-to-a-held-question)).
 
 - **An evaluation that defers** (operator decision, 2026-11-10). An evaluation
   that delivers nothing re-plans the item at the next scheduled point on its

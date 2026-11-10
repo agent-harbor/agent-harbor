@@ -35,7 +35,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ah_manager_agent::decision::{ManagerSituation, ScriptedManagerLlm};
-use ah_rest_api_contract::{SessionDeliverer, SessionEvent, SessionStatus};
+use ah_rest_api_contract::{
+    SessionAgentQuestionKind, SessionDeliverer, SessionEvent, SessionStatus,
+};
 use ah_rest_server::cache_warmth::ManualWarmthClock;
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::evaluation_scheduler::{EvaluationHolds, ManagerEvaluationSetup};
@@ -102,11 +104,20 @@ struct Fixture {
 }
 
 impl Fixture {
+    /// A server whose Manager continues every item it is asked about, the
+    /// ended turns and the questions alike.
     async fn start() -> Self {
-        let llm = Arc::new(ScriptedManagerLlm::new().with(
-            ManagerSituation::HeartbeatDecision,
-            format!(r#"{{"action":"continue","message":"{CONTINUE}"}}"#),
-        ));
+        let decision = format!(r#"{{"action":"continue","message":"{CONTINUE}"}}"#);
+        Self::start_with(
+            ScriptedManagerLlm::new()
+                .with(ManagerSituation::HeartbeatDecision, decision.clone())
+                .with(ManagerSituation::AnswerImplementerQuestion, decision),
+        )
+        .await
+    }
+
+    async fn start_with(llm: ScriptedManagerLlm) -> Self {
+        let llm = Arc::new(llm);
         let setup = ManagerEvaluationSetup::new(llm.clone());
         let holds = setup.holds.clone();
         let config = ServerConfig {
@@ -133,6 +144,40 @@ impl Fixture {
     /// A live session whose agent ended its turn and parked for the user
     /// at the fixture's now. Returns the session and its inbox item's id.
     async fn ended_turn(&self) -> (String, String) {
+        let session_id = self.running_session().await;
+        self.event(
+            &session_id,
+            SessionEvent::session_awaiting_input("claude-stop-hook", millis(self.now)),
+        )
+        .await;
+        let item = self.item_of(&session_id).await;
+        (session_id, item)
+    }
+
+    /// A live session held on a blocking confirmation (the agent waits on
+    /// the question's RPC) since the fixture's now. Returns the session and
+    /// its inbox item's id.
+    async fn held_on_question(&self) -> (String, String) {
+        let session_id = self.running_session().await;
+        let at = millis(self.now);
+        self.event(
+            &session_id,
+            SessionEvent::agent_question(
+                "41",
+                SessionAgentQuestionKind::Confirmation,
+                "Delete the build cache?",
+                &[],
+                at,
+            ),
+        )
+        .await;
+        self.event(&session_id, SessionEvent::session_awaiting_input("41", at)).await;
+        let item = self.item_of(&session_id).await;
+        (session_id, item)
+    }
+
+    /// A new session, running.
+    async fn running_session(&self) -> String {
         let session_id = self
             .harness
             .session_store
@@ -143,13 +188,7 @@ impl Fixture {
             .next()
             .expect("one session");
         self.harness.set_session_status(&session_id, SessionStatus::Running).await;
-        self.event(
-            &session_id,
-            SessionEvent::session_awaiting_input("claude-stop-hook", millis(self.now)),
-        )
-        .await;
-        let item = self.item_of(&session_id).await;
-        (session_id, item)
+        session_id
     }
 
     /// The id the server's inbox gives `session_id`'s item, as a client
@@ -307,5 +346,39 @@ async fn e2e_scheduler_holds_the_item_while_the_operator_has_it_open() {
         delivered.len(),
         1,
         "delivered half an hour later: {delivered:?}"
+    );
+}
+
+/// The held twin of the acting-bias test: a session held on its question is
+/// waiting on a blocking RPC, so whatever reaches it is its reply, and on an
+/// approval gate a reply approves. The Manager is asked at the same point and
+/// chooses `continue`, which is not an answer: nothing is delivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_scheduler_never_steers_a_session_held_on_its_question() {
+    let mut log = TestLog::new("held-question");
+    let fixture = Fixture::start().await;
+    let (session_id, _) = fixture.held_on_question().await;
+
+    fixture.at(ChronoDuration::hours(2));
+    // Wait until the Manager was asked, so the quiet window below follows a
+    // decision that was made, not one that never ran.
+    let until = tokio::time::Instant::now() + DUE;
+    while fixture.llm.recorded_prompts().is_empty() && tokio::time::Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let asked = fixture.llm.recorded_prompts();
+    log.record(format!(
+        "asked: {:?}",
+        asked.iter().map(|(situation, _)| situation).collect::<Vec<_>>()
+    ));
+    assert_eq!(
+        asked.first().map(|(situation, _)| *situation),
+        Some(ManagerSituation::AnswerImplementerQuestion),
+        "the question is evaluated at the acting bias"
+    );
+    let delivered = fixture.delivered_within(&session_id, QUIET, &mut log).await;
+    assert!(
+        delivered.is_empty(),
+        "a continue must not reach a session held on its question: {delivered:?}"
     );
 }

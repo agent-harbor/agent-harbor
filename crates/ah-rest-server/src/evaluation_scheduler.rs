@@ -43,9 +43,11 @@
 //! [`ManagerItemEvaluator`] decides under the boundary the session's
 //! `--auto-answer` set compiles to. A session with no stored set (a direct
 //! session, or a task that named none) gets the narrowest boundary, which
-//! allows only `continue`. A deadline evaluation carries out only what
-//! [`deadline_step`] allows: a category that is not permitted may only
-//! `continue`, and a session held on its question receives nothing. A login
+//! allows only `continue`. Every evaluation, elapsed or at a deadline,
+//! carries out only what [`deadline_step`] allows: a category that is not
+//! permitted may only `continue`, and a session held on its question receives
+//! nothing but a permitted answer (the delivery seam refuses anything else to
+//! it too, `ManagerDelivery::carry_out`). A login
 //! request is never evaluated: the Manager cannot log in for the operator.
 //!
 //! The scheduler starts only when the server is given a Manager LLM
@@ -599,20 +601,24 @@ impl ManagerItemEvaluator {
             confidence: deadline.confidence,
         });
         let mut outcome = self.framework.decide(&decision_point, &context, &consent).await?;
-        if planned.evaluation.reason == EvaluationReason::CacheDeadline {
-            match deadline_step(&outcome.consent, held) {
-                DeadlineStep::Deliver(action) => outcome.consent = ConsentDecision::Act(action),
-                DeadlineStep::Nothing => {
-                    return Ok(EvaluationOutcome::Deferred(
-                        "the deadline evaluation may not deliver it".into(),
-                    ));
-                }
+        // `deadline_step`'s rule holds at every evaluation, elapsed or at a
+        // deadline: only what the boundary allowed is carried out, and a
+        // session held on its question receives nothing but an answer, since
+        // whatever reaches it is taken as its reply
+        // (`specs/Agent-Question-Automation.md` § Delivering to a held
+        // question). For a session not held it is the boundary's verdict.
+        match deadline_step(&outcome.consent, held) {
+            DeadlineStep::Deliver(action) => outcome.consent = ConsentDecision::Act(action),
+            DeadlineStep::Nothing if held && outcome.may_act() => {
+                return Ok(EvaluationOutcome::Deferred(
+                    "a session held on its question receives only an answer".into(),
+                ));
             }
-        }
-        if !outcome.may_act() {
-            return Ok(EvaluationOutcome::Deferred(
-                "the boundary deferred it".into(),
-            ));
+            DeadlineStep::Nothing => {
+                return Ok(EvaluationOutcome::Deferred(
+                    "the boundary deferred it".into(),
+                ));
+            }
         }
         // The operator may have answered while the Manager decided: their
         // answer ends the timeline, so deliver only to the same wait.

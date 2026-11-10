@@ -2901,6 +2901,12 @@ fn map_delivery_error(err: DeliveryError) -> ServerError {
             // server fault.
             ServerError::BadRequest("manager decision was deferred to the human".into())
         }
+        // Not deliverable to this wait: the session is held on its question
+        // and the decision does not answer it. The caller leaves the question
+        // open, as for a deferred decision.
+        DeliveryError::HeldOnQuestion { kind } => ServerError::BadRequest(format!(
+            "manager decision {kind} was not delivered: the session is held on its question"
+        )),
         DeliveryError::Delivery(RunningAgentError::NotRunning(reason)) => ServerError::Conflict(
             format!("session routing changed before manager delivery: {reason}"),
         ),
