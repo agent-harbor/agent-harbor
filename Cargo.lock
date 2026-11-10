@@ -4485,6 +4485,7 @@ dependencies = [
  "ah-scenario-format",
  "ah-server",
  "ah-sudo-broker",
+ "ah-test-paths",
  "ah-test-process-tree",
  "ah-test-scenarios",
  "ah-tui-multiplexer",
