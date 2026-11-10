@@ -214,6 +214,24 @@ siblings, for the thirty minutes until its run ended, because `running` was
 false about the agent and `completed` was false about the clone. The only way
 to avoid saying something false was to say nothing until the end.
 
+Two dormant statuses sit outside this table, because they end an
+execution and not the session (operator decision NI-OD5, 2026-11-10;
+[Session-Activity-States.md § A stop or a lost execution does not end a session](Session-Activity-States.md#a-stop-or-a-lost-execution-does-not-end-a-session)):
+
+- `stopped` — **someone decided the session stops**: an operator, a manager
+  or policy. It is resumed on request.
+- `interrupted` — **the execution was lost and nobody decided it**: a crash
+  of the agent process, a recorder that vanished, a daemon restart or host
+  reboot that left the row `running`, a launch that lost its terminal. It is
+  the evidence the recovery rules of §5 restore and resume from (SS-2: a
+  process exit, a lost recorder connection or a host reboot is not
+  completion proof). Before NI-OD5 every one of these causes wrote
+  `stopped`.
+
+Both are in `SessionStatus::is_terminal`'s set, because no further event of
+that execution arrives, and both are `Dormant` and resumable; neither
+releases the session's resources nor claims an outcome.
+
 Three consequences are normative.
 
 1. **Both new statuses are terminal.** No further events arrive for a session

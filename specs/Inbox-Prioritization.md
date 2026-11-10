@@ -494,16 +494,19 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
   [Agent-Question-Automation.md](Agent-Question-Automation.md#human-fallback-inline-card--inbox-on-stop)
   requires, until it is answered or dismissed (`cancelled`, `reclaimed`)
   ([Session-Activity-States.md § A question outlives its agent](Session-Activity-States.md#a-question-outlives-its-agent)).
-  An ended turn leaves the inbox on the agent's published `ended` and on any
-  final status but `stopped`
-  ([NI-OD5](Session-Activity-States.md#ni-od5-a-turn-end-whose-session-is-stopped)).
+  An ended turn leaves the inbox on any final status but `stopped` and
+  `interrupted`, not on the agent's published `ended`: neither a deliberate
+  stop nor a lost host, recorder or agent process ends a session, and the
+  session view shows the same wait
+  ([Session-Activity-States.md § A stop or a lost execution does not end a session](Session-Activity-States.md#a-stop-or-a-lost-execution-does-not-end-a-session),
+  operator decision NI-OD5, 2026-11-10).
   No event marks a wait answered, so a fold
   over the timeline decides it: the agent parks (`session_awaiting_input`, its
   `session_awaiting_input_kind` refinement, `agent_question`, `login_required`) and
   is released by a resume, a `session.activity.state` other than
-  `waiting_on_operator` (and, for a question, other than `ended`) or a final
-  status (for a question, only `cancelled` or `reclaimed`; for a turn end, not
-  `stopped`), and, for a session
+  `waiting_on_operator` and `ended`, or a final status (for a question, only
+  `cancelled` or `reclaimed`; for a turn end, any but `stopped` and
+  `interrupted`), and, for a session
   whose recorder publishes no state, by user input or a tool call too
   ([Session-Activity-States.md](Session-Activity-States.md#where-the-state-is-computed-and-how-it-travels)). The fold is
   kept per session, hydrated from the session's history (store and recording) the

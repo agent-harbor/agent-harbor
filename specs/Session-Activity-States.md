@@ -4,7 +4,8 @@
 > [NI-AREQ1 and NI-AREQ2](WebUI-PRD.md#needs-input-authoritative-requirements)
 > and the safe checkpoint of
 > [LU-AREQ8](Live-Upgrades.md#lu-areq8-a-safe-checkpoint-is-the-end-of-a-turn).
-> Open decisions: [NI-OD1 to NI-OD6](#open-decisions). Plan:
+> Open decisions: [NI-OD1 to NI-OD6](#open-decisions) (NI-OD5 decided by the
+> operator, 2026-11-10). Plan:
 > [`milestones/2026-11-05-Needs-Input-Classifier.milestones.org`](../milestones/2026-11-05-Needs-Input-Classifier.milestones.org).
 
 ## Overview
@@ -32,15 +33,26 @@ REST server (the hub) and the inbox, and the scenario files that prove it.
 ## States
 
 A session is in exactly one state at a time. The first row that holds wins:
-an open question (a) ranks above `ended`, a turn end (b) below it.
+a wait for the operator, an open question (a) or a turn end (b), ranks
+above `stopped`, `interrupted` and `ended`
+([§ A stop or a lost execution does not end a session](#a-stop-or-a-lost-execution-does-not-end-a-session),
+operator decision, 2026-11-10).
 
-| State                   | Holds when                                                                                                                                                                                                                                                                      | Needs input |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
-| `waiting_on_operator`   | (a) a question, permission prompt, menu or login request is open, **whatever else runs**, and also after the agent process has exited ([§ A question outlives its agent](#a-question-outlives-its-agent)); or (b) the turn has ended and the record holds no self-resuming work | **yes**     |
-| `ended`                 | the agent process has exited (a final session status is applied by the REST server, which keeps the status beside the state)                                                                                                                                                    | no          |
-| `waiting_on_background` | the turn has ended and self-resuming work runs: sub-agents, tool executions, background commands, watchers, pending schedules                                                                                                                                                   | no          |
-| `working`               | a turn is running                                                                                                                                                                                                                                                               | no          |
-| `idle`                  | the agent sits at its prompt and no turn has run since it started: a session launched without a task, or not yet given one                                                                                                                                                      | no          |
+| State                   | Holds when                                                                                                                                                                                                                                                                                                                         | Needs input |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
+| `waiting_on_operator`   | (a) a question, permission prompt, menu or login request is open, **whatever else runs**, and also after the agent process has exited ([§ A question outlives its agent](#a-question-outlives-its-agent)); or (b) the turn has ended and the record holds no self-resuming work, also after the session was stopped or interrupted | **yes**     |
+| `stopped`               | an operator, a manager or policy stopped the session deliberately (status `stopped`); it is resumed on request                                                                                                                                                                                                                     | no          |
+| `interrupted`           | the session's execution was lost without anyone deciding to stop it: its host crashed, restarted or went away, its recorder vanished, or its agent process crashed (status `interrupted`); it is expected to resume                                                                                                                | no          |
+| `ended`                 | the session's work has ended: a final status other than `stopped` and `interrupted` (`completed`, `failed`, `cancelled`, `finished`, `reclaimed`), which the REST server keeps beside the state                                                                                                                                    | no          |
+| `waiting_on_background` | the turn has ended and self-resuming work runs: sub-agents, tool executions, background commands, watchers, pending schedules                                                                                                                                                                                                      | no          |
+| `working`               | a turn is running                                                                                                                                                                                                                                                                                                                  | no          |
+| `idle`                  | the agent sits at its prompt and no turn has run since it started: a session launched without a task, or not yet given one                                                                                                                                                                                                         | no          |
+
+The recorder publishes `ended` when the agent process exits (rule T6). That
+is a fact about one execution, not about the session: the REST server reads
+the session's state from the final status that follows it, so an agent exit
+read alone shows `ended` only until that status arrives, and a session whose
+status is `stopped` or `interrupted` is not `ended`.
 
 **Self-resuming work** is work whose completion, event or deadline starts a
 new turn of the agent by itself. It is read from the activity record:
@@ -105,11 +117,12 @@ tool call (§ Where the state is computed and how it travels). It is
 delivered). No other dismissal exists yet; an explicit one from the inbox
 would be a new release event of the same fold.
 
-A wait of kind (b), a turn end, does not outlive the agent in the session
-view: the agent's exit, a published `ended` or any final status ends it,
-as the table says. The inbox keeps it through `stopped`, as it did before
-this decision; whether the two should agree there is open
-([NI-OD5](#ni-od5-a-turn-end-whose-session-is-stopped)).
+A wait of kind (b), a turn end, outlives a deliberate stop and a lost
+execution (`stopped`, `interrupted`) but not the end of the session's work:
+a final status other than those two ends it, as it does in the inbox
+([§ A stop or a lost execution does not end a session](#a-stop-or-a-lost-execution-does-not-end-a-session)).
+A published `ended` alone ends neither kind of wait: the final status that
+follows it decides.
 
 On a single-user server (a workstation's daemon or a hub), the session view
 (the REST session list and detail, `ah session list` / `show`) and the inbox
@@ -123,6 +136,75 @@ session list carries none of these fields (§ Where the state is computed and
 how it travels). A question on a session that will not be resumed stays an inbox
 item until it is cancelled
 ([NI-OD6](#ni-od6-dismissing-a-question-whose-session-will-not-be-resumed)).
+
+### A stop or a lost execution does not end a session
+
+> **Operator decision, 2026-11-10 (NI-OD5).** `stopped` is no longer
+> overloaded. A host that crashed or went offline does not end a session:
+> per [Agent-Session-Supervision.md](Agent-Session-Supervision.md#ss-2-remain-open-until-proven-terminal),
+> such a session is expected to resume when its host is back, or on another
+> machine if it stays away. Before this decision every one of the causes
+> below wrote `stopped`, the session view read a stopped turn end as `ended`
+> and the inbox kept it as an item.
+
+The session status (`sessions.status`, `SessionStatus`) tells two causes
+apart that it used to write as one `stopped`:
+
+| Status        | Written when                                                                                                                                                                                                                                                                                                                                                                                                                              | Writer                                                                                                                                                                                                                  |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stopped`     | someone decided the session stops: `ah session stop` and `POST /api/v1/sessions/{id}/stop`, a task's stop applied to its sessions, a stop that withdraws a launch before its agent starts, a launch process that receives a stop signal (`SIGTERM`, `SIGINT`, `SIGQUIT`), and the recorder when the agent exits because the recorder itself stopped it on request                                                                         | the store's stop (`TaskExecutor::stop_task`, `stop_session`, the task lifecycle fan-out, the launch fence), the launch's settlement (`RunSessions::stop_run`), the recorder                                             |
+| `interrupted` | the execution was lost and nobody decided it: a daemon that starts and finds rows a previous daemon, a crashed process or a rebooted host left `running`; a recorder that disconnected without a final status; a recorder no one restarted within the adoption grace period; an agent process killed by a signal the recorder did not send (the OOM killer's `SIGKILL`, a `SIGSEGV`); a launch process that loses its terminal (`SIGHUP`) | the daemon's startup reconciliation (`mark_running_sessions_interrupted`, `mark_stale_recording_interrupted`), the daemon's recorder-disconnect marker, the recorder (its exit-status mapping), the launch's settlement |
+
+Both are **dormant** statuses: the execution has ended and the session has
+not. Neither is an outcome. Both stay resumable as `stopped` always was
+(`SessionStatus::liveness` is `Dormant`, `DORMANT_SESSION_STATUSES`), and an
+`interrupted` session is the one the supervisor's recovery rules
+([Agent-Session-Supervision.md § 5](Agent-Session-Supervision.md#5-recovery-classification-and-continuation-input):
+crash, OOM, vanished process, host reboot) restore and resume; a `stopped`
+one waits for the operator to resume it. Until those rules run for a
+session (Agent-Session-Supervision.md's milestones), an `interrupted`
+session is resumed as a `stopped` one is, by a delivery or `ah session
+resume`, and the daemon's adoption of a recorder that comes back revives
+an `interrupted` row exactly as it revived a restart-stopped one.
+
+`interrupted` is appended to `SessionStatus` after `reclaimed`, so the tags
+of the existing variants on the SSZ wire do not change; a reader that
+predates it sees an unknown status, as it does for any status added after
+it was built. Both statuses stay in `SessionStatus::is_terminal`'s set: a
+monitor or waiter leaves on them, because no event of that execution
+follows, and a resume opens the session again, as it always did for
+`stopped`. Every other reader that read `stopped` before this decision
+reads `interrupted` the same way (task derivation, the notification
+channel's lifecycle and outcome, the operations settlement, the TUI's
+cards), except the session view and the inbox, which this section
+changes; giving an interrupted session's parent task, notification and
+operation outcome a meaning of their own is not part of this decision.
+
+**Neither ends a wait.** In every channel (the session list and detail,
+`ah session list` / `show`, a hub's projection of an uploaded recording,
+and the inbox), a session whose wait for the operator is open when it
+becomes `stopped` or `interrupted` keeps that wait, whichever kind it is:
+
+- a turn end (b) stays `waiting_on_operator` and an inbox item, and is
+  resumable from there: answering it resumes the session;
+- an open question (a) stays one too, as
+  [§ A question outlives its agent](#a-question-outlives-its-agent) already
+  required.
+
+A wait ends only as § A question outlives its agent says: answered (a resume,
+a published state other than `waiting_on_operator` and `ended`, and for a
+recorder that publishes no state, user input or a tool call) or by a final
+status that ends the session's work. For a turn end that is every final
+status but `stopped` and `interrupted`; for an open question, only
+`cancelled` and `reclaimed`. The inbox and the session view read this one
+rule from the one fold (`WaitFold`), so they agree on both statuses.
+
+**Shown as such.** Without an open wait, the session view's `state` is
+`stopped` for a `stopped` session and `interrupted` for an `interrupted`
+one (`state_source: session-status`), never `ended`. With an open wait it
+is `waiting_on_operator`, and the session's `status` beside it says that
+the execution is stopped or interrupted, so a surface can say "stopped,
+waiting for you" or "host lost, waiting for you".
 
 ### Why "idle" is separate
 
@@ -343,13 +425,13 @@ gains a sub-agent report moves that agent onto the full rule.
   ignores them), so fleet managers and other tools read the state instead
   of scraping panes:
 
-  | Field                | Value                                                                                                                                                                                                                                                                                                         |
-  | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-  | `state`              | `idle`, `working`, `waiting_on_background`, `waiting_on_operator` or `ended` (§ States)                                                                                                                                                                                                                       |
-  | `state_source`       | what decided it: `claude-task-ledger` (hooks and the transcript ledger), `turn-end-hook` (an agent with no sub-agent report), `native-question`, `session-status` (the session's terminal status: `ended`), `legacy-park` (no state published: `waiting_on_operator` from a park, `working` from its release) |
-  | `state_since`        | when the session entered the state (epoch ms)                                                                                                                                                                                                                                                                 |
-  | `state_counts`       | `{ sub_agents, tool_executions, background, watchers, schedules, queued_input }`                                                                                                                                                                                                                              |
-  | `state_unobservable` | the classes this agent's signals cannot observe                                                                                                                                                                                                                                                               |
+  | Field                | Value                                                                                                                                                                                                                                                                                                                            |
+  | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `state`              | `idle`, `working`, `waiting_on_background`, `waiting_on_operator`, `stopped`, `interrupted` or `ended` (§ States)                                                                                                                                                                                                                |
+  | `state_source`       | what decided it: `claude-task-ledger` (hooks and the transcript ledger), `turn-end-hook` (an agent with no sub-agent report), `native-question`, `session-status` (the session's status: `stopped`, `interrupted` or `ended`), `legacy-park` (no state published: `waiting_on_operator` from a park, `working` from its release) |
+  | `state_since`        | when the session entered the state (epoch ms)                                                                                                                                                                                                                                                                                    |
+  | `state_counts`       | `{ sub_agents, tool_executions, background, watchers, schedules, queued_input }`                                                                                                                                                                                                                                                 |
+  | `state_unobservable` | the classes this agent's signals cannot observe                                                                                                                                                                                                                                                                                  |
 
   `awaiting_input` remains the `needs_input` predicate (`state =
 waiting_on_operator`); a consumer keys on `state` and falls back to
@@ -359,14 +441,16 @@ waiting_on_operator`); a consumer keys on `state` and falls back to
   `awaiting_input` and `state` read one fold (`crates/ah-rest-server/src/inbox.rs`,
   `WaitFold`). Once a session has published a `session.activity.state`, its
   park is released only by `SessionResumed`, a published state other than
-  `waiting_on_operator`, or a final status; a `tool_use` or `user_input`
-  event releases nothing. An open question's park is the exception of
-  [§ A question outlives its agent](#a-question-outlives-its-agent): a
-  published `ended` and the final statuses `stopped`, `completed`, `failed`
-  and `finished` do not release it, and only `cancelled` and `reclaimed`
-  of the final statuses do (operator decision, 2026-11-10). The inbox keeps a
-  turn end's park through `stopped`, which the session view reads as ended
-  ([NI-OD5](#ni-od5-a-turn-end-whose-session-is-stopped)). The
+  `waiting_on_operator` and `ended`, or a final status that ends it; a
+  `tool_use` or `user_input` event releases nothing. A published `ended`
+  (the agent's exit) releases no park: the final status that follows it
+  does, and `stopped` and `interrupted` release none
+  ([§ A stop or a lost execution does not end a session](#a-stop-or-a-lost-execution-does-not-end-a-session),
+  operator decision NI-OD5, 2026-11-10). An open question's park is also
+  kept through `completed`, `failed` and `finished`, and only `cancelled`
+  and `reclaimed` of the final statuses release it
+  ([§ A question outlives its agent](#a-question-outlives-its-agent),
+  operator decision, 2026-11-10). The
   session watcher forwards the sub-agents' transcripts as well as the main
   one, so a running sub-agent's tool calls arrive as `tool_use` while the
   main agent's question is open, and a question needs input whatever else
@@ -551,15 +635,13 @@ nothing but the operator answers it.
 
 ### NI-OD5: A turn end whose session is `stopped`
 
-The operator decision of 2026-11-10 covers questions
-([§ A question outlives its agent](#a-question-outlives-its-agent)). For a
-turn end whose session is `stopped` without its recorder publishing `ended`
-(a stop written by the store, a dormant session, a host that died), the
-session view reads `ended` (§ States) while the inbox keeps the item, as
-Inbox-Prioritization.md's items table and cache-warmth boost assume for
-stopped sessions. **Proposed:** keep both as they are until the operator
-decides which one the other follows. Either choice changes a channel beyond
-that decision.
+**Decided by the operator, 2026-11-10:** `stopped` is not overloaded; a
+deliberate stop is `stopped`, a lost host, recorder or crashed agent process
+is `interrupted`, neither ends a session, and a turn end's wait survives
+both in every channel, so the session view follows the inbox
+([§ A stop or a lost execution does not end a session](#a-stop-or-a-lost-execution-does-not-end-a-session)).
+Before it, the session view read a stopped turn end as `ended` while the
+inbox kept the item.
 
 ### NI-OD6: Dismissing a question whose session will not be resumed
 
