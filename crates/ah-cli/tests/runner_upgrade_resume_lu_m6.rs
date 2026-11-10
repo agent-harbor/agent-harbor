@@ -132,10 +132,9 @@ done
         }
         _ => r#"quirk='@QUIRK@'
 buf=""; pasted=0
-shown() { printf '%s' "$buf"; }
 draw() {
-  printf '\033[2J\033[H────────────────────────\r\n❯ %s\r\n────────────────────────\r\n  ? for shortcuts%s\r\n' "$(shown)" "$mark"
-  echo "composer:$(shown)" >> "$D/agent.log"
+  printf '\033[2J\033[H────────────────────────\r\n❯ %s\r\n────────────────────────\r\n  ? for shortcuts%s\r\n' "$buf" "$mark"
+  echo "composer:$buf" >> "$D/agent.log"
 }
 stty raw -echo 2>/dev/null
 draw

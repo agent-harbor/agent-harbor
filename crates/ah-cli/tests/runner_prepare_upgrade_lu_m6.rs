@@ -277,7 +277,7 @@ impl Fixture {
         let daemon = Daemon::start(&root.join("tm.sock"));
         Self {
             session_socket: root.join("ses.sock"),
-            state_dir: root.join("runners").join(format!("{SESSION}.upgrade")),
+            state_dir: root.join("runners").join(format!("{SESSION}.1.upgrade")),
             world,
             log,
             daemon,
