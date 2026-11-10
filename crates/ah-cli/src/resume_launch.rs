@@ -151,7 +151,7 @@ fn resume_args_with(
 
 /// `agent_args` without the options that choose which conversation the agent
 /// continues (Claude Code's `--resume [id]`/`-r [id]`, `--continue`/`-c`,
-/// `--session-id <id>`, `--fork-session`;
+/// `--session-id <id>`, `--fork-session`, `--from-pr [value]`;
 /// <https://code.claude.com/docs/en/cli-reference>): the resume this module
 /// adds is to be the only selection, and a fork or a pinned id would
 /// contradict it. `--resume` takes an optional value, so the word after it is
@@ -163,7 +163,7 @@ fn without_conversation_selection(agent_args: &[String]) -> Vec<String> {
         let name = argument.split('=').next().unwrap_or(argument);
         match name {
             "--continue" | "-c" | "--fork-session" => {}
-            "--resume" | "-r" | "--session-id" => {
+            "--resume" | "-r" | "--session-id" | "--from-pr" => {
                 let attached = argument.contains('=');
                 if !attached && rest.peek().is_some_and(|next| !next.starts_with('-')) {
                     rest.next();
@@ -446,6 +446,44 @@ mod tests {
                 "--resume",
                 ID
             ])
+        );
+    }
+
+    /// `--from-pr` resumes a session linked to a pull request: it selects a
+    /// conversation too, and goes with the others.
+    #[test]
+    fn from_pr_is_dropped_with_its_optional_value() {
+        let resumed = resume_args(
+            &argv(&[
+                "claude",
+                "--no-record",
+                "--",
+                "--from-pr",
+                "123",
+                "--verbose",
+            ]),
+            ID,
+        )
+        .unwrap();
+        assert_eq!(
+            resumed,
+            argv(&["claude", "--no-record", "--", "--verbose", "--resume", ID])
+        );
+        let bare = resume_args(
+            &argv(&[
+                "claude",
+                "--no-record",
+                "--",
+                "--from-pr",
+                "--verbose",
+                "--from-pr=7",
+            ]),
+            ID,
+        )
+        .unwrap();
+        assert_eq!(
+            bare,
+            argv(&["claude", "--no-record", "--", "--verbose", "--resume", ID])
         );
     }
 
