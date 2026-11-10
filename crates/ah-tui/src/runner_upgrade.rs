@@ -1,0 +1,798 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The runner's half of an agent upgrade, up to the fence
+//! (`specs/Live-Upgrades.md` § Stop and resume, steps 1 and 2).
+//!
+//! The daemon sends `PrepareUpgrade`. The runner then
+//!
+//! 1. waits for a safe checkpoint that has held for the quiet period
+//!    ([`PrepareDriver`], over the activity record; an `eager` upgrade waits
+//!    as long as it takes, OD-7, and `upgrades.wait-for-background` may hold
+//!    it up further for watchers and background work, OD-15);
+//! 2. at the checkpoint, [`begin`]s: marks the input gate
+//!    ([`ah_recorder::input_gate`]), builds the restart capture and finds the
+//!    native session the recording carries;
+//! 3. [`Preparation::copy`]s the capture and the agent's native session files
+//!    into the session's upgrade state directory, so a rollback can restore
+//!    what the new executable may migrate;
+//! 4. [`Prepared::fence`]s: if no input reached the agent since the mark, the
+//!    fence rises and the caller records `session.upgrade.started`, tells
+//!    every follower `RunnerReplacing` and answers the daemon; otherwise the
+//!    transition aborts (`session.upgrade.aborted { reason: "input" }`), the
+//!    input having been delivered, and the driver waits for the next
+//!    checkpoint.
+//!
+//! Everything here is separate from the two recorders that host it
+//! (`crate::record`), which differ in where the record, the followers and the
+//! input come from; each calls these pieces from its own loop.
+//!
+//! **Not here (the next step of the milestone):** quitting the agent, the
+//! hand-off file, the final manifest and the new runner. [`FencedUpgrade`] is
+//! the seam: it carries everything the step after the fence needs. `ah
+//! upgrade <agent> --now`, which interrupts the tool call in flight before
+//! it waits, is also later.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use ah_agent_activity::{
+    ActivityRecord, ActivityTracker, CAPTURE_EVENT, Observed, QuietPeriod, RestartCapture,
+    RestartCause, is_safe_checkpoint,
+};
+use ah_agents::recorded_native_sessions::{RecordedNativeSessionEntry, RecordedNativeSessions};
+use ah_core::task_manager_wire::{
+    PrepareUpgradePayload, RunnerReplacingPayload, TaskManagerMessage, UpgradePreparedPayload,
+};
+use ah_recorder::input_gate::InputGate;
+use ah_rest_api_contract::SessionEvent;
+use serde::Serialize;
+
+/// The event written when the fence rises.
+pub const UPGRADE_STARTED_EVENT: &str = "session.upgrade.started";
+/// The event written when the transition aborts.
+pub const UPGRADE_ABORTED_EVENT: &str = "session.upgrade.aborted";
+/// The abort reason for input that reached the agent before the fence.
+pub const ABORT_INPUT: &str = "input";
+/// Abort reason: no native session of this recording is known, so there is
+/// nothing to resume and nothing a rollback could restore.
+pub const ABORT_NATIVE_SESSION_UNKNOWN: &str = "native-session-unknown";
+/// Abort reason: the capture or the native session files could not be saved.
+pub const ABORT_COPY_FAILED: &str = "copy-failed";
+
+/// The version shown for one that is not known.
+pub const UNKNOWN_VERSION: &str = "?";
+
+/// What the daemon asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrepareRequest {
+    pub target_agent: String,
+    pub target_runner: String,
+}
+
+impl From<&PrepareUpgradePayload> for PrepareRequest {
+    fn from(payload: &PrepareUpgradePayload) -> Self {
+        Self {
+            target_agent: payload.target_agent_text(),
+            target_runner: payload.target_runner_text(),
+        }
+    }
+}
+
+/// Whether a request was taken up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+    /// The runner now waits for a checkpoint.
+    Started,
+    /// A request is already being carried out: the daemon's repeat changes
+    /// nothing.
+    AlreadyPending,
+    /// The viewers are fenced already.
+    AlreadyFenced,
+}
+
+#[derive(Debug)]
+enum Phase {
+    Idle,
+    Waiting {
+        request: PrepareRequest,
+        quiet: QuietPeriod,
+        /// When the quiet period first completed with background work or
+        /// watchers running, for `upgrades.wait-for-background`.
+        background_since: Option<u64>,
+    },
+    /// The checkpoint held; the preparation runs.
+    Preparing(PrepareRequest),
+    Fenced,
+}
+
+/// Waits for the checkpoint of one requested upgrade. It owns no clock and no
+/// I/O: callers feed it the record and the time.
+#[derive(Debug)]
+pub struct PrepareDriver {
+    phase: Phase,
+}
+
+impl Default for PrepareDriver {
+    fn default() -> Self {
+        Self { phase: Phase::Idle }
+    }
+}
+
+impl PrepareDriver {
+    /// Take up `request` unless one is under way.
+    pub fn request(&mut self, request: PrepareRequest) -> Admission {
+        match self.phase {
+            Phase::Idle => {
+                self.phase = Phase::Waiting {
+                    request,
+                    quiet: QuietPeriod::default(),
+                    background_since: None,
+                };
+                Admission::Started
+            }
+            Phase::Waiting { .. } | Phase::Preparing(_) => Admission::AlreadyPending,
+            Phase::Fenced => Admission::AlreadyFenced,
+        }
+    }
+
+    /// Whether a request is waiting for its checkpoint.
+    pub fn is_waiting(&self) -> bool {
+        matches!(self.phase, Phase::Waiting { .. })
+    }
+
+    /// Whether the viewers are fenced.
+    pub fn is_fenced(&self) -> bool {
+        matches!(self.phase, Phase::Fenced)
+    }
+
+    /// Look at the record at `now_ms`. Returns the request once the checkpoint
+    /// has held for the quiet period (OD-19 (a)) and, when
+    /// `wait_for_background_ms` is set, once background work and watchers have
+    /// either ended or been waited for that long with the checkpoint still
+    /// holding: the caller then [`begin`]s the preparation. A record that stops
+    /// being a checkpoint starts both waits over.
+    pub fn observe(
+        &mut self,
+        now_ms: u64,
+        record: &ActivityRecord,
+        wait_for_background_ms: u64,
+    ) -> Option<PrepareRequest> {
+        let Phase::Waiting {
+            request,
+            quiet,
+            background_since,
+        } = &mut self.phase
+        else {
+            return None;
+        };
+        let safe = is_safe_checkpoint(record);
+        if !quiet.observe(now_ms, safe) {
+            if !safe {
+                *background_since = None;
+            }
+            return None;
+        }
+        if wait_for_background_ms > 0 && has_background_work(record) {
+            let since = *background_since.get_or_insert(now_ms);
+            if now_ms.saturating_sub(since) < wait_for_background_ms {
+                return None;
+            }
+        }
+        let request = request.clone();
+        self.phase = Phase::Preparing(request.clone());
+        Some(request)
+    }
+
+    /// The preparation ended in a fence.
+    pub fn fenced(&mut self) {
+        if matches!(self.phase, Phase::Preparing(_)) {
+            self.phase = Phase::Fenced;
+        }
+    }
+
+    /// The preparation aborted. Input before the fence leaves the request
+    /// waiting for the next checkpoint (the spec's rule); any other reason
+    /// ends it, and the daemon asks again when the pending change does.
+    pub fn aborted(&mut self, retry: bool) {
+        if let Phase::Preparing(request) = std::mem::replace(&mut self.phase, Phase::Idle) {
+            if retry {
+                self.phase = Phase::Waiting {
+                    request,
+                    quiet: QuietPeriod::default(),
+                    background_since: None,
+                };
+            }
+        }
+    }
+
+    /// The transition ended without replacing the runner: forget the fence.
+    pub fn release(&mut self) {
+        self.phase = Phase::Idle;
+    }
+}
+
+/// Whether watchers or background work run (the classes a checkpoint
+/// tolerates and `wait-for-background` may wait for).
+fn has_background_work(record: &ActivityRecord) -> bool {
+    [&record.watchers, &record.background]
+        .into_iter()
+        .any(|class| matches!(class, Observed::Known(items) if !items.is_empty()))
+}
+
+/// What the runner knows about itself and its recording.
+#[derive(Debug, Clone)]
+pub struct PrepareContext {
+    pub session_id: String,
+    /// Where the session's upgrade files go ([`upgrade_state_dir`]).
+    pub state_dir: PathBuf,
+    /// The recorded-native-sessions ledger, when this runner has one.
+    pub ledger_path: Option<PathBuf>,
+    /// The ledger's name for the agent (`claude-code`, ...), if it has one.
+    pub ledger_agent: Option<String>,
+    /// The agent as the declarations name it (`claude`, ...).
+    pub software: String,
+    pub agent_version: Option<String>,
+    pub runner_generation: u64,
+    pub now_ms: u64,
+    pub now_rfc3339: String,
+}
+
+/// The session's upgrade state directory: `{id}.upgrade` beside the runner
+/// manifest (`manifest_dir`, the runners directory by default). It holds the
+/// restart capture and the copied native session files.
+pub fn upgrade_state_dir(manifest_dir: &Path, session_id: &str) -> PathBuf {
+    let name = ah_core::task_manager_wire::runner_manifest_file_name(session_id);
+    let stem = name.strip_suffix(".json").unwrap_or(&name);
+    manifest_dir.join(format!("{stem}.upgrade"))
+}
+
+/// Why a preparation did not reach the fence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrepareAbort {
+    /// One of the `ABORT_*` reasons.
+    pub reason: &'static str,
+    /// Whether the request goes back to waiting for a checkpoint.
+    pub retry: bool,
+    /// More for the log (never sent over the wire).
+    pub detail: String,
+}
+
+/// The state at the checkpoint, before the files are saved.
+#[derive(Debug)]
+pub struct Preparation {
+    ctx: PrepareContext,
+    /// The input gate's count at the checkpoint.
+    mark: u64,
+    capture_json: String,
+    native: RecordedNativeSessionEntry,
+}
+
+/// A preparation's files, saved; the fence is next.
+#[derive(Debug)]
+pub struct Prepared {
+    ctx: PrepareContext,
+    mark: u64,
+    capture_json: String,
+    native: SavedNativeSession,
+}
+
+/// The native session files saved for a rollback, and where they came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SavedNativeSession {
+    pub agent: String,
+    pub native_session_id: String,
+    /// `(original, copy)` for every file saved.
+    pub files: Vec<SavedFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SavedFile {
+    pub original: PathBuf,
+    pub copy: PathBuf,
+}
+
+/// The file in the state directory that lists [`SavedNativeSession`].
+pub const NATIVE_COPY_MANIFEST: &str = "native-session.json";
+/// The file in the state directory that holds the restart capture.
+pub const CAPTURE_FILE: &str = "restart-capture.json";
+
+/// Step 1 at the checkpoint: mark the input gate, build the restart capture
+/// from `tracker`, and find the native session the recording carries.
+///
+/// # Errors
+///
+/// An abort with [`ABORT_NATIVE_SESSION_UNKNOWN`] when the ledger lists no
+/// native session of this recording for the agent.
+pub fn begin(
+    ctx: PrepareContext,
+    tracker: &ActivityTracker,
+    gate: &InputGate,
+) -> Result<Preparation, PrepareAbort> {
+    let mark = gate.mark();
+    let version = ctx.agent_version.as_deref().unwrap_or(UNKNOWN_VERSION);
+    let capture = RestartCapture::at_stop(
+        tracker,
+        RestartCause::Upgrade,
+        &ctx.software,
+        version,
+        ctx.runner_generation,
+        &ctx.now_rfc3339,
+    );
+    let capture_json = serde_json::to_string(&capture).map_err(|error| PrepareAbort {
+        reason: ABORT_COPY_FAILED,
+        retry: false,
+        detail: format!("the restart capture could not be serialized: {error}"),
+    })?;
+    let native = find_native_session(&ctx)?;
+    Ok(Preparation {
+        ctx,
+        mark,
+        capture_json,
+        native,
+    })
+}
+
+fn find_native_session(ctx: &PrepareContext) -> Result<RecordedNativeSessionEntry, PrepareAbort> {
+    let unknown = |detail: String| PrepareAbort {
+        reason: ABORT_NATIVE_SESSION_UNKNOWN,
+        retry: false,
+        detail,
+    };
+    let (Some(ledger), Some(agent)) = (&ctx.ledger_path, &ctx.ledger_agent) else {
+        return Err(unknown(format!(
+            "no ledger of recorded native sessions for agent {}",
+            ctx.software
+        )));
+    };
+    let listed = RecordedNativeSessions::load(ledger).map_err(|error| {
+        unknown(format!(
+            "the ledger {} is unreadable: {error}",
+            ledger.display()
+        ))
+    })?;
+    listed.native_session_of(&ctx.session_id, agent).cloned().ok_or_else(|| {
+        unknown(format!(
+            "the ledger lists no {agent} session of {}",
+            ctx.session_id
+        ))
+    })
+}
+
+impl Preparation {
+    /// The native session the recording carries.
+    pub fn native_session_id(&self) -> &str {
+        &self.native.native_session_id
+    }
+
+    /// Step 1, the files: write the capture and copy the agent's native
+    /// session files into the state directory. Blocking; callers run it off
+    /// their event loop.
+    ///
+    /// # Errors
+    ///
+    /// An abort with [`ABORT_COPY_FAILED`].
+    pub fn copy(self) -> Result<Prepared, PrepareAbort> {
+        let failed = |what: &str, error: io::Error| PrepareAbort {
+            reason: ABORT_COPY_FAILED,
+            retry: false,
+            detail: format!("{what}: {error}"),
+        };
+        create_private_dir(&self.ctx.state_dir)
+            .map_err(|error| failed("creating the upgrade state directory", error))?;
+        ah_agents::agent_record::write_owner_only(
+            &self.ctx.state_dir.join(CAPTURE_FILE),
+            self.capture_json.as_bytes(),
+        )
+        .map_err(|error| failed("writing the restart capture", error))?;
+        let saved = copy_native_session(&self.native, &self.ctx.state_dir)
+            .map_err(|error| failed("copying the native session files", error))?;
+        let manifest = serde_json::to_vec_pretty(&saved)
+            .map_err(|error| failed("listing the copied files", io::Error::other(error)))?;
+        ah_agents::agent_record::write_owner_only(
+            &self.ctx.state_dir.join(NATIVE_COPY_MANIFEST),
+            &manifest,
+        )
+        .map_err(|error| failed("listing the copied files", error))?;
+        Ok(Prepared {
+            ctx: self.ctx,
+            mark: self.mark,
+            capture_json: self.capture_json,
+            native: saved,
+        })
+    }
+}
+
+/// An owner-only directory (and its missing parents).
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// How deep the copy follows the directory Claude Code keeps beside a
+/// transcript (sub-agent transcripts and tool results).
+const MAX_COPY_DEPTH: usize = 8;
+
+/// Copy the session file of `native`, and the directory of the same stem
+/// beside it when there is one (Claude Code's `<id>/`), into `dest/native`.
+/// Only regular files and directories are followed: a link in a store the
+/// agent can write names nothing the copy trusts.
+fn copy_native_session(
+    native: &RecordedNativeSessionEntry,
+    dest: &Path,
+) -> io::Result<SavedNativeSession> {
+    let root = dest.join("native");
+    create_private_dir(&root)?;
+    let mut files = Vec::new();
+    let file_name = native
+        .native_path
+        .file_name()
+        .ok_or_else(|| io::Error::other("the native session path has no file name"))?;
+    copy_regular(&native.native_path, &root.join(file_name), &mut files)?;
+    if let Some(stem) = native.native_path.file_stem() {
+        let beside = native.native_path.with_file_name(stem);
+        if fs::symlink_metadata(&beside).is_ok_and(|meta| meta.is_dir()) {
+            copy_tree(&beside, &root.join(stem), 0, &mut files)?;
+        }
+    }
+    Ok(SavedNativeSession {
+        agent: native.agent.clone(),
+        native_session_id: native.native_session_id.clone(),
+        files,
+    })
+}
+
+fn copy_regular(from: &Path, to: &Path, files: &mut Vec<SavedFile>) -> io::Result<()> {
+    let meta = fs::symlink_metadata(from)?;
+    if !meta.is_file() {
+        return Err(io::Error::other(format!(
+            "{} is not a regular file",
+            from.display()
+        )));
+    }
+    fs::copy(from, to)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(to, fs::Permissions::from_mode(0o600))?;
+    }
+    files.push(SavedFile {
+        original: from.to_path_buf(),
+        copy: to.to_path_buf(),
+    });
+    Ok(())
+}
+
+fn copy_tree(from: &Path, to: &Path, depth: usize, files: &mut Vec<SavedFile>) -> io::Result<()> {
+    if depth > MAX_COPY_DEPTH {
+        return Ok(());
+    }
+    create_private_dir(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let meta = fs::symlink_metadata(entry.path())?;
+        if meta.is_dir() {
+            copy_tree(&entry.path(), &to.join(entry.file_name()), depth + 1, files)?;
+        } else if meta.is_file() {
+            copy_regular(&entry.path(), &to.join(entry.file_name()), files)?;
+        }
+    }
+    Ok(())
+}
+
+/// What the runner does once the fence stands: everything the step after it
+/// needs to stop the agent and hand the session over.
+#[derive(Debug)]
+pub struct FencedUpgrade {
+    /// The session events to record, in order: the capture, then
+    /// `session.upgrade.started`.
+    pub events: Vec<SessionEvent>,
+    /// The frame for every follower.
+    pub replacing: TaskManagerMessage,
+    /// The answer to the daemon.
+    pub reply: TaskManagerMessage,
+    /// The native session files saved for a rollback.
+    pub native_session: SavedNativeSession,
+    /// The upgrade state directory.
+    pub state_dir: PathBuf,
+    /// The restart capture, as recorded.
+    pub capture_json: String,
+    /// The runner generation that is being replaced.
+    pub generation: u64,
+    pub from: String,
+    pub to: String,
+}
+
+/// A preparation that did not reach the fence, and what to do about it.
+#[derive(Debug)]
+pub struct AbortedUpgrade {
+    pub abort: PrepareAbort,
+    /// `session.upgrade.aborted`, to record.
+    pub events: Vec<SessionEvent>,
+    pub reply: TaskManagerMessage,
+}
+
+/// What a preparation came to.
+#[derive(Debug)]
+pub enum PrepareOutcome {
+    Fenced(Box<FencedUpgrade>),
+    Aborted(Box<AbortedUpgrade>),
+}
+
+/// The abort of `abort`, as events and a reply.
+pub fn aborted_outcome(abort: PrepareAbort, now_ms: u64) -> PrepareOutcome {
+    let payload = serde_json::json!({ "reason": abort.reason }).to_string();
+    PrepareOutcome::Aborted(Box::new(AbortedUpgrade {
+        events: vec![SessionEvent::session_activity_observation(
+            UPGRADE_ABORTED_EVENT,
+            payload,
+            now_ms,
+        )],
+        reply: TaskManagerMessage::UpgradePrepared(UpgradePreparedPayload::aborted(abort.reason)),
+        abort,
+    }))
+}
+
+impl Prepared {
+    /// Step 2, the fence: raise it unless input reached the agent since the
+    /// checkpoint.
+    pub fn fence(self, gate: &InputGate) -> PrepareOutcome {
+        let now_ms = self.ctx.now_ms;
+        if let Err(refused) = gate.fence(self.mark) {
+            return aborted_outcome(
+                PrepareAbort {
+                    reason: ABORT_INPUT,
+                    retry: true,
+                    detail: format!(
+                        "{} write(s) reached the agent after the checkpoint",
+                        refused.writes
+                    ),
+                },
+                now_ms,
+            );
+        }
+        let from = self.ctx.agent_version.clone().unwrap_or_else(|| UNKNOWN_VERSION.to_string());
+        let to = UNKNOWN_VERSION.to_string();
+        let started = serde_json::json!({ "from": from, "to": to }).to_string();
+        let events = vec![
+            SessionEvent::session_activity_observation(
+                CAPTURE_EVENT,
+                self.capture_json.clone(),
+                now_ms,
+            ),
+            SessionEvent::session_activity_observation(UPGRADE_STARTED_EVENT, started, now_ms),
+        ];
+        PrepareOutcome::Fenced(Box::new(FencedUpgrade {
+            events,
+            replacing: TaskManagerMessage::RunnerReplacing(RunnerReplacingPayload::upgrade(
+                self.ctx.runner_generation,
+                &from,
+                &to,
+            )),
+            reply: TaskManagerMessage::UpgradePrepared(UpgradePreparedPayload::fenced()),
+            native_session: self.native,
+            state_dir: self.ctx.state_dir,
+            capture_json: self.capture_json,
+            generation: self.ctx.runner_generation,
+            from,
+            to,
+        }))
+    }
+}
+
+/// What the runner knows about itself, fixed for the preparation.
+#[derive(Debug, Clone)]
+pub struct RunnerIdentity {
+    pub session_id: String,
+    /// [`upgrade_state_dir`] of this session.
+    pub state_dir: PathBuf,
+    pub ledger_path: Option<PathBuf>,
+    pub ledger_agent: Option<String>,
+    /// The agent as the declarations name it.
+    pub software: String,
+    pub agent_version: Option<String>,
+    pub runner_generation: u64,
+}
+
+/// What the host recorder does after a step of the [`UpgradeRunner`].
+#[derive(Debug, Default)]
+pub struct Effects {
+    /// Session events to record and send, in order.
+    pub events: Vec<SessionEvent>,
+    /// A frame for every connected follower of the session socket.
+    pub followers: Option<TaskManagerMessage>,
+    /// Frames for the daemon, over the recorder's control connection, in order.
+    pub daemon: Vec<TaskManagerMessage>,
+}
+
+/// One session's upgrade preparation, as a recorder drives it: feed it the
+/// daemon's requests ([`Self::request`]), look at the activity record about
+/// once a second ([`Self::tick`]), and await [`Self::completed`] in the event
+/// loop for the step that runs off the loop. Every step returns the
+/// [`Effects`] the recorder applies with its own sinks.
+pub struct UpgradeRunner {
+    identity: RunnerIdentity,
+    driver: PrepareDriver,
+    gate: std::sync::Arc<InputGate>,
+    wait_for_background_ms: u64,
+    inflight: Option<tokio::task::JoinHandle<Result<Prepared, PrepareAbort>>>,
+    fenced: Option<Box<FencedUpgrade>>,
+}
+
+impl UpgradeRunner {
+    pub fn new(
+        identity: RunnerIdentity,
+        gate: std::sync::Arc<InputGate>,
+        wait_for_background_ms: u64,
+    ) -> Self {
+        Self {
+            identity,
+            driver: PrepareDriver::default(),
+            gate,
+            wait_for_background_ms,
+            inflight: None,
+            fenced: None,
+        }
+    }
+
+    /// The input gate the recorder's PTY writes count in.
+    pub fn gate(&self) -> std::sync::Arc<InputGate> {
+        std::sync::Arc::clone(&self.gate)
+    }
+
+    /// Whether a request is waiting for its checkpoint or being prepared: the
+    /// recorder reads the screen for the record only then.
+    pub fn is_active(&self) -> bool {
+        self.driver.is_waiting() || self.inflight.is_some()
+    }
+
+    /// The fenced upgrade, once the fence stands: what the step after it
+    /// (stopping the agent and handing the session over) takes.
+    pub fn take_fenced(&mut self) -> Option<Box<FencedUpgrade>> {
+        self.fenced.take()
+    }
+
+    /// The daemon asked. A repeat of a request under way changes nothing; one
+    /// for a session already fenced is answered `fenced` again.
+    pub fn request(&mut self, request: &PrepareUpgradePayload) -> Effects {
+        match self.driver.request(PrepareRequest::from(request)) {
+            Admission::Started | Admission::AlreadyPending => Effects::default(),
+            Admission::AlreadyFenced => Effects {
+                daemon: vec![TaskManagerMessage::UpgradePrepared(
+                    UpgradePreparedPayload::fenced(),
+                )],
+                ..Effects::default()
+            },
+        }
+    }
+
+    fn context(&self, now_ms: u64) -> PrepareContext {
+        let identity = &self.identity;
+        PrepareContext {
+            session_id: identity.session_id.clone(),
+            state_dir: identity.state_dir.clone(),
+            ledger_path: identity.ledger_path.clone(),
+            ledger_agent: identity.ledger_agent.clone(),
+            software: identity.software.clone(),
+            agent_version: identity.agent_version.clone(),
+            runner_generation: identity.runner_generation,
+            now_ms,
+            now_rfc3339: chrono::DateTime::from_timestamp_millis(
+                i64::try_from(now_ms).unwrap_or(0),
+            )
+            .unwrap_or_default()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        }
+    }
+
+    /// Look at the activity record at `now_ms` (the runner's wall clock, in
+    /// epoch milliseconds). At the checkpoint it begins the preparation and
+    /// hands the file work to a blocking thread, so the recorder's loop keeps
+    /// serving input meanwhile and the gate sees it. Needs a tokio runtime.
+    pub fn tick(&mut self, tracker: &ActivityTracker, now_ms: u64) -> Effects {
+        if self.inflight.is_some() {
+            return Effects::default();
+        }
+        let Some(_request) =
+            self.driver.observe(now_ms, tracker.record(), self.wait_for_background_ms)
+        else {
+            return Effects::default();
+        };
+        match begin(self.context(now_ms), tracker, &self.gate) {
+            Ok(preparation) => {
+                self.inflight = Some(tokio::task::spawn_blocking(move || preparation.copy()));
+                Effects::default()
+            }
+            Err(abort) => self.settle(aborted_outcome(abort, now_ms)),
+        }
+    }
+
+    /// Resolves when the preparation's file work ends, and fences or aborts;
+    /// never resolves while there is none. Cancel-safe.
+    pub async fn completed(&mut self) -> Effects {
+        let Some(handle) = self.inflight.as_mut() else {
+            return std::future::pending().await;
+        };
+        let joined = handle.await;
+        self.inflight = None;
+        let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+        let outcome = match joined {
+            Ok(Ok(prepared)) => prepared.fence(&self.gate),
+            Ok(Err(abort)) => aborted_outcome(abort, now_ms),
+            Err(error) => aborted_outcome(
+                PrepareAbort {
+                    reason: ABORT_COPY_FAILED,
+                    retry: false,
+                    detail: format!("the preparation task failed: {error}"),
+                },
+                now_ms,
+            ),
+        };
+        self.settle(outcome)
+    }
+
+    fn settle(&mut self, outcome: PrepareOutcome) -> Effects {
+        match outcome {
+            PrepareOutcome::Fenced(fenced) => {
+                self.driver.fenced();
+                let effects = Effects {
+                    events: fenced.events.clone(),
+                    followers: Some(fenced.replacing.clone()),
+                    daemon: vec![fenced.replacing.clone(), fenced.reply.clone()],
+                };
+                self.fenced = Some(fenced);
+                effects
+            }
+            PrepareOutcome::Aborted(aborted) => {
+                let AbortedUpgrade {
+                    abort,
+                    events,
+                    reply,
+                } = *aborted;
+                tracing::info!(
+                    reason = abort.reason,
+                    retry = abort.retry,
+                    detail = %abort.detail,
+                    "the upgrade preparation did not reach the fence"
+                );
+                self.driver.aborted(abort.retry);
+                Effects {
+                    events,
+                    followers: None,
+                    daemon: vec![reply],
+                }
+            }
+        }
+    }
+}
+
+/// `upgrades.wait-for-background` of the configuration this process reads, in
+/// milliseconds. A configuration that cannot be read, or holds an invalid
+/// value, means the default (no wait): waiting is an option, and a runner
+/// that cannot read its configuration still upgrades at the checkpoint.
+pub fn configured_background_wait_ms() -> u64 {
+    let paths = config_core::paths::discover_paths(None);
+    let loaded = match config_core::load_all(&paths, None) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            tracing::warn!(%error, "the configuration could not be read; no wait for background work");
+            return 0;
+        }
+    };
+    ah_config_types::upgrades::UpgradesConfig::from_resolved(&loaded.json)
+        .and_then(|upgrades| upgrades.wait_for_background())
+        .map(|wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "invalid [upgrades] configuration; no wait for background work");
+            0
+        })
+}
+
+#[cfg(test)]
+mod tests;

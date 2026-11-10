@@ -403,6 +403,11 @@ pub struct PassthroughRecorderConfig {
     /// it the rest (its typed session events and command trace) and finishes
     /// it. `None` records without one.
     pub telemetry: Option<crate::telemetry::RecorderTelemetry>,
+
+    /// Counts every write to the agent's PTY for the upgrade input rule
+    /// (`specs/Live-Upgrades.md` § Stop and resume, step 2;
+    /// [`crate::input_gate`]). `None` for a recording nothing upgrades.
+    pub input_gate: Option<Arc<crate::input_gate::InputGate>>,
 }
 
 /// Sendable handle used to stop a running [`PassthroughRecorder`].
@@ -458,6 +463,7 @@ impl Default for PassthroughRecorderConfig {
             spawn_identity: SpawnIdentity::InheritCallerToken,
             link_resolver_root: None,
             telemetry: None,
+            input_gate: None,
         }
     }
 }
@@ -659,6 +665,11 @@ impl SessionBacklog {
     /// frame, in the same order as [`Self::push`].
     pub fn record_output(&mut self, data: &[u8]) {
         self.screen.process(data);
+    }
+
+    /// The text of the modelled screen, without formatting.
+    pub fn screen_text(&self) -> String {
+        self.screen.screen().contents()
     }
 
     /// Resize the terminal model to the agent's new grid.
@@ -1596,6 +1607,31 @@ pub struct SessionEventFeed {
 }
 
 /// Passthrough recorder for PTY command execution with session socket support
+/// The recorder's view of its session socket for the runner's upgrade driver:
+/// the screen it models, and a way to tell the connected followers something.
+/// Cheap to clone and `Send`, unlike the recorder.
+#[derive(Clone)]
+pub struct FollowerFeed {
+    backlog: Arc<Mutex<SessionBacklog>>,
+    tx: broadcast::Sender<Vec<u8>>,
+}
+
+impl FollowerFeed {
+    /// The text of the screen the agent has drawn so far, without formatting
+    /// (the activity record reads the idle prompt from it).
+    pub fn screen_text(&self) -> String {
+        self.backlog.lock().map(|backlog| backlog.screen_text()).unwrap_or_default()
+    }
+
+    /// Send `message` to the followers connected now. It is **not** kept in the
+    /// backlog: a follower that attaches later is painted from the screen, and
+    /// a fence replayed to it after a rollback would be a lie. Returns how many
+    /// followers it reached.
+    pub fn broadcast(&self, message: &TaskManagerMessage) -> usize {
+        self.tx.send(message.to_length_prefixed_bytes()).unwrap_or(0)
+    }
+}
+
 pub struct PassthroughRecorder {
     #[allow(dead_code)]
     config: PassthroughRecorderConfig,
@@ -1901,6 +1937,15 @@ impl PassthroughRecorder {
     /// the commands the session's `ah.command_exec` spans describe.
     pub fn child_pid(&self) -> Option<u32> {
         self.child_pid
+    }
+
+    /// The session socket's followers and screen, when this recorder serves a
+    /// session socket.
+    pub fn follower_feed(&self) -> Option<FollowerFeed> {
+        self.session_socket.as_ref().map(|socket| FollowerFeed {
+            backlog: socket.backlog.clone(),
+            tx: socket.tx.clone(),
+        })
     }
 
     /// Return a sendable handle that can stop this recorder from another task
@@ -2542,6 +2587,9 @@ impl PassthroughRecorder {
     /// Run the event loop for a spawned command (original behavior)
     async fn run_spawned(&mut self, mut session: RecordingSession) -> Result<RecordingResult> {
         info!("Starting passthrough recorder event loop (spawned mode)");
+        if let Some(gate) = &self.config.input_gate {
+            session.set_input_gate(gate.clone());
+        }
 
         let mut exit_status = ExitStatus { code: None };
         let mut stats = RecordingStats::new();
@@ -2949,6 +2997,9 @@ impl PassthroughRecorder {
                     match injected {
                         Some(bytes) => {
                             debug!("Processing injected input ({} bytes)", bytes.len());
+                            if let Some(gate) = &self.config.input_gate {
+                                gate.note_input();
+                            }
                             let mut w = writer.lock().await;
                             if let Err(e) = w.write_all(&bytes).await {
                                 error!(error = %e, "Failed to write to PTY");
@@ -3096,6 +3147,9 @@ impl PassthroughRecorder {
                     match injected {
                         Some(bytes) => {
                             debug!("Forwarding {} bytes of injected input to remote PTY", bytes.len());
+                            if let Some(gate) = &self.config.input_gate {
+                                gate.note_input();
+                            }
                             let mut w = remote_writer.lock().await;
                             if let Err(e) = TaskManagerMessage::InjectInput(bytes).write_to(&mut *w).await {
                                 error!(error = %e, "Failed to forward injected input to remote PTY");

@@ -6561,6 +6561,8 @@ fn external_pty_relay_recorder_config(
         link_resolver_root: None,
         // A relay records nothing, so it has no session spans to export.
         telemetry: None,
+        // A relay serves no agent upgrade: it has no runner to fence.
+        input_gate: None,
         // Best-effort finalization, the value every other production
         // construction site takes via `Default`; the one exception is ACP
         // `terminal/create` in `ah-agents`, which spawns and owns its command

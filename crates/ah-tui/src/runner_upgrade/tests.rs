@@ -1,0 +1,549 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Tests of the runner's upgrade preparation. They use the real filesystem,
+//! the real recorded-native-sessions ledger and the real input gate; nothing
+//! is mocked. Each test writes its own log file and prints its path when it
+//! fails (`docs/contributors/Designing-Automated-Tests.md`).
+
+use std::io::Write as _;
+
+use ah_agent_activity::{
+    ActivityItem, ActivityRecord, ActivityTracker, Observability, Observed, QUIET_PERIOD_MS,
+};
+use ah_agents::recorded_native_sessions::{LEDGER_FILE_NAME, RecordedNativeSessionsLedger};
+use ah_core::task_manager_wire::{
+    PrepareUpgradePayload, UpgradePrepareOutcome, UpgradePreparedPayload,
+};
+
+use super::*;
+
+struct TestLog {
+    file: fs::File,
+    path: PathBuf,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "ah-tui-runner-upgrade-{name}-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let file = fs::File::create(&path).expect("create the test log");
+        Self { file, path }
+    }
+
+    fn record(&mut self, line: impl std::fmt::Display) {
+        writeln!(self.file, "{line}").expect("write the test log");
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        let _ = self.file.flush();
+        if std::thread::panicking() {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "test log: {}",
+                self.path.display()
+            );
+        }
+    }
+}
+
+fn request() -> PrepareRequest {
+    PrepareRequest {
+        target_agent: "/new/claude".into(),
+        target_runner: "/new/ah".into(),
+    }
+}
+
+fn running_background() -> ActivityRecord {
+    let mut record = ActivityRecord::idle();
+    record.background = Observed::Known(vec![ActivityItem {
+        source: "relay-keeper".into(),
+        ..Default::default()
+    }]);
+    record
+}
+
+/// The request is acted on only after the checkpoint has held for the quiet
+/// period; a record that stops being a checkpoint starts the period over; and
+/// once acted on, further observations fire nothing.
+#[test]
+fn the_driver_waits_for_a_checkpoint_that_has_held_for_the_quiet_period() {
+    let mut log = TestLog::new("quiet-period");
+    let mut driver = PrepareDriver::default();
+    assert_eq!(
+        driver.observe(0, &ActivityRecord::idle(), 0),
+        None,
+        "nothing asked yet"
+    );
+    assert_eq!(driver.request(request()), Admission::Started);
+    assert_eq!(driver.request(request()), Admission::AlreadyPending);
+
+    let mut busy = ActivityRecord::idle();
+    busy.turn = ah_agent_activity::Turn::Running;
+    let idle = ActivityRecord::idle();
+    assert_eq!(driver.observe(0, &busy, 0), None);
+    assert_eq!(driver.observe(1_000, &idle, 0), None);
+    assert_eq!(driver.observe(1_000 + QUIET_PERIOD_MS - 1, &idle, 0), None);
+    // A new turn in the middle of the wait starts the period over.
+    assert_eq!(driver.observe(1_000 + QUIET_PERIOD_MS, &busy, 0), None);
+    assert_eq!(driver.observe(10_000, &idle, 0), None);
+    log.record("period restarted at 10_000");
+    assert_eq!(
+        driver.observe(10_000 + QUIET_PERIOD_MS, &idle, 0),
+        Some(request())
+    );
+    assert_eq!(driver.observe(10_000 + QUIET_PERIOD_MS + 1, &idle, 0), None);
+    driver.fenced();
+    assert!(driver.is_fenced());
+    assert_eq!(driver.request(request()), Admission::AlreadyFenced);
+    driver.release();
+    assert_eq!(driver.request(request()), Admission::Started);
+}
+
+/// `upgrades.wait-for-background`: with work running the request waits the
+/// bound after the quiet period, and acts at once when the work ends first.
+#[test]
+fn the_driver_waits_the_background_bound_and_no_longer() {
+    let mut log = TestLog::new("background-bound");
+    let bound = 60_000;
+    let mut driver = PrepareDriver::default();
+    driver.request(request());
+    let running = running_background();
+    let idle = ActivityRecord::idle();
+    assert_eq!(driver.observe(0, &running, bound), None);
+    assert_eq!(
+        driver.observe(QUIET_PERIOD_MS, &running, bound),
+        None,
+        "the bound starts here"
+    );
+    assert_eq!(
+        driver.observe(QUIET_PERIOD_MS + bound - 1, &running, bound),
+        None
+    );
+    assert_eq!(
+        driver.observe(QUIET_PERIOD_MS + bound, &running, bound),
+        Some(request())
+    );
+    log.record("acted at the bound");
+
+    // The work ends inside the bound: act at once.
+    let mut driver = PrepareDriver::default();
+    driver.request(request());
+    assert_eq!(driver.observe(0, &running, bound), None);
+    assert_eq!(driver.observe(QUIET_PERIOD_MS, &running, bound), None);
+    assert_eq!(
+        driver.observe(QUIET_PERIOD_MS + 1_000, &idle, bound),
+        Some(request())
+    );
+
+    // No bound (the default): background work never holds it up.
+    let mut driver = PrepareDriver::default();
+    driver.request(request());
+    assert_eq!(driver.observe(0, &running, 0), None);
+    assert_eq!(
+        driver.observe(QUIET_PERIOD_MS, &running, 0),
+        Some(request())
+    );
+}
+
+/// An abort for input puts the request back to waiting for the next
+/// checkpoint; any other abort ends it.
+#[test]
+fn an_abort_for_input_waits_for_the_next_checkpoint_and_another_ends_the_request() {
+    let idle = ActivityRecord::idle();
+    let mut driver = PrepareDriver::default();
+    driver.request(request());
+    driver.observe(0, &idle, 0);
+    assert!(driver.observe(QUIET_PERIOD_MS, &idle, 0).is_some());
+    driver.aborted(true);
+    assert!(driver.is_waiting());
+    assert_eq!(
+        driver.observe(QUIET_PERIOD_MS + 1, &idle, 0),
+        None,
+        "a fresh quiet period"
+    );
+    assert_eq!(
+        driver.observe(2 * QUIET_PERIOD_MS + 1, &idle, 0),
+        Some(request())
+    );
+    driver.aborted(false);
+    assert!(!driver.is_waiting() && !driver.is_fenced());
+    assert_eq!(
+        driver.request(request()),
+        Admission::Started,
+        "the daemon may ask again"
+    );
+}
+
+struct World {
+    dir: tempfile::TempDir,
+    ledger: PathBuf,
+    transcript: PathBuf,
+}
+
+/// A Claude Code store with one transcript and the directory it keeps beside
+/// it, and the ledger line naming it for session `ah-1`.
+fn world() -> World {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let project = dir.path().join("claude/projects/-work");
+    fs::create_dir_all(project.join("native-1/subagents")).unwrap();
+    let transcript = project.join("native-1.jsonl");
+    fs::write(&transcript, "{\"type\":\"user\"}\n").unwrap();
+    fs::write(project.join("native-1/subagents/agent-a.jsonl"), "{}\n").unwrap();
+    // A link in the store names nothing the copy trusts.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/etc/hostname", project.join("native-1/link")).unwrap();
+    let ledger = dir.path().join(LEDGER_FILE_NAME);
+    RecordedNativeSessionsLedger::new(ledger.clone(), "ah-1")
+        .record(&ah_core::AgentType::ClaudeCode, "native-1", &transcript)
+        .unwrap();
+    World {
+        dir,
+        ledger,
+        transcript,
+    }
+}
+
+fn context(world: &World) -> PrepareContext {
+    PrepareContext {
+        session_id: "ah-1".into(),
+        state_dir: upgrade_state_dir(&world.dir.path().join("runners"), "ah-1"),
+        ledger_path: Some(world.ledger.clone()),
+        ledger_agent: Some("claude-code".into()),
+        software: "claude".into(),
+        agent_version: Some("2.1.312".into()),
+        runner_generation: 1,
+        now_ms: 1_000,
+        now_rfc3339: "2026-11-10T10:00:00Z".into(),
+    }
+}
+
+fn tracker() -> ActivityTracker {
+    ActivityTracker::new(Observability::all())
+}
+
+/// With no input since the checkpoint the preparation saves the capture and
+/// the native session files (including the directory beside the transcript,
+/// but not a link in it), raises the fence, and hands back the events to record
+/// (the capture, then `session.upgrade.started`), the `RunnerReplacing` frame
+/// for the followers and the daemon's answer.
+#[test]
+fn a_preparation_without_input_saves_the_files_and_fences() {
+    let mut log = TestLog::new("fence");
+    let world = world();
+    let gate = InputGate::new();
+    gate.note_input(); // before the checkpoint: not input after it
+    let preparation = begin(context(&world), &tracker(), &gate).expect("a native session is known");
+    assert_eq!(preparation.native_session_id(), "native-1");
+    let prepared = preparation.copy().expect("the files are saved");
+    let PrepareOutcome::Fenced(fenced) = prepared.fence(&gate) else {
+        panic!("no input arrived: the fence must rise");
+    };
+    log.record(format!("fenced: {:?}", fenced.native_session));
+    assert!(gate.is_fenced());
+
+    let state = &fenced.state_dir;
+    assert!(state.ends_with("ah-1.upgrade"), "{state:?}");
+    let copied = fs::read_to_string(state.join("native/native-1.jsonl")).unwrap();
+    assert_eq!(copied, "{\"type\":\"user\"}\n");
+    assert!(state.join("native/native-1/subagents/agent-a.jsonl").is_file());
+    assert!(
+        !state.join("native/native-1/link").exists(),
+        "links are not followed"
+    );
+    let capture: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(state.join(CAPTURE_FILE)).unwrap()).unwrap();
+    assert_eq!(capture["kind"], "session.restart.capture");
+    assert_eq!(capture["cause"], "upgrade");
+    assert_eq!(capture["agent"]["version"], "2.1.312");
+    let listed: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(state.join(NATIVE_COPY_MANIFEST)).unwrap())
+            .unwrap();
+    assert_eq!(listed["native_session_id"], "native-1");
+    assert_eq!(listed["files"].as_array().unwrap().len(), 2);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(state), 0o700);
+        assert_eq!(mode(&state.join(CAPTURE_FILE)), 0o600);
+        assert_eq!(mode(&state.join("native/native-1.jsonl")), 0o600);
+    }
+
+    let names: Vec<String> = fenced
+        .events
+        .iter()
+        .map(|event| match event {
+            SessionEvent::SessionActivityObservation(observation) => {
+                String::from_utf8(observation.name.clone()).unwrap()
+            }
+            other => panic!("unexpected event {other:?}"),
+        })
+        .collect();
+    assert_eq!(names, [CAPTURE_EVENT, UPGRADE_STARTED_EVENT]);
+    match &fenced.replacing {
+        TaskManagerMessage::RunnerReplacing(frame) => {
+            assert_eq!(frame.generation, 1);
+            assert_eq!(frame.reason_text(), "upgrade");
+            assert_eq!(
+                (frame.from_text(), frame.to_text()),
+                ("2.1.312".into(), "?".into())
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    let TaskManagerMessage::UpgradePrepared(reply) = &fenced.reply else {
+        panic!()
+    };
+    assert_eq!(reply.outcome(), UpgradePrepareOutcome::Fenced);
+    assert_eq!(
+        fenced.reply,
+        TaskManagerMessage::UpgradePrepared(UpgradePreparedPayload::fenced())
+    );
+
+    // Input after the fence is late, never an abort of this transition.
+    gate.note_input();
+    assert_eq!(gate.late_writes(), 1);
+    let _ = &world.transcript;
+}
+
+/// Input that reaches the agent between the checkpoint and the fence aborts
+/// the transition with reason `input` (the spec's rule), records the abort,
+/// answers the daemon with it, leaves the fence down, and asks to wait for the
+/// next checkpoint.
+#[test]
+fn input_between_the_checkpoint_and_the_fence_aborts_the_transition() {
+    let mut log = TestLog::new("input-aborts");
+    let world = world();
+    let gate = InputGate::new();
+    let preparation = begin(context(&world), &tracker(), &gate).unwrap();
+    let prepared = preparation.copy().unwrap();
+    gate.note_input(); // a keystroke while the files were being saved
+    let PrepareOutcome::Aborted(aborted) = prepared.fence(&gate) else {
+        panic!("input before the fence must abort");
+    };
+    let AbortedUpgrade {
+        abort,
+        events,
+        reply,
+    } = *aborted;
+    log.record(format!("{abort:?}"));
+    assert_eq!(abort.reason, ABORT_INPUT);
+    assert!(abort.retry, "the runner waits for the next checkpoint");
+    assert!(!gate.is_fenced());
+    assert_eq!(events.len(), 1);
+    let SessionEvent::SessionActivityObservation(event) = &events[0] else {
+        panic!()
+    };
+    assert_eq!(event.name, UPGRADE_ABORTED_EVENT.as_bytes());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&event.payload).unwrap()["reason"],
+        "input"
+    );
+    assert_eq!(
+        reply,
+        TaskManagerMessage::UpgradePrepared(UpgradePreparedPayload::aborted("input"))
+    );
+}
+
+/// A recording whose ledger lists no native session cannot be prepared: there
+/// is nothing to resume and nothing for a rollback to restore, so the runner
+/// aborts without retrying and writes nothing.
+#[test]
+fn a_recording_with_no_known_native_session_is_not_prepared() {
+    let mut log = TestLog::new("unknown-native-session");
+    let world = world();
+    let gate = InputGate::new();
+    let mut other_session = context(&world);
+    other_session.session_id = "ah-other".into();
+    let abort = begin(other_session, &tracker(), &gate).unwrap_err();
+    log.record(format!("{abort:?}"));
+    assert_eq!(abort.reason, ABORT_NATIVE_SESSION_UNKNOWN);
+    assert!(!abort.retry);
+
+    let mut no_ledger = context(&world);
+    no_ledger.ledger_path = None;
+    assert_eq!(
+        begin(no_ledger, &tracker(), &gate).unwrap_err().reason,
+        ABORT_NATIVE_SESSION_UNKNOWN
+    );
+    assert!(
+        !world.dir.path().join("runners").exists(),
+        "nothing was written"
+    );
+}
+
+/// A native session file that cannot be saved (it vanished) aborts with
+/// `copy-failed`, without a fence.
+#[test]
+fn a_native_session_that_cannot_be_copied_aborts() {
+    let mut log = TestLog::new("copy-failed");
+    let world = world();
+    let gate = InputGate::new();
+    let preparation = begin(context(&world), &tracker(), &gate).unwrap();
+    fs::remove_file(&world.transcript).unwrap();
+    let abort = preparation.copy().unwrap_err();
+    log.record(format!("{abort:?}"));
+    assert_eq!(abort.reason, ABORT_COPY_FAILED);
+    assert!(!abort.retry);
+    assert!(!gate.is_fenced());
+}
+
+#[test]
+fn the_state_directory_is_named_after_the_encoded_session_id() {
+    let dir = Path::new("/run/ah/runners");
+    assert_eq!(upgrade_state_dir(dir, "ah-1"), dir.join("ah-1.upgrade"));
+    assert_eq!(
+        upgrade_state_dir(dir, "a/b.c"),
+        dir.join("a%2Fb%2Ec.upgrade")
+    );
+}
+
+fn identity(world: &World) -> RunnerIdentity {
+    let ctx = context(world);
+    RunnerIdentity {
+        session_id: ctx.session_id,
+        state_dir: ctx.state_dir,
+        ledger_path: ctx.ledger_path,
+        ledger_agent: ctx.ledger_agent,
+        software: ctx.software,
+        agent_version: ctx.agent_version,
+        runner_generation: 1,
+    }
+}
+
+/// A tracker that shows a checkpoint: the turn ended, at the idle prompt.
+fn checkpoint_tracker() -> ActivityTracker {
+    let mut tracker = tracker();
+    tracker.apply(ah_agent_activity::Signal::ParkedAt {
+        kind: ah_agent_activity::ParkKind::TurnEnded,
+        at_ms: 0,
+    });
+    tracker.apply(ah_agent_activity::Signal::Screen(
+        ah_agent_activity::Ui::IdlePrompt,
+    ));
+    assert!(ah_agent_activity::is_safe_checkpoint(tracker.record()));
+    tracker
+}
+
+fn prepare_payload() -> PrepareUpgradePayload {
+    PrepareUpgradePayload::new("/new/claude", "/new/ah")
+}
+
+/// The runner end to end, as a recorder drives it: nothing happens until the
+/// request, nothing before the quiet period, then the files are saved off the
+/// loop and the fence rises; the effects carry the events, the follower frame
+/// and the daemon's frames (fence first, then the answer); a repeat of the
+/// request is answered `fenced`.
+#[tokio::test]
+async fn the_runner_fences_after_the_quiet_period_and_tells_everyone() {
+    let mut log = TestLog::new("runner-fences");
+    let world = world();
+    let mut runner = UpgradeRunner::new(identity(&world), InputGate::new(), 0);
+    let tracker = checkpoint_tracker();
+    assert!(!runner.is_active());
+    let silent = runner.tick(&tracker, 1_000);
+    assert!(
+        silent.events.is_empty() && silent.daemon.is_empty(),
+        "no request yet"
+    );
+
+    let none = runner.request(&prepare_payload());
+    assert!(none.daemon.is_empty());
+    assert!(runner.is_active());
+    let early = runner.tick(&tracker, 2_000);
+    assert!(early.events.is_empty() && early.daemon.is_empty());
+    assert!(
+        runner.tick(&tracker, 2_000 + QUIET_PERIOD_MS).events.is_empty(),
+        "files saved off the loop"
+    );
+    let effects = runner.completed().await;
+    log.record(format!("{effects:?}"));
+    assert_eq!(effects.events.len(), 2);
+    assert!(matches!(
+        effects.followers,
+        Some(TaskManagerMessage::RunnerReplacing(_))
+    ));
+    assert!(matches!(
+        effects.daemon[0],
+        TaskManagerMessage::RunnerReplacing(_)
+    ));
+    assert_eq!(
+        effects.daemon[1],
+        TaskManagerMessage::UpgradePrepared(UpgradePreparedPayload::fenced())
+    );
+    assert!(runner.gate().is_fenced());
+    assert!(!runner.is_active());
+
+    let again = runner.request(&prepare_payload());
+    assert_eq!(
+        again.daemon,
+        [TaskManagerMessage::UpgradePrepared(
+            UpgradePreparedPayload::fenced()
+        )]
+    );
+    let fenced = runner.take_fenced().expect("the seam for the step after the fence");
+    assert_eq!(fenced.generation, 1);
+}
+
+/// Input that reaches the agent while the files are saved aborts the
+/// transition: the daemon is told `aborted input`, nothing is announced to the
+/// followers, and the runner fences at the next checkpoint instead.
+#[tokio::test]
+async fn input_during_the_preparation_aborts_it_and_the_next_checkpoint_fences() {
+    let mut log = TestLog::new("runner-input-abort");
+    let world = world();
+    let mut runner = UpgradeRunner::new(identity(&world), InputGate::new(), 0);
+    let tracker = checkpoint_tracker();
+    runner.request(&prepare_payload());
+    runner.tick(&tracker, 0);
+    runner.tick(&tracker, QUIET_PERIOD_MS);
+    runner.gate().note_input(); // a keystroke while the files are being saved
+    let aborted = runner.completed().await;
+    log.record(format!("{aborted:?}"));
+    assert!(aborted.followers.is_none(), "nothing is fenced");
+    assert_eq!(
+        aborted.daemon,
+        [TaskManagerMessage::UpgradePrepared(
+            UpgradePreparedPayload::aborted("input")
+        )]
+    );
+    assert!(!runner.gate().is_fenced());
+    assert!(runner.is_active(), "it waits for the next checkpoint");
+
+    let base = 10 * QUIET_PERIOD_MS;
+    runner.tick(&tracker, base);
+    runner.tick(&tracker, base + QUIET_PERIOD_MS);
+    let fenced = runner.completed().await;
+    assert!(fenced.followers.is_some());
+    assert_eq!(
+        fenced.daemon[1],
+        TaskManagerMessage::UpgradePrepared(UpgradePreparedPayload::fenced())
+    );
+}
+
+/// A recording with no known native session is answered `aborted` at once and
+/// is not retried by the runner.
+#[tokio::test]
+async fn a_request_the_runner_cannot_prepare_is_answered_aborted_without_retry() {
+    let world = world();
+    let mut identity = identity(&world);
+    identity.session_id = "ah-unlisted".into();
+    let mut runner = UpgradeRunner::new(identity, InputGate::new(), 0);
+    let tracker = checkpoint_tracker();
+    runner.request(&prepare_payload());
+    runner.tick(&tracker, 0);
+    let effects = runner.tick(&tracker, QUIET_PERIOD_MS);
+    assert_eq!(
+        effects.daemon,
+        [TaskManagerMessage::UpgradePrepared(
+            UpgradePreparedPayload::aborted(ABORT_NATIVE_SESSION_UNKNOWN)
+        )]
+    );
+    assert!(!runner.is_active());
+}

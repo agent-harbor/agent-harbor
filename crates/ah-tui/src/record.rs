@@ -87,6 +87,8 @@ use std::rc::Rc;
 use std::sync::Mutex;
 // no std::os::fd items needed currently
 use std::path::{Path, PathBuf};
+
+use crate::runner_upgrade::UpgradeRunner;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -8000,6 +8002,77 @@ fn write_runner_manifest(args: &RecordArgs, pin_status: &RuntimeRootPinStatus) -
     Ok(())
 }
 
+/// The recorder's upgrade driver (`specs/Live-Upgrades.md` § Stop and resume,
+/// steps 1 and 2; [`crate::runner_upgrade`]), for a recording that has a
+/// session id. The ledger and the agent are those the recording's native
+/// session watcher lists its sessions under, so the driver finds the native
+/// session of this recording.
+fn upgrade_runner_for(args: &RecordArgs) -> Option<crate::runner_upgrade::UpgradeRunner> {
+    let session_id = args.session_id.clone()?;
+    let manifest_dir = args
+        .runner_manifest
+        .as_ref()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .unwrap_or_else(ah_core::task_manager_wire::runner_manifests_dir);
+    let software = args.agent_software.clone().unwrap_or_default();
+    let ledger_agent = software
+        .parse::<AgentSoftware>()
+        .ok()
+        .and_then(agent_software_to_watcher_agent_type)
+        .and_then(|agent| ah_agents::recorded_native_sessions::ledger_agent_name(&agent))
+        .map(str::to_string);
+    let ledger_path =
+        ah_agents::recorded_native_sessions::RecordedNativeSessionsLedger::for_session(
+            session_id.clone(),
+        )
+        .map(|ledger| ledger.path().to_path_buf());
+    let identity = crate::runner_upgrade::RunnerIdentity {
+        state_dir: crate::runner_upgrade::upgrade_state_dir(&manifest_dir, &session_id),
+        session_id,
+        ledger_path,
+        ledger_agent,
+        software,
+        agent_version: args.agent_version.clone(),
+        runner_generation: args.adoption.adopted.as_ref().map_or(1, |a| a.runner_generation),
+    };
+    Some(crate::runner_upgrade::UpgradeRunner::new(
+        identity,
+        ah_recorder::input_gate::InputGate::new(),
+        crate::runner_upgrade::configured_background_wait_ms(),
+    ))
+}
+
+/// Record the session events of an upgrade step, tell the followers and the
+/// daemon (the interactive recorder: the followers are its session socket's,
+/// the daemon is reached over its control link).
+async fn apply_upgrade_effects(
+    effects: crate::runner_upgrade::Effects,
+    session: &RecordingSession,
+    agent_event_idx: &mut u32,
+    sink: &mut impl SessionEventSink,
+    followers: Option<&SessionSocket>,
+    control_link: Option<&crate::recorder_control_link::RecorderControlLink>,
+) {
+    for event in effects.events {
+        if let Err(error) =
+            write_session_event_record(session, &event, *agent_event_idx, EVENT_TAG_SESSION_INFO)
+        {
+            warn!(%error, "Failed to record an upgrade event");
+        }
+        *agent_event_idx = agent_event_idx.saturating_add(1);
+        sink.deliver(event);
+    }
+    if let (Some(frame), Some(socket)) = (effects.followers, followers) {
+        // Not through the backlog: see `FollowerFeed::broadcast`.
+        let _ = socket.tx.send(frame.to_length_prefixed_bytes());
+    }
+    if let Some(link) = control_link {
+        for frame in effects.daemon {
+            link.send_frame(frame).await;
+        }
+    }
+}
+
 struct RuntimeRootLiveReferenceGuard {
     store: ah_activation_store::ActivationStore,
     reference_id: String,
@@ -10608,6 +10681,93 @@ async fn forward_passthrough_session_event(
     Ok(())
 }
 
+/// What the headless recording's upgrade task owns.
+struct PassthroughUpgradeDriver {
+    runner: UpgradeRunner,
+    requests: mpsc::UnboundedReceiver<ah_core::task_manager_wire::PrepareUpgradePayload>,
+    daemon_frames: mpsc::UnboundedSender<TaskManagerMessage>,
+    activity: std::sync::Arc<std::sync::Mutex<ah_agent_activity::ActivityTracker>>,
+    followers: Option<ah_recorder::passthrough_recorder::FollowerFeed>,
+    feed: PassthroughFeed,
+    events: Option<mpsc::Sender<SessionEvent>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    idle_prompt: &'static str,
+    prompt_frame: ah_agent_activity::PromptFrame,
+}
+
+/// One look of the headless upgrade task: while a request is active, read
+/// the modelled screen into the activity record (between turns only, as the
+/// foreground recorder's `checkpoint_look` does, so a question a park
+/// recorded is not overwritten by a weaker reading), then let the runner see
+/// the record. Synchronous, so the tracker's lock is never held across an
+/// await.
+fn passthrough_upgrade_look(
+    driver: &mut PassthroughUpgradeDriver,
+) -> crate::runner_upgrade::Effects {
+    if !driver.runner.is_active() {
+        return crate::runner_upgrade::Effects::default();
+    }
+    let screen = driver.followers.as_ref().map(|feed| feed.screen_text());
+    let now_ms = chrono::Utc::now().timestamp_millis() as u64;
+    let mut tracker = driver.activity.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(screen) = screen {
+        if tracker.record().turn != ah_agent_activity::Turn::Running {
+            tracker.apply(ah_agent_activity::Signal::Screen(
+                ah_agent_activity::classify_screen(
+                    &screen,
+                    driver.idle_prompt,
+                    driver.prompt_frame,
+                    false,
+                ),
+            ));
+        }
+    }
+    driver.runner.tick(&tracker, now_ms)
+}
+
+/// Drive the upgrade preparation of a headless recording until its session
+/// ends. The headless recorder keeps no screen look of its own, so while a
+/// request is waiting for its checkpoint this task reads the screen the
+/// session socket models into the activity record, once a second, as the
+/// foreground recorder's `checkpoint_look` does between turns.
+async fn run_passthrough_upgrade_driver(mut driver: PassthroughUpgradeDriver) {
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let effects = tokio::select! {
+            _ = tick.tick() => {
+                if driver.stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                passthrough_upgrade_look(&mut driver)
+            }
+            request = driver.requests.recv() => match request {
+                Some(request) => driver.runner.request(&request),
+                None => return,
+            },
+            effects = driver.runner.completed() => effects,
+        };
+        for event in effects.events {
+            if let Err(error) = forward_passthrough_session_event(
+                &driver.feed,
+                driver.events.as_ref(),
+                event,
+                EVENT_TAG_SESSION_INFO,
+            )
+            .await
+            {
+                warn!(%error, "Failed to record an upgrade event");
+            }
+        }
+        if let (Some(frame), Some(feed)) = (effects.followers, driver.followers.as_ref()) {
+            feed.broadcast(&frame);
+        }
+        for frame in effects.daemon {
+            let _ = driver.daemon_frames.send(frame);
+        }
+    }
+}
+
 pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     crate::runner_adopt::apply(&mut args)?;
     // Where the manifest and the agent file go, before anything is written
@@ -10630,6 +10790,11 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     // package hooks can observe the process that owns the long-lived session.
     let (_runtime_root_pin, pin_status) = pin_runner_runtime_root_for_manifest(&args);
     write_runner_manifest(&args, &pin_status)?;
+    // The upgrade driver (Live-Upgrades "Stop and resume", steps 1 and 2).
+    let upgrade_runner = upgrade_runner_for(&args);
+    let (upgrade_requests_tx, upgrade_requests_rx) =
+        mpsc::unbounded_channel::<ah_core::task_manager_wire::PrepareUpgradePayload>();
+    let (upgrade_frames_tx, upgrade_frames_rx) = mpsc::unbounded_channel::<TaskManagerMessage>();
 
     // Parse environment variables
     let mut env_vars: Vec<(String, String)> = args
@@ -10946,6 +11111,12 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                 session_id: session_id.clone(),
                 session_socket: PathBuf::from(session_socket),
                 pty_size: (pty_cols, pty_rows),
+                upgrade: upgrade_runner.as_ref().map(|_| {
+                    crate::passthrough_control_bridge::BridgeUpgrade {
+                        requests: upgrade_requests_tx.clone(),
+                        frames: upgrade_frames_rx,
+                    }
+                }),
             })
         }
         _ => None,
@@ -10967,6 +11138,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         link_resolver_root,
         non_interactive: recorded_session_non_interactive(args.non_interactive),
         telemetry: passthrough_telemetry.clone(),
+        input_gate: upgrade_runner.as_ref().map(UpgradeRunner::gate),
         ..Default::default()
     };
 
@@ -11534,6 +11706,30 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     let lifecycle_shutdown_task =
         spawn_passthrough_lifecycle_shutdown(recorder.shutdown_handle(), parent_lifetime_bound)?;
 
+    // The upgrade driver's task (Live-Upgrades "Stop and resume", steps 1 and
+    // 2). It ends with the session, on the same signal as the other producers
+    // holding a feed sender.
+    if let Some(runner) = upgrade_runner {
+        let (idle_prompt, prompt_frame) = args
+            .agent_software
+            .as_deref()
+            .and_then(ah_agent_activity::declaration_for_software)
+            .map_or(("", ah_agent_activity::PromptFrame::Bare), |declaration| {
+                (declaration.idle_prompt, declaration.prompt_frame)
+            });
+        tokio::spawn(run_passthrough_upgrade_driver(PassthroughUpgradeDriver {
+            runner,
+            requests: upgrade_requests_rx,
+            daemon_frames: upgrade_frames_tx,
+            activity: activity.clone(),
+            followers: recorder.follower_feed(),
+            feed: feed_tx.clone(),
+            events: event_forwarder.as_ref().map(|sink| sink.sender()),
+            stop: session_watcher_stop.clone(),
+            idle_prompt,
+            prompt_frame,
+        }));
+    }
     // Only the producers retain feed senders during finalization; the usage
     // feed's inputs close with theirs.
     drop(feed_tx);
@@ -12773,6 +12969,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // Channel for inbound inject messages coming from task manager socket
     let (tm_inject_tx, mut tm_inject_rx) = mpsc::unbounded_channel::<InjectedInput>();
     let (tm_signal_tx, mut tm_signal_rx) = mpsc::unbounded_channel::<u32>();
+    // The daemon's `PrepareUpgrade` requests (Live-Upgrades "Stop and resume").
+    let (tm_prepare_tx, mut tm_prepare_rx) =
+        mpsc::unbounded_channel::<ah_core::task_manager_wire::PrepareUpgradePayload>();
     // Channel for follower-driven resize events
     let (session_resize_tx, mut session_resize_rx) = mpsc::unbounded_channel::<(u16, u16)>();
     // M14 human path: inbound human answers for a parked native-TUI question.
@@ -12907,6 +13106,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         inject: tm_inject_tx.clone(),
                         signal: tm_signal_tx.clone(),
                         resize: session_resize_tx.clone(),
+                        prepare: tm_prepare_tx.clone(),
                     },
                 ))
             }
@@ -13865,6 +14065,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         Some(recording_terminal_state.clone()),
     );
     debug!("RecordingSession created");
+    // The upgrade driver counts every write to the agent's PTY (the input rule
+    // of Live-Upgrades "Stop and resume", step 2).
+    let mut upgrade_runner = upgrade_runner_for(&args);
+    if let Some(runner) = &upgrade_runner {
+        session.set_input_gate(runner.gate());
+    }
     if let Some(telemetry) = recorder_telemetry.as_ref() {
         session.attach_telemetry(telemetry.clone());
     }
@@ -15446,6 +15652,53 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     now_ms,
                 );
                 emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
+                if let Some(runner) = upgrade_runner.as_mut() {
+                    let effects = runner.tick(&activity, now_ms);
+                    apply_upgrade_effects(
+                        effects,
+                        &session,
+                        &mut agent_event_idx,
+                        &mut daemon_client,
+                        session_socket_broadcast.as_ref(),
+                        control_link.as_ref(),
+                    )
+                    .await;
+                }
+            }
+            // The daemon asks to prepare an agent upgrade.
+            Some(request) = tm_prepare_rx.recv() => {
+                match upgrade_runner.as_mut() {
+                    Some(runner) => {
+                        let effects = runner.request(&request);
+                        apply_upgrade_effects(
+                            effects,
+                            &session,
+                            &mut agent_event_idx,
+                            &mut daemon_client,
+                            session_socket_broadcast.as_ref(),
+                            control_link.as_ref(),
+                        )
+                        .await;
+                    }
+                    None => warn!("PrepareUpgrade for a recording with no session id; ignored"),
+                }
+            }
+            // The preparation's file work ended: fence, or abort.
+            effects = async {
+                match upgrade_runner.as_mut() {
+                    Some(runner) => runner.completed().await,
+                    None => future::pending().await,
+                }
+            } => {
+                apply_upgrade_effects(
+                    effects,
+                    &session,
+                    &mut agent_event_idx,
+                    &mut daemon_client,
+                    session_socket_broadcast.as_ref(),
+                    control_link.as_ref(),
+                )
+                .await;
             }
             _ = fusion_flush_tick.tick(), if session_watcher_active => {
                 if let Some(feed) = state_feed.as_mut() {
