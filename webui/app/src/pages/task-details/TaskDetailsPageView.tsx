@@ -78,6 +78,7 @@ function isSessionCompleted(status: string | undefined): boolean {
     status === 'failed' ||
     status === 'cancelled' ||
     status === 'stopped' ||
+    status === 'interrupted' ||
     status === 'finished' ||
     status === 'reclaimed'
   );

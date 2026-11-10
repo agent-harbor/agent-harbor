@@ -16478,7 +16478,7 @@
               "string",
               "null"
             ],
-            "description": "The session's activity state (`specs/Session-Activity-States.md`\n§ States): `idle`, `working`, `waiting_on_background`,\n`waiting_on_operator` or `ended`. Absent when nothing the session\nrecorded decides it; a consumer then falls back to `awaiting_input`,\nwhich stays the needs-input predicate (`state = waiting_on_operator`)."
+            "description": "The session's activity state (`specs/Session-Activity-States.md`\n§ States): `idle`, `working`, `waiting_on_background`,\n`waiting_on_operator`, `stopped`, `interrupted` or `ended`. A session\nwhose status is `stopped` or `interrupted` keeps an open wait as\n`waiting_on_operator`, and reads as the status only without one; it is\nnever `ended` (§ A stop or a lost execution does not end a session).\nAbsent when nothing the session\nrecorded decides it; a consumer then falls back to `awaiting_input`,\nwhich stays the needs-input predicate (`state = waiting_on_operator`)."
           },
           "state_counts": {
             "type": [
@@ -16509,7 +16509,7 @@
               "string",
               "null"
             ],
-            "description": "What decided `state`: `claude-task-ledger`, `turn-end-hook`,\n`native-question`, `session-status` (the session's terminal status) or\n`legacy-park` (a recorder that predates the state, read from its park)."
+            "description": "What decided `state`: `claude-task-ledger`, `turn-end-hook`,\n`native-question`, `session-status` (the session's status: `stopped`,\n`interrupted` or `ended`) or\n`legacy-park` (a recorder that predates the state, read from its park)."
           },
           "state_unobservable": {
             "type": [
@@ -21866,7 +21866,8 @@
           "failed",
           "cancelled",
           "finished",
-          "reclaimed"
+          "reclaimed",
+          "interrupted"
         ]
       },
       "SessionStatusEvent": {

@@ -1429,7 +1429,9 @@ async fn session_list_reconciles_persisted_running_sessions_on_daemon_startup() 
         "stale persisted session must not appear in REST running list: {running_rest}"
     );
 
-    let stopped_rest = rest_session_list(&rest, "stopped").await?;
+    // A row a previous daemon left running lost its execution: it is
+    // `interrupted`, not `stopped` (NI-OD5).
+    let stopped_rest = rest_session_list(&rest, "interrupted").await?;
     let stopped_item = stopped_rest["items"]
         .as_array()
         .into_iter()
@@ -1437,7 +1439,7 @@ async fn session_list_reconciles_persisted_running_sessions_on_daemon_startup() 
         .find(|item| item["id"] == stale_session_id)
         .with_context(|| {
             format!(
-                "stale persisted session should be marked stopped by startup reconciliation: {stopped_rest}"
+                "stale persisted session should be marked interrupted by startup reconciliation: {stopped_rest}"
             )
         })?;
     assert!(

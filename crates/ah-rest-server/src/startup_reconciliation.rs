@@ -12,12 +12,12 @@
 //! (`handlers::sessions::reconcile_session_with_event_summary`). A server that
 //! stops inside that window leaves the row `running`.
 //!
-//! The daemon's start-up then marks every `running` row `stopped`
-//! ([`ah_local_db::SessionStore::mark_running_sessions_stopped`]), which is
+//! The daemon's start-up then marks every `running` row `interrupted`
+//! ([`ah_local_db::SessionStore::mark_running_sessions_interrupted`]), which is
 //! Dormant: resumable, and keeping the session's LLM credential
 //! ([`crate::session_credentials`]). For a session whose event log says it
 //! ended, that turns a finished session into a resumable one, changes the
-//! status the API reported from `completed` to `stopped`, and keeps a
+//! status the API reported from `completed` to `interrupted`, and keeps a
 //! credential nothing will ever use again.
 //!
 //! [`settle_running_sessions_whose_events_ended`] runs before that marking:
@@ -71,7 +71,7 @@ fn ended_by_events(
                     session_id,
                     seq = row.seq,
                     %error,
-                    "start-up reconciliation could not read a status event; leaving the session to be marked stopped"
+                    "start-up reconciliation could not read a status event; leaving the session to be marked interrupted"
                 );
                 return None;
             }
@@ -88,7 +88,7 @@ fn ended_by_events(
 /// Give each of `tenant`'s `running` rows whose durable event log says the
 /// session ended (its latest status event `completed`, `failed` or
 /// `cancelled`) that status, ended at that event's time. Run once at
-/// start-up, before the remaining `running` rows are marked `stopped`.
+/// start-up, before the remaining `running` rows are marked `interrupted`.
 /// Returns how many rows were settled.
 pub async fn settle_running_sessions_whose_events_ended(
     pool: &AnyPool,
@@ -141,7 +141,7 @@ mod tests {
     /// and its row: the row is `running`, the log ends `completed`. Start-up
     /// settles it `completed` at the event's time, and the marking that
     /// follows leaves it; a session interrupted while it ran (log ends
-    /// `running`) is still marked `stopped` (Dormant). Against a real SQLite
+    /// `running`) is still marked `interrupted` (Dormant). Against a real SQLite
     /// database (in memory) through the production stores.
     #[tokio::test]
     async fn a_running_row_whose_log_says_it_ended_is_settled_before_the_start_up_stop() {
@@ -164,7 +164,10 @@ mod tests {
 
         let settled = settle_running_sessions_whose_events_ended(db.pool(), &tenant).await.unwrap();
         assert_eq!(settled, 2, "the two sessions whose logs ended are settled");
-        sessions.mark_running_sessions_stopped("2026-10-30T12:00:00Z").await.unwrap();
+        sessions
+            .mark_running_sessions_interrupted("2026-10-30T12:00:00Z")
+            .await
+            .unwrap();
 
         let ended = sessions.get("ended-session").await.unwrap().unwrap();
         assert_eq!(ended.status, "completed");
@@ -181,7 +184,7 @@ mod tests {
         );
         assert_eq!(
             sessions.get("interrupted-session").await.unwrap().unwrap().status,
-            "stopped",
+            "interrupted",
             "a session interrupted while it ran is still Dormant"
         );
     }
@@ -201,7 +204,7 @@ mod tests {
     /// A session that ended and then ran again (completed, then a later
     /// running: it was resumed) is not ended by its earlier terminal event.
     /// Its row stays `running` through the reconciliation, and the start-up
-    /// stop makes it `stopped` (Dormant), as for any session interrupted
+    /// stop makes it `interrupted` (Dormant), as for any session interrupted
     /// while it ran.
     #[tokio::test]
     async fn a_terminal_event_followed_by_a_later_running_one_does_not_end_the_session() {
@@ -230,10 +233,13 @@ mod tests {
             "running",
             "the row stays running through the reconciliation"
         );
-        sessions.mark_running_sessions_stopped("2026-10-30T12:00:00Z").await.unwrap();
+        sessions
+            .mark_running_sessions_interrupted("2026-10-30T12:00:00Z")
+            .await
+            .unwrap();
         assert_eq!(
             sessions.get("resumed-session").await.unwrap().unwrap().status,
-            "stopped",
+            "interrupted",
             "the start-up stop then makes it Dormant"
         );
     }

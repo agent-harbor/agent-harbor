@@ -1447,13 +1447,43 @@ pub async fn settle_stopped_launch_session(
     sessions: Option<&crate::run_sessions::RunSessions>,
     session_id: &str,
 ) {
+    settle_dormant_launch_session(
+        sessions,
+        session_id,
+        crate::run_sessions::DormantEnd::Stopped,
+    )
+    .await;
+}
+
+/// Settle the session row a foreground launch registered as `interrupted`:
+/// the launch lost its terminal (`SIGHUP`), which nobody decided
+/// (`specs/Session-Activity-States.md` § A stop or a lost execution does not
+/// end a session). An operator's `stopped` / `cancelled` is kept, as by
+/// [`settle_stopped_launch_session`].
+pub async fn settle_interrupted_launch_session(
+    sessions: Option<&crate::run_sessions::RunSessions>,
+    session_id: &str,
+) {
+    settle_dormant_launch_session(
+        sessions,
+        session_id,
+        crate::run_sessions::DormantEnd::Interrupted,
+    )
+    .await;
+}
+
+async fn settle_dormant_launch_session(
+    sessions: Option<&crate::run_sessions::RunSessions>,
+    session_id: &str,
+    end: crate::run_sessions::DormantEnd,
+) {
     let Some(sessions) = sessions else {
         return;
     };
     if operator_stopped(Some(sessions)).await {
         sessions.reconcile_parent_task(session_id).await;
     } else {
-        sessions.stop_run().await;
+        sessions.end_run_dormant(end).await;
     }
 }
 
@@ -1481,6 +1511,12 @@ async fn settle_session_row(
 /// `ah session stop` signals the launch's process tree, which then ends with an
 /// error of its own; settling on that error would rewrite the operator's
 /// `stopped` as `failed`.
+///
+/// `interrupted` is deliberately not one: nobody decided it. A daemon writes
+/// it for a row it found `running` with no recorder (its startup
+/// reconciliation, NI-OD5) while this launch may still have been running its
+/// agent, so the outcome this launch saw is the better word for the row and
+/// replaces it.
 async fn operator_stopped(sessions: Option<&crate::run_sessions::RunSessions>) -> bool {
     match sessions {
         Some(sessions) => matches!(
@@ -3545,6 +3581,53 @@ mod tests {
 
             settle_stopped_launch_session(Some(&sessions), session_id).await;
 
+            let (status, ended_at, _) = status_and_end(&database, session_id).await;
+            assert_eq!(
+                (status.as_str(), ended_at.as_deref()),
+                (operators, Some(ended)),
+                "the operator's {operators} is kept as written"
+            );
+        }
+    }
+
+    /// NI-OD5: a launch that lost its terminal settles its row `interrupted`,
+    /// not `stopped` (nobody decided it), and keeps an operator's `stopped` or
+    /// `cancelled` as a stop signal's settlement does. An `interrupted` row is
+    /// not an operator's word: a daemon that found the row `running` without
+    /// a recorder wrote it, so the launch's own outcome replaces it.
+    ///
+    /// @tag session-lifecycle
+    /// @tag unit
+    /// @spec specs/Session-Activity-States.md#a-stop-or-a-lost-execution-does-not-end-a-session
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_ni_od5_a_lost_terminal_interrupts_the_row_and_an_interrupted_row_is_no_operators_stop()
+     {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let session_id = "6f1e5b0e-0000-4000-8000-0000000000b4";
+        let (sessions, database) = launch_row(&directory, session_id).await;
+        let store =
+            ah_local_db::SessionStore::new(database.pool(), &ah_local_db::TenantContext::default());
+
+        settle_interrupted_launch_session(Some(&sessions), session_id).await;
+        let (status, ended_at, _) = status_and_end(&database, session_id).await;
+        assert_eq!(status, "interrupted");
+        assert!(
+            ended_at.is_some(),
+            "an interrupted row records when it ended"
+        );
+
+        // The daemon's word, not an operator's: the launch's outcome wins.
+        settle_launch_session(Some(&sessions), session_id, TerminalOutcome::Succeeded).await;
+        assert_eq!(status_and_end(&database, session_id).await.0, "completed");
+
+        for operators in ["stopped", "cancelled"] {
+            let ended = "2026-10-18T00:00:00+00:00";
+            store
+                .update_status(session_id, operators, Some(ended))
+                .await
+                .expect("the operator's write");
+            settle_interrupted_launch_session(Some(&sessions), session_id).await;
             let (status, ended_at, _) = status_and_end(&database, session_id).await;
             assert_eq!(
                 (status.as_str(), ended_at.as_deref()),

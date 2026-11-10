@@ -1420,7 +1420,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // so it runs on every start; it never fails the daemon.
         crate::daemon::account_limits_import::spawn_legacy_import(daemon_db_path.clone());
 
-        startup.step("marking stale persisted sessions stopped");
+        startup.step("marking stale persisted sessions interrupted");
         if let Some(live_runners) = startup_reconciliation.as_ref() {
             let db_url = format!("sqlite:{database_path}");
             let db = ah_local_db::Database::open(&db_url, &daemon_database_pool())
@@ -1462,7 +1462,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                         .clone()
                         .unwrap_or_else(ah_server::recorder::default_recordings_dir)
                 });
-                let stopped_sessions = mark_stale_persisted_running_sessions_stopped(
+                let stopped_sessions = mark_stale_persisted_running_sessions_interrupted(
                     db.pool(),
                     &tenant,
                     aggregated_recordings.as_deref(),
@@ -3996,21 +3996,23 @@ fn autostart_self_heal_targets_this_daemon(
 }
 
 /// Mark the persisted `running` sessions a previous daemon left behind
-/// stopped, before REST is served, except those whose recording under
+/// `interrupted` (a lost execution nobody decided:
+/// `specs/Session-Activity-States.md` § A stop or a lost execution does not
+/// end a session), before REST is served, except those whose recording under
 /// `recordings_dir` still awaits its recorder and those in
 /// `live_runner_sessions`, whose runner lives
-/// (`ah_server::session_adoption::stop_persisted_running_sessions`), logging
-/// each one it stops
+/// (`ah_server::session_adoption::interrupt_persisted_running_sessions`),
+/// logging each one it marks
 /// (`specs/Auto-Daemonization.md` § AHR streaming upstream, "Logged events").
-/// Returns how many it stopped.
-async fn mark_stale_persisted_running_sessions_stopped(
+/// Returns how many it marked.
+async fn mark_stale_persisted_running_sessions_interrupted(
     pool: &ah_local_db::AnyPool,
     tenant: &ah_local_db::TenantContext,
     recordings_dir: Option<&Path>,
     live_runner_sessions: &HashSet<String>,
     ended_at: &str,
 ) -> Result<u64> {
-    let stopped = ah_server::session_adoption::stop_persisted_running_sessions(
+    let stopped = ah_server::session_adoption::interrupt_persisted_running_sessions(
         pool,
         tenant,
         recordings_dir,
@@ -4018,14 +4020,14 @@ async fn mark_stale_persisted_running_sessions_stopped(
         ended_at,
     )
     .await
-    .context("marking stale persisted running sessions stopped")?;
+    .context("marking stale persisted running sessions interrupted")?;
     for session_id in &stopped {
         info!(
             event = "daemon_startup_session_marked_stale",
             session_id = %session_id,
             pass = "persisted_rows",
             reason = "persisted running when this daemon started",
-            "marked a stale persisted session stopped"
+            "marked a stale persisted session interrupted"
         );
     }
     Ok(stopped.len() as u64)

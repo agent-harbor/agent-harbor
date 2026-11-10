@@ -211,9 +211,27 @@ pub enum PtyEvent {
     /// Terminal was resized
     Resize { cols: u16, rows: u16 },
     /// Child process exited
-    Exit { code: Option<u32> },
+    Exit {
+        code: Option<u32>,
+        /// Whether the child died by a signal rather than exiting, when the
+        /// platform says so (`false` when it cannot tell). A signal death
+        /// reports `code` 1 (portable-pty's `ExitStatus`), so the code alone
+        /// does not tell it from an exit with status 1.
+        signaled: bool,
+    },
     /// Error occurred
     Error(String),
+}
+
+/// Whether portable-pty reports `status` as a death by a signal. Its
+/// `ExitStatus` keeps the signal private (code 1, the signal's name in a
+/// private field) and shows it only through `Display`, as
+/// `Terminated by <signal description>`
+/// (<https://docs.rs/portable-pty/0.8.1/src/portable_pty/lib.rs.html>), so the
+/// prefix is the one place it can be read; the description itself is
+/// `strsignal`'s and locale-dependent, so it is not.
+pub fn exit_was_signal(status: &portable_pty::ExitStatus) -> bool {
+    !status.success() && status.to_string().starts_with("Terminated by ")
 }
 
 /// Once the direct child exits, keep polling the PTY briefly for bytes that
@@ -737,6 +755,7 @@ impl PtyRecorder {
                 let readable_fd = self.master.lock().ok().and_then(|master| master.as_raw_fd());
                 let mut buf = vec![0u8; self.config.read_buffer_size];
                 let mut observed_exit_code = None;
+                let mut observed_signal = false;
                 let mut exit_drain_deadline = None;
 
                 #[cfg(unix)]
@@ -752,6 +771,7 @@ impl PtyRecorder {
                 match self.try_wait_after_process_refresh() {
                     Ok(Some(status)) => {
                         observed_exit_code = Some(status.exit_code());
+                        observed_signal = exit_was_signal(&status);
                         exit_drain_deadline = Some(Instant::now() + PTY_EXIT_DRAIN_QUIET_PERIOD);
                         debug!(
                             "Child already exited at thread start with status: {:?}",
@@ -784,6 +804,7 @@ impl PtyRecorder {
                             match self.try_wait_after_process_refresh() {
                                 Ok(Some(status)) => {
                                     observed_exit_code = Some(status.exit_code());
+                                    observed_signal = exit_was_signal(&status);
                                     debug!("Child exited with status: {:?}", status);
                                 }
                                 Ok(None) => {
@@ -833,6 +854,7 @@ impl PtyRecorder {
                             match self.try_wait_after_process_refresh() {
                                 Ok(Some(status)) => {
                                     observed_exit_code = Some(status.exit_code());
+                                    observed_signal = exit_was_signal(&status);
                                     exit_drain_deadline =
                                         Some(Instant::now() + PTY_EXIT_DRAIN_QUIET_PERIOD);
                                     debug!(
@@ -881,14 +903,18 @@ impl PtyRecorder {
                 // `try_wait()` may consume the status on some portable-pty
                 // backends. Preserve the first observed status instead of
                 // waiting a second time and losing the real exit code.
-                let exit_code = match observed_exit_code {
-                    Some(code) => code,
-                    None => self.wait_after_process_refresh()?.exit_code(),
+                let (exit_code, signaled) = match observed_exit_code {
+                    Some(code) => (code, observed_signal),
+                    None => {
+                        let status = self.wait_after_process_refresh()?;
+                        (status.exit_code(), exit_was_signal(&status))
+                    }
                 };
 
-                debug!(exit_code = ?exit_code, "Child process exited");
+                debug!(exit_code = ?exit_code, signaled, "Child process exited");
                 let send_result = self.tx.send(PtyEvent::Exit {
                     code: Some(exit_code),
+                    signaled,
                 });
                 debug!("Sent exit event, result: {:?}", send_result);
 
@@ -1013,6 +1039,7 @@ impl PtyRecorder {
                     );
                     let _ = watchdog_tx.send(PtyEvent::Exit {
                         code: Some(exit_code),
+                        signaled: false,
                     });
                 });
             }
@@ -1800,6 +1827,26 @@ pub(crate) fn join_capture_readers(
 
 #[cfg(test)]
 mod tests {
+    /// NI-OD5: a recorder tells an agent killed by a signal from one that
+    /// exited with status 1, which portable-pty reports alike as code 1.
+    /// Read from a real child killed by `SIGKILL` and from one that exits 1,
+    /// through portable-pty's own `From<std::process::ExitStatus>`.
+    #[cfg(unix)]
+    #[test]
+    fn test_ni_od5_a_signal_death_is_told_from_an_exit_with_status_one() {
+        let status_of = |script: &str| {
+            let status =
+                std::process::Command::new("sh").args(["-c", script]).status().expect("run sh");
+            portable_pty::ExitStatus::from(status)
+        };
+        let killed = status_of("kill -KILL $$");
+        assert_eq!(killed.exit_code(), 1, "the code alone cannot tell");
+        assert!(super::exit_was_signal(&killed), "{killed}");
+        let exited = status_of("exit 1");
+        assert!(!super::exit_was_signal(&exited), "{exited}");
+        assert!(!super::exit_was_signal(&status_of("exit 0")));
+    }
+
     use super::*;
     use crate::TerminalState;
 
@@ -1950,7 +1997,7 @@ mod tests {
             while let Some(event) = rx.blocking_recv() {
                 match event {
                     PtyEvent::Data(data) => output.extend_from_slice(&data),
-                    PtyEvent::Exit { code } => {
+                    PtyEvent::Exit { code, .. } => {
                         exit_code = code;
                         break;
                     }

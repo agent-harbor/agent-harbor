@@ -35,7 +35,8 @@ use tracing::{info, warn};
 /// them: a finished session still holds its resources until it is reclaimed
 /// (`ah_rest_api_contract::SessionStatus`). Any other status is one a daemon
 /// may still be serving, and keeps it running.
-const ENDED_SESSION_STATUSES: &str = "'stopped', 'completed', 'failed', 'cancelled', 'reclaimed'";
+const ENDED_SESSION_STATUSES: &str =
+    "'stopped', 'interrupted', 'completed', 'failed', 'cancelled', 'reclaimed'";
 
 /// What the activation found, or did, for one isolated daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]

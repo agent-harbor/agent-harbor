@@ -1972,6 +1972,7 @@ pub async fn submit_result(
             | SessionStatus::Failed
             | SessionStatus::Cancelled
             | SessionStatus::Stopped
+            | SessionStatus::Interrupted
     ) {
         return Err(ServerError::Conflict(format!(
             "session {session_id} has already ended ({}); a result is submitted by a \

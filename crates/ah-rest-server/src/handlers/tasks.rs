@@ -3646,7 +3646,7 @@ fn reconcile_task_status_with_session_statuses(
         if session_statuses.iter().any(|session_status| {
             matches!(
                 session_status,
-                SessionStatus::Failed | SessionStatus::Stopped
+                SessionStatus::Failed | SessionStatus::Stopped | SessionStatus::Interrupted
             )
         }) {
             ah_rest_api_contract::TaskStatus::Failed
@@ -4113,6 +4113,7 @@ fn is_terminal_session_status(status: &SessionStatus) -> bool {
             | SessionStatus::Failed
             | SessionStatus::Cancelled
             | SessionStatus::Stopped
+            | SessionStatus::Interrupted
     )
 }
 

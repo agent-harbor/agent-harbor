@@ -13,7 +13,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use super::mark_stale_persisted_running_sessions_stopped;
+use super::mark_stale_persisted_running_sessions_interrupted;
 
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<u8>>>);
@@ -94,7 +94,7 @@ async fn the_startup_pass_logs_each_persisted_session_it_stops() {
         .await
         .expect("end one session");
 
-    let stopped = mark_stale_persisted_running_sessions_stopped(
+    let stopped = mark_stale_persisted_running_sessions_interrupted(
         db.pool(),
         &tenant,
         None,

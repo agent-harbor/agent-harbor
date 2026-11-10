@@ -491,7 +491,8 @@ impl RecordingAggregator {
             // never "stale" here, and a status event written into it would
             // take the sequence number of the origin's next record.
             let uploaded = this.direct_session_ids().await;
-            let (marked, left_running) = this.mark_stale_recordings_stopped_except(&uploaded).await;
+            let (marked, left_running) =
+                this.mark_stale_recordings_interrupted_except(&uploaded).await;
             if marked > 0 {
                 tracing::info!(
                     marked,
@@ -507,7 +508,7 @@ impl RecordingAggregator {
     }
 
     #[doc(hidden)]
-    pub async fn mark_stale_recordings_stopped_for_tests(&self) -> usize {
+    pub async fn mark_stale_recordings_interrupted_for_tests(&self) -> usize {
         self.reconcile_stale_recordings_on_startup().await
     }
 
@@ -516,7 +517,7 @@ impl RecordingAggregator {
     /// [`Self::spawn_startup_stale_recording_reconciliation`] so live recorders
     /// have a reconnect grace period.
     pub async fn reconcile_stale_recordings_on_startup(&self) -> usize {
-        self.mark_stale_recordings_stopped_except(&HashSet::new()).await.0
+        self.mark_stale_recordings_interrupted_except(&HashSet::new()).await.0
     }
 
     /// [`Self::handle_connection_from`] for a connection whose peer the kernel
@@ -694,7 +695,7 @@ impl RecordingAggregator {
                 Ok(msg) => self.dispatch(&session_id, msg, FrameSource::EventProducer).await,
                 Err(err) if is_eof(&err) => {
                     debug!(session_id = %session_id, "recorder closed task_manager_sock connection");
-                    break SessionStatus::Stopped;
+                    break DISCONNECTED_RECORDER_STATUS;
                 }
                 Err(err) => {
                     warn!(
@@ -898,7 +899,7 @@ impl RecordingAggregator {
         self.schedule_disconnected_recorder_marker(
             &session_id,
             connection_generation,
-            SessionStatus::Stopped,
+            DISCONNECTED_RECORDER_STATUS,
         );
         Ok(())
     }
@@ -1046,11 +1047,11 @@ impl RecordingAggregator {
             .unwrap_or_default()
     }
 
-    /// Stop the startup candidates outside `skip` that no recorder is back
-    /// for and whose recorder and runner are gone. Answers how many it
-    /// stopped and the sessions it left running for a live recorder or
-    /// runner, which it watches until that process exits.
-    async fn mark_stale_recordings_stopped_except(
+    /// Mark `interrupted` the startup candidates outside `skip` that no
+    /// recorder is back for and whose recorder and runner are gone. Answers
+    /// how many it marked and the sessions it left running for a live
+    /// recorder or runner, which it watches until that process exits.
+    async fn mark_stale_recordings_interrupted_except(
         &self,
         skip: &HashSet<String>,
     ) -> (usize, Vec<String>) {
@@ -1086,7 +1087,7 @@ impl RecordingAggregator {
                 runner_alive.push(session_id.clone());
                 continue;
             }
-            if self.mark_stale_recording_stopped(session_id).await {
+            if self.mark_stale_recording_interrupted(session_id).await {
                 marked += 1;
             }
         }
@@ -1131,16 +1132,19 @@ impl RecordingAggregator {
                         waiting.push(session_id);
                         continue;
                     }
-                    this.mark_stale_recording_stopped(&session_id).await;
+                    this.mark_stale_recording_interrupted(&session_id).await;
                 }
                 sessions = waiting;
             }
         });
     }
 
-    /// Stop one session a previous daemon left non-terminal, unless a
-    /// recorder connection for it is back. Returns whether it was stopped.
-    async fn mark_stale_recording_stopped(&self, session_id: &str) -> bool {
+    /// Mark `interrupted` one session a previous daemon left non-terminal,
+    /// unless a recorder connection for it is back: its execution was lost and
+    /// nobody decided it stops (`specs/Session-Activity-States.md` § A stop or
+    /// a lost execution does not end a session). Returns whether it was
+    /// marked.
+    async fn mark_stale_recording_interrupted(&self, session_id: &str) -> bool {
         let events_path = events_ahr_path(&self.inner.recordings_dir, session_id);
         if !is_regular_recording_candidate(&self.inner.recordings_dir, session_id) {
             return false;
@@ -1162,19 +1166,19 @@ impl RecordingAggregator {
         }
 
         let ts = chrono::Utc::now().timestamp_millis() as u64;
-        // Marked as the start's own stop, so the session's recorder can
-        // still revive it. A session whose agent's exit is recorded has
-        // ended: its stop is unmarked and nothing revives it.
+        // Marked as the start's own interruption, so the session's recorder
+        // can still revive it. A session whose agent's exit is recorded has
+        // ended: its interruption is unmarked and nothing revives it.
         if !lifecycle.exited {
             self.write_event(session_id, &startup_reconciliation_mark(ts));
         }
         self.write_event(
             session_id,
-            &SessionEvent::status(SessionStatus::Stopped, ts),
+            &SessionEvent::status(SessionStatus::Interrupted, ts),
         );
         // A terminal marker for a session nobody records any more.
         self.inner.registry.finalize_session(session_id);
-        self.update_session_row(session_id, SessionRowChange::Stopped { at_ms: ts })
+        self.update_session_row(session_id, SessionRowChange::Interrupted { at_ms: ts })
             .await;
         // Its recorder is gone: it is no longer awaited.
         self.reconnect_window.close(session_id);
@@ -1184,7 +1188,7 @@ impl RecordingAggregator {
             session_id = %session_id,
             pass = "recordings",
             reason = "no active connection after the startup grace",
-            "marked a stale recording session stopped"
+            "marked a stale recording session interrupted"
         );
         true
     }
@@ -1201,9 +1205,12 @@ impl RecordingAggregator {
     /// marker can tell when its recorder leaves again.
     async fn adopt_reconnected_session(&self, session_id: &str) {
         let known = self.known_session_status(session_id);
-        // A status this daemon saw that is not `stopped` is current; only an
-        // unknown or stopped session can need adopting.
-        if known.as_ref().is_some_and(|status| *status != SessionStatus::Stopped) {
+        // A status this daemon saw that is not `interrupted` (or, written by
+        // a daemon before NI-OD5, `stopped`) is current; only an unknown or
+        // such a session can need adopting.
+        if known.as_ref().is_some_and(|status| {
+            !matches!(status, SessionStatus::Interrupted | SessionStatus::Stopped)
+        }) {
             return;
         }
         if !is_regular_recording_candidate(&self.inner.recordings_dir, session_id) {
@@ -1256,13 +1263,13 @@ impl RecordingAggregator {
         };
         let store = ah_local_db::SessionStore::new(&index.pool, &tenant);
         let result = match change {
-            SessionRowChange::Stopped { at_ms } => {
+            SessionRowChange::Interrupted { at_ms } => {
                 let ended_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(at_ms as i64)
                     .unwrap_or_else(chrono::Utc::now)
                     .to_rfc3339();
-                store.publish_terminal_status(session_id, "stopped", &ended_at).await
+                store.publish_terminal_status(session_id, "interrupted", &ended_at).await
             }
-            SessionRowChange::Revived => store.revive_stopped_session(session_id).await,
+            SessionRowChange::Revived => store.revive_interrupted_session(session_id).await,
         };
         if let Err(error) = result {
             warn!(%session_id, ?change, %error, "could not update the session's row");
@@ -1862,8 +1869,8 @@ fn log_local_session_registered(session_id: &str, kind: &'static str, reconnect:
 /// row.
 #[derive(Debug, Clone, Copy)]
 enum SessionRowChange {
-    /// The startup reconciliation stopped the session at `at_ms`.
-    Stopped { at_ms: u64 },
+    /// The startup reconciliation interrupted the session at `at_ms`.
+    Interrupted { at_ms: u64 },
     /// Its recorder returned: running again, with no end.
     Revived,
 }
@@ -1955,6 +1962,14 @@ fn is_regular_recording_candidate(recordings_dir: &std::path::Path, session_id: 
 fn is_terminal_status(status: &SessionStatus) -> bool {
     status.is_terminal()
 }
+
+/// The status the disconnected-recorder marker writes for a session whose
+/// recorder left (its event producer or its control link) without a final
+/// status and did not come back within the grace: its execution was lost and
+/// nobody decided it stops, so it is `interrupted`, not `stopped`
+/// (`specs/Session-Activity-States.md` § A stop or a lost execution does not
+/// end a session, NI-OD5).
+const DISCONNECTED_RECORDER_STATUS: SessionStatus = SessionStatus::Interrupted;
 
 /// The exit status a recorder reports when its child ended without one: the
 /// PTY closed before an exit was observed (`ah-tui` `record.rs`).
@@ -4143,7 +4158,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn closed_running_recorder_is_marked_stopped_after_grace() {
+    async fn closed_running_recorder_is_marked_interrupted_after_grace() {
         let tmp = tempfile::tempdir().unwrap();
         let agg = RecordingAggregator::with_disconnect_grace_for_tests(
             tmp.path().to_path_buf(),
@@ -4188,7 +4203,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             statuses,
-            vec![SessionStatus::Running, SessionStatus::Stopped],
+            vec![SessionStatus::Running, SessionStatus::Interrupted],
             "closing a recorder with no terminal status must not leave a forever-running legacy session"
         );
     }
@@ -4276,7 +4291,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_reconciliation_marks_previous_daemon_running_sessions_stopped() {
+    async fn startup_reconciliation_marks_previous_daemon_running_sessions_interrupted() {
         let tmp = tempfile::tempdir().unwrap();
         let session_id = "sess-daemon-restart";
         let before_restart = RecordingAggregator::new(tmp.path().to_path_buf());
@@ -4289,7 +4304,7 @@ mod tests {
             Duration::ZERO,
         );
         assert_eq!(
-            restarted.mark_stale_recordings_stopped_for_tests().await,
+            restarted.mark_stale_recordings_interrupted_for_tests().await,
             1,
             "daemon startup should reconcile non-terminal sessions left by the previous daemon"
         );
@@ -4305,8 +4320,8 @@ mod tests {
             .collect();
         assert_eq!(
             statuses,
-            vec![SessionStatus::Running, SessionStatus::Stopped],
-            "startup reconciliation should append a stopped marker without removing history"
+            vec![SessionStatus::Running, SessionStatus::Interrupted],
+            "startup reconciliation should append an interrupted marker without removing history"
         );
     }
 
@@ -4380,7 +4395,7 @@ mod tests {
 
         let restarted =
             RecordingAggregator::with_disconnect_grace_for_tests(recordings, Duration::ZERO);
-        let marked = restarted.mark_stale_recordings_stopped_for_tests().await;
+        let marked = restarted.mark_stale_recordings_interrupted_for_tests().await;
         log.write(format!("marked={marked}"));
         assert_eq!(
             marked, 0,
@@ -4419,7 +4434,7 @@ mod tests {
         );
         let started = std::time::Instant::now();
         let marked = tokio::time::timeout(Duration::from_secs(3), async {
-            restarted.mark_stale_recordings_stopped_for_tests().await
+            restarted.mark_stale_recordings_interrupted_for_tests().await
         })
         .await
         .expect("startup reconciliation should not replay noisy non-session payloads");
@@ -4441,8 +4456,8 @@ mod tests {
             .collect();
         assert_eq!(
             statuses,
-            vec![SessionStatus::Running, SessionStatus::Stopped],
-            "startup reconciliation should append exactly one stopped marker"
+            vec![SessionStatus::Running, SessionStatus::Interrupted],
+            "startup reconciliation should append exactly one interrupted marker"
         );
     }
 
@@ -4590,7 +4605,7 @@ mod tests {
         };
         assert_eq!(
             statuses_of(abandoned),
-            vec![SessionStatus::Running, SessionStatus::Stopped]
+            vec![SessionStatus::Running, SessionStatus::Interrupted]
         );
         assert_eq!(
             statuses_of(reconnecting),
@@ -4794,9 +4809,9 @@ mod tests {
             vec![
                 SessionStatus::Running,
                 SessionStatus::Running,
-                SessionStatus::Stopped
+                SessionStatus::Interrupted
             ],
-            "overlapping connections for one session must be marked stopped after the latest live connection closes"
+            "overlapping connections for one session must be marked interrupted after the latest live connection closes"
         );
     }
 

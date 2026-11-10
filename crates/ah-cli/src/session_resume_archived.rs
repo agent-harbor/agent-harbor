@@ -1345,7 +1345,7 @@ fn has_continuation_outcome(session: &serde_json::Value) -> bool {
 fn is_terminal_status(status: &str) -> bool {
     matches!(
         status,
-        "completed" | "failed" | "cancelled" | "stopped" | "merged"
+        "completed" | "failed" | "cancelled" | "stopped" | "interrupted" | "merged"
     )
 }
 

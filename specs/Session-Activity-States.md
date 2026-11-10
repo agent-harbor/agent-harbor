@@ -155,6 +155,15 @@ apart that it used to write as one `stopped`:
 | `stopped`     | someone decided the session stops: `ah session stop` and `POST /api/v1/sessions/{id}/stop`, a task's stop applied to its sessions, a stop that withdraws a launch before its agent starts, a launch process that receives a stop signal (`SIGTERM`, `SIGINT`, `SIGQUIT`), and the recorder when the agent exits because the recorder itself stopped it on request                                                                         | the store's stop (`TaskExecutor::stop_task`, `stop_session`, the task lifecycle fan-out, the launch fence), the launch's settlement (`RunSessions::stop_run`), the recorder                                             |
 | `interrupted` | the execution was lost and nobody decided it: a daemon that starts and finds rows a previous daemon, a crashed process or a rebooted host left `running`; a recorder that disconnected without a final status; a recorder no one restarted within the adoption grace period; an agent process killed by a signal the recorder did not send (the OOM killer's `SIGKILL`, a `SIGSEGV`); a launch process that loses its terminal (`SIGHUP`) | the daemon's startup reconciliation (`mark_running_sessions_interrupted`, `mark_stale_recording_interrupted`), the daemon's recorder-disconnect marker, the recorder (its exit-status mapping), the launch's settlement |
 
+The recorder tells the two apart by who ended its agent. The agent exits
+because the recorder stopped it on request when the task manager asked it to
+(`ah session stop`) or the recorder itself received `SIGTERM` (a headless
+recorder: also `SIGINT`): `stopped`. It is `interrupted` when the recorder
+ended it because the recorder lost its terminal (`SIGHUP`) or the process
+that launched it, and when the agent died by a signal the recorder did not
+send. An agent that exits on its own remains `completed` or `failed` by its
+exit code.
+
 Both are **dormant** statuses: the execution has ended and the session has
 not. Neither is an outcome. Both stay resumable as `stopped` always was
 (`SessionStatus::liveness` is `Dormant`, `DORMANT_SESSION_STATUSES`), and an

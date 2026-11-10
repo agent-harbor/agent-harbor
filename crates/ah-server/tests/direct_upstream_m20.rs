@@ -1998,7 +1998,7 @@ async fn restarted_daemon_stopped(
     )
     .with_direct_upstream(Some(upstream.clone()));
     assert_eq!(
-        aggregator.mark_stale_recordings_stopped_for_tests().await,
+        aggregator.mark_stale_recordings_interrupted_for_tests().await,
         1
     );
     (upstream, pool, aggregator)
@@ -2020,9 +2020,9 @@ async fn a_session_stopped_at_startup_is_not_finalized_before_its_recorder_can_r
 
     assert!(
         wait_until(Duration::from_secs(20), || ledger.last_status().as_deref()
-            == Some("stopped"))
+            == Some("interrupted"))
         .await,
-        "the hub is told of the stop: {:?}",
+        "the hub is told of the interruption: {:?}",
         ledger.statuses.lock().unwrap()
     );
     tokio::time::sleep(Duration::from_millis(800)).await;
@@ -2115,7 +2115,7 @@ async fn a_session_whose_recorder_never_returns_is_finalized_after_the_adoption_
         read_outbox(tmp.path(), "s-gone", "hub").is_some_and(|outbox| outbox.finalized),
         "nothing more is owed"
     );
-    assert_eq!(ledger.last_status().as_deref(), Some("stopped"));
+    assert_eq!(ledger.last_status().as_deref(), Some("interrupted"));
     upstream.shutdown();
     pool.shutdown();
 }

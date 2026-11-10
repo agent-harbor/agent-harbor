@@ -1264,6 +1264,7 @@ impl ScenarioSessionStore {
                     "resuming" => SessionStatus::Resuming,
                     "stopping" => SessionStatus::Stopping,
                     "stopped" => SessionStatus::Stopped,
+                    "interrupted" => SessionStatus::Interrupted,
                     "completed" => SessionStatus::Completed,
                     "failed" => SessionStatus::Failed,
                     _ => SessionStatus::Running,

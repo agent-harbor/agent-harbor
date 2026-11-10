@@ -220,7 +220,9 @@ impl TerminalOutcome {
         match status.trim().to_ascii_lowercase().as_str() {
             "completed" | "succeeded" => Some(Self::Succeeded),
             "failed" => Some(Self::Failed),
-            "cancelled" | "stopped" => Some(Self::Cancelled),
+            // A lost execution keeps the outcome a stop had while it was
+            // written `stopped`; NI-OD5 gives it no meaning of its own here.
+            "cancelled" | "stopped" | "interrupted" => Some(Self::Cancelled),
             _ => None,
         }
     }
@@ -1996,7 +1998,7 @@ mod tests {
             TerminalOutcome::from_status("FAILED"),
             Some(TerminalOutcome::Failed)
         );
-        for cancelled in ["cancelled", "stopped"] {
+        for cancelled in ["cancelled", "stopped", "interrupted"] {
             assert_eq!(
                 TerminalOutcome::from_status(cancelled),
                 Some(TerminalOutcome::Cancelled),

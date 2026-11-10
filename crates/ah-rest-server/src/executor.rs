@@ -799,10 +799,12 @@ pub(crate) fn final_task_status_from_session_records(
         return None;
     }
 
-    if sessions
-        .iter()
-        .any(|session| matches!(session.status.as_str(), "failed" | "stopped"))
-    {
+    if sessions.iter().any(|session| {
+        matches!(
+            session.status.as_str(),
+            "failed" | "stopped" | "interrupted"
+        )
+    }) {
         Some("failed")
     } else if sessions.iter().any(|session| session.status == "cancelled") {
         Some("cancelled")
@@ -7904,7 +7906,7 @@ impl TaskExecutor {
             match internal.session.status {
                 // The states a successful release leaves a session in: the
                 // release itself was interrupted.
-                SessionStatus::Stopped | SessionStatus::Cancelled => {
+                SessionStatus::Stopped | SessionStatus::Interrupted | SessionStatus::Cancelled => {
                     info!(
                         session_id,
                         status = %internal.session.status,

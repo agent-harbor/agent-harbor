@@ -1018,18 +1018,40 @@ fn record_session_info_event(
     written
 }
 
-/// Map the inner agent's exit success/failure to the terminal session
-/// status the launcher must emit. Pulled out so both the Windows
-/// (`std::process::Command`) and the Unix (PTY recorder) branches can
-/// share the same mapping, and so the rule is unit-testable without
-/// having to mock the daemon client. Bug B in the 2026-05-30 platform
-/// security campaign findings — pre-fix, the Unix branch always emitted
-/// `Completed`.
-fn terminal_status_for_exit_success(success: bool) -> ah_rest_api_contract::types::SessionStatus {
-    if success {
-        ah_rest_api_contract::types::SessionStatus::Completed
-    } else {
-        ah_rest_api_contract::types::SessionStatus::Failed
+/// Why the recorder itself ended its agent, when it did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecorderStop {
+    /// The recorder was asked to stop: the task manager's stop
+    /// (`ah session stop`), or a `SIGTERM` (in passthrough mode also a
+    /// `SIGINT`) to the recorder itself.
+    Requested,
+    /// The recorder lost its terminal (`SIGHUP`) or the process that
+    /// launched it. Nobody decided the session stops.
+    Lost,
+}
+
+/// Map how the inner agent ended to the terminal session status the
+/// recorder emits (`specs/Session-Activity-States.md` § A stop or a lost
+/// execution does not end a session, NI-OD5): `stopped` when the recorder
+/// stopped it on request, `interrupted` when the recorder lost its terminal
+/// or launcher, or when the agent died by a signal the recorder did not send
+/// (the OOM killer's `SIGKILL`, a `SIGSEGV`); otherwise `completed` for a
+/// zero exit code and `failed` for any other or an unknown one. Shared by the
+/// passthrough and the native PTY branches so the rule is unit-testable
+/// without a daemon client. Bug B in the 2026-05-30 platform security
+/// campaign findings — pre-fix, the Unix branch always emitted `Completed`.
+fn terminal_status_for_exit(
+    code: Option<u32>,
+    signaled: bool,
+    stop: Option<RecorderStop>,
+) -> ah_rest_api_contract::types::SessionStatus {
+    use ah_rest_api_contract::types::SessionStatus;
+    match stop {
+        Some(RecorderStop::Requested) => SessionStatus::Stopped,
+        Some(RecorderStop::Lost) => SessionStatus::Interrupted,
+        None if signaled => SessionStatus::Interrupted,
+        None if code == Some(0) => SessionStatus::Completed,
+        None => SessionStatus::Failed,
     }
 }
 
@@ -1877,9 +1899,10 @@ async fn report_agent_model(
 #[cfg(test)]
 mod session_metadata_tests {
     use super::{
-        RecordArgs, RecordedLlmProxy, SessionEvent, detected_recording_terminal_dimensions,
-        explicit_recording_terminal_dimensions, recorder_status_event, session_metadata_event,
-        terminal_status_for_exit_success, validate_runtime_pty_event,
+        RecordArgs, RecordedLlmProxy, RecorderStop, SessionEvent,
+        detected_recording_terminal_dimensions, explicit_recording_terminal_dimensions,
+        recorder_status_event, session_metadata_event, terminal_status_for_exit,
+        validate_runtime_pty_event,
     };
     use ah_recorder::PtyEvent;
     use ah_rest_api_contract::types::SessionStatus;
@@ -2144,14 +2167,44 @@ mod session_metadata_tests {
     /// successes.
     #[test]
     fn terminal_status_helper_maps_success_to_completed_and_failure_to_failed() {
-        assert!(matches!(
-            terminal_status_for_exit_success(true),
+        assert_eq!(
+            terminal_status_for_exit(Some(0), false, None),
             SessionStatus::Completed
-        ));
-        assert!(matches!(
-            terminal_status_for_exit_success(false),
+        );
+        assert_eq!(
+            terminal_status_for_exit(Some(1), false, None),
             SessionStatus::Failed
-        ));
+        );
+        assert_eq!(
+            terminal_status_for_exit(None, false, None),
+            SessionStatus::Failed
+        );
+    }
+
+    /// NI-OD5: an agent the recorder stopped on request is `stopped`, not
+    /// `failed`, whatever it exited with; one the recorder ended because it
+    /// lost its terminal or launcher, or that died by a signal the recorder
+    /// did not send, is `interrupted`, a lost execution that stays resumable.
+    #[test]
+    fn test_ni_od5_recorder_exit_status_tells_a_stop_from_a_lost_execution() {
+        for (code, signaled) in [(Some(143), false), (Some(1), true), (Some(0), false)] {
+            assert_eq!(
+                terminal_status_for_exit(code, signaled, Some(RecorderStop::Requested)),
+                SessionStatus::Stopped,
+                "{code:?} {signaled}"
+            );
+            assert_eq!(
+                terminal_status_for_exit(code, signaled, Some(RecorderStop::Lost)),
+                SessionStatus::Interrupted,
+                "{code:?} {signaled}"
+            );
+        }
+        // portable-pty reports a signal death as code 1; the flag tells it
+        // from an exit with status 1.
+        assert_eq!(
+            terminal_status_for_exit(Some(1), true, None),
+            SessionStatus::Interrupted
+        );
     }
 
     /// The recorder stamps its events in milliseconds, so the daemon reads a
@@ -10278,6 +10331,7 @@ impl Drop for SessionSocketServer {
 fn spawn_passthrough_lifecycle_shutdown(
     shutdown: ah_recorder::passthrough_recorder::PassthroughRecorderShutdown,
     parent_lifetime_bound: bool,
+    stopped_because: Arc<std::sync::OnceLock<RecorderStop>>,
 ) -> Result<tokio::task::JoinHandle<()>> {
     let mut sigint = signal::unix::signal(signal::unix::SignalKind::interrupt())
         .context("Failed to set up passthrough SIGINT handler")?;
@@ -10310,6 +10364,12 @@ fn spawn_passthrough_lifecycle_shutdown(
             reason = parent_exit => reason,
         };
         info!(reason, "Stopping passthrough recorder process tree");
+        // Recorded before the shutdown, so the agent's exit it causes is read
+        // as this recorder's stop (NI-OD5).
+        let _ = stopped_because.set(match reason {
+            "SIGINT" | "SIGTERM" => RecorderStop::Requested,
+            _ => RecorderStop::Lost,
+        });
         shutdown.shutdown();
     }))
 }
@@ -11555,9 +11615,13 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     // same wrapper-signal lifecycle bridge as the foreground recorder path.
     // The sendable shutdown handle wakes the recorder so it can terminate and
     // reap its validated PTY child process group before this wrapper exits.
+    let passthrough_stopped_because = Arc::new(std::sync::OnceLock::new());
     #[cfg(unix)]
-    let lifecycle_shutdown_task =
-        spawn_passthrough_lifecycle_shutdown(recorder.shutdown_handle(), parent_lifetime_bound)?;
+    let lifecycle_shutdown_task = spawn_passthrough_lifecycle_shutdown(
+        recorder.shutdown_handle(),
+        parent_lifetime_bound,
+        Arc::clone(&passthrough_stopped_because),
+    )?;
 
     // Only the producers retain feed senders during finalization; the usage
     // feed's inputs close with theirs.
@@ -11648,7 +11712,11 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             forwarder.send(event, "exit activity state").await;
         }
         let event = SessionEvent::status(
-            terminal_status_for_exit_success(result.exit_status.success()),
+            terminal_status_for_exit(
+                result.exit_status.code,
+                result.exit_status.signaled,
+                passthrough_stopped_because.get().copied(),
+            ),
             chrono::Utc::now().timestamp_millis() as u64,
         );
         forwarder.send(event, "terminal status event").await;
@@ -14349,6 +14417,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // code in the emitted lifecycle event, but do not make the recorder
     // wrapper itself fail after it successfully honored the request.
     let mut task_manager_termination_requested = false;
+    // Why this recorder ended its agent, if it did: the terminal status it
+    // emits reads it (`terminal_status_for_exit`, NI-OD5).
+    let mut recorder_stop: Option<RecorderStop> = None;
     let mut last_pty_output_at: Option<std::time::Instant> = None;
     let mut termination_deadline: Option<RecordedChildTerminationDeadline> = None;
 
@@ -14501,6 +14572,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             }
             _ = sigterm.recv() => {
                 info!(agent_pid = ?agent_pid, "Received SIGTERM; terminating recorded process tree");
+                recorder_stop.get_or_insert(RecorderStop::Requested);
                 arm_recorded_child_termination(
                     &mut session,
                     agent_pid,
@@ -15174,6 +15246,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         );
                     } else if sig == 1 || sig == 15 {
                         task_manager_termination_requested = true;
+                        recorder_stop.get_or_insert(RecorderStop::Requested);
                         arm_recorded_child_termination(
                             &mut session,
                             agent_pid,
@@ -15191,6 +15264,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         }
                         if sig == 9 {
                             task_manager_termination_requested = true;
+                            recorder_stop.get_or_insert(RecorderStop::Requested);
                             termination_deadline = None;
                         }
                     }
@@ -15547,8 +15621,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             // Process PTY events directly from the session
             pty_event = session.next_event() => {
                 match pty_event {
-                    Some(PtyEvent::Exit { code }) => {
-                        info!(?code, "Process exited");
+                    Some(PtyEvent::Exit { code, signaled }) => {
+                        info!(?code, signaled, "Process exited");
 
                         let exit_code = code.unwrap_or(u32::MAX);
                         process_exit_code = Some(exit_code);
@@ -15586,12 +15660,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
 
                         // Send exit status event if SSE streaming is enabled
                         if daemon_client.daemon.is_some() {
-                            use ah_domain_types::TaskState;
-                            let status_event = recorder_status_event(if code == Some(0) {
-                                TaskState::Completed
-                            } else {
-                                TaskState::Failed
-                            });
+                            let status_event = SessionEvent::status(
+                                terminal_status_for_exit(code, signaled, recorder_stop),
+                                recorder_event_timestamp(),
+                            );
                             if let Err(e) = send_sse_event(&mut daemon_client, status_event).await {
                                 warn!("Failed to send exit status event: {}", e);
                             }
@@ -16343,6 +16415,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     session_id = args.session_id.as_deref().unwrap_or("unknown"),
                     "Received SIGHUP — tmux pane was likely closed or killed"
                 );
+                recorder_stop.get_or_insert(RecorderStop::Lost);
                 arm_recorded_child_termination(
                     &mut session,
                     agent_pid,
@@ -17069,7 +17142,7 @@ while True: signal.pause()
         let code = timeout(Duration::from_secs(5), async {
             loop {
                 match session.next_event().await {
-                    Some(PtyEvent::Exit { code }) => break code,
+                    Some(PtyEvent::Exit { code, .. }) => break code,
                     Some(PtyEvent::Data(bytes)) => output.extend_from_slice(&bytes),
                     Some(PtyEvent::Resize { .. }) => {}
                     other => panic!("fixture exit: {other:?}; {}", log_hint(&log_path)),
@@ -17163,7 +17236,7 @@ while True: signal.pause()
         let code = timeout(Duration::from_secs(5), async {
             loop {
                 match session.next_event().await {
-                    Some(PtyEvent::Exit { code }) => break code,
+                    Some(PtyEvent::Exit { code, .. }) => break code,
                     Some(PtyEvent::Data(bytes)) => output.extend_from_slice(&bytes),
                     Some(PtyEvent::Resize { .. }) => {}
                     other => panic!("fixture exit: {other:?}; {}", log_hint(&log_path)),
@@ -17228,7 +17301,7 @@ while True: signal.pause()
                         "PTY failed before readiness: {error}; {}",
                         log_hint(&log_path)
                     ),
-                    Some(PtyEvent::Exit { code }) => panic!(
+                    Some(PtyEvent::Exit { code, .. }) => panic!(
                         "PTY child exited before readiness with {code:?}; {}",
                         log_hint(&log_path)
                     ),
@@ -17276,7 +17349,7 @@ while True: signal.pause()
         let exit_code = timeout(Duration::from_secs(3), async {
             loop {
                 match session.next_event().await {
-                    Some(PtyEvent::Exit { code }) => break code,
+                    Some(PtyEvent::Exit { code, .. }) => break code,
                     Some(PtyEvent::Error(error)) => panic!(
                         "PTY failed during forced termination: {error}; {}",
                         log_hint(&log_path)

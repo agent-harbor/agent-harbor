@@ -1204,7 +1204,7 @@ async fn finish_assignment(state: &AppState, tenant: &TenantContext, session_id:
     {
         Ok(Some(session)) => match session.status.as_str() {
             "completed" => "succeeded",
-            "cancelled" | "stopped" => "cancelled",
+            "cancelled" | "stopped" | "interrupted" => "cancelled",
             _ => "failed",
         },
         Ok(None) => "failed",
@@ -2316,7 +2316,12 @@ pub async fn recover_jobs(state: AppState) {
             );
             continue;
         }
-        if task_cancelled || matches!(session.status.as_str(), "cancelled" | "stopped") {
+        if task_cancelled
+            || matches!(
+                session.status.as_str(),
+                "cancelled" | "stopped" | "interrupted"
+            )
+        {
             let _ = CommandStore::new(pool).cancel(&assignment.command_id).await;
             // A cancelled session's agent may have written task state on
             // another executor: that is merged back before its placement

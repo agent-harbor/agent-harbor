@@ -1390,6 +1390,9 @@ async fn serve_follower_inner<S>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExitStatus {
     pub code: Option<u32>,
+    /// Whether the command died by a signal rather than exiting
+    /// ([`PtyEvent::Exit`]); `false` when that is not known.
+    pub signaled: bool,
 }
 
 impl ExitStatus {
@@ -2166,13 +2169,20 @@ impl PassthroughRecorder {
                 None => child.wait().context("child.wait() failed")?,
             };
             let exit_code = status.code().map(|c| c as u32);
+            #[cfg(unix)]
+            let signaled = std::os::unix::process::ExitStatusExt::signal(&status).is_some();
+            #[cfg(not(unix))]
+            let signaled = false;
             #[cfg(test)]
             assert!(
                 capture_failure != Some(false),
                 "injected capture failure after root retirement"
             );
             debug!(?exit_code, "piped child exited");
-            let _ = tx.send(PtyEvent::Exit { code: exit_code });
+            let _ = tx.send(PtyEvent::Exit {
+                code: exit_code,
+                signaled,
+            });
             if confirmed_status.is_some() {
                 capture?;
             } else if let Err(error) = capture {
@@ -2430,7 +2440,11 @@ impl PassthroughRecorder {
                     }
                     Ok(TaskManagerMessage::PtyExit(code)) => {
                         let code = if code == u32::MAX { None } else { Some(code) };
-                        let _ = event_tx.send(PtyEvent::Exit { code });
+                        // The wire carries the code only.
+                        let _ = event_tx.send(PtyEvent::Exit {
+                            code,
+                            signaled: false,
+                        });
                         break;
                     }
                     Ok(other) => {
@@ -2543,7 +2557,10 @@ impl PassthroughRecorder {
     async fn run_spawned(&mut self, mut session: RecordingSession) -> Result<RecordingResult> {
         info!("Starting passthrough recorder event loop (spawned mode)");
 
-        let mut exit_status = ExitStatus { code: None };
+        let mut exit_status = ExitStatus {
+            code: None,
+            signaled: false,
+        };
         let mut stats = RecordingStats::new();
         let mut inject_rx_open = true;
         let mut resize_rx_open = true;
@@ -2749,15 +2766,15 @@ impl PassthroughRecorder {
                 // Process PTY events
                 pty_event = session.next_event() => {
                     match pty_event {
-                        Some(PtyEvent::Exit { code }) => {
+                        Some(PtyEvent::Exit { code, signaled }) => {
                             exit_observed = true;
                             // Capture before notifying followers or retiring the
                             // process tree: either can destroy this evidence.
                             if let Some((id, observe)) = &self.config.before_teardown {
                                 (observe.observe)(&observe.context, id);
                             }
-                            info!(?code, "Process exited");
-                            exit_status = ExitStatus { code };
+                            info!(?code, signaled, "Process exited");
+                            exit_status = ExitStatus { code, signaled };
                             // Notify followers that command has exited so they can terminate
                             // immediately rather than waiting for the socket to close.
                             if let Some(sock) = self.session_socket.as_ref() {
@@ -2923,7 +2940,10 @@ impl PassthroughRecorder {
     ) -> Result<RecordingResult> {
         info!("Starting passthrough recorder event loop (external PTY mode)");
 
-        let mut exit_status = ExitStatus { code: None };
+        let mut exit_status = ExitStatus {
+            code: None,
+            signaled: false,
+        };
         let mut stats = RecordingStats::new();
         let mut read_buf = [0u8; 4096];
         let mut inject_rx_open = true;
@@ -2993,7 +3013,10 @@ impl PassthroughRecorder {
                             // EOF - remote process likely exited
                             info!("PTY master EOF, process exited");
                             // We don't know the exact exit code from just EOF
-                            exit_status = ExitStatus { code: None };
+                            exit_status = ExitStatus {
+                                code: None,
+                                signaled: false,
+                            };
                             if let Some(sock) = self.session_socket.as_ref() {
                                 sock.broadcast_exit(None);
                             }
@@ -3023,7 +3046,10 @@ impl PassthroughRecorder {
                         }
                         Err(e) => {
                             error!(error = %e, "PTY read error");
-                            exit_status = ExitStatus { code: None };
+                            exit_status = ExitStatus {
+                                code: None,
+                                signaled: false,
+                            };
                             if let Some(sock) = self.session_socket.as_ref() {
                                 sock.broadcast_exit(None);
                             }
@@ -3064,7 +3090,10 @@ impl PassthroughRecorder {
     ) -> Result<RecordingResult> {
         info!("Starting passthrough recorder event loop (remote command-exec mode)");
 
-        let mut exit_status = ExitStatus { code: None };
+        let mut exit_status = ExitStatus {
+            code: None,
+            signaled: false,
+        };
         let mut stats = RecordingStats::new();
         let mut inject_rx_open = true;
         let mut resize_rx_open = true;
@@ -3146,13 +3175,13 @@ impl PassthroughRecorder {
                 // Process PtyEvents fed by the remote reader task.
                 pty_event = session.next_event() => {
                     match pty_event {
-                        Some(PtyEvent::Exit { code }) => {
+                        Some(PtyEvent::Exit { code, signaled }) => {
                             // An explicit wire PtyExit — including the
                             // `u32::MAX` "status unknown" encoding — is
                             // root-command exit evidence. Transport EOF is not.
                             command_exit_observed = true;
                             info!(?code, "Remote process exited");
-                            exit_status = ExitStatus { code };
+                            exit_status = ExitStatus { code, signaled };
                             if let Some(sock) = self.session_socket.as_ref() {
                                 sock.broadcast_exit(code);
                             }

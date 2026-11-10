@@ -674,10 +674,12 @@ pub fn task_outcome_from_sessions(
             ),
         });
     }
-    if statuses
-        .iter()
-        .any(|s| matches!(s, SessionStatus::Cancelled | SessionStatus::Stopped))
-    {
+    if statuses.iter().any(|s| {
+        matches!(
+            s,
+            SessionStatus::Cancelled | SessionStatus::Stopped | SessionStatus::Interrupted
+        )
+    }) {
         return Some(TargetTaskOutcome::Cancelled);
     }
     Some(TargetTaskOutcome::Succeeded)

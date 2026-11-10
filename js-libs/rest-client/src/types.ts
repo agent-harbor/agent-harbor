@@ -706,7 +706,14 @@ export type SessionStatus =
    * it. A session that has a verdict records it as `completed` / `failed` /
    * `cancelled` instead.
    */
-  | 'reclaimed';
+  | 'reclaimed'
+  /**
+   * The session's execution was lost (its host, recorder or agent process
+   * went away) and nobody decided it stops. Dormant and resumable like
+   * `stopped`, which now means only a deliberate stop; neither ends the
+   * session (`specs/Session-Activity-States.md`, NI-OD5).
+   */
+  | 'interrupted';
 
 /**
  * Starting-point selection mode exposed by REST sessions.

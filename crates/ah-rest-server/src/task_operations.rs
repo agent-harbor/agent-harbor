@@ -443,7 +443,9 @@ pub fn settle_from_session(
             }
             (None, result) => succeed(stored, result.cloned(), now),
         },
-        SessionStatus::Cancelled | SessionStatus::Stopped => {
+        // A lost execution settles the operation as a stop did while it was
+        // written `stopped` (NI-OD5 gives it no outcome of its own).
+        SessionStatus::Cancelled | SessionStatus::Stopped | SessionStatus::Interrupted => {
             let error = ContractError::new(
                 ContractErrorCode::Cancelled,
                 format!(

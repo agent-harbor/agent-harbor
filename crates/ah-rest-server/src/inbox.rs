@@ -10,11 +10,17 @@
 //! agent parks for the user (`session_awaiting_input`, its refinement
 //! `session_awaiting_input_kind`, an `agent_question`, a `login_required`)
 //! and is released by a resume, a published `session.activity.state` other
-//! than `waiting_on_operator`, or a final status. An open question (a
-//! question, permission prompt or login request) outlives its agent: a
-//! published `ended` and the final statuses that only say the process ended
-//! do not release it, only an answer or a dismissal does (operator decision,
-//! 2026-11-10; [`status_ends_wait`]). A session whose recorder publishes no state is also
+//! than `waiting_on_operator` and `ended`, or a final status that ends the
+//! wait ([`status_ends_wait`]). A published `ended` is one execution's exit,
+//! not the session's end: it releases no wait, and the final status that
+//! follows it decides. Neither a deliberate stop (`stopped`) nor a lost
+//! execution (`interrupted`) ends a wait of either kind
+//! (`specs/Session-Activity-States.md` § A stop or a lost execution does not
+//! end a session, operator decision NI-OD5). An open question (a question,
+//! permission prompt or login request) also outlives the final statuses that
+//! only say the process ended: only an answer or a dismissal releases it
+//! (§ A question outlives its agent, operator decision, 2026-11-10). A
+//! session whose recorder publishes no state is also
 //! released by user input or a tool call; once a state is published they
 //! release nothing, because a sub-agent's tool calls arrive while the main
 //! agent's question is open and a question needs input whatever else runs
@@ -22,11 +28,10 @@
 //! answer. This is the one statement of the release rule; the code below
 //! refers to it.
 //! The session view projects its `awaiting_input` and `state` from the same
-//! fold ([`WaitFold::project`]), so the session list, the session detail
-//! (on a hub too) and the inbox agree on a session stopped on a question
-//! (`specs/Session-Activity-States.md` § A question outlives its agent). They
-//! still differ on a turn end whose session is `stopped`, which the view reads
-//! as ended and the inbox keeps: open decision NI-OD5 of that spec.
+//! fold and the same rule ([`WaitFold::project`]), so the session list, the
+//! session detail (on a hub too) and the inbox agree on every wait, a
+//! stopped or interrupted turn end included; without a wait the view shows a
+//! `stopped` or `interrupted` session as such, never as `ended`.
 //!
 //! [`InboxTracker`] keeps the fold per session the way the cache-warmth
 //! tracker keeps its estimate: told of every event the session store
@@ -240,11 +245,14 @@ impl WaitFold {
 
     /// Project the fold onto the session view's activity for a session in
     /// `status` (`specs/Session-Activity-States.md` § States, § A question
-    /// outlives its agent): `awaiting_input` is the wait, and `state` is
-    /// `waiting_on_operator` whenever it holds (and also during a turn end's
-    /// quiet period, when the recorder has published `waiting_on_operator`
-    /// but not parked yet, so `awaiting_input` is still false). Without a wait, a
-    /// terminal session is `ended`, else the recorder's last published state,
+    /// outlives its agent, § A stop or a lost execution does not end a
+    /// session): `awaiting_input` is the wait, read by the inbox's own rule
+    /// ([`Self::waiting_in`]), and `state` is `waiting_on_operator` whenever it
+    /// holds (and also during a turn end's quiet period, when the recorder
+    /// has published `waiting_on_operator` but not parked yet, so
+    /// `awaiting_input` is still false). Without a wait, a `stopped` or
+    /// `interrupted` session is in that state and any other terminal one is
+    /// `ended` ([`terminal_state`]), else the recorder's last published state,
     /// else the state read from the parks of a recorder that publishes none.
     /// A session the fold knows nothing about keeps the state it has.
     pub(crate) fn project(
@@ -253,9 +261,7 @@ impl WaitFold {
         status: Option<&ah_rest_api_contract::SessionStatus>,
     ) {
         use ah_agent_activity::SessionState;
-        let waiting = self.waiting.as_ref().filter(|waiting| {
-            !status.is_some_and(|status| status_ends_wait_in_view(waiting.kind, status))
-        });
+        let waiting = self.waiting_in(status);
         activity.awaiting_input = waiting.is_some();
         if waiting.is_none() {
             activity.awaiting_input_source = None;
@@ -265,7 +271,6 @@ impl WaitFold {
             activity.state_counts = Some(published.counts.clone());
             activity.state_unobservable = Some(published.unobservable.clone());
         }
-        let terminal = status.is_some_and(ah_rest_api_contract::SessionStatus::is_terminal);
         let (state, source, since) = match (waiting, published) {
             (Some(_), Some(published)) if published.state == SessionState::WaitingOnOperator => {
                 (published.state, published.source.clone(), published.since)
@@ -287,11 +292,15 @@ impl WaitFold {
                 };
                 (SessionState::WaitingOnOperator, source, Some(since))
             }
-            (None, _) if terminal => (SessionState::Ended, Some("session-status".to_owned()), None),
-            (None, Some(published)) => (published.state, published.source.clone(), published.since),
-            (None, None) => match self.legacy {
-                Some((state, at)) => (state, Some("legacy-park".to_owned()), Some(at)),
-                None => return,
+            (None, published) => match (status.and_then(terminal_state), published) {
+                (Some(state), _) => (state, Some("session-status".to_owned()), None),
+                (None, Some(published)) => {
+                    (published.state, published.source.clone(), published.since)
+                }
+                (None, None) => match self.legacy {
+                    Some((state, at)) => (state, Some("legacy-park".to_owned()), Some(at)),
+                    None => return,
+                },
             },
         };
         activity.state = Some(state.as_str().to_owned());
@@ -373,14 +382,10 @@ impl WaitFold {
                     PublishedState::of_observation(&observation.name, &observation.payload)
                 {
                     self.state_published = true;
-                    // `ended` is the agent's exit, which does not answer an
-                    // open question (module docs).
-                    let exit_of_a_question = published.state == SessionState::Ended
-                        && self
-                            .waiting
-                            .as_ref()
-                            .is_some_and(|waiting| outlives_agent(waiting.kind));
-                    if !published.state.needs_input() && !exit_of_a_question {
+                    // `ended` is one execution's exit, which answers no
+                    // wait: the final status that follows decides (module
+                    // docs).
+                    if !published.state.needs_input() && published.state != SessionState::Ended {
                         self.waiting = None;
                     }
                     self.published = Some(published);
@@ -464,11 +469,24 @@ fn dismisses(status: &ah_rest_api_contract::SessionStatus) -> bool {
     )
 }
 
-/// Whether a session in `status` no longer waits on a wait of `kind`, as the
-/// inbox reads it: an open question ends only on a dismissal (operator
-/// decision, 2026-11-10); a turn end on any final status but `stopped`, the
-/// inbox's rule from before that decision (`stopped` turn ends are open
-/// decision NI-OD5 of `specs/Session-Activity-States.md`).
+/// Whether `status` ends one execution and not the session: a deliberate
+/// stop (`stopped`) or a lost execution (`interrupted`). Both are dormant and
+/// resumable, so neither ends a wait for the operator
+/// (`specs/Session-Activity-States.md` § A stop or a lost execution does not
+/// end a session, operator decision NI-OD5).
+fn ends_only_the_execution(status: &ah_rest_api_contract::SessionStatus) -> bool {
+    matches!(
+        status,
+        ah_rest_api_contract::SessionStatus::Stopped
+            | ah_rest_api_contract::SessionStatus::Interrupted
+    )
+}
+
+/// Whether a session in `status` no longer waits on a wait of `kind`. One
+/// rule for the inbox and the session view: an open question ends only on a
+/// dismissal (§ A question outlives its agent, operator decision,
+/// 2026-11-10); a turn end on any final status but `stopped` and
+/// `interrupted` (NI-OD5).
 pub(crate) fn status_ends_wait(
     kind: ah_inbox::InboxItemKind,
     status: &ah_rest_api_contract::SessionStatus,
@@ -476,19 +494,25 @@ pub(crate) fn status_ends_wait(
     if outlives_agent(kind) {
         dismisses(status)
     } else {
-        status.is_terminal() && !matches!(status, ah_rest_api_contract::SessionStatus::Stopped)
+        status.is_terminal() && !ends_only_the_execution(status)
     }
 }
 
-/// [`status_ends_wait`] as the session view reads it: there a turn end ends
-/// on every final status, `stopped` included, since an exited agent's turn
-/// end reads `ended` (§ States). The two readings differ only for a turn end
-/// whose session is `stopped` (NI-OD5); an open question reads the same.
-fn status_ends_wait_in_view(
-    kind: ah_inbox::InboxItemKind,
+/// The state the session view shows for a session in `status` with no open
+/// wait, when the status alone decides it: `stopped` and `interrupted` as
+/// themselves, any other final status as `ended` (§ States); `None` for a
+/// status that is not final, which leaves the state to the recorder.
+fn terminal_state(
     status: &ah_rest_api_contract::SessionStatus,
-) -> bool {
-    status_ends_wait(kind, status) || (!outlives_agent(kind) && status.is_terminal())
+) -> Option<ah_agent_activity::SessionState> {
+    use ah_agent_activity::SessionState;
+    use ah_rest_api_contract::SessionStatus;
+    match status {
+        SessionStatus::Stopped => Some(SessionState::Stopped),
+        SessionStatus::Interrupted => Some(SessionState::Interrupted),
+        status if status.is_terminal() => Some(SessionState::Ended),
+        _ => None,
+    }
 }
 
 /// How much a kind says about a wait: an ended turn is the least specific.

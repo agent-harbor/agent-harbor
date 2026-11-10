@@ -257,6 +257,22 @@ pub enum SessionStatus {
     /// *does* have a verdict records it as `Completed` / `Failed` /
     /// `Cancelled`, which already imply nothing of theirs is still held.
     Reclaimed,
+    /// **The session's execution was lost and nobody decided it.**
+    ///
+    /// Its agent process crashed or was killed by a signal its recorder did
+    /// not send, its recorder vanished, or the daemon (or the whole host)
+    /// restarted and found the row still `running`, or the launch lost its
+    /// terminal. A dormant status like [`SessionStatus::Stopped`], which keeps
+    /// the deliberate stops (an operator, a manager or policy): neither ends
+    /// the session, neither claims an outcome, and every reader that treats
+    /// `Stopped` treats this the same unless the spec says otherwise
+    /// (`specs/Session-Activity-States.md` § A stop or a lost execution does
+    /// not end a session, operator decision NI-OD5).
+    ///
+    /// Appended after [`SessionStatus::Reclaimed`] on purpose: this enum is an
+    /// SSZ tag enum, so a variant's position is its wire tag and the existing
+    /// variants must keep theirs.
+    Interrupted,
 }
 
 impl std::fmt::Display for SessionStatus {
@@ -275,6 +291,7 @@ impl std::fmt::Display for SessionStatus {
             SessionStatus::Cancelled => "cancelled",
             SessionStatus::Finished => "finished",
             SessionStatus::Reclaimed => "reclaimed",
+            SessionStatus::Interrupted => "interrupted",
         };
         write!(f, "{}", status_str)
     }
@@ -306,7 +323,8 @@ impl SessionStatus {
             | SessionStatus::Failed
             | SessionStatus::Cancelled
             | SessionStatus::Finished
-            | SessionStatus::Reclaimed => SessionLiveness::Dormant,
+            | SessionStatus::Reclaimed
+            | SessionStatus::Interrupted => SessionLiveness::Dormant,
         }
     }
 
@@ -341,6 +359,7 @@ impl SessionStatus {
                 | SessionStatus::Cancelled
                 | SessionStatus::Finished
                 | SessionStatus::Reclaimed
+                | SessionStatus::Interrupted
         )
     }
 
@@ -382,6 +401,7 @@ impl SessionStatus {
             "cancelled" => SessionStatus::Cancelled,
             "finished" => SessionStatus::Finished,
             "reclaimed" => SessionStatus::Reclaimed,
+            "interrupted" => SessionStatus::Interrupted,
             _ => return None,
         })
     }
@@ -405,6 +425,7 @@ impl SessionStatus {
             SessionStatus::Cancelled,
             SessionStatus::Finished,
             SessionStatus::Reclaimed,
+            SessionStatus::Interrupted,
         ]
     }
 }
@@ -469,6 +490,10 @@ impl From<SessionStatus> for ah_domain_types::TaskState {
             SessionStatus::Failed => TaskState::Failed,
             SessionStatus::Cancelled => TaskState::Cancelled,
             SessionStatus::Finished | SessionStatus::Reclaimed => TaskState::Stopped,
+            // A lost execution reads as a stopped task, exactly as it did
+            // while it was written as `stopped`; giving the parent task a
+            // meaning of its own is not part of NI-OD5.
+            SessionStatus::Interrupted => TaskState::Stopped,
         }
     }
 }
@@ -3304,13 +3329,18 @@ pub struct SessionActivity {
     pub reconnecting: bool,
     /// The session's activity state (`specs/Session-Activity-States.md`
     /// § States): `idle`, `working`, `waiting_on_background`,
-    /// `waiting_on_operator` or `ended`. Absent when nothing the session
+    /// `waiting_on_operator`, `stopped`, `interrupted` or `ended`. A session
+    /// whose status is `stopped` or `interrupted` keeps an open wait as
+    /// `waiting_on_operator`, and reads as the status only without one; it is
+    /// never `ended` (§ A stop or a lost execution does not end a session).
+    /// Absent when nothing the session
     /// recorded decides it; a consumer then falls back to `awaiting_input`,
     /// which stays the needs-input predicate (`state = waiting_on_operator`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
     /// What decided `state`: `claude-task-ledger`, `turn-end-hook`,
-    /// `native-question`, `session-status` (the session's terminal status) or
+    /// `native-question`, `session-status` (the session's status: `stopped`,
+    /// `interrupted` or `ended`) or
     /// `legacy-park` (a recorder that predates the state, read from its park).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_source: Option<String>,
@@ -16129,6 +16159,7 @@ mod tests {
                 "cancelled".to_string(),
                 "finished".to_string(),
                 "reclaimed".to_string(),
+                "interrupted".to_string(),
             ],
             "the terminal set is this and nothing else; a variant missing from \
              it is a variant some waiter will never leave"
@@ -16150,6 +16181,55 @@ mod tests {
              held; if `reclaimed` or an outcome joined it, teardown would \
              never release anything"
         );
+    }
+
+    /// `interrupted` (NI-OD5) is a dormant, terminal status that reads like
+    /// `stopped` everywhere, and it was appended so that no existing SSZ tag
+    /// moved: a peer built before it decodes every older status unchanged.
+    ///
+    /// @tag session-lifecycle
+    /// @spec specs/Session-Activity-States.md
+    #[test]
+    fn test_ni_od5_interrupted_is_appended_dormant_and_terminal() {
+        use ssz::{Decode, Encode};
+        let status = SessionStatus::Interrupted;
+        assert_eq!(
+            serde_json::to_value(&status).expect("serialize"),
+            json!("interrupted")
+        );
+        assert_eq!(status.to_string(), "interrupted");
+        assert_eq!(
+            SessionStatus::from_wire_str("interrupted"),
+            Some(status.clone())
+        );
+        assert!(status.is_terminal(), "no event of a lost execution follows");
+        assert_eq!(status.liveness(), SessionLiveness::Dormant);
+        assert_eq!(
+            status.resources_released(),
+            SessionStatus::Stopped.resources_released(),
+            "`interrupted` reads like `stopped` on the resource axis"
+        );
+        assert_eq!(
+            ah_domain_types::TaskState::from(status.clone()),
+            ah_domain_types::TaskState::Stopped
+        );
+
+        // The tag is the variant's position: every older variant keeps its
+        // own, and `interrupted` takes the next one after `reclaimed`.
+        for (tag, status) in SessionStatus::all().iter().enumerate() {
+            let bytes = status.as_ssz_bytes();
+            assert_eq!(
+                bytes,
+                vec![u8::try_from(tag).expect("tag fits")],
+                "{status}"
+            );
+            assert_eq!(
+                &SessionStatus::from_ssz_bytes(&bytes).expect("decode"),
+                status
+            );
+        }
+        assert_eq!(SessionStatus::Reclaimed.as_ssz_bytes(), vec![12]);
+        assert_eq!(SessionStatus::Interrupted.as_ssz_bytes(), vec![13]);
     }
 
     fn repo_free_draft() -> DraftCreate {

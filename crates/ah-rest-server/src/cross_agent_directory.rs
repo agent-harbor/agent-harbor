@@ -109,9 +109,9 @@ pub async fn resolve_recipient(
 /// so a candidate recipient. A terminally finished session (completed, failed,
 /// cancelled, finished, reclaimed) is omitted from resolution.
 ///
-/// `Stopped` stays reachable, which is why this is not simply
-/// `!status.is_terminal()`: a stopped session is parked and can be resumed, so
-/// addressing it is meaningful. The two resource-axis states are not parked —
+/// `Stopped` and `Interrupted` stay reachable, which is why this is not simply
+/// `!status.is_terminal()`: a stopped or interrupted session is dormant and
+/// can be resumed, so addressing it is meaningful. The two resource-axis states are not parked —
 /// `Finished`'s agent exited and `Reclaimed` has given its substrate back —
 /// so both are omitted, like the outcomes.
 fn session_reachable(status: &SessionStatus) -> bool {

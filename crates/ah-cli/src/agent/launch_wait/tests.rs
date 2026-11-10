@@ -250,6 +250,16 @@ fn test_waited_agent_exit_code_is_the_agents_own() {
     assert_eq!(exited_0_after_term.end(), AdoptedRunEnd::Stopped);
     assert_eq!(waited(0, None).end(), AdoptedRunEnd::Succeeded);
     assert_eq!(waited(0, None).exit_code(), 0);
+    // NI-OD5: a hangup (the launch lost its terminal) is not a stop anybody
+    // decided, whatever the agent then did.
+    assert_eq!(
+        waited(0, Some(libc::SIGHUP)).end(),
+        AdoptedRunEnd::Interrupted
+    );
+    assert_eq!(
+        waited(libc::SIGHUP, Some(libc::SIGHUP)).end(),
+        AdoptedRunEnd::Interrupted
+    );
     assert_eq!(waited(7 << 8, None).end(), AdoptedRunEnd::Failed);
     assert_eq!(waited(7 << 8, None).exit_code(), 7);
 }
@@ -336,10 +346,13 @@ fn read_lines(path: &Path) -> Vec<String> {
 }
 
 /// A settle callback that counts its calls.
-fn counting_settle() -> (Arc<AtomicUsize>, impl FnOnce() -> std::future::Ready<()>) {
+fn counting_settle() -> (
+    Arc<AtomicUsize>,
+    impl FnOnce(crate::session_priority::AdoptedRunEnd) -> std::future::Ready<()>,
+) {
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&calls);
-    (calls, move || {
+    (calls, move |_end| {
         counted.fetch_add(1, Ordering::SeqCst);
         std::future::ready(())
     })
@@ -434,8 +447,8 @@ async fn test_wait_settles_then_kills_an_agent_that_outlives_the_grace() {
     let settled_after = Arc::new(std::sync::Mutex::new(None));
     let observed = Arc::clone(&settled_after);
     let started = std::time::Instant::now();
-    let waited = wait_for_adopted_agent(&mut agent.child, &mut rx, FAST, here(), move || {
-        *observed.lock().expect("lock") = Some(started.elapsed());
+    let waited = wait_for_adopted_agent(&mut agent.child, &mut rx, FAST, here(), move |end| {
+        *observed.lock().expect("lock") = Some((started.elapsed(), end));
         std::future::ready(())
     })
     .await
@@ -451,7 +464,14 @@ async fn test_wait_settles_then_kills_an_agent_that_outlives_the_grace() {
     )
     .ok();
     assert_eq!(agent.signals(), vec!["HUP"], "see {}", log.display());
-    let settled_after = settled_after.lock().expect("lock").expect("settled");
+    let (settled_after, settled_as) = settled_after.lock().expect("lock").expect("settled");
+    // NI-OD5: a hangup is a lost terminal, which nobody decided.
+    assert_eq!(
+        settled_as,
+        crate::session_priority::AdoptedRunEnd::Interrupted,
+        "see {}",
+        log.display()
+    );
     assert!(
         settled_after >= FAST.settle && settled_after < FAST.exit,
         "settled while the agent ran, after the settle grace: {settled_after:?}; see {}",
@@ -889,7 +909,9 @@ fn test_an_agent_whose_launch_died_before_its_prctl_kills_itself() {
 /// non-zero, **dies by a signal** (the relaunched copy killed outright), or
 /// dumps core is `failed`; one this launch was told to stop is `stopped`,
 /// whatever code its agent then chose — except a `SIGINT` after which the run
-/// succeeded anyway, which is `completed`. Without a row nothing is written.
+/// succeeded anyway, which is `completed`, and a `SIGHUP` (the launch lost its
+/// terminal), which is `interrupted` (NI-OD5). Without a row nothing is
+/// written.
 ///
 /// @tag inbox-prioritization
 /// @tag unit
@@ -907,7 +929,8 @@ async fn test_a_rerun_settles_the_row_from_how_it_ended() {
         (died(libc::SIGSEGV | 0x80), None, "failed"),
         (code(7), Some(libc::SIGTERM), "stopped"),
         (died(libc::SIGTERM), Some(libc::SIGTERM), "stopped"),
-        (code(0), Some(libc::SIGHUP), "stopped"),
+        (code(0), Some(libc::SIGHUP), "interrupted"),
+        (died(libc::SIGHUP), Some(libc::SIGHUP), "interrupted"),
         (died(libc::SIGQUIT), Some(libc::SIGQUIT), "stopped"),
         (code(130), Some(libc::SIGINT), "stopped"),
         (code(0), Some(libc::SIGINT), "completed"),

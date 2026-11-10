@@ -2743,6 +2743,7 @@ impl DatabaseSessionStore {
             SessionStatus::Cancelled => "cancelled".to_string(),
             SessionStatus::Finished => "finished".to_string(),
             SessionStatus::Reclaimed => "reclaimed".to_string(),
+            SessionStatus::Interrupted => "interrupted".to_string(),
         }
     }
 
