@@ -750,7 +750,9 @@ knows about the cache.
 ### Deadline-anchored timing
 
 `--auto-answer-timing` selects when the Manager's decision for a waiting item is
-evaluated:
+evaluated by the server's
+[evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler) (operator
+decision, 2026-11-10):
 
 | Value            | Evaluated                                                                                                                                                                                       |
 | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
