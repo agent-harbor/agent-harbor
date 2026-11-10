@@ -713,7 +713,7 @@ in the file named.
 | Q114 | A wait-out the agent's hold limit cannot serve switches to a permitted alternate; a `429` passed on is counted by cause; the build is in `/status`          | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
 | Q115 | The relay also dials its proven address when a lookup answers without it; refusals name their cause; capture directories are `0700`                         | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
 | Q116 | A fault body is classified on its decoded content (gzip, deflate, br, zstd, stacked); the agent gets the bytes unchanged                                    | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
-| Q117 | Operator decision, 2026-11-10: an unanswered introspection keeps a token's last good answer; only a server answer ends a token                              | [LLM-Request-Capture.md § Hub outages](LLM-Request-Capture.md#device-token-hub-outages)          |
+| Q117 | Operator decisions, 2026-11-10: an unanswered introspection keeps a token's last good answer (kept across restarts); only a server answer ends it           | [LLM-Request-Capture.md § Hub outages](LLM-Request-Capture.md#device-token-hub-outages)          |
 | Q118 | An unnamed session whose account is removed or inactive is moved to another; the relay passes on its re-registration refusal, backing off to 5 min          | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
 
 ## Open Questions

@@ -23,7 +23,9 @@ token**:
   last good answer (until the expiry the answer carried), and a token it never
   accepted is refused `503` `remote_proxy_token_verifier_unavailable`. So
   during a server outage a revoked token keeps working until the server
-  answers again.
+  answers again, also across a proxy restart: the last good answers are kept
+  in `device-token-answers.json` (mode `0600`) in the proxy's state
+  directory, as token digests, device ids and expiries, never tokens.
 
 **One token per device (decision Q28).** A device holds one device proxy
 token per vouching server, in its **device token store**

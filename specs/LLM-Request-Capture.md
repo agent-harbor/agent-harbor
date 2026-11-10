@@ -1135,7 +1135,9 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   accessible to group or others, whose key does not belong to `ca.pem`, whose
   `ca.pem` holds anything besides the one certificate (it is served
   verbatim), whose `ca.json` does not describe `ca.pem`, or whose CA does not
-  permit every public name.
+  permit every public name. With the server verifier the directory also
+  holds `device-token-answers.json`, the last good answers of decision Q117
+  ([§ Hub outages](#device-token-hub-outages)); no other file is needed.
 - `serve-remote rotate-ca` replaces the key, certificate and metadata, each
   written to a temporary file at its final mode and renamed into place
   (`ca.json` last). With the OS store the new key is stored (and read back)
@@ -1220,17 +1222,72 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
     server would (the decision leaves this implicit; it is followed here because the
     expiry is the server's statement, not an assumption).
   - **A token never accepted.** A token without a last good answer, asked
-    about while the server does not answer, is refused `503` with the JSON
-    body `{"error": "remote_proxy_token_verifier_unavailable", "message":
-...}`, which names the cause; it is asked about again on its next
+    about while the server does not answer, is refused `503` with a JSON
+    body whose `error` is `remote_proxy_token_verifier_unavailable` and
+    whose `message` names the cause; it is asked about again on its next
     use.
   - **Bounds.** The last good answers are bounded by the positive cache's
     limit (4096 tokens). When the limit is reached the oldest answer goes
     first, but never the answer of a token an open connection holds (the
     decision leaves this implicit too; evicting one would turn an outage
-    into a refusal of a working tunnel). They are held in memory only: a
-    proxy restarted while the server is unreachable refuses every token
-    `503` until the server answers.
+    into a refusal of a working tunnel). With more open tokens than the
+    limit, every held answer is kept and nothing new is added until one is
+    released.
+  - **Kept across restarts** (operator decision, 2026-11-10, answering the
+    restart question of the first Q117 record). The last good answers are
+    written to `device-token-answers.json` in `--state-dir` and loaded at
+    start, so a proxy restarted while the server is unreachable still
+    serves the tokens it had accepted before the restart, both new
+    connections and the capture sessions they held before it. Only the
+    server verifier keeps the file; a file verifier (`--device-tokens`,
+    `--token-verifier file:`) neither reads nor writes it.
+  - **The file's contents.** One JSON document,
+    `{"format": "ah-device-token-answers/v1", "answers": [...]}`, each
+    answer `{"token_sha256", "device_id", "expires_at", "accepted_at"}`: the
+    lowercase hex SHA-256 of the token, the device id the server named, the
+    expiry it gave (`null` for none) and when the server last gave an answer
+    with these values (RFC 3339). It names no token and holds nothing a
+    client can present: the proxy hashes whatever a client sends, so a
+    digest read from the file is not a token. The digest is the one the
+    positive cache, the capture sessions (`token_sha256`) and the server
+    already use, an unkeyed SHA-256. That is sufficient because a device
+    token carries 256 bits from the operating system's secure random
+    generator (decision Q1; the server mints it with `OsRng`): neither a
+    dictionary nor a brute-force search of the digest is feasible, so a key
+    or salt would add nothing, and the server stores the same digest.
+  - **Its permissions.** The file has mode `0600` and is owned by the
+    proxy's user, in the owner-only state directory. Every write creates a
+    new temporary file beside it with `O_CREAT | O_EXCL` and mode `0600` (so
+    it never exists at a wider mode and never follows a planted symlink),
+    writes the document, `fsync`s it, renames it over the file and syncs
+    the directory, as `ca.json` is written. The proxy reads the file
+    through `O_NOFOLLOW` and checks the open descriptor: a symlink, a file
+    that is not regular, a file owned by another user, or one with any
+    group or other permission bit is not loaded. That is logged at `warn`,
+    naming the path and the mode, and the file is treated as empty. The
+    next write repairs it: the rename replaces the symlink or the file
+    itself with a fresh `0600` file and never writes through it.
+  - **When it is written.** An answer that is added, or whose device id or
+    expiry changed, is written at most 5 seconds after the change, with
+    every change of those 5 seconds in one write. A refreshed answer whose
+    values are unchanged does not trigger a write, so the file is not
+    rewritten on every request or every cache lapse. A removal (the server
+    answered revoked, expired or unknown, or the expiry passed) is written
+    at once, before the refusal is answered, so a rejected token is never
+    in the file a later start loads. A write that fails is logged at `warn`
+    and tried again with the next change. A crash can lose at most the
+    additions of the last 5 seconds; each lost token is asked about again
+    at its next use, and is refused `503` only if the server is also
+    unreachable then.
+  - **At start.** Entries whose `expires_at` has passed are dropped at
+    load, and so are malformed ones (a digest that is not 64 lowercase hex
+    characters, an empty device id), each logged at `warn` without naming
+    the token or its digest. The newest 4096 by `accepted_at` are kept. A
+    file that does not exist, cannot be read or parsed, or has another
+    `format` is treated as empty and logged (except when it does not
+    exist); it never stops the start. A loaded answer is a last good answer
+    like any other, not a fresh one: the token is asked about at its first
+    use, and the loaded answer is used only when that ask gets no answer.
   - **Recorded.** The first answer from a last good answer in an outage is
     logged once at `warn` ("the Agent Harbor server does not answer device
     token introspection; accepting tokens on their last good answer"), and
@@ -1240,7 +1297,10 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
     ([Remote-LLM-Proxy.md § Observability](Remote-LLM-Proxy.md#observability-the-admin-surface)).
   - **The cost.** During a server outage a revoked token keeps working
     until the server answers again, and a token revoked while the server
-    could not be reached is refused only from then on. With the server
+    could not be reached is refused only from then on. That holds across a
+    proxy restart too: a token revoked on the server while the proxy could
+    not reach it is served from the file after a restart until the server
+    answers. With the server
     answering, a revocation is seen within `--token-cache-ttl`, as before.
   - _Rationale:_ revoking a device credential is extremely rare, while hub
     downtime is common, especially during development. Before Q117 one
