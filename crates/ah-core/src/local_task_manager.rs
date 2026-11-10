@@ -64,6 +64,9 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::ScreenBacklogRequest(_) => "ScreenBacklogRequest",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
         TaskManagerMessage::RecorderControlVerdict(_) => "RecorderControlVerdict",
+        TaskManagerMessage::PrepareUpgrade(_) => "PrepareUpgrade",
+        TaskManagerMessage::RunnerReplacing(_) => "RunnerReplacing",
+        TaskManagerMessage::UpgradePrepared(_) => "UpgradePrepared",
     }
 }
 
@@ -3047,6 +3050,19 @@ impl GenericLocalTaskManager {
                     tracing::trace!(
                         session_id = %session_id,
                         "Ignoring ScreenBacklogRequest frame on local task manager socket"
+                    );
+                }
+                Ok(
+                    TaskManagerMessage::PrepareUpgrade(_)
+                    | TaskManagerMessage::RunnerReplacing(_)
+                    | TaskManagerMessage::UpgradePrepared(_),
+                ) => {
+                    // The upgrade frames belong to the per-user daemon's
+                    // recording aggregator (Live-Upgrades "Stop and resume");
+                    // this task manager drives no upgrades.
+                    tracing::trace!(
+                        session_id = %session_id,
+                        "Ignoring an upgrade frame on local task manager socket"
                     );
                 }
                 Ok(TaskManagerMessage::RegisterRecorderControl(_)) => {

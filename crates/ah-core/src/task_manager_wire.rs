@@ -244,11 +244,156 @@ pub enum TaskManagerMessage {
     /// unconditionally. Appended last to keep every prior SSZ union selector
     /// stable.
     ScreenBacklogRequest(u8),
+    /// Task manager → recorder: prepare to replace the agent executable
+    /// (Live-Upgrades "Stop and resume", step 1). The runner waits for a safe
+    /// checkpoint, captures the session, copies the agent's native session
+    /// files, fences its viewers and answers with [`Self::UpgradePrepared`].
+    /// It does not stop the agent. A recorder that predates this frame fails
+    /// to decode it, logs it as an unknown payload and goes on, so the daemon
+    /// may send it to any runner. Appended last to keep every prior SSZ union
+    /// selector stable.
+    PrepareUpgrade(PrepareUpgradePayload),
+    /// Recorder → follower (and the task manager, which follows the session):
+    /// the runner is about to replace the agent (Live-Upgrades step 2, the
+    /// fence). From this frame on a viewer draws the upgrade placeholder and
+    /// buffers keystrokes instead of sending them. Appended last to keep every
+    /// prior SSZ union selector stable.
+    RunnerReplacing(RunnerReplacingPayload),
+    /// Recorder → task manager: the answer to [`Self::PrepareUpgrade`], once
+    /// the runner has fenced its viewers or has aborted the transition.
+    /// Appended last to keep every prior SSZ union selector stable.
+    UpgradePrepared(UpgradePreparedPayload),
 }
 
 /// The version byte of [`TaskManagerMessage::ScreenBacklogRequest`] this build
 /// sends and understands.
 pub const SCREEN_BACKLOG_REQUEST_CURRENT: u8 = 1;
+
+/// Payload of [`TaskManagerMessage::PrepareUpgrade`].
+///
+/// Both fields are UTF-8 text carried as bytes, like every payload of this
+/// union, and are what the daemon's own recheck found: they identify the
+/// pending change the runner is asked to prepare for, and are not trusted
+/// further than that (the runner starts nothing from them in this step).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct PrepareUpgradePayload {
+    /// The agent executable a new launch would run now.
+    pub target_agent: Vec<u8>,
+    /// The Agent Harbor build the new runner starts from (its runtime root).
+    pub target_runner: Vec<u8>,
+}
+
+impl PrepareUpgradePayload {
+    pub fn new(target_agent: &str, target_runner: &str) -> Self {
+        Self {
+            target_agent: target_agent.as_bytes().to_vec(),
+            target_runner: target_runner.as_bytes().to_vec(),
+        }
+    }
+
+    pub fn target_agent_text(&self) -> String {
+        String::from_utf8_lossy(&self.target_agent).into_owned()
+    }
+
+    pub fn target_runner_text(&self) -> String {
+        String::from_utf8_lossy(&self.target_runner).into_owned()
+    }
+}
+
+/// [`RunnerReplacingPayload::reason`] of an agent upgrade.
+pub const RUNNER_REPLACING_UPGRADE: &str = "upgrade";
+
+/// Payload of [`TaskManagerMessage::RunnerReplacing`].
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct RunnerReplacingPayload {
+    /// The `runner_generation` of the runner that is being replaced.
+    pub generation: u64,
+    /// Why: [`RUNNER_REPLACING_UPGRADE`].
+    pub reason: Vec<u8>,
+    /// The agent version that stops; `?` when it is not known.
+    pub from: Vec<u8>,
+    /// The agent version that resumes; `?` when it is not known.
+    pub to: Vec<u8>,
+}
+
+impl RunnerReplacingPayload {
+    /// The fence of an agent upgrade from `from` to `to`.
+    pub fn upgrade(generation: u64, from: &str, to: &str) -> Self {
+        Self {
+            generation,
+            reason: RUNNER_REPLACING_UPGRADE.as_bytes().to_vec(),
+            from: from.as_bytes().to_vec(),
+            to: to.as_bytes().to_vec(),
+        }
+    }
+
+    pub fn reason_text(&self) -> String {
+        String::from_utf8_lossy(&self.reason).into_owned()
+    }
+
+    pub fn from_text(&self) -> String {
+        String::from_utf8_lossy(&self.from).into_owned()
+    }
+
+    pub fn to_text(&self) -> String {
+        String::from_utf8_lossy(&self.to).into_owned()
+    }
+}
+
+/// How a runner answered [`TaskManagerMessage::PrepareUpgrade`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpgradePrepareOutcome {
+    /// The runner fenced its viewers: the transition goes on.
+    Fenced,
+    /// The runner did not fence (input arrived before the fence, or the
+    /// request could not be carried out); the detail says why.
+    Aborted,
+}
+
+/// Payload of [`TaskManagerMessage::UpgradePrepared`].
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct UpgradePreparedPayload {
+    /// [`UPGRADE_PREPARED_FENCED`] or [`UPGRADE_PREPARED_ABORTED`].
+    pub outcome: u8,
+    /// For an abort, why (`input` is the spec's reason for input before the
+    /// fence); empty for a fence.
+    pub detail: Vec<u8>,
+}
+
+/// [`UpgradePreparedPayload::outcome`]: the runner fenced.
+pub const UPGRADE_PREPARED_FENCED: u8 = 1;
+/// [`UpgradePreparedPayload::outcome`]: the runner aborted.
+pub const UPGRADE_PREPARED_ABORTED: u8 = 0;
+
+impl UpgradePreparedPayload {
+    pub fn fenced() -> Self {
+        Self {
+            outcome: UPGRADE_PREPARED_FENCED,
+            detail: Vec::new(),
+        }
+    }
+
+    pub fn aborted(reason: &str) -> Self {
+        Self {
+            outcome: UPGRADE_PREPARED_ABORTED,
+            detail: reason.as_bytes().to_vec(),
+        }
+    }
+
+    /// The outcome; one this build does not know reads as an abort, never as
+    /// a fence.
+    pub fn outcome(&self) -> UpgradePrepareOutcome {
+        if self.outcome == UPGRADE_PREPARED_FENCED {
+            UpgradePrepareOutcome::Fenced
+        } else {
+            UpgradePrepareOutcome::Aborted
+        }
+    }
+
+    pub fn detail_text(&self) -> String {
+        String::from_utf8_lossy(&self.detail).into_owned()
+    }
+}
 
 /// [`TaskManagerMessage::RecorderControlVerdict`]: the registration was
 /// authorised and the connection is the session's recorder control route.
@@ -1730,6 +1875,86 @@ mod tests {
             "the capability leaked into Debug output: {printed}"
         );
         assert!(printed.contains("ses-1"), "{printed}");
+    }
+
+    /// The upgrade frames of Live-Upgrades "Stop and resume" (steps 1 and 2) are
+    /// APPENDED to the SSZ union after `ScreenBacklogRequest`, in the order the
+    /// spec introduces them, so every earlier selector keeps its byte; each
+    /// round-trips with its fields, and a payload that is not UTF-8 reads back
+    /// lossily rather than failing the decode.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn upgrade_frames_are_appended_and_round_trip() {
+        use ssz::Encode;
+        let mut log = WireFailureLog::new("upgrade-frames");
+        let screen = TaskManagerMessage::ScreenBacklogRequest(SCREEN_BACKLOG_REQUEST_CURRENT);
+        let prepare = TaskManagerMessage::PrepareUpgrade(PrepareUpgradePayload::new(
+            "/nix/store/new-claude/bin/claude",
+            "/nix/store/new-ah",
+        ));
+        let replacing = TaskManagerMessage::RunnerReplacing(RunnerReplacingPayload::upgrade(
+            7, "2.1.312", "2.1.320",
+        ));
+        let prepared = TaskManagerMessage::UpgradePrepared(UpgradePreparedPayload::fenced());
+        let aborted = TaskManagerMessage::UpgradePrepared(UpgradePreparedPayload::aborted("input"));
+        log.record(format!(
+            "screen={} prepare={} replacing={} prepared={}",
+            screen.as_ssz_bytes()[0],
+            prepare.as_ssz_bytes()[0],
+            replacing.as_ssz_bytes()[0],
+            prepared.as_ssz_bytes()[0]
+        ));
+        let base = screen.as_ssz_bytes()[0];
+        assert_eq!(base, 25, "existing selectors must not move");
+        assert_eq!(prepare.as_ssz_bytes()[0], base + 1);
+        assert_eq!(replacing.as_ssz_bytes()[0], base + 2);
+        assert_eq!(prepared.as_ssz_bytes()[0], base + 3);
+
+        for frame in [
+            prepare.clone(),
+            replacing.clone(),
+            prepared,
+            aborted.clone(),
+        ] {
+            let (mut writer, mut reader) = tokio::io::duplex(1024);
+            frame.write_to(&mut writer).await.expect("write upgrade frame");
+            let decoded =
+                TaskManagerMessage::read_from(&mut reader).await.expect("read upgrade frame");
+            log.record(format!("frame={frame:?} decoded={decoded:?}"));
+            assert_eq!(decoded, frame);
+        }
+
+        let TaskManagerMessage::PrepareUpgrade(request) = prepare else {
+            unreachable!()
+        };
+        assert_eq!(
+            request.target_agent_text(),
+            "/nix/store/new-claude/bin/claude"
+        );
+        assert_eq!(request.target_runner_text(), "/nix/store/new-ah");
+        let TaskManagerMessage::RunnerReplacing(fence) = replacing else {
+            unreachable!()
+        };
+        assert_eq!(fence.generation, 7);
+        assert_eq!(fence.reason_text(), RUNNER_REPLACING_UPGRADE);
+        assert_eq!(
+            (fence.from_text(), fence.to_text()),
+            ("2.1.312".into(), "2.1.320".into())
+        );
+        let TaskManagerMessage::UpgradePrepared(reply) = aborted else {
+            unreachable!()
+        };
+        assert_eq!(reply.outcome(), UpgradePrepareOutcome::Aborted);
+        assert_eq!(reply.detail_text(), "input");
+        assert_eq!(
+            UpgradePreparedPayload {
+                outcome: 200,
+                detail: vec![0xff]
+            }
+            .outcome(),
+            UpgradePrepareOutcome::Aborted,
+            "an outcome this build does not know is never read as a fence"
+        );
     }
 
     /// The publication barrier must be announced *in band* and strictly after

@@ -163,6 +163,9 @@ struct RecordingAggregatorInner {
     /// Sessions whose recorder control link has registered with this daemon,
     /// so a later registration is logged as a reconnection.
     control_links_seen: Mutex<HashSet<String>>,
+    /// What the runners last said about an agent upgrade
+    /// ([`RecordingAggregator::upgrade_frames`]).
+    upgrade_frames: crate::upgrade_frames::UpgradeFrames,
     /// The same for its event producers (`event_producer`, `runner`). Kept
     /// apart from the connection bookkeeping, which a control link also
     /// registers in.
@@ -299,6 +302,7 @@ impl RecordingAggregator {
                 adoption: tokio::sync::Mutex::new(()),
                 startup_reconciliation_candidates,
                 control_links_seen: Mutex::new(HashSet::new()),
+                upgrade_frames: crate::upgrade_frames::UpgradeFrames::default(),
                 event_producers_seen: Mutex::new(HashSet::new()),
             }),
             prompt_controller: None,
@@ -406,6 +410,13 @@ impl RecordingAggregator {
     pub fn with_live_runner_probe(mut self, probe: Option<LiveRunnerProbe>) -> Self {
         self.live_runner = probe;
         self
+    }
+
+    /// What the runners last said about an agent upgrade: their answers to
+    /// `PrepareUpgrade` and their `RunnerReplacing` fences
+    /// (`specs/Live-Upgrades.md` § Stop and resume). Shared by clone.
+    pub fn upgrade_frames(&self) -> crate::upgrade_frames::UpgradeFrames {
+        self.inner.upgrade_frames.clone()
     }
 
     #[doc(hidden)]
@@ -1710,11 +1721,36 @@ impl RecordingAggregator {
             | TaskManagerMessage::PromptDeliveryAck(_)
             | TaskManagerMessage::PromptSubscriberReady(_)
             | TaskManagerMessage::TerminalStatusPublished(_)
-            | TaskManagerMessage::DeliverQuestionAnswer(_) => {
+            | TaskManagerMessage::DeliverQuestionAnswer(_)
+            | TaskManagerMessage::PrepareUpgrade(_) => {
                 warn!(
                     session_id = %session_id,
                     "Discarding server-to-recorder frame received on task_manager_sock"
                 );
+            }
+            // The runner's fence and its answer to `PrepareUpgrade`
+            // (Live-Upgrades "Stop and resume" steps 1 and 2): kept for the
+            // daemon's upgrade driver, which reads them with
+            // `RecordingAggregator::upgrade_frames`.
+            TaskManagerMessage::RunnerReplacing(payload) => {
+                info!(
+                    session_id = %session_id,
+                    generation = payload.generation,
+                    reason = %payload.reason_text(),
+                    from = %payload.from_text(),
+                    to = %payload.to_text(),
+                    "runner is replacing the agent"
+                );
+                self.inner.upgrade_frames.note_replacing(session_id, payload);
+            }
+            TaskManagerMessage::UpgradePrepared(payload) => {
+                info!(
+                    session_id = %session_id,
+                    outcome = ?payload.outcome(),
+                    detail = %payload.detail_text(),
+                    "runner answered the upgrade preparation"
+                );
+                self.inner.upgrade_frames.note_prepared(session_id, payload);
             }
             TaskManagerMessage::RegisterSession(_) => {
                 // Two RegisterSessions in a row is illegal; the aggregator
@@ -2046,6 +2082,9 @@ fn variant_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::TerminalStatusPublished(_) => "TerminalStatusPublished",
         TaskManagerMessage::ProducerDrained(_) => "ProducerDrained",
         TaskManagerMessage::ScreenBacklogRequest(_) => "ScreenBacklogRequest",
+        TaskManagerMessage::PrepareUpgrade(_) => "PrepareUpgrade",
+        TaskManagerMessage::RunnerReplacing(_) => "RunnerReplacing",
+        TaskManagerMessage::UpgradePrepared(_) => "UpgradePrepared",
     }
 }
 

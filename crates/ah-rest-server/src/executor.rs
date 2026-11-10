@@ -4188,6 +4188,36 @@ impl TaskExecutor {
         Ok(())
     }
 
+    /// Ask the runner of `session_id` to prepare an agent upgrade
+    /// (`specs/Live-Upgrades.md` § Stop and resume, step 1) over its control
+    /// connection. Only that connection: the request is not bytes for the
+    /// agent's terminal, so the session socket fallback of
+    /// [`Self::deliver_terminal_control`] (where the frame would be ignored as
+    /// input noise) is not tried, and a session with no control connection is
+    /// an error the caller retries.
+    pub async fn prepare_upgrade(
+        &self,
+        session_id: &str,
+        target_agent: &str,
+        target_runner: &str,
+    ) -> anyhow::Result<()> {
+        let sender = {
+            let guard = self.recorder_senders.lock().await;
+            guard.get(session_id).cloned()
+        };
+        let frame = TaskManagerMessage::PrepareUpgrade(
+            ah_core::task_manager_wire::PrepareUpgradePayload::new(target_agent, target_runner),
+        );
+        sender
+            .ok_or_else(|| {
+                anyhow::anyhow!("no recorder control connection available for session {session_id}")
+            })?
+            .send(frame)
+            .map_err(|_| {
+                anyhow::anyhow!("the recorder control connection of session {session_id} closed")
+            })
+    }
+
     /// Every route a recorder is registered under, sharing this executor's
     /// state.
     fn recorder_routes(&self) -> RecorderRoutes {
@@ -8984,6 +9014,9 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::TerminalStatusPublished(_) => "TerminalStatusPublished",
         TaskManagerMessage::ProducerDrained(_) => "ProducerDrained",
         TaskManagerMessage::ScreenBacklogRequest(_) => "ScreenBacklogRequest",
+        TaskManagerMessage::PrepareUpgrade(_) => "PrepareUpgrade",
+        TaskManagerMessage::RunnerReplacing(_) => "RunnerReplacing",
+        TaskManagerMessage::UpgradePrepared(_) => "UpgradePrepared",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
         TaskManagerMessage::RecorderControlVerdict(_) => "RecorderControlVerdict",
     }
@@ -9928,6 +9961,15 @@ async fn handle_recorder_connection(
             }
             Ok(TaskManagerMessage::RecorderControlVerdict(_)) => {
                 debug!(session = %session_id, "Received a recorder-control verdict on REST executor socket; ignoring");
+            }
+            Ok(
+                TaskManagerMessage::PrepareUpgrade(_)
+                | TaskManagerMessage::RunnerReplacing(_)
+                | TaskManagerMessage::UpgradePrepared(_),
+            ) => {
+                // Upgrade frames belong to the per-user daemon's recording
+                // aggregator; this executor drives no agent upgrades.
+                debug!(session = %session_id, "Received an upgrade frame on REST executor socket; ignoring");
             }
             Ok(TaskManagerMessage::ScreenBacklogRequest(_)) => {
                 // A viewer's request, read by the recorder's session socket. The

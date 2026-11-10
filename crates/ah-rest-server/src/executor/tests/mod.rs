@@ -7609,6 +7609,52 @@ async fn the_executor_socket_cannot_take_a_sessions_recorder_route() -> anyhow::
     Ok(())
 }
 
+/// `prepare_upgrade` (Live-Upgrades "Stop and resume", step 1) reaches the
+/// recorder the daemon's aggregator attached, with its fields, and is an
+/// error for a session with no control connection: it does not fall back to a
+/// session socket, where it would be dropped as noise.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn prepare_upgrade_reaches_the_attached_recorder_and_never_falls_back() -> anyhow::Result<()>
+{
+    let mut log = ExecutorFailureLog::new("executor-prepare-upgrade");
+    let db = Arc::new(Database::open_in_memory().await?);
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+    let session_id = "cli-launched-session";
+    let error = executor
+        .prepare_upgrade(session_id, "/new/claude", "/new/ah")
+        .await
+        .expect_err("no control connection");
+    let _ = writeln!(log.file, "unattached: {error:#}");
+    assert!(
+        error.to_string().contains("no recorder control connection"),
+        "{error:#}"
+    );
+
+    let owner = ah_core::recorder_control::RecorderControlCapability::mint();
+    let (sender, mut recorder) = mpsc::unbounded_channel::<TaskManagerMessage>();
+    // A session socket the session announces must not be used for it.
+    executor
+        .attach_recorder_control(
+            &test_claim(session_id, &owner),
+            sender,
+            Some(PathBuf::from("/nonexistent/session.sock")),
+        )
+        .await?;
+    let _verdict = recorder.recv().await;
+    executor.prepare_upgrade(session_id, "/new/claude", "/new/ah").await?;
+    let frame = timeout(Duration::from_secs(5), recorder.recv()).await?;
+    let _ = writeln!(log.file, "attached: {frame:?}");
+    assert_eq!(
+        frame,
+        Some(TaskManagerMessage::PrepareUpgrade(
+            ah_core::task_manager_wire::PrepareUpgradePayload::new("/new/claude", "/new/ah")
+        ))
+    );
+    Ok(())
+}
+
 /// A recorder adopted from the per-user daemon's aggregator
 /// (`attach_recorder_control`) is reached by every terminal route — the
 /// one CLI-launched sessions had none of — and a terminal with no route
