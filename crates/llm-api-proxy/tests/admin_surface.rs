@@ -269,7 +269,7 @@ async fn provider_with_limit_headers(dir: &Path) -> (ProviderSim, i64) {
 
 /// Every family `serve-remote` exports (`specs/Remote-LLM-Proxy.md`
 /// § Metrics), without the prefix.
-const SERVE_REMOTE_FAMILIES: [&str; 23] = [
+const SERVE_REMOTE_FAMILIES: [&str; 25] = [
     "requests_total",
     "active_requests",
     "request_duration_seconds",
@@ -292,6 +292,8 @@ const SERVE_REMOTE_FAMILIES: [&str; 23] = [
     "ingest_buffer_entries",
     "ingest_dropped_total",
     "ingest_rejected_total",
+    "token_verifier_last_good_tokens",
+    "token_verifier_stale_acceptances_total",
     "ca_not_after_timestamp_seconds",
 ];
 
@@ -635,6 +637,10 @@ async fn serve_remote_status_and_metrics_report_the_inner_state() {
     log.check(
         json["ingest"].is_null(),
         "no limit reporter without a server",
+    );
+    log.check(
+        json["verifier"].is_null(),
+        "no last good answers with a file verifier (decision Q117)",
     );
     assert_secret_free(&mut log, "status", &text);
 

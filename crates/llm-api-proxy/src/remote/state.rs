@@ -1352,12 +1352,21 @@ pub(crate) enum OwnerOnlyReadError {
 /// descriptor, so it cannot be swapped between the check and the read
 /// (<https://pubs.opengroup.org/onlinepubs/9699919799/functions/open.html>).
 /// Used for the CA key and for the proxy's server service token.
-#[cfg(unix)]
 pub(crate) fn read_owner_only(path: &Path) -> Result<String, OwnerOnlyReadError> {
-    use std::io::Read as _;
+    read_owner_only_bounded(path, u64::MAX)
+}
+
+/// [`read_owner_only`], refusing a file larger than `max_bytes` (an `Io`
+/// error of kind `InvalidData`) without reading more than one byte past
+/// the bound, so a huge file cannot exhaust memory.
+#[cfg(unix)]
+pub(crate) fn read_owner_only_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<String, OwnerOnlyReadError> {
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     let io_error = |action: &'static str| move |source| OwnerOnlyReadError::Io { action, source };
-    let mut file = fs::OpenOptions::new()
+    let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
@@ -1373,19 +1382,43 @@ pub(crate) fn read_owner_only(path: &Path) -> Result<String, OwnerOnlyReadError>
     if mode & 0o077 != 0 || metadata.uid() != effective_uid() {
         return Err(OwnerOnlyReadError::Permissions { mode });
     }
-    let mut text = String::new();
-    file.read_to_string(&mut text).map_err(io_error("read"))?;
-    Ok(text)
+    read_bounded(file, max_bytes)
 }
 
 #[cfg(not(unix))]
-pub(crate) fn read_owner_only(path: &Path) -> Result<String, OwnerOnlyReadError> {
+pub(crate) fn read_owner_only_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<String, OwnerOnlyReadError> {
     // Windows ACLs are not mode bits; the file's ACL is the operator's
     // responsibility there.
-    fs::read_to_string(path).map_err(|source| OwnerOnlyReadError::Io {
-        action: "read",
+    let file = fs::File::open(path).map_err(|source| OwnerOnlyReadError::Io {
+        action: "open",
         source,
-    })
+    })?;
+    read_bounded(file, max_bytes)
+}
+
+/// Read `file` as UTF-8, at most `max_bytes` of it.
+fn read_bounded(file: fs::File, max_bytes: u64) -> Result<String, OwnerOnlyReadError> {
+    use std::io::Read as _;
+    let mut text = String::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_string(&mut text)
+        .map_err(|source| OwnerOnlyReadError::Io {
+            action: "read",
+            source,
+        })?;
+    if text.len() as u64 > max_bytes {
+        return Err(OwnerOnlyReadError::Io {
+            action: "read",
+            source: io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("larger than {max_bytes} bytes"),
+            ),
+        });
+    }
+    Ok(text)
 }
 
 /// Read `ca-key.pem` through [`read_owner_only`].
@@ -1432,7 +1465,7 @@ fn create_state_dir(dir: &Path) -> Result<(), CaStateError> {
 /// never follows a planted symlink), are synced, and the file is renamed over
 /// `path` (`rename(2)` replaces the target atomically). See
 /// <https://pubs.opengroup.org/onlinepubs/9699919799/functions/rename.html>.
-fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), CaStateError> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), CaStateError> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("ca");
     let nonce = uuid::Uuid::new_v4().simple().to_string();

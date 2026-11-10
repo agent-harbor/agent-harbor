@@ -1216,7 +1216,13 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
     not active (revoked, expired or unknown), at admission or at
     revalidation, ends it at once: the request is refused `401`, every
     capture session issued under the token is closed, and its last good
-    answer is dropped. The `expires_at` of the last good answer is the
+    answer is dropped. A result whose `active` is `false` is such an answer
+    whatever else it holds (a `reason` the proxy does not know counts as
+    `unknown`), never a malformed one. Of two asks about one token in
+    flight together, the answer to the later one decides: an `active`
+    answer that arrives after a later ask was answered revoked neither
+    restores the last good answer nor admits the request it answers. The
+    `expires_at` of the last good answer is the
     server's own answer too: once it has passed, an ask the server does not
     answer treats the token as expired (`401`, its sessions closed), as the
     server would (the decision leaves this implicit; it is followed here because the
@@ -1283,8 +1289,9 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
     load, and so are malformed ones (a digest that is not 64 lowercase hex
     characters, an empty device id), each logged at `warn` without naming
     the token or its digest. The newest 4096 by `accepted_at` are kept. A
-    file that does not exist, cannot be read or parsed, or has another
-    `format` is treated as empty and logged (except when it does not
+    file that does not exist, cannot be read or parsed, is larger than
+    16 MiB (far more than 4096 answers need; it is not read past that), or
+    has another `format` is treated as empty and logged (except when it does not
     exist); it never stops the start. A loaded answer is a last good answer
     like any other, not a fresh one: the token is asked about at its first
     use, and the loaded answer is used only when that ask gets no answer.
