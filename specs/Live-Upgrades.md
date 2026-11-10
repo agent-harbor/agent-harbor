@@ -1453,11 +1453,16 @@ from, to }`. From this frame on, viewers draw the placeholder
 <agent>` command's own definition: its positional prompt and
      `--prompt-file <path>` are removed; every argument after `--` stays; the
      resume option and the native session id are appended after the `--`
-     (`-- --resume <id>`), after any `--` arguments the launch already had.
+     (`-- --resume <id>`), after any `--` arguments the launch already had,
+     except an earlier `--resume` among them: the launch of a runner that a
+     hand-over started carries one, and it is replaced, not repeated.
    - **The recorder.** The hand-off also carries `recorder`, the old runner's
      recorder settings (passthrough or not, headless, the task manager socket,
-     the agent's software, model and monitoring flags), so the successor is the
-     same kind of recorder with the same daemon link. `ah agent record --adopt
+     the agent's software, model and monitoring flags, and whether it delivers
+     its events on the task manager's socket directly, which the successor's
+     spawn would otherwise lose with the session's other variables), so the
+     successor is the same kind of recorder with the same daemon link. It also
+     names where the successor writes its generation manifest. `ah agent record --adopt
 <file>` applies them before it builds its monitor, so a flag the file
      carries needs no command line.
 5. **Hand over the files.** The old runner flushes and closes the `.ahr`,
