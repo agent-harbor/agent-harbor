@@ -1332,12 +1332,18 @@ was given, and so it does not schedule evaluations.
   `deadline_step`: a category that is not permitted may only `continue`, and a
   session held on its question receives nothing.
 
-The operator's decision leaves three questions open. These are proposed and not
-approved:
+- **An evaluation that defers** (operator decision, 2026-11-10). An evaluation
+  that delivers nothing re-plans the item at the next scheduled point on its
+  elapsed schedule: the next point at which the autonomy curve or the warmth
+  estimate changes. The curve changes where its defer window ends and where its
+  ramp ends; past its plateau it never changes again, so only a new warmth
+  estimate plans the item again. A deadline the item was already evaluated at
+  is not evaluated a second time. Without this rule nothing would evaluate the
+  item again.
 
-- ☐ _An evaluation that defers._ Under `cache-deadline`, a deadline evaluation
-  that defers re-plans the item on the elapsed schedule. Without that, nothing
-  would evaluate the item again.
+The operator's decision left two more questions open. These are proposed and
+not approved:
+
 - ☐ _When warmth is judged._ Warmth is judged when the evaluation is planned or
   re-planned, not when it fires. For lifetimes of ten minutes or less, the fire
   time falls inside the estimate's reach margin, where the state reads
