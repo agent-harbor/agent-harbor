@@ -1039,6 +1039,16 @@
     - [x] Configuration.md, Agent-Question-Automation.md and the inventory document the option.
 
 *** Verification
+    - test_name: test_a_replan_inside_the_reach_margin_keeps_the_judged_deadline / test_a_hold_after_a_deferred_evaluation_does_not_bring_it_back
+      file: crates/ah-rest-server/src/evaluation_scheduler_tests.rs
+      description: Unit, through the runner's own Tracked path. A deadline passed during a hold fires on release although the estimate now reads expiring (the deadline judged at the last basis change is kept), and a cache gone cold drops it; a hold after a deferred evaluation does not bring back the acting-bias point (positions on the elapsed schedule, not wall times). The defer test now also requires a deferred deadline evaluation to re-plan at the acting bias (2 h), not at the end of the defer window (1 h).
+      status: passing 2026-11-10
+      falsifying_mutation: Re-planning on the estimate as it reads now fails the reach-margin test; planning the curve's changes before the acting-bias point fails the defer test (both applied 2026-11-10: red, each only its own test; reverted)
+    - test_name: e2e_scheduler_never_steers_a_session_held_on_its_question / e2e_scheduler_answers_a_permitted_question_at_the_acting_bias / e2e_scheduler_continues_before_a_warm_cache_expires / test_manager_request_survives_an_update_and_a_restart
+      file: crates/ah-rest-server/tests/evaluation_scheduler_rest.rs
+      description: Higher layer. A session held on a confirmation, whose Manager chooses continue, receives nothing at the acting bias although the Manager was asked (the blocker); its permitted twin (questions in --auto-answer) answers the real feedback request; under cache-deadline a warm 5-minute API cache is continued at 4 min and not 1 s before; a task's Manager settings survive a status update and a reopened store. The acting-bias test now waits QUIET after its delivery and requires no second one.
+      status: passing 2026-11-10
+      falsifying_mutation: Before the fix, the held-question test failed with the Manager's continue delivered (2026-11-10: red; the fix is the seam refusal and deadline_step applied to every evaluation). a_steer_never_reaches_a_session_held_on_its_question (crates/ah-manager-agent) was red against the same tree.
     - test_name: test_first_evaluation_per_timing_mode / test_acting_bias_the_curve_never_reaches_plans_no_elapsed_evaluation / test_an_evaluation_that_defers_replans_on_the_elapsed_schedule / test_a_hold_pauses_the_elapsed_schedule_and_not_the_deadline / test_a_delivered_evaluation_plans_nothing_more / test_warmth_is_judged_when_planned_not_when_fired
       file: crates/ah-rest-server/src/evaluation_scheduler_tests.rs
       description: Unit. The scheduler's timer rules (specs/Manager-Agent.md § The evaluation scheduler): the first evaluation per mode and when a deadline does not apply; an acting bias the curve never reaches; a deferred evaluation re-planned at the acting bias, then the curve's next change, never the same deadline twice, a new deadline taken; a hold pausing the elapsed schedule but not the deadline; nothing after a delivery; a timed move to expiring does not re-plan, a new deadline or a cold cache does.
@@ -1091,7 +1101,8 @@
     - Nothing reports that the operator has an item open, so no item is held in production (=EvaluationHolds= has no producer). The task-details page or the terminal must report the item it shows; the API for that needs a spec (☐ Open in the same section).
     - manager.acting-bias (0.5) is proposed, for the operator to confirm; the key is not read from configuration yet (the default is built in).
     - The loop driver's TS Manager also answers questions of agent-harbor-engine tasks. The server's scheduler may now evaluate the same item; the delivery's re-check of the wait keeps the second from delivering after the first, but the two can race while both decide. The operator should say whether the scheduler skips sessions a loop driver manages.
-    - A Manager steer to a session held on an approval gate approves the gated operation, and a permitted answer always approves whatever it says; =questions= alone also permits answering a permission gate. The deadline evaluation avoids the first; the delivery seam must fix all three. issues/2026-11-05-a-manager-steer-to-a-session-held-on-an-approval-gate-approves-it.org.
+    - A permitted answer to a held approval gate always approves whatever it says, and =questions= alone permits answering a permission gate (the steer half is fixed: ManagerDelivery::carry_out refuses anything but an answer to a held session). issues/2026-11-05-a-manager-steer-to-a-session-held-on-an-approval-gate-approves-it.org.
+    - Continuations and branches of a task (session_continuation.rs, the branch handlers) and mock_dependencies.rs do not carry the task's manager_request, so a continued session is evaluated under the narrowest boundary.
 
 *** Deviations
     - Evaluation scheduler (2026-11-10): a session with no stored --auto-answer set (a direct session, or a task that named none) is evaluated under the narrowest boundary (continue only), not the engine-derived default of all: the server does not know the engine a session ran under. Recorded in specs/Manager-Agent.md § The evaluation scheduler, "How it is built".

@@ -85,6 +85,9 @@ const RECENT_MESSAGES: usize = 5;
 /// How much of each message it shows.
 const MESSAGE_CHARS: usize = 2_000;
 
+/// How soon a failed read of the inbox is retried.
+const INBOX_READ_RETRY: Duration = Duration::from_secs(5);
+
 // ---------------------------------------------------------------------------
 // Configuration
 
@@ -249,8 +252,11 @@ pub struct ItemTimer {
     held_since_ms: Option<u64>,
     /// How long earlier holds lasted: the elapsed schedule does not count it.
     held_total_ms: u64,
-    /// When the last evaluation of this item fired.
-    evaluated_at_ms: Option<u64>,
+    /// Where on the elapsed schedule the last evaluation of this item fired
+    /// (the time since entry, without the time held). Positions, not wall
+    /// times: a hold moves the schedule's wall times on, and must not bring
+    /// back a point that was already evaluated.
+    evaluated_position: Option<Duration>,
     /// The deadlines this item was evaluated at.
     evaluated_deadlines: Vec<u64>,
     planned: Option<PlannedEvaluation>,
@@ -270,7 +276,7 @@ impl ItemTimer {
             mode,
             held_since_ms: None,
             held_total_ms: 0,
-            evaluated_at_ms: None,
+            evaluated_position: None,
             evaluated_deadlines: Vec::new(),
             planned: None,
             in_flight: false,
@@ -323,17 +329,17 @@ impl ItemTimer {
         deadline: Option<CacheDeadline>,
     ) -> Option<PlannedEvaluation> {
         let origin = self.elapsed_origin();
-        let elapsed =
-            schedule
-                .curve
-                .time_to_reach(schedule.acting_bias)
-                .map(|after| PlannedEvaluation {
-                    evaluation: Evaluation {
-                        at_ms: origin.saturating_add(millis(after)),
-                        reason: EvaluationReason::Elapsed,
-                    },
-                    deadline: None,
-                });
+        // An elapsed evaluation at `position` on the elapsed schedule.
+        let on_schedule = |position: Duration| PlannedEvaluation {
+            evaluation: Evaluation {
+                at_ms: origin.saturating_add(millis(position)),
+                reason: EvaluationReason::Elapsed,
+            },
+            deadline: None,
+        };
+        // Where the curve reaches the acting bias; `None` when it never does,
+        // and then nothing is planned on the elapsed schedule at all.
+        let reach = schedule.curve.time_to_reach(schedule.acting_bias);
         // The deadline evaluation the item's mode would make, when the
         // deadline applies and was not evaluated already.
         let at_deadline = deadline
@@ -349,7 +355,8 @@ impl ItemTimer {
                 ),
                 deadline: Some(deadline),
             });
-        let Some(evaluated_at) = self.evaluated_at_ms else {
+        let Some(evaluated) = self.evaluated_position else {
+            let elapsed = reach.map(on_schedule);
             return match self.mode {
                 AutoAnswerTiming::Elapsed => elapsed,
                 AutoAnswerTiming::CacheDeadline => at_deadline.or(elapsed),
@@ -357,22 +364,21 @@ impl ItemTimer {
             };
         };
         // After an evaluation that delivered nothing: the next point on the
-        // elapsed schedule (the acting bias, or a change of the curve), or a
-        // deadline not evaluated yet, whichever comes first.
-        let on_curve = schedule
-            .curve
-            .next_change_after(Duration::from_millis(evaluated_at.saturating_sub(origin)))
-            .map(|change| PlannedEvaluation {
-                evaluation: Evaluation {
-                    at_ms: origin.saturating_add(millis(change)),
-                    reason: EvaluationReason::Elapsed,
-                },
-                deadline: None,
-            });
-        let elapsed = earliest(
-            elapsed.filter(|planned| planned.evaluation.at_ms > evaluated_at),
-            on_curve,
-        );
+        // elapsed schedule past the one it fired at, or a deadline not
+        // evaluated yet, whichever comes first. On the schedule that is the
+        // acting-bias point, and past it the curve's next change. A change
+        // before the acting-bias point plans nothing: the bias there is below
+        // the one the Manager acts at (the end of the default curve's defer
+        // window at 1 h, after a deadline evaluation deferred).
+        let elapsed = reach
+            .and_then(|reach| {
+                if reach > evaluated {
+                    Some(reach)
+                } else {
+                    schedule.curve.next_change_after(evaluated)
+                }
+            })
+            .map(on_schedule);
         earliest(at_deadline, elapsed)
     }
 
@@ -402,12 +408,13 @@ impl ItemTimer {
         self.in_flight = true;
     }
 
-    /// The evaluation `planned`, fired at `fired_at_ms`, ended. `delivered`:
-    /// it delivered a decision, so nothing is planned again. Otherwise the
-    /// caller re-plans.
-    pub fn finished(&mut self, fired_at_ms: u64, planned: PlannedEvaluation, delivered: bool) {
+    /// The evaluation `planned`, fired `fired_at` into the elapsed schedule
+    /// ([`Self::elapsed_at`] at its fire time), ended. `delivered`: it
+    /// delivered a decision, so nothing is planned again. Otherwise the caller
+    /// re-plans.
+    pub fn finished(&mut self, fired_at: Duration, planned: PlannedEvaluation, delivered: bool) {
         self.in_flight = false;
-        self.evaluated_at_ms = Some(fired_at_ms);
+        self.evaluated_position = Some(fired_at);
         if let Some(deadline) = planned.deadline {
             self.evaluated_deadlines.push(deadline.deadline_ms);
         }
@@ -501,6 +508,21 @@ pub(crate) struct ManagerItemEvaluator {
     state: AppState,
     framework: DecisionFramework<Arc<dyn ManagerLlm>>,
     curve: AutonomyCurve,
+    /// The items the operator has open: checked again just before a
+    /// delivery, since the operator may open an item while the Manager
+    /// decides it.
+    holds: EvaluationHolds,
+}
+
+/// What an evaluation made, and how long the Manager's decision took when it
+/// was asked for one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Evaluated {
+    pub outcome: EvaluationOutcome,
+    /// The decision's duration; `None` when the evaluation ended before the
+    /// Manager was asked (the session was gone, the park named no request),
+    /// which is not a decision time and must not shape the fire margin.
+    pub decision_time: Option<Duration>,
 }
 
 impl ManagerItemEvaluator {
@@ -513,6 +535,7 @@ impl ManagerItemEvaluator {
                 setup.llm.clone(),
             ),
             curve: setup.curve,
+            holds: setup.holds.clone(),
         }
     }
 
@@ -524,10 +547,16 @@ impl ManagerItemEvaluator {
         planned: PlannedEvaluation,
         now_ms: u64,
         elapsed: Duration,
-    ) -> EvaluationOutcome {
-        match self.try_evaluate(item, planned, now_ms, elapsed).await {
-            Ok(outcome) => outcome,
-            Err(error) => EvaluationOutcome::Deferred(format!("failed: {error}")),
+    ) -> Evaluated {
+        let mut decision_time = None;
+        let outcome =
+            match self.try_evaluate(item, planned, now_ms, elapsed, &mut decision_time).await {
+                Ok(outcome) => outcome,
+                Err(error) => EvaluationOutcome::Deferred(format!("failed: {error}")),
+            };
+        Evaluated {
+            outcome,
+            decision_time,
         }
     }
 
@@ -537,6 +566,7 @@ impl ManagerItemEvaluator {
         planned: PlannedEvaluation,
         now_ms: u64,
         elapsed: Duration,
+        decision_time: &mut Option<Duration>,
     ) -> anyhow::Result<EvaluationOutcome> {
         let Some(stored) = self.state.session_store.get_session(&item.session_id).await? else {
             return Ok(EvaluationOutcome::Deferred("the session is gone".into()));
@@ -600,7 +630,10 @@ impl ManagerItemEvaluator {
             lifetime: deadline.lifetime,
             confidence: deadline.confidence,
         });
-        let mut outcome = self.framework.decide(&decision_point, &context, &consent).await?;
+        let deciding = Instant::now();
+        let decided = self.framework.decide(&decision_point, &context, &consent).await;
+        *decision_time = Some(deciding.elapsed());
+        let mut outcome = decided?;
         // `deadline_step`'s rule holds at every evaluation, elapsed or at a
         // deadline: only what the boundary allowed is carried out, and a
         // session held on its question receives nothing but an answer, since
@@ -620,11 +653,18 @@ impl ManagerItemEvaluator {
                 ));
             }
         }
+        // The operator may have opened the item while the Manager decided:
+        // an open item is not acted on (the hold), whatever was decided.
+        if self.holds.is_held(&item.id) {
+            return Ok(EvaluationOutcome::Deferred(
+                "the operator opened the item".into(),
+            ));
+        }
         // The operator may have answered while the Manager decided: their
         // answer ends the timeline, so deliver only to the same wait.
         if !self.still_waiting(item).await {
             return Ok(EvaluationOutcome::Deferred(
-                "the operator answered first".into(),
+                "the session no longer waits on this item".into(),
             ));
         }
         deliver_manager_decision(
@@ -644,7 +684,12 @@ impl ManagerItemEvaluator {
 }
 
 impl ManagerItemEvaluator {
-    /// Whether `item` is still the wait its session is in.
+    /// Whether `item` is still the wait its session is in: the same wait
+    /// (its id), still of the kind the decision was made for (a wait refines
+    /// in place, so an ended turn that turned out to be a question keeps its
+    /// id, and a turn-end steer must not reach the question), and not ended by
+    /// the session's status, as the inbox's own listing reads it
+    /// ([`crate::inbox::status_ends_wait`]).
     async fn still_waiting(&self, item: &WaitingItem) -> bool {
         let state = &self.state;
         let waiting = state
@@ -658,7 +703,22 @@ impl ManagerItemEvaluator {
                 .await
             })
             .await;
-        waiting.is_some_and(|waiting| waiting.item_id(&item.session_id) == item.id)
+        let Some(waiting) = waiting.filter(|waiting| {
+            waiting.item_id(&item.session_id) == item.id && waiting.kind == item.kind
+        }) else {
+            return false;
+        };
+        match state.session_store.get_session(&item.session_id).await {
+            Ok(Some(stored)) => {
+                !crate::inbox::status_ends_wait(waiting.kind, &stored.session.status)
+            }
+            // A session that is gone, or cannot be read, is not delivered to.
+            Ok(None) => false,
+            Err(error) => {
+                tracing::warn!(session_id = %item.session_id, %error, "evaluation scheduler: could not re-read the session before delivery");
+                false
+            }
+        }
     }
 }
 
@@ -687,6 +747,52 @@ struct Tracked {
     item: WaitingItem,
     timer: ItemTimer,
     basis: Option<DeadlineBasis>,
+    /// The deadline as the estimate read when [`Self::basis`] last changed.
+    /// Warmth is judged at planning (module docs), and only a change of the
+    /// basis is a new planning: every other re-plan (a release from a hold,
+    /// an evaluation that deferred) plans on this, not on the estimate as it
+    /// reads now, which inside the reach margin reads `expiring` and would
+    /// drop the deadline the item was planned on.
+    judged: Option<CacheDeadline>,
+}
+
+impl Tracked {
+    /// Start tracking `item`, evaluated under `mode`, and plan it.
+    fn new(
+        item: WaitingItem,
+        mode: AutoAnswerTiming,
+        schedule: &Schedule,
+        selector: &SelectorConfig,
+    ) -> Self {
+        let mut timer = ItemTimer::new(unix_ms(item.entered_at), mode);
+        let judged = deadline_of(&item, selector);
+        timer.plan(schedule, judged);
+        Self {
+            basis: basis_of(&item, selector),
+            item,
+            timer,
+            judged,
+        }
+    }
+
+    /// A new reading of the item from the inbox. Its estimate is judged
+    /// again, and the item re-planned, only when the estimate's basis
+    /// changed and no evaluation is running; the evaluation's end re-plans,
+    /// and the next reading takes the change.
+    fn observe(&mut self, item: WaitingItem, schedule: &Schedule, selector: &SelectorConfig) {
+        let basis = basis_of(&item, selector);
+        self.item = item;
+        if basis != self.basis && !self.timer.in_flight {
+            self.basis = basis;
+            self.judged = deadline_of(&self.item, selector);
+            self.timer.plan(schedule, self.judged);
+        }
+    }
+
+    /// Re-plan on the deadline judged at the last planning.
+    fn replan(&mut self, schedule: &Schedule) {
+        self.timer.plan(schedule, self.judged);
+    }
 }
 
 /// An evaluation that ended: the item, the plan it fired on, when, how long
@@ -694,9 +800,9 @@ struct Tracked {
 struct Finished {
     item_id: String,
     planned: PlannedEvaluation,
-    fired_at_ms: u64,
-    took: Duration,
-    outcome: EvaluationOutcome,
+    /// Where on the item's elapsed schedule it fired.
+    fired_at: Duration,
+    evaluated: Evaluated,
 }
 
 /// Start the scheduler when the server was given a Manager LLM; `None`
@@ -712,6 +818,10 @@ pub fn start_evaluation_scheduler(state: &AppState) -> Option<tokio::task::JoinH
 
 async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<ManagerItemEvaluator>) {
     let mut tracked = HashMap::<String, Tracked>::new();
+    // The items being evaluated, kept apart from their timers: an item that
+    // leaves the inbox and comes back under the same id mid-evaluation gets a
+    // new timer, which must not fire a second evaluation of the same wait.
+    let mut evaluating = std::collections::HashSet::<String>::new();
     let mut times = DecisionTimes::default();
     let (finished_tx, mut finished_rx) = tokio::sync::mpsc::unbounded_channel::<Finished>();
     let mut estimates = state.cache_warmth.subscribe();
@@ -735,34 +845,38 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
         // Due-ness is judged at the time the inbox was read, never at a later
         // reading of the clock: an answer that lands after the read must not
         // let a stale "waiting" fire at a time the read never saw. The next
-        // iteration, woken by the answer, cancels the item.
-        let now_ms = match crate::inbox::default_inbox_items(&state).await {
+        // iteration, woken by the answer, cancels the item. When the inbox
+        // cannot be read nothing fires: the timers hold a snapshot that may
+        // list items already answered, and the read is retried.
+        let read = match crate::inbox::default_inbox_items(&state).await {
             Ok((items, read_at)) => {
                 sync(&mut tracked, items, &state, &schedule, &selector).await;
-                unix_ms(read_at)
+                Some(unix_ms(read_at))
             }
             Err(error) => {
-                tracing::warn!(%error, "evaluation scheduler: could not read the inbox");
-                unix_ms(clock.now())
+                tracing::warn!(%error, "evaluation scheduler: could not read the inbox; retrying");
+                None
             }
         };
-        for (id, entry) in &mut tracked {
+        let now_ms = read.unwrap_or_default();
+        for (id, entry) in tracked.iter_mut().filter(|_| read.is_some()) {
             let held = setup.holds.is_held(id);
             if held && !entry.timer.is_held() {
                 entry.timer.hold(now_ms);
             } else if !held && entry.timer.is_held() {
                 entry.timer.release(now_ms);
-                entry.timer.plan(&schedule, deadline_of(&entry.item, &selector));
+                entry.replan(&schedule);
             }
         }
-        for (id, entry) in &mut tracked {
-            if !entry.timer.due(now_ms) {
+        for (id, entry) in tracked.iter_mut().filter(|_| read.is_some()) {
+            if !entry.timer.due(now_ms) || evaluating.contains(id) {
                 continue;
             }
             let Some(planned) = entry.timer.planned() else {
                 continue;
             };
             entry.timer.start();
+            evaluating.insert(id.clone());
             let elapsed = entry.timer.elapsed_at(now_ms);
             let item = entry.item.clone();
             let item_id = id.clone();
@@ -775,14 +889,12 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
                 "evaluation scheduler: evaluating"
             );
             tokio::spawn(async move {
-                let started = Instant::now();
-                let outcome = evaluator.evaluate(&item, planned, now_ms, elapsed).await;
+                let evaluated = evaluator.evaluate(&item, planned, now_ms, elapsed).await;
                 let _ = finished_tx.send(Finished {
                     item_id,
                     planned,
-                    fired_at_ms: now_ms,
-                    took: started.elapsed(),
-                    outcome,
+                    fired_at: elapsed,
+                    evaluated,
                 });
             });
         }
@@ -801,19 +913,29 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
                     None => std::future::pending().await,
                 }
             } => {}
+            () = async {
+                if read.is_some() {
+                    std::future::pending::<()>().await;
+                }
+                tokio::time::sleep(INBOX_READ_RETRY).await;
+            } => {}
             _ = estimates.recv() => {}
             () = &mut changed => {}
             () = &mut holds_changed => {}
             Some(done) = finished_rx.recv() => {
-                times.record(done.took);
-                let delivered = done.outcome == EvaluationOutcome::Delivered;
-                if let EvaluationOutcome::Deferred(why) = &done.outcome {
+                evaluating.remove(&done.item_id);
+                // Only a decision the Manager made is a decision time.
+                if let Some(took) = done.evaluated.decision_time {
+                    times.record(took);
+                }
+                let delivered = done.evaluated.outcome == EvaluationOutcome::Delivered;
+                if let EvaluationOutcome::Deferred(why) = &done.evaluated.outcome {
                     tracing::info!(item = %done.item_id, %why, "evaluation scheduler: deferred");
                 }
                 if let Some(entry) = tracked.get_mut(&done.item_id) {
-                    entry.timer.finished(done.fired_at_ms, done.planned, delivered);
+                    entry.timer.finished(done.fired_at, done.planned, delivered);
                     let schedule = Schedule { decision_p90: times.p90(), ..schedule };
-                    entry.timer.plan(&schedule, deadline_of(&entry.item, &selector));
+                    entry.replan(&schedule);
                 }
             }
         }
@@ -834,29 +956,24 @@ async fn sync(
         items.iter().map(|item| item.id.clone()).collect();
     tracked.retain(|id, _| waiting.contains(id));
     for item in items {
-        // The Manager cannot log in for the operator.
+        // The Manager cannot log in for the operator. A wait refines in
+        // place, so an item already tracked as an ended turn that turned out
+        // to be a login request keeps its id: its timer is dropped here.
         if matches!(
             item.kind,
             InboxItemKind::LoginRequest | InboxItemKind::AsyncFeedback
         ) {
+            tracked.remove(&item.id);
             continue;
         }
-        let basis = item.warmth.as_ref().and_then(|warmth| DeadlineBasis::of(warmth, selector));
         match tracked.get_mut(&item.id) {
-            Some(entry) => {
-                let replan = entry.basis != basis;
-                entry.item = item;
-                if replan && !entry.timer.in_flight {
-                    entry.basis = basis;
-                    entry.timer.plan(schedule, deadline_of(&entry.item, selector));
-                }
-            }
+            Some(entry) => entry.observe(item, schedule, selector),
             None => {
                 let mode = timing_mode(state, &item.session_id).await;
-                let entered_ms = unix_ms(item.entered_at);
-                let mut timer = ItemTimer::new(entered_ms, mode);
-                timer.plan(schedule, deadline_of(&item, selector));
-                tracked.insert(item.id.clone(), Tracked { item, timer, basis });
+                tracked.insert(
+                    item.id.clone(),
+                    Tracked::new(item, mode, schedule, selector),
+                );
             }
         }
     }
@@ -864,6 +981,10 @@ async fn sync(
 
 fn deadline_of(item: &WaitingItem, selector: &SelectorConfig) -> Option<CacheDeadline> {
     item.warmth.as_ref().and_then(|warmth| cache_deadline(warmth, selector))
+}
+
+fn basis_of(item: &WaitingItem, selector: &SelectorConfig) -> Option<DeadlineBasis> {
+    item.warmth.as_ref().and_then(|warmth| DeadlineBasis::of(warmth, selector))
 }
 
 /// The session's `--auto-answer-timing`; `elapsed` when it stored none.

@@ -178,10 +178,18 @@ impl Fixture {
 
     /// A new session, running.
     async fn running_session(&self) -> String {
+        self.running_session_with(RestHarness::sample_task_request()).await
+    }
+
+    /// A new session of `request`, running.
+    async fn running_session_with(
+        &self,
+        request: ah_rest_api_contract::CreateTaskRequest,
+    ) -> String {
         let session_id = self
             .harness
             .session_store
-            .create_session(&RestHarness::sample_task_request())
+            .create_session(&request)
             .await
             .expect("create session")
             .into_iter()
@@ -284,6 +292,12 @@ async fn e2e_scheduler_continues_an_ended_turn_at_the_acting_bias() {
         delivered[0].contains(CONTINUE),
         "the Manager's message: {delivered:?}"
     );
+    // A delivered evaluation is the item's last: nothing follows it, however
+    // the scheduler is woken while the delivery releases the wait.
+    tokio::time::sleep(QUIET).await;
+    fixture.at(ChronoDuration::hours(4));
+    let later = fixture.delivered_within(&session_id, QUIET, &mut log).await;
+    assert_eq!(later.len(), 1, "one delivery, not two: {later:?}");
 }
 
 /// The rejection twin: the operator answers first, which cancels the timer.
@@ -380,5 +394,228 @@ async fn e2e_scheduler_never_steers_a_session_held_on_its_question() {
     assert!(
         delivered.is_empty(),
         "a continue must not reach a session held on its question: {delivered:?}"
+    );
+}
+
+/// A task's Manager settings outlive the server: the scheduler reads the
+/// `--auto-answer` set and the timing mode from the stored session, so they
+/// must survive a status update and a reopened store over the same database.
+#[tokio::test]
+async fn test_manager_request_survives_an_update_and_a_restart() {
+    use ah_domain_types::{AutoAnswerCategory, AutoAnswerTiming};
+    use ah_rest_api_contract::ManagerRequest;
+    use ah_rest_server::models::DatabaseSessionStore;
+
+    let mut log = TestLog::new("manager-request-round-trip");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!("sqlite:{}", dir.path().join("state.sqlite").display());
+    let open = || async {
+        Arc::new(
+            ah_local_db::Database::open(&url, &ah_local_db::PoolConfig::default())
+                .await
+                .expect("open db"),
+        )
+    };
+    let manager = ManagerRequest {
+        auto_answer: vec![AutoAnswerCategory::Questions],
+        question_automation: None,
+        auto_answer_timing: Some(AutoAnswerTiming::CacheDeadline),
+    };
+    let mut request = RestHarness::sample_task_request();
+    request.manager = Some(manager.clone());
+
+    let session_id = {
+        let store = DatabaseSessionStore::new(open().await);
+        let session_id = store
+            .create_session(&request)
+            .await
+            .expect("create session")
+            .into_iter()
+            .next()
+            .expect("one session");
+        let mut stored = store.get_session(&session_id).await.expect("read").expect("stored");
+        stored.session.status = SessionStatus::Running;
+        store.update_session(&session_id, &stored).await.expect("update");
+        session_id
+    };
+    let reopened = DatabaseSessionStore::new(open().await);
+    let stored = reopened.get_session(&session_id).await.expect("read").expect("stored");
+    log.record(format!(
+        "stored manager request: {:?}",
+        stored.manager_request
+    ));
+    assert_eq!(stored.manager_request, Some(manager));
+}
+
+/// A Claude API request the proxy captured for the session at `at`: it wrote
+/// a 150,000-token prefix with the API's 5-minute cache, so the server's
+/// estimate is exact, warm, and its stake is well above the boost threshold.
+fn captured_request(at: DateTime<Utc>) -> SessionEvent {
+    use ah_rest_api_contract::{
+        SessionLlmRequestCapture, SessionLlmRequestEvent, TokenUsage, TokenUsageSource,
+    };
+    SessionEvent::LlmRequest(SessionLlmRequestEvent {
+        model: b"claude-sonnet-4-5".to_vec(),
+        message_count: 3,
+        response_summary: b"done".to_vec(),
+        has_tool_calls: false,
+        usage: Some(Arc::new(TokenUsage {
+            source: TokenUsageSource::ProxyResponse,
+            input_tokens: Some(20),
+            output_tokens: Some(400),
+            cache_read_input_tokens: Some(0),
+            cache_creation_input_tokens: Some(150_000),
+            ..TokenUsage::default()
+        })),
+        serving_credential_account: None,
+        is_session_tied: true,
+        timestamp: millis(at),
+        capture: Some(Arc::new(SessionLlmRequestCapture {
+            session_id: None,
+            task_id: None,
+            provider_host: Some(b"api.anthropic.com".to_vec()),
+            cache_observation: None,
+            exchange_id: None,
+        })),
+    })
+}
+
+/// Under `cache-deadline` the ended turn of a session with a warm 5-minute
+/// cache is continued at the deadline minus the fire margin (60 s, the floor
+/// of the margin, with no decision history), 4 minutes after the request,
+/// and not a moment before: long before the elapsed schedule would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_scheduler_continues_before_a_warm_cache_expires() {
+    use ah_domain_types::{AgentSoftware, AutoAnswerTiming};
+    let mut log = TestLog::new("cache-deadline");
+    let fixture = Fixture::start().await;
+    let mut request = RestHarness::sample_task_request();
+    request.agents[0].agent.software = AgentSoftware::Opencode;
+    request.agents[0].model = "claude-sonnet-4-5".to_string();
+    request.manager = Some(ah_rest_api_contract::ManagerRequest {
+        auto_answer: Vec::new(),
+        question_automation: None,
+        auto_answer_timing: Some(AutoAnswerTiming::CacheDeadline),
+    });
+    let session_id = fixture.running_session_with(request).await;
+    fixture.event(&session_id, captured_request(fixture.now)).await;
+    fixture
+        .event(
+            &session_id,
+            SessionEvent::session_awaiting_input("claude-stop-hook", millis(fixture.now)),
+        )
+        .await;
+    let _ = fixture.item_of(&session_id).await;
+
+    fixture.at(ChronoDuration::minutes(4) - ChronoDuration::seconds(1));
+    let early = fixture.delivered_within(&session_id, QUIET, &mut log).await;
+    assert!(early.is_empty(), "nothing before the fire time: {early:?}");
+
+    fixture.at(ChronoDuration::minutes(4));
+    let delivered = fixture.delivered_within(&session_id, DUE, &mut log).await;
+    assert_eq!(
+        delivered.len(),
+        1,
+        "continued before the cache expires: {delivered:?}"
+    );
+    assert!(
+        delivered[0].contains(CONTINUE),
+        "the Manager's message: {delivered:?}"
+    );
+}
+
+/// The permitted twin of the held-question test: with `questions` in the
+/// task's `--auto-answer` set, the Manager's answer to a question the session
+/// is held on is delivered as the answer, and its feedback request is
+/// answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_scheduler_answers_a_permitted_question_at_the_acting_bias() {
+    use ah_domain_types::AutoAnswerCategory;
+    use ah_local_db::{
+        CreateFeedbackRequestParams, CreateTaskParams, FeedbackRequestId, FeedbackRequestStore,
+        FeedbackStatus, FeedbackType, TaskId, TaskStore, TenantContext,
+    };
+    let mut log = TestLog::new("permitted-answer");
+    let fixture = Fixture::start_with(ScriptedManagerLlm::new().with(
+        ManagerSituation::AnswerImplementerQuestion,
+        r#"{"action":"answer_blocking_question","answer":"Yes, delete it."}"#,
+    ))
+    .await;
+    let mut request = RestHarness::sample_task_request();
+    request.manager = Some(ah_rest_api_contract::ManagerRequest {
+        auto_answer: vec![AutoAnswerCategory::Questions],
+        question_automation: None,
+        auto_answer_timing: None,
+    });
+    let session_id = fixture.running_session_with(request).await;
+    let tenant = TenantContext::default();
+    TaskStore::new(fixture.harness.db.pool(), &tenant)
+        .create(&CreateTaskParams {
+            id: Some(TaskId(session_id.clone())),
+            prompt: "do the work".into(),
+            workspace_path: None,
+            created_by_user_id: None,
+        })
+        .await
+        .expect("create task row");
+    let feedback = FeedbackRequestStore::new(fixture.harness.db.pool(), &tenant)
+        .create(&CreateFeedbackRequestParams {
+            task_id: session_id.clone(),
+            feedback_type: FeedbackType::Question,
+            question: "Delete the build cache?".into(),
+            options: None,
+            attachments: None,
+            context: None,
+            session_id: Some(session_id.clone()),
+            content_dir: None,
+            timeout: None,
+            expires_at: None,
+            origin: None,
+        })
+        .await
+        .expect("create feedback request")
+        .id
+        .0;
+    let at = millis(fixture.now);
+    fixture
+        .event(
+            &session_id,
+            SessionEvent::agent_question(
+                feedback.to_string(),
+                SessionAgentQuestionKind::Confirmation,
+                "Delete the build cache?",
+                &[],
+                at,
+            ),
+        )
+        .await;
+    fixture
+        .event(
+            &session_id,
+            SessionEvent::session_awaiting_input(feedback.to_string(), at),
+        )
+        .await;
+    let _ = fixture.item_of(&session_id).await;
+
+    fixture.at(ChronoDuration::hours(2));
+    let store = FeedbackRequestStore::new(fixture.harness.db.pool(), &tenant);
+    let until = tokio::time::Instant::now() + DUE;
+    let mut status = None;
+    while tokio::time::Instant::now() < until {
+        status = store
+            .get(FeedbackRequestId(feedback))
+            .await
+            .expect("read feedback")
+            .map(|record| record.status);
+        if status == Some(FeedbackStatus::Answered) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    log.record(format!("feedback status: {status:?}"));
+    assert_eq!(
+        status,
+        Some(FeedbackStatus::Answered),
+        "the Manager answered it"
     );
 }

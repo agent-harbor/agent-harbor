@@ -48,7 +48,8 @@ fn at(timer: &ItemTimer) -> Option<(u64, EvaluationReason)> {
 fn defer(timer: &mut ItemTimer, deadline: Option<CacheDeadline>) {
     let planned = timer.planned().expect("an evaluation is planned");
     timer.start();
-    timer.finished(planned.evaluation.at_ms, planned, false);
+    let fired_at = timer.elapsed_at(planned.evaluation.at_ms);
+    timer.finished(fired_at, planned, false);
     timer.plan(&schedule(), deadline);
 }
 
@@ -131,15 +132,16 @@ fn test_an_evaluation_that_defers_replans_on_the_elapsed_schedule() {
     );
 
     // Cache-deadline: a deferred deadline evaluation moves to the elapsed
-    // schedule (the defer window ends at 1 h) and the same deadline is not
-    // evaluated again, however often the item is re-planned.
+    // schedule at the acting bias (2 h), not to the end of the defer window
+    // at 1 h, where the bias is still the one it deferred at; and the same
+    // deadline is not evaluated again, however often the item is re-planned.
     let cache = deadline(5 * MIN, DeadlineConfidence::Exact);
     let mut timer = ItemTimer::new(ENTERED, AutoAnswerTiming::CacheDeadline);
     timer.plan(&schedule(), Some(cache));
     defer(&mut timer, Some(cache));
-    assert_eq!(at(&timer), Some((HOUR, EvaluationReason::Elapsed)));
+    assert_eq!(at(&timer), Some((2 * HOUR, EvaluationReason::Elapsed)));
     timer.plan(&schedule(), Some(cache));
-    assert_eq!(at(&timer), Some((HOUR, EvaluationReason::Elapsed)));
+    assert_eq!(at(&timer), Some((2 * HOUR, EvaluationReason::Elapsed)));
     // A new deadline (the agent reported a later expiry) is evaluated.
     let later = deadline(30 * MIN, DeadlineConfidence::Exact);
     timer.plan(&schedule(), Some(later));
@@ -191,7 +193,7 @@ fn test_a_delivered_evaluation_plans_nothing_more() {
         !timer.due(ENTERED + 3 * HOUR),
         "an evaluation in flight is not due again"
     );
-    timer.finished(planned.evaluation.at_ms, planned, true);
+    timer.finished(timer.elapsed_at(planned.evaluation.at_ms), planned, true);
     assert_eq!(timer.plan(&schedule(), None), None);
 }
 
@@ -234,5 +236,84 @@ fn test_warmth_is_judged_when_planned_not_when_fired() {
         cache_deadline(&warmth(WarmthState::Warm, 300_000), &selector)
             .expect("deadline")
             .applies()
+    );
+}
+
+#[test]
+fn test_a_hold_after_a_deferred_evaluation_does_not_bring_it_back() {
+    // Deferred at the acting bias (2 h), then held for half an hour: the
+    // schedule's wall times move on by the hold, and the acting-bias point,
+    // now at 2 h 30 on the wall, was already evaluated. The next point is
+    // where the ramp ends, 3 h into the schedule (3 h 30 on the wall).
+    let mut timer = ItemTimer::new(ENTERED, AutoAnswerTiming::Elapsed);
+    timer.plan(&schedule(), None);
+    defer(&mut timer, None);
+    assert_eq!(at(&timer), Some((3 * HOUR, EvaluationReason::Elapsed)));
+    timer.hold(ENTERED + 2 * HOUR + 10 * MIN);
+    timer.release(ENTERED + 2 * HOUR + 40 * MIN);
+    timer.plan(&schedule(), None);
+    assert_eq!(
+        at(&timer),
+        Some((3 * HOUR + 30 * MIN, EvaluationReason::Elapsed)),
+        "the acting-bias point is not evaluated a second time"
+    );
+}
+
+/// The runner's path ([`Tracked`]): a re-plan that is not a new planning (a
+/// release from a hold) keeps the deadline judged when the item was planned,
+/// although the estimate now reads `expiring` inside its reach margin.
+#[test]
+fn test_a_replan_inside_the_reach_margin_keeps_the_judged_deadline() {
+    let selector = SelectorConfig::default();
+    let anchor = chrono::DateTime::from_timestamp_millis(ENTERED as i64).expect("time");
+    let warmth = |state: WarmthState| CacheWarmth {
+        state,
+        deadline: Some(anchor + chrono::Duration::minutes(5)),
+        confidence: WarmthConfidence::Exact,
+        surface: None,
+        ttl_secs: Some(300),
+        anchor: Some(anchor),
+        prefix_tokens: Some(150_000),
+        stake: Some(ah_llm_cost::Stake::TokenEquivalents(300_000)),
+        source: None,
+    };
+    let item = |state: WarmthState| WaitingItem {
+        id: format!("s-1@{ENTERED}"),
+        session_id: "s-1".into(),
+        kind: InboxItemKind::EndedTurn,
+        entered_at: anchor,
+        question: None,
+        request_id: None,
+        status: ah_rest_api_contract::SessionStatus::Running,
+        warmth: Some(warmth(state)),
+    };
+    let mut entry = Tracked::new(
+        item(WarmthState::Warm),
+        AutoAnswerTiming::CacheDeadline,
+        &schedule(),
+        &selector,
+    );
+    let planned_at = Some((4 * MIN, EvaluationReason::CacheDeadline));
+    assert_eq!(at(&entry.timer), planned_at);
+
+    // Held from 1 min; the estimate moves into its reach margin (a timed
+    // move: no new planning) and the deadline passes during the hold.
+    entry.timer.hold(ENTERED + MIN);
+    entry.observe(item(WarmthState::Expiring), &schedule(), &selector);
+    entry.timer.release(ENTERED + 4 * MIN + 30_000);
+    entry.replan(&schedule());
+    assert_eq!(
+        at(&entry.timer),
+        planned_at,
+        "the deadline fires on release"
+    );
+    assert!(entry.timer.due(ENTERED + 4 * MIN + 30_000));
+
+    // A cache gone cold is a new basis: judged again, the deadline is gone,
+    // and the elapsed schedule (moved on by the 3.5-minute hold) remains.
+    entry.observe(item(WarmthState::Cold), &schedule(), &selector);
+    assert_eq!(
+        at(&entry.timer),
+        Some((2 * HOUR + 3 * MIN + 30_000, EvaluationReason::Elapsed))
     );
 }

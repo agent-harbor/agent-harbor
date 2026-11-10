@@ -1348,6 +1348,16 @@ was given, and so it does not schedule evaluations.
   estimate plans the item again. A deadline the item was already evaluated at
   is not evaluated a second time. Without this rule nothing would evaluate the
   item again.
+  - A change of the curve before the point where it reaches the acting bias
+    plans nothing: the bias there is below the one the Manager acts at, so
+    after a deadline evaluation that deferred, the item is planned at the
+    acting-bias point, not at the end of the defer window.
+  - Points on the elapsed schedule are compared by their position on it (the
+    time since entry, without the time held), so a hold that follows an
+    evaluation does not bring back a point already evaluated.
+  - A re-plan that is not a new estimate (a release from a hold, an
+    evaluation that deferred) plans on the deadline as it was judged when the
+    estimate last changed, not as the estimate reads now.
 
 - **When warmth is judged** (operator decision, 2026-11-10). Warmth is judged
   when the evaluation is planned or re-planned, not when it fires. An evaluation
@@ -1391,7 +1401,16 @@ These points the decisions above leave to the implementation:
   engine a session ran under. A session with no stored timing mode is
   evaluated as `elapsed`.
 - **What it does not evaluate.** A login request is never evaluated: the
-  Manager cannot log in for the operator.
+  Manager cannot log in for the operator. An item that turns out to be one
+  (a wait refines in place, keeping its id) loses its timer.
+- **Delivering to the same wait.** Just before it delivers, the scheduler
+  checks again that the operator has not opened the item, and that the
+  session still waits on the same item, of the same kind, with a status that
+  does not end the wait (as the inbox's own listing reads it). When the inbox
+  cannot be read, nothing fires until a read succeeds. An item that leaves
+  the inbox and comes back under the same id while it is evaluated is not
+  evaluated twice at once, and only a decision the Manager made counts toward
+  the decision-time percentile of the fire margin.
 - **The hold.** The scheduler holds an item for as long as anything holds it
   open (`EvaluationHolds`). ☐ Open: nothing reports that the operator has an
   item open yet. The task-details page tells the server nothing about what it
