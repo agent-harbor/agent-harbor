@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { answerOwnedQuestion } from '~/lib/answer-owned-question';
+import { answerOwnedQuestion, sessionClosedToAnswers } from '~/lib/answer-owned-question';
 import { ApiClient } from '~/lib/api';
 
 afterEach(({ task }) => {
@@ -34,6 +34,28 @@ describe('owner question delivery', () => {
       );
       await expect(submit('q', { optionIds: ['pg'] })).rejects.toThrow('no longer available');
       expect(fetch).not.toHaveBeenCalled();
+    });
+  }
+  // NI-OD5: a stopped or an interrupted (lost execution) session is dormant,
+  // not ended, so its question is still answered from its page, which resumes
+  // it. A final status closes it.
+  for (const status of ['stopped', 'interrupted'] as const) {
+    it(`delivers to a dormant ${status} owner`, async () => {
+      const fetch = vi.fn().mockResolvedValue(new Response('{}', { status: 200 }));
+      const api = new ApiClient({ baseUrl: 'http://test.local/api/v1', fetch });
+      const submit = answerOwnedQuestion(
+        'owner',
+        () => 'owner',
+        () => sessionClosedToAnswers(true, status),
+        (session, request, answer) => api.answerQuestion(session, request, answer),
+      );
+      await submit('q', { optionIds: ['pg'] });
+      expect(fetch).toHaveBeenCalledOnce();
+    });
+  }
+  for (const status of ['completed', 'failed', 'cancelled', 'finished', 'reclaimed']) {
+    it(`closes answers on a final ${status}`, () => {
+      expect(sessionClosedToAnswers(true, status)).toBe(true);
     });
   }
   it('delivers to the card owner', async () => {

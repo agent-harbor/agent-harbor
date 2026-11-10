@@ -9,7 +9,7 @@
  */
 
 import { Present } from '../../lib/Present';
-import { answerOwnedQuestion } from '../../lib/answer-owned-question';
+import { answerOwnedQuestion, sessionClosedToAnswers } from '../../lib/answer-owned-question';
 import { SIGN_IN_COMMAND } from '../../lib/chat-history-access';
 import { StepUpPrompt } from '../../components/data-access/StepUpPrompt';
 import { formatLastActivity } from '../../lib/chat-history-time';
@@ -1133,11 +1133,15 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           onAnswerQuestion={answerOwnedQuestion(
                             ownerSessionId,
                             focusedSessionId,
-                            // A stopped (dormant) session's question is still
-                            // answered here; answering resumes it
-                            // (Agent-Question-Automation, inbox-on-stop).
+                            // A stopped or interrupted (dormant) session's
+                            // question is still answered here; answering
+                            // resumes it (Agent-Question-Automation,
+                            // inbox-on-stop; NI-OD5).
                             () =>
-                              focusedSessionIsTerminal() && focusedSessionStatus() !== 'stopped',
+                              sessionClosedToAnswers(
+                                focusedSessionIsTerminal(),
+                                focusedSessionStatus(),
+                              ),
                             answerQuestion,
                           )}
                           onHeroStop={handleStopFocusedSession}

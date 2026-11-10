@@ -476,7 +476,7 @@ local function task_status(task)
     table.insert(statuses, session_status(session))
   end
   for _, status in ipairs(statuses) do
-    if status == "failed" or status == "cancelled" or status == "stopped" then
+    if is_failure_status(status) then
       return status
     end
   end
