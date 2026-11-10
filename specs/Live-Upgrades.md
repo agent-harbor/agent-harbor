@@ -1268,8 +1268,12 @@ _Manager decision (agent-upgrades, 2026-11-06), recorded in
   without it a session whose older `codex` comes first on `PATH` would read
   pending for good.) The cost is a miss: a newer `codex` installed in another
   `PATH` directory while the recorded one stays is not marked; only
-  `ah upgrade status`, which ranks the candidates, shows it. The `eager` policy
-  cannot rely on this check for Codex.
+  `ah upgrade status`, which ranks the candidates, shows it. For Codex the
+  recheck may therefore miss an upgrade, because the daemon does not run the
+  `PATH` candidates' `--version`. That is a safe false negative: a session
+  whose upgrade is missed stays on its agent and is upgraded once the check
+  sees it or `ah upgrade codex` is run; the check never reads an upgrade that
+  is not there. The `eager` policy acts on a Codex session like any other.
 - It reads the agent file without following a link, without blocking (a
   FIFO put in its place is refused), as a regular file of at most 64 KiB;
   and a list or detail read waits at most 2 s for the recheck before it
@@ -1440,7 +1444,8 @@ from, to }`. From this frame on, viewers draw the placeholder
    Claude Code continues the session under its own id, and the launch's
    monitor bootstrap names that id. _Amendment (LU-M6 slice 2): the original
    text had the runner remove the identity flag from its own argv, which does
-   not hold for the inner-launch shape._
+   not hold for the inner-launch shape. Approved by the manager agent-upgrades
+   on 2026-11-10, under the operator's delegation._
    _Amendment (LU-M6 slice 2b part 2, proposed by the LU-M6 session; awaiting
    approval):_
    - **Where the program comes from.** The new runner, and the program of the
