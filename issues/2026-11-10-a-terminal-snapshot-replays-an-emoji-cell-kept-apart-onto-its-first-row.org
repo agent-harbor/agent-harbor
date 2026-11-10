@@ -41,4 +41,12 @@
     in every consumer; that needs a fork change and a pin move. A
     snapshot-side rewrite of the formatter's output would be a workaround.
   - Whether other formatter paths emit an absolute move for a row
-    formatted alone.
+    formatted alone. Answered by the review of the CHA fix (a randomized
+    sweep printing each row of =row_by_global_index_formatted= and
+    =rows_formatted= a few rows lower): none do once the moves back in
+    =write_cell=, =redraw_cell= and =write_cell_apart= are CHA.
+    =Screen::rows_diff= still does, for any row whose wrapped state
+    changes (plain text too, e.g. =\e[1;80Hab=): its end-of-row redraw
+    of the last cell moves back with =MoveFromTo=, an absolute =CUP= on
+    the row's own index. That code predates the fork's emoji work, and
+    agent-harbor does not call =rows_diff=.

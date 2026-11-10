@@ -20050,7 +20050,7 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 [[package]]
 name = "vt100"
 version = "0.16.2"
-source = "git+https://github.com/blocksense-network/vt100-rust?branch=agent-harbor#2f692e5069847c060c80990435df23bd3b98dee6"
+source = "git+https://github.com/blocksense-network/vt100-rust?branch=agent-harbor#bdca3e6f0502bed2cc3cf0e520e254c1ea84034e"
 dependencies = [
  "itoa",
  "unicode-segmentation",

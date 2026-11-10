@@ -8794,4 +8794,55 @@ mod tests {
             log.path.display()
         );
     }
+
+    /// A line holding an emoji cell the program kept apart from the cell
+    /// before it (a skin-tone modifier written before its base) is formatted
+    /// as a row on its own, and the formatter prints the base by moving back
+    /// along the row. That move named the row's own index (row 1), so in the
+    /// snapshot, replayed many rows high, the rest of the line was drawn
+    /// over the first row and its own row was left short. Each line now
+    /// stays on its row
+    /// (`issues/2026-11-10-a-terminal-snapshot-replays-an-emoji-cell-kept-apart-onto-its-first-row.org`).
+    #[test]
+    fn a_snapshot_keeps_an_emoji_cell_kept_apart_on_its_own_row() {
+        let mut log = TestLog::new("a_snapshot_keeps_an_emoji_cell_kept_apart_on_its_own_row");
+        let mut state = TerminalState::new_with_scrollback(3, 20, 100);
+        state.process_data("first\r\nsecond\r\n\x1b[3G\u{1f3fd}\x1b[1G\u{1f44d}".as_bytes());
+        let total = state.total_output_lines_in_memory();
+        let held: Vec<String> =
+            (0..total).map(|i| state.line_content(InMemoryLineIndex(i))).collect();
+        log.record(&format!("held lines: {held:?}"));
+        assert_eq!(held, ["first", "second", "\u{1f44d}\u{1f3fd}"]);
+        let snapshot = state.snapshot_formatted();
+        log.record(&format!(
+            "snapshot: {:?}",
+            String::from_utf8_lossy(&snapshot)
+        ));
+        let mut parser = vt100::Parser::new(u16::try_from(total).unwrap(), 20, 0);
+        parser.process(&snapshot);
+        let rows: Vec<String> = parser.screen().rows(0, 20).collect();
+        log.record(&format!("replayed rows: {rows:?}"));
+        assert_eq!(
+            rows,
+            held,
+            "one row per held line; log {}",
+            log.path.display()
+        );
+        // The two cells stay apart on the replayed row, as on the screen.
+        let cells: Vec<(String, bool)> = (0..4)
+            .filter_map(|col| parser.screen().cell(2, col))
+            .map(|cell| (cell.contents().to_string(), cell.is_wide()))
+            .collect();
+        assert_eq!(
+            cells,
+            [
+                ("\u{1f44d}".to_string(), true),
+                (String::new(), false),
+                ("\u{1f3fd}".to_string(), true),
+                (String::new(), false),
+            ],
+            "the base and the modifier apart; log {}",
+            log.path.display()
+        );
+    }
 }

@@ -397,6 +397,66 @@ mod tests {
         assert_eq!(screen.cursor_position(), (5, 3), "the cursor");
     }
 
+    /// A cluster completed in the last column of a row (a second regional
+    /// indicator, or VS16 after `⚠`) stays one column wide there with the
+    /// cursor on it, as in tmux (`specs/ah-agent-record.md` § 7.2, "An emoji
+    /// cluster is one cell"). Completed over the last cell of a row that had
+    /// wrapped, the row stays wrapped, and the snapshot rebuilds it so: the
+    /// cluster in the last column, the row wrapped, the cursor on the cell.
+    /// Fails with the vt100 fork at 2f692e5, whose formatted contents printed
+    /// the cell whole, so the next row's first character was printed over it
+    /// instead of wrapping the row.
+    #[test]
+    fn a_snapshot_keeps_a_cluster_completed_in_the_last_column_of_a_wrapped_row() {
+        let flag = "\u{1f1ec}\u{1f1ec}";
+        let warning = "\u{26a0}\u{fe0f}";
+        let stream =
+            format!("\x1b[2;10H\u{1f1ec}x\x1b[2;10H{flag}\x1b[4;10H\u{26a0}x\x1b[4;10H{warning}");
+        let source = replay(10, 5, stream.as_bytes());
+        let snapshot = source.snapshot();
+        // The snapshot's bytes, for a failure to point at.
+        let log = std::env::temp_dir().join(format!(
+            "ah-recorder-a-snapshot-keeps-a-cluster-completed-in-the-last-column-{}.log",
+            std::process::id()
+        ));
+        std::fs::write(
+            &log,
+            format!("snapshot: {:?}\n", String::from_utf8_lossy(&snapshot)),
+        )
+        .expect("write the test log");
+        let painted = replay(10, 5, &snapshot);
+        assert_same_terminal(&source, &painted);
+
+        // The cells tmux 3.6a lays the stream out in, measured in a detached
+        // 10x5 pane written with `stty -opost`, as (row, column, contents,
+        // two columns wide); rows 1 and 3 are wrapped (`capture-pane -J`
+        // joins them) and the cursor ends at row 3, column 9.
+        let tmux = vec![
+            (1, 9, flag.to_string(), false),
+            (2, 0, "x".to_string(), false),
+            (3, 9, warning.to_string(), false),
+            (4, 0, "x".to_string(), false),
+        ];
+        let screen = painted.screen();
+        let mut cells = Vec::new();
+        for row in 0..5 {
+            for col in 0..10 {
+                if let Some(cell) = screen.cell(row, col).filter(|cell| cell.has_contents()) {
+                    cells.push((row, col, cell.contents().to_string(), cell.is_wide()));
+                }
+            }
+        }
+        assert_eq!(
+            cells,
+            tmux,
+            "the painted cells, as (row, column, contents, wide); log: {}",
+            log.display()
+        );
+        let wrapped: Vec<u16> = (0..5).filter(|&row| screen.row_wrapped(row)).collect();
+        assert_eq!(wrapped, [1, 3], "the wrapped rows");
+        assert_eq!(screen.cursor_position(), (3, 9), "the cursor");
+    }
+
     /// On the alternate screen the snapshot enters it, so the program's
     /// eventual leave works as the program expects.
     #[test]
