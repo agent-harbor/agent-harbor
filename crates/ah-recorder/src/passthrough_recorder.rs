@@ -856,9 +856,15 @@ impl SessionSocket {
         })
     }
 
-    fn shutdown(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            handle.abort();
+    /// Close the socket without confirming its retirement: the acceptor and
+    /// every follower are stopped and joined, so each follower's connection
+    /// is dropped and its client reads EOF now, not when the recorder value is
+    /// dropped (a follower such as the headless control bridge ends with the
+    /// session socket). Removing the path is best effort; task failures are
+    /// logged rather than reported, because nothing confirms this retirement.
+    async fn shutdown(&mut self) {
+        if let Some(error) = self.stop_and_join_tasks().await {
+            warn!(%error, "Session socket tasks failed while closing");
         }
         let _ = std::fs::remove_file(&self.path);
     }
@@ -866,6 +872,25 @@ impl SessionSocket {
     /// Join the acceptor and every owned follower after cancellation. Aborting
     /// a task alone does not establish that its socket/pipe has been dropped.
     async fn shutdown_and_wait(&mut self) -> Option<String> {
+        let failure = self.stop_and_join_tasks().await;
+        // Retain the path on a filesystem cleanup error. A caller may time out
+        // without cancelling this worker or losing its cleanup capability.
+        loop {
+            match std::fs::remove_file(&self.path) {
+                Ok(()) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => {
+                    warn!(%error, path = %self.path.display(), "Session socket retirement remains pending");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+        failure
+    }
+
+    /// Abort the acceptor and the followers and wait until each task has
+    /// finished, which drops its connection. Returns the tasks' failures.
+    async fn stop_and_join_tasks(&mut self) -> Option<String> {
         let mut failure = None;
         if let Some(handle) = self.handle.take() {
             handle.abort();
@@ -894,18 +919,6 @@ impl SessionSocket {
             self.follower_errors.lock().unwrap_or_else(|error| error.into_inner()).take()
         {
             append_recording_error(&mut failure, error);
-        }
-        // Retain the path on a filesystem cleanup error. A caller may time out
-        // without cancelling this worker or losing its cleanup capability.
-        loop {
-            match std::fs::remove_file(&self.path) {
-                Ok(()) => break,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-                Err(error) => {
-                    warn!(%error, path = %self.path.display(), "Session socket retirement remains pending");
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-            }
         }
         failure
     }
@@ -938,8 +951,13 @@ impl SessionSocket {
 }
 
 impl Drop for SessionSocket {
+    // Drop cannot wait: it aborts the acceptor, and dropping the followers'
+    // JoinSet with the value aborts them.
     fn drop(&mut self) {
-        self.shutdown();
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -2536,7 +2554,7 @@ impl PassthroughRecorder {
                     }
                 }
             } else {
-                socket.shutdown();
+                socket.shutdown().await;
             }
             info!("Session socket closed");
         }
@@ -3731,6 +3749,68 @@ mod tests {
         later_eof.expect("later follower must close").expect("read later follower EOF");
         let socket = recorder.session_socket.as_ref().unwrap();
         assert!(socket.handle.is_none());
+        assert!(socket.followers.lock().await.is_empty());
+        assert!(!path.exists());
+    }
+
+    /// Without confirmed retirement, the session socket's followers still
+    /// read EOF once `run()` returns, while the recorder value is alive. A
+    /// follower that does not (the headless control bridge) holds up the
+    /// caller's shutdown for its whole bound
+    /// (`issues/2026-11-08-the-passthrough-claude-recorder-does-not-exit-within-15-s-of-its-agent.org`).
+    #[tokio::test]
+    async fn test_followers_read_eof_when_run_returns_without_confirmed_retirement() {
+        use tokio::io::AsyncReadExt as _;
+        let mut log = TestLog::new("session-socket-followers-eof-on-run-return");
+        let temp = tempfile::Builder::new().prefix("ahse-").tempdir().unwrap();
+        let path = temp.path().join("f.sock");
+        let mut recorder = PassthroughRecorder::start(PassthroughRecorderConfig {
+            command: if cfg!(windows) {
+                "python.exe"
+            } else {
+                "python3"
+            }
+            .into(),
+            // The agent waits for the follower to be accepted, then exits.
+            args: vec![
+                "-u".into(),
+                "-c".into(),
+                "import sys; print('READY', flush=True); sys.stdin.readline()".into(),
+            ],
+            session_socket_path: Some(path.clone()),
+            require_confirmed_retirement: false,
+            session_socket_grace_period_ms: 0,
+            ..Default::default()
+        })
+        .await
+        .expect("start recorder with a session socket");
+        let _cleanup = OwnedRecorderTestCleanup::new(&recorder);
+        let mut follower = ah_ipc::connect(&path).await.expect("connect follower");
+        let socket = recorder.session_socket.as_ref().expect("session socket");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while socket.followers.lock().await.is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "follower not accepted"
+            );
+            tokio::task::yield_now().await;
+        }
+        recorder.shutdown();
+        let result = tokio::time::timeout(Duration::from_secs(10), recorder.run()).await;
+        // The recorder value is still alive here: its followers must not
+        // depend on its drop to see the end of the session.
+        let mut remaining = Vec::new();
+        let eof =
+            tokio::time::timeout(Duration::from_secs(3), follower.read_to_end(&mut remaining))
+                .await;
+        log.record(format!(
+            "run={result:?}, follower_eof={eof:?}, bytes={}",
+            remaining.len()
+        ));
+        result.expect("run returns after shutdown").expect("run succeeds");
+        eof.expect("the follower reads EOF once run() returns")
+            .expect("read follower EOF");
+        let socket = recorder.session_socket.as_ref().expect("session socket");
         assert!(socket.followers.lock().await.is_empty());
         assert!(!path.exists());
     }
