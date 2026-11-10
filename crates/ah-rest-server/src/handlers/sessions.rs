@@ -3319,7 +3319,7 @@ async fn load_session_events_from(
     session_id: &str,
 ) -> LoadedSessionEvents {
     let sql_events = store.get_session_events(session_id).await.unwrap_or_default();
-    let loaded_ahr = load_ahr_session_events(recordings_dir, session_id);
+    let loaded_ahr = load_ahr_session_events(recordings_dir, session_id).await;
     let ahr_events = loaded_ahr.events;
     let ahr_event_count = ahr_events.len();
     LoadedSessionEvents {
@@ -3345,7 +3345,10 @@ struct LoadedAhrEvents {
     path: Option<PathBuf>,
 }
 
-fn load_ahr_session_events(recordings_dir: Option<&FsPath>, session_id: &str) -> LoadedAhrEvents {
+async fn load_ahr_session_events(
+    recordings_dir: Option<&FsPath>,
+    session_id: &str,
+) -> LoadedAhrEvents {
     let Some(events_path) = select_ahr_events_path(
         live_agent_record_out_file(session_id),
         recordings_dir,
@@ -3354,8 +3357,27 @@ fn load_ahr_session_events(recordings_dir: Option<&FsPath>, session_id: &str) ->
         return LoadedAhrEvents::default();
     };
 
+    // Decoding a recording is blocking work proportional to its size, so it
+    // runs on the blocking pool, never on an async worker (agent-harbor#667).
+    let path = events_path.clone();
+    let owned_session_id = session_id.to_string();
+    let events = match tokio::task::spawn_blocking(move || {
+        load_ahr_session_events_from_path(&path, &owned_session_id).unwrap_or_default()
+    })
+    .await
+    {
+        Ok(events) => events,
+        Err(error) => {
+            warn!(
+                session_id = %session_id,
+                error = %error,
+                "decoding the AHR session events did not finish"
+            );
+            Vec::new()
+        }
+    };
     LoadedAhrEvents {
-        events: load_ahr_session_events_from_path(&events_path, session_id).unwrap_or_default(),
+        events,
         path: Some(events_path),
     }
 }
@@ -14740,33 +14762,85 @@ pub(crate) fn parse_terminal_ws_text(text: &str) -> Option<TerminalWsInput> {
     }
 }
 
+/// How often [`legacy_ahr_tail_stream`] looks for appended events.
+const LEGACY_AHR_TAIL_POLL: Duration = Duration::from_millis(500);
+
+/// The SSE frames of the events appended to a session's `events.ahr` from
+/// the AHR event index `next_cursor` on, for a session the hub has no live
+/// broadcaster for. The stream ends after a terminal status event.
 fn legacy_ahr_tail_stream(
     events_path: PathBuf,
     session_id: String,
     next_cursor: usize,
     redact: RedactionPolicy,
 ) -> SessionSseStream {
-    Box::pin(stream::unfold(
-        (events_path, session_id, next_cursor, false),
-        move |(events_path, session_id, mut next_cursor, terminal_seen)| async move {
-            if terminal_seen {
-                return None;
-            }
+    legacy_ahr_tail_stream_from(
+        ahr_events::SessionEventsTail::new(events_path),
+        session_id,
+        next_cursor,
+        redact,
+        LEGACY_AHR_TAIL_POLL,
+    )
+}
 
+/// [`legacy_ahr_tail_stream`] over `tail`, polling every `poll`.
+///
+/// Each poll decodes only what was appended since the last one
+/// ([`ahr_events::SessionEventsTail`]), on the blocking pool so that a large
+/// recording never holds an async worker, and emits every new event it found
+/// (agent-harbor#667).
+fn legacy_ahr_tail_stream_from(
+    tail: ahr_events::SessionEventsTail,
+    session_id: String,
+    next_cursor: usize,
+    redact: RedactionPolicy,
+    poll: Duration,
+) -> SessionSseStream {
+    let batches = stream::unfold(
+        Some((tail, session_id, next_cursor)),
+        move |state| async move {
+            let (mut tail, session_id, mut next_cursor) = state?;
             loop {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                match ahr_events::reconstruct_session_events(&events_path) {
-                    Ok(events) if next_cursor < events.len() => {
-                        let cursor = next_cursor + 1;
-                        let event = events[next_cursor].clone();
-                        next_cursor += 1;
-                        let terminal_seen = session_event_is_terminal(&event);
-                        return Some((
-                            session_event_to_sse_with_id(cursor, event, redact),
-                            (events_path, session_id, next_cursor, terminal_seen),
-                        ));
+                tokio::time::sleep(poll).await;
+                let read = match tokio::task::spawn_blocking(move || {
+                    let read = tail.read_new();
+                    (tail, read)
+                })
+                .await
+                {
+                    Ok((returned, read)) => {
+                        tail = returned;
+                        read
                     }
-                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            error = %err,
+                            "SSE: recording-backed AHR tail read failed; ending the stream"
+                        );
+                        return None;
+                    }
+                };
+                match read {
+                    Ok(read) => {
+                        let mut frames = Vec::new();
+                        let mut terminal_seen = false;
+                        for (index, event) in (read.first_index..).zip(read.events) {
+                            if index < next_cursor {
+                                continue;
+                            }
+                            next_cursor = index + 1;
+                            terminal_seen = session_event_is_terminal(&event);
+                            frames.push(session_event_to_sse_with_id(next_cursor, event, redact));
+                            if terminal_seen {
+                                break;
+                            }
+                        }
+                        if !frames.is_empty() {
+                            let next = (!terminal_seen).then_some((tail, session_id, next_cursor));
+                            return Some((stream::iter(frames), next));
+                        }
+                    }
                     Err(err) => {
                         tracing::debug!(
                             session_id = %session_id,
@@ -14777,7 +14851,8 @@ fn legacy_ahr_tail_stream(
                 }
             }
         },
-    ))
+    );
+    Box::pin(batches.flatten())
 }
 
 /// Check if the history contains a terminal status event (completed, failed, cancelled, stopped).
@@ -17562,6 +17637,293 @@ mod tests {
         assert!(
             item.is_some(),
             "recording-backed SSE tail should emit appended AHR events"
+        );
+    }
+
+    /// The poll interval of the recording-backed tail in tests.
+    const TEST_TAIL_POLL: Duration = Duration::from_millis(20);
+
+    /// Append the log events with AHR event indexes `first..first + count`
+    /// to `session_id`'s recording, one block each.
+    fn append_log_events(
+        registry: &crate::ahr_events::AhrEventWriterRegistry,
+        session_id: &str,
+        first: u32,
+        count: u32,
+    ) {
+        for idx in first..first + count {
+            let event = SessionEvent::log(
+                SessionLogLevel::Info,
+                format!("recorded event {idx}"),
+                None,
+                1_700_000_000 + u64::from(idx),
+            );
+            registry.write_event(session_id, &event, idx).expect("append AHR event");
+        }
+    }
+
+    /// The next frame of `tail`, failing the test if none comes in time.
+    async fn next_tail_frame(tail: &mut SessionSseStream) {
+        let _frame = tokio::time::timeout(Duration::from_secs(5), tail.next())
+            .await
+            .expect("tail stream should not stall")
+            .expect("tail stream should not close")
+            .expect("an SSE frame");
+    }
+
+    /// agent-harbor#667: a recording that has not grown since the tail's last
+    /// read is not decoded again, and once it grows only the appended block
+    /// is decoded (every stream used to re-decode the whole recording twice
+    /// a second).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn legacy_ahr_tail_stream_decodes_only_appended_blocks() {
+        let tmp = tempfile::tempdir().expect("temp recordings dir");
+        let session_id = "legacy-tail-unchanged";
+        let registry = crate::ahr_events::AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        append_log_events(&registry, session_id, 0, 3);
+
+        let tail = crate::ahr_events::SessionEventsTail::new(crate::ahr_events::events_ahr_path(
+            tmp.path(),
+            session_id,
+        ));
+        let decodes = Arc::clone(&tail.test_hooks.decodes);
+        let blocks = Arc::clone(&tail.test_hooks.blocks);
+        let mut stream = legacy_ahr_tail_stream_from(
+            tail,
+            session_id.to_string(),
+            0,
+            RedactionPolicy::None,
+            TEST_TAIL_POLL,
+        );
+        for _ in 0..3 {
+            next_tail_frame(&mut stream).await;
+        }
+        assert_eq!(decodes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(blocks.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        // About ten polls over the unchanged recording.
+        assert!(
+            tokio::time::timeout(TEST_TAIL_POLL * 10, stream.next()).await.is_err(),
+            "an unchanged recording has no new events"
+        );
+        assert_eq!(
+            decodes.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "an unchanged recording must not be decoded again"
+        );
+
+        append_log_events(&registry, session_id, 3, 1);
+        next_tail_frame(&mut stream).await;
+        assert_eq!(
+            blocks.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "only the appended block is decoded"
+        );
+    }
+
+    /// agent-harbor#667: every event appended between two polls is emitted
+    /// from one read, not one event per read of the whole recording.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn legacy_ahr_tail_stream_emits_every_appended_event_from_one_read() {
+        let tmp = tempfile::tempdir().expect("temp recordings dir");
+        let session_id = "legacy-tail-batch";
+        let registry = crate::ahr_events::AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        append_log_events(&registry, session_id, 0, 1);
+
+        let tail = crate::ahr_events::SessionEventsTail::new(crate::ahr_events::events_ahr_path(
+            tmp.path(),
+            session_id,
+        ));
+        let decodes = Arc::clone(&tail.test_hooks.decodes);
+        let mut stream = legacy_ahr_tail_stream_from(
+            tail,
+            session_id.to_string(),
+            1,
+            RedactionPolicy::None,
+            TEST_TAIL_POLL,
+        );
+        // Appended before the stream's first poll.
+        append_log_events(&registry, session_id, 1, 5);
+        for _ in 0..5 {
+            next_tail_frame(&mut stream).await;
+        }
+        assert_eq!(
+            decodes.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the five appended events come from a single read"
+        );
+    }
+
+    /// agent-harbor#667: the tail decodes on the blocking pool. On a
+    /// current-thread runtime another task still runs while a decode is in
+    /// progress; a decode on the runtime's only thread would block it until
+    /// the decode ended.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::parallel(env)]
+    async fn legacy_ahr_tail_stream_decodes_off_the_async_runtime() {
+        let tmp = tempfile::tempdir().expect("temp recordings dir");
+        let session_id = "legacy-tail-blocking";
+        let registry = crate::ahr_events::AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        append_log_events(&registry, session_id, 0, 1);
+
+        let (decode_started_tx, decode_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (runtime_ran_tx, runtime_ran_rx) = std::sync::mpsc::channel::<()>();
+        let runtime_ran_during_decode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut tail = crate::ahr_events::SessionEventsTail::new(
+            crate::ahr_events::events_ahr_path(tmp.path(), session_id),
+        );
+        let decode_started_tx = std::sync::Mutex::new(Some(decode_started_tx));
+        let runtime_ran_rx = std::sync::Mutex::new(runtime_ran_rx);
+        let ran = Arc::clone(&runtime_ran_during_decode);
+        tail.test_hooks.before_decode = Some(Box::new(move || {
+            if let Some(started) = decode_started_tx.lock().expect("hook lock").take() {
+                let _ = started.send(());
+            }
+            // Holds the decode until a task of the runtime has run.
+            let runtime_ran = runtime_ran_rx
+                .lock()
+                .expect("hook lock")
+                .recv_timeout(Duration::from_secs(5))
+                .is_ok();
+            ran.store(runtime_ran, std::sync::atomic::Ordering::SeqCst);
+        }));
+
+        let mut stream = legacy_ahr_tail_stream_from(
+            tail,
+            session_id.to_string(),
+            0,
+            RedactionPolicy::None,
+            TEST_TAIL_POLL,
+        );
+        let runtime_task = tokio::spawn(async move {
+            if decode_started_rx.await.is_ok() {
+                let _ = runtime_ran_tx.send(());
+            }
+        });
+        next_tail_frame(&mut stream).await;
+        runtime_task.await.expect("runtime task");
+        assert!(
+            runtime_ran_during_decode.load(std::sync::atomic::Ordering::SeqCst),
+            "a task of the runtime must run while the tail decodes"
+        );
+    }
+
+    /// A recording replaced under the tail (a re-import truncates it) is
+    /// read again from its start, and the stream resumes at its cursor.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn legacy_ahr_tail_stream_rereads_a_replaced_recording() {
+        let tmp = tempfile::tempdir().expect("temp recordings dir");
+        let session_id = "legacy-tail-replaced";
+        let registry = crate::ahr_events::AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        append_log_events(&registry, session_id, 0, 2);
+
+        let mut tail = crate::ahr_events::SessionEventsTail::new(
+            crate::ahr_events::events_ahr_path(tmp.path(), session_id),
+        );
+        let first = tail.read_new().expect("first read");
+        assert_eq!((first.first_index, first.events.len()), (0, 2));
+
+        registry.truncate_session(session_id).expect("truncate for a re-import");
+        append_log_events(&registry, session_id, 0, 3);
+        let reread = tail.read_new().expect("read after the re-import");
+        assert_eq!(
+            (reread.first_index, reread.events.len()),
+            (0, 3),
+            "a replaced recording is read again from its start"
+        );
+        assert_eq!(tail.read_new().expect("unchanged read").events.len(), 0);
+    }
+
+    /// The bytes of a recording of `count` log events, written through a
+    /// registry under `recordings_dir`.
+    fn recorded_log_events(recordings_dir: &FsPath, session_id: &str, count: u32) -> Vec<u8> {
+        let registry = crate::ahr_events::AhrEventWriterRegistry::new(
+            recordings_dir.to_path_buf(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        append_log_events(&registry, session_id, 0, count);
+        registry.finalize_session(session_id);
+        std::fs::read(crate::ahr_events::events_ahr_path(
+            recordings_dir,
+            session_id,
+        ))
+        .expect("read the recording")
+    }
+
+    /// A block still being written at the end of the recording (part of its
+    /// header, or its header and part of its payload) is left for the next
+    /// read, which decodes it once it is complete.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_events_tail_waits_for_a_partly_written_block() {
+        let tmp = tempfile::tempdir().expect("temp recordings dir");
+        let recording = recorded_log_events(tmp.path(), "source", 2);
+        let mut cursor = std::io::Cursor::new(&recording[..]);
+        let header = ah_recorder::format::AhrBlockHeader::read_from(&mut cursor)
+            .expect("first block header");
+        let first_block_end = cursor.position() as usize + header.compressed_len as usize;
+        assert!(first_block_end + 10 < recording.len() - 5);
+
+        let path = tmp.path().join("partial.ahr");
+        let mut tail = crate::ahr_events::SessionEventsTail::new(path.clone());
+        std::fs::write(&path, &recording[..first_block_end + 10]).expect("write");
+        let read = tail.read_new().expect("read with a partial header");
+        assert_eq!((read.first_index, read.events.len()), (0, 1));
+
+        std::fs::write(&path, &recording[..recording.len() - 5]).expect("write");
+        let read = tail.read_new().expect("read with a partial payload");
+        assert_eq!((read.first_index, read.events.len()), (1, 0));
+
+        std::fs::write(&path, &recording).expect("write");
+        let read = tail.read_new().expect("read of the completed block");
+        assert_eq!(
+            (read.first_index, read.events.len()),
+            (1, 1),
+            "the completed block is decoded from where the last complete one ended"
+        );
+    }
+
+    /// A recording rewritten in place (the same file, created again by a
+    /// recorder) is read again from its start, even when it is not shorter.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_events_tail_rereads_a_recording_rewritten_in_place() {
+        let tmp = tempfile::tempdir().expect("temp recordings dir");
+        let first = recorded_log_events(tmp.path(), "first", 3);
+        let second = recorded_log_events(tmp.path(), "second", 4);
+        assert_ne!(
+            first[..16],
+            second[..16],
+            "the recordings start at different times"
+        );
+
+        let path = tmp.path().join("rewritten.ahr");
+        std::fs::write(&path, &first).expect("write");
+        let mut tail = crate::ahr_events::SessionEventsTail::new(path.clone());
+        let read = tail.read_new().expect("first read");
+        assert_eq!((read.first_index, read.events.len()), (0, 3));
+
+        std::fs::write(&path, &second).expect("rewrite in place");
+        let read = tail.read_new().expect("read after the rewrite");
+        assert_eq!(
+            (read.first_index, read.events.len()),
+            (0, 4),
+            "a recording rewritten in place is read again from its start"
         );
     }
 
