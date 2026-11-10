@@ -8027,6 +8027,10 @@ fn write_runner_manifest(args: &RecordArgs, pin_status: &RuntimeRootPinStatus) -
     let manifest = serde_json::json!({
         "schema": "agent-harbor.runner-manifest.v1",
         "pid": std::process::id(),
+        // With the pid it names this process (where the platform has a start
+        // time), so a reused pid is not mistaken for the runner.
+        "process_start_ticks": ah_server::session_adoption::RecorderProcess::of(std::process::id())
+            .start_ticks,
         "session_id": args.session_id,
         "payload_version": runtime_version,
         "payload_root": runtime_root,
@@ -18845,6 +18849,21 @@ mod runner_manifest_tests {
             serde_json::json!(agent_file),
             "{written:#}"
         );
+        // The manifest names the runner process by its start time as well as
+        // its pid (`specs/Live-Upgrades.md` § Stop and resume, step 5), so a
+        // pid another process now holds is not mistaken for the runner.
+        #[cfg(target_os = "linux")]
+        {
+            let ticks = written["process_start_ticks"]
+                .as_u64()
+                .expect("a real runner manifest carries process_start_ticks");
+            let pid = written["pid"].as_u64().expect("pid") as u32;
+            assert!(crate::runner_adopt::process_is_alive(pid, Some(ticks)));
+            assert!(
+                !crate::runner_adopt::process_is_alive(pid, Some(ticks + 1)),
+                "a pid that started at another time is a different process"
+            );
+        }
         drop(guard);
         assert!(
             !manifest.exists() && !agent_file.exists(),
