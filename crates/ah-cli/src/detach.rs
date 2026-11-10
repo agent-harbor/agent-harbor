@@ -1197,6 +1197,21 @@ pub fn enclosing_recorder_status() -> Option<ah_tui::record::RecorderTerminalSta
     ENCLOSING_RECORDER_STATUS.try_with(Clone::clone).ok()
 }
 
+/// The status slot a recorded launch hands its in-process recorder
+/// (`ah_tui::record::RecordArgs::terminal_status`): its own foreground
+/// settlement's when it has one, else the enclosing detached child's
+/// ([`enclosing_recorder_status`]), else none. Whichever settlement will
+/// settle the launch's row then reads the recorder's `stopped` /
+/// `interrupted` and keeps it (NI-OD5).
+#[must_use]
+pub fn recorder_status_slot(
+    settlement: Option<&LaunchSettlement>,
+) -> Option<ah_tui::record::RecorderTerminalStatus> {
+    settlement
+        .map(LaunchSettlement::recorder_status)
+        .or_else(enclosing_recorder_status)
+}
+
 /// The session row role of a launch the shared detach helper handed to a
 /// detached child.
 pub const DETACHED_LAUNCH_ROLE: &str = "detached-launch";
@@ -3809,6 +3824,30 @@ mod tests {
             );
         }
 
+        // The race: the daemon has not applied the recorder's status event
+        // yet, so the row still reads `running` when the launch settles. The
+        // recorder's own status, handed over in-process, decides.
+        for (n, (recorded, kept)) in [
+            (SessionStatus::Interrupted, "interrupted"),
+            (SessionStatus::Stopped, "stopped"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let session_id = format!("6f1e5b0e-0000-4000-8000-0000000000d{n}");
+            let (sessions, database) = launch_row(&directory, &session_id).await;
+            assert_eq!(status_and_end(&database, &session_id).await.0, "running");
+            let mut settlement = settlement_of(sessions);
+            settlement.session_id = session_id.clone();
+            settlement.recorder_status().record(recorded);
+            settlement.settle(&Ok(())).await;
+            assert_eq!(
+                status_and_end(&database, &session_id).await.0,
+                kept,
+                "a row still `running` settles to the recorder's {kept}"
+            );
+        }
+
         // A daemon's `interrupted` from before this execution, and a recorder
         // that saw its agent complete: the launch's outcome replaces it.
         let session_id = "6f1e5b0e-0000-4000-8000-0000000000cf";
@@ -3822,6 +3861,138 @@ mod tests {
         settlement.recorder_status().record(SessionStatus::Completed);
         settlement.settle(&Ok(())).await;
         assert_eq!(status_and_end(&database, session_id).await.0, "completed");
+    }
+
+    /// NI-OD5 (B1): a detached child's body runs its recorder inside
+    /// [`run_detachable`], which settles the child's session afterwards. The
+    /// recorder finds the settlement's status slot through
+    /// [`enclosing_recorder_status`] only because `run_detachable` scopes the
+    /// body with it; a recorder that reports `interrupted` there leaves the
+    /// row `interrupted`, not the `completed` of the body's `Ok`. Outside the
+    /// body there is no slot. Real SQLite, through the production
+    /// `LaunchSettlement::for_this_process` and the environment a detached
+    /// child runs with; every path points into a temporary directory.
+    ///
+    /// @tag session-lifecycle
+    /// @tag unit
+    /// @spec specs/Session-Activity-States.md#a-stop-or-a-lost-execution-does-not-end-a-session
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_ni_od5_run_detachable_hands_its_settlement_to_the_bodys_recorder() {
+        use ah_rest_api_contract::types::SessionStatus;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let _database_path =
+            RestoredEnv::set("AH_DAEMON_DB_PATH", &directory.path().join("daemon.sqlite"));
+        let _runs = RestoredEnv::set(DETACHED_RUNS_DIR_ENV, &directory.path().join("runs"));
+        let _child = RestoredEnv::set(DETACHED_CHILD_ENV, Path::new("1"));
+        assert!(
+            enclosing_recorder_status().is_none(),
+            "no slot outside a detached child's body"
+        );
+
+        for (n, (recorded, kept)) in [
+            (SessionStatus::Interrupted, "interrupted"),
+            (SessionStatus::Stopped, "stopped"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let session_id = format!("6f1e5b0e-0000-4000-8000-0000000000e{n}");
+            let _session = RestoredEnv::set(DETACHED_SESSION_ID_ENV, Path::new(&session_id));
+            let (_sessions, database) = launch_row(&directory, &session_id).await;
+            let work = DetachableWork {
+                command: crate::common_agent_flags::DETACH_TASK,
+                flags: DetachFlags::default(),
+                repo_root: Some(directory.path().to_path_buf()),
+                summary: "a recorded launch whose pane was closed".to_string(),
+                agent: None,
+                json: false,
+                branch: None,
+                final_message: None,
+                priority: None,
+                description: None,
+                name: None,
+            };
+            let mut slot_seen = false;
+            // The body stands where a recorded launch's recorder runs: it
+            // records the status it emitted in the slot it finds.
+            let result = run_detachable(work, async {
+                if let Some(slot) = enclosing_recorder_status() {
+                    slot_seen = true;
+                    slot.record(recorded);
+                }
+                Ok(())
+            })
+            .await;
+            result.expect("the body succeeds");
+            assert!(slot_seen, "the body finds its settlement's status slot");
+            assert_eq!(
+                status_and_end(&database, &session_id).await.0,
+                kept,
+                "the child's settlement keeps its recorder's {kept}"
+            );
+        }
+    }
+
+    /// NI-OD5 (B1): the status slot a recorded launch hands its recorder
+    /// ([`recorder_status_slot`], what `agent_launchers` assigns to
+    /// `RecordArgs::terminal_status`). A foreground launch hands its own
+    /// settlement's; a launch inside a detached child's body, which has no
+    /// settlement of its own, hands the enclosing child's; anything else
+    /// hands none. Each is checked by recording through the slot and reading
+    /// the settlement that will settle the row.
+    ///
+    /// @tag session-lifecycle
+    /// @tag unit
+    /// @spec specs/Session-Activity-States.md#a-stop-or-a-lost-execution-does-not-end-a-session
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_ni_od5_a_recorded_launch_hands_its_recorder_the_settling_slot() {
+        use ah_rest_api_contract::types::SessionStatus;
+        let settlement = || LaunchSettlement {
+            session_id: String::new(),
+            unit: "claude",
+            run_dir: None,
+            started: Instant::now(),
+            sessions: None,
+            final_message: None,
+            report_store: None,
+            report_path: None,
+            recorder_status: ah_tui::record::RecorderTerminalStatus::default(),
+        };
+        assert!(
+            recorder_status_slot(None).is_none(),
+            "no settlement, no slot"
+        );
+
+        let foreground = settlement();
+        recorder_status_slot(Some(&foreground))
+            .expect("a foreground launch hands its own slot")
+            .record(SessionStatus::Interrupted);
+        assert_eq!(
+            foreground.recorder_status().get(),
+            Some(SessionStatus::Interrupted)
+        );
+
+        let child = settlement();
+        ENCLOSING_RECORDER_STATUS
+            .scope(child.recorder_status(), async {
+                recorder_status_slot(None)
+                    .expect("a launch in a detached child's body hands the child's slot")
+                    .record(SessionStatus::Stopped);
+                // A foreground settlement inside a body still owns its own
+                // recorder.
+                let own = settlement();
+                recorder_status_slot(Some(&own))
+                    .expect("its own slot")
+                    .record(SessionStatus::Interrupted);
+                assert_eq!(
+                    own.recorder_status().get(),
+                    Some(SessionStatus::Interrupted)
+                );
+            })
+            .await;
+        assert_eq!(child.recorder_status().get(), Some(SessionStatus::Stopped));
     }
 
     /// The attach viewer is opt-in: an unset variable and any value but `1`

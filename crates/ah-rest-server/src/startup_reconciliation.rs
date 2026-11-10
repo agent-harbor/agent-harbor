@@ -30,7 +30,10 @@
 //! event decides", `handlers::operations::sweep_orphaned_sessions`), so the
 //! row now says what the API said before the restart. A row whose latest
 //! status event is not terminal (a session interrupted while it ran) is left
-//! to the marking, as before.
+//! to the marking, as before. So is one whose terminal status event is older
+//! than the session's latest start or revival (a resume's `resuming` status,
+//! its `session_resumed` event or its attempt marker): that status ended an
+//! earlier execution, not the one the `running` row stands for.
 //!
 //! "Latest" is decided by each status event's own timestamp, not by the
 //! order the events were appended, exactly as the API's read paths decide it
@@ -47,56 +50,94 @@ use sqlx::AnyPool;
 /// The status a session's latest status event ended its execution with (an
 /// outcome, or the dormant `stopped` / `interrupted`), with that event's
 /// time in milliseconds, or `None` when its latest status event is not
-/// one of those or it has none. Events are compared by their own timestamps,
-/// as `handlers::tasks::latest_session_status` compares them.
+/// one of those, it has none, or the event is not newer than the session's
+/// latest start or revival. Events are compared by their own timestamps,
+/// as `handlers::tasks::latest_session_status` compares them, with the
+/// append order (`seq`) breaking a tie.
+///
+/// A **start or revival** is any of: a status event whose status is not
+/// terminal (`running`, `resuming`, `queued`, ...; already covered by "the
+/// latest status event"), a `session_resumed` lifecycle event, or a
+/// local-fork resume's attempt marker
+/// ([`crate::session_delivery::RESUME_ATTEMPT_STARTED`] /
+/// [`crate::session_delivery::RESUME_ATTEMPT_LAUNCHED`]). Every resume path
+/// appends one of them before it sets the row `running` again. A terminal
+/// status older than one belongs to an earlier execution, so it does not
+/// settle the row: a daemon that stopped before the resumed execution
+/// appended its own `running` would otherwise put the row back to that
+/// execution's `stopped` (or `completed`, ...), ended before the resume.
 fn ended_by_events(
     session_id: &str,
     rows: &[ah_local_db::SessionEvent],
 ) -> Option<(&'static str, u64)> {
-    let mut latest: Option<(SessionStatus, u64)> = None;
-    for row in rows.iter().filter(|row| row.kind == "status") {
+    let mut latest: Option<(SessionStatus, (u64, i64))> = None;
+    let mut latest_start: Option<(u64, i64)> = None;
+    for row in rows {
         let Some(payload) = row.payload.as_deref() else {
             continue;
         };
-        match serde_json::from_str::<SessionEvent>(payload) {
-            Ok(event @ SessionEvent::Status(_)) => {
-                let at = event.timestamp();
-                if let SessionEvent::Status(status) = event {
-                    if latest.as_ref().is_none_or(|(_, seen)| at >= *seen) {
-                        latest = Some((status.status, at));
-                    }
-                }
-            }
-            Ok(_) => {}
+        let is_resume_kind = matches!(row.kind.as_str(), "session_resumed" | "orchestration");
+        if row.kind != "status" && !is_resume_kind {
+            continue;
+        }
+        let event = match serde_json::from_str::<SessionEvent>(payload) {
+            Ok(event) => event,
             Err(error) => {
-                // A status event that cannot be read decides nothing: the
-                // row is left to the marking (Dormant), which loses no work.
+                // An event that cannot be read decides nothing: the row is
+                // left to the marking (Dormant), which loses no work.
                 tracing::warn!(
                     session_id,
                     seq = row.seq,
+                    kind = %row.kind,
                     %error,
-                    "start-up reconciliation could not read a status event; leaving the session to be marked interrupted"
+                    "start-up reconciliation could not read a status or resume event; leaving the session to be marked interrupted"
                 );
                 return None;
             }
+        };
+        let at = (event.timestamp(), row.seq);
+        let is_start = match &event {
+            SessionEvent::Status(status) => {
+                if latest.as_ref().is_none_or(|(_, seen)| at >= *seen) {
+                    latest = Some((status.status.clone(), at));
+                }
+                false
+            }
+            SessionEvent::SessionResumed(_) => true,
+            SessionEvent::Orchestration(marker) => matches!(
+                std::str::from_utf8(&marker.kind),
+                Ok(crate::session_delivery::RESUME_ATTEMPT_STARTED
+                    | crate::session_delivery::RESUME_ATTEMPT_LAUNCHED)
+            ),
+            _ => false,
+        };
+        if is_start && latest_start.is_none_or(|seen| at > seen) {
+            latest_start = Some(at);
         }
     }
-    match latest? {
-        (SessionStatus::Completed, at) => Some(("completed", at)),
-        (SessionStatus::Failed, at) => Some(("failed", at)),
-        (SessionStatus::Cancelled, at) => Some(("cancelled", at)),
+    let (status, at) = latest?;
+    if latest_start.is_some_and(|start| start > at) {
+        return None;
+    }
+    let at = at.0;
+    match status {
+        SessionStatus::Completed => Some(("completed", at)),
+        SessionStatus::Failed => Some(("failed", at)),
+        SessionStatus::Cancelled => Some(("cancelled", at)),
         // A recorder's own dormant status (NI-OD5): it stopped its agent on
         // request, or lost its terminal or launcher. Settled as written, so a
         // deliberate stop is not relabelled `interrupted` by the marking.
-        (SessionStatus::Stopped, at) => Some(("stopped", at)),
-        (SessionStatus::Interrupted, at) => Some(("interrupted", at)),
+        SessionStatus::Stopped => Some(("stopped", at)),
+        SessionStatus::Interrupted => Some(("interrupted", at)),
         _ => None,
     }
 }
 
 /// Give each of `tenant`'s `running` rows whose durable event log says the
 /// session's execution ended (its latest status event `completed`, `failed`,
-/// `cancelled`, `stopped` or `interrupted`) that status, ended at that event's time. Run once at
+/// `cancelled`, `stopped` or `interrupted`, newer than the session's latest
+/// start or revival; see [`ended_by_events`]) that status, ended at that
+/// event's time. Run once at
 /// start-up, before the remaining `running` rows are marked `interrupted`.
 /// Returns how many rows were settled.
 pub async fn settle_running_sessions_whose_events_ended(
@@ -348,5 +389,97 @@ mod tests {
             );
         }
         assert_eq!(settled, 2, "both rows are settled from their logs");
+    }
+
+    /// NI-OD5 review: only a status event newer than the session's latest
+    /// start or revival settles its row. A resume leaves a start in the log
+    /// before the row is `running` again (a `resuming` status, the
+    /// `session_resumed` lifecycle event, or a resume-attempt marker); if the
+    /// daemon stops before the resumed execution appends its own `running`,
+    /// the previous execution's `stopped` / `completed` / ... must not settle
+    /// the resumed row with an end older than the resume. Each case is left
+    /// to the marking (`interrupted`, Dormant), which loses no work. Real
+    /// SQLite (in memory) through the production stores and the canonical
+    /// durable event encoding.
+    ///
+    /// @tag session-lifecycle
+    /// @spec specs/Session-Activity-States.md#a-stop-or-a-lost-execution-does-not-end-a-session
+    #[tokio::test]
+    async fn test_ni_od5_a_status_event_older_than_the_latest_resume_does_not_settle_the_row() {
+        use ah_rest_api_contract::{SessionDeliverer, durable_session_event};
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant = TenantContext::default();
+        let t = 1_793_338_925_989_u64;
+        let starts: [(&str, SessionEvent); 3] = [
+            (
+                "session-resumed",
+                SessionEvent::session_resumed(SessionDeliverer::Human, t + 1_000),
+            ),
+            (
+                "resume-attempt-started",
+                SessionEvent::orchestration(
+                    crate::session_delivery::RESUME_ATTEMPT_STARTED.to_string(),
+                    None,
+                    Some("generation-1".to_string()),
+                    None,
+                    t + 1_000,
+                ),
+            ),
+            (
+                "resume-attempt-launched",
+                SessionEvent::orchestration(
+                    crate::session_delivery::RESUME_ATTEMPT_LAUNCHED.to_string(),
+                    None,
+                    Some("generation-1".to_string()),
+                    None,
+                    t + 1_000,
+                ),
+            ),
+        ];
+        let store = SessionEventStore::new(db.pool());
+        let mut ids = Vec::new();
+        for previous in ["stopped", "interrupted", "completed", "failed", "cancelled"] {
+            for (start_name, start) in &starts {
+                let id = format!("{previous}-then-{start_name}");
+                running_session_with_log(&db, &id, &[("running", t - 7_000), (previous, t)]).await;
+                let (kind, payload) = durable_session_event(start).unwrap();
+                store.append(&id, &kind, Some(&payload)).await.unwrap();
+                ids.push(id);
+            }
+        }
+        // Control: a stop newer than the resume still settles the row.
+        running_session_with_log(&db, "resumed-then-stopped", &[("running", t - 7_000)]).await;
+        let (kind, payload) =
+            durable_session_event(&SessionEvent::session_resumed(SessionDeliverer::Human, t))
+                .unwrap();
+        store.append("resumed-then-stopped", &kind, Some(&payload)).await.unwrap();
+        store
+            .append(
+                "resumed-then-stopped",
+                "status",
+                Some(&status_payload("stopped", t + 1_000)),
+            )
+            .await
+            .unwrap();
+
+        let settled = settle_running_sessions_whose_events_ended(db.pool(), &tenant).await.unwrap();
+        let sessions = SessionStore::new(db.pool(), &tenant);
+        let mut wrongly_settled = Vec::new();
+        for id in &ids {
+            let row = sessions.get(id).await.unwrap().unwrap();
+            if row.status != "running" {
+                wrongly_settled.push(format!("{id} -> {} at {:?}", row.status, row.ended_at));
+            }
+        }
+        assert!(
+            wrongly_settled.is_empty(),
+            "an earlier execution's status settled a resumed row: {wrongly_settled:#?}"
+        );
+        assert_eq!(
+            sessions.get("resumed-then-stopped").await.unwrap().unwrap().status,
+            "stopped",
+            "a status newer than the resume settles the row"
+        );
+        assert_eq!(settled, 1);
     }
 }

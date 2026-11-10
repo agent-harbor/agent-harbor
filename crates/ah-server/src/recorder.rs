@@ -690,12 +690,16 @@ impl RecordingAggregator {
             "RecordingAggregator: session registered (M9 resume)"
         );
 
-        let disconnected_status = loop {
+        // A clean EOF and a read error (a reset, a corrupt frame) alike leave
+        // the session without a final status from its recorder: its
+        // execution was lost, which the marker below writes as
+        // `interrupted` (NI-OD5), never as an outcome.
+        loop {
             match TaskManagerMessage::read_from(&mut stream).await {
                 Ok(msg) => self.dispatch(&session_id, msg, FrameSource::EventProducer).await,
                 Err(err) if is_eof(&err) => {
                     debug!(session_id = %session_id, "recorder closed task_manager_sock connection");
-                    break DISCONNECTED_RECORDER_STATUS;
+                    break;
                 }
                 Err(err) => {
                     warn!(
@@ -703,10 +707,10 @@ impl RecordingAggregator {
                         error = %err,
                         "task_manager_sock read failed; closing connection"
                     );
-                    break SessionStatus::Failed;
+                    break;
                 }
             }
-        };
+        }
 
         // Close the session's events writer: its recorder is gone, and an
         // open writer per ended session would hold a descriptor for the
@@ -718,11 +722,7 @@ impl RecordingAggregator {
         if let Some(upstream) = self.direct_upstream.as_ref() {
             upstream.session_disconnected(&session_id);
         }
-        self.schedule_disconnected_recorder_marker(
-            &session_id,
-            connection_generation,
-            disconnected_status,
-        );
+        self.schedule_disconnected_recorder_marker(&session_id, connection_generation);
         Ok(())
     }
 
@@ -896,11 +896,7 @@ impl RecordingAggregator {
                 controller.detach_recorder_control(&session_id, &sender).await;
             }
         }
-        self.schedule_disconnected_recorder_marker(
-            &session_id,
-            connection_generation,
-            DISCONNECTED_RECORDER_STATUS,
-        );
+        self.schedule_disconnected_recorder_marker(&session_id, connection_generation);
         Ok(())
     }
 
@@ -923,12 +919,7 @@ impl RecordingAggregator {
         generation
     }
 
-    fn schedule_disconnected_recorder_marker(
-        &self,
-        session_id: &str,
-        connection_generation: u64,
-        disconnected_status: SessionStatus,
-    ) {
+    fn schedule_disconnected_recorder_marker(&self, session_id: &str, connection_generation: u64) {
         // The marker is owed when the session's LAST connection closes,
         // whichever registered last: a recorder holds two (its event producer
         // and its control link), and they close in either order. It is keyed
@@ -965,12 +956,7 @@ impl RecordingAggregator {
             if !grace.is_zero() {
                 tokio::time::sleep(grace).await;
             }
-            this.mark_disconnected_recorder_if_stale(
-                &session_id,
-                marker_generation,
-                disconnected_status,
-            )
-            .await;
+            this.mark_disconnected_recorder_if_stale(&session_id, marker_generation).await;
         });
     }
 
@@ -1005,7 +991,6 @@ impl RecordingAggregator {
         &self,
         session_id: &str,
         connection_generation: u64,
-        disconnected_status: SessionStatus,
     ) {
         // Checked again after the grace: the shutdown may have begun within it.
         if !self.disconnect_may_stop(session_id) {
@@ -1040,7 +1025,7 @@ impl RecordingAggregator {
         }
 
         let ts = chrono::Utc::now().timestamp_millis() as u64;
-        let event = SessionEvent::status(disconnected_status, ts);
+        let event = SessionEvent::status(DISCONNECTED_RECORDER_STATUS, ts);
         self.write_event(session_id, &event);
         // The marker is terminal: the session has ended, so its writer closes.
         self.inner.registry.finalize_session(session_id);
@@ -1997,8 +1982,9 @@ fn is_terminal_status(status: &SessionStatus) -> bool {
 }
 
 /// The status the disconnected-recorder marker writes for a session whose
-/// recorder left (its event producer or its control link) without a final
-/// status and did not come back within the grace: its execution was lost and
+/// recorder left (its event producer or its control link, by a clean close
+/// or a read error) without a final status and did not come back within the
+/// grace: its execution was lost and
 /// nobody decided it stops, so it is `interrupted`, not `stopped`
 /// (`specs/Session-Activity-States.md` § A stop or a lost execution does not
 /// end a session, NI-OD5).
@@ -4324,6 +4310,92 @@ mod tests {
             "stopped",
             "the operator's row is kept"
         );
+    }
+
+    /// NI-OD5: a recorder whose connection fails with a read error rather
+    /// than a clean EOF (a reset, a corrupt frame) also disconnected without
+    /// a final status, so its execution was lost: the marker appends
+    /// `interrupted`, not `failed`, which would end the session. A row that
+    /// holds an operator's `stopped` / `cancelled` still gets no marker. The
+    /// read error is a well-formed length prefix around a body no
+    /// `TaskManagerMessage` decodes from (`InvalidData`), which the loop
+    /// reads exactly as it reads a reset. Real SQLite (in memory) as the
+    /// daemon database.
+    ///
+    /// @tag session-lifecycle
+    /// @spec specs/Session-Activity-States.md#a-stop-or-a-lost-execution-does-not-end-a-session
+    #[tokio::test]
+    async fn test_ni_od5_a_recorder_lost_to_a_read_error_is_interrupted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = ah_local_db::Database::open_in_memory().await.unwrap();
+        let tenant = ah_local_db::TenantContext::default();
+        let sessions = ah_local_db::SessionStore::new(db.pool(), &tenant);
+        for (id, row_status) in [
+            ("sess-read-error-lost", "running"),
+            ("sess-read-error-op-stopped", "stopped"),
+            ("sess-read-error-op-cancelled", "cancelled"),
+        ] {
+            let mut record =
+                ah_local_db::SessionRecord::new(id, row_status, "2026-11-10T00:00:00Z");
+            if row_status != "running" {
+                record.ended_at = Some("2026-11-10T00:01:00Z".to_string());
+            }
+            sessions.insert(&record).await.unwrap();
+        }
+        let agg = RecordingAggregator::with_recordings_index_and_graces_for_tests(
+            tmp.path().to_path_buf(),
+            Some(db.pool().clone()),
+            Duration::from_millis(10),
+            Duration::from_secs(3600),
+        );
+        let sock_path = tmp.path().join("agg.sock");
+        let mut listener = IpcListener::bind(&sock_path).unwrap();
+
+        for (id, expected) in [
+            (
+                "sess-read-error-lost",
+                vec![SessionStatus::Running, SessionStatus::Interrupted],
+            ),
+            ("sess-read-error-op-stopped", vec![SessionStatus::Running]),
+            ("sess-read-error-op-cancelled", vec![SessionStatus::Running]),
+        ] {
+            let agg_clone = agg.clone();
+            let accept = listener.accept_with_peer();
+            let mut client = ah_ipc::connect(&sock_path).await.unwrap();
+            let (stream, peer) = accept.await.unwrap();
+            let server =
+                tokio::spawn(async move { agg_clone.handle_connection_from(stream, peer).await });
+            TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+                session_id: id.as_bytes().to_vec(),
+                last_event_seq: 0,
+            })
+            .write_to(&mut client)
+            .await
+            .unwrap();
+            TaskManagerMessage::SessionEvent(SessionEvent::status(SessionStatus::Running, 1))
+                .write_to(&mut client)
+                .await
+                .unwrap();
+            // A frame whose body decodes to no message: a read error that is
+            // not an EOF.
+            client.write_all(&4u32.to_le_bytes()).await.unwrap();
+            client.write_all(&[0xff; 4]).await.unwrap();
+            client.flush().await.ok();
+            client.shutdown().await.ok();
+            drop(client);
+            server.await.unwrap().unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let events = reconstruct_session_events(&events_ahr_path(tmp.path(), id)).unwrap();
+            let statuses = events
+                .iter()
+                .filter_map(|event| match event {
+                    SessionEvent::Status(status) => Some(status.status.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(statuses, expected, "{id}");
+        }
     }
 
     /// The descriptors this process holds open on `path`, from

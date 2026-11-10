@@ -3758,10 +3758,7 @@ impl AgentLaunch {
         // that `run_detachable` is settling — so a `stopped` / `interrupted`
         // it wrote for this execution is kept rather than overwritten by the
         // launch's outcome (NI-OD5).
-        record_args.terminal_status = settlement
-            .as_ref()
-            .map(crate::detach::LaunchSettlement::recorder_status)
-            .or_else(crate::detach::enclosing_recorder_status);
+        record_args.terminal_status = crate::detach::recorder_status_slot(settlement.as_ref());
 
         let result = if recording_backend == RecordingBackend::PassthroughApi {
             await_direct_launcher_owned_recorded_child(

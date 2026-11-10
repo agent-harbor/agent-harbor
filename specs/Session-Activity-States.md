@@ -173,21 +173,36 @@ outcome would end the session and release its turn end's wait:
 
 - A launch that runs its recorder in process settles the row after the
   recorder returns. It reads the status the recorder emitted for this
-  execution (the recorder hands it back, `RecordArgs::terminal_status`),
-  not the row, and keeps a `stopped` or `interrupted` there; only an
-  operator's `stopped` / `cancelled` on the row is kept from the row
-  itself. An `interrupted` the row holds without this execution's recorder
-  having emitted it (a daemon's startup mark, possibly from before this
-  execution) is not kept: the launch's outcome replaces it.
-- A daemon that starts and finds a row left `running` whose recording's
-  latest status is the recorder's `stopped` or `interrupted` settles the
-  row with that status, at that event's time, before it marks the
-  remaining `running` rows `interrupted`, so a deliberate stop is not
-  relabelled.
-- The recorder-disconnect marker appends no `interrupted` for a session
-  whose row holds an operator's `stopped` or `cancelled`: a status event
-  later than a terminal row's end decides the session view, so the marker
-  would relabel the stop.
+  execution (the recorder hands it back, `RecordArgs::terminal_status`,
+  in the foreground launch's own settlement or, inside a detached child,
+  the child's), not the row, and writes a `stopped` or `interrupted` from
+  there instead of its outcome, even while the row still reads `running`
+  because the daemon has not applied the recorder's status yet. From the
+  row itself it keeps only an operator's stop in progress or done:
+  `stopping`, `stopped` or `cancelled`, which no settlement overwrites,
+  whatever the recorder emitted. An `interrupted` the row holds without
+  this execution's recorder having emitted it (a daemon's startup mark,
+  possibly from before this execution) is not kept: the launch's outcome
+  replaces it.
+- A daemon that starts and finds a row left `running` settles it from its
+  event log before it marks the remaining `running` rows `interrupted`. It
+  accepts only the latest status event (by its own timestamp, the append
+  order breaking a tie), only when that is `completed`, `failed`,
+  `cancelled`, `stopped` or `interrupted`, and only when it is newer than
+  the session's latest start or revival in the log: a status that is not
+  terminal (`running`, `resuming`, ...), a `session_resumed` event, or a
+  local resume's attempt marker. The row takes that status, ended at that
+  event's time, so a deliberate stop is not relabelled. A status older
+  than the latest start ended an earlier execution, and the row is left
+  to the marking. Every resume path records a start before the row is
+  `running` again: the reservation appends `resuming`, a delivery its
+  `session_resumed`, a local fork its attempt marker, and activation
+  appends `running`.
+- The recorder-disconnect marker appends nothing for a session whose row
+  holds an operator's `stopped` or `cancelled`: a status event later than
+  a terminal row's end decides the session view, so a marker would
+  relabel the stop. The marker's only status is `interrupted`, whether the
+  recorder's connection closed cleanly or failed with a read error.
 
 Both are **dormant** statuses: the execution has ended and the session has
 not. Neither is an outcome. Both stay resumable as `stopped` always was
