@@ -345,7 +345,14 @@ How the REST server does it (`crates/ah-rest-server/src/cache_warmth.rs`):
   when the recorder read that record. The auth
   mode is API key when the session names its own endpoint and key, else the mode
   of the request's serving credentials account, else API key when the server
-  hands the agent its provider's API-key variable. The account's mode is its
+  hands the agent its provider's API-key variable. A direct session (one a
+  daemon registers, AD-AREQ6) takes its mode from its registration's
+  `authMode` (operator decision, 2026-11-10). The registration carries no plan
+  or plan state: the server takes those from its account-limits ledger. A
+  direct session whose registration names no mode has an unknown mode, and so
+  an `unknown` estimate. The server does not infer one from the agent, host or
+  model. ☐ Not yet settled: which ledger account the plan of a direct session is
+  read from, because the registration names a mode but no account. The account's mode is its
   limit provider: in the server's own credential registry, else in the account
   limits its database holds. On a hub the second covers the accounts a
   remote proxy host pushed ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md),
