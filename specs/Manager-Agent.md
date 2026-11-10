@@ -1341,14 +1341,16 @@ was given, and so it does not schedule evaluations.
   is not evaluated a second time. Without this rule nothing would evaluate the
   item again.
 
-The operator's decision left two more questions open. These are proposed and
-not approved:
+- **When warmth is judged** (operator decision, 2026-11-10). Warmth is judged
+  when the evaluation is planned or re-planned, not when it fires. An evaluation
+  fires at its planned time even if the estimate now reads `expiring`. For
+  lifetimes of ten minutes or less the fire time falls inside the estimate's
+  reach margin, where the state reads `expiring`, so a check made at fire time
+  would drop the deadline the evaluation was scheduled on.
 
-- ☐ _When warmth is judged._ Warmth is judged when the evaluation is planned or
-  re-planned, not when it fires. For lifetimes of ten minutes or less, the fire
-  time falls inside the estimate's reach margin, where the state reads
-  `expiring`. A check made at fire time would therefore drop the deadline it
-  was scheduled on.
+The operator's decision left one more question open. It is proposed and not
+approved:
+
 - ☐ _The bias the elapsed schedule waits for._ When an autonomy curve governs an
   item, no spec yet names the bias at which the Manager acts, so the scheduler
   cannot turn the curve into a fire time.
