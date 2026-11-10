@@ -426,11 +426,33 @@ pub struct PassthroughRecorderConfig {
 pub struct PassthroughRecorderShutdown {
     running: Arc<AtomicBool>,
     notify: Arc<Notify>,
+    /// The recorder's hand-over mark, when it has one.
+    handover: Option<Arc<crate::handover::HandoverSignal>>,
 }
 
 impl PassthroughRecorderShutdown {
     /// Request graceful shutdown and wake the recorder event loop if it is idle.
+    ///
+    /// This is a request to end the session, so it cancels a hand-over that was
+    /// armed (`specs/Live-Upgrades.md` § Stop and resume, step 3): a Stop that
+    /// arrives after the fence ends the session instead of being turned into a
+    /// hand-over. The runner retires its own agent with
+    /// [`Self::retire_for_handover`].
     pub fn shutdown(&self) {
+        if let Some(signal) = &self.handover {
+            signal.cancel();
+        }
+        self.retire();
+    }
+
+    /// Retire the agent's tree as part of the hand-over the runner itself
+    /// drives (its quit was not obeyed in time): the exit that follows stays
+    /// the hand-over.
+    pub fn retire_for_handover(&self) {
+        self.retire();
+    }
+
+    fn retire(&self) {
         info!("Shutdown requested");
         self.running.store(false, Ordering::SeqCst);
         self.notify.notify_one();
@@ -1998,6 +2020,7 @@ impl PassthroughRecorder {
         PassthroughRecorderShutdown {
             running: self.running.clone(),
             notify: self.shutdown_notify.clone(),
+            handover: self.config.handover.clone(),
         }
     }
 
