@@ -84,6 +84,10 @@ pub const ABORT_UNIT_HOSTED: &str = "unit-hosted-runner";
 /// The hand-off file could not be written, after the fence and before the agent
 /// was quit.
 pub const ABORT_HANDOFF_WRITE_FAILED: &str = "handoff-write-failed";
+/// The agent's input line cannot be read whole (more than one row, a collapsed
+/// paste), so it is not cleared: the keys could destroy text that was never
+/// kept. Aborts before any key is typed.
+pub const ABORT_DRAFT_UNREADABLE: &str = "draft-unreadable";
 /// The agent's input line did not read empty after the runner cleared it, so
 /// the quit would have been typed after text and submitted with it.
 pub const ABORT_COMPOSER_NOT_CLEARED: &str = "composer-not-cleared";
@@ -285,13 +289,17 @@ pub struct PrepareContext {
     pub now_rfc3339: String,
 }
 
-/// The session's upgrade state directory: `{id}.upgrade` beside the runner
-/// manifest (`manifest_dir`, the runners directory by default). It holds the
-/// restart capture and the copied native session files.
-pub fn upgrade_state_dir(manifest_dir: &Path, session_id: &str) -> PathBuf {
+/// The upgrade state directory of the runner of `generation`:
+/// `{id}.{generation}.upgrade` beside the runner manifest (`manifest_dir`, the
+/// runners directory by default). It holds the restart capture, the copied
+/// native session files and the draft. It is named for the generation that
+/// prepares the upgrade, so the directory the old runner deletes once the new
+/// one is confirmed is never the one the new runner's own next preparation
+/// writes.
+pub fn upgrade_state_dir(manifest_dir: &Path, session_id: &str, generation: u64) -> PathBuf {
     let name = ah_core::task_manager_wire::runner_manifest_file_name(session_id);
     let stem = name.strip_suffix(".json").unwrap_or(&name);
-    manifest_dir.join(format!("{stem}.upgrade"))
+    manifest_dir.join(format!("{stem}.{generation}.upgrade"))
 }
 
 /// Why a preparation did not reach the fence.

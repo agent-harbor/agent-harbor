@@ -493,16 +493,44 @@ async fn an_unconfirmed_new_runner_is_stopped_with_its_group() {
     }
 }
 
-/// The composer is emptied before the quit: nothing to do for an empty line,
-/// the keystrokes once for a line with text, and a failure when the line still
-/// reads text after the wait (the transition then aborts and the quit is never
-/// typed).
+/// The composer is emptied before the quit: an empty line must read empty on
+/// two samples a short interval apart (a redraw in progress is not an empty
+/// line); the keystrokes are written once for a line with text; and a line
+/// that still reads text after the wait is a failure (the transition then
+/// aborts and the quit is never typed).
 #[test]
 fn the_input_line_is_emptied_before_the_quit_or_the_transition_aborts() {
     use ah_agent_activity::Draft;
     let t0 = std::time::Instant::now();
+    let ms = Duration::from_millis;
     let mut empty = ComposerClear::new(b"\x05\x15");
-    assert_eq!(empty.step(t0, &Draft::Empty), ClearStep::Cleared);
+    assert_eq!(
+        empty.step(t0, &Draft::Empty),
+        ClearStep::Wait,
+        "one sample is not stable"
+    );
+    assert_eq!(
+        empty.step(t0 + ms(50), &Draft::Empty),
+        ClearStep::Wait,
+        "too soon after the first"
+    );
+    assert_eq!(
+        empty.step(t0 + COMPOSER_STABLE_FOR, &Draft::Empty),
+        ClearStep::Cleared
+    );
+
+    // An empty reading between two readings of text does not count.
+    let mut flicker = ComposerClear::new(b"\x05\x15");
+    assert_eq!(flicker.step(t0, &Draft::Empty), ClearStep::Wait);
+    assert!(matches!(
+        flicker.step(t0 + ms(100), &Draft::Text("x".into())),
+        ClearStep::Write(_)
+    ));
+    assert_eq!(flicker.step(t0 + ms(300), &Draft::Empty), ClearStep::Wait);
+    assert_eq!(
+        flicker.step(t0 + ms(300) + COMPOSER_STABLE_FOR, &Draft::Empty),
+        ClearStep::Cleared
+    );
 
     let mut clear = ComposerClear::new(b"\x05\x15");
     assert_eq!(
@@ -516,11 +544,26 @@ fn the_input_line_is_emptied_before_the_quit_or_the_transition_aborts() {
     );
     assert_eq!(
         clear.step(t0 + Duration::from_secs(2), &Draft::Empty),
+        ClearStep::Wait
+    );
+    assert_eq!(
+        clear.step(t0 + Duration::from_secs(3), &Draft::Empty),
         ClearStep::Cleared
     );
 
+    // A line that cannot be read whole is never cleared blind; one that turns
+    // unreadable after the keys were written is waited for (a redraw).
+    let mut blind = ComposerClear::new(b"\x05\x15");
+    assert!(matches!(
+        blind.step(t0, &Draft::Unreadable),
+        ClearStep::Failed(_)
+    ));
     let mut stuck = ComposerClear::new(b"\x05\x15");
-    stuck.step(t0, &Draft::Unreadable);
+    stuck.step(t0, &Draft::Text("x".into()));
+    assert_eq!(
+        stuck.step(t0 + ms(500), &Draft::Unreadable),
+        ClearStep::Wait
+    );
     assert!(matches!(
         stuck.step(t0 + COMPOSER_CLEAR_WAIT, &Draft::Unreadable),
         ClearStep::Failed(_)
@@ -787,4 +830,136 @@ fn the_context_is_built_from_the_recorders_arguments() {
     assert!(HandoverContext::from_args(&no_session, (80, 24)).is_none());
     let no_socket = record_args(&["--session-id", "s1", "--", "x"]);
     assert!(HandoverContext::from_args(&no_socket, (80, 24)).is_none());
+}
+
+/// The group is checked as a whole: a leader that obeys `SIGTERM` and a member
+/// that ignores it leaves a group that still has to be killed.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_member_that_ignores_sigterm_is_killed_after_its_leader_has_gone() {
+    use std::os::unix::process::CommandExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let member = dir.path().join("member.pid");
+    let script = format!(
+        "(trap '' TERM; sleep 60) & echo $! > '{}'; trap 'exit 0' TERM; wait",
+        member.display()
+    );
+    let mut leader = std::process::Command::new("sh")
+        .args(["-c", &script])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = leader.id();
+    let member_pid = loop {
+        if let Some(pid) =
+            std::fs::read_to_string(&member).ok().and_then(|t| t.trim().parse::<i32>().ok())
+        {
+            break pid;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    stop_successor(pid, Duration::from_millis(500), || {
+        matches!(leader.try_wait(), Ok(Some(_)))
+    })
+    .await;
+    let _ = leader.wait();
+    // Reaped by init or by this test's subreaper-less parent: wait for it to go.
+    let started = std::time::Instant::now();
+    let alive = |pid: i32| {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            !stat
+                .rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+        })
+    };
+    while alive(member_pid) && started.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let survived = alive(member_pid);
+    // SAFETY: ends the member this test started, whatever the outcome.
+    unsafe { libc::kill(member_pid, libc::SIGKILL) };
+    assert!(
+        !survived,
+        "the member that ignores SIGTERM survived the stop"
+    );
+}
+
+/// What becomes of the text a clear touched when the transition aborts: left
+/// alone while the line still holds it, typed back onto an empty line (as one
+/// bracketed paste), and otherwise kept in a file, because typing it onto text
+/// would duplicate it.
+#[test]
+fn the_text_a_failed_clear_touched_is_put_back_or_kept() {
+    use ah_agent_activity::Draft;
+    let t0 = std::time::Instant::now();
+    let touched = |text: &str| {
+        let mut clear = ComposerClear::new(b"\x05\x15");
+        assert!(matches!(
+            clear.step(t0, &Draft::Text(text.into())),
+            ClearStep::Write(_)
+        ));
+        clear
+    };
+    let never = |_: &[u8]| -> bool { panic!("nothing is typed") };
+
+    // No key was written: nothing to settle.
+    let untouched = ComposerClear::new(b"\x05\x15");
+    assert_eq!(
+        settle_cleared_draft(&untouched, &Draft::Unreadable, never),
+        DraftFate::Untouched
+    );
+    // The line still holds what it held.
+    let clear = touched("hello");
+    assert_eq!(
+        settle_cleared_draft(&clear, &Draft::Text("hello".into()), never),
+        DraftFate::Untouched
+    );
+    // An empty line gets the text back, as one paste that submits nothing.
+    let mut typed = Vec::new();
+    assert_eq!(
+        settle_cleared_draft(&clear, &Draft::Empty, |bytes| {
+            typed = bytes.to_vec();
+            true
+        }),
+        DraftFate::Restored
+    );
+    assert_eq!(typed, bracketed_paste("hello"));
+    assert_eq!(
+        settle_cleared_draft(&clear, &Draft::Empty, |_| false),
+        DraftFate::Kept,
+        "text that could not be typed is kept"
+    );
+    // A line that was altered, or cannot be read, is not typed into.
+    assert_eq!(
+        settle_cleared_draft(&clear, &Draft::Text("hel".into()), never),
+        DraftFate::Kept
+    );
+    assert_eq!(
+        settle_cleared_draft(&clear, &Draft::Unreadable, never),
+        DraftFate::Kept
+    );
+}
+
+/// An abort that keeps the draft deletes the rest of the transition's state
+/// and the hand-off, and leaves the text where the person can recover it.
+#[test]
+fn an_abort_that_keeps_the_draft_deletes_everything_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = context(dir.path());
+    let plan = context.plan_stop(&fenced(dir.path(), "/new/ah")).unwrap();
+    let state = context.upgrade_state_dir();
+    std::fs::create_dir_all(state.join("native")).unwrap();
+    std::fs::write(state.join("native/t.jsonl"), "{}").unwrap();
+    std::fs::write(state.join("restart-capture.json"), "{}").unwrap();
+    DraftStore::new(state.join(DRAFT_DIR)).write("s1", "checkpoint draft").unwrap();
+
+    context.discard_transition_keeping_draft("the text that was cleared");
+
+    assert!(!plan.handoff_file.exists());
+    assert!(!state.join("native").exists() && !state.join("restart-capture.json").exists());
+    assert_eq!(
+        DraftStore::new(state.join(DRAFT_DIR)).read("s1").unwrap(),
+        "the text that was cleared"
+    );
 }

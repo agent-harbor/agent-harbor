@@ -217,7 +217,7 @@ fn world() -> World {
 fn context(world: &World) -> PrepareContext {
     PrepareContext {
         session_id: "ah-1".into(),
-        state_dir: upgrade_state_dir(&world.dir.path().join("runners"), "ah-1"),
+        state_dir: upgrade_state_dir(&world.dir.path().join("runners"), "ah-1", 1),
         ledger_path: Some(world.ledger.clone()),
         ledger_agent: Some("claude-code".into()),
         software: "claude".into(),
@@ -255,7 +255,7 @@ fn a_preparation_without_input_saves_the_files_and_fences() {
     assert!(gate.is_fenced());
 
     let state = &fenced.state_dir;
-    assert!(state.ends_with("ah-1.upgrade"), "{state:?}");
+    assert!(state.ends_with("ah-1.1.upgrade"), "{state:?}");
     let copied = fs::read_to_string(state.join("native/native-1.jsonl")).unwrap();
     assert_eq!(copied, "{\"type\":\"user\"}\n");
     assert!(state.join("native/native-1/subagents/agent-a.jsonl").is_file());
@@ -404,10 +404,19 @@ fn a_native_session_that_cannot_be_copied_aborts() {
 #[test]
 fn the_state_directory_is_named_after_the_encoded_session_id() {
     let dir = Path::new("/run/ah/runners");
-    assert_eq!(upgrade_state_dir(dir, "ah-1"), dir.join("ah-1.upgrade"));
     assert_eq!(
-        upgrade_state_dir(dir, "a/b.c"),
-        dir.join("a%2Fb%2Ec.upgrade")
+        upgrade_state_dir(dir, "ah-1", 1),
+        dir.join("ah-1.1.upgrade")
+    );
+    assert_eq!(
+        upgrade_state_dir(dir, "a/b.c", 3),
+        dir.join("a%2Fb%2Ec.3.upgrade")
+    );
+    // The runner of the next generation prepares in a directory of its own, so
+    // the one the old runner deletes once it is confirmed is never its own.
+    assert_ne!(
+        upgrade_state_dir(dir, "ah-1", 1),
+        upgrade_state_dir(dir, "ah-1", 2)
     );
 }
 

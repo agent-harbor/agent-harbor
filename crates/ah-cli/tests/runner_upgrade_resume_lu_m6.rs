@@ -76,6 +76,20 @@ enum Agent {
     /// bracketed paste, Backspace, Ctrl-U to clear it), submitting on Enter:
     /// the shape of Claude Code's input line, to test unsent input.
     Composer,
+    /// As `Composer`, but Ctrl-U deletes only the last word.
+    ComposerPartialClear,
+    /// As `Composer`, but the agent ends when it is sent Ctrl-U.
+    ComposerExitsOnClear,
+}
+
+impl Agent {
+    fn composer_quirk(self) -> &'static str {
+        match self {
+            Agent::ComposerPartialClear => "partial",
+            Agent::ComposerExitsOnClear => "exit",
+            _ => "none",
+        }
+    }
 }
 
 /// The stand-in `claude`: its argv and every line it is sent go to
@@ -116,10 +130,12 @@ done
 "#
             )
         }
-        Agent::Composer => r#"buf=""
+        _ => r#"quirk='@QUIRK@'
+buf=""; pasted=0
+shown() { printf '%s' "$buf"; }
 draw() {
-  printf '\033[2J\033[H────────────────────────\r\n❯ %s\r\n────────────────────────\r\n  ? for shortcuts%s\r\n' "$buf" "$mark"
-  echo "composer:$buf" >> "$D/agent.log"
+  printf '\033[2J\033[H────────────────────────\r\n❯ %s\r\n────────────────────────\r\n  ? for shortcuts%s\r\n' "$(shown)" "$mark"
+  echo "composer:$(shown)" >> "$D/agent.log"
 }
 stty raw -echo 2>/dev/null
 draw
@@ -128,18 +144,24 @@ while IFS= read -rsn1 ch; do
     $'\r'|$'\n'|"")
       echo "got:$buf" >> "$D/agent.log"
       if [ "$buf" = "/exit" ]; then printf 'bye\r\n'; exit 0; fi
-      buf=""; draw;;
-    $'\x15') buf=""; draw;;
+      buf=""; pasted=0; draw;;
+    $'\x15')
+      echo "ctrl-u" >> "$D/agent.log"
+      case "$quirk" in
+        partial) buf="${buf% *}"; draw;;
+        exit) printf 'bye\r\n'; exit 0;;
+        *) buf=""; pasted=0; draw;;
+      esac;;
     $'\x05') ;;
     $'\x7f') buf="${buf%?}"; draw;;
-    $'\x1b') IFS= read -rsn5 -t 1 _marker;;
+    $'\x1b') IFS= read -rsn5 -t 1 marker; [ "$marker" = "[200~" ] && pasted=1;;
     *) buf="$buf$ch"; draw;;
   esac
 done
 "#
-        .to_string(),
+        .replace("@QUIRK@", agent.composer_quirk()),
     };
-    let interpreter = if agent == Agent::Composer {
+    let interpreter = if !matches!(agent, Agent::Plain | Agent::IgnoresExit) {
         "#!/usr/bin/env bash\n"
     } else {
         "#!/bin/sh\n"
@@ -764,8 +786,9 @@ async fn stops_and_resumes(passthrough: bool, name: &str) {
     fixture.log.note(&format!("agent log:\n{}", fixture.agent_log()));
     // What only a rollback needs goes once the new runner is confirmed: the
     // saved native session files, the capture and the draft.
-    assert!(
-        !fixture.runners.join(format!("{SESSION}.upgrade")).exists(),
+    assert_eq!(
+        transition_files(&fixture),
+        Vec::<String>::new(),
         "the upgrade state directory is deleted when the resume is confirmed"
     );
 
@@ -1067,6 +1090,14 @@ async fn unsent_input_is_kept_out_of_the_quit_and_restored(passthrough: bool, na
     wait_for("the old runner to exit", PATIENCE, || {
         process_ended(old_pid)
     });
+    // The paste is typed into the resumed composer a key at a time.
+    wait_for("the draft to be typed back", PATIENCE, || {
+        fixture
+            .agent_log()
+            .rsplit("START")
+            .next()
+            .is_some_and(|after| after.contains(&format!("composer:{draft}")))
+    });
     let log = fixture.agent_log();
     fixture.log.note(&format!("agent log:\n{log}"));
     assert!(
@@ -1243,4 +1274,222 @@ async fn a_new_runner_that_cannot_be_started_fails_the_handover_of_the_native_ru
         "successor-spawn-failed",
     )
     .await;
+}
+
+/// The names, in the runners directory, of what a transition writes for the
+/// session and a runner that does not hand over must not leave: the hand-off
+/// file and the upgrade state directories.
+fn transition_files(fixture: &Fixture) -> Vec<String> {
+    let mut found: Vec<String> = std::fs::read_dir(&fixture.runners)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            name.starts_with(&format!("{SESSION}."))
+                && (name.ends_with(".upgrade") || name.ends_with(".handoff.json"))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// A line the screen shows only in part (the agent collapsed a paste into a
+/// `[Pasted text` placeholder; here the person types that very text) cannot be
+/// read whole, so clearing it could destroy text that was never kept: the
+/// transition aborts with `draft-unreadable` before any key is typed, and the
+/// text is still in the composer.
+async fn an_unreadable_line_aborts_before_any_key_is_typed(passthrough: bool, name: &str) {
+    let Started {
+        mut fixture,
+        _running,
+        old_pid,
+        ..
+    } = start_session_with(passthrough, name, |f| set_agent(f, Agent::Composer)).await;
+    let hooks = Hooks::of(&fixture);
+    let follower = Follower::attach(&fixture.session_socket).await;
+    follower.type_bytes(b"[Pasted text #1 +9 lines] secret").await;
+    wait_for("the composer to show the collapsed paste", PATIENCE, || {
+        fixture.agent_log().contains("composer:[Pasted text")
+    });
+    ask(&fixture, &hooks, &launcher_of_a_build(fixture.world.path())).await;
+    wait_for("the runner to fence and then abort", PATIENCE, || {
+        fixture.daemon.prepared().len() >= 2
+    });
+    let log = fixture.agent_log();
+    assert_eq!(
+        fixture.daemon.prepared(),
+        vec![
+            UPGRADE_PREPARED_FENCED,
+            ah_core::task_manager_wire::UPGRADE_PREPARED_ABORTED
+        ]
+    );
+    assert!(
+        !log.contains("ctrl-u") && !log.contains("got:"),
+        "no key reached the composer after the paste:\n{log}"
+    );
+    assert!(!process_ended(old_pid), "the session goes on");
+    if passthrough {
+        wait_for("the reason to be recorded", PATIENCE, || {
+            fixture.daemon.observed("session.upgrade.aborted", "draft-unreadable")
+        });
+    }
+    let _ = (&mut fixture, &follower);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_line_aborts_the_headless_runner_before_any_key_is_typed() {
+    an_unreadable_line_aborts_before_any_key_is_typed(true, "unreadable-passthrough").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_line_aborts_the_native_runner_before_any_key_is_typed() {
+    an_unreadable_line_aborts_before_any_key_is_typed(false, "unreadable-native").await;
+}
+
+/// A clear that only removes part of the line leaves text the runner cannot
+/// put back as it was: the abort keeps the draft it saved, and deletes the rest
+/// of the transition's state.
+async fn a_failed_clear_keeps_the_draft_it_cannot_restore(passthrough: bool, name: &str) {
+    let draft = "half typed thought";
+    let Started {
+        mut fixture,
+        _running,
+        ..
+    } = start_session_with(passthrough, name, |f| {
+        set_agent(f, Agent::ComposerPartialClear)
+    })
+    .await;
+    let hooks = Hooks::of(&fixture);
+    let follower = Follower::attach(&fixture.session_socket).await;
+    follower.type_bytes(draft.as_bytes()).await;
+    wait_for("the composer to hold the draft", PATIENCE, || {
+        fixture.agent_log().contains(&format!("composer:{draft}"))
+    });
+    ask(&fixture, &hooks, &launcher_of_a_build(fixture.world.path())).await;
+    wait_for("the runner to give up on the clear", PATIENCE, || {
+        fixture.daemon.prepared().len() >= 2
+    });
+    assert!(
+        !fixture.agent_log().contains("got:"),
+        "the quit was never typed"
+    );
+    let kept = fixture
+        .runners
+        .join(format!("{SESSION}.1.upgrade"))
+        .join("draft")
+        .join(format!("{SESSION}.draft"));
+    assert_eq!(
+        std::fs::read_to_string(&kept).unwrap_or_default(),
+        draft,
+        "the draft the clear damaged is kept at {}",
+        kept.display()
+    );
+    assert!(
+        !fixture.runners.join(format!("{SESSION}.1.upgrade")).join("native").exists(),
+        "the rest of the state is deleted"
+    );
+    assert!(!fixture.runners.join(format!("{SESSION}.handoff.json")).exists());
+    let _ = (&mut fixture, &follower);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_clear_keeps_the_draft_it_cannot_restore_in_the_headless_runner() {
+    a_failed_clear_keeps_the_draft_it_cannot_restore(true, "partial-passthrough").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_clear_keeps_the_draft_it_cannot_restore_in_the_native_runner() {
+    a_failed_clear_keeps_the_draft_it_cannot_restore(false, "partial-native").await;
+}
+
+/// An agent that ends on its own while the runner is emptying its input line
+/// ends the session: the runner leaves nothing it wrote for the transition.
+async fn a_session_that_ends_during_the_stop_leaves_no_hand_off(passthrough: bool, name: &str) {
+    let Started {
+        mut fixture,
+        _running,
+        old_pid,
+        ..
+    } = start_session_with(passthrough, name, |f| {
+        set_agent(f, Agent::ComposerExitsOnClear)
+    })
+    .await;
+    let hooks = Hooks::of(&fixture);
+    let follower = Follower::attach(&fixture.session_socket).await;
+    follower.type_bytes(b"unsent").await;
+    wait_for("the composer to hold the text", PATIENCE, || {
+        fixture.agent_log().contains("composer:unsent")
+    });
+    ask(&fixture, &hooks, &launcher_of_a_build(fixture.world.path())).await;
+    wait_for("the agent to receive the clear and end", PATIENCE, || {
+        fixture.agent_log().contains("ctrl-u")
+    });
+    wait_for("the runner to end", PATIENCE, || process_ended(old_pid));
+    assert_eq!(
+        transition_files(&fixture),
+        Vec::<String>::new(),
+        "the hand-off (it holds the launch environment) and the state are deleted"
+    );
+    assert!(!fixture.manifest(Some(2)).exists());
+    let _ = (&mut fixture, &follower);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_that_ends_during_the_stop_leaves_no_hand_off_in_the_headless_runner() {
+    a_session_that_ends_during_the_stop_leaves_no_hand_off(true, "ends-passthrough").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_that_ends_during_the_stop_leaves_no_hand_off_in_the_native_runner() {
+    a_session_that_ends_during_the_stop_leaves_no_hand_off(false, "ends-native").await;
+}
+
+/// A new runner that ends before `resumed` leaves an agent of its own process
+/// group behind (it started one); the old runner stops that too.
+async fn a_new_runner_that_ends_leaves_no_agent_behind(passthrough: bool, name: &str) {
+    let Started {
+        mut fixture,
+        _running,
+        old_pid,
+        ..
+    } = start_session(passthrough, name).await;
+    let hooks = Hooks::of(&fixture);
+    let orphan_pid = fixture.world.path().join("orphan.pid");
+    let target = fixture.world.path().join("failing-ah");
+    std::fs::write(
+        &target,
+        format!(
+            "#!/bin/sh\nsleep 300 &\necho $! > '{}'\nexit 3\n",
+            orphan_pid.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&target, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    ask(&fixture, &hooks, &target.display().to_string()).await;
+    wait_for("the orphan to be started", PATIENCE, || orphan_pid.exists());
+    let orphan: u32 = loop {
+        if let Some(pid) = std::fs::read_to_string(&orphan_pid)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+        {
+            break pid;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    wait_for("the old runner to end", PATIENCE, || process_ended(old_pid));
+    wait_for("the new runner's agent to be stopped", PATIENCE, || {
+        process_ended(orphan)
+    });
+    let _ = &mut fixture;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_runner_that_ends_leaves_no_agent_behind_the_headless_runner() {
+    a_new_runner_that_ends_leaves_no_agent_behind(true, "orphan-passthrough").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_runner_that_ends_leaves_no_agent_behind_the_native_runner() {
+    a_new_runner_that_ends_leaves_no_agent_behind(false, "orphan-native").await;
 }

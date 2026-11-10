@@ -11765,10 +11765,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         let resume = args.adoption.adopted.as_ref().zip(handover_context.as_ref()).and_then(
             |(_, context)| {
                 let manifest = args.runner_manifest.clone()?;
-                let state_dir = crate::runner_upgrade::upgrade_state_dir(
-                    &context.manifest_dir(),
-                    &context.session_id,
-                );
+                let state_dir = context.predecessor_state_dir();
                 let starts_turn_itself = declaration.is_some_and(|declaration| {
                     matches!(
                         declaration.resume_behavior,
@@ -11812,15 +11809,18 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     let recorder_result = recorder.run().await;
     let handed_over = matches!(&recorder_result, Ok(result) if result.handed_over);
     if !handed_over {
-        // A stop request after the fence cancelled the hand-over: the hand-off
-        // that was written for it is of no use, and the quit timer is moot.
+        // The session ends without handing over (a stop request after the
+        // fence, or the agent ended on its own while the stop was under way):
+        // the hand-off that was written for a hand-over (it holds the launch
+        // environment) and the upgrade state are of no use, and the quit timer
+        // is moot.
         let stopping =
             handover_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         if let Some(stopping) = stopping {
             stopping.timer.abort();
-            if let Some(context) = handover_context.as_ref() {
-                context.discard_transition();
-            }
+        }
+        if let Some(context) = handover_context.as_ref() {
+            context.discard_transition();
         }
     }
     if let Some(task) = control_bridge_task {
@@ -14219,10 +14219,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         .zip(handover_context.as_ref())
         .and_then(|(_, context)| {
             let manifest = args.runner_manifest.clone()?;
-            let state_dir = crate::runner_upgrade::upgrade_state_dir(
-                &context.manifest_dir(),
-                &context.session_id,
-            );
+            let state_dir = context.predecessor_state_dir();
             let starts_turn_itself = args
                 .agent_software
                 .as_deref()
@@ -17395,6 +17392,20 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     }
 
     info!(ahr_file = ?out_file, "Recording complete");
+
+    // The agent ended on its own while the stop was under way, or a stop
+    // request ended the session: what was written for the hand-over goes.
+    if !handed_over {
+        native_cancel_handover(
+            handover_context.as_ref(),
+            &mut native_pending,
+            &mut native_stop,
+            &mut quit_deadline,
+        );
+        if let Some(context) = handover_context.as_ref() {
+            context.discard_transition();
+        }
+    }
 
     // Drain any pending SessionEvents to the daemon before returning. A
     // hand-over keeps the connection until the new runner has said `resumed`

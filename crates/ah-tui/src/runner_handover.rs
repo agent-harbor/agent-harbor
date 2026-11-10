@@ -330,7 +330,17 @@ impl HandoverContext {
     /// The upgrade state directory of this session
     /// ([`upgrade_state_dir`]).
     pub fn upgrade_state_dir(&self) -> PathBuf {
-        upgrade_state_dir(&self.manifest_dir(), &self.session_id)
+        upgrade_state_dir(&self.manifest_dir(), &self.session_id, self.generation)
+    }
+
+    /// The upgrade state directory of the runner this one replaced (a runner
+    /// that adopted a session reads the capture and the draft from it).
+    pub fn predecessor_state_dir(&self) -> PathBuf {
+        upgrade_state_dir(
+            &self.manifest_dir(),
+            &self.session_id,
+            self.generation.saturating_sub(1),
+        )
     }
 
     /// The transition ended without replacing this runner (it aborted after
@@ -342,6 +352,40 @@ impl HandoverContext {
         remove_logged(&handoff, std::fs::remove_file(&handoff));
         let state = self.upgrade_state_dir();
         remove_logged(&state, std::fs::remove_dir_all(&state));
+    }
+
+    /// The transition ended without replacing this runner, and the draft the
+    /// runner cleared from the input line could not be put back: everything
+    /// but the draft goes, and `text` is written to the draft file (it may be
+    /// newer than the one the checkpoint kept) so the person can recover it
+    /// (`ah session restart-capture <id> --draft`).
+    pub fn discard_transition_keeping_draft(&self, text: &str) {
+        let handoff = self.manifest_dir().join(handoff_file_name(&self.session_id));
+        remove_logged(&handoff, std::fs::remove_file(&handoff));
+        let state = self.upgrade_state_dir();
+        if let Ok(entries) = std::fs::read_dir(&state) {
+            for entry in entries.flatten() {
+                if entry.file_name() != DRAFT_DIR {
+                    let path = entry.path();
+                    let result = if path.is_dir() {
+                        std::fs::remove_dir_all(&path)
+                    } else {
+                        std::fs::remove_file(&path)
+                    };
+                    remove_logged(&path, result);
+                }
+            }
+        }
+        match DraftStore::new(state.join(DRAFT_DIR)).write(&self.session_id, text) {
+            Ok(path) => tracing::warn!(
+                path = %path.display(),
+                "the unsent input could not be put back; it is kept in this file"
+            ),
+            Err(error) => tracing::error!(
+                %error,
+                "the unsent input could not be put back and could not be kept"
+            ),
+        }
     }
 
     /// The new runner said `resumed`: delete what only a failed hand-over (or
@@ -511,10 +555,18 @@ pub async fn wait_resumed(
 /// How long the new runner has to end after `SIGTERM` before it is killed.
 pub const SUCCESSOR_STOP_GRACE: Duration = Duration::from_secs(10);
 
-/// Stop the new runner this runner started (and its process group: it was
-/// started in one of its own, with the agent in it) because it did not confirm
-/// the resume in time, so that no two runners hold the session. `SIGTERM`
-/// first, `SIGKILL` after `grace`; `exited` says whether it has ended.
+/// Stop the new runner this runner started, and its process group (it was
+/// started in one of its own, with the agent in it), because it did not
+/// confirm the resume in time or ended without confirming it: no agent of the
+/// session is to outlive it. `SIGTERM` first, `SIGKILL` after `grace` for
+/// whatever is left of the group; `exited` says whether the new runner itself
+/// has ended. The group is checked as a whole: a leader that obeys `SIGTERM`
+/// does not make the members that ignore it safe to leave.
+///
+/// The group id is the runner's pid, which the kernel does not hand out again
+/// while a member of the group is alive; with no member left the signals go
+/// nowhere, and the window in which that pid could belong to another process
+/// is the few milliseconds between the runner's reaping and this call.
 pub async fn stop_successor(pid: u32, grace: Duration, mut exited: impl FnMut() -> bool) {
     #[cfg(unix)]
     {
@@ -526,12 +578,21 @@ pub async fn stop_successor(pid: u32, grace: Duration, mut exited: impl FnMut() 
             // started; a group that is gone is `ESRCH`, which is ignored.
             unsafe { libc::kill(-group, sig) }
         };
+        // Whether any process of the group still exists (a zombie counts until
+        // it is reaped, which its parent or init does).
+        let group_exists = || {
+            // SAFETY: signal 0 only checks that the group can be signalled.
+            unsafe { libc::kill(-group, 0) == 0 }
+        };
+        if !group_exists() {
+            return;
+        }
         signal(libc::SIGTERM);
         let started = std::time::Instant::now();
-        while !exited() && started.elapsed() < grace {
+        while (!exited() || group_exists()) && started.elapsed() < grace {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        if !exited() {
+        if group_exists() {
             signal(libc::SIGKILL);
         }
     }
@@ -607,6 +668,10 @@ pub enum ClearStep {
     Failed(String),
 }
 
+/// How long the input line has to keep reading empty before the quit is typed:
+/// a redraw in progress is not an empty line.
+pub const COMPOSER_STABLE_FOR: Duration = Duration::from_millis(200);
+
 /// How long the input line has to read empty after the clear keystrokes.
 pub const COMPOSER_CLEAR_WAIT: Duration = Duration::from_secs(3);
 
@@ -617,10 +682,20 @@ pub const COMPOSER_CLEAR_WAIT: Duration = Duration::from_secs(3);
 /// terminal: the host reads the input line with the declaration's `draft`
 /// method and calls [`Self::step`] with the reading until it says
 /// [`ClearStep::Cleared`] or [`ClearStep::Failed`].
+///
+/// The keys are written only to a line read whole (one row of text): a line
+/// that cannot be read is not cleared blind, as that could destroy text that
+/// was never kept. The line must then read empty on two samples
+/// [`COMPOSER_STABLE_FOR`] apart: a redraw in progress is not an empty line.
 #[derive(Debug)]
 pub struct ComposerClear {
     keys: Vec<u8>,
     written_at: Option<std::time::Instant>,
+    /// When the line first read empty, in the run of empty readings that is
+    /// under way.
+    empty_since: Option<std::time::Instant>,
+    /// The text the line held when the keys were written.
+    cleared_text: Option<String>,
 }
 
 impl ComposerClear {
@@ -628,17 +703,34 @@ impl ComposerClear {
         Self {
             keys: keys.to_vec(),
             written_at: None,
+            empty_since: None,
+            cleared_text: None,
         }
     }
 
-    /// The next move, given the input line as read at `now`. A line that
-    /// already reads empty needs no keystrokes.
+    /// Whether the keys were written: the line may have been altered.
+    pub fn keys_written(&self) -> bool {
+        self.written_at.is_some()
+    }
+
+    /// The text the line held when the keys were written.
+    pub fn cleared_text(&self) -> Option<&str> {
+        self.cleared_text.as_deref()
+    }
+
+    /// The next move, given the input line as read at `now`.
     pub fn step(&mut self, now: std::time::Instant, composer: &Draft) -> ClearStep {
         if matches!(composer, Draft::Empty) {
-            return ClearStep::Cleared;
+            let since = *self.empty_since.get_or_insert(now);
+            return if now.duration_since(since) >= COMPOSER_STABLE_FOR {
+                ClearStep::Cleared
+            } else {
+                ClearStep::Wait
+            };
         }
-        match self.written_at {
-            None => {
+        self.empty_since = None;
+        match (self.written_at, composer) {
+            (None, Draft::Text(text)) => {
                 if self.keys.is_empty() {
                     return ClearStep::Failed(
                         "the input line holds text and the declaration names no keys to empty it"
@@ -646,16 +738,53 @@ impl ComposerClear {
                     );
                 }
                 self.written_at = Some(now);
+                self.cleared_text = Some(text.clone());
                 ClearStep::Write(self.keys.clone())
             }
-            Some(at) if now.duration_since(at) >= COMPOSER_CLEAR_WAIT => {
+            (None, _) => ClearStep::Failed(
+                "the input line cannot be read whole, so it is not cleared".into(),
+            ),
+            (Some(at), _) if now.duration_since(at) >= COMPOSER_CLEAR_WAIT => {
                 ClearStep::Failed(format!(
                     "the input line did not read empty {} s after it was cleared (read {composer:?})",
                     COMPOSER_CLEAR_WAIT.as_secs()
                 ))
             }
-            Some(_) => ClearStep::Wait,
+            (Some(_), _) => ClearStep::Wait,
         }
+    }
+}
+
+/// What became of the text a clear touched, when the transition aborts after
+/// the keys were written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftFate {
+    /// The keys were not written, or the line still holds the text as it was.
+    Untouched,
+    /// The line was empty and the text was typed back as one bracketed paste.
+    Restored,
+    /// The line was altered or cannot be read: the text cannot be put back as
+    /// it was and is kept in a file instead
+    /// ([`HandoverContext::discard_transition_keeping_draft`]).
+    Kept,
+}
+
+/// Put back the text `clear` cleared, as far as the line `reading` allows,
+/// through `write` (which says whether the bytes were written). Typing the text
+/// onto a line that is not empty would duplicate or interleave it, so only an
+/// empty line is typed into.
+pub fn settle_cleared_draft(
+    clear: &ComposerClear,
+    reading: &Draft,
+    write: impl FnOnce(&[u8]) -> bool,
+) -> DraftFate {
+    let Some(original) = clear.cleared_text() else {
+        return DraftFate::Untouched;
+    };
+    match reading {
+        Draft::Text(text) if text == original => DraftFate::Untouched,
+        Draft::Empty if write(&bracketed_paste(original)) => DraftFate::Restored,
+        _ => DraftFate::Kept,
     }
 }
 

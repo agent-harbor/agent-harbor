@@ -38,7 +38,11 @@ pub(super) fn upgrade_runner_for(
         .map(|ledger| ledger.path().to_path_buf());
     let identity = crate::runner_upgrade::RunnerIdentity {
         stop_refusal,
-        state_dir: crate::runner_upgrade::upgrade_state_dir(&manifest_dir, &session_id),
+        state_dir: crate::runner_upgrade::upgrade_state_dir(
+            &manifest_dir,
+            &session_id,
+            args.adoption.adopted.as_ref().map_or(1, |a| a.runner_generation),
+        ),
         session_id,
         ledger_path,
         ledger_agent,
@@ -274,6 +278,38 @@ pub(super) fn abort_after_fence(
     )
 }
 
+/// The clear of the input line failed (or could not start): put back what it
+/// touched as far as the line allows, keep what cannot be put back, and abort
+/// the transition. With no key typed the reason is `draft-unreadable` (the
+/// line was not cleared blind); after the keys it is `composer-not-cleared`.
+/// `write` types bytes at the agent.
+pub(super) fn abort_failed_clear(
+    runner: &mut UpgradeRunner,
+    context: Option<&crate::runner_handover::HandoverContext>,
+    clear: &crate::runner_handover::ComposerClear,
+    reading: &ah_agent_activity::Draft,
+    why: &str,
+    write: impl FnOnce(&[u8]) -> bool,
+) -> crate::runner_upgrade::Effects {
+    let reason = if clear.keys_written() {
+        crate::runner_upgrade::ABORT_COMPOSER_NOT_CLEARED
+    } else {
+        crate::runner_upgrade::ABORT_DRAFT_UNREADABLE
+    };
+    let fate = crate::runner_handover::settle_cleared_draft(clear, reading, write);
+    match (fate, context, clear.cleared_text()) {
+        (crate::runner_handover::DraftFate::Kept, Some(context), Some(text)) => {
+            context.discard_transition_keeping_draft(text);
+            runner.abort_fenced(
+                reason,
+                &format!("{why}; the unsent input could not be put back and is kept in a file"),
+                u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
+            )
+        }
+        _ => abort_after_fence(runner, context, reason, why),
+    }
+}
+
 /// A request to end the session reached the native runner (a Stop, a
 /// termination signal, the viewer closing the session): a hand-over that was
 /// under way is cancelled, so the agent's exit is the session's end and no new
@@ -368,12 +404,14 @@ pub(super) fn native_stop_step(
             None
         }
         crate::runner_handover::ClearStep::Failed(why) => {
-            *pending = None;
-            Some(abort_after_fence(
+            let clear = pending.take()?.clear;
+            Some(abort_failed_clear(
                 runner,
                 context,
-                crate::runner_upgrade::ABORT_COMPOSER_NOT_CLEARED,
+                &clear,
+                &reading,
                 &why,
+                |bytes| session.write_input(bytes).is_ok(),
             ))
         }
         crate::runner_handover::ClearStep::Cleared => {
@@ -430,29 +468,32 @@ pub(super) async fn begin_stop(
     // The quit is typed on an emptied input line, or not at all.
     let mut clear = crate::runner_handover::ComposerClear::new(&plan.clear_input);
     let not_cleared = loop {
-        if driver.stop.load(std::sync::atomic::Ordering::SeqCst) {
-            break Some("the session is ending".to_string());
-        }
         let screen = driver.followers.as_ref().map(|feed| feed.screen_text());
         let reading = composer_reading(driver.declaration, screen.as_deref());
+        if driver.stop.load(std::sync::atomic::Ordering::SeqCst) {
+            break Some(("the session is ending".to_string(), reading));
+        }
         match clear.step(std::time::Instant::now(), &reading) {
             crate::runner_handover::ClearStep::Cleared => break None,
-            crate::runner_handover::ClearStep::Failed(why) => break Some(why),
+            crate::runner_handover::ClearStep::Failed(why) => break Some((why, reading)),
             crate::runner_handover::ClearStep::Wait => {}
             crate::runner_handover::ClearStep::Write(keys) => {
                 if parts.input.send(keys).is_err() {
-                    break Some("the agent's terminal takes no input".to_string());
+                    break Some(("the agent's terminal takes no input".to_string(), reading));
                 }
             }
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    if let Some(why) = not_cleared {
-        return Some(abort_after_fence(
+    if let Some((why, reading)) = not_cleared {
+        let input = parts.input.clone();
+        return Some(abort_failed_clear(
             &mut driver.runner,
             Some(&parts.context),
-            crate::runner_upgrade::ABORT_COMPOSER_NOT_CLEARED,
+            &clear,
+            &reading,
             &why,
+            move |bytes| input.send(bytes.to_vec()).is_ok(),
         ));
     }
     let shutdown = parts.shutdown.clone();
@@ -629,7 +670,17 @@ pub(super) async fn run_successor(
             .await;
             SuccessorOutcome::Failed(HandoverFailure::ResumeNotConfirmed)
         }
-        ResumeWait::SuccessorExited => SuccessorOutcome::Failed(HandoverFailure::SuccessorExited),
+        ResumeWait::SuccessorExited => {
+            // The new runner started an agent in its process group of its
+            // own, which outlives it and holds the conversation.
+            crate::runner_handover::stop_successor(
+                successor.pid,
+                crate::runner_handover::SUCCESSOR_STOP_GRACE,
+                || !running(&mut child),
+            )
+            .await;
+            SuccessorOutcome::Failed(HandoverFailure::SuccessorExited)
+        }
     }
 }
 
