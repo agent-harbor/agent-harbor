@@ -1383,15 +1383,43 @@ was given, and so it does not schedule evaluations.
     default curve that is 2 hours after the item entered the inbox, the middle
     of the ramp between deferring and deciding. An evaluation that defers there
     is planned again at 3 hours, where the ramp ends.
+- **The Manager is a regular session** (operator decision, 2026-11-10). The
+  scheduler does not decide with an in-process LLM client. Its Manager is an
+  ordinary agent session, launched through one of the supported third-party
+  agents like any other session (visible, attachable, recorded; § Visible,
+  attachable sessions). At an evaluation the scheduler starts that session, or
+  continues it when it is already running, with the evaluation's prompt
+  (the item's question, the agent's recent messages, the autonomy bias and
+  any cache deadline: "What the Manager is shown" below) and reads the
+  decision from the session's reply. The decision is still clamped by
+  `DecisionFramework`'s consent boundary and carried out by the server
+  (§ How a decision is delivered); the Manager session does not deliver it
+  itself.
+  The user chooses the agent software and model in configuration
+  ([Configuration.md → `[manager]` Section](Configuration.md#manager-section)):
+  - `manager.agent` (`--manager-agent`, `AH_MANAGER_AGENT`): the agent the
+    Manager session runs, spelled as `--agent` spells it (`claude`, `codex`,
+    …). Default: **the user's configured default agent**, the first entry of
+    `default-agents` whose agent CLI is installed on the host, as
+    `ah session new` resolves it.
+  - `manager.model` (`--manager-model`, `AH_MANAGER_MODEL`): the model.
+    Default: the model of that same `default-agents` entry, and when the entry
+    names none, the agent's own default.
+    Both take part in the standard precedence chain and are read by the server
+    and the daemon from the host's layers. With neither key set and no
+    installed `default-agents` entry, there is no Manager and nothing is
+    scheduled; the server logs why. The proposed `[fleet_manager] agent` and
+    `model` keys are these two keys: the fleet manager is the Manager session
+    the scheduler uses when one runs.
 
 **How it is built** (`crates/ah-rest-server/src/evaluation_scheduler.rs`).
 These points the decisions above leave to the implementation:
 
-- **What it decides with.** The scheduler runs only when the server is given a
-  Manager LLM. Without one nothing can decide, so nothing is scheduled.
-  ☐ Open: no production configuration gives the REST server or the daemon a
-  Manager LLM yet. Until the operator decides which model and account it uses,
-  the scheduler runs only where a test installs one.
+- **What it decides with.** The scheduler runs only when the server has a
+  Manager: a Manager session it can start or continue (the configuration of
+  "The Manager is a regular session" above). Without one nothing can decide,
+  so nothing is scheduled. A test may install an in-process stand-in for the
+  session (`ManagerEvaluationSlot`).
 - **Which boundary.** A task's Manager settings (`CreateTaskRequest.manager`:
   its `--auto-answer` set and `--auto-answer-timing`) are stored with its
   session, so they apply after a restart too. A session with no stored set
@@ -1505,8 +1533,8 @@ manager-journal-dir = ".ah/manager-journal" # optional override
 context-token-budget = 200000           # zero-compaction rolling restart budget of the canonical session
 manager-journal-window-tokens = 40000   # max tokens of recent Manager Journal entries loaded on rolling restart
 conversation-stickiness-secs = 1800     # idle window before resuming a chat forks latest canonical Manager state
-agent = "claude"                        # pinned agent and model of the session
-model = "opus"
+# agent and model: the Manager session's are manager.agent and manager.model
+# (Configuration.md → [manager] Section; operator decision, 2026-11-10)
 
 # ☐ Proposed: campaign managers' long-lived sessions
 [manager_agent.campaign]

@@ -1542,6 +1542,26 @@ higher layer overrides it. The modes, the fire margin and what the Manager may d
 deadline are specified in
 [Inbox-Prioritization.md → Deadline-anchored timing](Inbox-Prioritization.md#deadline-anchored-timing).
 
+`manager.agent` and `manager.model` choose the agent software and model of the server's Manager
+session, the ordinary agent session the evaluation scheduler starts or continues to evaluate a
+waiting item (operator decision, 2026-11-10;
+[Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler)):
+
+```toml
+[manager]
+agent = "claude"   # spelled as --agent spells it; default: the user's default agent
+model = "opus"     # default: that default-agents entry's model, else the agent's own default
+```
+
+- `manager.agent`: **Flag** `--manager-agent`, **ENV** `AH_MANAGER_AGENT`. Default: the user's
+  configured default agent, the first `default-agents` entry whose agent CLI is installed on the
+  host, as `ah session new` resolves it.
+- `manager.model`: **Flag** `--manager-model`, **ENV** `AH_MANAGER_MODEL`. Default: the model of
+  that same `default-agents` entry; when it names none, the agent's own default.
+- **Precedence**: the standard chain. The server and the daemon read both from the host's layers.
+  With neither key set and no installed `default-agents` entry there is no Manager session, and
+  the scheduler does not run; the server logs why.
+
 ☐ Proposed for the operator to confirm: `manager.acting-bias` is the autonomy bias at which the
 Manager acts, the threshold the evaluation scheduler waits for on an item's elapsed schedule
 ([Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler); the
