@@ -1133,10 +1133,11 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           onAnswerQuestion={answerOwnedQuestion(
                             ownerSessionId,
                             focusedSessionId,
-                            // A stopped or interrupted (dormant) session's
-                            // question is still answered here; answering
-                            // resumes it (Agent-Question-Automation,
-                            // inbox-on-stop; NI-OD5).
+                            // Only `cancelled` and `reclaimed` close a
+                            // question; after any other final status it is
+                            // still answered here, and answering resumes the
+                            // session (NI-OD5, § A question outlives its
+                            // agent).
                             () =>
                               sessionClosedToAnswers(
                                 focusedSessionIsTerminal(),

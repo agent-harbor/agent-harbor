@@ -6117,4 +6117,96 @@ mod tests {
             );
         }
     }
+
+    /// NI-OD5 (§ A question outlives its agent): an open question is
+    /// dismissed only by `cancelled` or `reclaimed`. A session that stopped,
+    /// lost its execution, or whose process ended with an outcome
+    /// (`completed`, `failed`, `finished`) still takes the answer, and the
+    /// answer resumes it: the request reaches `answered`. Real SQLite store;
+    /// the recording controller stands in for the runtime that resumes.
+    ///
+    /// @tag session-lifecycle
+    /// @spec specs/Session-Activity-States.md#a-question-outlives-its-agent
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_ni_od5_a_question_on_a_dormant_or_finished_session_is_answered_and_resumes_it() {
+        for status in [
+            SessionStatus::Completed,
+            SessionStatus::Failed,
+            SessionStatus::Finished,
+            SessionStatus::Stopped,
+            SessionStatus::Interrupted,
+        ] {
+            let log = FailureLog::new("ni-od5-question-answered-after-process-end");
+            let (session_store, session_id) = delivery_test_session(status.clone()).await;
+            let pool = session_store.session_delivery_pool().expect("durable test pool");
+            let tenant = TenantContext::default();
+            let task_id = format!("ni-od5-answer-task-{}", uuid::Uuid::new_v4());
+            TaskStore::new(&pool, &tenant)
+                .create(&CreateTaskParams {
+                    id: Some(TaskId(task_id.clone())),
+                    prompt: "answer after the agent exited".to_string(),
+                    workspace_path: None,
+                    created_by_user_id: None,
+                })
+                .await
+                .expect("create feedback task");
+            let feedback = FeedbackRequestStore::new(&pool, &tenant)
+                .create(&CreateFeedbackRequestParams {
+                    task_id,
+                    feedback_type: FeedbackType::Question,
+                    question: "Proceed?".to_string(),
+                    options: None,
+                    attachments: None,
+                    context: None,
+                    session_id: Some(session_id.clone()),
+                    content_dir: None,
+                    timeout: None,
+                    expires_at: None,
+                    origin: None,
+                })
+                .await
+                .expect("create pending feedback");
+            let controller = Arc::new(DeliveryRecordingController::default());
+            let delivered = deliver_feedback_response(
+                session_store.clone(),
+                Some(controller.clone()),
+                FeedbackResponseRequest {
+                    session_id: &session_id,
+                    liveness_status: status.clone(),
+                    message: "yes",
+                    response_event: SessionEvent::log(
+                        SessionLogLevel::Info,
+                        "feedback_responded".to_string(),
+                        None,
+                        100,
+                    ),
+                    feedback_id: feedback.id.0,
+                    response_json: r#"{"text":"yes"}"#.to_string(),
+                    response_comment: None,
+                    responder_user_id: Some("user-42".to_string()),
+                },
+            )
+            .await;
+            let finalized = FeedbackRequestStore::new(&pool, &tenant)
+                .get(FeedbackRequestId(feedback.id.0))
+                .await
+                .expect("read feedback")
+                .expect("feedback present");
+            let resumed = controller.resumed.lock().expect("resume records").clone();
+            log.record(format!(
+                "status={status} delivered={delivered:?} finalized={finalized:?} resumed={resumed:?}"
+            ));
+            assert!(
+                matches!(delivered, Ok(SessionDeliveryOutcome::ResumedAndConsumed)),
+                "status={status}: the answer must resume the session, got {delivered:?}"
+            );
+            assert_eq!(
+                finalized.status,
+                FeedbackStatus::Answered,
+                "status={status}"
+            );
+            assert_eq!(resumed, vec![session_id.clone()], "status={status}");
+        }
+    }
 }

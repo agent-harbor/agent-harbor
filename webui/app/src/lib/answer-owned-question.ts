@@ -7,15 +7,20 @@ import type { AgentQuestionAnswer } from '@agent-harbor/webui-shared/api';
 /**
  * Whether a session in `status` no longer takes answers to its questions.
  *
- * A final status closes them. A dormant one does not: a session that was
- * stopped, or whose execution was lost (`interrupted`, NI-OD5), on a question
- * is answered from its page, and answering resumes it
- * (specs/Agent-Question-Automation.md § "Human Fallback: Inline Card +
- * Inbox-on-Stop"; specs/Session-Activity-States.md § A stop or a lost execution
- * does not end a session).
+ * Only a status that ends the session for good closes them: `cancelled`, or
+ * `reclaimed` (its resources are released, so no answer can be delivered).
+ * Every other final status only says the agent process ended. A session that
+ * was stopped, whose execution was lost (`interrupted`), or whose process
+ * ended with `completed`, `failed` or `finished`, still has its question
+ * open, and answering it from the page resumes the session
+ * (specs/Session-Activity-States.md § A question outlives its agent, NI-OD5;
+ * specs/Agent-Question-Automation.md § "Human Fallback: Inline Card +
+ * Inbox-on-Stop"). A terminal session whose status is not known yet is
+ * treated as closed, since nothing says it can still be resumed.
  */
 export function sessionClosedToAnswers(isTerminal: boolean, status: string | undefined): boolean {
-  return isTerminal && status !== 'stopped' && status !== 'interrupted';
+  if (!isTerminal) return false;
+  return status === undefined || status === 'cancelled' || status === 'reclaimed';
 }
 
 /** Bind a card's answer endpoint to the session which rendered it. */
