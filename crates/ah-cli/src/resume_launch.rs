@@ -79,18 +79,11 @@ fn resume_args_with(
         let token = args[index].as_str();
         if token == "--" {
             kept.push(token.to_string());
-            // The agent's own arguments stay, except an earlier resume of
-            // the conversation: the launch of a runner that was itself
-            // started by a hand-over carries one, and two would leave the
-            // agent to pick.
-            let mut rest = args[index + 1..].iter();
-            while let Some(argument) = rest.next() {
-                if argument == RESUME_OPTION {
-                    rest.next();
-                } else if !argument.starts_with(&format!("{RESUME_OPTION}=")) {
-                    kept.push(argument.clone());
-                }
-            }
+            // The agent's own arguments stay, except any selection of a
+            // conversation: the launch of a runner that was itself started by
+            // a hand-over carries a resume, and two selections would leave
+            // the agent to pick.
+            kept.extend(without_conversation_selection(&args[index + 1..]));
             separated = true;
             break;
         }
@@ -154,6 +147,32 @@ fn resume_args_with(
     kept.push(RESUME_OPTION.to_string());
     kept.push(native_session_id.to_string());
     Ok(kept)
+}
+
+/// `agent_args` without the options that choose which conversation the agent
+/// continues (Claude Code's `--resume [id]`/`-r [id]`, `--continue`/`-c`,
+/// `--session-id <id>`, `--fork-session`;
+/// <https://code.claude.com/docs/en/cli-reference>): the resume this module
+/// adds is to be the only selection, and a fork or a pinned id would
+/// contradict it. `--resume` takes an optional value, so the word after it is
+/// its value only when it does not start with `-`; anything else stays.
+fn without_conversation_selection(agent_args: &[String]) -> Vec<String> {
+    let mut kept = Vec::new();
+    let mut rest = agent_args.iter().peekable();
+    while let Some(argument) = rest.next() {
+        let name = argument.split('=').next().unwrap_or(argument);
+        match name {
+            "--continue" | "-c" | "--fork-session" => {}
+            "--resume" | "-r" | "--session-id" => {
+                let attached = argument.contains('=');
+                if !attached && rest.peek().is_some_and(|next| !next.starts_with('-')) {
+                    rest.next();
+                }
+            }
+            _ => kept.push(argument.clone()),
+        }
+    }
+    kept
 }
 
 #[cfg(test)]
@@ -356,6 +375,77 @@ mod tests {
         assert_eq!(
             resumed,
             argv(&["claude", "--no-record", "--", "--verbose", "--resume", ID])
+        );
+    }
+
+    /// `--resume` takes an optional value: one that is followed by another
+    /// option has none, and that option is the agent's and stays.
+    #[test]
+    fn a_resume_without_a_value_does_not_swallow_the_next_option() {
+        let resumed = resume_args(
+            &argv(&["claude", "--no-record", "--", "--resume", "--verbose"]),
+            ID,
+        )
+        .unwrap();
+        assert_eq!(
+            resumed,
+            argv(&["claude", "--no-record", "--", "--verbose", "--resume", ID])
+        );
+        let with_value = resume_args(
+            &argv(&[
+                "claude",
+                "--no-record",
+                "--",
+                "--resume",
+                "old",
+                "--verbose",
+            ]),
+            ID,
+        )
+        .unwrap();
+        assert_eq!(
+            with_value,
+            argv(&["claude", "--no-record", "--", "--verbose", "--resume", ID])
+        );
+    }
+
+    /// Every agent option that picks which conversation a launch continues is
+    /// removed, so the one resume the runner adds is the only selection:
+    /// `--continue`/`-c`, `-r`, `--session-id` and `--fork-session` would
+    /// otherwise contradict it or fork the conversation.
+    #[test]
+    fn every_option_that_selects_a_conversation_is_removed() {
+        let resumed = resume_args(
+            &argv(&[
+                "claude",
+                "--no-record",
+                "--",
+                "--continue",
+                "-c",
+                "--fork-session",
+                "--session-id",
+                "abc",
+                "--session-id=def",
+                "-r",
+                "old",
+                "--resume=older",
+                "--model",
+                "opus",
+            ]),
+            ID,
+        )
+        .unwrap();
+        assert_eq!(
+            resumed,
+            argv(&[
+                "claude",
+                "--no-record",
+                "--",
+                "--model",
+                "opus",
+                "--resume",
+                ID
+            ])
         );
     }
 
