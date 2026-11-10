@@ -266,8 +266,10 @@ fn cache_state(warmth: &CacheWarmth, margin: ReachMargin, now: DateTime<Utc>) ->
     }
 }
 
-/// Whether the stake is large enough for a cache-warm boost.
-fn stake_qualifies(stake: Option<Stake>, config: &SelectorConfig) -> bool {
+/// Whether the stake is large enough for a cache-warm boost: the threshold
+/// `cache-deadline` timing also gates on (`specs/Inbox-Prioritization.md`
+/// § "Deadline-anchored timing").
+pub fn stake_qualifies(stake: Option<Stake>, config: &SelectorConfig) -> bool {
     match stake {
         Some(Stake::TokenEquivalents(tokens)) => tokens >= config.boost_threshold,
         Some(Stake::PrefillSeconds(secs)) => {

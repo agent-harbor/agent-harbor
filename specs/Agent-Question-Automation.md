@@ -414,9 +414,12 @@ invalid value is an error naming its layer. It is carried per task as
 `{ "manager": { "autoAnswerTiming": "cache-deadline" } }`. The schedule, the fire
 margin and what the Manager may do at the deadline are specified in
 [Inbox Prioritization → Deadline-anchored timing](Inbox-Prioritization.md#deadline-anchored-timing).
-The setting is resolved, validated and carried to the task executor, but no Manager
-scheduler fires evaluations at a scheduled time yet, so it does not yet change when
-a running session is answered
+The setting is resolved, validated and carried to the task executor, and stored
+with the session. The REST server's
+[evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler) fires evaluations
+at the scheduled time. It starts only on a server given a Manager LLM, and no
+production configuration gives one yet, so in a shipped daemon or hub the setting
+still does not change when a running session is answered
 ([issue](../issues/2026-11-05-manager-has-no-evaluation-scheduler.org)).
 
 ## Human Fallback: Inline Card + Inbox-on-Stop

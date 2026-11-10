@@ -1244,6 +1244,7 @@ async fn seed_event_backed_session(
         .insert_session(
             InternalSession {
                 extras_request: None,
+                manager_request: None,
                 provisioned_workspace_cleanup: None,
                 session,
                 logs: Vec::<LogEntry>::new(),

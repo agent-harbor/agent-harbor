@@ -681,6 +681,12 @@ pub struct ServerConfig {
     /// that names one.
     pub fleet_upstream: crate::fleet_upstream::FleetUpstreamSlot,
 
+    /// The Manager LLM and schedule the evaluation scheduler runs with
+    /// (`specs/Manager-Agent.md` § The evaluation scheduler). A shared
+    /// handle, like [`Self::fleet_upstream`], read when the server starts.
+    /// Empty by default: a server with no Manager LLM evaluates nothing.
+    pub manager_evaluation: crate::evaluation_scheduler::ManagerEvaluationSlot,
+
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
     /// `POST /api/v1/breakage-reports/outbox` and
@@ -1309,6 +1315,7 @@ impl Default for ServerConfig {
             account_limits_sync: Default::default(),
             account_limits_hub: None,
             fleet_upstream: Default::default(),
+            manager_evaluation: Default::default(),
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,
