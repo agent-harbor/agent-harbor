@@ -29,7 +29,6 @@ use crate::handlers::tasks::validate_workspace_path;
 use crate::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
 use crate::models::{InternalSession, PersistedAgentConfigState, sort_sessions_newest_first};
 use crate::state::AppState;
-use ah_agent_activity::SessionState;
 use ah_core::AgentType as CoreAgentType;
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, LogLevel};
@@ -1810,45 +1809,21 @@ struct LegacySessionEventSummary {
     activity: ah_rest_api_contract::types::SessionActivity,
     first_prompt_title: Option<String>,
     selected_model: Option<String>,
-    /// Whether the recorder published a `session.activity.state`: from then
-    /// on its states decide `activity.state`, not the park.
-    state_published: bool,
+    /// The inbox's fold over the same events, from which `activity`'s
+    /// `awaiting_input` and `state` are projected, so the session view and
+    /// the inbox read one rule (`crate::inbox::WaitFold`).
+    wait: crate::inbox::WaitFold,
 }
 
 impl LegacySessionEventSummary {
-    /// Take the recorder's `session.activity.state` (NI-M3), read with the
-    /// inbox fold's parser ([`crate::inbox::PublishedState`]). A state other
-    /// than `waiting_on_operator` releases the park, as the inbox fold does.
-    /// A payload that does not parse changes nothing.
-    fn apply_activity_state(&mut self, payload: &[u8]) {
-        let Some(published) = crate::inbox::PublishedState::parse(payload) else {
-            tracing::warn!("ignoring a session.activity.state payload that does not parse");
-            return;
-        };
-        self.state_published = true;
-        if !published.state.needs_input() {
-            self.activity.awaiting_input = false;
-            self.activity.awaiting_input_source = None;
-        }
-        self.activity.state = Some(published.state.as_str().to_owned());
-        self.activity.state_source = published.source;
-        self.activity.state_since = published.since;
-        self.activity.state_counts = Some(published.counts);
-        self.activity.state_unobservable = Some(published.unobservable);
-    }
-
-    /// The state of a session whose recorder predates `session.activity.state`,
-    /// read from its park and its releases (`legacy-park`).
-    fn legacy_state(&mut self, state: SessionState, at: u64) {
-        if self.state_published || self.activity.state.as_deref() == Some(state.as_str()) {
-            return;
-        }
-        self.activity.state = Some(state.as_str().to_owned());
-        self.activity.state_source = Some("legacy-park".to_owned());
-        self.activity.state_since = Some(at);
-    }
-
     fn observe(&mut self, event: &SessionEvent) {
+        self.observe_event(event);
+        // After the event's status is taken: the status decides whether a
+        // wait outlives it.
+        self.wait.project(&mut self.activity, self.status.as_ref());
+    }
+
+    fn observe_event(&mut self, event: &SessionEvent) {
         self.event_count += 1;
         if self.first_prompt_title.is_none() {
             let prompt = match event {
@@ -1868,33 +1843,31 @@ impl LegacySessionEventSummary {
         if self.activity.recent_events.len() > 3 {
             self.activity.recent_events.remove(0);
         }
+        // The wait and the state: the inbox's fold decides both (its module
+        // docs state the park and release rules).
+        self.wait.apply(event);
         match event {
+            // What opened the wait: the park's request, the question's or the
+            // login's. A refinement of an ended turn into a question names
+            // the question's.
             SessionEvent::SessionAwaitingInput(wait) => {
-                self.activity.awaiting_input = true;
                 self.activity.awaiting_input_source =
                     Some(String::from_utf8_lossy(&wait.request).into_owned());
-                self.legacy_state(SessionState::WaitingOnOperator, wait.timestamp);
             }
-            // Once the recorder publishes its state, a tool call or user
-            // input does not release the park, as in the inbox fold
-            // (`crate::inbox::WaitFold`): a sub-agent's tool calls arrive as
-            // `tool_use` while the main agent's question is open. A resume
-            // still does, and so does any of them for a recorder that
-            // publishes no state.
-            SessionEvent::SessionResumed(_) => {
-                self.activity.awaiting_input = false;
-                self.activity.awaiting_input_source = None;
-                self.legacy_state(SessionState::Working, event.timestamp());
+            SessionEvent::AgentQuestion(question) => {
+                self.activity.awaiting_input_source =
+                    Some(String::from_utf8_lossy(&question.request).into_owned());
             }
-            SessionEvent::UserInput(_) | SessionEvent::ToolUse(_) if !self.state_published => {
-                self.activity.awaiting_input = false;
-                self.activity.awaiting_input_source = None;
-                self.legacy_state(SessionState::Working, event.timestamp());
+            SessionEvent::LoginRequired(login) => {
+                self.activity.awaiting_input_source =
+                    Some(String::from_utf8_lossy(&login.request).into_owned());
             }
             SessionEvent::SessionActivityObservation(observation)
-                if observation.name.as_slice() == ah_agent_activity::STATE_EVENT.as_bytes() =>
+                if observation.name.as_slice() == ah_agent_activity::STATE_EVENT.as_bytes()
+                    && crate::inbox::PublishedState::parse(&observation.payload).is_none() =>
             {
-                self.apply_activity_state(&observation.payload);
+                // A payload that does not parse changes nothing.
+                tracing::warn!("ignoring a session.activity.state payload that does not parse");
             }
             SessionEvent::SessionActivityObservation(observation)
                 if observation.name.as_slice()
@@ -1928,10 +1901,6 @@ impl LegacySessionEventSummary {
             {
                 // A recovered turn must not supply the cause of a later failure.
                 self.activity.failure_reason = None;
-            }
-            SessionEvent::Status(status) if status.status.is_terminal() => {
-                self.activity.awaiting_input = false;
-                self.activity.awaiting_input_source = None;
             }
             _ => {}
         }
@@ -2422,21 +2391,18 @@ pub(crate) fn placeholder_session_prompt(prompt: &str) -> bool {
         })
 }
 
+/// The session view's activity for a session in `status`, its wait and state
+/// projected from `wait`, the inbox's fold over the session's events: a
+/// terminal session is `ended`, unless it stopped on an open question, which
+/// keeps it waiting until it is answered or dismissed
+/// (`specs/Session-Activity-States.md` § A question outlives its agent).
 fn session_activity_for_status(
     activity: &ah_rest_api_contract::types::SessionActivity,
+    wait: &crate::inbox::WaitFold,
     status: &SessionStatus,
 ) -> ah_rest_api_contract::types::SessionActivity {
     let mut activity = activity.clone();
-    if status.is_terminal() {
-        activity.awaiting_input = false;
-        activity.awaiting_input_source = None;
-        // The session ended whatever its recorder last published.
-        if activity.state.as_deref() != Some(SessionState::Ended.as_str()) {
-            activity.state = Some(SessionState::Ended.as_str().to_owned());
-            activity.state_source = Some("session-status".to_owned());
-            activity.state_since = None;
-        }
-    }
+    wait.project(&mut activity, Some(status));
     if *status != SessionStatus::Failed {
         activity.failure_reason = None;
     }
@@ -2508,7 +2474,8 @@ fn reconcile_session_with_event_summary_and_recorders(
 
     let live = session_status_is_terminal(&session.status) && live_recorder(&session.id);
     reconcile_session_with_live_recorder_flag(session, live);
-    session.activity = session_activity_for_status(&summary.activity, &session.status);
+    session.activity =
+        session_activity_for_status(&summary.activity, &summary.wait, &session.status);
 
     // Recorder `session_metadata` identifies the process that actually ran,
     // but it may intentionally omit launch-only fields such as an ACP stdio
@@ -3132,6 +3099,7 @@ fn legacy_internal_session_from_summary_and_recorders(
 ) -> InternalSession {
     let now = Utc::now();
     let started_at = summary.started_at.or(Some(now));
+    let wait = summary.wait.clone();
     let status = summary.status.unwrap_or(SessionStatus::Completed);
     let ended_at = if status.is_terminal() {
         summary.latest_event_at.or(started_at)
@@ -3214,7 +3182,7 @@ fn legacy_internal_session_from_summary_and_recorders(
         session_status_is_terminal(&internal.session.status) && live_recorder(&internal.session.id);
     reconcile_session_with_live_recorder_flag(&mut internal.session, live);
     internal.session.activity =
-        session_activity_for_status(&internal.session.activity, &internal.session.status);
+        session_activity_for_status(&internal.session.activity, &wait, &internal.session.status);
     internal
 }
 
@@ -16917,21 +16885,30 @@ mod tests {
         )]);
         assert_eq!(summary.activity.state, None);
 
-        // A terminal session is ended, whatever its recorder last said.
+        // A terminal session whose turn had ended is ended, whatever its
+        // recorder last said; `stopped` included, in the session view
+        // (NI-OD5 keeps the inbox's own rule for that one).
         let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
-        let mut session = test_session("ended", SessionStatus::Completed, start);
-        session.ended_at = Some(DateTime::from_timestamp(1_800_000_010, 0).unwrap());
-        reconcile_session_with_event_summary(
-            &mut session,
-            &legacy_session_summary_from_events(&parked),
-            AgentConfigAuthority::Persisted,
-        );
-        assert_eq!(session.activity.state.as_deref(), Some("ended"));
-        assert_eq!(
-            session.activity.state_source.as_deref(),
-            Some("session-status")
-        );
-        assert!(!session.activity.awaiting_input);
+        for status in [SessionStatus::Completed, SessionStatus::Stopped] {
+            let mut session = test_session("ended", status.clone(), start);
+            session.ended_at = Some(DateTime::from_timestamp(1_800_000_010, 0).unwrap());
+            reconcile_session_with_event_summary(
+                &mut session,
+                &legacy_session_summary_from_events(&parked),
+                AgentConfigAuthority::Persisted,
+            );
+            assert_eq!(
+                session.activity.state.as_deref(),
+                Some("ended"),
+                "{status:?}"
+            );
+            assert_eq!(
+                session.activity.state_source.as_deref(),
+                Some("session-status"),
+                "{status:?}"
+            );
+            assert!(!session.activity.awaiting_input, "{status:?}");
+        }
     }
 
     /// The `outcome:` a settled session's stored report carries reaches the
@@ -18254,6 +18231,249 @@ mod tests {
             !scrubbed.contains(S2_GITHUB_TOKEN) && scrubbed.contains("deploy.env"),
             "an external share must get the relayed diff scrubbed; body={scrubbed}"
         );
+    }
+
+    /// The cross-channel rule (operator decision, 2026-11-10;
+    /// `specs/Session-Activity-States.md` § A question outlives its agent):
+    /// one session that stopped on an open question is waiting in every
+    /// channel that shows it — the session list, the session detail and the
+    /// inbox, on a hub: a direct session registered by its origin, whose
+    /// recording the origin uploads. Its turn-end twin is waiting in none, and
+    /// an answer or a dismissal ends the question's wait in all three.
+    ///
+    /// No mocks: the server runs on its SQLite store with a real recordings
+    /// directory. The upload is the two things `recording/append` does with a
+    /// decoded record (`handlers/recording.rs`, `persist_frames`): write it to
+    /// the session's `events.ahr` through the server's own writer, and publish
+    /// it to the store's subscribers. The frame decoding before them has its
+    /// own tests and does not bear on the state.
+    ///
+    /// @tag inbox-prioritization
+    /// @spec specs/Session-Activity-States.md#a-question-outlives-its-agent
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_ni_m3_a_session_stopped_on_a_question_waits_in_every_channel() {
+        use ah_rest_api_contract::{
+            DIRECT_SESSION_ORIGIN_HEADER, DirectSessionRegistration, SessionAgentQuestionKind,
+            SessionDeliverer,
+        };
+
+        const ORIGIN: &str = "origin-device";
+        const T: u64 = 1_800_000_000_000;
+        let log = create_test_log("ni_m3_stopped_on_a_question");
+        let _failure_log = FailureLog(log.clone());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = crate::ServerConfig {
+            database_path: dir.path().join("rest.sqlite").to_string_lossy().to_string(),
+            recordings_dir: Some(dir.path().join("recordings")),
+            ..Default::default()
+        };
+        let (state, _abort) = crate::dependencies::DefaultServerDependencies::new_read_only(config)
+            .await
+            .expect("server state")
+            .into_state_with_abort_handles();
+        let tenant = TenantContext::default();
+        let register = |id: &'static str, status: SessionStatus| {
+            let state = state.clone();
+            let tenant = tenant.clone();
+            async move {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    DIRECT_SESSION_ORIGIN_HEADER,
+                    axum::http::HeaderValue::from_static(ORIGIN),
+                );
+                let ended_at = status
+                    .is_terminal()
+                    .then(|| DateTime::from_timestamp_millis(T as i64 + 30_000).unwrap());
+                crate::handlers::direct_sessions::register_direct_session(
+                    Extension(tenant),
+                    State(state),
+                    Path(id.to_string()),
+                    headers,
+                    Json(DirectSessionRegistration {
+                        agent: Some("claude-code".to_string()),
+                        started_at: DateTime::from_timestamp_millis(T as i64),
+                        ended_at,
+                        ..DirectSessionRegistration::bare(status)
+                    }),
+                )
+                .await
+                .unwrap_or_else(|refusal| panic!("registration refused: {}", refusal.status()));
+            }
+        };
+        let upload = |id: &'static str, events: Vec<SessionEvent>| {
+            let state = state.clone();
+            async move {
+                let writer = state.ahr_event_writers.clone().expect("the server's AHR writer");
+                for (idx, event) in events.into_iter().enumerate() {
+                    writer.write_event(id, &event, idx as u32).expect("write recording event");
+                    state
+                        .session_store
+                        .publish_session_event(id, event)
+                        .await
+                        .expect("publish uploaded event");
+                }
+                writer.flush_session(id);
+            }
+        };
+        let published = |state: &str, at: u64| {
+            SessionEvent::session_activity_observation(
+                ah_agent_activity::STATE_EVENT,
+                serde_json::json!({"state": state, "source": "native-question", "since": at,
+                                   "counts": {}, "unobservable": []})
+                .to_string(),
+                at,
+            )
+        };
+        // The agent asks, and its recorder parks the question at once.
+        let asked = || {
+            vec![
+                SessionEvent::status(SessionStatus::Running, T + 1_000),
+                SessionEvent::agent_question(
+                    "q-1",
+                    SessionAgentQuestionKind::FreeForm,
+                    "Which branch?",
+                    &[],
+                    T + 10_000,
+                ),
+                SessionEvent::session_awaiting_input("question-pipe", T + 10_000),
+                published("waiting_on_operator", T + 10_000),
+            ]
+        };
+
+        // (session, events uploaded, status the origin registers last, waits)
+        let cases: Vec<(&'static str, Vec<SessionEvent>, SessionStatus, bool)> = vec![
+            // A recorder that predates the decision publishes `ended` at the
+            // exit, then the exit status.
+            (
+                "asked-then-exited",
+                [
+                    asked(),
+                    vec![
+                        published("ended", T + 20_000),
+                        SessionEvent::status(SessionStatus::Completed, T + 20_001),
+                    ],
+                ]
+                .concat(),
+                SessionStatus::Completed,
+                true,
+            ),
+            // Stopped by the operator: only the origin's registration says so.
+            ("asked-then-stopped", asked(), SessionStatus::Stopped, true),
+            // A turn end does not outlive the agent.
+            (
+                "turn-ended-then-stopped",
+                vec![
+                    SessionEvent::status(SessionStatus::Running, T + 1_000),
+                    published("waiting_on_operator", T + 5_000),
+                    SessionEvent::session_awaiting_input("claude-stop-hook", T + 10_000),
+                    published("ended", T + 20_000),
+                ],
+                SessionStatus::Stopped,
+                false,
+            ),
+            // Answered: the answer's delivery resumed the session.
+            (
+                "asked-stopped-then-answered",
+                [
+                    asked(),
+                    vec![SessionEvent::session_resumed(
+                        SessionDeliverer::Human,
+                        T + 25_000,
+                    )],
+                ]
+                .concat(),
+                SessionStatus::Stopped,
+                false,
+            ),
+            // Dismissed: the operator cancelled the session.
+            (
+                "asked-then-cancelled",
+                [
+                    asked(),
+                    vec![SessionEvent::status(SessionStatus::Cancelled, T + 25_000)],
+                ]
+                .concat(),
+                SessionStatus::Cancelled,
+                false,
+            ),
+        ];
+        for (id, events, last_status, _) in &cases {
+            register(id, SessionStatus::Running).await;
+            upload(id, events.clone()).await;
+            register(id, last_status.clone()).await;
+        }
+
+        let Json(listed) = list_sessions(
+            Extension(tenant.clone()),
+            Extension(ah_local_db::TeamContext::new(tenant.clone(), None)),
+            State(state.clone()),
+            Query(FilterQuery::default()),
+        )
+        .await
+        .expect("session list");
+        let inbox = crate::inbox::inbox_for(
+            &state,
+            &FilterQuery::default(),
+            tenant.org_id().as_str(),
+            None,
+            true,
+        )
+        .await
+        .expect("inbox");
+        let mut report = String::new();
+        for (id, _, _, waits) in &cases {
+            let in_list = listed
+                .items
+                .iter()
+                .find(|session| session.id == *id)
+                .unwrap_or_else(|| panic!("{id} is not listed"));
+            let Json(detail) = get_session(
+                Extension(tenant.clone()),
+                State(state.clone()),
+                Path(id.to_string()),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{id}: {error:?}"));
+            let detail = serde_json::to_value(&detail).expect("detail json");
+            let item = inbox.items.iter().find(|item| item.session.id == *id);
+            report.push_str(&format!(
+                "{id}: list awaiting={} state={:?}; detail awaiting={} state={}; inbox={:?}\n",
+                in_list.activity.awaiting_input,
+                in_list.activity.state,
+                detail["awaiting_input"],
+                detail["state"],
+                item.map(|item| &item.kind),
+            ));
+            std::fs::write(&log, &report).expect("test log");
+            let expected_state = if *waits {
+                "waiting_on_operator"
+            } else {
+                "ended"
+            };
+            assert_eq!(in_list.activity.awaiting_input, *waits, "list: {report}");
+            assert_eq!(
+                in_list.activity.state.as_deref(),
+                Some(expected_state),
+                "list: {report}"
+            );
+            assert_eq!(detail["awaiting_input"], *waits, "detail: {report}");
+            assert_eq!(detail["state"], expected_state, "detail: {report}");
+            assert_eq!(item.is_some(), *waits, "inbox: {report}");
+            if *waits {
+                assert_eq!(
+                    in_list.activity.state_source.as_deref(),
+                    Some("native-question"),
+                    "{report}"
+                );
+                assert_eq!(
+                    item.unwrap().kind,
+                    ah_rest_api_contract::InboxItemKind::BlockedQuestion,
+                    "{report}"
+                );
+                assert_eq!(item.unwrap().question.as_deref(), Some("Which branch?"));
+            }
+        }
     }
 
     #[test]
