@@ -242,6 +242,13 @@ fn main() -> Result<()> {
     // exits with its own status (CLI/server.md § `ah server start`), which the
     // per-user login unit counts as success.
     if let Err(error) = &result {
+        // A runner whose hand-over to a new runner did not complete ends with
+        // `EX_TEMPFAIL` (`specs/Live-Upgrades.md` § Stop and resume, step 6).
+        if let Some(exit) = error.downcast_ref::<ah_tui::runner_handover::RunnerExit>() {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "Error: {error}");
+            std::process::exit(exit.code);
+        }
         if error.downcast_ref::<ah_cli::daemon::runtime::DaemonAlreadyRunning>().is_some() {
             use std::io::Write as _;
             let _ = writeln!(std::io::stderr(), "Error: {error:?}");
@@ -289,49 +296,6 @@ async fn async_main() -> Result<DispatchOutcome> {
         Err(error) if is_broken_pipe_error(&error) => terminate_for_broken_stdout(),
         result => result.map(|()| DispatchOutcome::Ordinary),
     }
-}
-
-/// For a command that runs a daemon (`ah server [start|executor-gateway]`,
-/// `ah daemon serve`), the PID file its command line names, if any; `None`
-/// for every other command.
-fn daemon_run_pid_file(command: &Option<Commands>) -> Option<Option<&std::path::Path>> {
-    use ah_cli::daemon::DaemonSubcommands;
-    use ah_cli::server::ServerCommands;
-    match command {
-        Some(Commands::Server(args)) => match &args.command {
-            None => Some(args.access_point.pid_file.as_deref()),
-            Some(ServerCommands::Start(start) | ServerCommands::ExecutorGateway(start)) => {
-                Some(start.pid_file.as_deref())
-            }
-            Some(_) => None,
-        },
-        Some(Commands::Daemon(args)) => match &args.command {
-            DaemonSubcommands::Serve(serve) => Some(serve.pid_file.as_deref()),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// Whether `command` runs the daemon (its REST executor launches sessions of
-/// every repository on the host): `ah server start` / `executor-gateway`, the
-/// `ah server` access point, `ah daemon serve`, the legacy
-/// `ah acp server --daemon-child` and `ah agent access-point`. Such a process
-/// takes its `[telemetry.otel]` from the host's own layers, never from the
-/// launcher or the directory it was started in
-/// (`ah_cli::telemetry::export_daemon_launch_env`).
-fn runs_the_daemon(command: &Option<Commands>) -> bool {
-    daemon_run_pid_file(command).is_some()
-        || matches!(
-            command,
-            Some(Commands::Acp(args))
-                if matches!(&args.command, ah_cli::acp::AcpSubcommands::Server(server) if server.daemon_child)
-        )
-        || matches!(
-            command,
-            Some(Commands::Agent { subcommand })
-                if matches!(subcommand.as_ref(), AgentCommands::AccessPoint(_))
-        )
 }
 
 async fn run() -> Result<()> {
@@ -613,7 +577,7 @@ async fn run() -> Result<()> {
     // A daemon of a test never uses the user's own daemon's state or log
     // (`ah_server::primary_state_guard`). Checked before the log is opened,
     // and before anything opens the daemon's database.
-    if let Some(pid_file) = daemon_run_pid_file(&cli.command) {
+    if let Some(pid_file) = ah_cli::daemon_run_pid_file(&cli.command) {
         let log_file = logging_args.resolve_log_path("agent-harbor");
         ah_server::primary_state_guard::check_daemon_under_test(Some(&log_file), pid_file)
             .map_err(anyhow::Error::msg)?;
@@ -628,7 +592,7 @@ async fn run() -> Result<()> {
     // drops what it inherited and exports the host's own table. After the
     // logger, so a refused table is reported; before any agent, proxy or
     // recorder is launched.
-    if runs_the_daemon(&cli.command) {
+    if ah_cli::runs_the_daemon(&cli.command) {
         ah_cli::telemetry::export_daemon_launch_env();
     } else {
         ah_cli::telemetry::export_launch_env(
@@ -892,6 +856,11 @@ async fn run() -> Result<()> {
                 // M10: the recorded session's live Anti-Halting Monitor, from
                 // the `[anti_halting]` configuration and the session's queue.
                 let mut args = args.clone();
+                // A runner started with `--adopt` takes its session, command
+                // and recorder settings from the hand-off file; the monitor
+                // below is built from them, so they are applied first. (The
+                // recorder applies them again: idempotent.)
+                ah_tui::runner_adopt::apply(&mut args)?;
                 args.anti_halting = ah_cli::live_anti_halting::setup_for_recording(
                     args.session_id.as_deref(),
                     args.no_monitoring,
@@ -923,6 +892,7 @@ async fn run() -> Result<()> {
                         );
                     }
                 }
+                args.resume_launch = Some(ah_cli::resume_launch::resume_args);
                 // For headless passthrough mode, skip expensive TuiDependencies initialization
                 // since execute_with_passthrough_api doesn't use them. This avoids blocking
                 // operations like VcsRepo::new() and DatabaseManager::new() that can fail

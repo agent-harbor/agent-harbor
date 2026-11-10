@@ -17,6 +17,7 @@
 
 use std::sync::Arc;
 
+use ah_executor_control_proto::svid_renewal::UNBOUNDED_NOT_AFTER_UNIX;
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use rcgen::{
@@ -165,7 +166,10 @@ impl SvidIssuer {
     }
 
     /// Issue a leaf SVID with the given SPIFFE-URI SAN, valid for
-    /// `ttl_secs` seconds from now.
+    /// `ttl_secs` seconds from now, and never past
+    /// [`UNBOUNDED_NOT_AFTER_UNIX`]: a lifetime reaching that far (`i64::MAX`
+    /// included) issues a certificate that does not expire
+    /// (`specs/Identity-Lifetimes.md` §2).
     pub fn issue_leaf(
         &self,
         spiffe_id: &str,
@@ -230,7 +234,11 @@ impl SvidIssuer {
         params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial));
 
         let now = OffsetDateTime::now_utc();
-        let not_after = now + time::Duration::seconds(ttl_secs);
+        let unbounded = OffsetDateTime::from_unix_timestamp(UNBOUNDED_NOT_AFTER_UNIX)
+            .context("the unbounded notAfter is a valid time")?;
+        let not_after = now
+            .checked_add(time::Duration::seconds(ttl_secs))
+            .map_or(unbounded, |at| at.min(unbounded));
         let not_after_unix = not_after.unix_timestamp();
         params.not_before = now;
         params.not_after = not_after;
@@ -380,6 +388,21 @@ mod tests {
         let a = replica_a.issue_leaf("spiffe://example.test/a", &[], 60).expect("a");
         let b = replica_b.issue_leaf("spiffe://example.test/b", &[], 60).expect("b");
         assert_ne!(a.serial_hex, b.serial_hex);
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_lifetime_past_the_unbounded_time_issues_a_certificate_that_does_not_expire() {
+        let issuer = SvidIssuer::new_self_signed_ca("Unbounded Test CA");
+        for ttl in [i64::MAX, UNBOUNDED_NOT_AFTER_UNIX] {
+            let svid = issuer.issue_leaf("spiffe://ah.local/x", &[], ttl).expect("issue");
+            assert_eq!(svid.not_after_unix, UNBOUNDED_NOT_AFTER_UNIX);
+            let (_, cert) = x509_parser::parse_x509_certificate(&svid.cert_der).expect("parse");
+            assert_eq!(
+                cert.validity().not_after.timestamp(),
+                UNBOUNDED_NOT_AFTER_UNIX
+            );
+        }
     }
 
     #[test]

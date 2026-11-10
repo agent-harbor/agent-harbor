@@ -93,6 +93,26 @@ pub fn is_safe_checkpoint(record: &ActivityRecord) -> bool {
     checkpoint_blockers(record).is_empty()
 }
 
+/// Whether a resumed agent is confirmed (`specs/Live-Upgrades.md` § Stop and
+/// resume, step 6): it is back at its idle prompt with nothing running.
+///
+/// This is the checkpoint's predicate read for a process that has had no turn
+/// yet: an agent resumed from its transcript has seen no turn end, so a `turn`
+/// that cannot be observed does not count against it. Everything else the
+/// checkpoint reads still does: a running tool or sub-agent, a menu, dialog or
+/// question, a screen that is not the idle prompt, and a turn that is running.
+///
+/// An agent whose `resume_behavior` says it starts a turn by itself after the
+/// stop (`starts_turn_itself`) is confirmed by that turn running instead.
+pub fn is_resume_confirmed(record: &ActivityRecord, starts_turn_itself: bool) -> bool {
+    if starts_turn_itself {
+        return record.turn == Turn::Running;
+    }
+    checkpoint_blockers(record)
+        .into_iter()
+        .all(|blocker| blocker == Blocker::Unobservable("turn"))
+}
+
 /// Adds `blocker` when the class holds items or cannot be observed. A class
 /// that is known to be empty adds nothing.
 fn push_if_nonempty(

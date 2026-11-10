@@ -1830,6 +1830,52 @@ and `project_id` query filters.
   fetches again then (and the WebUI when its session list changes) instead of
   polling.
 
+<a id="claim-an-inbox-item"></a>
+
+#### Claim an inbox item
+
+- `POST /api/v1/inbox/items/{itemId}/claim`
+- `DELETE /api/v1/inbox/items/{itemId}/claim`
+
+A Manager about to decide a waiting item claims it, so that no other Manager
+decides the same wait at the same time (operator decision, 2026-11-10;
+[Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler),
+"Which Manager evaluates which item"). The evaluation scheduler, a `smart`
+loop's decision point and an agentic campaign manager all claim here.
+
+- Body: `{ "claimant": "<session id of the deciding Manager>" }`.
+- `200 OK` with `{ "claimant", "expiresAt" }` when the item was unclaimed, or
+  already claimed by the same claimant (which renews it); `409 Conflict` with
+  the current claim when another Manager holds it; `404 Not Found` when the
+  item is not waiting (it was answered, or never existed).
+- `DELETE` releases the caller's claim (`204`); a Manager releases it when its
+  decision is delivered or it defers. A claim lapses on its own after
+  ☐ 10 minutes (proposed).
+- A claim never refuses the operator: their answer ends the item and the
+  claim with it.
+
+<a id="viewing-heartbeat"></a>
+
+#### Viewing heartbeat
+
+- `PUT /api/v1/sessions/{id}/viewing`
+
+Tells the server that the operator is looking at the session now (operator
+decision, 2026-11-10;
+[Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler)).
+Every surface that shows a session's waiting item sends it while the item is
+visible: the WebUI task page, the TUI, the inbox detail and
+`ah session attach`. While a heartbeat for the session is live, the Manager's
+evaluation scheduler holds the item the session waits on, and the hold lapses
+about 60 seconds after the last heartbeat.
+
+- No request body. `204 No Content`; `404 Not Found` for a session the caller
+  cannot see (the session list's scoping). It is idempotent and records
+  nothing on the session's timeline: it is not an answer and moves no
+  timeline.
+- ☐ Proposed for the operator to confirm: the hold lasts 60 s after the last
+  heartbeat, and a surface sends one every 20 s while the item is visible.
+
 #### Send Prompt to Existing Session
 
 - `POST /api/v1/sessions/{id}/prompt`
@@ -2313,7 +2359,7 @@ them identically:
 
   `daemonVersion`, `daemonCommit` and `daemonInstance` name the daemon that sends the registration, so the server shows which build records each session (operator decision of 2026-11-04, [Fleet-Observability.md D6](../Fleet-Observability.md#d6-the-daemons-version-in-a-registration)). All three are optional. A daemon from before that decision sends none of them. `daemonVersion` is what `ah --version` prints for the daemon's binary (a development build's includes its branch), 1–128 ASCII letters, digits, `.`, `+`, `-`, `_`, with any other character sent as `-`. `daemonCommit` is the commit the binary was built from, 7–64 lowercase hexadecimal characters, and is sent only when the build embeds one. `daemonInstance` is `primary` for the daemon that holds the machine's reverse stream, `isolated` for another daemon without a worktree suffix (an `AH_HOME`, an `AH_SOCKET_DIR` or a custom `--acp-uds`), or the `<dirname>-<hash>` suffix of a daemon a dev shell started for an agent-harbor checkout: 1–128 ASCII letters, digits, `-`, `_`, `.`, with any other character of the directory name sent as `_`, and never the checkout's path. A daemon whose values would not pass these rules omits the field. Unlike the agent's version and model, a re-registration that omits one does not keep the stored value: it reports the daemon now sending, which may be a different build.
 
-  `authMode` is optional: the authentication mode of the credentials account the launch picked, `subscription` or `api_key` (operator decision of 2026-11-10, [Auto-Daemonization.md](../Auto-Daemonization.md) AD-AREQ6). The server keys a session's cache-warmth surface on it ([Inbox-Prioritization.md](../Inbox-Prioritization.md) § Surface identification). A launch that picked no account omits it, and the server never infers a mode, so the session's warmth stays `unknown`. The registration carries no plan or plan state; the server reads those from its account-limits ledger. Any other value is refused with `400`, naming the field. Like the agent's model, a re-registration that omits it keeps the stored value.
+  `authMode` is optional: the authentication mode of the credentials account the launch picked, `subscription` or `api_key` (operator decision of 2026-11-10, [Auto-Daemonization.md](../Auto-Daemonization.md) AD-AREQ6). The server keys a session's cache-warmth surface on it ([Inbox-Prioritization.md](../Inbox-Prioritization.md) § Surface identification). A launch that picked no account omits it, and the server never infers a mode, so the session's warmth stays `unknown`. The registration carries no plan or plan state, and names no account: any account may serve the session, as the repository and resource access rules allow (operator decision of 2026-11-10). The server reads the plan and plan state from its account-limits ledger, for the account that served the session's latest recorded request; until a request is recorded the estimate uses the registered mode alone. Any other value is refused with `400`, naming the field. Like the agent's model, a re-registration that omits it keeps the stored value.
 
   `runnerBehind` and `agentUpgradePending` are the session's upgrade state as its daemon judges it ([Live-Upgrades.md § Display](../Live-Upgrades.md#display)): its runner is on an older Agent Harbor build than the one installed on its machine, and a new launch of its agent would run another executable. Both are optional booleans, sent only when true, and a daemon sends them only for a `running` session. A re-registration replaces them like the rest of the registration, so one that omits them clears them. The server shows them as the `Session`'s `runner_behind` and `agent_upgrade_pending` while the session is `running`, as reported rather than judged: it sees neither the origin's installed version nor its runners. A daemon from before them sends neither, and its sessions read unmarked.
 
@@ -5921,6 +5967,94 @@ not a marketplace-specific RPC.
     not deleted) with the admin-supplied `remediation` (inline string) and/or
     `remediationFile` (file reference) — reported under
     `disabled` — so a session in progress is never silently broken.
+
+#### OpenTelemetry Export Health
+
+The host's OpenTelemetry exporters, for the WebUI's telemetry health view
+([OpenTelemetry-Observability-Export.md](../OpenTelemetry-Observability-Export.md)
+§ "REST and WebUI Diagnostic Surface"). Both routes are **host-administrator
+only**: an administrator on a single-tenant server (its local owner is one), only
+a platform administrator on a multi-tenant server, because the status lists every
+exporter process on the host and the self-test sends traffic to the host's
+collector with the host's credentials. A refusal is `403` and audit-logged; an
+unauthenticated caller is `401`. Neither route is in the SDK token allowlist.
+Neither response carries a header, a credential value or the self-test's canary.
+
+- `GET /api/v1/telemetry/otel/status` → `200` `TelemetryOtelStatusResponse`, the
+  `ah telemetry status --json` document in camelCase:
+
+  ```json
+  {
+    "configured": {
+      "enabled": true,
+      "preset": "langfuse",
+      "protocol": "otlp-http",
+      "endpoint": "https://cloud.langfuse.com/api/public/otel",
+      "source": "configuration"
+    },
+    "processes": [
+      {
+        "component": "llm-api-proxy",
+        "pid": 4242,
+        "instance": 0,
+        "preset": "langfuse",
+        "protocol": "otlp-http",
+        "endpoint": "https://cloud.langfuse.com/api/public/otel",
+        "startedAtUnixMs": 1762700000000,
+        "updatedAtUnixMs": 1762700005000,
+        "state": "active",
+        "queueDepth": 3,
+        "maxQueueSize": 4096,
+        "exportedSpans": 120,
+        "exportedMetricPoints": 48,
+        "droppedItems": 7,
+        "dropped": [{ "signal": "spans", "reason": "queue_full", "count": 7 }],
+        "redactionsApplied": 2
+      }
+    ],
+    "totals": {
+      "activeExporters": 1,
+      "queueDepth": 3,
+      "exportedSpans": 120,
+      "exportedMetricPoints": 48,
+      "droppedItems": 7,
+      "redactionsApplied": 2
+    }
+  }
+  ```
+
+  `configured` is the daemon's own table (absent when none is configured; its
+  `error` names why it cannot export, such as a missing credential variable).
+  `state` is `active`, `stale` (the process died without stopping its exporter) or
+  `stopped`; `totals` sum the active exporters.
+
+- `POST /api/v1/telemetry/otel/test-export` (optional body `{ "timeoutSecs": 15 }`,
+  1–60) → run the canary self-test of `ah telemetry test-export` against the
+  daemon's table: a synthetic `ah.campaign` → `ah.session` → LLM span trace whose
+  prompt carries a fresh canary secret, shielded before serialization and sent to
+  the configured collector. `200` `TelemetryOtelTestExportResponse`:
+
+  ```json
+  {
+    "ok": true,
+    "accepted": true,
+    "canaryReplaced": true,
+    "endpoint": "http://127.0.0.1:4318",
+    "preset": "custom",
+    "exportedSpans": 3,
+    "expectedSpans": 3,
+    "exportedMetricPoints": 4,
+    "droppedItems": 0,
+    "canaryRedactions": 1,
+    "traceId": "0af7651916cd43dd8448eb211c80319c"
+  }
+  ```
+
+  `ok` is false, with `error` naming the failed check, when the collector did not
+  accept every span or the canary was not replaced. `400` for an out-of-range
+  `timeoutSecs`; `409` when no table is configured or a self-test is already
+  running; `422` when the table cannot export (validation error or missing
+  credential variable).
 
 #### Inbound Email
 

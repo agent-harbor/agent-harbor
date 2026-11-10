@@ -121,16 +121,29 @@ impl RenewableIdentity {
     }
 
     /// When the current certificate should be renewed (Unix seconds): two
-    /// thirds into its lifetime ([`svid_renewal::renew_at`]).
-    pub async fn renew_at_unix(&self) -> Result<i64> {
+    /// thirds into its lifetime ([`svid_renewal::renewal_due_at`]); `None`
+    /// when it does not expire.
+    pub async fn renew_at_unix(&self) -> Result<Option<i64>> {
         let cert_pem = tokio::fs::read_to_string(&self.cert_path)
             .await
             .with_context(|| format!("read {}", self.cert_path.display()))?;
         let facts = leaf_facts(&cert_pem)?;
-        Ok(svid_renewal::renew_at(
+        Ok(svid_renewal::renewal_due_at(
             facts.not_before_unix,
             facts.not_after_unix,
         ))
+    }
+
+    /// Renew the SVID if it is due or has expired ([`Self::renew_at_unix`]),
+    /// as the daemon does before every reconnect attempt
+    /// (`specs/Identity-Lifetimes.md` §2): renewal runs over REST, so it does
+    /// not wait for a connection a busy server may not let it make. `None`
+    /// when the SVID is not due or does not expire.
+    pub async fn renew_if_due(&self) -> Result<Option<RenewedSvid>> {
+        match self.renew_at_unix().await? {
+            Some(due) if due <= chrono::Utc::now().timestamp() => self.renew().await.map(Some),
+            _ => Ok(None),
+        }
     }
 
     /// Renew the SVID at the server and replace the identity files with the
@@ -326,6 +339,61 @@ mod tests {
         assert_eq!(
             svid_renewal::renew_at(facts.not_before_unix, facts.not_after_unix),
             NOT_BEFORE + 2 * 86_400
+        );
+    }
+
+    /// An identity directory holding a self-signed SPIFFE leaf valid from
+    /// `not_before` to `not_after`, renewed at `remote_server`.
+    fn identity_dir_with_leaf(
+        not_before: (i32, u8, u8),
+        not_after: (i32, u8, u8),
+        remote_server: &str,
+    ) -> (tempfile::TempDir, RenewableIdentity) {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("params");
+        params.subject_alt_names.push(rcgen::SanType::URI(
+            "spiffe://test.example/ah/executor/vm-1".try_into().expect("SAN"),
+        ));
+        params.not_before = rcgen::date_time_ymd(not_before.0, not_before.1, not_before.2);
+        params.not_after = rcgen::date_time_ymd(not_after.0, not_after.1, not_after.2);
+        let key = rcgen::KeyPair::generate().expect("key");
+        let cert = params.self_signed(&key).expect("self-sign");
+        let dir = tempfile::tempdir().expect("identity dir");
+        std::fs::write(dir.path().join("cert.pem"), cert.pem()).expect("cert");
+        std::fs::write(dir.path().join("key.pem"), key.serialize_pem()).expect("key");
+        std::fs::write(dir.path().join("ca.pem"), cert.pem()).expect("ca");
+        let identity = RenewableIdentity::in_identity_dir(dir.path(), remote_server, "org-1");
+        (dir, identity)
+    }
+
+    /// Identity-Lifetimes.md §2: before a reconnect the daemon renews an SVID
+    /// that has expired (it asks the server, here one that is not there), and
+    /// leaves one that is not yet due, or that does not expire, alone without
+    /// asking anything.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn renew_if_due_renews_an_expired_svid_and_leaves_others_alone() {
+        // Nothing listens on the discard port: an attempted renewal fails to
+        // connect, and a skipped one never tries.
+        const NOBODY: &str = "http://127.0.0.1:9";
+        let (_expired_dir, expired) = identity_dir_with_leaf((2020, 1, 1), (2020, 1, 2), NOBODY);
+        let (_unbounded_dir, unbounded) =
+            identity_dir_with_leaf((2020, 1, 1), (9999, 12, 31), NOBODY);
+        let (_fresh_dir, fresh) = identity_dir_with_leaf((2020, 1, 1), (4000, 1, 1), NOBODY);
+
+        let attempted = expired.renew_if_due().await;
+        assert!(
+            attempted.as_ref().is_err_and(|error| format!("{error:#}").contains("POST")),
+            "an expired SVID is renewed (the attempt reaches the server): {attempted:?}"
+        );
+        assert_eq!(
+            unbounded.renew_at_unix().await.expect("read"),
+            None,
+            "an SVID that does not expire is never due"
+        );
+        assert!(matches!(unbounded.renew_if_due().await, Ok(None)));
+        assert!(
+            matches!(fresh.renew_if_due().await, Ok(None)),
+            "an SVID not yet due is left alone"
         );
     }
 

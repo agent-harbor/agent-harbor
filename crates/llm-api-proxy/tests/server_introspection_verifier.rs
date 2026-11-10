@@ -3,10 +3,13 @@
 
 //! The remote proxy's server link (milestone M3 of
 //! `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`; decisions Q1, Q3,
-//! Q4): `ServerIntrospectionVerifier` against the real Agent Harbor server,
-//! and a running `serve-remote --token-verifier server:<URL>` that refuses a
-//! revoked token before any upstream connection and registers its CA
-//! fingerprint with the server.
+//! Q4, and Q117 for a server that does not answer):
+//! `ServerIntrospectionVerifier` against the real Agent Harbor server, and a
+//! running `serve-remote --token-verifier server:<URL>` that refuses a
+//! revoked token before any upstream connection, keeps serving a token it
+//! accepted before while the server is unreachable, and registers its CA
+//! fingerprint with the server. The scripted-hub scenarios of Q117 (stalls,
+//! `500`s, restarts, the answers file) are in `tests/device_token_hub_outage.rs`.
 //!
 //! # Mocks
 //!
@@ -175,10 +178,10 @@ async fn verify(
 }
 
 #[tokio::test]
-async fn server_introspection_verifier_caches_within_ttl_and_fails_closed_when_server_unreachable()
-{
+async fn server_introspection_verifier_caches_within_ttl_and_keeps_last_good_answers_when_server_unreachable()
+ {
     let mut log = TestLog::new(
-        "server_introspection_verifier_caches_within_ttl_and_fails_closed_when_server_unreachable",
+        "server_introspection_verifier_caches_within_ttl_and_keeps_last_good_answers_when_server_unreachable",
     );
     let server = Server::start().await;
     // Every verifier reaches the server through the counting relay, so each
@@ -273,8 +276,11 @@ async fn server_introspection_verifier_caches_within_ttl_and_fails_closed_when_s
         "a refused service token is not a verdict"
     );
 
-    // Server stopped: every request is refused (fail closed), through the
-    // same authentication path the listener uses.
+    // Server stopped (decision Q117): a token the verifier accepted before
+    // is accepted on that last good answer, for as long as the server does
+    // not answer and past the cache TTL; a token it never accepted, and a
+    // token the server answered revoked, are refused, through the same
+    // authentication path the listener uses.
     let cached =
         ServerIntrospectionVerifier::with_clock(client(&relay.url, &service), ttl, clock.clone());
     assert_eq!(verify(&cached, &fresh).await.expect("verdict"), accepted);
@@ -290,19 +296,28 @@ async fn server_introspection_verifier_caches_within_ttl_and_fails_closed_when_s
         sleep(Duration::from_millis(50)).await;
     }
     let outage_count = relay.count();
-    let header = vec![("Proxy-Authorization".to_string(), format!("Bearer {fresh}"))];
-    for verifier in [&uncached, &verifier] {
-        for _ in 0..2 {
-            let result = verify(verifier, &fresh).await;
-            log.line(format!("server stopped: {result:?}"));
+    let header = |token: &str| vec![("Proxy-Authorization".to_string(), format!("Bearer {token}"))];
+    // `uncached` (TTL 0) accepted `fresh` before the outage; `verifier`
+    // never saw it, and the server answered it revoked for `valid`.
+    for _ in 0..2 {
+        let result = verify(&uncached, &fresh).await;
+        log.line(format!("server stopped, accepted before: {result:?}"));
+        assert_eq!(result.expect("last good answer"), accepted);
+        assert!(authenticate(&uncached, &header(&fresh)).await.is_ok());
+        for (label, token) in [
+            ("never accepted", fresh.as_str()),
+            ("revoked", valid.as_str()),
+        ] {
+            let result = verify(&verifier, token).await;
+            log.line(format!("server stopped, {label}: {result:?}"));
             assert!(
                 matches!(result, Err(VerifierError::Unavailable(_))),
-                "an unreachable server is never an acceptance: {result:?}"
+                "{label}: no last good answer, so no verdict: {result:?}"
             );
             assert_eq!(
-                authenticate(verifier, &header).await,
+                authenticate(&verifier, &header(token)).await,
                 Err(AuthFailure::Unavailable),
-                "the listener refuses the request"
+                "{label}: the listener refuses the request"
             );
         }
     }
@@ -311,21 +326,26 @@ async fn server_introspection_verifier_caches_within_ttl_and_fails_closed_when_s
         outage_count,
         "nothing reached a stopped server"
     );
-    // A positive answer cached before the outage is still honoured until its
-    // TTL ends (Q1's bound), and then the request is refused too.
+    // A positive answer cached before the outage is fresh until its TTL
+    // ends, and the last good answer after that, however long the outage.
     assert_eq!(
         verify(&cached, &fresh).await.expect("cached verdict"),
         accepted
     );
-    clock.advance(ttl);
-    assert!(matches!(
-        verify(&cached, &fresh).await,
-        Err(VerifierError::Unavailable(_))
-    ));
-    assert_eq!(
-        authenticate(&cached, &header).await,
-        Err(AuthFailure::Unavailable)
-    );
+    for _ in 0..3 {
+        clock.advance(ttl * 10);
+        assert_eq!(
+            verify(&cached, &fresh).await.expect("last good answer"),
+            accepted
+        );
+    }
+    let status = cached.status().expect("the server verifier reports");
+    log.line(format!("cached verifier: {status:?}"));
+    assert_eq!(status.last_good_tokens, 1);
+    assert_eq!(status.stale_acceptances, 3);
+    assert!(status.unanswered_since.is_some());
+    let status = verifier.status().expect("the server verifier reports");
+    assert_eq!(status.stale_acceptances, 0, "nothing was answered stale");
 }
 
 /// Wait until the server's registration reports `sha256`.
@@ -367,6 +387,8 @@ async fn serve_remote_server_verifier_refuses_revoked_token_before_upstream_and_
     let (token, token_id) = server.device_token(&device).await;
     let (other_token, other_id) = server.device_token(&device_id()).await;
     let (outage_token, _) = server.device_token(&device_id()).await;
+    // Issued, but never presented to the proxy before the outage.
+    let (never_token, _) = server.device_token(&device_id()).await;
     // The proxy reaches the server through a relay that can sever every
     // connection, so the outage phase below is a real unreachable server.
     let server_relay = CountingRelay::start(&server.url()).await;
@@ -613,10 +635,12 @@ async fn serve_remote_server_verifier_refuses_revoked_token_before_upstream_and_
     assert_ne!(rotated_sha, before_sha);
     wait_for_registration(&server, &rotated_sha, &mut log).await;
 
-    // Outage: revalidation fails closed. A tunnel admitted while the server
-    // answered stops once the server cannot be reached (TTL 0 here, so no
-    // cached acceptance remains), exactly as a new connection is refused.
-    // New connections now present the rotated CA.
+    // Outage (decision Q117): the server becomes unreachable. A tunnel
+    // admitted while the server answered keeps serving through several
+    // revalidation ticks (TTL 0 here, so every one of them asks the server
+    // and falls back to the last good answer), and a new connection of the
+    // same token is admitted; a token the proxy never accepted is refused
+    // with the named cause. New connections now present the rotated CA.
     let ca_pem = setup.ca_pem();
     let outage_session = open_capture_session(
         proxy.addr(),
@@ -633,45 +657,52 @@ async fn serve_remote_server_verifier_refuses_revoked_token_before_upstream_and_
     assert_eq!(status, 200, "served in the tunnel while the server answers");
     provider.next_request(&mut log).await;
     let outage_session_dir = setup.state_dir.join("capture-sessions").join(&outage_session_id);
+    server_relay.stop();
+    for second in 1..=3 {
+        sleep(Duration::from_secs(1)).await;
+        let (status, body) =
+            h2_post(&mut outage_inner, PROVIDER_HOST, "ah-proxy-managed", "{}").await;
+        log.line(format!(
+            "in-tunnel {second} s into the outage: {status} {body}"
+        ));
+        assert_eq!(
+            status, 200,
+            "the open tunnel serves during the outage: {body}"
+        );
+        provider.next_request(&mut log).await;
+    }
     assert!(
         !outage_session_dir.join("session.closed.json").exists(),
-        "the session is open while the server answers"
+        "an unreachable server closes no capture session"
     );
-    server_relay.stop();
-    let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
-    while !outage_session_dir.join("session.closed.json").exists() {
-        if tokio::time::Instant::now() > deadline {
-            log.line(proxy.output());
-            log.fail("an unreachable server did not close the open tunnel's capture session");
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    let (status, body) = h2_post(&mut outage_inner, PROVIDER_HOST, "ah-proxy-managed", "{}").await;
-    log.line(format!("in-tunnel during the outage: {status} {body}"));
+    let served = provider_request(&proxy, &ca_pem, &outage_auth).await;
     assert_eq!(
-        status, 502,
-        "the open tunnel is refused during the outage: {body}"
+        served.status,
+        200,
+        "a new connection of an accepted token is admitted during the outage: {}",
+        served.body_text()
     );
-    assert!(
-        body.contains("remote_proxy_capture_session_expired"),
-        "{body}"
-    );
-    let unavailable = provider_request(&proxy, &ca_pem, &outage_auth).await;
+    provider.next_request(&mut log).await;
+    let unavailable = provider_request(&proxy, &ca_pem, &format!("Bearer {never_token}")).await;
     assert_eq!(
         unavailable.status,
         503,
-        "a new connection is refused while the server is unreachable: {}",
+        "a token never accepted is refused while the server is unreachable: {}",
         unavailable.body_text()
+    );
+    assert_eq!(
+        error_code(&unavailable),
+        "remote_proxy_token_verifier_unavailable"
     );
     sleep(Duration::from_millis(300)).await;
     assert!(
         provider.drain().is_empty(),
-        "nothing reached the provider during the outage"
+        "the refused token reached nothing upstream"
     );
 
     // Secret hygiene: no token value in the proxy's output (RUST_LOG=trace).
     let output = proxy.output();
-    for secret in [&service, &token, &other_token, &outage_token] {
+    for secret in [&service, &token, &other_token, &outage_token, &never_token] {
         assert!(
             !output.contains(secret.as_str()),
             "a token appeared in the proxy output"

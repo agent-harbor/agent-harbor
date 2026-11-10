@@ -163,6 +163,9 @@ struct RecordingAggregatorInner {
     /// Sessions whose recorder control link has registered with this daemon,
     /// so a later registration is logged as a reconnection.
     control_links_seen: Mutex<HashSet<String>>,
+    /// What the runners last said about an agent upgrade
+    /// ([`RecordingAggregator::upgrade_frames`]).
+    upgrade_frames: crate::upgrade_frames::UpgradeFrames,
     /// The same for its event producers (`event_producer`, `runner`). Kept
     /// apart from the connection bookkeeping, which a control link also
     /// registers in.
@@ -299,6 +302,7 @@ impl RecordingAggregator {
                 adoption: tokio::sync::Mutex::new(()),
                 startup_reconciliation_candidates,
                 control_links_seen: Mutex::new(HashSet::new()),
+                upgrade_frames: crate::upgrade_frames::UpgradeFrames::default(),
                 event_producers_seen: Mutex::new(HashSet::new()),
             }),
             prompt_controller: None,
@@ -406,6 +410,13 @@ impl RecordingAggregator {
     pub fn with_live_runner_probe(mut self, probe: Option<LiveRunnerProbe>) -> Self {
         self.live_runner = probe;
         self
+    }
+
+    /// What the runners last said about an agent upgrade: their answers to
+    /// `PrepareUpgrade` and their `RunnerReplacing` fences
+    /// (`specs/Live-Upgrades.md` § Stop and resume). Shared by clone.
+    pub fn upgrade_frames(&self) -> crate::upgrade_frames::UpgradeFrames {
+        self.inner.upgrade_frames.clone()
     }
 
     #[doc(hidden)]
@@ -1027,8 +1038,10 @@ impl RecordingAggregator {
         let ts = chrono::Utc::now().timestamp_millis() as u64;
         let event = SessionEvent::status(DISCONNECTED_RECORDER_STATUS, ts);
         self.write_event(session_id, &event);
-        // The marker is terminal: the session has ended, so its writer closes.
+        // The marker is terminal: the session has ended, so its writer closes
+        // and what its runner said about an upgrade is dropped.
         self.inner.registry.finalize_session(session_id);
+        self.inner.upgrade_frames.forget(session_id);
         self.sync_recordings_index(session_id).await;
     }
 
@@ -1379,6 +1392,11 @@ impl RecordingAggregator {
         }
         let previous = state.last_status.replace(status.clone());
         drop(guard);
+        if is_terminal_status(&status) {
+            // The session has ended: what its runner said about an upgrade
+            // is of no use any more.
+            self.inner.upgrade_frames.forget(session_id);
+        }
         // A recorder resends its status after a reconnect; only a change is
         // logged (specs/Fleet-Observability.md § 3.2).
         let previous = previous.map_or_else(|| "not reported".to_string(), |s| s.to_string());
@@ -1735,11 +1753,36 @@ impl RecordingAggregator {
             | TaskManagerMessage::PromptDeliveryAck(_)
             | TaskManagerMessage::PromptSubscriberReady(_)
             | TaskManagerMessage::TerminalStatusPublished(_)
-            | TaskManagerMessage::DeliverQuestionAnswer(_) => {
+            | TaskManagerMessage::DeliverQuestionAnswer(_)
+            | TaskManagerMessage::PrepareUpgrade(_) => {
                 warn!(
                     session_id = %session_id,
                     "Discarding server-to-recorder frame received on task_manager_sock"
                 );
+            }
+            // The runner's fence and its answer to `PrepareUpgrade`
+            // (Live-Upgrades "Stop and resume" steps 1 and 2): kept for the
+            // daemon's upgrade driver, which reads them with
+            // `RecordingAggregator::upgrade_frames`.
+            TaskManagerMessage::RunnerReplacing(payload) => {
+                info!(
+                    session_id = %session_id,
+                    generation = payload.generation,
+                    reason = %payload.reason_text(),
+                    from = %payload.from_text(),
+                    to = %payload.to_text(),
+                    "runner is replacing the agent"
+                );
+                self.inner.upgrade_frames.note_replacing(session_id, payload);
+            }
+            TaskManagerMessage::UpgradePrepared(payload) => {
+                info!(
+                    session_id = %session_id,
+                    outcome = ?payload.outcome(),
+                    detail = %payload.detail_text(),
+                    "runner answered the upgrade preparation"
+                );
+                self.inner.upgrade_frames.note_prepared(session_id, payload);
             }
             TaskManagerMessage::RegisterSession(_) => {
                 // Two RegisterSessions in a row is illegal; the aggregator
@@ -2080,6 +2123,9 @@ fn variant_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::TerminalStatusPublished(_) => "TerminalStatusPublished",
         TaskManagerMessage::ProducerDrained(_) => "ProducerDrained",
         TaskManagerMessage::ScreenBacklogRequest(_) => "ScreenBacklogRequest",
+        TaskManagerMessage::PrepareUpgrade(_) => "PrepareUpgrade",
+        TaskManagerMessage::RunnerReplacing(_) => "RunnerReplacing",
+        TaskManagerMessage::UpgradePrepared(_) => "UpgradePrepared",
     }
 }
 
@@ -2307,11 +2353,32 @@ impl DaemonSessionClient {
         self.confirmed_seq
     }
 
+    /// The next sequence number, which the event being queued takes.
+    fn next_sequence(&mut self) -> u64 {
+        self.next_seq += 1;
+        self.next_seq
+    }
+
+    /// The highest sequence number this client has assigned: the
+    /// `last_emitted_frame_seq` a runner leaves in its final manifest
+    /// (`specs/Live-Upgrades.md` § Stop and resume, step 5).
+    pub fn last_assigned_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// Continue the numbering of a runner this one replaces: the next event
+    /// takes `last_emitted + 1`, and everything up to `last_emitted` counts as
+    /// delivered. The daemon drops a sequence it has already seen, so a new
+    /// runner that began again at 1 would have its events dropped.
+    pub fn continue_from(&mut self, last_emitted: u64) {
+        self.next_seq = self.next_seq.max(last_emitted);
+        self.confirmed_seq = self.confirmed_seq.max(last_emitted);
+    }
+
     /// Append an event. Assigns the next monotonic seq, queues it, and
     /// attempts to flush. Reconnects on transport failure.
     pub async fn send(&mut self, event: SessionEvent) -> Result<()> {
-        self.next_seq += 1;
-        let seq = self.next_seq;
+        let seq = self.next_sequence();
         self.pending.push_back((seq, event));
         self.flush_pending().await
     }
@@ -2695,6 +2762,53 @@ where
 
 #[cfg(test)]
 mod logging_tests;
+
+#[cfg(test)]
+mod continue_tests {
+    use super::*;
+
+    fn client() -> DaemonSessionClient {
+        DaemonSessionClient::open(
+            "s1".into(),
+            PathBuf::from("/nonexistent/pid"),
+            PathBuf::from("/nonexistent/control.sock"),
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    /// A new runner continues the old one's numbering: its first event takes
+    /// the next number and it registers having confirmed everything before.
+    #[test]
+    fn a_continued_client_numbers_after_the_runner_it_replaces() {
+        let mut fresh = client();
+        assert_eq!(fresh.next_sequence(), 1);
+        assert_eq!(fresh.next_sequence(), 2);
+        assert_eq!(fresh.last_assigned_seq(), 2);
+
+        let mut continued = client();
+        continued.continue_from(41);
+        assert_eq!(
+            continued.confirmed_seq(),
+            41,
+            "it registers with what is confirmed"
+        );
+        assert_eq!(continued.last_assigned_seq(), 41);
+        assert_eq!(continued.next_sequence(), 42);
+        assert_eq!(continued.last_assigned_seq(), 42);
+    }
+
+    /// Continuing never moves the numbering back.
+    #[test]
+    fn continuing_never_goes_backwards() {
+        let mut c = client();
+        c.next_sequence();
+        c.next_sequence();
+        c.next_sequence();
+        c.continue_from(1);
+        assert_eq!(c.last_assigned_seq(), 3);
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -4396,6 +4510,81 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(statuses, expected, "{id}");
         }
+    }
+
+    /// What a runner told the daemon about an upgrade is kept while the session
+    /// lives and freed when it ends (a terminal status, or the marker the daemon
+    /// writes for a recorder that vanished), so the map does not grow by one
+    /// entry per session for the daemon's lifetime.
+    #[tokio::test]
+    async fn the_upgrade_frames_of_a_session_are_freed_when_it_ends() {
+        use ah_core::task_manager_wire::{RunnerReplacingPayload, UpgradePreparedPayload};
+        let tmp = tempfile::tempdir().unwrap();
+        let agg = RecordingAggregator::with_disconnect_grace_for_tests(
+            tmp.path().to_path_buf(),
+            Duration::from_millis(10),
+        );
+        let sock_path = tmp.path().join("agg.sock");
+        let mut listener = IpcListener::bind(&sock_path).unwrap();
+        let agg_clone = agg.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, peer) = listener.accept_with_peer().await.unwrap();
+                agg_clone.handle_connection_from(stream, peer).await.unwrap();
+            }
+        });
+
+        for (session_id, terminal) in [
+            ("sess-completed", Some(SessionStatus::Completed)),
+            ("sess-vanished", None),
+        ] {
+            let mut client = ah_ipc::connect(&sock_path).await.unwrap();
+            TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+                session_id: session_id.as_bytes().to_vec(),
+                last_event_seq: 0,
+            })
+            .write_to(&mut client)
+            .await
+            .unwrap();
+            TaskManagerMessage::SessionEvent(SessionEvent::status(SessionStatus::Running, 1))
+                .write_to(&mut client)
+                .await
+                .unwrap();
+            TaskManagerMessage::UpgradePrepared(UpgradePreparedPayload::fenced())
+                .write_to(&mut client)
+                .await
+                .unwrap();
+            TaskManagerMessage::RunnerReplacing(RunnerReplacingPayload::upgrade(1, "1", "2"))
+                .write_to(&mut client)
+                .await
+                .unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while agg.upgrade_frames().get(session_id).is_none_or(|f| f.replacing.is_none()) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{session_id}: frames never noted"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if let Some(status) = terminal {
+                TaskManagerMessage::SessionEvent(SessionEvent::status(status, 2))
+                    .write_to(&mut client)
+                    .await
+                    .unwrap();
+            }
+            client.shutdown().await.ok();
+            drop(client);
+            // The grace of the marker is 10 ms; the entry goes at the latest then.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while agg.upgrade_frames().get(session_id).is_some() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{session_id}: the frames of an ended session are still held"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        server.await.unwrap();
     }
 
     /// The descriptors this process holds open on `path`, from

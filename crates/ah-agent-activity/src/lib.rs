@@ -65,7 +65,8 @@ pub use capture::{
     RestartCause, redact_text,
 };
 pub use checkpoint::{
-    Blocker, QUIET_PERIOD_MS, QuietPeriod, checkpoint_blockers, is_safe_checkpoint,
+    Blocker, QUIET_PERIOD_MS, QuietPeriod, checkpoint_blockers, is_resume_confirmed,
+    is_safe_checkpoint,
 };
 pub use checkpoint_publisher::{
     CHECKPOINT_EVENT, CheckpointPublisher, CheckpointReport, HEARTBEAT_MS, STALE_AFTER_MS,
@@ -73,7 +74,8 @@ pub use checkpoint_publisher::{
 pub use claude_ledger::{ClaudeTaskLedger, parse_rfc3339_ms};
 pub use declaration::declaration_for_software;
 pub use declaration::{
-    DECLARATIONS, DraftSource, LiveUpgradeDeclaration, Measured, ResumeBehavior, declaration_for,
+    DECLARATIONS, DraftSource, LiveUpgradeDeclaration, Measured, QuitCommand, ResumeBehavior,
+    declaration_for,
 };
 pub use discrepancy::{ActivityDiscrepancy, reconcile_running};
 pub use draft::{DraftStore, bracketed_paste, read_draft, read_screen_draft};

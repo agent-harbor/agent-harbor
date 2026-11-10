@@ -1336,10 +1336,10 @@ fn build_server_tls_from_shared_issuer_inner(
         extra_sans.as_deref(),
     );
 
-    // 30-day TTL: dev-mode certs are short-lived enough to discourage
-    // production reuse but long enough not to expire across a typical
-    // dev session.
-    let ttl_secs: i64 = 30 * 24 * 60 * 60;
+    // No expiry (specs/Identity-Lifetimes.md): the leaf is minted at every
+    // start and never re-minted while the hub runs, so a lifetime would strand
+    // every executor of a hub that stays up longer than it.
+    let ttl_secs = i64::MAX;
     let issued = issuer
         .issue_leaf(&spiffe_id, &sans, ttl_secs)
         .context("issue_leaf for fleet QUIC server SVID")?;

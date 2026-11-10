@@ -403,6 +403,16 @@ pub struct PassthroughRecorderConfig {
     /// it the rest (its typed session events and command trace) and finishes
     /// it. `None` records without one.
     pub telemetry: Option<crate::telemetry::RecorderTelemetry>,
+
+    /// Counts every write to the agent's PTY for the upgrade input rule
+    /// (`specs/Live-Upgrades.md` § Stop and resume, step 2;
+    /// [`crate::input_gate`]). `None` for a recording nothing upgrades.
+    pub input_gate: Option<Arc<crate::input_gate::InputGate>>,
+
+    /// Set by a runner that is stopping its agent to be replaced
+    /// ([`crate::handover`]): the agent's exit is then the hand-over, not the
+    /// session's. `None` for a recording nothing replaces.
+    pub handover: Option<Arc<crate::handover::HandoverSignal>>,
 }
 
 /// Sendable handle used to stop a running [`PassthroughRecorder`].
@@ -416,11 +426,33 @@ pub struct PassthroughRecorderConfig {
 pub struct PassthroughRecorderShutdown {
     running: Arc<AtomicBool>,
     notify: Arc<Notify>,
+    /// The recorder's hand-over mark, when it has one.
+    handover: Option<Arc<crate::handover::HandoverSignal>>,
 }
 
 impl PassthroughRecorderShutdown {
     /// Request graceful shutdown and wake the recorder event loop if it is idle.
+    ///
+    /// This is a request to end the session, so it cancels a hand-over that was
+    /// armed (`specs/Live-Upgrades.md` § Stop and resume, step 3): a Stop that
+    /// arrives after the fence ends the session instead of being turned into a
+    /// hand-over. The runner retires its own agent with
+    /// [`Self::retire_for_handover`].
     pub fn shutdown(&self) {
+        if let Some(signal) = &self.handover {
+            signal.cancel();
+        }
+        self.retire();
+    }
+
+    /// Retire the agent's tree as part of the hand-over the runner itself
+    /// drives (its quit was not obeyed in time): the exit that follows stays
+    /// the hand-over.
+    pub fn retire_for_handover(&self) {
+        self.retire();
+    }
+
+    fn retire(&self) {
         info!("Shutdown requested");
         self.running.store(false, Ordering::SeqCst);
         self.notify.notify_one();
@@ -458,6 +490,8 @@ impl Default for PassthroughRecorderConfig {
             spawn_identity: SpawnIdentity::InheritCallerToken,
             link_resolver_root: None,
             telemetry: None,
+            input_gate: None,
+            handover: None,
         }
     }
 }
@@ -661,6 +695,11 @@ impl SessionBacklog {
         self.screen.process(data);
     }
 
+    /// The text of the modelled screen, without formatting.
+    pub fn screen_text(&self) -> String {
+        self.screen.screen().contents()
+    }
+
     /// Resize the terminal model to the agent's new grid.
     pub fn record_resize(&mut self, cols: u16, rows: u16) {
         self.screen.resize(cols, rows);
@@ -731,6 +770,9 @@ struct SessionSocket {
     followers: Arc<tokio::sync::Mutex<tokio::task::JoinSet<()>>>,
     follower_errors: Arc<Mutex<Option<String>>>,
     path: PathBuf,
+    /// Set by [`Self::release_without_unlink`]: the path is left for the next
+    /// runner of the session, whoever drops this.
+    keep_path: bool,
 }
 
 impl SessionSocket {
@@ -853,6 +895,7 @@ impl SessionSocket {
             followers,
             follower_errors,
             path: path.clone(),
+            keep_path: false,
         })
     }
 
@@ -866,7 +909,27 @@ impl SessionSocket {
         if let Some(error) = self.stop_and_join_tasks().await {
             warn!(%error, "Session socket tasks failed while closing");
         }
-        let _ = std::fs::remove_file(&self.path);
+        if !self.keep_path {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    /// Hand the socket to the next runner of the session
+    /// (`specs/Live-Upgrades.md` § Stop and resume, step 5): stop accepting,
+    /// close the listener and every follower's connection, and leave the path
+    /// where it is, so the new runner finds no live server there, replaces the
+    /// stale file and binds it. Returns when the listener is closed.
+    async fn release_without_unlink(&mut self) {
+        self.keep_path = true;
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+            // Aborting is only a request: the listener is closed once the task
+            // has been dropped, which awaiting it waits for.
+            let _ = handle.await;
+        }
+        let mut followers = self.followers.lock().await;
+        followers.abort_all();
+        while followers.join_next().await.is_some() {}
     }
 
     /// Join the acceptor and every owned follower after cancellation. Aborting
@@ -957,7 +1020,9 @@ impl Drop for SessionSocket {
         if let Some(handle) = self.handle.take() {
             handle.abort();
         }
-        let _ = std::fs::remove_file(&self.path);
+        if !self.keep_path {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -1459,6 +1524,10 @@ pub struct RecordingResult {
     /// Recording failure reported separately after physical cleanup. A joined
     /// failed reader cannot hold a retired command alive as a phantom obligation.
     pub recording_error: Option<String>,
+    /// The agent ended as the hand-over of an upgrade ([`crate::handover`]):
+    /// no follower was told the session ended, the recording is closed and the
+    /// session socket was released without being removed.
+    pub handed_over: bool,
 }
 
 /// Diagnostics survive successful physical retirement, but cannot themselves
@@ -1617,12 +1686,39 @@ pub struct SessionEventFeed {
 }
 
 /// Passthrough recorder for PTY command execution with session socket support
+/// The recorder's view of its session socket for the runner's upgrade driver:
+/// the screen it models, and a way to tell the connected followers something.
+/// Cheap to clone and `Send`, unlike the recorder.
+#[derive(Clone)]
+pub struct FollowerFeed {
+    backlog: Arc<Mutex<SessionBacklog>>,
+    tx: broadcast::Sender<Vec<u8>>,
+}
+
+impl FollowerFeed {
+    /// The text of the screen the agent has drawn so far, without formatting
+    /// (the activity record reads the idle prompt from it).
+    pub fn screen_text(&self) -> String {
+        self.backlog.lock().map(|backlog| backlog.screen_text()).unwrap_or_default()
+    }
+
+    /// Send `message` to the followers connected now. It is **not** kept in the
+    /// backlog: a follower that attaches later is painted from the screen, and
+    /// a fence replayed to it after a rollback would be a lie. Returns how many
+    /// followers it reached.
+    pub fn broadcast(&self, message: &TaskManagerMessage) -> usize {
+        self.tx.send(message.to_length_prefixed_bytes()).unwrap_or(0)
+    }
+}
+
 pub struct PassthroughRecorder {
     #[allow(dead_code)]
     config: PassthroughRecorderConfig,
     session_socket: Option<SessionSocket>,
     pty_source: Option<PtySource>,
     inject_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    /// The sending end of `inject_rx`, for [`Self::input_sender`].
+    inject_tx: mpsc::UnboundedSender<Vec<u8>>,
     resize_rx: mpsc::UnboundedReceiver<(u16, u16)>,
     /// FM1 (passthrough): externally-fed native session-file events, routed into
     /// the spawned session's [`EventFusionBuffer`] by [`Self::run_spawned`].
@@ -1817,6 +1913,7 @@ impl PassthroughRecorder {
             session_socket,
             pty_source: Some(PtySource::Spawned(recording_session)),
             inject_rx,
+            inject_tx,
             resize_rx,
             snapshot_rx: None,
             session_event_rx: None,
@@ -1917,11 +2014,27 @@ impl PassthroughRecorder {
         Ok(())
     }
 
+    /// A sender of bytes to the agent's terminal, through the same path
+    /// followers' keystrokes take (and so counted by the input gate). The
+    /// upgrade driver types the agent's quit with it.
+    pub fn input_sender(&self) -> mpsc::UnboundedSender<Vec<u8>> {
+        self.inject_tx.clone()
+    }
+
     /// The pid of the command this recorder spawned, when it spawned one
     /// locally through the PTY backend: the agent whose direct children are
     /// the commands the session's `ah.command_exec` spans describe.
     pub fn child_pid(&self) -> Option<u32> {
         self.child_pid
+    }
+
+    /// The session socket's followers and screen, when this recorder serves a
+    /// session socket.
+    pub fn follower_feed(&self) -> Option<FollowerFeed> {
+        self.session_socket.as_ref().map(|socket| FollowerFeed {
+            backlog: socket.backlog.clone(),
+            tx: socket.tx.clone(),
+        })
     }
 
     /// Return a sendable handle that can stop this recorder from another task
@@ -1930,6 +2043,7 @@ impl PassthroughRecorder {
         PassthroughRecorderShutdown {
             running: self.running.clone(),
             notify: self.shutdown_notify.clone(),
+            handover: self.config.handover.clone(),
         }
     }
 
@@ -2274,6 +2388,7 @@ impl PassthroughRecorder {
             session_socket,
             pty_source: Some(PtySource::External { reader, writer }),
             inject_rx,
+            inject_tx,
             resize_rx,
             snapshot_rx: None,
             session_event_rx: None,
@@ -2494,6 +2609,7 @@ impl PassthroughRecorder {
                 reader_task,
             }),
             inject_rx,
+            inject_tx,
             resize_rx,
             snapshot_rx: None,
             session_event_rx: None,
@@ -2524,7 +2640,13 @@ impl PassthroughRecorder {
             } => self.run_remote_pty(session, remote_writer, reader_task).await,
         };
 
-        if let Some(socket) = self.session_socket.as_mut() {
+        let handed_over = matches!(&result, Ok(result) if result.handed_over);
+        if let (true, Some(socket)) = (handed_over, self.session_socket.as_mut()) {
+            // A hand-over keeps no late joiners waiting: the next runner
+            // serves the socket from here.
+            socket.release_without_unlink().await;
+            info!("Session socket released for the next runner");
+        } else if let Some(socket) = self.session_socket.as_mut() {
             if self.config.session_socket_grace_period_ms > 0
                 && (!self.config.require_confirmed_retirement
                     || self.running.load(Ordering::SeqCst))
@@ -2574,6 +2696,9 @@ impl PassthroughRecorder {
     /// Run the event loop for a spawned command (original behavior)
     async fn run_spawned(&mut self, mut session: RecordingSession) -> Result<RecordingResult> {
         info!("Starting passthrough recorder event loop (spawned mode)");
+        if let Some(gate) = &self.config.input_gate {
+            session.set_input_gate(gate.clone());
+        }
 
         let mut exit_status = ExitStatus {
             code: None,
@@ -2584,6 +2709,8 @@ impl PassthroughRecorder {
         let mut resize_rx_open = true;
         let mut termination_requested = false;
         let mut exit_observed = false;
+        // The agent ended as the hand-over of an upgrade (`crate::handover`).
+        let mut handed_over = false;
         // A quiet command supplies no data/EOF to wake cleanup. Retry a failed
         // retained kill and observe capture-worker failure without requiring
         // another client request or an unrelated output frame.
@@ -2786,17 +2913,24 @@ impl PassthroughRecorder {
                     match pty_event {
                         Some(PtyEvent::Exit { code, signaled }) => {
                             exit_observed = true;
-                            // Capture before notifying followers or retiring the
-                            // process tree: either can destroy this evidence.
-                            if let Some((id, observe)) = &self.config.before_teardown {
-                                (observe.observe)(&observe.context, id);
-                            }
-                            info!(?code, signaled, "Process exited");
+                            handed_over = self
+                                .config
+                                .handover
+                                .as_ref()
+                                .is_some_and(|signal| signal.is_armed());
+                            info!(?code, signaled, handed_over, "Process exited");
                             exit_status = ExitStatus { code, signaled };
-                            // Notify followers that command has exited so they can terminate
-                            // immediately rather than waiting for the socket to close.
-                            if let Some(sock) = self.session_socket.as_ref() {
-                                sock.broadcast_exit(code);
+                            if !handed_over {
+                                // Capture before notifying followers or retiring the
+                                // process tree: either can destroy this evidence.
+                                if let Some((id, observe)) = &self.config.before_teardown {
+                                    (observe.observe)(&observe.context, id);
+                                }
+                                // Notify followers that command has exited so they can terminate
+                                // immediately rather than waiting for the socket to close.
+                                if let Some(sock) = self.session_socket.as_ref() {
+                                    sock.broadcast_exit(code);
+                                }
                             }
                             break;
                         }
@@ -2943,6 +3077,11 @@ impl PassthroughRecorder {
             stats,
             retirement,
             recording_error,
+            // An armed hand-over also covers an agent that was retired rather
+            // than quit (the loop ended on the shutdown request, not on the
+            // agent's exit event).
+            handed_over: handed_over
+                || self.config.handover.as_ref().is_some_and(|signal| signal.is_armed()),
         })
     }
 
@@ -2987,6 +3126,9 @@ impl PassthroughRecorder {
                     match injected {
                         Some(bytes) => {
                             debug!("Processing injected input ({} bytes)", bytes.len());
+                            if let Some(gate) = &self.config.input_gate {
+                                gate.note_input();
+                            }
                             let mut w = writer.lock().await;
                             if let Err(e) = w.write_all(&bytes).await {
                                 error!(error = %e, "Failed to write to PTY");
@@ -3083,6 +3225,7 @@ impl PassthroughRecorder {
             stats,
             retirement: RecordingRetirement::NotRequested,
             recording_error: None,
+            handed_over: false,
         })
     }
 
@@ -3143,6 +3286,9 @@ impl PassthroughRecorder {
                     match injected {
                         Some(bytes) => {
                             debug!("Forwarding {} bytes of injected input to remote PTY", bytes.len());
+                            if let Some(gate) = &self.config.input_gate {
+                                gate.note_input();
+                            }
                             let mut w = remote_writer.lock().await;
                             if let Err(e) = TaskManagerMessage::InjectInput(bytes).write_to(&mut *w).await {
                                 error!(error = %e, "Failed to forward injected input to remote PTY");
@@ -3288,6 +3434,7 @@ impl PassthroughRecorder {
                 command_exit_observed,
             },
             recording_error: None,
+            handed_over: false,
         })
     }
 
@@ -5481,6 +5628,7 @@ mod tests {
             session_socket: Some(session_socket),
             pty_source: Some(PtySource::External { reader, writer }),
             inject_rx,
+            inject_tx: inject_tx.clone(),
             resize_rx,
             snapshot_rx: None,
             session_event_rx: None,

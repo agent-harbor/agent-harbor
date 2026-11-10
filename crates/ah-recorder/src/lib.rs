@@ -31,6 +31,8 @@ pub mod event_fusion;
 /// @spec specs/Agent-Safety-Prompts.md § "Auto-accepting safety prompts"
 pub mod filesystem_sandbox;
 pub mod format;
+pub mod handover;
+pub mod input_gate;
 pub mod ipc;
 pub mod link_resolver;
 /// A session's captured LLM traffic (HD-AREQ5), reassembled from its AHR file.

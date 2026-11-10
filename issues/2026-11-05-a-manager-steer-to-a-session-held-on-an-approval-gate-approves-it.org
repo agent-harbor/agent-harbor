@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (the cache-deadline evaluation avoids it; every other Manager delivery is exposed)
+  :status: open — the steer is fixed (2026-11-10); a permitted answer still always approves, and =questions= alone still permits answering a permission gate (see the last section)
   :recorded: 2026-11-05
   :observed_in: agent-harbor inbox @ cc8554b6df5 (code read)
   :area: crates/ah-manager-agent/src/delivery/mod.rs (ManagerDelivery::carry_out), crates/ah-rest-server/src/blocking_question_bridge.rs (release_parked_question)
@@ -42,7 +42,18 @@
   (=test_deadline_step_delivers_only_what_the_boundary_permits=,
   =e2e_manager_only_steers_when_category_not_permitted=).
 
-  The general delivery path is unchanged. A fix belongs in the delivery seam:
+  *Fixed 2026-11-10, the steer.* =ManagerDelivery::carry_out= refuses
+  every action but =answer_blocking_question= for a session parked on its
+  question (=DeliveryError::HeldOnQuestion=), so no Manager delivery can
+  steer a held session, and the evaluation scheduler applies =deadline_step='s
+  held rule to every evaluation, not only the deadline one
+  ([[file:../specs/Agent-Question-Automation.md][Agent-Question-Automation.md]]
+  § Delivering to a held question). Tests:
+  =a_steer_never_reaches_a_session_held_on_its_question= (crates/ah-manager-agent)
+  and =e2e_scheduler_never_steers_a_session_held_on_its_question=
+  (crates/ah-rest-server/tests/evaluation_scheduler_rest.rs).
+
+  Before the fix, the general delivery path was unchanged. A fix belonged in the delivery seam:
   either =carry_out= refuses a non-answer action for a session held on a
   blocking RPC, or the release bridge releases a held question only for a
   delivery that completes its feedback request

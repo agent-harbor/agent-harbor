@@ -581,6 +581,39 @@ impl<'a> IssuedSvidStore<'a> {
         row_opt.as_ref().map(issued_svid_from_row).transpose()
     }
 
+    /// Whether `tenant`'s executor `vm_id` holds an unrevoked issuance issued
+    /// after `issued_at` (Unix seconds), expired or not: the issuance at
+    /// `issued_at` is then superseded, and an expired superseded SVID is not
+    /// renewed (`specs/Identity-Lifetimes.md` §2). Issuances are recorded to
+    /// the second, so two issued in the same second do not supersede each
+    /// other; a daemon renews two thirds into its SVID's lifetime, never in
+    /// the second it was issued. On a caller-owned connection, normally the
+    /// renewal's transaction signed for `tenant`; the tenant predicate is
+    /// explicit, so the answer does not depend on row security.
+    pub async fn has_newer_unrevoked_issuance_on(
+        conn: &mut sqlx::AnyConnection,
+        tenant: &str,
+        vm_id: &str,
+        issued_at: i64,
+    ) -> Result<bool> {
+        let sql = portable_conn(
+            conn,
+            r#"
+            SELECT serial_hex
+            FROM issued_svids
+            WHERE tenant = ? AND vm_id = ? AND revoked_at IS NULL AND issued_at > ?
+            LIMIT 1
+            "#,
+        );
+        let row = sqlx::query(&sql)
+            .bind(tenant)
+            .bind(vm_id)
+            .bind(issued_at)
+            .fetch_optional(&mut *conn)
+            .await?;
+        Ok(row.is_some())
+    }
+
     /// Find the most-recently-issued non-revoked row for `vm_id`. The
     /// reconnect-with-same-SVID path uses this when the presence layer
     /// wants to confirm a returning executor.

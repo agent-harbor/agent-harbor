@@ -22,11 +22,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ah_local_db::BootstrapPickupStore;
+use ah_rest_server::enrollment::EnrollmentService;
 use ah_rest_server::enrollment::iid::{AwsIidDocument, AwsIidProof, JwtFreshnessClaims};
 use ah_rest_server::enrollment::pickup::PickupTokenIssuer;
 use ah_rest_server::enrollment::svid::SvidIssuer;
 use ah_rest_server::enrollment::tokens::{BootstrapTokenIssuer, BootstrapTokenScope};
-use ah_rest_server::enrollment::{DEFAULT_SVID_TTL_SECS, EnrollmentService};
 use ah_rest_server::{
     DeploymentMode, Server, ServerConfig, mock_dependencies::MockServerDependencies,
 };
@@ -81,7 +81,7 @@ async fn spawn_test_server() -> (String, JoinHandle<()>, EnrollmentService) {
         ),
         db: Arc::clone(&state.db),
         trust_domain: "ah.local".to_string(),
-        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+        svid_lifetime_secs: None,
     };
     state.enrollment_service = Some(service.clone());
 
@@ -203,9 +203,10 @@ async fn enroll_jwt_happy_path_issues_svid() {
     let not_after = cert_not_after_unix_from_pem(cert_pem).expect("read not_after");
     let now = chrono::Utc::now().timestamp();
     assert!(not_after > now, "cert must still be valid");
-    assert!(
-        not_after <= now + DEFAULT_SVID_TTL_SECS + 60,
-        "cert TTL must be within configured budget"
+    assert_eq!(
+        not_after,
+        ah_executor_control_proto::svid_renewal::UNBOUNDED_NOT_AFTER_UNIX,
+        "an SVID does not expire unless a lifetime is configured (Identity-Lifetimes.md)"
     );
 
     assert_eq!(body["org_id"].as_str(), Some("bar"));

@@ -1259,6 +1259,60 @@ impl TerminalState {
             .map_or_else(|| self.parser.screen().size().1, |line| line.cols)
     }
 
+    /// Every line held in memory (the frame scrollback, the parser's
+    /// scrollback and the screen), formatted and joined with `CR LF`.
+    /// Replayed into a fresh parser as wide as the terminal is now, it
+    /// rebuilds one row per held line, each as the session viewer draws it.
+    ///
+    /// A line of the frame scrollback keeps the width the terminal had when
+    /// it was captured ([`Self::line_formatted_cols`]), which can be wider
+    /// than now. Printed whole, such a line would wrap into an extra row and
+    /// move every row after it down one. Instead it is parsed again in a
+    /// parser one row high at its own width, and only its first columns, as
+    /// many as the terminal has now, are formatted. The viewer draws it cut
+    /// there too. A wide character whose second column falls past the cut is
+    /// left out: printed in the last column it would not fit, and the parser
+    /// would move it to the next row
+    /// (`issues/2026-11-09-the-terminal-snapshot-replays-wrap-a-frame-scrollback-line-wider-than-the-terminal-now.org`).
+    ///
+    /// The formatter writes a line's attributes as changes from the defaults
+    /// and leaves its last ones set, so each line is followed by an SGR reset:
+    /// otherwise the next line's cells with the default attributes, and the
+    /// blank cells it erases, would take the colours a line ended in (a line
+    /// cut inside coloured text, or as wide as the terminal with coloured
+    /// last cells).
+    pub fn snapshot_formatted(&self) -> Vec<u8> {
+        // SGR 0: every attribute back to its default (ECMA-48 8.3.117).
+        const SGR_RESET: &[u8] = b"\x1b[m";
+        let cols = self.parser.screen().size().1;
+        let mut out = Vec::new();
+        for i in 0..self.total_output_lines_in_memory() {
+            if i > 0 {
+                out.extend_from_slice(b"\r\n");
+            }
+            let idx = InMemoryLineIndex(i);
+            let formatted = self.line_content_formatted(idx);
+            let line_cols = self.line_formatted_cols(idx);
+            if line_cols <= cols {
+                out.extend_from_slice(&formatted);
+                out.extend_from_slice(SGR_RESET);
+                continue;
+            }
+            let mut line = vt100::Parser::new(1, line_cols, 0);
+            line.process(&formatted);
+            let screen = line.screen();
+            // A wide cell starting in the last column kept has its second
+            // column past the cut.
+            let last = cols.saturating_sub(1);
+            let straddles = screen.cell(0, last).is_some_and(vt100::Cell::is_wide);
+            let width = if straddles { last } else { cols };
+            let row = screen.rows_formatted(0, width).next().unwrap_or_default();
+            out.extend_from_slice(&row);
+            out.extend_from_slice(SGR_RESET);
+        }
+        out
+    }
+
     /// Convert an absolute LineIndex to an InMemoryLineIndex if the line is still in memory
     /// Returns None if the line has scrolled out of the scrollback buffer
     pub fn line_index_to_in_memory(&self, line_idx: LineIndex) -> Option<InMemoryLineIndex> {
@@ -8562,5 +8616,233 @@ mod tests {
         // A line on the screen has the terminal's width now.
         let first_on_screen = InMemoryLineIndex(state.total_output_lines_in_memory() - 3);
         assert_eq!(state.line_formatted_cols(first_on_screen), 1200);
+    }
+
+    /// A snapshot replayed into a parser as wide as the terminal is now has
+    /// one row per held line, although lines of the frame scrollback were
+    /// captured wider: each is cut to the width now, as the viewer draws it,
+    /// and the rows after it stay in place. A wide character whose second
+    /// column falls past the cut is left out; one that ends at the cut is
+    /// kept. Before, the snapshot printed each line whole, so a wider line
+    /// wrapped into an extra row
+    /// (`issues/2026-11-09-the-terminal-snapshot-replays-wrap-a-frame-scrollback-line-wider-than-the-terminal-now.org`).
+    #[test]
+    fn a_snapshot_cuts_a_frame_line_wider_than_the_terminal_now() {
+        let mut log = TestLog::new("a_snapshot_cuts_a_frame_line_wider_than_the_terminal_now");
+        let mut state = TerminalState::new_with_scrollback(3, 40, 100);
+        // In 40 columns: `中` in columns 19 and 20, across the cut at 20, and
+        // in columns 18 and 19, ending at it.
+        let across = format!("{}\u{4e2d}{}", "a".repeat(19), "b".repeat(19));
+        let ending = format!("{}\u{4e2d}{}", "c".repeat(18), "d".repeat(20));
+        state.process_data(format!("{across}\r\n{ending}\r\nshort").as_bytes());
+        // A full reset keeps the frame in the frame scrollback, at 40 columns.
+        state.process_data(b"\x1bc");
+        state.resize(20, 3);
+        state.process_data(b"after");
+        let total = state.total_output_lines_in_memory();
+        let held: Vec<(String, u16)> = (0..total)
+            .map(|i| {
+                let idx = InMemoryLineIndex(i);
+                (state.line_content(idx), state.line_formatted_cols(idx))
+            })
+            .collect();
+        log.record(&format!("held lines: {held:?}"));
+        assert_eq!(
+            held[..3],
+            [
+                (across.clone(), 40),
+                (ending.clone(), 40),
+                ("short".to_string(), 40)
+            ],
+            "the frame is held at the width it was captured at; log {}",
+            log.path.display()
+        );
+        let snapshot = state.snapshot_formatted();
+        log.record(&format!(
+            "snapshot: {:?}",
+            String::from_utf8_lossy(&snapshot)
+        ));
+        let mut parser = vt100::Parser::new(u16::try_from(total).unwrap(), 20, 0);
+        parser.process(&snapshot);
+        let rows: Vec<String> = parser.screen().rows(0, 20).collect();
+        log.record(&format!("replayed rows: {rows:?}"));
+        let mut expected = vec![
+            "a".repeat(19),
+            format!("{}\u{4e2d}", "c".repeat(18)),
+            "short".to_string(),
+        ];
+        // The lines after the frame are 20 columns wide already.
+        expected.extend(held[3..].iter().map(|(line, _)| line.clone()));
+        assert_eq!(
+            rows,
+            expected,
+            "one row per held line; log {}",
+            log.path.display()
+        );
+        assert_eq!(rows[3], "after", "the screen starts right after the frame");
+    }
+
+    /// The formatter writes a line's attributes as changes from the defaults
+    /// and leaves the last ones set, so a snapshot resets them after each
+    /// line: otherwise the next line's cells with the default attributes
+    /// would be replayed in the colours a line ended in. A line of the frame
+    /// scrollback cut inside coloured text ends in them, and so does a line
+    /// as wide as the terminal whose last cells are coloured.
+    #[test]
+    fn a_snapshot_resets_the_attributes_after_each_line() {
+        let mut log = TestLog::new("a_snapshot_resets_the_attributes_after_each_line");
+        let mut state = TerminalState::new_with_scrollback(3, 40, 100);
+        // A 40-column frame of three lines: red on blue, cut at 20 below,
+        // then two plain lines.
+        state.process_data(
+            format!("\x1b[31;44m{}\x1b[m\r\nplain\r\nend", "r".repeat(40)).as_bytes(),
+        );
+        state.process_data(b"\x1bc");
+        state.resize(20, 3);
+        // A line of the screen 20 columns wide ending on blue, then a plain line.
+        state.process_data(format!("\x1b[44m{}\x1b[m\r\nafter", "b".repeat(20)).as_bytes());
+        let total = state.total_output_lines_in_memory();
+        let held: Vec<String> =
+            (0..total).map(|i| state.line_content(InMemoryLineIndex(i))).collect();
+        log.record(&format!("held lines: {held:?}"));
+        assert_eq!(
+            held[..5],
+            [
+                "r".repeat(40),
+                "plain".to_string(),
+                "end".to_string(),
+                "b".repeat(20),
+                "after".to_string()
+            ]
+        );
+        let snapshot = state.snapshot_formatted();
+        log.record(&format!(
+            "snapshot: {:?}",
+            String::from_utf8_lossy(&snapshot)
+        ));
+        let mut parser = vt100::Parser::new(u16::try_from(total).unwrap(), 20, 0);
+        parser.process(&snapshot);
+        let screen = parser.screen();
+        let rows: Vec<String> = screen.rows(0, 20).collect();
+        log.record(&format!("replayed rows: {rows:?}"));
+        assert_eq!(
+            rows[..5],
+            held[..5]
+                .iter()
+                .map(|l| l.chars().take(20).collect::<String>())
+                .collect::<Vec<_>>()
+        );
+        for (row, colours) in [
+            (0, (vt100::Color::Idx(1), vt100::Color::Idx(4))),
+            (3, (vt100::Color::Default, vt100::Color::Idx(4))),
+        ] {
+            for col in [0, 19] {
+                let cell = screen.cell(row, col).unwrap();
+                assert_eq!(
+                    (cell.fgcolor(), cell.bgcolor()),
+                    colours,
+                    "row {row} col {col} keeps its colours; log {}",
+                    log.path.display()
+                );
+            }
+        }
+        // The plain lines after them: their text and the blank cells past it.
+        for row in [1, 4] {
+            for col in [0, 10, 19] {
+                let cell = screen.cell(row, col).unwrap();
+                log.record(&format!(
+                    "row {row} col {col}: fg {:?} bg {:?}",
+                    cell.fgcolor(),
+                    cell.bgcolor()
+                ));
+                assert_eq!(
+                    (cell.fgcolor(), cell.bgcolor()),
+                    (vt100::Color::Default, vt100::Color::Default),
+                    "row {row} col {col} has the default colours; log {}",
+                    log.path.display()
+                );
+            }
+        }
+    }
+
+    /// At one column the cut keeps a frame line's first character, and
+    /// leaves out a wide one, which does not fit: the snapshot still has one
+    /// row per held line.
+    #[test]
+    fn a_snapshot_cut_to_one_column_leaves_out_a_wide_character() {
+        let mut log = TestLog::new("a_snapshot_cut_to_one_column_leaves_out_a_wide_character");
+        let mut state = TerminalState::new_with_scrollback(3, 10, 100);
+        state.process_data("\u{4e2d}abc\r\nxyz".as_bytes());
+        state.process_data(b"\x1bc");
+        state.resize(1, 3);
+        let total = state.total_output_lines_in_memory();
+        let snapshot = state.snapshot_formatted();
+        log.record(&format!(
+            "snapshot: {:?}",
+            String::from_utf8_lossy(&snapshot)
+        ));
+        let mut parser = vt100::Parser::new(u16::try_from(total).unwrap(), 1, 0);
+        parser.process(&snapshot);
+        let rows: Vec<String> = parser.screen().rows(0, 1).collect();
+        log.record(&format!("replayed rows: {rows:?}"));
+        let mut expected = vec![String::new(), "x".to_string()];
+        expected.extend((2..total).map(|_| String::new()));
+        assert_eq!(
+            rows,
+            expected,
+            "one row per held line; log {}",
+            log.path.display()
+        );
+    }
+
+    /// A line holding an emoji cell the program kept apart from the cell
+    /// before it (a skin-tone modifier written before its base) is formatted
+    /// as a row on its own, and the formatter prints the base by moving back
+    /// along the row. That move named the row's own index (row 1), so in the
+    /// snapshot, replayed many rows high, the rest of the line was drawn
+    /// over the first row and its own row was left short. Each line now
+    /// stays on its row
+    /// (`issues/2026-11-10-a-terminal-snapshot-replays-an-emoji-cell-kept-apart-onto-its-first-row.org`).
+    #[test]
+    fn a_snapshot_keeps_an_emoji_cell_kept_apart_on_its_own_row() {
+        let mut log = TestLog::new("a_snapshot_keeps_an_emoji_cell_kept_apart_on_its_own_row");
+        let mut state = TerminalState::new_with_scrollback(3, 20, 100);
+        state.process_data("first\r\nsecond\r\n\x1b[3G\u{1f3fd}\x1b[1G\u{1f44d}".as_bytes());
+        let total = state.total_output_lines_in_memory();
+        let held: Vec<String> =
+            (0..total).map(|i| state.line_content(InMemoryLineIndex(i))).collect();
+        log.record(&format!("held lines: {held:?}"));
+        assert_eq!(held, ["first", "second", "\u{1f44d}\u{1f3fd}"]);
+        let snapshot = state.snapshot_formatted();
+        log.record(&format!(
+            "snapshot: {:?}",
+            String::from_utf8_lossy(&snapshot)
+        ));
+        let mut parser = vt100::Parser::new(u16::try_from(total).unwrap(), 20, 0);
+        parser.process(&snapshot);
+        let rows: Vec<String> = parser.screen().rows(0, 20).collect();
+        log.record(&format!("replayed rows: {rows:?}"));
+        assert_eq!(
+            rows,
+            held,
+            "one row per held line; log {}",
+            log.path.display()
+        );
+        // The two cells stay apart on the replayed row, as on the screen.
+        let cells: Vec<(String, bool)> = (0..4)
+            .filter_map(|col| parser.screen().cell(2, col))
+            .map(|cell| (cell.contents().to_string(), cell.is_wide()))
+            .collect();
+        assert_eq!(
+            cells,
+            [
+                ("\u{1f44d}".to_string(), true),
+                (String::new(), false),
+                ("\u{1f3fd}".to_string(), true),
+                (String::new(), false),
+            ],
+            "the base and the modifier apart; log {}",
+            log.path.display()
+        );
     }
 }

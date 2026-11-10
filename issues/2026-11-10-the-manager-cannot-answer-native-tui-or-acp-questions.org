@@ -1,0 +1,27 @@
+#+TITLE: A permitted Manager answer never reaches a native-TUI or ACP question
+
+* Issue
+  :PROPERTIES:
+  :status: open (fails safe: nothing is delivered)
+  :recorded: 2026-11-10
+  :observed_in: agent-harbor inbox-evaluation-scheduler @ dc066ea95 (code review)
+  :area: crates/ah-rest-server/src/session_delivery.rs (deliver_manager_decision), crates/ah-tui/src/native_tui_question_pipe.rs, crates/ah-rest-server/src/acp_client.rs
+  :END:
+
+* Observed
+
+  =deliver_manager_decision= parses a parked question's request id as an
+  =i64= feedback-request id. Native-TUI parks name their request
+  ="{session}:native-question:N"= and ACP parks ="acp-question-…"=, so a
+  permitted =answer_blocking_question= for either fails with =BadRequest=,
+  and the evaluation scheduler retries it. Only questions opened through a
+  feedback request can be answered by the Manager.
+
+  The REST test =e2e_scheduler_answers_a_permitted_question_at_the_acting_bias=
+  creates a numeric feedback request and so does not see this.
+
+* Expected
+
+  [[file:../specs/Agent-Question-Automation.md][Agent-Question-Automation.md]]:
+  a permitted category is answered without the human, whichever transport
+  asked it.

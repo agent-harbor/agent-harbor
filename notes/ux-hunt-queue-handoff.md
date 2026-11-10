@@ -1,4 +1,4 @@
-# UX-hunt queue: hand-off (2026-11-08, updated 2026-11-10)
+# UX-hunt queue: hand-off (2026-11-08, updated 2026-11-10 twice)
 
 State of the UX-hunt queue when its session stopped at its context limit,
 for the session that picks it up. Each item is an open issue under
@@ -94,14 +94,31 @@ cursor there is reached by line feeds from a row above. Saving and restoring the
 the fallback, because tmux 3.6a restores a saved cursor into the last
 column (found by the reviewer replaying output into tmux).
 
+Fifth session (ux-hunt6, 2026-11-10):
+
+| Item                                                                                           | Commits on `agents`                                    |
+| ---------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| 5: snapshots cut a frame line wider than the terminal now; one `snapshot_formatted`; SGR reset | 0607bcca3, 7ad7b218d (close)                           |
+| 6: the cargo registry contract tells the shim's variables from inherited ones                  | 362c15aee, d5721d999 (close)                           |
+| 7: a cluster completed in the last column of a wrapped row is replayed                         | fork 93f3159; 697a4ef01 (bump), d268a38db (close)      |
+| 8: a row formatted on its own moves back with CHA, so snapshot lines keep their rows           | fork bdca3e6; 697a4ef01 (same bump), 78468c692 (close) |
+
+Item 8 was found by item 5's reviewer. 697a4ef01 moves Cargo.lock, the
+vt100 gitDeps rev and hash in `nix/packages.nix` and the copy in
+`tests/cargo_registry_contract.py` together; `nix build .#ah` passed.
+`nix flake prefetch --json "git+https://github.com/blocksense-network/vt100-rust?rev=<rev>"`
+gives the gitDeps hash directly (it reproduced 2f692e5's hash exactly).
+
+Known, not filed (recorded in the close messages): `Screen::rows_diff`
+positions a row whose wrap state changes with an absolute move (upstream's
+end-of-row redraw); nothing in agent-harbor calls it. A held last-column
+cell moved mid-row by DCH cannot be rebuilt (the closed DCH-moved VS16
+case). With no row above to reach a cursor waiting on a held cell's row,
+the replay saves and restores the cursor, and tmux
+restores it into the last column.
+
 ## Open issues from this queue
 
-- `issues/2026-11-09-the-terminal-snapshot-replays-wrap-a-frame-scrollback-line-wider-than-the-terminal-now.org`
-  (next; in progress, see "Notes for the next session").
-- `issues/2026-11-09-the-cargo-registry-contract-fails-on-every-tree-under-the-command-trace-shim.org`
-  (after the snapshot item).
-- `issues/2026-11-10-a-replay-drops-the-wrap-after-a-cluster-completed-in-the-last-column.org`
-  (found by item 3's sweep; older than item 3; not yet prioritized).
 - `issues/2026-11-06-the-live-viewer-shows-scattered-letters-and-shifted-wrapped-lines-after-claude-repaints-a-long-scrollback-pane.org`
   (g37). Two parts have landed: the emulator part (3bac70d89e) and the
   redraw on every resize (7ed68b465). Keep it open: the fix fits the
@@ -162,21 +179,18 @@ git commit ...`). Outside the dev shell the clippy hook fails with
   conflicts so far) and amend the close commit's "fixed by" hash.
 - Next in the queue: the open issues above, in the order listed.
 
-### For the session after ux-hunt5 (2026-11-10)
+### For the session after ux-hunt6 (2026-11-10)
 
-- Next is the snapshot item. ux-hunt5 started it but did not land it. The
-  idea: one `TerminalState::snapshot_formatted()` replaces the two copies,
-  `dump_terminal_state_bytes` (agent_session_loop.rs) and
-  `native_terminal_snapshot_bytes` (switchable.rs). It cuts a frame line
-  wider than the terminal now: re-parse the line in a 1-row parser at its
-  `line_formatted_cols`, take `rows_formatted(0, cols)`, and use one column
-  less when a wide character straddles the cut.
-- A draft patch with a test (`a_snapshot_cuts_a_frame_line_wider_than_the_terminal_now`)
-  is at
-  `/tmp/claude-1013/-home-zahary-ah-fixes-ux-hunt2/96b38dba-de26-4006-9d15-5faf40d00cb6/scratchpad/item5.patch`,
-  if it still exists. A reviewer reported that it did not compile, and
-  nobody has checked it since. The issue has no failing test yet. Prove
-  the test red with a script that restores the old body.
+- Next: the open issues above, from the g37 issue down. The snapshot,
+  cargo-contract and last-column items are landed (table above).
+- The vt100 fork's own tests run through agent-harbor's wrapper from the
+  agent-harbor checkout:
+  `nix develop -c env CARGO_TARGET_DIR=<own> scripts/run-test-suite.sh cargo nextest run --manifest-path <fork clone>/Cargo.toml`
+  (`cargo test` is disabled in the dev shell, and the dev shell refuses to
+  start outside the checkout).
+- The pre-commit `cargo fmt` hook rewrites unformatted test code and
+  refuses the commit; a script that commits several times in a row must
+  stop at the first refusal.
 - To compare against a second checkout of the vt100 fork, give it its own
   `CARGO_TARGET_DIR`. The shared one hands it the other tree's artifacts:
   cargo hashes both as root package `vt100 0.16.2` at `.`.
@@ -192,3 +206,42 @@ git commit ...`). Outside the dev shell the clippy hook fails with
   the plugin host cannot start.
 - Shell waits: the anti-halt wrapper detaches a foreground `until` loop
   that runs too long. Wait on a Monitor instead.
+
+Sixth session (ux-hunt7, 2026-11-10):
+
+| Item                                                                                             | Commits on `agents` |
+| ------------------------------------------------------------------------------------------------ | ------------------- |
+| snapshot-indicator issue: three causes found; the Goose cause filed apart, fix awaits a decision | 04e5bd74f (issues)  |
+| the scenario proxy's request log is kept on a snapshot-indicator failure                         | 0fcb21758           |
+
+- **The queue's state.** The llm-api-proxy stdout-logging issue in the
+  list above was already closed (b50a38729). g37 stays parked: its last
+  step needs the fleet host's tmux settings and attach history, and the
+  host is not named in the issue; the question went to the manager.
+- **Goose (issue 2026-11-10, the recorder does not find the agent's
+  commands)** is a real recorder bug, and its fix needs a human decision
+  first (the issue's "Design decision needed"). A name-based classifier
+  (`AgentProcessTree`) was written, made the cell pass, and was rejected
+  by its reviewer: it misreads the command supervisor as the launcher, and
+  it misses the stdin-prompt wrapper, `.ah-wrapped` and the capture
+  wrapper under the supervisor. The fix should reuse the anti-halting
+  monitor's specified agent-side rule (`AH_AGENT_LAUNCHED_BY`).
+- **Cursor TUI** is still open in the 2026-11-09 issue: the scenario
+  proxy's Cursor mock cannot parse cursor-agent 2026.09.28's BidiAppend
+  (`unsupported protobuf wire type 7`) and decodes every shell result as
+  `Failed { reason: "tool_result failure field 2" }`. This is the next
+  item that needs no decision.
+- **Codex TUI is not a defect:** it fails only without
+  `__NIXOS_SET_ENVIRONMENT_DONE` in the environment.
+- **Run tests in a systemd unit with
+  `--setenv=__NIXOS_SET_ENVIRONMENT_DONE=1`.** A `systemd-run --user` unit
+  lacks that variable, so NixOS's `/etc/zshenv` resets an agent shell's
+  PATH under the harness's isolated HOME. That fails any test whose agent
+  runs a dev-shell tool (`python3`). Background Bash runs were interrupted
+  with exit 130 mid-build, so units remain the way to run.
+- **Cells that spawn `ah` need `just test-rust-package <crate> -E ...`.**
+  `just test-rust-package-focused` does not rebuild the helper binaries, so
+  such a cell runs a stale `ah`, whatever the tree says.
+- **Getting the proxy's own log for one run:** add
+  `--log-file <path> --log-level debug` to the harness's proxy spawn, in a
+  script that restores the file. The proxy's stderr is discarded.

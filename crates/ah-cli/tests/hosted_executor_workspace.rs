@@ -752,6 +752,7 @@ impl Cell {
                     &[0x6eu8; 32],
                 ),
                 max_session_lifetime_secs: None,
+                executor_svid_lifetime_secs: None,
             },
             hosted_pg_names: Some(names.clone()),
             ..Default::default()

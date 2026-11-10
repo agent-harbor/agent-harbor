@@ -1132,6 +1132,9 @@ pub struct RecordingSession {
     link_scanner: Option<TerminalLinkScanner>,
     /// Monotonic event index for emitted link-span records.
     link_event_idx: u32,
+    /// Counts every write to the agent's PTY for the upgrade input rule
+    /// ([`crate::input_gate`]); `None` unless an upgrade driver installed one.
+    input_gate: Option<Arc<crate::input_gate::InputGate>>,
 }
 
 impl RecordingSession {
@@ -1179,6 +1182,7 @@ impl RecordingSession {
             telemetry: None,
             link_scanner: None,
             link_event_idx: 0,
+            input_gate: None,
         };
         debug!(
             "RecordingSession created with PTY writer: {:?}",
@@ -1413,11 +1417,22 @@ impl RecordingSession {
         }
     }
 
+    /// Count every later write to the agent's PTY in `gate` (the upgrade
+    /// input rule, [`crate::input_gate`]).
+    pub fn set_input_gate(&mut self, gate: Arc<crate::input_gate::InputGate>) {
+        self.input_gate = Some(gate);
+    }
+
     /// Write input to the PTY (for interactive use during recording). With the
     /// writer [`PtyRecorder::take_writer`] hands out, `data` is queued whole,
     /// in order, and delivered once the agent reads; this fails only when the
     /// queue is full or the PTY has closed, and never blocks.
     pub fn write_input(&mut self, data: &[u8]) -> Result<()> {
+        // Counted before the write: the upgrade fence must see a write that
+        // has begun (`crate::input_gate`).
+        if let Some(gate) = &self.input_gate {
+            gate.note_input();
+        }
         if let Ok(mut writer_opt) = self.pty_writer.lock() {
             if let Some(ref mut writer) = *writer_opt {
                 writer.write_all(data)?;

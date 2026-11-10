@@ -2220,6 +2220,10 @@ pub struct TaskExecutor {
     /// have to name this file, not whatever the recorder's environment would
     /// otherwise default to.
     session_database_path: Option<PathBuf>,
+    /// OpenTelemetry (M5): the exporters the `ah.campaign` root span of each
+    /// campaign this executor runs is emitted through
+    /// ([`Self::emit_campaign_span_if_root`]).
+    campaign_telemetry: Arc<crate::campaign_telemetry::CampaignTelemetry>,
     /// Observation only: production builds contain no alternate sweep path.
     #[cfg(test)]
     completion_sweep_test_probe: Option<Arc<CompletionSweepTestProbe>>,
@@ -2411,22 +2415,9 @@ impl TaskExecutor {
     /// pins.
     async fn session_telemetry_env(&self, session: &Session) -> SessionTelemetryEnv {
         let root = self.campaign_root(&session.id, &session.parent_session_ids).await;
-        let org_id = session
-            .org_id
-            .clone()
-            .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
-        let scope = match crate::config::session_config_scope(&self.db, &org_id, &session.id).await
-        {
-            Ok(Some(scope)) => scope,
-            Ok(None) | Err(_) => ah_local_db::SessionConfigScope {
-                org_id: org_id.clone(),
-                team_id: None,
-                workspace_uid: None,
-                repo_key: None,
-            },
-        };
+        let scope = self.session_scope(session).await;
         let attributes = ah_otel::LaunchSessionAttributes {
-            org_id: Some(org_id),
+            org_id: Some(scope.org_id.clone()),
             team_id: scope.team_id.clone(),
             campaign_id: Some(root.clone()),
             milestone_id: None,
@@ -2442,27 +2433,7 @@ impl TaskExecutor {
             campaign_key: Some(root),
         };
         let mut env: Vec<(String, String)> = attributes.env_pair().into_iter().collect();
-        let workspace = (!session.workspace.mount_path.is_empty())
-            .then(|| std::path::PathBuf::from(&session.workspace.mount_path));
-        let paths = config_core::paths::discover_paths(workspace.as_deref());
-        let table = crate::config::resolve_session_config(
-            &self.db,
-            &crate::config::DbLayerSelectors::for_session(&scope),
-            &paths,
-            None,
-        )
-        .await
-        .map_err(|error| error.to_string())
-        .and_then(|resolved| {
-            resolved
-                .json
-                .get("telemetry")
-                .and_then(|telemetry| telemetry.get("otel"))
-                .cloned()
-                .map(serde_json::from_value::<ah_config_types::telemetry::OtelConfig>)
-                .transpose()
-                .map_err(|error| error.to_string())
-        });
+        let table = self.session_otel_table(session, &scope).await;
         let refused = match table {
             Ok(Some(table)) => match ah_otel::launch::launch_env(&table, None) {
                 Ok(pairs) => {
@@ -2504,6 +2475,101 @@ impl TaskExecutor {
                 .map(|name| name.to_string())
                 .collect(),
         }
+    }
+
+    /// The configuration scope of `session` (its organization, team,
+    /// workspace and repository), defaulting to its organization alone when
+    /// the scope cannot be read.
+    async fn session_scope(&self, session: &Session) -> ah_local_db::SessionConfigScope {
+        let org_id = session
+            .org_id
+            .clone()
+            .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
+        match crate::config::session_config_scope(&self.db, &org_id, &session.id).await {
+            Ok(Some(scope)) => scope,
+            Ok(None) | Err(_) => ah_local_db::SessionConfigScope {
+                org_id,
+                team_id: None,
+                workspace_uid: None,
+                repo_key: None,
+            },
+        }
+    }
+
+    /// The `[telemetry.otel]` table of `session`'s own configuration — its
+    /// organization's and team's database layers over the file layers of its
+    /// workspace (`resolve_session_config`), their `enforced` pins applied —
+    /// when one is set. `Err`: the configuration cannot be resolved or the
+    /// table does not deserialize (the reason).
+    async fn session_otel_table(
+        &self,
+        session: &Session,
+        scope: &ah_local_db::SessionConfigScope,
+    ) -> Result<Option<ah_config_types::telemetry::OtelConfig>, String> {
+        let workspace = (!session.workspace.mount_path.is_empty())
+            .then(|| std::path::PathBuf::from(&session.workspace.mount_path));
+        let paths = config_core::paths::discover_paths(workspace.as_deref());
+        crate::config::resolve_session_config(
+            &self.db,
+            &crate::config::DbLayerSelectors::for_session(scope),
+            &paths,
+            None,
+        )
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|resolved| {
+            resolved
+                .json
+                .get("telemetry")
+                .and_then(|telemetry| telemetry.get("otel"))
+                .cloned()
+                .map(serde_json::from_value::<ah_config_types::telemetry::OtelConfig>)
+                .transpose()
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    /// Emit the `ah.campaign` span of the campaign `session_id` is the root
+    /// of — a session with no parent — now that it ended
+    /// (`specs/OpenTelemetry-Observability-Export.md` § "Exporter
+    /// Lifecycle", [`crate::campaign_telemetry`]). Through the root's own
+    /// `[telemetry.otel]` table, once per campaign; nothing for a sub-session,
+    /// a session without an enabled, valid table, or one already emitted.
+    /// Never fails: telemetry never stops the executor.
+    async fn emit_campaign_span_if_root(&self, session_id: &str) {
+        let Ok(Some(session)) = self.session_store.get_session(session_id).await else {
+            return;
+        };
+        let session = session.session;
+        if !session.parent_session_ids.is_empty() {
+            return;
+        }
+        let scope = self.session_scope(&session).await;
+        let table = match self.session_otel_table(&session, &scope).await {
+            Ok(Some(table)) if table.enabled => table,
+            Ok(_) => return,
+            Err(error) => {
+                warn!(
+                    session_id = %session.id,
+                    %error,
+                    "cannot resolve the campaign's [telemetry.otel] configuration; no campaign span"
+                );
+                return;
+            }
+        };
+        if let Err(error) = table.validate() {
+            warn!(session_id = %session.id, %error, "the campaign's [telemetry.otel] table is refused");
+            return;
+        }
+        if !self.campaign_telemetry.claim(&session.id) {
+            return;
+        }
+        let span = crate::campaign_telemetry::campaign_span(
+            &session,
+            &scope.org_id,
+            scope.team_id.as_deref(),
+        );
+        self.campaign_telemetry.emit(&table, span, &|name| std::env::var(name).ok());
     }
 
     /// The session capability environment for `session_id`, appended after
@@ -2635,6 +2701,7 @@ impl TaskExecutor {
                 crate::config::DEFAULT_OPERATION_EXECUTION_LEASE,
             ),
             session_database_path: None,
+            campaign_telemetry: Arc::default(),
             #[cfg(test)]
             completion_sweep_test_probe: None,
         }
@@ -3036,6 +3103,7 @@ impl TaskExecutor {
             local_execution_allowed: self.local_execution_allowed,
             execution_settings: self.execution_settings.clone(),
             session_database_path: self.session_database_path.clone(),
+            campaign_telemetry: Arc::clone(&self.campaign_telemetry),
             #[cfg(test)]
             completion_sweep_test_probe: self.completion_sweep_test_probe.clone(),
         })
@@ -4351,6 +4419,36 @@ impl TaskExecutor {
             .await
             .with_context(|| format!("failed to write terminal input to session {session_id}"))?;
         Ok(())
+    }
+
+    /// Ask the runner of `session_id` to prepare an agent upgrade
+    /// (`specs/Live-Upgrades.md` § Stop and resume, step 1) over its control
+    /// connection. Only that connection: the request is not bytes for the
+    /// agent's terminal, so the session socket fallback of
+    /// [`Self::deliver_terminal_control`] (where the frame would be ignored as
+    /// input noise) is not tried, and a session with no control connection is
+    /// an error the caller retries.
+    pub async fn prepare_upgrade(
+        &self,
+        session_id: &str,
+        target_agent: &str,
+        target_runner: &str,
+    ) -> anyhow::Result<()> {
+        let sender = {
+            let guard = self.recorder_senders.lock().await;
+            guard.get(session_id).cloned()
+        };
+        let frame = TaskManagerMessage::PrepareUpgrade(
+            ah_core::task_manager_wire::PrepareUpgradePayload::new(target_agent, target_runner),
+        );
+        sender
+            .ok_or_else(|| {
+                anyhow::anyhow!("no recorder control connection available for session {session_id}")
+            })?
+            .send(frame)
+            .map_err(|_| {
+                anyhow::anyhow!("the recorder control connection of session {session_id} closed")
+            })
     }
 
     /// Every route a recorder is registered under, sharing this executor's
@@ -7803,6 +7901,9 @@ impl TaskExecutor {
                         "Failed to reconcile parent task status after session completion"
                     );
                 }
+                // OpenTelemetry (M5): a campaign root that ended ends its
+                // campaign span.
+                self.emit_campaign_span_if_root(&session_id).await;
             }
 
             self.cleanup_provider_native_image_launch_unless_remote_handoff_pending(&session_id)
@@ -8158,6 +8259,8 @@ impl TaskExecutor {
             Some(chrono::Utc::now()),
         )
         .await?;
+        // OpenTelemetry (M5): a stopped campaign root ends its campaign span.
+        self.emit_campaign_span_if_root(session_id).await;
 
         self.cleanup_session_socket(session_id).await;
 
@@ -8313,6 +8416,9 @@ impl TaskExecutor {
             Some(chrono::Utc::now()),
         )
         .await?;
+        // OpenTelemetry (M5): a cancelled campaign root ends its campaign
+        // span, as a stopped one does.
+        self.emit_campaign_span_if_root(session_id).await;
 
         self.cleanup_session_socket(session_id).await;
         self.cleanup_command_trace_bridge(session_id, TraceBridgeTeardown::Interrupted)
@@ -9157,6 +9263,9 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::TerminalStatusPublished(_) => "TerminalStatusPublished",
         TaskManagerMessage::ProducerDrained(_) => "ProducerDrained",
         TaskManagerMessage::ScreenBacklogRequest(_) => "ScreenBacklogRequest",
+        TaskManagerMessage::PrepareUpgrade(_) => "PrepareUpgrade",
+        TaskManagerMessage::RunnerReplacing(_) => "RunnerReplacing",
+        TaskManagerMessage::UpgradePrepared(_) => "UpgradePrepared",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
         TaskManagerMessage::RecorderControlVerdict(_) => "RecorderControlVerdict",
     }
@@ -10101,6 +10210,15 @@ async fn handle_recorder_connection(
             }
             Ok(TaskManagerMessage::RecorderControlVerdict(_)) => {
                 debug!(session = %session_id, "Received a recorder-control verdict on REST executor socket; ignoring");
+            }
+            Ok(
+                TaskManagerMessage::PrepareUpgrade(_)
+                | TaskManagerMessage::RunnerReplacing(_)
+                | TaskManagerMessage::UpgradePrepared(_),
+            ) => {
+                // Upgrade frames belong to the per-user daemon's recording
+                // aggregator; this executor drives no agent upgrades.
+                debug!(session = %session_id, "Received an upgrade frame on REST executor socket; ignoring");
             }
             Ok(TaskManagerMessage::ScreenBacklogRequest(_)) => {
                 // A viewer's request, read by the recorder's session socket. The

@@ -1,0 +1,198 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The terminal status a recorder emits for its agent, and the slot that
+//! hands it to the launch that settles the session
+//! (`specs/Session-Activity-States.md` § A stop or a lost execution does not
+//! end a session, NI-OD5). Split out of the recorder, which reaches it
+//! through `super`.
+
+/// Why the recorder itself ended its agent, when it did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecorderStop {
+    /// The recorder was asked to stop: the task manager's stop
+    /// (`ah session stop`), or a `SIGTERM` (in passthrough mode also a
+    /// `SIGINT`) to the recorder itself.
+    Requested,
+    /// The recorder lost its terminal (`SIGHUP`) or the process that
+    /// launched it. Nobody decided the session stops.
+    Lost,
+}
+
+impl RecorderStop {
+    /// The stop the passthrough lifecycle bridge makes for `reason`, the name
+    /// of what woke it: a `SIGINT` or `SIGTERM` to the recorder asks it to
+    /// stop, and a `SIGHUP` or the launching process's exit loses it. Unix
+    /// only, like the bridge.
+    #[cfg(unix)]
+    pub(super) fn for_lifecycle_reason(reason: &str) -> Self {
+        match reason {
+            "SIGINT" | "SIGTERM" => Self::Requested,
+            _ => Self::Lost,
+        }
+    }
+}
+
+/// Map how the inner agent ended to the terminal session status the
+/// recorder emits (`specs/Session-Activity-States.md` § A stop or a lost
+/// execution does not end a session, NI-OD5): `stopped` when the recorder
+/// stopped it on request, `interrupted` when the recorder lost its terminal
+/// or launcher, or when the agent died by a signal the recorder did not send
+/// (the OOM killer's `SIGKILL`, a `SIGSEGV`); otherwise `completed` for a
+/// zero exit code and `failed` for any other or an unknown one. Shared by the
+/// passthrough and the native PTY branches so the rule is unit-testable
+/// without a daemon client. Bug B in the 2026-05-30 platform security
+/// campaign findings — pre-fix, the Unix branch always emitted `Completed`.
+pub(super) fn terminal_status_for_exit(
+    code: Option<u32>,
+    signaled: bool,
+    stop: Option<RecorderStop>,
+) -> ah_rest_api_contract::types::SessionStatus {
+    use ah_rest_api_contract::types::SessionStatus;
+    match stop {
+        Some(RecorderStop::Requested) => SessionStatus::Stopped,
+        Some(RecorderStop::Lost) => SessionStatus::Interrupted,
+        None if signaled => SessionStatus::Interrupted,
+        None if code == Some(0) => SessionStatus::Completed,
+        None => SessionStatus::Failed,
+    }
+}
+
+/// The terminal status for the agent's end ([`terminal_status_for_exit`]),
+/// left in the launch's settlement slot when there is one. Called only for an
+/// exit that ends the session: an exit that hands the session to a new runner
+/// is not its end (`specs/Live-Upgrades.md` § Stop and resume, step 3), so
+/// neither recorder reaches this for one, and the slot stays empty.
+pub(super) fn settle_terminal_status(
+    code: Option<u32>,
+    signaled: bool,
+    stop: Option<RecorderStop>,
+    slot: Option<&RecorderTerminalStatus>,
+) -> ah_rest_api_contract::types::SessionStatus {
+    let status = terminal_status_for_exit(code, signaled, stop);
+    if let Some(slot) = slot {
+        slot.record(status.clone());
+    }
+    status
+}
+
+/// The terminal session status a recorder emitted for its agent, shared with
+/// the in-process launch that settles the session after the recorder returns
+/// ([`super::RecordArgs::terminal_status`]).
+///
+/// A launch that settles the session row after its recorder returns reads it,
+/// so the row keeps the recorder's `stopped` / `interrupted` instead of the
+/// launch writing its own `completed` / `failed` over it.
+///
+/// The settlement cannot read it back from the session row: the daemon
+/// applies the recorder's status event asynchronously, and a row that reads
+/// `interrupted` may equally carry a daemon's own startup mark from before
+/// this execution, which the launch's outcome must still replace.
+#[derive(Debug, Clone, Default)]
+pub struct RecorderTerminalStatus(
+    std::sync::Arc<std::sync::Mutex<Option<ah_rest_api_contract::types::SessionStatus>>>,
+);
+
+impl RecorderTerminalStatus {
+    /// Record `status` as the one the recorder emitted. A later recording in
+    /// the same launch replaces an earlier one: the last agent's end is the
+    /// session's.
+    pub fn record(&self, status: ah_rest_api_contract::types::SessionStatus) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = Some(status);
+        }
+    }
+
+    /// The status the recorder emitted, or `None` when it emitted none (it
+    /// failed before its agent exited, or was never run).
+    #[must_use]
+    pub fn get(&self) -> Option<ah_rest_api_contract::types::SessionStatus> {
+        self.0.lock().ok().and_then(|slot| slot.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        RecorderStop, RecorderTerminalStatus, settle_terminal_status, terminal_status_for_exit,
+    };
+    use ah_rest_api_contract::types::SessionStatus;
+
+    /// Bug B regression: the launcher's terminal status event MUST mirror
+    /// the child process's exit code. Pre-fix the Unix branch hardcoded
+    /// `Completed` regardless of exit, so failed reviewers (claude exit
+    /// 1 on the 2026-05-30 platform security campaign) were filed as
+    /// successes.
+    #[test]
+    fn terminal_status_helper_maps_success_to_completed_and_failure_to_failed() {
+        assert_eq!(
+            terminal_status_for_exit(Some(0), false, None),
+            SessionStatus::Completed
+        );
+        assert_eq!(
+            terminal_status_for_exit(Some(1), false, None),
+            SessionStatus::Failed
+        );
+        assert_eq!(
+            terminal_status_for_exit(None, false, None),
+            SessionStatus::Failed
+        );
+    }
+
+    /// NI-OD5: an agent the recorder stopped on request is `stopped`, not
+    /// `failed`, whatever it exited with; one the recorder ended because it
+    /// lost its terminal or launcher, or that died by a signal the recorder
+    /// did not send, is `interrupted`, a lost execution that stays resumable.
+    #[test]
+    fn test_ni_od5_recorder_exit_status_tells_a_stop_from_a_lost_execution() {
+        for (code, signaled) in [(Some(143), false), (Some(1), true), (Some(0), false)] {
+            assert_eq!(
+                terminal_status_for_exit(code, signaled, Some(RecorderStop::Requested)),
+                SessionStatus::Stopped,
+                "{code:?} {signaled}"
+            );
+            assert_eq!(
+                terminal_status_for_exit(code, signaled, Some(RecorderStop::Lost)),
+                SessionStatus::Interrupted,
+                "{code:?} {signaled}"
+            );
+        }
+        // portable-pty reports a signal death as code 1; the flag tells it
+        // from an exit with status 1.
+        assert_eq!(
+            terminal_status_for_exit(Some(1), true, None),
+            SessionStatus::Interrupted
+        );
+    }
+
+    /// The passthrough bridge reads a `SIGINT` / `SIGTERM` as a stop request
+    /// and anything else (a `SIGHUP`, the launcher's exit) as a lost
+    /// execution; the status settled for an exit is the one left in the slot.
+    #[test]
+    fn test_ni_od5_lifecycle_reasons_and_the_settlement_slot() {
+        #[cfg(unix)]
+        {
+            for reason in ["SIGINT", "SIGTERM"] {
+                assert_eq!(
+                    RecorderStop::for_lifecycle_reason(reason),
+                    RecorderStop::Requested
+                );
+            }
+            for reason in ["SIGHUP", "parent exit"] {
+                assert_eq!(
+                    RecorderStop::for_lifecycle_reason(reason),
+                    RecorderStop::Lost
+                );
+            }
+        }
+        let slot = RecorderTerminalStatus::default();
+        assert_eq!(slot.get(), None);
+        let status = settle_terminal_status(Some(9), true, None, Some(&slot));
+        assert_eq!(status, SessionStatus::Interrupted);
+        assert_eq!(slot.get(), Some(SessionStatus::Interrupted));
+        assert_eq!(
+            settle_terminal_status(Some(0), false, None, None),
+            SessionStatus::Completed
+        );
+    }
+}

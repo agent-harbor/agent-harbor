@@ -1052,6 +1052,13 @@ probe:
 | `quirks`           | anything else, with the versions it was seen on                                                    |
 | `tested_versions`  | the version range the declaration was verified on, by which test                                   |
 
+_Amendment (LU-M6 slice 2b part 2, proposed by the LU-M6 session; awaiting
+approval):_ `quit` is the line the runner types at the
+agent's idle prompt, submitted with Enter, as a single write to the agent's
+terminal (Claude Code: `/exit`). An agent whose declaration has no `quit`
+cannot be stopped for an upgrade, so its preparation aborts with reason
+`quit-unknown` before it fences (§ Stop and resume, step 1).
+
 The current declarations are summarized here; the agent specs are
 authoritative:
 
@@ -1261,8 +1268,12 @@ _Manager decision (agent-upgrades, 2026-11-06), recorded in
   without it a session whose older `codex` comes first on `PATH` would read
   pending for good.) The cost is a miss: a newer `codex` installed in another
   `PATH` directory while the recorded one stays is not marked; only
-  `ah upgrade status`, which ranks the candidates, shows it. The `eager` policy
-  cannot rely on this check for Codex.
+  `ah upgrade status`, which ranks the candidates, shows it. For Codex the
+  recheck may therefore miss an upgrade, because the daemon does not run the
+  `PATH` candidates' `--version`. That is a safe false negative: a session
+  whose upgrade is missed stays on its agent and is upgraded once the check
+  sees it or `ah upgrade codex` is run; the check never reads an upgrade that
+  is not there. The `eager` policy acts on a Codex session like any other.
 - It reads the agent file without following a link, without blocking (a
   FIFO put in its place is refused), as a regular file of at most 64 KiB;
   and a list or detail read waits at most 2 s for the recheck before it
@@ -1338,7 +1349,25 @@ target_runner }`. The runner waits for a safe checkpoint (§ Safe
    capture (§ The restart capture). It **copies the
    agent's native session files** (transcript, rollout, database) into the
    session's state directory, so a rollback can restore what the new
-   executable may migrate.
+   executable may migrate. _Amendment (LU-M6 slice 2b part 1, proposed by the
+   LU-M6 session; awaiting approval): the spec named the
+   pieces but not these seams._ The native session id is the one the
+   recording's native-session ledger (`recorded-native-sessions.jsonl`) lists
+   for this session and agent; a recording whose ledger lists none cannot be
+   resumed or rolled back, so the runner **aborts** the preparation with
+   reason `native-session-unknown` (it also aborts with `copy-failed` when
+   the files cannot be saved) and neither fences nor retries. The session's
+   state directory is `{id}.{generation}.upgrade/` beside the runner manifest (0700; `generation` is the preparing runner's, so the directory of an upgrade that has just resumed, which the old runner deletes, is never the one the new runner's own next preparation writes):
+   `restart-capture.json`, and under `native/` the copied files (the
+   transcript and the directory of the same stem beside it; links are not
+   followed) with `native-session.json` listing each original and its copy.
+   The runner answers the daemon with `UpgradePrepared { outcome, detail }`
+   on the recorder's control connection: `fenced`, or `aborted` with the
+   reason. An abort for input is answered at once, and the runner, which
+   waits for the next checkpoint, answers again when it fences. The daemon
+   sends `PrepareUpgrade` to a session at most once for each pending change
+   (the change is the file a new launch would run, with its identity), so a
+   repeat of the request never starts a second preparation either.
 2. **Fence.** The runner writes `session.upgrade.started { from, to }` and
    sends every follower `RunnerReplacing { generation, reason: "upgrade",
 from, to }`. From this frame on, viewers draw the placeholder
@@ -1346,7 +1375,17 @@ from, to }`. From this frame on, viewers draw the placeholder
    keystrokes instead of sending them. Input that reaches the runner after
    the checkpoint and **before** the fence aborts the transition: the input
    is delivered to the agent, and the runner waits for the next checkpoint.
-   The fence is the epoch advance of Agent-Session-Supervision.md §7.5.
+   The fence is the epoch advance of Agent-Session-Supervision.md §7.5. _Amendment (LU-M6 slice 2b part 1, proposed; awaiting approval):_ "reaches the runner" is a write to the agent's terminal by any
+   path (a keystroke at the runner's own terminal, a follower's keystrokes, the
+   daemon's injected input), counted where the runner writes to the PTY; the
+   checkpoint is the moment the quiet period completes, so keystrokes typed
+   during the quiet period do not abort. The comparison and the raising of
+   the fence are one step, so a write lands on one side of the fence. Input
+   that arrives **after** the fence (from a sender that does not know it) is
+   still delivered to the agent, nothing being dropped, and is counted; what
+   step 3 does about it is for that step to say. `RunnerReplacing` goes to the
+   followers connected at the fence and is not kept in the backlog replayed to
+   later attachers.
 3. **Stop the agent.** The runner asks the agent to exit by its own quit
    command (the declaration's `quit`, § Per-agent declarations), waits up to
    30 s, then lets the command-tree supervisor retire the tree. Everything in
@@ -1359,6 +1398,77 @@ from, to }`. From this frame on, viewers draw the placeholder
    since the last `RunnerReplaced`, so the pane and `ai --ah-lite` stay up.
    When a rollback fails and the session ends `interrupted`, the viewer exits
    with status 75 (`EX_TEMPFAIL`) and prints the native resume command.
+   _Amendment (LU-M6 slice 2b part 2, proposed by the LU-M6 session; awaiting
+   approval):_
+   - **Order.** At the fence the runner derives the resume argv (step 4) and
+     writes the hand-off file, and only then types the quit, so a runner that
+     dies during the stop leaves the daemon what its recovery reads (§ Failure
+     and rollback).
+   - **The stop.** The quit is written as one write to the agent's terminal and
+     the 30 s count starts there. When it ends with the agent still running,
+     the runner retires the tree with the termination its own Stop uses
+     (`SIGTERM`, then `SIGKILL` after that termination's grace).
+   - **Late input.** Input that reached the agent after the fence (the gate's
+     late writes) was delivered, so the agent may be mid-turn or have text in
+     its composer. The quit is typed anyway; if the agent has not exited in 30 s
+     the retirement ends the turn, which resumes from the transcript like any
+     other mid-turn stop (`resume_behavior`). The count is written to the log.
+   - **The exit is the hand-over.** The agent's exit while the stop is under way
+     sends the followers no `PtyExit`, the daemon no `ExitStatus` or terminal
+     status, and records no exit state: the followers keep the placeholder.
+   - **Runners that cannot be replaced** answer the daemon `aborted`, before
+     the fence, with a reason: `quit-unknown` (the declaration names no quit),
+     `resume-unsupported` (the runner's command is not an `ah <agent>
+--no-record` launch the resume argv can be derived from),
+     `embedded-viewer` (the recorder draws its viewer in its own process: it
+     is the viewer, and a viewer is not replaced), `private-session-socket` (the
+     recorder is nested in another and serves a socket of its own) and
+     `unit-hosted-runner` (the runner is a transient `ah-runner-*` user
+     service, which would stop the successor with it: starting the successor
+     as a unit of its own is not built yet).
+     _Amendment (LU-M6 slice 2b part 2 review fixes, proposed; awaiting approval):_
+   - **The composer is emptied first.** The quit is a line typed at the idle
+     prompt, so text already in the composer would become part of it
+     (`<draft>/exit` submitted as a prompt). After the fence, and before the
+     quit, the runner writes the declaration's `clear_input` keystrokes (the
+     quit's `clear_input`: the keys that empty the agent's input line) and
+     waits up to 3 s for the input line to read empty with the declaration's
+     `draft` method. A draft read at the checkpoint is already kept (step 6),
+     so nothing is lost; text typed later, or a draft that was not readable, is
+     cleared too. When the line does not read empty the transition aborts:
+     `session.upgrade.aborted { reason: "composer-not-cleared" }`, and the quit
+     is never typed.
+     _Amendment (second review, proposed; awaiting approval):_ the keys are
+     written only to a line the runner reads whole (empty, or one row of text).
+     A line the screen shows only in part (more than one row, a collapsed
+     paste) aborts with `draft-unreadable` **before any key is typed**, since
+     clearing it could destroy text that was never kept. The line must read
+     empty on two samples at least 200 ms apart before the quit is typed (a
+     redraw in progress is not an empty line). When the transition aborts after
+     keys were written, the text the runner cleared is typed back as one
+     bracketed paste before the state directory is deleted; when the line does
+     not then read as that text (it was altered, or cannot be read), the draft
+     is kept in the state directory (`{id}.{generation}.upgrade/draft/`) and the
+     log says where.
+   - **A failure after the fence and before the quit aborts the transition.**
+     When the hand-off cannot be written (`handoff-write-failed`), the resume
+     argv cannot be derived or the composer is not cleared, the runner deletes
+     the hand-off file and the upgrade state directory, releases the fence
+     (a later `PrepareUpgrade` runs), records `session.upgrade.aborted
+{ reason }` and answers the daemon `UpgradePrepared { aborted, reason }`
+     again. The followers' placeholder is lifted by the viewer-side handling
+     of `RunnerReplacing`, which is an open issue and not built here.
+   - **Every exit deletes what was not handed over.** A runner whose session
+     ends in any way other than the hand-over (the agent exits on its own while
+     the stop is under way, a Stop, a signal) deletes the hand-off file and the
+     upgrade state directory it wrote: the hand-off carries the launch
+     environment, secrets included.
+   - **A stop request cancels the hand-over.** A `Stop`, a termination signal
+     or the daemon's shutdown reaching the runner after the fence ends the
+     session normally: the agent's exit is then the session's exit, the
+     hand-off file is deleted and no new runner is started. Only the exit that
+     the runner's own quit, or its own retirement after the 30 s, causes is the
+     hand-over.
 4. **Start the new runner.** The old runner spawns the new runner from the
    current build with `ah agent record --adopt <handoff file>`, outside its
    own process group, in the parenting model of § Who starts the runner. The
@@ -1377,7 +1487,42 @@ from, to }`. From this frame on, viewers draw the placeholder
    Claude Code continues the session under its own id, and the launch's
    monitor bootstrap names that id. _Amendment (LU-M6 slice 2): the original
    text had the runner remove the identity flag from its own argv, which does
-   not hold for the inner-launch shape._
+   not hold for the inner-launch shape. Approved by the manager agent-upgrades
+   on 2026-11-10, under the operator's delegation._
+   _Amendment (LU-M6 slice 2b part 2, proposed by the LU-M6 session; awaiting
+   approval):_
+   - **Where the program comes from.** The new runner, and the program of the
+     resume command, are the `target_runner` of `PrepareUpgrade`: the **`ah`
+     launcher executable of the current build** (`<runtime root>/bin/ah`), an
+     executable file, not the build's runtime root. The daemon sends it only
+     for a build that has one; a request that names none uses the old runner's
+     own executable. A `target_runner` that is not an executable file aborts
+     the preparation before it fences, with reason `target-runner-unusable`.
+     The successor is started with the detached-spawn primitive the daemon
+     uses (`setsid`, no terminal, its log appended to the run directory), so it
+     is in a process group of its own.
+   - **What is removed from the argv.** The launch is parsed with the `ah
+<agent>` command's own definition: its positional prompt and
+     `--prompt-file <path>` are removed; every argument after `--` stays; the
+     resume option and the native session id are appended after the `--`
+     (`-- --resume <id>`), after any `--` arguments the launch already had,
+     except an earlier selection of a conversation among them: the launch of
+     a runner that a hand-over started carries a `--resume`, and it is replaced,
+     not repeated. _Amendment (review fixes, proposed; awaiting approval):_
+     every option that selects which conversation the agent continues is
+     removed, not only `--resume`: `--resume [id]` and `-r [id]` (the id is
+     optional, so a following word that starts with `-` is the agent's own
+     option and stays), `--continue` and `-c`, `--session-id <id>`,
+     `--fork-session` and `--from-pr [value]`. Of all of them only the resume this step adds remains.
+   - **The recorder.** The hand-off also carries `recorder`, the old runner's
+     recorder settings (passthrough or not, headless, the task manager socket,
+     the agent's software, model and monitoring flags, and whether it delivers
+     its events on the task manager's socket directly, which the successor's
+     spawn would otherwise lose with the session's other variables), so the
+     successor is the same kind of recorder with the same daemon link. It also
+     names where the successor writes its generation manifest. `ah agent record --adopt
+<file>` applies them before it builds its monitor, so a flag the file
+     carries needs no command line.
 5. **Hand over the files.** The old runner flushes and closes the `.ahr`,
    writes its manifest's final state, and releases the session socket by
    closing its listener without unlinking the path (the
@@ -1390,6 +1535,33 @@ from, to }`. From this frame on, viewers draw the placeholder
    nothing but its final manifest and the copied native session files, it
    waits for `RunnerReplaced` (then exits) or the resume deadline (then rolls
    back, § Failure and rollback).
+   _Amendment (LU-M6 slice 2b part 2, proposed by the LU-M6 session; awaiting
+   approval):_
+   - **The final manifest** says `state: "final"` and `last_emitted_frame_seq`
+     (the highest sequence the runner's uplink to the daemon assigned: the
+     `SessionEventSeq` counter of its daemon client; a runner that delivers
+     events on the task manager's socket directly, which has no counter, writes
+     the number of events it delivered). The new runner's daemon client
+     continues from it, so the daemon, which drops a sequence it has seen,
+     does not drop the new generation's events.
+   - **Liveness is a process, not a number.** Every manifest carries
+     `process_start_ticks` (`/proc/<pid>/stat` field 22, where the platform has
+     it) beside `pid`, and "the old one's PID is alive" means that process:
+     a pid that a different process now holds is a runner that is gone.
+   - **What stays.** The old runner leaves its final manifest, the agent file
+     and the hand-off file where they are on this exit. The new runner does not
+     delete the hand-off file after adopting it (a daemon completing a failed
+     hand-off reads it); the old runner deletes it when it sees `resumed`. The
+     previous generation's final manifest goes when the session's last runner
+     exits, with that runner's own.
+     _Amendment (review fixes, proposed; awaiting approval):_ on seeing
+     `resumed` the old runner also deletes the upgrade state directory
+     (`{id}.{generation}.upgrade/`: the capture, the copied native session files and the
+     draft), which only a rollback needs and the rollback of § Failure and
+     rollback reads until then; its own gen-N claim file goes with it, and the
+     manifest of the generation before it. The `.upgrade/` directory of an
+     abort is deleted at the abort. The hand-off file stays only where recovery
+     may still need it (a failure).
 6. **Resume.** Followers reconnect with backoff, with their reconnect window
    covering the stop and resume budgets (30 s + 120 s). When the resume is
    **confirmed** (the agent runs the resumed native session and is back at
@@ -1397,15 +1569,77 @@ from, to }`. From this frame on, viewers draw the placeholder
    interrupted turn by itself, has started that turn), the runner restores
    the draft, if any (§ Safe checkpoint), and only then writes
    `session.upgrade.completed { from, to }` and sends `RunnerReplaced`.
+   `RunnerReplaced` reaches the old runner **through the new runner's
+   generation manifest** (`runners/{session_id}.{generation}.json`): the new
+   runner moves its manifest's `state` from `running` to `resumed`, and the
+   old runner, which watches for that file while it waits (step 5), exits on
+   seeing it. No new socket or wire frame carries it, because the old runner
+   has released the session socket and holds nothing else the new one could
+   reach. _Amendment (LU-M6 slice 3, approved by the manager agent-upgrades on
+   2026-11-10, under the operator's delegation):
+   the spec named the message but not its channel._
    The resume summary is delivered as § The resume summary says.
    Viewers drop the placeholder, take the screen snapshot and flush the
    keystrokes they buffered.
+   _Amendment (LU-M6 slice 2b part 2, proposed by the LU-M6 session; awaiting
+   approval):_
+   - **Confirmed** is read from the activity record, with the checkpoint's
+     predicate: the idle prompt is on the screen, no tool call or sub-agent
+     runs, no menu, dialog or question is open, and that has held for the quiet
+     period. A `turn` that is unobservable does not count against it: a
+     resumed agent has had no turn end yet. Where the agent's `resume_behavior`
+     says it starts a turn after a stop, confirmed is that turn running.
+   - **The draft** is read from the screen at the checkpoint with the
+     declaration's `draft` method and kept in the upgrade state directory
+     (`{id}.{generation}.upgrade/draft/`, 0600). After the confirmation the new runner types
+     it back as one bracketed paste, without submitting it, and deletes the
+     file. A draft that was not readable whole is not restored; the log says so.
+   - **At the resume deadline** (120 s without `resumed`) the old runner,
+     until the rollback of § Failure and rollback is built, records
+     `session.upgrade.failed { reason: "resume-not-confirmed" }`, deletes
+     nothing, and exits with status 75 (`EX_TEMPFAIL`).
+   - **Failure reasons.** `session.upgrade.failed { reason }` carries a code,
+     from both recorders (the headless runner and the native one):
+     `resume-not-confirmed` (the deadline), `successor-spawn-failed` (the new
+     runner could not be started) and `successor-exited` (it ended before it
+     said `resumed`). At the deadline the old runner first stops the new runner
+     it started (`SIGTERM`, then `SIGKILL`), so no two runners hold the session;
+     rolling back is § Failure and rollback's.
+   - **Reading `resumed`.** The old runner accepts the new runner's manifest
+     only when its `session_id`, `runner_generation` and `pid` are the ones it
+     expects and the file is owned by the user running the old runner; the
+     runner directory is created owner-only (0700). The pid may be a
+     descendant of the one started, which a launcher that does not `exec` the
+     runner needs; where the platform offers no process parentage to read
+     (anything but Linux for now) only a launcher that `exec`s the runner is
+     accepted. The Windows hand-over is LU-W3.
+   - **A successor that ended leaves nothing behind.** When the new runner ends
+     before `resumed`, the old runner also stops what is left of its process
+     group (the agent it started), as at the deadline: the group is checked
+     as a whole, so a member that ignores `SIGTERM` is killed even when the
+     group leader has already gone.
+   - **The daemon connection stays** in the old native runner, as in the
+     headless one, until the new runner says `resumed`, so the daemon's
+     disconnected-recorder grace does not end the session while the new runner
+     starts.
 
 The session keeps its id, row, recording (one `.ahr` continues across
 runner generations, with the upgrade events between them), hub identity and
 priority. Event sequence numbers continue across generations: the new runner
 starts at the old runner's last emitted frame sequence plus one, read from
 the final manifest.
+
+**Known behaviour: concurrent resumes of one conversation.** Because the
+resume goes through the inner launch with the agent's own resume option
+(step 4), the launch pins nothing and forks nothing, and the agent continues
+the native session **under its own id**. An operator who runs `ah claude --
+--resume <id>` by hand against the same conversation while a session is
+proxied therefore continues it under that id too, and the two resumes share
+one transcript. Agent Harbor neither prevents nor reconciles this: it cannot
+tell the operator's resume from its own, and forking the conversation would
+break the identity the proxy correlates the session by. A rollback restores
+the native session files copied at step 1, so it discards whatever the other
+resume appended after that copy.
 
 ### Failure and rollback
 

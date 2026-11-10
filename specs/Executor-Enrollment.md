@@ -705,18 +705,26 @@ friction:
   row is revoked or expired, the gateway closes the connection and delivers
   nothing more on it (`access_point::recheck_live_identity`,
   `command_dispatch_worker`). Revocation no longer waits for a reconnect.
-- **A service daemon renews its SVID.** SVIDs live for an hour
-  (`enrollment::DEFAULT_SVID_TTL_SECS`). An enrollment daemon renews the SVID
-  it redeemed itself (one under its identity directory) once two thirds of
-  its lifetime have passed, over the existing rotation path:
+- **An SVID does not expire unless its lifetime is configured**
+  ([Identity-Lifetimes.md](Identity-Lifetimes.md), operator decision
+  2026-11-10). By default the server issues an SVID whose `not_after` is
+  `99991231235959Z` (RFC 5280's "no well-defined expiration date"), and
+  revocation is what ends it. An operator may set a lifetime with
+  `platform.executor_svid_lifetime_secs` (`AH_EXECUTOR_SVID_LIFETIME_SECS`).
+- **A service daemon renews an SVID that expires.** An enrollment daemon
+  renews the SVID it redeemed itself (one under its identity directory) once
+  two thirds of its lifetime have passed, over the existing rotation path:
   `POST /api/v1/executors/enroll` with `method = "svid_renewal"`, proving
-  possession of the current key (§3.7, "Renewal"). It then tells the gateway
-  over the live connection (`ControlMessage::SvidRenewed`), which checks that
-  the new serial is the same identity, rebinds its lease to it and keeps the
-  connection. The next reconnect presents the new certificate. A daemon whose
-  renewal keeps failing reaches the old certificate's expiry and is treated
-  as before: its connection is closed, and an `auto` row re-runs the §2.4.2
-  mint.
+  possession of the current key (§3.7, "Renewal"). Renewal does not depend on
+  the QUIC connection: the daemon renews on schedule while connected, and
+  again before every reconnect attempt once renewal is due, so a hub that
+  drops the connection cannot let the SVID lapse. After a renewal on a live
+  connection it tells the gateway (`ControlMessage::SvidRenewed`), which
+  checks that the new serial is the same identity, rebinds its lease to it
+  and keeps the connection. The next reconnect presents the new certificate.
+  An SVID that expired anyway, but was not revoked, is renewed before the
+  next reconnect; it does not become terminal. An SVID with no expiry is
+  never renewed.
 
 **Session-scoped identities.** A per-session VM holds its own SVID inside the
 session domain, so that identity is what the session can steal. It is
@@ -744,8 +752,9 @@ launch whose lease intent fails boots nothing. Such an identity:
 - lives no longer than its session's hard deadline (D5 below, Batch K2b): the
   token carries the deadline (`session_deadline`, the launch plus the maximum
   session lifetime), the issuance records it
-  (`issued_svids.session_deadline`), the SVID's `not_after` is the earlier of
-  the one-hour lifetime and the deadline, a renewal is capped the same way,
+  (`issued_svids.session_deadline`), the SVID's `not_after` is the deadline,
+  or the configured SVID lifetime when that is earlier, a renewal is capped
+  the same way,
   and nothing is issued or renewed once it has passed
   (`401 session_deadline_passed` at redemption);
 - cannot share an executor id with a pool executor of its organization: an
@@ -870,8 +879,10 @@ platform-provisioned host, and only the platform makes an executor one:
    - **D5. A session instance ends.** A `session_instance` lease gets a hard
      deadline: its start plus the maximum session lifetime, **24 hours** by
      default and overridable by the operator. A session-scoped SVID's
-     `not_after` is the earlier of the default one-hour lifetime and that
-     deadline, and no renewal extends past it.
+     `not_after` is that deadline, or the configured SVID lifetime when that
+     is earlier (an SVID has no lifetime of its own by default since
+     2026-11-10; [Identity-Lifetimes.md](Identity-Lifetimes.md)), and no
+     renewal extends past it.
    - **D6. A Windows managed host takes hosted work only when it is bound to a
      single principal.** Until the Windows guest runtime exists (K4), hosted
      work for a Windows managed host that serves more than one principal is
@@ -1240,8 +1251,14 @@ Two enrollment methods are supported:
    renewal revokes the renewed serial too, so no renewal outlives a
    revocation. The old serial stays valid until it expires, so a connection
    that presented it keeps working; the executor rebinds it to the new serial
-   (§3.1.1). A revoked, expired, unknown or foreign serial, a bad signature,
-   a stale time and a replayed proof are refused with `401 renewal_refused`.
+   (§3.1.1). An **expired** serial is renewed when it is unrevoked and is the
+   identity's newest issuance, so an executor that stayed disconnected past
+   its SVID's lifetime renews on reconnect instead of re-enrolling
+   ([Identity-Lifetimes.md](Identity-Lifetimes.md) §2). An expired serial
+   that a later issuance superseded renews nothing, so an old key cannot mint
+   a new identity. A revoked, unknown or foreign serial, an expired
+   superseded one, a certificate not yet valid, a bad signature, a stale time
+   and a replayed proof are refused with `401 renewal_refused`.
    A key held by a TPM or KMS (K3) changes only who signs; the proof stays
    the same.
 
@@ -2036,7 +2053,8 @@ Executor-side reconnect (the `ah-enrollment-daemon.service` unit):
   reconnect loop: 1 s, 2 s, 5 s, 10 s, 30 s, 60 s (capped).
 - Each reconnect attempt uses the **current** SVID — the SPIRE
   agent / file-IDP watcher rotates SVIDs in the background, and the
-  daemon renews the SVID it redeemed itself (§3.1.1, §3.7 "Renewal");
+  daemon renews the SVID it redeemed itself (§3.1.1, §3.7 "Renewal"),
+  first renewing it when it is due or has expired;
   the daemon picks up new materials on the next reconnect without
   re-running enrollment, and keeps the live connection across a
   renewal.

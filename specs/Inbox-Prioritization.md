@@ -351,8 +351,15 @@ How the REST server does it (`crates/ah-rest-server/src/cache_warmth.rs`):
   or plan state: the server takes those from its account-limits ledger. A
   direct session whose registration names no mode has an unknown mode, and so
   an `unknown` estimate. The server does not infer one from the agent, host or
-  model. ☐ Not yet settled: which ledger account the plan of a direct session is
-  read from, because the registration names a mode but no account. The account's mode is its
+  model. No account is fixed for a direct session (operator decision,
+  2026-11-10): any account may serve it, and the repository and other resource
+  access rules govern which accounts take part. Its plan and plan state are
+  those of the account that served its latest request, as the proxy's usage
+  feed records it (the serving credentials account of the latest captured
+  `LlmRequest`), and they follow that account when a later request is served
+  by another. Until a request is recorded, the estimate uses the registered
+  mode alone, with no plan state. The serving account supplies the plan, not
+  the mode: the registration's `authMode` stays the session's mode. The account's mode is its
   limit provider: in the server's own credential registry, else in the account
   limits its database holds. On a hub the second covers the accounts a
   remote proxy host pushed ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md),

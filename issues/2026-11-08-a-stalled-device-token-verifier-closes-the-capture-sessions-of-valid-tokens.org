@@ -173,9 +173,14 @@
     =unanswered_since=), and the metrics gain
     =token_verifier_last_good_tokens= and
     =token_verifier_stale_acceptances_total=.
-  - Open question: last good answers live in memory only, so a proxy
-    restarted during a server outage refuses every token until the server
-    answers. Whether they should survive a restart is not decided yet.
+  - Restarts (operator decision, 2026-11-10): the last good answers are
+    kept in =device-token-answers.json= (mode =0600=) in the proxy's
+    =--state-dir= as token digests, device ids and expiries, never tokens,
+    and loaded at start, so a proxy restarted during a server outage still
+    serves known-good tokens. Additions are written debounced (5 s),
+    removals at once; expired entries are dropped at load; an unusable file
+    is logged and treated as empty. A revoked token therefore also survives
+    a restart during an outage.
 
   The issue stays *open* until a fix is implemented, tested and deployed to
   the fleet proxy.

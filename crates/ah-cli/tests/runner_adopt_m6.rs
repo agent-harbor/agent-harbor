@@ -108,6 +108,8 @@ impl Left {
             pty_rows: 30,
             command: "sh".into(),
             args: vec!["-c".into(), script.into()],
+            recorder: Default::default(),
+            runner_manifest: None,
         }
     }
 

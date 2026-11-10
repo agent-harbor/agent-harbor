@@ -1460,16 +1460,7 @@ impl SwitchableSession {
     /// stream that recreates the same visible grid when replayed into the
     /// follower pane's fresh parser (the sandbox's live TTY content).
     fn native_terminal_snapshot_bytes(&self) -> Vec<u8> {
-        let ts = self.native.recording_terminal_state.borrow();
-        let total = ts.total_output_lines_in_memory();
-        let mut out: Vec<u8> = Vec::new();
-        for i in 0..total {
-            if i > 0 {
-                out.extend_from_slice(b"\r\n");
-            }
-            out.extend_from_slice(&ts.line_content_formatted(ah_recorder::InMemoryLineIndex(i)));
-        }
-        out
+        self.native.recording_terminal_state.borrow().snapshot_formatted()
     }
 
     /// Render the active UI, repopulating its hit-test registry (which now

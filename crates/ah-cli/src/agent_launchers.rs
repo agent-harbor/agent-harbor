@@ -231,7 +231,11 @@ fn build_no_record_command_from_args_at(
 /// An option declared with a variable number of values (`num_args = 1..`) is
 /// treated as consuming only its minimum, which matches the comma-delimited
 /// spelling such options are documented with (`--experimental-features a,b`).
-fn subcommand_path_end(command: &clap::Command, args: &[String], depth: usize) -> Option<usize> {
+pub(crate) fn subcommand_path_end(
+    command: &clap::Command,
+    args: &[String],
+    depth: usize,
+) -> Option<usize> {
     if depth == 0 {
         return None;
     }
@@ -289,7 +293,7 @@ fn subcommand_path_end(command: &clap::Command, args: &[String], depth: usize) -
 
 /// How many following argv tokens a long or short option written without an
 /// inline `=value` consumes.
-fn separate_values_taken(argument: &clap::Arg) -> usize {
+pub(crate) fn separate_values_taken(argument: &clap::Arg) -> usize {
     if !argument.get_action().takes_values() {
         return 0;
     }
@@ -3489,6 +3493,8 @@ impl AgentLaunch {
         let agent_version = version_probe.await.ok().flatten();
         let mut record_args = ah_tui::record::RecordArgs {
             adoption: Default::default(),
+            resume_launch: Some(crate::resume_launch::resume_args),
+            direct_events: false,
             // OpenTelemetry export from layered configuration lands in M4.
             otel: None,
             before_teardown: crate::session_report::launch_reports_dir().map(|context| {

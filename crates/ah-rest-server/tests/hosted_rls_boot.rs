@@ -377,6 +377,7 @@ fn hosted_config(
             sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
             executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
             max_session_lifetime_secs: None,
+            executor_svid_lifetime_secs: None,
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()

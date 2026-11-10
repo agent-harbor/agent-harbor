@@ -11,6 +11,7 @@
 export * from '@agent-harbor/webui-shared/api';
 
 import { createApiClient } from '@agent-harbor/webui-shared/api';
+import { TelemetryHealthClient } from '@agent-harbor/webui-shared/services/telemetry-health-client';
 import { resolveServerApiTarget } from './api-target';
 import { createAuthAwareFetch } from './auth-redirect';
 
@@ -30,3 +31,11 @@ const API_BASE = isBrowser ? '/api/v1' : `${resolveServerApiTarget()}/api/v1`;
 export const apiClient = isBrowser
   ? createApiClient({ baseUrl: API_BASE, fetch: createAuthAwareFetch() })
   : createApiClient(API_BASE);
+
+/**
+ * The OpenTelemetry export-health client (Settings → Telemetry). It shares the
+ * WebUI client's base URL and, in the browser, its 401-to-sign-in transport.
+ */
+export const telemetryHealthClient = new TelemetryHealthClient(
+  isBrowser ? { baseUrl: API_BASE, fetch: createAuthAwareFetch() } : { baseUrl: API_BASE },
+);

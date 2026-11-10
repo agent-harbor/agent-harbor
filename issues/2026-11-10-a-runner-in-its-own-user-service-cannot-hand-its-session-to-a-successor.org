@@ -1,0 +1,35 @@
+#+TITLE: A runner that is a transient user service cannot hand its session to a successor
+* Issue
+  :PROPERTIES:
+  :status: filed (LU-M6 slice 2b part 2; known limitation, refused rather than left to fail)
+  :recorded: 2026-11-10
+  :observed_in: agent-harbor lu-m6, crates/ah-tui/src/runner_handover.rs
+  :area: crates/ah-tui/src/runner_handover.rs, crates/ah-cli/src/detach.rs (launch_detached_run_in_user_unit)
+  :related: specs/Live-Upgrades.md § Who starts the runner, § Stop and resume step 4
+  :END:
+
+* Observed
+
+  The old runner starts its successor with the detached-spawn primitive of
+  =ah_server::spawn= (=setsid=, own process group). When the old runner is
+  itself the main process of a transient =ah-runner-*= user service
+  (a viewed run, =AH_FOREGROUND_VIEWER=1=), its unit has
+  =KillMode=control-group=: the successor is in the same cgroup and is stopped
+  when the old runner exits. So such a runner refuses the preparation before it
+  fences (=aborted= with reason =unit-hosted-runner=,
+  =runner_handover::unit_hosted_from_cgroup=).
+
+* Expected
+
+  The successor is started as a unit of its own,
+  =systemd-run --user --unit=ah-runner-<session>-<generation> --collect=, with
+  its environment in an owner-only file, the parenting model of
+  specs/Live-Upgrades.md § Who starts the runner (item 1).
+
+* Not yet known
+
+  The code that does this (=launch_detached_run_in_user_unit=,
+  =write_runner_env_file=) lives in =ah-cli=, above the crate that hosts the
+  recorder. It needs to move down (or be handed to the recorder as a function,
+  as =RecordArgs::resume_launch= is) and to be taught the generation in the
+  unit name. The unit name there today carries no generation.

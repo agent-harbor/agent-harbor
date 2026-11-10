@@ -1152,6 +1152,12 @@ the user to act. (The exception is a continuation the loop driver would have mad
 automatically without any user action — that is not Manager-driven and is the
 `dispatcher_restart` source instead.)
 
+A session **held on its question** — waiting on the blocking RPC that asked it —
+takes whatever it is sent as the question's reply, so it can receive case 3 only.
+A `continue`, an async-feedback steer or a product decision chosen for it is not
+delivered, and the question stays open for the operator
+([Agent-Question-Automation.md → Delivering to a held question](Agent-Question-Automation.md#delivering-to-a-held-question)).
+
 ### Autonomy bias
 
 How freely the Manager acts is governed by a configurable **autonomy bias**, anchored to the
@@ -1328,24 +1334,220 @@ was given, and so it does not schedule evaluations.
   answering timeline says.
 - **At the fire time** the scheduler runs the decision under the item's
   `--auto-answer` boundary and delivers it through `Session::deliver`
-  (§ How a decision is delivered). A deadline evaluation obeys the rule of
-  `deadline_step`: a category that is not permitted may only `continue`, and a
-  session held on its question receives nothing.
+  (§ How a decision is delivered). Every evaluation, on the elapsed schedule
+  or at a deadline, obeys the rule of `deadline_step`: a category that is not
+  permitted may only `continue`, and a session held on its question receives
+  nothing but a permitted answer
+  ([Delivering to a held question](Agent-Question-Automation.md#delivering-to-a-held-question)).
 
-The operator's decision leaves three questions open. These are proposed and not
-approved:
+- **An evaluation that defers** (operator decision, 2026-11-10). An evaluation
+  that delivers nothing re-plans the item at the next scheduled point on its
+  elapsed schedule: the next point at which the autonomy curve or the warmth
+  estimate changes. The curve changes where its defer window ends and where its
+  ramp ends; past its plateau it never changes again, so only a new warmth
+  estimate plans the item again. A deadline the item was already evaluated at
+  is not evaluated a second time. Without this rule nothing would evaluate the
+  item again.
+  - A change of the curve before the point where it reaches the acting bias
+    plans nothing: the bias there is below the one the Manager acts at, so
+    after a deadline evaluation that deferred, the item is planned at the
+    acting-bias point, not at the end of the defer window.
+  - Points on the elapsed schedule are compared by their position on it (the
+    time since entry, without the time held), so a hold that follows an
+    evaluation does not bring back a point already evaluated.
+  - A re-plan that is not a new estimate (a release from a hold, an
+    evaluation that deferred) plans on the deadline as it was judged when the
+    estimate last changed, not as the estimate reads now.
 
-- ☐ _An evaluation that defers._ Under `cache-deadline`, a deadline evaluation
-  that defers re-plans the item on the elapsed schedule. Without that, nothing
-  would evaluate the item again.
-- ☐ _When warmth is judged._ Warmth is judged when the evaluation is planned or
-  re-planned, not when it fires. For lifetimes of ten minutes or less, the fire
-  time falls inside the estimate's reach margin, where the state reads
-  `expiring`. A check made at fire time would therefore drop the deadline it
-  was scheduled on.
-- ☐ _The bias the elapsed schedule waits for._ When an autonomy curve governs an
-  item, no spec yet names the bias at which the Manager acts, so the scheduler
-  cannot turn the curve into a fire time.
+- **When warmth is judged** (operator decision, 2026-11-10). Warmth is judged
+  when the evaluation is planned or re-planned, not when it fires. An evaluation
+  fires at its planned time even if the estimate now reads `expiring`. For
+  lifetimes of ten minutes or less the fire time falls inside the estimate's
+  reach margin, where the state reads `expiring`, so a check made at fire time
+  would drop the deadline the evaluation was scheduled on.
+- **The bias the elapsed schedule waits for** (operator decision, 2026-11-10).
+  The scheduler waits for a named threshold, the **acting bias**: the autonomy
+  bias at which the Manager acts. When an autonomy curve governs an item, its
+  elapsed evaluation fires at the first moment the curve reaches the acting
+  bias (`AutonomyCurve::time_to_reach`), measured from the item's entry into
+  the inbox. A curve that never reaches it plans no elapsed evaluation; the
+  item is then evaluated only at a cache deadline, under `cache-deadline` or
+  `earliest`. `time-to-answer` is not built
+  ([answering timeline](Agent-Question-Automation.md#the-answering-timeline),
+  still proposed), so until it is every item is governed by the autonomy curve:
+  the default curve of [Autonomy bias](#autonomy-bias) (`initial` 0.1 for the
+  first hour, then a two-hour ramp to a `plateau` of 0.9), as no configuration
+  sets another yet.
+  - Superseded for the first evaluation by the next decision: the elapsed
+    schedule now first fires at the acting point, before the cache expires,
+    and the acting bias sets where an item that deferred is planned again.
+- **When the Manager acts: before the cache expires** (operator decision,
+  2026-11-10; it replaces the proposed `manager.acting-bias = 0.5`, which put
+  the first evaluation at 2 hours, an hour after a Claude Code subscription's
+  cache has gone cold). The Manager acts in time to use the warm cache. The
+  first evaluation on an item's elapsed schedule fires at the **acting point**:
+  the session's cache lifetime minus the fire margin, measured from the item's
+  entry into the inbox,
+
+  ```text
+  acting point = entry + L − fire_margin(L, decision p90)
+  fire_margin(L, p90) = max(60 s, L / 10) + p90   (Deadline-anchored timing)
+  ```
+
+  where `L` is the session's cache lifetime as the server's warmth estimate
+  reads it (`ttl`), and the default below when the server has no estimate for
+  the session. The bias the Manager is shown there is the autonomy curve's at
+  that time, so on the default curve it acts at low autonomy: it keeps the
+  session moving without deciding what depends on the operator
+  (§ Autonomy bias), within the item's `--auto-answer` boundary.
+
+  Derivation for the typical case. A Claude Code subscription's cache lives
+  1 hour, so `L` = 60 min, and its fire margin is max(60 s, 6 min) = 6 min plus
+  the Manager's decision p90. With no decision history (p90 = 0) the Manager
+  acts at **54 min**; with a decision p90 of about 4 minutes, at about
+  **50 min**. Both are inside the warm hour.
+  - ☐ Proposed for the operator to confirm: `manager.acting-lifetime`
+    (default **`1h`**), the `L` used when the server has no estimate for the
+    session; and the rule itself for short caches, where it acts early: a
+    5-minute API cache gives an acting point about 4 minutes after entry.
+  - After an evaluation that defers, the item is planned again where the
+    curve reaches the **deciding bias**, `manager.acting-bias` (☐ proposed,
+    default **`0.5`**, 2 hours on the default curve), and then at the curve's
+    later changes (3 hours, where the ramp ends). A change of the curve before
+    the deciding bias (the end of the defer window at 1 hour) plans nothing:
+    the bias there is the one the Manager just deferred at.
+
+- **Which Manager evaluates which item** (operator decision, 2026-11-10: the
+  scheduler skips no session; sessions a loop driver manages are covered too).
+  Under [`ah implement`](Long-Horizon-Task-Execution.md#axis-a--the-rigiddynamic-spectrum-the-outer-loop)
+  campaigns, both the inner implementation sessions and, under `agentic`, the
+  outer agentic Manager session can ask the operator a question or end a turn
+  that needs input. The roles of [Manager Roles](#manager-roles) decide who
+  evaluates such an item first; the global Manager — the fleet manager, the
+  session the scheduler evaluates with — may always step in to unstick it:
+
+  | The waiting session                                          | Evaluated first by                                                                                                                                | The scheduler steps in                                                 |
+  | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+  | A session of a `smart` campaign                              | the global Manager: `smart` forks the canonical Manager at each decision point, so the loop's decision and the scheduler's are the same Manager's | at the item's fire time, if the loop's decision point has not taken it |
+  | An inner session of an `agentic` or `program` campaign       | its campaign manager, the outer session that started it                                                                                           | at the item's fire time                                                |
+  | The outer Manager session of an `agentic` campaign           | the global Manager                                                                                                                                | at the item's fire time                                                |
+  | A `rigid` campaign's session, a direct or standalone session | the global Manager                                                                                                                                | at the item's fire time                                                |
+
+  The fire time is the item's own (its timing mode, its elapsed schedule), so
+  a campaign manager that acts on its sessions sooner has acted before the
+  global Manager ever looks; one that does not is stepped over at the fire
+  time, which is the "unstick" the decision asks for.
+
+  **No double decisions.** Each wait is decided once:
+  - **A claim per evaluation.** A Manager about to decide an item claims it
+    on the server ([`POST /api/v1/inbox/items/{itemId}/claim`](REST-Service/API.md#claim-an-inbox-item), naming the
+    claiming session) and releases the claim when its decision is delivered or
+    it defers. While an item is claimed no other Manager evaluates it: the
+    scheduler claims before it evaluates and passes over a claimed item. A
+    claim lapses on its own after ☐ **10 minutes** (proposed), so a Manager
+    that died while deciding does not hold the item for good. The loop
+    driver's decision point (`smart`) and an agentic campaign manager claim
+    through the same endpoint.
+  - **Delivery to the same wait.** A decision is delivered only while the
+    session still waits on the item it was made for (the same item id, the
+    same kind, and a status that does not end the wait). The first delivery
+    releases the wait, so any later decision about it finds the item gone and
+    delivers nothing.
+  - **A claim is not a hold.** The operator's own answer is never refused
+    for a claim: the operator outranks every Manager, and their answer ends
+    the item and with it the claim.
+
+- **The Manager is a regular session** (operator decision, 2026-11-10). The
+  scheduler does not decide with an in-process LLM client. Its Manager is an
+  ordinary agent session, launched through one of the supported third-party
+  agents like any other session (visible, attachable, recorded; § Visible,
+  attachable sessions). At an evaluation the scheduler starts that session, or
+  continues it when it is already running, with the evaluation's prompt
+  (the item's question, the agent's recent messages, the autonomy bias and
+  any cache deadline: "What the Manager is shown" below) and reads the
+  decision from the session's reply. The decision is still clamped by
+  `DecisionFramework`'s consent boundary and carried out by the server
+  (§ How a decision is delivered); the Manager session does not deliver it
+  itself.
+  The user chooses the agent software and model in configuration
+  ([Configuration.md → `[manager]` Section](Configuration.md#manager-section)):
+  - `manager.agent` (`--manager-agent`, `AH_MANAGER_AGENT`): the agent the
+    Manager session runs, spelled as `--agent` spells it (`claude`, `codex`,
+    …). Default: **the user's configured default agent**, the first entry of
+    `default-agents` whose agent CLI is installed on the host, as
+    `ah session new` resolves it.
+  - `manager.model` (`--manager-model`, `AH_MANAGER_MODEL`): the model.
+    Default: the model of that same `default-agents` entry, and when the entry
+    names none, the agent's own default.
+    Both take part in the standard precedence chain and are read by the server
+    and the daemon from the host's layers. With neither key set and no
+    installed `default-agents` entry, there is no Manager and nothing is
+    scheduled; the server logs why. The proposed `[fleet_manager] agent` and
+    `model` keys are these two keys: the fleet manager is the Manager session
+    the scheduler uses when one runs.
+- **What holds an item: viewer heartbeats** (operator decision, 2026-11-10).
+  Every surface that shows an item to the operator sends the server a short-lived
+  "viewing" heartbeat for the item's session while it shows it: the WebUI task
+  page, the TUI (the dashboard's focused card and its task view), the inbox
+  detail, and `ah session attach`. The server holds the session's waiting item
+  while any heartbeat for it is live, and the hold lapses about 60 seconds after
+  the last one, so a closed tab, a killed terminal or a lost connection releases
+  the item without a goodbye.
+  - The heartbeat is `PUT /api/v1/sessions/{id}/viewing` with no body
+    ([API.md → Viewing heartbeat](REST-Service/API.md#viewing-heartbeat)); it answers
+    `204 No Content`, `404` for a session the caller cannot see. It names the
+    session, not the item: a surface shows a session, and the hold applies to
+    whichever item the session is waiting on.
+  - ☐ Proposed for the operator to confirm: the hold lasts **60 s** after the
+    last heartbeat, and a surface sends one every **20 s** while the item is
+    visible (a hidden browser tab, a TUI view that is not on screen and a
+    detached terminal send none), so two lost heartbeats in a row do not
+    release it.
+  - A heartbeat is not an answer: it moves no timeline and records nothing on
+    the session. The elapsed schedule does not advance while the item is held
+    (§ The hold), and a cache deadline does not move.
+
+**How it is built** (`crates/ah-rest-server/src/evaluation_scheduler.rs`).
+These points the decisions above leave to the implementation:
+
+- **What it decides with.** The scheduler runs only when the server has a
+  Manager: a Manager session it can start or continue (the configuration of
+  "The Manager is a regular session" above). Without one nothing can decide,
+  so nothing is scheduled. A test may install an in-process stand-in for the
+  session (`ManagerEvaluationSlot`).
+- **Which boundary.** A task's Manager settings (`CreateTaskRequest.manager`:
+  its `--auto-answer` set and `--auto-answer-timing`) are stored with its
+  session, so they apply after a restart too. A session with no stored set
+  is evaluated under the narrowest boundary, which allows only `continue`.
+  That covers a direct session and a task that named no set. The
+  engine-derived default of `all` is not applied: the server does not know the
+  engine a session ran under. A session with no stored timing mode is
+  evaluated as `elapsed`.
+- **What it does not evaluate.** A login request is never evaluated: the
+  Manager cannot log in for the operator. An item that turns out to be one
+  (a wait refines in place, keeping its id) loses its timer.
+- **Delivering to the same wait.** Just before it delivers, the scheduler
+  checks again that the operator has not opened the item, and that the
+  session still waits on the same item, of the same kind, with a status that
+  does not end the wait (as the inbox's own listing reads it). When the inbox
+  cannot be read, nothing fires until a read succeeds. An item that leaves
+  the inbox and comes back under the same id while it is evaluated is not
+  evaluated twice at once, and only a decision the Manager made counts toward
+  the decision-time percentile of the fire margin.
+- **An evaluation that does not decide.** When the Manager or the store fails,
+  the operator opens the item while it is decided, or the wait changes under
+  it, the evaluation reached no decision on this wait and its point on the
+  schedule is not used up: it is retried a minute later (or when the item is
+  released), unlike an evaluation that defers. An ended turn is shown to the
+  Manager with no outstanding request: only a question is one.
+- **The hold.** The scheduler holds an item for as long as anything holds it
+  open (`EvaluationHolds`): a viewing heartbeat for its session that has not
+  lapsed ("What holds an item" above), or a hold taken in-process.
+- **What the Manager is shown.** The item's question and the session's last
+  five agent messages; the autonomy bias at the time on the elapsed schedule,
+  which a hold does not advance; and for a deadline evaluation, the deadline it
+  was planned on. The server does not know where a session's specs are, so it
+  injects no spec root.
 
 ### How a decision is delivered
 
@@ -1430,8 +1632,8 @@ manager-journal-dir = ".ah/manager-journal" # optional override
 context-token-budget = 200000           # zero-compaction rolling restart budget of the canonical session
 manager-journal-window-tokens = 40000   # max tokens of recent Manager Journal entries loaded on rolling restart
 conversation-stickiness-secs = 1800     # idle window before resuming a chat forks latest canonical Manager state
-agent = "claude"                        # pinned agent and model of the session
-model = "opus"
+# agent and model: the Manager session's are manager.agent and manager.model
+# (Configuration.md → [manager] Section; operator decision, 2026-11-10)
 
 # ☐ Proposed: campaign managers' long-lived sessions
 [manager_agent.campaign]

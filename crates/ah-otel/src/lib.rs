@@ -19,11 +19,14 @@
 //! - [`metrics`]: OTLP metric instruments (counters, gauges, histograms)
 //!   aggregated cumulatively and exported by the same pipeline;
 //! - [`semconv`]: semantic-convention helpers shared by the exporting
-//!   components (`gen_ai.system` from a provider host);
+//!   components (`gen_ai.system` from a provider host, the token and cost
+//!   instruments);
 //! - [`vendor`]: the turnkey presets (Langfuse, Datadog, Grafana,
 //!   Honeycomb): endpoints, credential headers and attribute mappings;
 //! - [`status`]: per-process exporter status files, read by
-//!   `ah telemetry status`;
+//!   `ah telemetry status` and `GET /api/v1/telemetry/otel/status`;
+//! - [`self_test`]: the canary export self-test of `ah telemetry
+//!   test-export` and `POST /api/v1/telemetry/otel/test-export`;
 //! - [`launch`]: the environment a launcher hands the processes it starts
 //!   (`AH_TELEMETRY_OTEL`, `AH_TELEMETRY_SESSION`) and per-process exporter
 //!   installation;
@@ -37,6 +40,7 @@ pub mod emitter;
 pub mod launch;
 pub mod metrics;
 pub mod pipeline;
+pub mod self_test;
 pub mod semconv;
 pub mod shield;
 pub mod span;

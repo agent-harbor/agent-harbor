@@ -63,16 +63,7 @@ pub(crate) fn spawn_activity_scheduler(
 /// co-owned native SessionViewer across the `spawn_blocking` boundary (the
 /// `Rc<RefCell<TerminalState>>` itself is not `Send`).
 fn dump_terminal_state_bytes(state: &Rc<RefCell<TerminalState>>) -> Vec<u8> {
-    let ts = state.borrow();
-    let total = ts.total_output_lines_in_memory();
-    let mut out: Vec<u8> = Vec::new();
-    for i in 0..total {
-        if i > 0 {
-            out.extend_from_slice(b"\r\n");
-        }
-        out.extend_from_slice(&ts.line_content_formatted(ah_recorder::InMemoryLineIndex(i)));
-    }
-    out
+    state.borrow().snapshot_formatted()
 }
 
 /// The view `deps.ui_mode` starts on.

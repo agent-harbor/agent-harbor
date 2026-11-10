@@ -3086,9 +3086,29 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // installed one, or with an agent upgrade pending, shown over REST
         // (`specs/Live-Upgrades.md` § Display).
         if let Some(state) = direct_upstream_state.as_ref() {
+            // One recheck of the sessions' agents serves both the marks and
+            // the eager trigger below.
+            let recheck = Arc::new(std::sync::Mutex::new(
+                crate::upgrade_cmd::AgentRecheck::default(),
+            ));
             state.upgrade_marks.install(crate::upgrade_cmd::upgrade_marks_source(
                 pid_file_path.clone(),
+                Arc::clone(&recheck),
             ));
+            // The `eager` agent policy (`specs/Live-Upgrades.md` § Policy): the
+            // runner of a session with an upgrade pending is asked to prepare
+            // it. The task lives as long as the daemon.
+            if let Some(controller) = state.task_controller.clone() {
+                tokio::spawn(crate::upgrade_eager::run_eager_upgrades(
+                    crate::upgrade_eager::EagerUpgrades::new(recheck),
+                    Arc::new(crate::upgrade_eager::DaemonEagerHost {
+                        store: Arc::clone(&state.session_store),
+                        controller,
+                        pid_file: pid_file_path.clone(),
+                    }),
+                    crate::upgrade_cmd::UpgradePolicies::load,
+                ));
+            }
         }
         shutdown_aggregator = Some(AggregatorShutdownOnDrop(aggregator.clone()));
         if startup_reconciliation.is_some() {

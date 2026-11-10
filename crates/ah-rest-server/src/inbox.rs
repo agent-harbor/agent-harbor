@@ -157,6 +157,10 @@ pub struct Waiting {
     pub since: DateTime<Utc>,
     /// The question's text, for a blocked question.
     pub question: Option<String>,
+    /// The request the agent parked under, from the latest park that named
+    /// one (`SessionAwaitingInput.request`, `AgentQuestion.request`): the
+    /// feedback request an answer to the item resolves.
+    pub request_id: Option<String>,
 }
 
 impl Waiting {
@@ -444,8 +448,18 @@ impl WaitFold {
         else {
             return;
         };
+        let request = match event {
+            SessionEvent::SessionAwaitingInput(park) => park.request.as_slice(),
+            SessionEvent::AgentQuestion(question) => question.request.as_slice(),
+            _ => &[],
+        };
+        let request_id =
+            (!request.is_empty()).then(|| String::from_utf8_lossy(request).into_owned());
         match &mut self.waiting {
             Some(waiting) => {
+                if request_id.is_some() {
+                    waiting.request_id = request_id;
+                }
                 // The earliest report starts the wait, whichever arrives
                 // first: live events come in delivery order, a history in
                 // time order, and both must give the same item.
@@ -462,6 +476,7 @@ impl WaitFold {
                     kind,
                     since: at,
                     question,
+                    request_id,
                 })
             }
         }
@@ -735,6 +750,10 @@ struct ItemContext {
     session: InboxSessionSummary,
     question: Option<String>,
     cache_warmth: Option<SessionCacheWarmth>,
+    /// The request the agent parked under ([`Waiting::request_id`]).
+    request_id: Option<String>,
+    /// The session's status when the inbox was read.
+    status: ah_rest_api_contract::SessionStatus,
 }
 
 /// The inbox ranked at the server clock's now, each item with what the
@@ -837,6 +856,8 @@ async fn ranked_inbox(
                 session: summary(&session),
                 question: waiting.question,
                 cache_warmth,
+                request_id: waiting.request_id,
+                status: session.status.clone(),
             },
         );
     }
@@ -1015,13 +1036,7 @@ pub fn start_cache_expiry_notifier(state: &AppState) -> Option<tokio::task::Join
     };
     let state = state.clone();
     Some(tokio::spawn(async move {
-        // The local daemon and the hub keep every session in the default
-        // organization; that is the inbox this task watches.
-        let org_id = ah_local_db::DEFAULT_TENANT_ID.to_string();
-        let allow_unscoped = matches!(
-            state.config.deployment_mode,
-            crate::config::DeploymentMode::SingleUser
-        );
+        let (org_id, allow_unscoped) = default_inbox_scope(&state);
         let router = ah_notification_routing::BasicNotificationRouter::with_resolver_and_awaiters(
             store,
             state.notification_sinks.clone(),
@@ -1107,6 +1122,67 @@ pub fn start_cache_expiry_notifier(state: &AppState) -> Option<tokio::task::Join
             }
         }
     }))
+}
+
+/// The inbox the server's own tasks watch (the cache-expiry notifier, the
+/// evaluation scheduler): the local daemon and the hub keep every session in
+/// the default organization. Its id, and whether a single-user server lists
+/// sessions recorded with no organization.
+pub(crate) fn default_inbox_scope(state: &AppState) -> (String, bool) {
+    (
+        ah_local_db::DEFAULT_TENANT_ID.to_string(),
+        matches!(
+            state.config.deployment_mode,
+            crate::config::DeploymentMode::SingleUser
+        ),
+    )
+}
+
+/// One waiting item of the default inbox, with what the evaluation scheduler
+/// needs of it.
+#[derive(Debug, Clone)]
+pub(crate) struct WaitingItem {
+    /// The item's id ([`Waiting::item_id`]).
+    pub id: String,
+    pub session_id: String,
+    pub kind: ah_inbox::InboxItemKind,
+    pub entered_at: DateTime<Utc>,
+    pub question: Option<String>,
+    pub request_id: Option<String>,
+    pub status: ah_rest_api_contract::SessionStatus,
+    /// The server's estimate, with its stake.
+    pub warmth: Option<ah_llm_cost::CacheWarmth>,
+}
+
+/// The default inbox's items ([`default_inbox_scope`]), in the served order,
+/// and the server clock's now when they were read.
+pub(crate) async fn default_inbox_items(
+    state: &AppState,
+) -> anyhow::Result<(Vec<WaitingItem>, DateTime<Utc>)> {
+    let (org_id, allow_unscoped) = default_inbox_scope(state);
+    let ranked = ranked_inbox(
+        state,
+        &FilterQuery::default(),
+        &org_id,
+        None,
+        allow_unscoped,
+    )
+    .await?;
+    let items = ranked
+        .items
+        .into_iter()
+        .map(|(item, context)| WaitingItem {
+            id: item.candidate.id,
+            session_id: item.candidate.session_id,
+            kind: item.candidate.kind,
+            entered_at: item.candidate.entered_at,
+            question: context.question,
+            request_id: context.request_id,
+            status: context.status,
+            warmth: item.candidate.warmth,
+        })
+        .collect();
+    Ok((items, ranked.now))
 }
 
 /// The `SessionCacheExpiring` notification for `item`.

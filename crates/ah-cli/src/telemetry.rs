@@ -46,10 +46,7 @@ use ah_config_types::policy_floor::ConfigScopeTier;
 use ah_config_types::telemetry::OtelConfig;
 use ah_otel::launch::{InstallError, TableSource, component, effective_table};
 use ah_otel::status::{StatusDocument, default_status_dir};
-use ah_otel::{
-    Attribute, ContentPolicy, ExportPipeline, KnownValueScanner, SpanKind, SpanRecord,
-    TelemetryEmitter, TelemetryShield, TraceContext,
-};
+use ah_otel::{ContentPolicy, ExportPipeline, TelemetryEmitter};
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 
@@ -512,7 +509,7 @@ impl TelemetryArgs {
                 let outcome =
                     test_export(&table, &lookup, Duration::from_secs(*timeout_secs)).await?;
                 write_test_export(&mut out, &outcome, *json || global_json)?;
-                outcome.verdict()
+                Ok(outcome.verdict()?)
             }
         }
     }
@@ -608,48 +605,11 @@ pub fn write_status(
     Ok(())
 }
 
-/// The result of `ah telemetry test-export`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct TestExportOutcome {
-    /// The collector endpoint.
-    pub endpoint: String,
-    /// The preset.
-    pub preset: String,
-    /// Spans the collector accepted (2xx / gRPC OK).
-    pub exported_spans: u64,
-    /// Metric points the collector accepted.
-    pub exported_metric_points: u64,
-    /// Items the exporter dropped (refused, timed out).
-    pub dropped_items: u64,
-    /// Canary occurrences the shield replaced before the span was queued.
-    pub canary_redactions: usize,
-    /// The synthetic trace's id.
-    pub trace_id: String,
-}
-
-impl TestExportOutcome {
-    /// Whether the collector accepted the whole synthetic trace.
-    pub fn accepted(&self) -> bool {
-        self.exported_spans >= SYNTHETIC_SPANS && self.dropped_items == 0
-    }
-
-    /// `Ok` when the collector accepted the trace and the canary was
-    /// replaced; otherwise an error saying which check failed.
-    pub fn verdict(&self) -> Result<()> {
-        if self.canary_redactions == 0 {
-            anyhow::bail!("the secret shield did not replace the canary secret");
-        }
-        if !self.accepted() {
-            anyhow::bail!(
-                "the collector at {} did not accept the synthetic trace ({} of {SYNTHETIC_SPANS} spans exported, {} items dropped)",
-                self.endpoint,
-                self.exported_spans,
-                self.dropped_items
-            );
-        }
-        Ok(())
-    }
-}
+/// The result of `ah telemetry test-export` (shared with the REST endpoint,
+/// [`ah_otel::self_test`]).
+pub use ah_otel::self_test::{
+    SYNTHETIC_SPANS, TestExportOutcome, canary_secret, emit_synthetic_campaign_trace,
+};
 
 fn write_test_export(
     out: &mut dyn std::io::Write,
@@ -675,141 +635,14 @@ fn write_test_export(
     Ok(())
 }
 
-/// Spans in the synthetic trace.
-pub const SYNTHETIC_SPANS: u64 = 3;
-
-/// A fresh canary secret, shaped like a GitHub token: unique per run, so its
-/// bytes can be searched for at a collector.
-pub fn canary_secret() -> String {
-    let id = uuid::Uuid::new_v4().simple().to_string();
-    format!("ghp_ahcanary{id}")
-}
-
-/// Emit the synthetic campaign trace through `emitter`: `ah.campaign` ->
-/// `ah.session` -> `gen_ai.chat`, the LLM span carrying usage, cost, a cache
-/// miss with its reason and `canary` inside its prompt event, plus the token
-/// and cost metrics measured inside the LLM span (their exemplar context).
-/// Returns the LLM span's context and the shield's redaction count for it.
-pub fn emit_synthetic_campaign_trace(
-    emitter: &TelemetryEmitter,
-    canary: &str,
-) -> (TraceContext, usize) {
-    let campaign_key = format!("ah-telemetry-test-{}", uuid::Uuid::new_v4().simple());
-    let ids = ah_otel::SessionTraceIds::derive(&campaign_key, "ah-telemetry-test-session");
-    let common = [
-        ("ah.campaign_id", campaign_key.as_str()),
-        ("ah.milestone_id", "M4"),
-        ("ah.role", "implementer"),
-        ("ah.session_id", "ah-telemetry-test-session"),
-        ("ah.snapshot_provider", "none"),
-    ];
-    let mut campaign = SpanRecord::with_context(
-        "ah.campaign",
-        SpanKind::Internal,
-        ids.campaign.clone(),
-        None,
-    );
-    let mut session = SpanRecord::with_context(
-        "ah.session",
-        SpanKind::Internal,
-        ids.session.clone(),
-        Some(ids.campaign.span_id),
-    );
-    let mut llm = SpanRecord::child_of(&ids.session, "chat claude-sonnet-4-5", SpanKind::Client);
-    for span in [&mut campaign, &mut session, &mut llm] {
-        for (key, value) in common {
-            span.set_attribute(key, value);
-        }
-    }
-    llm.set_attribute("gen_ai.operation.name", "chat");
-    llm.set_attribute("gen_ai.system", "anthropic");
-    llm.set_attribute("gen_ai.request.model", "claude-sonnet-4-5");
-    llm.set_attribute("gen_ai.usage.input_tokens", 2168_i64);
-    llm.set_attribute("gen_ai.usage.output_tokens", 40_i64);
-    llm.set_attribute("ah.cost.usd", 0.00864);
-    llm.set_attribute("ah.cost.microdollars", 8640_i64);
-    llm.set_attribute("ah.cost.cache_outcome", "miss");
-    llm.set_attribute("ah.cost.miss_reason", "cold_start");
-    llm.add_event(
-        ah_otel::shield::EVENT_CONTENT_PROMPT,
-        vec![Attribute::new(
-            ah_otel::shield::ATTR_PROMPT,
-            format!("Deploy with GITHUB_TOKEN {canary} please"),
-        )],
-    );
-    let context = llm.context.clone();
-    let base = || {
-        vec![
-            Attribute::new("gen_ai.system", "anthropic"),
-            Attribute::new("gen_ai.request.model", "claude-sonnet-4-5"),
-            Attribute::new("ah.role", "implementer"),
-            Attribute::new("ah.campaign_id", campaign_key.as_str()),
-        ]
-    };
-    for (token_type, count) in [
-        ("input", 128.0),
-        ("output", 40.0),
-        ("cache_write_5m", 2048.0),
-    ] {
-        let mut attributes = base();
-        attributes.push(Attribute::new("gen_ai.token.type", token_type));
-        emitter.record_metric_in(
-            &ah_analytics::otel::TOKEN_USAGE,
-            count,
-            attributes,
-            Some(&context),
-        );
-    }
-    emitter.record_metric_in(
-        &ah_analytics::otel::LLM_COST_USD,
-        0.00864,
-        base(),
-        Some(&context),
-    );
-    let redactions = emitter.emit(llm).redactions;
-    emitter.emit(session);
-    emitter.emit(campaign);
-    (context, redactions)
-}
-
-/// `ah telemetry test-export` for `table`: start a dedicated exporter
-/// (reporting as `ah-cli`), emit the synthetic trace with a fresh canary
-/// through a shield that knows the canary as a session secret (the
-/// prompt is exported for this trace only, so the shield's work is
-/// observable at the collector), flush, and report what the collector
-/// accepted.
+/// `ah telemetry test-export` for `table`: [`ah_otel::self_test::test_export`]
+/// with a dedicated exporter reporting as `ah-cli`.
 pub async fn test_export(
     table: &OtelConfig,
     lookup: &dyn Fn(&str) -> Option<String>,
     timeout: Duration,
 ) -> Result<TestExportOutcome> {
-    let mut enabled = table.clone();
-    enabled.enabled = true;
-    let pipeline = ah_otel::launch::start_pipeline(&enabled, component::CLI, lookup)?
-        .context("the exporter did not start")?;
-    let canary = canary_secret();
-    let shield = TelemetryShield::ready(vec![Arc::new(KnownValueScanner::new([(
-        canary.clone(),
-        ah_otel::shield::REDACTED.to_string(),
-    )])?)]);
-    let policy = ContentPolicy {
-        include_prompts: true,
-        ..ContentPolicy::from_config(table)
-    };
-    let emitter = TelemetryEmitter::new(Arc::clone(&pipeline), shield, policy);
-    let (context, canary_redactions) = emit_synthetic_campaign_trace(&emitter, &canary);
-    pipeline.flush(timeout).await;
-    let stats = pipeline.stats();
-    let settings = pipeline.settings();
-    Ok(TestExportOutcome {
-        endpoint: settings.endpoint.clone(),
-        preset: format!("{:?}", settings.vendor.preset()).to_ascii_lowercase(),
-        exported_spans: stats.exported_spans,
-        exported_metric_points: stats.exported_metric_points,
-        dropped_items: stats.dropped.values().sum(),
-        canary_redactions,
-        trace_id: context.trace_id.to_string(),
-    })
+    Ok(ah_otel::self_test::test_export(table, component::CLI, lookup, timeout).await?)
 }
 
 #[cfg(test)]
@@ -822,6 +655,7 @@ pub(crate) mod tests {
     //! else is real: the layered configuration loader over real files, the
     //! exporter, the shield and the status files.
     use super::*;
+    use ah_otel::TelemetryShield;
     use ah_otel::test_support::OtlpHttpReceiver;
 
     fn env_of(pairs: Vec<(String, String)>) -> impl Fn(&str) -> Option<String> {
