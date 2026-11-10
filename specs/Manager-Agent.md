@@ -1347,13 +1347,24 @@ was given, and so it does not schedule evaluations.
   lifetimes of ten minutes or less the fire time falls inside the estimate's
   reach margin, where the state reads `expiring`, so a check made at fire time
   would drop the deadline the evaluation was scheduled on.
-
-The operator's decision left one more question open. It is proposed and not
-approved:
-
-- ☐ _The bias the elapsed schedule waits for._ When an autonomy curve governs an
-  item, no spec yet names the bias at which the Manager acts, so the scheduler
-  cannot turn the curve into a fire time.
+- **The bias the elapsed schedule waits for** (operator decision, 2026-11-10).
+  The scheduler waits for a named threshold, the **acting bias**: the autonomy
+  bias at which the Manager acts. When an autonomy curve governs an item, its
+  elapsed evaluation fires at the first moment the curve reaches the acting
+  bias (`AutonomyCurve::time_to_reach`), measured from the item's entry into
+  the inbox. A curve that never reaches it plans no elapsed evaluation; the
+  item is then evaluated only at a cache deadline, under `cache-deadline` or
+  `earliest`. `time-to-answer` is not built
+  ([answering timeline](Agent-Question-Automation.md#the-answering-timeline),
+  still proposed), so until it is every item is governed by the autonomy curve:
+  the default curve of [Autonomy bias](#autonomy-bias) (`initial` 0.1 for the
+  first hour, then a two-hour ramp to a `plateau` of 0.9), as no configuration
+  sets another yet.
+  - ☐ Proposed for the operator to confirm: the acting bias is configured as
+    `manager.acting-bias`, a number in `0.0..=1.0`, default **`0.5`**. On the
+    default curve that is 2 hours after the item entered the inbox, the middle
+    of the ramp between deferring and deciding. An evaluation that defers there
+    is planned again at 3 hours, where the ramp ends.
 
 ### How a decision is delivered
 
