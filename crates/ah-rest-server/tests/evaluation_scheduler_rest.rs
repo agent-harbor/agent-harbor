@@ -266,27 +266,32 @@ impl Fixture {
     }
 }
 
-/// An ended turn is continued when the autonomy curve reaches the acting
-/// bias (two hours on the default curve), and not a moment before.
+/// An ended turn of a session the server has no warmth estimate for is
+/// continued at the acting point: `manager.acting-lifetime` (1 h) minus its
+/// 6-minute fire margin, 54 minutes after it entered, and not a moment
+/// before (operator decisions of 2026-11-10 and 2026-11-11).
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_scheduler_continues_an_ended_turn_at_the_acting_bias() {
-    let mut log = TestLog::new("acting-bias");
+async fn e2e_scheduler_continues_an_ended_turn_at_the_acting_point() {
+    let mut log = TestLog::new("acting-point");
     let fixture = Fixture::start().await;
     let (session_id, _) = fixture.ended_turn().await;
 
-    fixture.at(ChronoDuration::hours(2) - ChronoDuration::seconds(1));
+    fixture.at(ChronoDuration::minutes(54) - ChronoDuration::seconds(1));
     let early = fixture.delivered_within(&session_id, QUIET, &mut log).await;
     assert!(
         early.is_empty(),
-        "nothing before the acting bias: {early:?}"
+        "nothing before the acting point: {early:?}"
     );
 
-    fixture.at(ChronoDuration::hours(2));
+    fixture.at(ChronoDuration::minutes(54));
     let delivered = fixture.delivered_within(&session_id, DUE, &mut log).await;
     assert_eq!(
         delivered.len(),
         1,
-        "one continuation at the acting bias: {delivered:?}"
+        "one continuation at the acting point: {delivered:?}"
     );
     assert!(
         delivered[0].contains(CONTINUE),
@@ -307,11 +312,11 @@ async fn e2e_scheduler_cancels_the_evaluation_when_the_operator_answers() {
     let fixture = Fixture::start().await;
     let (session_id, _) = fixture.ended_turn().await;
 
-    fixture.at(ChronoDuration::hours(1));
+    fixture.at(ChronoDuration::minutes(30));
     fixture
         .event(
             &session_id,
-            SessionEvent::session_resumed(SessionDeliverer::Human, millis(fixture.now) + 3_600_000),
+            SessionEvent::session_resumed(SessionDeliverer::Human, millis(fixture.now) + 1_800_000),
         )
         .await;
     fixture.at(ChronoDuration::hours(3));
@@ -337,24 +342,25 @@ async fn e2e_scheduler_holds_the_item_while_the_operator_has_it_open() {
     let fixture = Fixture::start().await;
     let (session_id, item) = fixture.ended_turn().await;
 
-    fixture.at(ChronoDuration::hours(1));
+    fixture.at(ChronoDuration::minutes(30));
     let hold = fixture.holds.hold(&item);
-    // Let the scheduler see the hold at 1 h before the clock moves on, and
-    // the release at 90 min before it moves again.
+    // Let the scheduler see the hold at 30 min before the clock moves on,
+    // and the release at 60 min before it moves again.
     tokio::time::sleep(QUIET).await;
-    fixture.at(ChronoDuration::minutes(90));
+    fixture.at(ChronoDuration::minutes(60));
     tokio::time::sleep(QUIET).await;
     drop(hold);
     tokio::time::sleep(QUIET).await;
 
-    fixture.at(ChronoDuration::hours(2));
+    // The acting point (54 min) moves on by the held half hour.
+    fixture.at(ChronoDuration::minutes(84) - ChronoDuration::seconds(1));
     let early = fixture.delivered_within(&session_id, QUIET, &mut log).await;
     assert!(
         early.is_empty(),
         "the held half hour does not count: {early:?}"
     );
 
-    fixture.at(ChronoDuration::minutes(150));
+    fixture.at(ChronoDuration::minutes(84));
     let delivered = fixture.delivered_within(&session_id, DUE, &mut log).await;
     assert_eq!(
         delivered.len(),

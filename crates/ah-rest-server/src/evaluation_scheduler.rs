@@ -14,10 +14,16 @@
 //! given (nothing in it reads a clock):
 //!
 //! - **The first evaluation** is [`evaluation_at`] under the item's timing
-//!   mode (`--auto-answer-timing`). The elapsed schedule fires when the
-//!   item's autonomy curve reaches the **acting bias**
+//!   mode (`--auto-answer-timing`). The elapsed schedule first fires at the
+//!   **acting point**: the session's cache lifetime minus the fire margin
+//!   ([`fire_margin`]), measured from the entry, so the Manager acts while the
+//!   cache is warm. The lifetime is the warmth estimate's, or
+//!   `manager.acting-lifetime` (1 h) without one: 54 minutes with no decision
+//!   history, about 4 minutes for a 5-minute API cache.
+//! - **After an evaluation that defers**, the elapsed schedule waits for the
+//!   item's autonomy curve to reach the **acting bias**
 //!   ([`AutonomyCurve::time_to_reach`]); a curve that never reaches it plans
-//!   no elapsed evaluation.
+//!   nothing more on the elapsed schedule.
 //! - **Warmth is judged when an evaluation is planned or re-planned**, not
 //!   when it fires (operator decision, 2026-11-10). An evaluation fires at
 //!   its planned time even if the estimate has since moved from `warm` to
@@ -65,7 +71,7 @@ use ah_manager_agent::decision::{
     AutonomyCurve, CacheDeadline, ConsentDecision, DeadlineConfidence, DeadlineEvaluation,
     DeadlineStep, DecisionContext, DecisionFramework, DecisionPoint, DecisionTimes, Evaluation,
     EvaluationReason, ManagerLlm, OutstandingRequest, PromptAssembler, QuestionGate,
-    consent_boundary_from_categories, deadline_step, evaluation_at,
+    consent_boundary_from_categories, deadline_step, evaluation_at, fire_margin,
 };
 use ah_rest_api_contract::SessionEvent;
 
@@ -73,11 +79,19 @@ use crate::inbox::WaitingItem;
 use crate::session_delivery::deliver_manager_decision;
 use crate::state::AppState;
 
-/// The proposed default of `manager.acting-bias`: the autonomy bias at which
-/// the Manager acts (`specs/Manager-Agent.md` § The evaluation scheduler; the
-/// threshold is an operator decision of 2026-11-10, its value a proposal for
-/// the operator to confirm). Two hours on the default curve.
+/// The default of `manager.acting-bias`: the autonomy bias at which the
+/// Manager decides an item again after an evaluation that deferred
+/// (`specs/Manager-Agent.md` § The evaluation scheduler; operator decisions
+/// of 2026-11-10 and 2026-11-11). Two hours on the default curve. It does not
+/// place the first evaluation: that is the acting point.
 pub const DEFAULT_ACTING_BIAS: f64 = 0.5;
+
+/// The default of `manager.acting-lifetime`: the cache lifetime the acting
+/// point is computed from when the server has no warmth estimate for the
+/// session (operator decision, 2026-11-11). A Claude Code subscription's
+/// cache lifetime, so the Manager acts at 54 minutes with no decision
+/// history.
+pub const DEFAULT_ACTING_LIFETIME: Duration = Duration::from_secs(60 * 60);
 
 /// How many of the agent's latest messages an evaluation shows the Manager.
 const RECENT_MESSAGES: usize = 5;
@@ -100,8 +114,12 @@ pub const EVALUATION_RETRY: Duration = Duration::from_secs(60);
 pub struct ManagerEvaluationSetup {
     /// The Manager LLM boundary.
     pub llm: Arc<dyn ManagerLlm>,
-    /// The bias at which the Manager acts (`manager.acting-bias`).
+    /// The bias at which the Manager decides again after a deferral
+    /// (`manager.acting-bias`).
     pub acting_bias: f64,
+    /// The cache lifetime the acting point uses when the server has no
+    /// estimate for the session (`manager.acting-lifetime`).
+    pub acting_lifetime: Duration,
     /// The autonomy curve that governs every item: `time-to-answer` is not
     /// built, and no configuration sets another curve yet.
     pub curve: AutonomyCurve,
@@ -115,6 +133,7 @@ impl ManagerEvaluationSetup {
         Self {
             llm,
             acting_bias: DEFAULT_ACTING_BIAS,
+            acting_lifetime: DEFAULT_ACTING_LIFETIME,
             curve: AutonomyCurve::default_curve(),
             holds: EvaluationHolds::default(),
         }
@@ -125,6 +144,7 @@ impl std::fmt::Debug for ManagerEvaluationSetup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ManagerEvaluationSetup")
             .field("acting_bias", &self.acting_bias)
+            .field("acting_lifetime", &self.acting_lifetime)
             .field("curve", &self.curve)
             .finish_non_exhaustive()
     }
@@ -232,6 +252,8 @@ impl Drop for EvaluationHold {
 pub struct Schedule {
     pub curve: AutonomyCurve,
     pub acting_bias: f64,
+    /// The lifetime of the acting point when there is no estimate.
+    pub acting_lifetime: Duration,
     /// The observed 90th percentile of the Manager's decision time.
     pub decision_p90: Duration,
 }
@@ -359,7 +381,17 @@ impl ItemTimer {
                 deadline: Some(deadline),
             });
         let Some(evaluated) = self.evaluated_position else {
-            let elapsed = reach.map(on_schedule);
+            // The first evaluation on the elapsed schedule is the acting
+            // point: the session's cache lifetime minus the fire margin, so
+            // the Manager acts while the cache is warm (operator decision,
+            // 2026-11-10, values confirmed 2026-11-11). The lifetime is the
+            // estimate's, whether or not its deadline applies, and
+            // `manager.acting-lifetime` when there is no estimate. It does
+            // not wait for the curve: the bias shown there is the curve's.
+            let lifetime = deadline.map_or(schedule.acting_lifetime, |deadline| deadline.lifetime);
+            let elapsed = Some(on_schedule(
+                lifetime.saturating_sub(fire_margin(lifetime, schedule.decision_p90)),
+            ));
             return match self.mode {
                 AutoAnswerTiming::Elapsed => elapsed,
                 AutoAnswerTiming::CacheDeadline => at_deadline.or(elapsed),
@@ -369,7 +401,8 @@ impl ItemTimer {
         // After an evaluation that delivered nothing: the next point on the
         // elapsed schedule past the one it fired at, or a deadline not
         // evaluated yet, whichever comes first. On the schedule that is the
-        // acting-bias point, and past it the curve's next change. A change
+        // acting-bias point, and past it the curve's next change; a curve
+        // that never reaches the acting bias plans nothing more there. A change
         // before the acting-bias point plans nothing: the bias there is below
         // the one the Manager acts at (the end of the default curve's defer
         // window at 1 h, after a deadline evaluation deferred).
@@ -901,6 +934,7 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
         let schedule = Schedule {
             curve: setup.curve,
             acting_bias: setup.acting_bias,
+            acting_lifetime: setup.acting_lifetime,
             decision_p90: times.p90(),
         };
         let selector = state.inbox.settings().selector.clone();
