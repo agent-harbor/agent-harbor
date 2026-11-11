@@ -37,10 +37,23 @@ pub const SYNTHETIC_SPANS: u64 = 3;
 /// has a second chance.
 pub const CANARY_PREFIX: &str = "ghp_ahcanary";
 
+/// The random part of a canary, in bytes (hex-encoded, two characters each).
+/// With the eight characters of `ahcanary` it makes the exactly 36
+/// alphanumeric characters a classic GitHub token carries after `ghp_`
+/// (<https://github.blog/engineering/platform-security/behind-githubs-new-authentication-token-formats/>),
+/// which is what the shared GitHub-token signature
+/// (`ah_credentials::secret_patterns`, `ghp_[0-9A-Za-z]{36}` between word
+/// boundaries) matches. A longer canary is no GitHub token to it and is
+/// caught only when its random hex happens to clear the entropy heuristic.
+const CANARY_RANDOM_BYTES: usize = 14;
+
 /// A fresh canary secret, shaped like a GitHub token: unique per run, so its
 /// bytes can be searched for at a collector.
 pub fn canary_secret() -> String {
-    format!("{CANARY_PREFIX}{}", hex::encode(rand::random::<[u8; 16]>()))
+    format!(
+        "{CANARY_PREFIX}{}",
+        hex::encode(rand::random::<[u8; CANARY_RANDOM_BYTES]>())
+    )
 }
 
 /// The result of an export self-test.
@@ -278,7 +291,11 @@ mod tests {
     fn canaries_are_fresh_and_token_shaped() {
         let (a, b) = (canary_secret(), canary_secret());
         assert_ne!(a, b);
-        assert!(a.starts_with(CANARY_PREFIX) && a.len() == CANARY_PREFIX.len() + 32);
+        assert!(a.starts_with(CANARY_PREFIX));
+        // `ghp_` and exactly 36 alphanumerics: a classic GitHub token.
+        let body = a.strip_prefix("ghp_").unwrap();
+        assert_eq!(body.len(), 36, "{a}");
+        assert!(body.bytes().all(|b| b.is_ascii_alphanumeric()), "{a}");
     }
 
     #[tokio::test]
