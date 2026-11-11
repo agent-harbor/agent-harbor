@@ -14,7 +14,14 @@
 
 import { createContext, createSignal, onMount, useContext, type JSX } from 'solid-js';
 import { apiClient } from '~/lib/api';
-import { setHostedLoginRedirectEnabled } from '~/lib/auth-redirect';
+import {
+  PASSKEY_SIGN_IN_ROUTE,
+  PASSWORD_SIGN_IN_ROUTE,
+  enableSingleUserLoginRedirect,
+  setHostedLoginRedirectEnabled,
+} from '~/lib/auth-redirect';
+import { fetchSignInMethods } from '~/lib/passkey-sign-in';
+import { fetchWebSession, type WebSession } from '~/lib/webui-session';
 
 const ACTIVE_TEAM_STORAGE_KEY = 'ah.active-team';
 
@@ -268,6 +275,16 @@ interface PlatformContextValue {
   activeTeam: () => string | undefined;
   /** Select one of the current user's live teams. Returns false for unknown ids. */
   selectTeam: (teamId: string) => boolean;
+  /**
+   * Whether this server requires a sign-in before any page: hosted auth, or a
+   * single-user hub that reports `required` (WSIGN-AREQ1). The gate uses this
+   * pair; {@link authRequired} stays hosted-only.
+   */
+  accessRequired: () => boolean;
+  /** Whether the browser holds the sign-in {@link accessRequired} asks for. */
+  accessGranted: () => boolean;
+  /** The browser's live session on a single-user hub that requires sign-in. */
+  webSession: () => WebSession | null;
 }
 
 const DEFAULT_CONTEXT_VALUE: PlatformContextValue = {
@@ -281,6 +298,9 @@ const DEFAULT_CONTEXT_VALUE: PlatformContextValue = {
   isPlatformAdmin: () => false,
   activeTeam: () => undefined,
   selectTeam: () => false,
+  accessRequired: () => false,
+  accessGranted: () => true,
+  webSession: () => null,
 };
 
 const PlatformContext = createContext<PlatformContextValue>(DEFAULT_CONTEXT_VALUE);
@@ -376,6 +396,10 @@ export function PlatformProvider(props: { children: JSX.Element }) {
   const [authStatus, setAuthStatus] = createSignal<PlatformAuthStatus>('disabled');
   const [sessionLoading, setSessionLoading] = createSignal(false);
   const [activeTeam, setActiveTeam] = createSignal<string | undefined>();
+  // A single-user hub that requires sign-in (WSIGN-AREQ1), and this browser's
+  // session there; `null` while unknown or when the server requires none.
+  const [singleUserRequired, setSingleUserRequired] = createSignal(false);
+  const [webSession, setWebSession] = createSignal<WebSession | null>(null);
 
   const persistActiveTeam = (teamId: string | undefined) => {
     setActiveTeam(teamId);
@@ -424,8 +448,14 @@ export function PlatformProvider(props: { children: JSX.Element }) {
     try {
       const nextCapabilities = await fetchCapabilities();
       // Before publishing capabilities, so a gate reacting to them can already
-      // navigate: only hosted auth has a sign-in page to send a 401 to.
-      setHostedLoginRedirectEnabled(isHostedAuthEnabled(nextCapabilities));
+      // navigate. Hosted auth has its sign-in page; a single-user hub has one
+      // when it says it requires sign-in, and then this browser's session is
+      // checked before any page renders and reads the API.
+      if (isHostedAuthEnabled(nextCapabilities)) {
+        setHostedLoginRedirectEnabled(true);
+      } else {
+        await resolveSingleUserSignIn();
+      }
       setCapabilities(nextCapabilities);
 
       if (isHostedAuthEnabled(nextCapabilities)) {
@@ -443,6 +473,28 @@ export function PlatformProvider(props: { children: JSX.Element }) {
     }
   });
 
+  /**
+   * WSIGN-AREQ1: ask a local server whether it requires sign-in, and if so,
+   * whether this browser is signed in. A server that cannot say (an older hub, a
+   * workstation whose sign-in route answers 401, a network error) requires
+   * none, as before. A hub that requires sign-in but cannot be asked about the
+   * session fails closed: the viewer goes to its sign-in page, which says
+   * whether the hub can be reached.
+   */
+  const resolveSingleUserSignIn = async () => {
+    const methods = await fetchSignInMethods().catch(() => null);
+    if (!methods?.required) {
+      setHostedLoginRedirectEnabled(false);
+      return;
+    }
+    enableSingleUserLoginRedirect(
+      methods.mode === 'passkey' ? PASSKEY_SIGN_IN_ROUTE : PASSWORD_SIGN_IN_ROUTE,
+    );
+    setSingleUserRequired(true);
+    const status = await fetchWebSession();
+    setWebSession(status.kind === 'signed-in' ? status.session : null);
+  };
+
   const value: PlatformContextValue = {
     capabilities,
     loading,
@@ -454,6 +506,12 @@ export function PlatformProvider(props: { children: JSX.Element }) {
     isPlatformAdmin: () => isPlatformAdminUser(user()),
     activeTeam,
     selectTeam,
+    accessRequired: () => isHostedAuthEnabled(capabilities()) || singleUserRequired(),
+    accessGranted: () =>
+      isHostedAuthEnabled(capabilities())
+        ? authStatus() === 'authenticated'
+        : !singleUserRequired() || webSession() !== null,
+    webSession,
   };
 
   return <PlatformContext.Provider value={value}>{props.children}</PlatformContext.Provider>;

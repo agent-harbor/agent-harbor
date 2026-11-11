@@ -48,6 +48,13 @@
 //! Prefer [`require_executable`] over a bespoke `assert!(path.exists())`: it
 //! searches the same places in the same order everywhere, and its panic message
 //! tells the reader how to produce the missing artifact.
+//!
+//! A lookup in the target directory proves only that an artifact exists, not
+//! that it was built from the current sources: Cargo does not rebuild another
+//! package's binary for `cargo nextest run -p <pkg>`. When a test judges the
+//! behaviour of such a binary, use [`require_workspace_binary`] instead, which
+//! takes the path the nextest setup script
+//! `scripts/build-workspace-binaries-for-tests.sh` built for this run.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -371,6 +378,69 @@ pub fn require_shared_library(stem: &str) -> PathBuf {
         .unwrap_or_else(|| panic!("{}", missing_message("shared library", stem)))
 }
 
+/// Prefix of the variables `scripts/build-workspace-binaries-for-tests.sh`
+/// exports: `AH_TEST_WORKSPACE_BIN_<name>`, `-` spelled `_`.
+pub const WORKSPACE_BIN_ENV_PREFIX: &str = "AH_TEST_WORKSPACE_BIN_";
+
+/// The variable that carries the freshly built path of workspace binary
+/// `name` (`llm-api-proxy` -> `AH_TEST_WORKSPACE_BIN_llm_api_proxy`).
+///
+/// nextest's environment file takes only letters, digits and underscores in
+/// a key, hence the `-` -> `_` spelling.
+pub fn workspace_binary_env_var(name: &str) -> String {
+    format!("{WORKSPACE_BIN_ENV_PREFIX}{}", name.replace('-', "_"))
+}
+
+/// The binary `name` of ANOTHER workspace package, as built for this run by
+/// the nextest setup script `scripts/build-workspace-binaries-for-tests.sh`.
+///
+/// Cargo neither builds nor rebuilds another package's binary for a
+/// `cargo nextest run -p <pkg>`, so the copy in the target directory may
+/// predate the sources under test, and a test that ran it would judge old
+/// code. The setup script (declared per test binary in
+/// `.config/nextest.toml`) builds it fresh, with the feature set of
+/// `just build-rust-test-binaries`, and exports its path. This function
+/// takes that path and nothing else: there is deliberately no fallback to
+/// the target directory, because that fallback is exactly how a stale binary
+/// got used.
+///
+/// # Panics
+///
+/// When the variable is missing (the test binary is not in the setup
+/// script's filter, or the run is a plain `cargo test`) or names no
+/// executable file. The message names the exact fix.
+pub fn require_workspace_binary(name: &str) -> PathBuf {
+    let key = workspace_binary_env_var(name);
+    resolve_workspace_binary(name, std::env::var_os(&key).as_deref())
+        .unwrap_or_else(|message| panic!("{message}"))
+}
+
+/// [`require_workspace_binary`] with the variable's value passed in, so the
+/// decision is testable without mutating the process environment.
+pub fn resolve_workspace_binary(name: &str, value: Option<&OsStr>) -> Result<PathBuf, String> {
+    let key = workspace_binary_env_var(name);
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Err(format!(
+            "{key} is not set, so this test cannot know that the `{name}` binary is \
+             current with its sources (it belongs to another package, which a \
+             `cargo nextest run -p <pkg>` does not rebuild).\n\
+             Under nextest, add this test binary to the filter of the \
+             `build-workspace-bin-*` setup script that builds `{name}` in \
+             .config/nextest.toml. For a plain `cargo test`, build it and export the \
+             path first:\n  \
+             export \"$(bash scripts/build-workspace-binaries-for-tests.sh {name})\""
+        ));
+    };
+    let path = PathBuf::from(value);
+    if !is_executable_file(&path) {
+        return Err(format!(
+            "{key} names {}, which is not an executable file",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
 /// The shared "artifact is missing" diagnostic.
 ///
 /// It prints the searched root rather than a single guessed path, because the
@@ -650,6 +720,49 @@ mod tests {
         } else {
             assert_eq!(name, "scripted-agent");
         }
+    }
+
+    #[test]
+    fn workspace_binary_variable_spells_dashes_as_underscores() {
+        assert_eq!(
+            workspace_binary_env_var("llm-api-proxy"),
+            "AH_TEST_WORKSPACE_BIN_llm_api_proxy"
+        );
+        assert_eq!(workspace_binary_env_var("ah"), "AH_TEST_WORKSPACE_BIN_ah");
+    }
+
+    /// No variable means no proof of freshness: the lookup refuses, names the
+    /// setup script, and never falls back to the target directory.
+    #[test]
+    fn workspace_binary_without_the_setup_variable_is_refused() {
+        for value in [None, Some(OsStr::new(""))] {
+            let error = resolve_workspace_binary("llm-api-proxy", value)
+                .expect_err("an unset variable must not resolve");
+            assert!(
+                error.contains("AH_TEST_WORKSPACE_BIN_llm_api_proxy"),
+                "{error}"
+            );
+            assert!(
+                error.contains("scripts/build-workspace-binaries-for-tests.sh"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_binary_must_name_an_executable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("llm-api-proxy");
+        let error = resolve_workspace_binary("llm-api-proxy", Some(missing.as_os_str()))
+            .expect_err("a missing file must not resolve");
+        assert!(error.contains("not an executable file"), "{error}");
+
+        fs::write(&missing, b"").unwrap();
+        make_executable(&missing);
+        assert_eq!(
+            resolve_workspace_binary("llm-api-proxy", Some(missing.as_os_str())).unwrap(),
+            missing
+        );
     }
 
     #[test]

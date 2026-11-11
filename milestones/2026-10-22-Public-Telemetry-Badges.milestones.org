@@ -2,16 +2,16 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: A human decides how POST /api/v1/ask identifies its calling session (M1 outstanding task; SDK tokens name a task, not a session) so SDK deep-research asks can be attributed; then M2 per-user badge rollup store, cross-session deduplication, and opt-in privacy configuration
-  :last_updated: 2026-11-05
-  :current_milestone: M1
+  :next_steps: Operator approval of M2's four pending Spec Changes entries (the codebase-totals repository count, added in review; the implementation details of the organization scope and the patch-id merge; how the class B badge service path is built; and the patch id's move into its own SessionGitCommitPatchId event by f278fb110); then M3 forge webhook confirmation, and M4 endpoints, which now carry the included-organizations list, the organization opt-out endpoint and the hosted badge service wiring
+  :last_updated: 2026-11-07
+  :current_milestone: M2
   :executive_summary: Serve live, server-generated SVG telemetry badges at /badges/users/<handle>/telemetry.svg backed exclusively by work executed inside Agent Harbor sessions (LLM token capture, autonomous session runs, anti-halting recoveries, deep research briefs, and session-attributed Git commits/PRs/LOC deltas), with default-off granular privacy controls and ETag/Cache-Control edge caching.
   :END:
 
 * Introduction
   :PROPERTIES:
   :initiative_goals: Record session-attributed Git commits, pull requests, diffstat LOC, workspace inventory, and deep-research briefs inside .ahr session streams; never scrape general non-Agent-Harbor GitHub activity; deduplicate commits and PRs per user across sessions in ah-local-db and ah-analytics; optionally confirm PR merge status via forge webhooks only for commits/PRs already attributed to Agent Harbor sessions; enforce default-off per-category privacy opt-in; serve deterministic 880x232 dark/light SVG cards at GET /badges/users/:handle/telemetry.svg with ETag and stale-while-revalidate caching; expose CLI (ah profile badge) and WebUI badge configuration.
-  :related_specs: [[file:../specs/Public-Telemetry-Badges.md][Public-Telemetry-Badges.md]], [[file:../specs/Session-Analytics.md][Session-Analytics.md]], [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]], [[file:../specs/ah-agent-record.md][ah-agent-record.md]]
+  :related_specs: [[file:../specs/Public-Telemetry-Badges.md][Public-Telemetry-Badges.md]], [[file:../specs/Session-Analytics.md][Session-Analytics.md]], [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]], [[file:../specs/ah-agent-record.md][ah-agent-record.md]], [[file:../specs/Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]]
   :END:
 
   Every metric on a user's telemetry badge must originate exclusively from work
@@ -38,7 +38,7 @@
 
 ** M1: Agent Harbor session Git, PR, and deep-research attribution in AHR and ah-analytics
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: M0
    :complexity: medium
    :END:
@@ -66,9 +66,24 @@
       approval: approved 2026-11-04 by operator (relayed by fm-mgr)
     - spec: specs/Public-Telemetry-Badges.md
       sections: Analytics Store & Rollup Extensions (Tracked Code & Tests)
-      summary: Implementer's rule, not an operator decision. When some repositories have a reported test count and others do not, the test total sums only those that have one (rather than becoming unknown, or being flagged as partial); a later sample with no count leaves an earlier reported count in place. Not exercised until a producer reports counts and M2's rollup sums them.
-      commits: db2a7960b
-      approval: pending
+      summary: When some repositories have a reported test count and others do not, the test total sums those that have one and is partial; a later sample with no count leaves an earlier reported count in place. Operator decision of 2026-11-05 ("Sum, marked partial"), superseding the implementer's earlier unflagged-sum rule. Not exercised until a producer reports counts and M2's rollup sums them.
+      commits: db2a7960b 474d027e1
+      approval: approved 2026-11-05 by operator (relayed by fm-mgr)
+    - spec: specs/Public-Telemetry-Badges.md
+      sections: Analytics Store & Rollup Extensions (Tracked Code & Tests); HTTP Endpoints & Caching Contract (2. GET /api/v1/users/:handle/telemetry-badge.json); SVG Visual Layout Specification (Card 8)
+      summary: Operator decision of 2026-11-05, "Sum, marked partial". A partial test total is a lower bound: telemetry-badge.json carries it as tests with tests_partial true (false when every counted repository reported a count; both fields absent when the total is unknown), and Card 8 renders it with a + after the number (1,204+ tests). An unknown total is still omitted, never 0.
+      commits: 474d027e1
+      approval: approved 2026-11-05 by operator (relayed by fm-mgr)
+    - spec: specs/Public-Telemetry-Badges.md
+      sections: Session-Level Git & PR Attribution in .ahr Recordings (item 6, Deep research briefs)
+      summary: Operator decision of 2026-11-05, "Session claim in token". SDK deep-research asks (POST /api/v1/ask) are attributed to the session named by the SDK token's signed sessionId claim when that session belongs to the token's task and tenant: one SessionDeepResearchCompleted per completed brief, same brief_id and provider mapping as ah ask, computed server-side, into that session's durable log and events.ahr, never the brief. Tokens without the claim, a claim naming another task's or tenant's session, and instant / deep-think asks record nothing; never fails the ask. Replaces the statement that SDK asks are not attributed.
+      commits: 474d027e1
+      approval: approved 2026-11-05 by operator (relayed by fm-mgr)
+    - spec: specs/Task-Orchestration-SDK.md
+      sections: Authentication and scope (The session claim); Asking a model
+      summary: Operator decision of 2026-11-05, "Session claim in token". Adds the optional signed sessionId claim, minted only for one session's launch (the task executor's launch naming its startup anchor session, and a placed manager-harness session's dispatch), absent from the sdk-token route's and operation executions' tokens; it grants nothing, old tokens verify unchanged, and its one reader, POST /api/v1/ask, re-checks the session against the token's task and tenant before attributing a deep-research ask to it.
+      commits: 474d027e1
+      approval: approved 2026-11-05 by operator (relayed by fm-mgr)
 
 *** Verification
     - test_name: test_session_git_commit_and_pr_attribution_derivations
@@ -103,6 +118,42 @@
       file: crates/ah-rest-api-contract/tests/badge_inventory_test_count.rs
       description: The JSON form omits an unknown test count, carries a reported 0, and decodes a payload without the field as unknown
       status: passing 2026-11-05
+    - test_name: sdk_deep_research_ask_is_attributed_to_the_token_s_session
+      file: crates/ah-rest-server/tests/badge_sdk_ask_attribution.rs
+      description: A deep-research POST /api/v1/ask with a session-claimed SDK token records exactly one SessionDeepResearchCompleted for that session (events.ahr and the durable log agree), with brief_id = SHA256("ah-badge-brief-v1:" || brief) and the chatgpt_pro provider, no brief text in any frame, the database or the recordings, and nothing for the task's other sessions
+      status: passing 2026-11-05
+    - test_name: a_token_without_the_claim_and_a_non_deep_research_ask_record_nothing
+      file: crates/ah-rest-server/tests/badge_sdk_ask_attribution.rs
+      description: A token minted over POST /tasks/{id}/sdk-token (the ah exec path, no claim) and instant / deep-think asks with a claimed token succeed and record nothing
+      status: passing 2026-11-05
+    - test_name: a_claim_naming_another_task_s_session_records_nothing_and_the_ask_succeeds
+      file: crates/ah-rest-server/tests/badge_sdk_ask_attribution.rs
+      description: A validly signed token of task A whose claim names task B's session gets its answer and attributes nothing to either session
+      status: passing 2026-11-05
+    - test_name: a_claim_naming_another_tenant_s_session_records_nothing_and_the_ask_succeeds
+      file: crates/ah-rest-server/tests/badge_sdk_ask_attribution.rs
+      description: On a multi-tenant server a tenant-A token claiming tenant B's session gets its answer and records nothing (and is not redirected to its own session), while the same tenant's own session is attributed
+      status: passing 2026-11-05
+    - test_name: a_token_minted_before_the_claim_existed_still_verifies_and_asks
+      file: crates/ah-rest-server/tests/badge_sdk_ask_attribution.rs
+      description: A token signed in the pre-claim shape (no sessionId) verifies with no session claim, asks successfully and records nothing
+      status: passing 2026-11-05
+    - test_name: the_session_claim_is_signed_like_every_other_claim
+      file: crates/ah-rest-server/tests/badge_sdk_ask_attribution.rs
+      description: The minted sessionId claim verifies; rewriting it without re-signing is refused; manager and operation tokens carry no claim; an empty session id is refused at minting
+      status: passing 2026-11-05
+    - test_name: e2e_complete_rest_m19_agent_harbor_executor_returns_startup_session
+      file: crates/ah-rest-server/tests/complete_rest_m19_sdk.rs
+      description: The AgentHarbor executor's real launched loop driver receives an AH_SDK_TOKEN that verifies under the server's issuer and whose sessionId claim names the task's startup anchor session
+      status: passing 2026-11-05
+    - test_name: e2e_complete_rest_m19_sdk_token_inside_manager_agent
+      file: crates/ah-rest-server/tests/complete_rest_m19_sdk.rs
+      description: The ManagerHarness executor's real launched harness receives an AH_SDK_TOKEN whose sessionId claim names the task's startup anchor session, and the token still reaches only the SDK surface
+      status: passing 2026-11-05
+    - test_name: hosted_byo_task_engines_run_on_the_orgs_executor_or_are_refused
+      file: crates/ah-rest-server/tests/hosted_boot_pg.rs
+      description: Against a real ephemeral PostgreSQL hosted cell, the SDK token a placed manager-harness session's executor redeems verifies, is scoped to the org and task, and its sessionId claim names the placed session
+      status: passing 2026-11-05
 
 *** Implementation Details
     - New crate =ah-badge-attribution= holds every producer-side rule so the producers attribute identically: =identity= canonicalizes remotes (=host/path=, scheme/user/port dropped, lowercased, =.git= stripped) and hashes =ah-badge-repo-v1:= / =ah-badge-project-v1:=; =git= reads Git through hardened plumbing (no system/global config, hooks, fsmonitor, replace objects or caller =GIT_*=) and returns only ids, dates and counts; =forge= recognizes =gh pr= / =glab mr= mutating commands and parses the request they report; =research= computes the blinded =brief_id= and maps the answering service to the provider enum.
@@ -111,6 +162,7 @@
     - Deep research: =ah ask --deep-research= (and =ah research=, which delegates) sends the recorder one =DeepResearchCompleted= IPC request per completed brief when =AH_RECORDER_IPC_SOCKET= is set; the IPC server refuses a non-digest =brief_id=; both recorder loops (=ah-tui/src/record.rs=) record =SessionDeepResearchCompleted= under the recorder's own session id. Best effort, 3 s deadline, never fails the ask.
     - =GitThroughputDerivation= / =DeepResearchDerivation= count only events whose =session_id= is the replayed session and whose fingerprints/ids are well-formed digests; per-session dedup on =(repo, commit)=, =(repo, forge, number, state)= and =brief_id=; =updated= requests are recorded, not counted. They are not yet registered in the server's =GET /api/v1/analytics= processor (M2's rollup consumes them).
     - The four =SessionEvent= variants, and the =DeepResearchCompleted= IPC request, are appended after every earlier variant so existing SSZ union indices are unchanged.
+    - SDK deep-research asks (operator decision 2026-11-05, "Session claim in token"): =SdkTokenClaims= gains the optional =sessionId= JWT claim (=session_id: Option<String>=, serde =default= + =skip_serializing_if=, so a token minted before it verifies unchanged; HS256 covers it like every claim), carried into =SdkAuthContext::session_id=. =SdkTokenIssuer::mint_session_launch_token= is its only minter, called from exactly the session-launch minters: =handlers/tasks.rs= =executor_launch_sdk_environment= (the =AgentHarbor= and =ManagerHarness= executor launches, naming the startup anchor session the executor runs as and fans its events out to) and =hosted_placement::dispatch_request= (a placed manager-harness session, naming =job.session_id=). =POST /tasks/{id}/sdk-token= (=ah exec=), =mint_operation_token= and =mint_token_for_role= stay claim-free. =handlers/sdk.rs= =record_sdk_deep_research_briefs= runs after a =deep-research= ask: it re-checks the claim with =sdk_auth::session_belongs_to_task= (the token's task's sessions listed through the token's tenant), then adds one =SessionDeepResearchCompleted= per completed result via =session_store.add_session_event= (durable log + =events.ahr=), using =ah_badge_attribution::research::{brief_id, provider_for}= over the returned content; every failure is logged and never fails the ask. The launch tokens are checked where they are delivered, not at the minting helper: the M19 executor e2e tests have the real launched loop driver and manager harness report the =AH_SDK_TOKEN= they received, and the hosted P1 placement test (=hosted_boot_pg=, real ephemeral PostgreSQL) verifies the token the executor redeems for a placed manager-harness session; each decodes it with the server's issuer and asserts the claim names the expected session.
     - Test count (operator decision 2026-11-04): =SessionRepoInventorySampleEvent.tracked_test_count= is =Option<u64>= (serde =default= + =skip_serializing_if = "Option::is_none"=, SSZ =Union[None, uint64]=, the encoding =TokenUsage='s optional counts already use); only the struct's layout changed, the variant keeps union index 46. =git::inventory= no longer counts test-looking source lines (=TEST_MARKER_PATTERN= removed) and reports =None=, since no test catalog or runner reports a count yet; =GitThroughputDerivation= writes no =field=tests= sample for =None=; the text renderings (REST event label, ACP bridge, =ah agent status=) use =test_count_label()=, which prints =tests unknown= rather than =0 tests=, and the ACP JSON carries =null=.
 
 *** Key Source Files
@@ -129,44 +181,198 @@
     - crates/ah-cli/src/ask.rs - =ah ask --deep-research= brief notification
     - crates/ah-analytics/src/badge.rs - =GitThroughputDerivation= and =DeepResearchDerivation=
     - crates/ah-analytics/src/store.rs - The six new =Metric= variants and =set_latest_sample=
+    - crates/ah-rest-server/src/sdk_auth.rs - The =sessionId= SDK token claim, =mint_session_launch_token= and =session_belongs_to_task=
+    - crates/ah-rest-server/src/handlers/sdk.rs - =record_sdk_deep_research_briefs=: attributing an SDK deep-research ask to the claimed session
+    - crates/ah-rest-server/src/handlers/tasks.rs - =executor_launch_sdk_environment=: the executor launch's session-claimed token
+    - crates/ah-rest-server/src/hosted_placement.rs - The placed manager-harness session's session-claimed token
 
 *** Outstanding Tasks
     - [X] Operator approval of the two original =*** Spec Changes= entries above: approved 2026-11-04 by the operator (relayed by fm-mgr), with the constraint that =project_fingerprint= never appears in public badge output or a public endpoint (now Privacy & Redaction Rules item 4 of the spec).
     - [X] Decide whether deep-research asks made through =POST /api/v1/ask= (SDK =ask()=) are attributed to the calling session: the operator decided (2026-11-04) that they count, attributed to the calling session when it is identifiable, and that nothing is recorded when it is not.
-    - [ ] Operator approval of the =approval: pending= Spec Changes entry above (partial test totals sum only the repositories with a reported count); it gates M2's rollup, not M1's code.
-    - [ ] Implement that decision (SDK asks attributed to the calling session). Blocked on an identity decision, so not implemented and the spec (item 6) is unchanged: no existing credential identifies the session calling =POST /api/v1/ask=. The only credential the route accepts is the SDK token (=Authorization: AhSdkToken=), whose claims name a task, a role, a subject (=<role>:<task>= or =operation:<id>=) and optionally an operation, never a session (=crates/ah-rest-server/src/sdk_auth.rs= =SdkTokenClaims=); a task has many sessions, and the main caller, an =ah exec= workflow loop, runs in no session at all (its task is opened with no agents). The session-bound credential, the session capability token (=AhSessionToken=, =AH_SESSION_TOKEN=), is accepted only on data endpoints and session tool routes, and one =Authorization= header carries one credential. Identifying the session therefore needs a new design, for example a session claim on SDK tokens minted for a session's launch, or a second, verified session-token header on =/ask= checked against the SDK token's task, plus the SDK wrappers sending it; that is an authentication change for a spend-bearing route and needs a human decision.
-    - [ ] Failures seen in the package suites of the changed crates on this host (2026-11-04, merged with =origin/agents=), all in code M1 does not touch or failing identically on =origin/agents=; none blocks M1: =ah-recorder= =every_enumerated_settings_source_is_still_in_the_pinned_claude_code= (issues/2026-10-22-settings-source-test-requires-the-mdm-domain-in-the-pinned-linux-claude-code.org); =ah-tui= =snapshot_indicator_*=, =test_grok_monitoring_capability_full= and model-default/question-followup tests (fail the same on =origin/agents=); =ah-agents= grok proxy env, PTY and sandbox-network tests (ambient command-trace =LD_PRELOAD=, issues/2026-11-04-the-command-trace-shim-replaces-a-childs-ld-preload-dropping-every-other-preloaded-library.org); =ah-rest-server= =acp_session_new_includes_model_catalog=, =devcontainer_oci_image_task_launch_live_*=, =rest_session_releases_its_git_workspace_*=, =a_multi_tenant_sweeps_git_processes_carry_no_ambient_credentials=; =ah-cli= about 190 e2e/integration failures of a partial full-package run (5216 of 5790 tests run; the serial e2e tail was stopped), among them =task::tests::integration_test_*=, =login_gemini_refuses_a_browser_signed_in_as_another_account= and =test_cli_renews_oss_session_with_refresh_token=. The M1 tests of every changed crate pass.
+    - [X] Operator approval of the formerly =approval: pending= Spec Changes entry above (partial test totals): the operator decided "Sum, marked partial" (2026-11-05, relayed by fm-mgr); the spec now flags a partial total in =telemetry-badge.json= (=tests_partial=) and renders it as a lower bound (=1,204+ tests=) on Card 8. M1 computes no test total, so this is a spec change only; M2's rollup implements it.
+    - [X] Implement that decision (SDK asks attributed to the calling session): the operator chose "Session claim in token" (2026-11-05, relayed by fm-mgr); implemented as described under Implementation Details and verified by =crates/ah-rest-server/tests/badge_sdk_ask_attribution.rs=. It had been blocked because no credential then identified the session calling =POST /api/v1/ask=: SDK token claims named a task, never a session, and the =ah exec= workflow loop runs in no session; tokens minted for that loop still carry no claim and record nothing.
+    - [X] Recorded (not M1 work): failures seen in the package suites of the changed crates on this host (2026-11-04, merged with =origin/agents=), all in code M1 does not touch or failing identically on =origin/agents=; none blocks M1: =ah-recorder= =every_enumerated_settings_source_is_still_in_the_pinned_claude_code= (issues/2026-10-22-settings-source-test-requires-the-mdm-domain-in-the-pinned-linux-claude-code.org); =ah-tui= =snapshot_indicator_*=, =test_grok_monitoring_capability_full= and model-default/question-followup tests (fail the same on =origin/agents=); =ah-agents= grok proxy env, PTY and sandbox-network tests (ambient command-trace =LD_PRELOAD=, issues/2026-11-04-the-command-trace-shim-replaces-a-childs-ld-preload-dropping-every-other-preloaded-library.org); =ah-rest-server= =acp_session_new_includes_model_catalog=, =devcontainer_oci_image_task_launch_live_*=, =rest_session_releases_its_git_workspace_*=, =a_multi_tenant_sweeps_git_processes_carry_no_ambient_credentials=; =ah-cli= about 190 e2e/integration failures of a partial full-package run (5216 of 5790 tests run; the serial e2e tail was stopped), among them =task::tests::integration_test_*=, =login_gemini_refuses_a_browser_signed_in_as_another_account= and =test_cli_renews_oss_session_with_refresh_token=. The M1 tests of every changed crate pass. 2026-11-05 (SDK ask attribution): the ah-rest-server subsets the change drives (lib tests of sdk_auth, hosted_placement, handlers::sdk, handlers::tasks, ask_service, middleware::tenant, data_auth, and the sdk_*, badge_*, complete_rest_m19_sdk, complete_rest_m2_task_lifecycle, data_endpoint_auth, tenant_isolation, wa5_admission, gw_operations and login_mailboxes_api binaries) ran 312 tests, all passing; clippy -D warnings is clean for ah-rest-server and its tests. Review rerun (2026-11-05): the six badge_sdk_ask_attribution tests, complete_rest_m19_sdk, managed_executor_placement and the whole Postgres-gated hosted_boot_pg binary under scripts/with-ephemeral-postgres.sh (73 tests, all passing, none skipped); the ah-rest-server lib modules sdk_auth, hosted_placement, handlers::sdk, handlers::tasks, ask_service, middleware::tenant, data_auth with the badge_*, sdk_*, complete_rest_m2_task_lifecycle, data_endpoint_auth, tenant_isolation, wa5_admission, gw_operations, login_mailboxes_api and allowed_tools_task_refusals binaries (293 tests, all passing); the M1 tests of ah-analytics, ah-command-trace-server, ah-badge-attribution and ah-rest-api-contract (33, all passing); clippy -D warnings clean.
 
 ** M2: Per-user badge rollup store, cross-session deduplication, and opt-in privacy configuration
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Add database migration in =crates/ah-local-db= creating =user_telemetry_badge_configs=, =badge_attributed_commits=, =badge_attributed_prs=, and =badge_user_rollups=.
-    - [ ] Implement cross-session commit deduplication by =(user_id, repo_fingerprint, commit_sha)= and =(user_id, repo_fingerprint, patch_id_sha256)= so cherry-picked or rebased Agent Harbor commits never double-count commits or LOC deltas.
-    - [ ] Implement =UserBadgeRollup= in =crates/ah-analytics/src/user_rollup.rs= computing rolling =7d=, =30d=, and =90d= totals for LLM tokens (cached/input/output), agent families, autonomous sessions, prevented halts, deep research briefs, Git throughput, and latest per-repo tracked LOC/test inventory.
-    - [ ] Implement =TelemetryBadgeConfig= default-off gate and per-category visibility redaction (=expose_token_counts=, =expose_agent_families=, =expose_autonomous_sessions=, =expose_deep_research=, =expose_git_throughput=, =expose_codebase_totals=).
+    - [X] Add database migration in =crates/ah-local-db= creating =user_telemetry_badge_configs=, =badge_attributed_commits=, =badge_attributed_prs=, and =badge_user_rollups=.
+    - [X] Implement cross-session commit deduplication by =(user_id, repo_fingerprint, commit_sha)= and =(user_id, repo_fingerprint, patch_id_sha256)= so cherry-picked or rebased Agent Harbor commits never double-count commits or LOC deltas.
+    - [X] Implement =UserBadgeRollup= in =crates/ah-analytics/src/user_rollup.rs= computing rolling =7d=, =30d=, and =90d= totals for LLM tokens (cached/input/output), agent families, autonomous sessions, prevented halts, deep research briefs, Git throughput, and latest per-repo tracked LOC/test inventory.
+    - [X] Implement =TelemetryBadgeConfig= default-off gate and per-category visibility redaction (=expose_token_counts=, =expose_agent_families=, =expose_autonomous_sessions=, =expose_deep_research=, =expose_git_throughput=, =expose_codebase_totals=).
+    - [X] (Operator decision 2026-11-06) Attribute a single-user installation's sessions with no recorded task creator to its local owner, the deployment owner the CLI and WebUI sign in as.
+    - [X] (Operator decision 2026-11-06) Scope a badge per user across every organization: migration =20261107000400_telemetry_badge_orgs= (SQLite and PostgreSQL, pinned) records each ledger row's organization, adds =hidden_org_ids= to =TelemetryBadgeConfig= and the organization opt-out table; the materialization replays only sessions of feeding organizations and counts only ledger rows counted under one; an opt-out change or a hidden-organizations save invalidates the materialized rollups; the included-organizations list is computed for the settings (M4/M5 serve it).
+    - [X] (Operator decision 2026-11-06) Classify the badge relations on the hosted plane as class B (user-scoped, cross-tenant), reachable only through the dedicated badge service role: ah-migrate convergence, boot posture checks, and a pool that assumes the role.
+    - [X] (Operator decision 2026-11-06) Fill in the patch id of a commit first recorded without one when it is re-observed with one, merging it into the row of the same change when another row already holds that patch id.
 
 *** Verification
     - test_name: test_badge_commit_deduplication_across_sessions_and_rebases
       file: crates/ah-analytics/tests/badge_attribution.rs
       description: Replaying two sessions that touch the same commit SHA or rebase patch_id counts the commit and its +LOC/-LOC exactly once for the user
-      status: pending
+      status: passing 2026-11-05
     - test_name: test_telemetry_badge_config_default_off_and_category_redaction
       file: crates/ah-rest-server/tests/telemetry_badge_privacy.rs
       description: Badge config defaults to enabled=false and disabling individual visibility flags masks only those categories in the rollup output
-      status: pending
+      status: passing 2026-11-05
+    - test_name: analytics_endpoint_counts_a_session_s_badge_attribution
+      file: crates/ah-rest-server/tests/telemetry_badge_privacy.rs
+      description: Over the real bound server, GET /api/v1/analytics now replays the badge derivations: a session's attributed commit (recorded twice), its lines and its brief appear once as session-tier counters, and a frame attributed to another session does not
+      status: passing 2026-11-05
+    - test_name: rebased_and_cherry_picked_commits_keep_their_patch_id
+      file: crates/ah-badge-attribution/tests/git_attribution.rs
+      description: Against a real repository, a rebased and a cherry-picked commit keep the commit's blinded patch_id_sha256 while their ids change; a different change has another id; a merge and an empty commit have none; the event carries the digest
+      status: passing 2026-11-05
+    - test_name: windows_include_their_edges_and_nothing_after_now
+      file: crates/ah-analytics/tests/user_badge_rollup.rs
+      description: Every window is [now - length, now] inclusive at both edges, for events and ledger rows; one second outside an edge, and anything after now, is excluded
+      status: passing 2026-11-05
+    - test_name: session_categories_roll_up_per_window
+      file: crates/ah-analytics/tests/user_badge_rollup.rs
+      description: Tokens by direction, agent families, completed + active runs (a failed session is not a run), deduplicated recoveries and briefs with providers, per window
+      status: passing 2026-11-05
+    - test_name: tracked_totals_and_the_partial_test_total
+      file: crates/ah-analytics/tests/user_badge_rollup.rs
+      description: Latest inventory per repository; the test total is unknown (never 0) when no repository reported, the sum marked partial when some did, exact when all did (a reported 0 counts); a later sample without a count keeps the earlier one; foreign and stale samples are ignored
+      status: passing 2026-11-05
+    - test_name: default_off_gate_and_each_redaction_flag_alone
+      file: crates/ah-analytics/tests/user_badge_rollup.rs
+      description: The default config exposes nothing, enabled-with-defaults hides every category, each flag alone exposes exactly its category, and the token breakdown shows only with the token counts
+      status: passing 2026-11-05
+    - test_name: buckets_and_the_materialized_form
+      file: crates/ah-analytics/tests/user_badge_rollup.rs
+      description: The 5-minute bucket start, and a materialized rollup's JSON carries no fingerprint, commit id or session id and round-trips
+      status: passing 2026-11-05
+    - test_name: telemetry_badge_storage_on_sqlite
+      file: crates/ah-local-db/tests/telemetry_badges.rs
+      description: On a migrated SQLite file, settings default off and save with growing revisions, a taken handle is a conflict, a save invalidates the materialized rollup, the commit ledger counts once by id and by patch id (row moves to the newest id, first lines kept, another repository and another user separate, no patch id never matches), sixteen concurrent writers of one change under two ids leave one row counted once, the request ledger folds opened/merged and admits nothing on an update alone, and a user's sessions are their tasks' sessions
+      status: passing 2026-11-05
+    - test_name: telemetry_badge_storage_on_postgres
+      file: crates/ah-local-db/tests/telemetry_badges.rs
+      description: The same scenarios on the ephemeral PostgreSQL of scripts/with-ephemeral-postgres.sh (fails, never skips, without DATABASE_URL)
+      status: passing 2026-11-05
+
+    - test_name: telemetry_badge_storage_on_sqlite (organizations, owner, patch-id merge)
+      file: crates/ah-local-db/tests/telemetry_badges.rs
+      description: The same storage run also covers the follow-up: a commit recorded without a patch id and re-observed with the patch id another row holds merges into one row (first form's lines, earliest/latest times, newest id); each ledger row records its organization, moves to a feeding organization's observer when its own is excluded or unrecorded and stays when only an excluded organization saw it (commits, rebases, requests); a user's sessions span organizations and the local owner also owns unattributed ones; the organization opt-out round-trips and drops every materialized rollup; hidden organizations round-trip normalized
+      status: passing 2026-11-07
+    - test_name: telemetry_badge_storage_on_postgres (organizations, owner, patch-id merge)
+      file: crates/ah-local-db/tests/telemetry_badges.rs
+      description: The same follow-up scenarios on the ephemeral PostgreSQL
+      status: passing 2026-11-07
+    - test_name: badge_scope_local_owner_org_opt_out_and_hidden_orgs
+      file: crates/ah-rest-server/tests/telemetry_badge_privacy.rs
+      description: Over the production stores and real recorded events, the single-user local owner owns unattributed sessions (another user does not; a multi-tenant request without a user has no badge); one user's badge spans organizations; an organization's opt-out removes its tokens and its own commits from the badge and invalidates the materialized rollup at once, while a commit another organization's session observed keeps counting; hiding an organization does the same for that user and its save invalidates the rollup; the included-organizations list marks each state; no organization id reaches the public rollup; an opt-out that commits while a rollup is being computed (a SQLite trigger reproduces the interleaving) does not leave that rollup materialized
+      status: passing 2026-11-07
+    - test_name: hosted_badge_relations_are_reachable_only_through_the_badge_service_role
+      file: crates/ah-rest-server/tests/hosted_rls_boot.rs
+      description: On the real full-current hosted catalog (PostgreSQL), the request login is refused on all five badge relations; the badge service pool (request login assuming the badge role) records and reads one user's ledger across two organizations, another user's apart, the settings, the opt-out (dropping every materialized rollup) and the rollup; the real hosted boot accepts the posture and refuses a request SELECT, a PUBLIC SELECT, an inheritable badge membership, a service policy widened to every role, unforced RLS and a worker grant, then boots again once reverted
+      status: passing 2026-11-07
+
+*** Spec Changes
+    - spec: specs/Public-Telemetry-Badges.md
+      sections: Session-Level Git & PR Attribution in .ahr Recordings (item 4, SessionGitCommitAttributed); Analytics Store & Rollup Extensions (derivation validation)
+      summary: Adds the patch_id_sha256 field the ledger's secondary key needs and no M1 event carried: hex(SHA256("ah-badge-patch-v1:" || git patch-id --stable of the commit's diff-tree -p -M --root patch)), empty for a merge or an empty commit and for JSON recorded before the field existed; private like the fingerprints. Derivations and the ledger refuse a patch id that is neither empty nor 64 lowercase hex.
+      commits: 3833a27ae
+      approval: approved 2026-11-06 by operator (relayed by fm-mgr)
+    - spec: specs/Public-Telemetry-Badges.md
+      sections: Server-Side Verification & Deduplication (item 2, Commit & PR Deduplication Ledger)
+      summary: States what the spec left open: a session belongs to the user who created its task (tasks.created_by_user_id); a commit id already in the ledger only widens its observation times; the same patch id in the same repository is the same change, whose row moves to the most recently observed id and keeps its first line counts; another repository's copy is a different commit; a commit counts in the windows at the earliest observation of any of its forms; opened/merged requests fold into one row (merged final, earliest times kept, newest head), and an updated observation alone admits no request.
+      commits: 3833a27ae
+      approval: approved 2026-11-06 by operator (relayed by fm-mgr)
+    - spec: specs/Public-Telemetry-Badges.md
+      sections: Analytics Store & Rollup Extensions (What each window counts; retention window); HTTP Endpoints & Caching Contract (Rate Limiting & Pre-Computed Materialization)
+      summary: Events count in a window by their own timestamps, nothing after the evaluation instant; autonomous sessions are sessions with activity in the window that are in progress or completed (failed, cancelled, stopped, finished and reclaimed are not runs); agent families are the agent display names of sessions with activity in the window; the retention window is 90 days, and the active project count takes commit projects only (only commit events carry a project fingerprint). The rollup materialized in a 5-minute bucket is evaluated at the bucket's start, and its row records the bucket and the configuration revision; a save deletes it in the save's transaction.
+      commits: 3833a27ae
+      approval: approved 2026-11-06 by operator (relayed by fm-mgr)
+    - spec: specs/Public-Telemetry-Badges.md
+      sections: Privacy & Opt-In Controls (opening paragraph); Privacy & Redaction Rules (item 2)
+      summary: Every visibility flag defaults to false, not only enabled, matching the initiative's "default-off per-category opt-in"; and the token breakdown shows only together with expose_token_counts, since the split sums to the total it would otherwise reveal.
+      commits: 3833a27ae
+      approval: approved 2026-11-06 by operator (relayed by fm-mgr)
+    - spec: specs/Public-Telemetry-Badges.md
+      sections: Privacy & Redaction Rules (item 2, last sentence)
+      summary: Split out of the entry above, into which the M2 review folded it after the entry was written. expose_codebase_totals shows the tracked code, documentation and test totals but not how many repositories they span; a repository count belongs to expose_project_and_repo_counts alone (the public rollup had carried the inventory's repository count under the codebase flag). The code keeps this, the stricter behaviour.
+      commits: 3833a27ae
+      approval: pending
+    - spec: specs/Public-Telemetry-Badges.md
+      sections: Server-Side Verification & Deduplication (item 2, "Who the user is")
+      summary: Operator decision 2. On a single-user installation a session of a task with no recorded creator belongs to the installation's local owner, the deployment owner that the CLI's ah login session and the WebUI sign-in authenticate as (Self-Hosted-Fleet.md §3.1, the deployment's fixed owner id, the principal self-enrollment anchors to); a task an [auth.api_keys] key attributed to a named user stays that user's; on a multi-tenant deployment such a session still belongs to no badge. No configurable local owner identity exists, so none was added: the existing deployment owner is the identity.
+      commits: c55feb625
+      approval: approved 2026-11-06 by operator (relayed by fm-mgr)
+    - spec: specs/Public-Telemetry-Badges.md
+      sections: Privacy & Opt-In Controls (new "Badge Scope Across Organizations"; Configuration Schema, hidden_org_ids); HTTP Endpoints & Caching Contract §3
+      summary: Operator decision 3. A badge is per user and aggregates the user's sessions in every organization by default. An organization can opt out (its sessions then never feed any badge), and a user can hide chosen organizations from their badge (TelemetryBadgeConfig.hidden_org_ids). The settings show the included-organizations list with these options; organization ids never appear publicly. The five badge relations (the four of M2 and org_telemetry_badge_settings) are user-scoped cross-tenant data, read and written only through the dedicated badge service path.
+      commits: c55feb625
+      approval: approved 2026-11-06 by operator (relayed by fm-mgr)
+    - spec: specs/Hosted-Tenant-Isolation.md
+      sections: Classes (new class B); Principals (ah_badge_service)
+      summary: Operator decision 3, its hosted half. The badge relations form a class of their own, B: user-scoped data that crosses tenants, on which the request login holds nothing and which only the dedicated badge service path reads or writes. How that path is built is the pending entry below.
+      commits: c55feb625
+      approval: approved 2026-11-06 by operator (relayed by fm-mgr)
+    - spec: specs/Public-Telemetry-Badges.md
+      sections: Server-Side Verification & Deduplication (item 2, Commit ledger rules, first sentence)
+      summary: Operator decision 4. A commit id already in the ledger gives the row the observation's patch id when the row has none, so a commit first recorded before patch ids existed is matched by change once it is seen with one.
+      commits: c55feb625
+      approval: approved 2026-11-06 by operator (relayed by fm-mgr)
+    - spec: specs/Public-Telemetry-Badges.md
+      sections: §2 item 2 (Commit ledger rules, the merge; new "Organization of a row"); Badge Scope Across Organizations (which organizations the list holds, an opted-out one cannot be shown, every rollup dropped on an opt-out change); Privacy & Redaction Rules item 3 (organization names or ids)
+      summary: The implementation details the operator's decisions left open, decided here and not yet approved. (a) A re-observed commit whose patch id another row already holds merges with that row, keeping the first observed form's lines, first session and organization, the earliest and latest times and the newest id. (b) Each ledger row records the organization of its first observer; a row whose organization is excluded or unrecorded (older builds) moves to the next feeding observer's organization, and does not count until then. (c) The included-organizations list holds the organizations of the user's sessions and ledger rows plus the hidden ones; an opted-out organization cannot be shown by the user. (d) An opt-out change drops every materialized rollup. (e) Organization names and ids are added to what a public output never carries.
+      commits: c55feb625
+      approval: pending
+    - spec: specs/Hosted-Tenant-Isolation.md
+      sections: Principals (ah_badge_service); new "Badge service relations"; Enforcement (product boot checks; known gaps)
+      summary: How the class B path the operator decided is built, not yet approved. The badge service path is a NOLOGIN, NOINHERIT role whose only member is the request login, with SET but no INHERIT, assumed with SET ROLE by the badge service's own pool; each relation keeps the forced floor of its scope plus one constant-true policy for that role; the request login holds nothing; the hosted badge path lists a user's sessions per organization in that organization's signed transaction. The boot checks verify the role and each relation exactly, and the platform's catalog guardrail checks the user-keyed badge relations' ah_user_isolation floor as it does the personal vault's.
+      commits: c55feb625 053c36ed2
+      approval: pending
+    - spec: specs/Public-Telemetry-Badges.md
+      sections: Session-Level Git & PR Attribution in .ahr Recordings (item 4, SessionGitCommitPatchId); Analytics Store & Rollup Extensions (derivation validation)
+      summary: Recorded in review: the first entry above approved the patch id as a field of SessionGitCommitAttributed, as 3833a27ae wrote it. f278fb110 (Live-Upgrades LU-AREQ7, recorded in no milestone's Spec Changes) moved it into its own SessionGitCommitPatchId event emitted right after the commit event, so the commit event keeps the layout the previous pin decodes; the digest and its validation are unchanged, a build that predates the event drops it and still counts the commit, and the ledger fills in a patch id that arrives after its commit. Needs the operator's confirmation that the approval covers the event form.
+      commits: f278fb110
+      approval: pending
 
 *** Implementation Details
     - Materialize =badge_user_rollups= on a 5-minute bucket boundary and invalidate immediately on =PUT /api/v1/user/telemetry-badge-config=.
+    - Shared types live in =ah-domain-types::telemetry_badge= (=TelemetryBadgeConfig=, =TelemetryBadgeVisibility=, =BadgeWindow=, =BadgeTheme=, the ledger observation and row types), because =ah-local-db= (which must not depend on the REST contract) stores them and =ah-analytics= reads them. =TelemetryBadgeConfig::default()= is disabled with every flag off.
+    - Producer: =ah_badge_attribution::git::patch_id= pipes the commit's =diff-tree -p -M --root= patch through =git patch-id --stable= (hardened plumbing) and =identity::patch_id_digest= blinds it; =commit_stats= fills =CommitStats::patch_id_sha256= for non-merge commits, so both producers (=session_git= finalization and the command-trace observer) carry it. Since =f278fb110= (Live-Upgrades LU-AREQ7, pin-to-pin wire compatibility) the digest no longer rides on =SessionGitCommitAttributedEvent=, whose layout is back to M1's: =ah_badge_attribution::commit_events= emits a separate =SessionGitCommitPatchId= event right after the commit event, and =ledger_observations= joins it to its commit by repository and commit id (a patch id that arrives after its commit fills the row in, see the ledger rules).
+    - Migration =20261105000100_telemetry_badges= (SQLite and PostgreSQL, pinned in =migration_checksums.sha384=): =user_telemetry_badge_configs= (user-keyed, 0/1 flags with CHECKs, unique =handle=, =revision=), =badge_attributed_commits= (PK =(user_id, repo_fingerprint, commit_sha)=, partial unique index on =(user_id, repo_fingerprint, patch_id_sha256)=), =badge_attributed_prs= (PK =(user_id, repo_fingerprint, forge_kind, pr_number)=, =forge_verified= for M3) and =badge_user_rollups= (one row per user: bucket, config revision, rollup JSON). Migration =20261107000400_telemetry_badge_orgs= adds each ledger row's =org_id= (backfilled from its first session), =user_telemetry_badge_configs.hidden_org_ids= (a JSON array) and =org_telemetry_badge_settings=, within the lineage rules (only added columns, their backfill and a new table). On the hosted plane all five are class B: ah-migrate gives each the forced floor of its scope and one constant-=true= policy for the NOLOGIN badge service role, whose only member is the request login with SET and no INHERIT.
+    - =ah_local_db::telemetry_badges=: =TelemetryBadgeConfigStore= (=get= returns the default at revision 0 for a user who never saved; =save= upserts, bumps the revision and deletes the user's =badge_user_rollups= row in one transaction — the invalidation hook M4's =PUT= calls through =ah_rest_server::telemetry_badges::save_telemetry_badge_config=; a taken handle is =Error::Conflict=), =BadgeLedgerStore= (=record_commit= / =record_pull_request= as single self-deciding statements, retried from the top when a uniqueness race is lost; =owned_sessions= joins =sessions= to =tasks.created_by_user_id= and returns each session's organization) and =BadgeUserRollupStore=.
+    - =ah_analytics::ledger_observations= extracts the ledger's input from a session's events under the derivations' own validation (shared =valid_commit= / =valid_request=). =compute_user_badge_rollup= replays each session's in-window events through the default generic derivations plus =PreventedHaltsDerivation=, =DeepResearchDerivation= and (90 d only, for inventory) =GitThroughputDerivation=, and counts Git throughput from the ledger rows. =public_badge_rollup= is the default-off gate and per-category redaction (=None= marks a private category).
+    - =ah_rest_server::telemetry_badges::user_badge_rollup= serves the stored row when its bucket and config revision match, else replays the user's sessions into the ledger, computes the rollup at the bucket start and stores it; =public_user_badge_rollup= computes nothing for a disabled badge.
+    - Follow-up (operator decisions 2026-11-06): the service takes a =BadgeOwner= (=for_principal= / =for_user=; the single-user deployment owner also owns unattributed sessions). The materialization computes the excluded organizations (opted out ∪ hidden), skips their sessions, records each observation with its session's organization (=BadgeObserver=; a row counted under an excluded or unrecorded organization moves to the observer's), and keeps only ledger rows counted under a feeding organization. =record_commit= fills a missing patch id and, when another row holds it, merges the two rows in one transaction (=merge_into_patch_holder=). =BadgeOrgSettingsStore::save= drops every materialized rollup in its transaction, and =user_badge_rollup= reads the opt-outs again after storing a rollup and drops it when they moved meanwhile (an opt-out committed during the computation ran its delete before the store); =badge_org_inclusions= is the settings list. =GET /api/v1/analytics= now registers =GitThroughputDerivation= and =DeepResearchDerivation= (authenticated, tenant-scoped; the fingerprint buckets never reach a public output).
 
 *** Key Source Files
-    - crates/ah-analytics/src/user_rollup.rs
-    - crates/ah-local-db/src/lib.rs
-    - crates/ah-rest-server/src/handlers/analytics.rs
+    - crates/ah-analytics/src/user_rollup.rs - =UserBadgeRollup=, =compute_user_badge_rollup=, =public_badge_rollup=
+    - crates/ah-analytics/src/badge.rs - =ledger_observations= and the shared event validation
+    - crates/ah-local-db/src/lib.rs - Re-exports of the badge stores
+    - crates/ah-local-db/src/telemetry_badges.rs - Settings store, per-user ledger, materialized rollup store
+    - crates/ah-local-db/migrations/20261105000100_telemetry_badges.up.sql - The four tables (PostgreSQL half under =migrations/postgres/=)
+    - crates/ah-domain-types/src/telemetry_badge.rs - Shared config, window, observation and ledger types
+    - crates/ah-badge-attribution/src/git.rs - =patch_id=
+    - crates/ah-rest-api-contract/src/types.rs - =SessionGitCommitPatchIdEvent= (=SessionEvent::SessionGitCommitPatchId=, since =f278fb110=)
+    - crates/ah-rest-server/src/telemetry_badges.rs - Materialization per 5-minute bucket, default-off gate, config save with invalidation
+    - crates/ah-rest-server/src/handlers/analytics.rs - The badge derivations registered in =GET /api/v1/analytics=
+    - crates/ah-local-db/migrations/20261107000400_telemetry_badge_orgs.up.sql - Ledger row organization, hidden organizations, organization opt-out (PostgreSQL half under =migrations/postgres/=)
+    - crates/ah-migrate/src/lib.rs - =badge_service_role_sql=, =converge_badge_service= (hosted class B)
+    - crates/ah-rest-server/src/dependencies.rs - =validate_real_hosted_badge_service_role=, =validate_real_hosted_badge_relation=
+    - crates/ah-rest-server/tests/hosted_rls_boot.rs - The badge service path isolation test
+
+*** Outstanding Tasks
+    - [X] Operator approval of the four original Spec Changes entries (approved 2026-11-06 by operator, relayed by fm-mgr), except the codebase-totals repository count the review folded into the fourth, now its own entry.
+    - [ ] Operator approval of the four =approval: pending= Spec Changes entries above (the codebase-totals repository count; the implementation details of the organization scope and the patch-id merge; the class B mechanics in Hosted-Tenant-Isolation.md; the SessionGitCommitPatchId event form of =f278fb110=). Until then M2 stays =partially_completed=.
+    - [X] Decided 2026-11-06 by the operator (relayed by fm-mgr) and done in M2: class B, the dedicated badge service role (see Spec Changes). The question as recorded: for M4 (recorded here because M2 creates the relations), the hosted posture of the four user-keyed tables. They carry no tenant column, so the tenant guardrail does not classify them, and nothing hosted reads them in M2; before M4 mounts the badge endpoints on the hosted plane they need a classification and convergence (for example class S, forced =ah_user_isolation= on =user_id=, as the personal vault has) with a boot posture check — =specs/Hosted-Tenant-Isolation.md= § Classes. The materialization also lists a user's sessions across organizations, which a request signed for one organization cannot see under the forced floor.
+    - [X] Decided 2026-11-06 by the operator (relayed by fm-mgr) and done in M2: the local owner (=BadgeOwner=). The question as recorded: for M4, single-user deployments record no =tasks.created_by_user_id= (=handlers/tasks.rs= deliberately records no synthetic owner), so their sessions belong to no user's badge. Which user a single-user installation's badge belongs to is a product decision M4 must get before it serves one there.
+    - [X] Recorded (not M2 work): in the =ah-local-db= package run (751 tests, 2026-11-05) the one failure is =sds3_migration interrupted_migration_resumes_and_keeps_one_copy= (SIGSEGV), code M2 does not touch; it passed when rerun alone (=just test-rust-package-focused ah-local-db interrupted_migration_resumes_and_keeps_one_copy=), so it is intermittent; the test body had passed and the process crashed at exit, filed as =issues/2026-11-05-sds3-migration-test-process-segfaults-at-exit-after-passing.org=. A review rerun of the whole package (=env -u LD_PRELOAD just test-rust-package-focused ah-local-db=, 2026-11-05) passed all 751, PostgreSQL included. Every other test of the changed crates passed: =ah-domain-types= badge tests, =ah-badge-attribution= (25), =ah-analytics= (61), =ah-local-db= (750 of 751), =ah-rest-api-contract= (376, after regenerating =public-repo/api/openapi.json= for the new field), =ah-command-trace-server= badge tests, and the =ah-rest-server= binaries =telemetry_badge_privacy=, =badge_session_git_attribution=, =badge_sdk_ask_attribution= and =sse_event_filtering_tests= (15 passed, 4 pre-existing =#[ignore]=); clippy =-D warnings= clean on the six changed crates with all targets; prek clean on every changed file.
+    - [X] Review (2026-11-05). Fixed: the public rollup carried the inventory's repository count under =expose_codebase_totals=, which leaked a repository count that =expose_project_and_repo_counts= hides. Public output now uses =PublicCodebaseTotals= (code, documentation, tests), and =default_off_gate_and_each_redaction_flag_alone= asserts that no flag alone emits a repository count. The fourth pending Spec Changes entry records the rule. Added a concurrent-writer scenario to both =telemetry_badge_storage_*= tests: sixteen writers of one change under two ids leave one row, counted once. Reran under =env -u LD_PRELOAD=, all green: =ah-badge-attribution= 25, =ah-domain-types= 312, =ah-rest-api-contract= 376 (5 pre-existing skips), =ah-local-db= 751 (PostgreSQL included), =ah-analytics= 61, =ah-command-trace-server= =badge_attribution= 3, and =ah-rest-server= 76: =telemetry_badge_privacy=, =badge_session_git_attribution=, =badge_sdk_ask_attribution=, =hosted_rls_boot=, =migrations=, =sse_event_filtering_tests= and the analytics / session_git lib tests. The 4 ignored tests are =sse_event_filtering_tests='s =NOT YET IMPLEMENTED= SSE filters, pre-existing in a file M2 does not touch.
+    - [X] Decided 2026-11-06 by the operator (relayed by fm-mgr) and done in M2: a commit first recorded without a patch id gains it, and merges with the row of the same change, when re-observed with one (=late_patch_id= in =crates/ah-local-db/tests/telemetry_badges.rs=).
+    - [X] Follow-up verification (2026-11-07, after merging =origin/agents= =b72776842=, all under =env -u LD_PRELOAD=): =ah-local-db= package 755 tests, 754 passed on the first run; the one failure was the new PostgreSQL scenario's test fixture (an organization row the =tasks= foreign key needs), fixed, and =telemetry_badges= then passed on SQLite and PostgreSQL. =ah-analytics= 61/61, =ah-migrate= 7/7, =ah-domain-types= 312/313 (the one failure is =default_model_ids_have_one_source_of_truth=, the pre-existing =issues/2026-11-05-fleet-manager-config-default-hard-codes-the-opus-model-outside-model-defaults.org=, code M2 does not touch). =ah-rest-server= subset 41/41: the whole =hosted_rls_boot= binary (every hosted boot now runs the badge checks), =telemetry_badge_privacy=, =badge_session_git_attribution=, =badge_sdk_ask_attribution=, =migrations= and the =telemetry_badges= lib tests. =cargo clippy --all-targets -D warnings= clean on the five changed crates; prek clean on every changed file (after its formatters' fixes). Filed =issues/2026-11-07-hosted-test-fixture-teardown-does-not-drop-the-badge-service-role.org= (the fix belongs in the =platform= submodule).
+    - [X] Follow-up review (2026-11-07). Fixed: (1) An organization opt-out committing while a rollup was being computed left that rollup, computed under the old setting, materialized for the rest of its 5-minute bucket (the opt-out's delete ran before the store). =user_badge_rollup= now rereads the opt-outs after storing and drops the row when they moved; =badge_scope_local_owner_org_opt_out_and_hidden_orgs= reproduces the interleaving with a trigger and fails without the fix. (2) Spec Changes: the two entries that named two spec files are split per file (the format takes one file per entry), the class B mechanics in =Hosted-Tenant-Isolation.md= get their own pending entry, and the patch id's move into =SessionGitCommitPatchId= by =f278fb110=, recorded in no milestone, gets a pending entry; the stale Implementation Details and Key Source Files lines about =SessionGitCommitAttributedEvent.patch_id_sha256= and =user_session_ids= are corrected. Confirmed: the flipped =late_patch_id= assertion (two rows became one) is operator decision 4 itself, and the new assertions are stricter (lines, times, id and first session of the merged row). Reran under =env -u LD_PRELOAD=: =ah-local-db= 755/755 (PostgreSQL included), =ah-analytics= 61/61, =ah-migrate= 7/7, =ah-domain-types= 312/313 (the known =default_model_ids_have_one_source_of_truth=, not M2 code), =ah-rest-server= 105/105 (=hosted_rls_boot= and =hosted_boot_pg= whole, =telemetry_badge_privacy=, =badge_session_git_attribution=, =badge_sdk_ask_attribution=, =migrations=, the =telemetry_badges= and =dependencies= lib tests); clippy =-D warnings= clean on the five crates with all targets.
+    - [X] Platform follow-ups of the class B role, done in review (2026-11-07): platform =4391982= adds the badge service role to the hosted fixture footprint (=hosted_fixture_role_names=, so the guard releases it and the leak checks see it) and to =ah-migrate-hosted='s =drop_bridge_roles=, and extends the catalog guardrail to the user-keyed badge relations' =ah_user_isolation= floor (shown to fail when the floor is dropped on =badge_user_rollups=). The =platform= pin moved to it (=053c36ed2=); =issues/2026-11-07-hosted-test-fixture-teardown-does-not-drop-the-badge-service-role.org= is resolved and the two gaps are gone from =Hosted-Tenant-Isolation.md=. Platform tests: =hosted_fixture_role_names_cover_the_whole_cluster_global_footprint=, =every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap=, =migrator_forces_split_vault_isolation_through_the_request_login= and =prepared_serving_pg= (14/14), clippy =-D warnings= clean on =ah-platform-api= and =ah-migrate-hosted=; after the merge of =origin/agents= the =ah-rest-server= subset above passed again on the moved pin (105/105).
+    - [X] Recorded (not M2 work): after merging =origin/agents= (=7deafd11f=), the =ah-rest-server= subset still passes (70). =ah-domain-types= has one new failure, =model_defaults::tests::default_model_ids_have_one_source_of_truth=, caused by the =opus= literal that =a52db5fb6= put in =crates/ah-config-types/src/manager.rs=. Filed as =issues/2026-11-05-fleet-manager-config-default-hard-codes-the-opus-model-outside-model-defaults.org=.
 
 ** M3: Optional forge webhook PR merge confirmation for AH-attributed sessions
    :PROPERTIES:
@@ -205,6 +411,10 @@
     - [ ] Implement a pure, zero-external-dependency SVG renderer producing the 880x232 2x4 card layout (and 880x128 =compact=true= layout) for =theme=dark|light= and =window=7d|30d|90d= matching =docs/assets/zah-telemetry.svg=.
     - [ ] Mount =GET /badges/users/:handle/telemetry.svg=, =GET /api/v1/users/:handle/telemetry-badge.json=, and =GET/PUT /api/v1/user/telemetry-badge-config= in =crates/ah-rest-server=.
     - [ ] Emit deterministic =ETag=, =Cache-Control: public, max-age=300, stale-while-revalidate=3600=, =Cross-Origin-Resource-Policy: cross-origin=, and =Content-Security-Policy= headers, returning =304 Not Modified= on matching =If-None-Match= and a constant-shape =404 Not Found= SVG when disabled.
+    - [ ] (From M2, operator decision 2026-11-06) =GET /api/v1/user/telemetry-badge-config= returns the user's included-organizations list (=ah_rest_server::telemetry_badges::badge_org_inclusions=: each organization included, hidden by the user, or opted out) and =PUT= accepts =hidden_org_ids=; organization ids appear in no public output.
+    - [ ] (From M2, operator decision 2026-11-06) An organization-scoped endpoint through which an administrator of the organization sets its badge opt-out (=save_org_badge_opt_out=).
+    - [ ] (From M2) Resolve the badge owner with =BadgeOwner::for_principal= on authenticated routes and =BadgeOwner::for_user= after the handle lookup on public routes, so a single-user installation's badge is its local owner's.
+    - [ ] (From M2) Hosted serving of the badge: open the badge service pool (=ah_local_db::connect_badge_service_pool= on the serving URL with =hosted_badge_service_role=) for every badge store, and list a user's sessions per organization in that organization's signed transaction on the request login (the badge role holds nothing on =sessions= or =tasks=; =BadgeLedgerStore::owned_sessions= serves single-database deployments).
 
 *** Verification
     - test_name: test_public_telemetry_svg_endpoint_etag_and_themes
@@ -234,6 +444,8 @@
 *** Deliverables
     - [ ] Add =ah profile badge= subcommand in =crates/ah-cli= supporting =--enable=, =--disable=, =--handle=, =--window=, =--theme=, per-category =--show-*= / =--hide-*= flags, =--snippet= (Markdown/HTML embed output), and =--export <path>=.
     - [ ] Add Public Telemetry Badge configuration panel and live dark/light SVG preview in the WebUI user settings screen, with one-click copy for the GitHub README =<picture>= embed snippet.
+    - [ ] (From M2, operator decision 2026-11-06) The WebUI settings panel shows the included-organizations list with an option to hide or show each organization; an opted-out organization is shown as opted out and cannot be shown.
+    - [ ] (From M2) =ah profile badge= lists the included organizations (=--orgs=) and hides or shows one (=--hide-org <id>=, =--show-org <id>=).
 
 *** Verification
     - test_name: test_cli_profile_badge_enable_snippet_and_export

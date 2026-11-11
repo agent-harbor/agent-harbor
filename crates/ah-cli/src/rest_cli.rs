@@ -402,6 +402,14 @@ impl RestTarget {
         self.request_json(Method::POST, path, Some(body)).await
     }
 
+    pub async fn put_json<T: DeserializeOwned, B: Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T> {
+        self.request_json(Method::PUT, path, Some(body)).await
+    }
+
     pub async fn patch_json<T: DeserializeOwned, B: Serialize>(
         &self,
         path: &str,
@@ -420,6 +428,15 @@ impl RestTarget {
 
     pub async fn delete_empty_ok(&self, path: &str) -> Result<serde_json::Value> {
         self.request_json(Method::DELETE, path, Option::<&()>::None).await
+    }
+
+    /// `DELETE path` with `body` as its JSON body when there is one.
+    pub async fn delete_with_body<B: Serialize>(
+        &self,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<serde_json::Value> {
+        self.request_json(Method::DELETE, path, body).await
     }
 
     pub async fn put_bytes_json<T: DeserializeOwned>(
@@ -1636,7 +1653,10 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .expect("write pid file");
@@ -1666,7 +1686,10 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .expect("write pid file");
@@ -1699,7 +1722,10 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .expect("write pid file");
@@ -1732,7 +1758,10 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .expect("write pid file");

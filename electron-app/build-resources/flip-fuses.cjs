@@ -44,10 +44,30 @@ function electronBinaryPath(context) {
 }
 
 /**
- * Flip the hardened fuses on the packaged binary for `context`. Returns the
- * resolved binary path so the caller can log it.
+ * The hardened values keyed by their index in the V1 fuse wire, e.g.
+ * `{ "0": false, "1": true, ... }`, for checks that read the wire itself
+ * (scripts/linux-background-package.py verify). Throws on a name
+ * `@electron/fuses` does not know, as `flipHardenedFuses` does.
  */
-async function flipHardenedFuses(context) {
+function hardenedFuseWire() {
+  const { FuseV1Options } = module.require('@electron/fuses');
+  const wire = {};
+  for (const [name, value] of Object.entries(HARDENED_FUSES)) {
+    if (!(name in FuseV1Options)) {
+      throw new Error(`unknown Electron fuse "${name}" in fuses.config.cjs`);
+    }
+    wire[String(FuseV1Options[name])] = value;
+  }
+  return wire;
+}
+
+/**
+ * Flip the hardened fuses on the packaged binary for `context`, or on
+ * `binary` when given (the Linux hook passes the renamed Electron executable
+ * when its dispatcher is already installed). Returns the binary's path so the
+ * caller can log it.
+ */
+async function flipHardenedFuses(context, binary = electronBinaryPath(context)) {
   // Loaded lazily and by its real entrypoint so this file can be required by
   // the config check without pulling in the native-ish packaging dep.
   const fuses = module.require('@electron/fuses');
@@ -68,9 +88,8 @@ async function flipHardenedFuses(context) {
     flips[FuseV1Options[name]] = value;
   }
 
-  const binary = electronBinaryPath(context);
   await flipFuses(binary, flips);
   return binary;
 }
 
-module.exports = { electronBinaryPath, flipHardenedFuses };
+module.exports = { electronBinaryPath, flipHardenedFuses, hardenedFuseWire };

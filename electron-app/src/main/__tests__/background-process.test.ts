@@ -7,6 +7,13 @@
  * stub in its place, and the spawn/execFile calls are captured. Resolution
  * tests use real files and the real getAhBinaryPath; only Electron metadata
  * and unrelated GUI preferences are stubbed to avoid changing user state.
+ *
+ * The AppImage cases (specs/Agent-Harbor-GUI.md § "Background Process Login
+ * Start From an AppImage", rules 1 to 3) pass the AppImage runtime's
+ * environment (`APPIMAGE`, `APPDIR`) explicitly instead of setting it on this
+ * process; the layout and the image are real files. `execFile` stays a
+ * recorder because the real call would rewrite the user's login
+ * registration.
  */
 
 import { test, expect } from '@playwright/test';
@@ -31,6 +38,8 @@ interface BackgroundProcessModule {
     registerAutostart: boolean;
     appBinary?: string;
     binaryPath?: string | null;
+    layout?: { isPackaged: boolean; platform: NodeJS.Platform; resourcesPath: string };
+    environment?: Record<string, string | undefined>;
     spawnImpl?: unknown;
     execFileImpl?: unknown;
     logger?: Pick<Console, 'log' | 'warn' | 'error'>;
@@ -295,4 +304,148 @@ test('a missing ah-background is reported, not spawned', async () => {
     expect(spawned).toEqual([]);
     expect(warnings[0]).toContain('ah-background not found');
   });
+});
+
+/** A packaged Linux tree whose `resources/cli/ah-background` exists, and an image file. */
+async function appImageFixture(dir: string, appDir: string) {
+  const resourcesPath = join(appDir, 'resources');
+  const launcher = join(resourcesPath, 'cli', 'ah-background');
+  await executable(launcher);
+  await executable(join(resourcesPath, 'cli', 'ah'));
+  const image = join(dir, 'Applications', 'Agent Harbor-0.6.17.AppImage');
+  await executable(image);
+  return {
+    image,
+    launcher,
+    layout: { isPackaged: true, platform: 'linux' as NodeJS.Platform, resourcesPath },
+  };
+}
+
+test('an AppImage on its runtime mount registers and spawns $APPIMAGE --background-process', async () => {
+  await withModule(
+    async (module, dir) => {
+      // The type-2 runtime's mount: /tmp/.mount_<name><random> (fact A2).
+      const appDir = join(dir, '.mount_AgentHa3xK9pQ');
+      const { image, launcher, layout } = await appImageFixture(dir, appDir);
+      const { spawned, executed, spawnImpl, execFileImpl } = recorders();
+
+      module.ensureBackgroundProcessRunning({
+        ahBinary: join(layout.resourcesPath, 'cli', 'ah'),
+        appBinary: image,
+        registerAutostart: true,
+        layout,
+        environment: { APPIMAGE: image, APPDIR: appDir, PATH: '/usr/bin:/bin' },
+        spawnImpl,
+        execFileImpl,
+        logger: quietLogger,
+      });
+
+      // Rule 1: the image itself is registered, by the launcher in the mount.
+      expect(executed).toEqual([
+        expect.objectContaining({ file: launcher, args: ['install', '--appimage', image] }),
+      ]);
+      // Rule 3: Tier 1 gets a mount of its own, started through the image.
+      expect(spawned).toHaveLength(1);
+      expect(spawned[0].file).toBe(image);
+      expect(spawned[0].args).toEqual(['--background-process']);
+      expect(spawned[0].options).toMatchObject({ detached: true });
+      // AppImageLauncher must not ask about an image the user already runs (A13).
+      expect(spawned[0].env.APPIMAGELAUNCHER_DISABLE).toBe('1');
+      expect(spawned[0].env.AH_BACKGROUND_APP_BIN).toBe(image);
+    },
+    { platform: 'linux', packaged: true },
+  );
+});
+
+test('an AppImage extracted by APPIMAGE_EXTRACT_AND_RUN also registers the image', async () => {
+  await withModule(
+    async (module, dir) => {
+      const appDir = join(dir, 'tmp', 'appimage_extracted_0123456789abcdef0123456789abcdef');
+      const { image, launcher, layout } = await appImageFixture(dir, appDir);
+      const { spawned, executed, spawnImpl, execFileImpl } = recorders();
+
+      module.ensureBackgroundProcessRunning({
+        ahBinary: join(layout.resourcesPath, 'cli', 'ah'),
+        registerAutostart: true,
+        layout,
+        environment: { APPIMAGE: image, APPDIR: appDir, APPIMAGE_EXTRACT_AND_RUN: '1' },
+        spawnImpl,
+        execFileImpl,
+        logger: quietLogger,
+      });
+
+      expect(executed).toEqual([
+        expect.objectContaining({ file: launcher, args: ['install', '--appimage', image] }),
+      ]);
+      // install reads APPIMAGE_EXTRACT_AND_RUN from the environment it is given.
+      expect(executed[0].env.APPIMAGE_EXTRACT_AND_RUN).toBe('1');
+      expect(spawned[0].file).toBe(image);
+      expect(spawned[0].args).toEqual(['--background-process']);
+    },
+    { platform: 'linux', packaged: true },
+  );
+});
+
+test('under appimage-run the extracted launcher is registered and spawned as before', async () => {
+  await withModule(
+    async (module, dir) => {
+      // appimage-run: $XDG_CACHE_HOME/appimage-run/<sha256> (fact A6, rule 2).
+      const appDir = join(dir, 'cache', 'appimage-run', 'a'.repeat(64));
+      const { image, launcher, layout } = await appImageFixture(dir, appDir);
+      const { spawned, executed, spawnImpl, execFileImpl } = recorders();
+
+      module.ensureBackgroundProcessRunning({
+        ahBinary: join(layout.resourcesPath, 'cli', 'ah'),
+        appBinary: image,
+        registerAutostart: true,
+        layout,
+        environment: { APPIMAGE: image, APPDIR: appDir, APPIMAGE_SILENT_INSTALL: '1' },
+        spawnImpl,
+        execFileImpl,
+        logger: quietLogger,
+      });
+
+      expect(executed).toEqual([
+        expect.objectContaining({ file: launcher, args: ['install', '--binary', launcher] }),
+      ]);
+      expect(spawned).toHaveLength(1);
+      expect(spawned[0].file).toBe(launcher);
+      expect(spawned[0].args).toEqual([]);
+      expect(spawned[0].env.APPIMAGELAUNCHER_DISABLE).toBeUndefined();
+    },
+    { platform: 'linux', packaged: true },
+  );
+});
+
+test('a .deb or .rpm, an unpackaged run and a mount-named APPDIR without APPIMAGE keep the launcher', async () => {
+  await withModule(
+    async (module, dir) => {
+      const appDir = join(dir, '.mount_AgentHa3xK9pQ');
+      const { image, launcher, layout } = await appImageFixture(dir, appDir);
+      for (const [label, environment, caseLayout] of [
+        ['.deb (no APPIMAGE)', { APPDIR: appDir }, layout],
+        ['unpackaged', { APPIMAGE: image, APPDIR: appDir }, { ...layout, isPackaged: false }],
+        [
+          'extracted without APPIMAGE_EXTRACT_AND_RUN',
+          { APPIMAGE: image, APPDIR: join(dir, 'appimage_extracted_00') },
+          layout,
+        ],
+      ] as const) {
+        const { spawned, executed, spawnImpl, execFileImpl } = recorders();
+        module.ensureBackgroundProcessRunning({
+          ahBinary: join(layout.resourcesPath, 'cli', 'ah'),
+          registerAutostart: true,
+          binaryPath: launcher,
+          layout: caseLayout,
+          environment,
+          spawnImpl,
+          execFileImpl,
+          logger: quietLogger,
+        });
+        expect(executed[0]?.args, label).toEqual(['install', '--binary', launcher]);
+        expect(spawned[0]?.file, label).toBe(launcher);
+      }
+    },
+    { platform: 'linux', packaged: true },
+  );
 });

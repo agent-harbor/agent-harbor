@@ -506,6 +506,8 @@ fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
         CoreSessionEvent::PriorityChanged { from, to, by, .. } => {
             Some(format!("[priority] {from} -> {to} (by {by})"))
         }
+        // A usage record is ledger data, not output.
+        CoreSessionEvent::LlmUsage { .. } => None,
     }
 }
 
@@ -1215,7 +1217,9 @@ pub(crate) fn task_event_to_activity_row(
         | CoreSessionEvent::TurnComplete { .. }
         | CoreSessionEvent::LlmRequest { .. }
         | CoreSessionEvent::SessionAccount { .. }
-        | CoreSessionEvent::PriorityChanged { .. } => None,
+        | CoreSessionEvent::PriorityChanged { .. }
+        // A usage record feeds the usage ledger, not the timeline.
+        | CoreSessionEvent::LlmUsage { .. } => None,
     }
 }
 
@@ -1464,6 +1468,9 @@ fn task_event_to_session_event(session_id: &str, event: &CoreSessionEvent) -> Op
         CoreSessionEvent::PriorityChanged { from, to, by, ts } => Some(
             SessionEvent::priority_changed(*from, *to, by, ts.timestamp_millis() as u64),
         ),
+        CoreSessionEvent::LlmUsage { record, .. } => Some(SessionEvent::LlmUsage(
+            ah_rest_api_contract::SessionLlmUsageEvent::from(&**record),
+        )),
     }
 }
 
@@ -2833,8 +2840,10 @@ where
 ///
 /// Search order:
 /// 1. AH_COMMAND_TRACE_SHIM environment variable (explicit override)
-/// 2. Development build detection (if exe in target/debug or target/release)
-/// 3. Production installation (same dir as exe, then system lib paths)
+/// 2. The shim already loaded into this process
+///    ([`ah_command_trace_proto::shim_artifact::loaded_in_process`])
+/// 3. Development build detection (if exe in target/debug or target/release)
+/// 4. Production installation (same dir as exe, then system lib paths)
 ///
 /// Returns None if the shim is not found (graceful fallback, no build invocation).
 fn find_installed_shim() -> Option<PathBuf> {
@@ -2861,6 +2870,14 @@ fn find_installed_shim() -> Option<PathBuf> {
             path = %shim_path.display(),
             "AH_COMMAND_TRACE_SHIM set but file not found"
         );
+    }
+
+    // 2. The shim this process already runs under. The agent is given the
+    //    same file, so this process's shim, which propagates itself onto the
+    //    agent's spawn, adds nothing and the agent loads one copy.
+    if let Some(loaded) = ah_command_trace_proto::shim_artifact::loaded_in_process() {
+        tracing::debug!(path = %loaded.display(), "Using the shim loaded into this process");
+        return Some(loaded);
     }
 
     let exe_path = match std::env::current_exe() {
@@ -4322,7 +4339,10 @@ mod tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: Some(task_manager_sock.clone()),
+            database: None,
             build: None,
+            commit: None,
+            log_file: None,
         };
         write_pid_file_atomic(&pid_file, &pid_contents)?;
 
@@ -4745,7 +4765,10 @@ mod tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: served.map(PathBuf::from),
+            database: None,
             build: None,
+            commit: None,
+            log_file: None,
         };
         let mut run =
             |owner: &DirectSocketOwner,

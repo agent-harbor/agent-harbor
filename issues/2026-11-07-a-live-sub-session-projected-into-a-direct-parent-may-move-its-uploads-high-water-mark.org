@@ -1,0 +1,50 @@
+#+TITLE: A live sub-session projected into a direct parent may move the high-water mark its daemon's uploads rely on
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-07
+  :observed_in: code reading during FSA10 (session-archive branch); not reproduced
+  :area: ah-rest-server sub-session projection, direct sessions
+  :owner: fleet-session-archive
+  :END:
+
+* Observed
+
+  FSA10 decided that a direct session (`PUT /api/v1/sessions/{id}/direct`)
+  does not carry the recording-generation property
+  (specs/Fleet-Session-Archive.md §3 "Session properties"): its daemon
+  streams the recording through the live append path and never names a
+  generation. The projection of sub-session events
+  (`DatabaseSessionStore::without_origin_uploaded_parents`) therefore treats
+  a direct parent as one the server may write to.
+
+  The projection writes the wrapped `SubAgent` event into the parent's
+  `events.ahr` and calls `RecordingsIndexStore::bump_acknowledged_seq` for
+  the parent (`write_delivery_event_to_ahr_and_index` in
+  `crates/ah-rest-server/src/models.rs`). For a direct parent that high-water
+  mark is also the one its daemon's uploader resumes from, and the append
+  route drops every frame at or below it as a retransmit.
+
+* Expected
+
+  Fleet-Session-Archive.md §3 "Sub-agents and forks" gives the reason the
+  projection skips an imported parent: a server-written frame takes a
+  sequence number the origin's next upload needs and moves the high-water
+  mark past frames never uploaded. The same reasoning applies to any
+  recording its origin uploads, which a direct session's is.
+
+* Not established
+
+  - Whether any route lets a live session name a direct session as its
+    `parentSessionId` in practice (the live creation routes accept any
+    session of the tenant).
+  - Whether the daemon's uploader numbers its frames so that a bumped
+    high-water mark actually drops them, and which frames.
+
+  A minimized integration test (register a direct session, create a live
+  child naming it, push a child event, then upload the daemon's next
+  frames) decides it. If confirmed, the fix is a spec decision: either a
+  second session property (the server never writes into the recording)
+  separate from recording generations, or projection into a direct parent
+  through its own sequence space.

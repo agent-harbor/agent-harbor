@@ -30,6 +30,7 @@ pub mod desktop_cadence;
 pub mod desktop_protocol;
 pub mod desktop_requests;
 pub mod desktop_session;
+pub mod egress_host;
 pub mod executor_features;
 pub mod experimental_features;
 pub mod extra_capability;
@@ -52,12 +53,14 @@ pub mod secret_patterns;
 pub mod session;
 pub mod session_account;
 pub mod session_event;
+pub mod session_handle;
 pub mod session_priority;
 pub mod session_spec;
 pub mod session_supervision;
 pub mod speech_events;
 pub mod starting_point;
 pub mod task;
+pub mod telemetry_badge;
 pub mod test_harness;
 pub mod tui_inject;
 pub mod workspace;
@@ -100,9 +103,10 @@ pub use session_account::{
     SessionAccountEvent, SessionLlmPolicySummary, account_label,
 };
 pub use session_event::{
-    DelegationKind, ModalityTokenUsage, OrchestrationKind, OutputStats, PipelineSegmentStatus,
-    PlanEntry, PlanEntryStatus, SessionAgentQuestionKind, SessionAgentQuestionOption, SessionEvent,
-    TokenUsage, TokenUsagePhase, TokenUsageSource,
+    DelegationKind, LlmUsageRecord, ModalityTokenUsage, OrchestrationKind, OutputStats,
+    PermissionOptionKind, PipelineSegmentStatus, PlanEntry, PlanEntryStatus,
+    SessionAgentQuestionKind, SessionAgentQuestionOption, SessionEvent, TokenUsage,
+    TokenUsagePhase, TokenUsageSource,
 };
 pub use session_priority::{ParseSessionPriorityError, SessionPriority};
 pub use session_spec::SessionSpec;

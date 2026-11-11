@@ -22,8 +22,26 @@ The WebUI provides a browser-based experience for creating, monitoring, and mana
 
 - Full web IDE. The WebUI integrates with external IDEs.
 - Replacing VCS flows. It assists delivery (PR/branch/patch) but does not host repos.
+- Showing money for sessions (WUI-AREQ1).
 
-### Related Documents
+### WUI-AREQ1: No dollar costs in the UI
+
+Operator's decision of 2026-10-13, given while specifying
+[Inbox-Prioritization.md](Inbox-Prioritization.md). No WebUI or TUI surface
+shows a dollar value derived from API prices for a session, a task or an inbox
+item: no per-session cost, no "$ saved", no cache stake in money. The server's
+cost figures are API-price computations, which are not what a subscriber pays
+and are hard to get right; a separate future plan will estimate the value each
+subscription delivers. Until then the UI shows time-based signals instead
+("cache warm, 3:12 left"), and cost-like quantities stay internal, expressed in
+price-free units such as base-input-token equivalents and used only for ranking
+and thresholds. Budget administration specs that quote dollars on user-facing
+cards ([Spend-Circuit-Breakers.md](Spend-Circuit-Breakers.md), draft) are to be
+reconciled with this requirement before they are implemented.
+_Rationale:_ the operator's decision above.
+_Observed by:_ the inbox line format in
+[Inbox-Prioritization.md § Explanation](Inbox-Prioritization.md#explanation),
+which carries no currency, price or cost.
 
 - **Design system**: [Design-System.md](Design-System/Design-System.md) — semantic tokens, typography, spacing, component patterns
 - **Design brief**: [WebUI-Design-Brief.md](Design-System/WebUI-Design-Brief.md) — visual review criteria for this product
@@ -110,6 +128,56 @@ a simple, task-focused design with two main areas:
   - **Blocked (agent stopped)**: Card has a strong visual highlight — amber/red pulsing border, "Needs your input" label, and the card is sorted to the top of the list. Clicking opens the Input Required Modal focused on this task.
   - **Feedback requested (agent still working)**: Card shows a subtle feedback badge (existing "Needs Follow-up" badge) with the question preview. Clicking opens the Input Required Modal.
   - **No input needed**: Standard card appearance.
+
+  ##### Needs Input: Authoritative Requirements
+
+  "Needs your input", the Input-Required inbox and its Prev / Next buttons
+  ([Inbox-Prioritization.md § Navigation](Inbox-Prioritization.md#navigation-prev-and-next-beside-the-bell))
+  all show one state of a session: waiting on the operator. The states, the
+  signals each agent gives and the detector are designed in
+  [Session-Activity-States.md](Session-Activity-States.md).
+
+  ###### NI-AREQ1: A session whose sub-agents run does not need input
+
+  ☐ Planned (operator request R15, 2026-11-05).
+
+  A session needs input only when it waits on the operator. A session whose
+  agent ended its turn while sub-agents, background commands or other work
+  that will resume the agent by itself still run is **not** waiting for input:
+  it is not shown as "Needs your input", it is not an inbox item, and Prev /
+  Next skip it. It needs input once that work has ended and the agent has
+  ended its turn with nothing left running.
+
+  Proposed reading, not stated by the operator and pending their decision
+  ([NI-OD4](Session-Activity-States.md#ni-od4-a-question-while-sub-agents-run)):
+  a session needs input as soon as it asks the operator a question, a
+  permission or a login, whatever runs at that time.
+  - _Rationale:_ the operator: "Most of the sessions that have been brought up
+    for my attention in the inbox's Next/Prev buttons are not idle. They have
+    sub-agents working on something." On one fleet host's 189 recorded
+    Claude Code sessions, about nine in ten of the turn ends the classifier
+    reported as needing input went on by themselves
+    ([Session-Activity-States.md § Evidence](Session-Activity-States.md#evidence)).
+  - _Observed by:_ the scenario tests of NI-AREQ2, and the read-only sample
+    of the real hub in
+    [the milestone file](../milestones/2026-11-05-Needs-Input-Classifier.milestones.org).
+
+  ###### NI-AREQ2: Scenario files that exercise sub-agents prove the classification at every step
+
+  ☐ Planned (operator request R15, 2026-11-05).
+
+  Scenario files exercise sub-agents and background work, and each step
+  states the session's expected state. A test plays every scenario through
+  the real recorder, daemon and REST server and asserts that the reported
+  state, "needs input" and the inbox match the expectation **after every
+  step**, not only at the end. Each scenario whose sessions wait on
+  background work fails on the classifier that predates NI-AREQ1; the
+  others are controls that it already gets right.
+  - _Rationale:_ the operator: "We can surely get this right by designing
+    scenario files that exercise sub-agents and making sure our detector
+    matches the expected states at any time."
+  - _Observed by:_ `tests/scenarios/session-state/*.yaml` and the tests that
+    play them (milestones NI-M1 and NI-M3).
   - **Search Bar** (centered): Trigger button with search icon + "⌘K" shortcut hint.
     Opens a full-screen search overlay (GlobalSearchPanel) that searches across:
     - **Specs and milestones**: Specification documents and milestone progress
@@ -243,11 +311,19 @@ Line 2: Repository • Branch • Agent • Timestamp • Change summary (N file
 - Example: `3 files changed (+42 -18)`
 - Matches the TUI card display format
 
-**Active Task Card Layout (Full - 5 lines):**
+**Active Task Card Layout (the TaskCard look, adopted 2026-11-05):**
 
-Line 1: Status icon • Task title (clickable) • Action buttons
-Line 2: Repository • Branch • Agent • Timestamp (all on one compact line)
-Lines 3-5: **ALWAYS 3 fixed-height activity rows** (never empty, never more, never less)
+Line 1: Status icon • Task title (clickable, up to two lines)
+Line 2: Status pill • Agent • what to notice (awaiting input, priority, cache warmth, reported outcome, failure reason, origin or host)
+Line 3: Repository • Branch • Timestamp • delivery, change summary, account and feedback badges (one compact line)
+Lines 4-6: **ALWAYS 3 fixed-height activity rows** (never empty, never more, never less)
+Last row: the actions (Share, Stop, Cancel), right-aligned
+
+The card follows the reviewed dashboard design (the `TaskCard` of the Storybook
+`Pages/Dashboard` story). The agent moved from the metadata line to the status
+line, next to the status pill, and the action buttons moved from the title row to
+the foot of the card; every datum and action the card had is kept, and a field a
+session has no data for (a milestone, a summary) is not shown rather than invented.
 
 **Activity Row Requirements (Active Tasks Only):**
 
@@ -264,6 +340,14 @@ Lines 3-5: **ALWAYS 3 fixed-height activity rows** (never empty, never more, nev
 - **Behavior**: Draws attention to tasks requiring user action
 
 #### Sessions beside tasks
+
+### WDASH-AREQ1: The dashboard lists every session the server knows `[status:delivered]`
+
+Operator request R1 (2026-11-05): every `ai --ah-lite` session the hub knows is
+listed on the dashboard and opens its task-details page, from
+`GET /api/v1/sessions`, beside the tasks of `GET /api/v1/tasks`. Delivered by
+`fix(webui): list every session the hub knows on its dashboard`; check
+`test_hub_dashboard_lists_direct_sessions`. The design follows.
 
 Operator decision (2026-11-05): every session the server knows can be listed
 on the dashboard and opens its task-details page, including the sessions that
@@ -780,8 +864,8 @@ After using the page on the real fleet the operator called it "very user-unfrien
       - **The knob is remembered.** A click on either tab is the viewer's choice and is kept per browser (`localStorage` key `ah.taskDetails.centerView`, value `terminal` or `activity`); it then wins over the default on every session page, except that a session with no terminal still shows Activity. Storage that is unavailable (private window, blocked) only loses the memory, never the page.
     - **Live Terminal panel (xterm.js)**: A browser terminal (xterm.js) attached to the session's raw PTY stream.
       - **Output**: Renders the raw terminal bytes — backlog then live — from the session's PTY stream, reusing the mechanisms that already exist. The read-only stream is the existing `GET /api/v1/sessions/{id}/pty` (SSE emitting base64 `PtyData` / `PtyResize` frames); the terminal decodes and writes them to xterm.js. For finished/recorded sessions there is nothing new to build: the **AHR file already precisely recreates the native TUI** (its `RecData`/`RecResize` records replayed through the vt100 model), so the panel replays the recording read-only via the same path as `ah agent replay`.
-      - **Terminal size & column layout**: Unlike the fluid Activity timeline, the agent's terminal is a **fixed grid** (cols×rows) set by the session PTY — from the recorded `meta`/`RecResize` for replay, or the live `PtyResize` frames. So switching to Terminal view **resizes the center (activity) column to accommodate the terminal** at a legible font: the center column widens (collapsing the right files/diff sidebar as needed); if the terminal grid is still wider than the available space, the panel fit-scales the font down (or offers horizontal scroll), and letterboxes/centers when the column is larger than the grid. Agent Harbor **adapts the layout to the terminal rather than force-resizing the agent's PTY** — the PTY size is shared across all attached viewers and set by the agent/harness, and cannot be resized at all for a recording. This mirrors the terminal SessionViewer's **Terminal viewport preservation** (see [`ah-agent-record.md`](ah-agent-record.md) §6). On switching back to Activity, the column restores its previous width.
-      - **Interaction**: For live sessions the panel is interactive like attaching to a tmux pane — keystrokes are sent back to the running agent's TTY. Because SSE is output-only, interaction uses a **bidirectional WebSocket** `WS /api/v1/sessions/{id}/terminal` (contract in [REST-Service/API.md](REST-Service/API.md)) that carries `PtyData`/`PtyResize` out and keystrokes in, bridging the server's session PTY fan-out (`TaskSocketHub`) outbound and the input-injection path (`InjectInput`) inbound — the same session-socket follower mechanism the terminal SessionViewer and `ah show-sandbox-execution` use (see [`Command-Execution-Tracing.md`](Command-Execution-Tracing.md), [`ACP.md`](ACP.md) §Command Execution & Terminals). Resize is **not** sent by default (see Terminal size & column layout); an interactive session MAY offer an explicit opt-in "resize agent to fit" action that sends a `PtyResize`, but it affects the agent and every attached viewer, so it is never automatic.
+      - **Terminal size & column layout**: Unlike the fluid Activity timeline, the agent's terminal is a **fixed grid** (cols×rows) set by the session PTY — from the recorded `meta`/`RecResize` for replay, or the live `PtyResize` frames. So switching to Terminal view **resizes the center (activity) column to accommodate the terminal** at a legible font: the center column widens (collapsing the right files/diff sidebar as needed); if the terminal grid is still wider than the available space, the panel scrolls horizontally at its fixed font, and when the column is larger than the grid it draws the grid top left and leaves the rest empty (operator decision 2026-11-05: fonts are never scaled; [WebUI-Terminal-Size.md](WebUI-Terminal-Size.md) TSIZE-AREQ1). Agent Harbor **adapts the layout to the terminal rather than force-resizing the agent's PTY** — the PTY size is shared across all attached viewers and set by the agent/harness, and cannot be resized at all for a recording. This mirrors the terminal SessionViewer's **Terminal viewport preservation** (see [`ah-agent-record.md`](ah-agent-record.md) §6). On switching back to Activity, the column restores its previous width.
+      - **Interaction**: For live sessions the panel is interactive like attaching to a tmux pane — keystrokes are sent back to the running agent's TTY. Because SSE is output-only, interaction uses a **bidirectional WebSocket** `WS /api/v1/sessions/{id}/terminal` (contract in [REST-Service/API.md](REST-Service/API.md)) that carries `PtyData`/`PtyResize` out and keystrokes in, bridging the server's session PTY fan-out (`TaskSocketHub`) outbound and the input-injection path (`InjectInput`) inbound — the same session-socket follower mechanism the terminal SessionViewer and `ah show-sandbox-execution` use (see [`Command-Execution-Tracing.md`](Command-Execution-Tracing.md), [`ACP.md`](ACP.md) §Command Execution & Terminals). Size is negotiated as tmux does: each viewer reports the grid its panel holds at its fixed font and whether it is active, and the PTY takes the smallest grid of the active viewers ([WebUI-Terminal-Size.md](WebUI-Terminal-Size.md), operator decision 2026-11-05, superseding the earlier "never automatic" rule).
       - **Multiple viewers**: Multiple browser terminals (and native followers) may attach to the same session simultaneously; each receives backlog + live output and any of them can type — consistent with the multi-follower model.
       - **Security**: Interactive input to a live agent's TTY is privileged; the WebSocket is gated by session ownership/authorization, and read-only viewers (no input capability) are supported for shared/observer access.
       - **Terminal bridge decisions** (2026-11-04, decided by the implementing agent under the operator's delegation: "My input is likely not needed for the details"). The panel is the browser counterpart of `ah session attach` ([CLI/session.md](CLI/session.md#ah-session-attach)) and consumes the same endpoint:
@@ -790,12 +874,13 @@ After using the page on the real fleet the operator called it "very user-unfrien
         - **Snapshot on attach**: the first frames are the server's `hello`, the agent's grid (`resize`) and a **screen snapshot** — the visible screen, up to 500 lines of scrollback above it, the cursor position and visibility, the alternate screen, and the input modes (application cursor and keypad, bracketed paste, mouse reporting, focus reporting) — built from the serving side's terminal model, not a tail of raw bytes. A browser that attaches an hour into a session paints what a terminal attached from the start shows, and keys and pastes are encoded the way the agent asked for; live output follows with no gap and no duplicate, also while a reconnecting recorder resends output. The terminal model is the server's own for the sessions it relays from its terminal hub (local and direct sessions). A session placed on an enrolled executor is painted from its recorder's session socket, whose snapshot is Live-Upgrades LU-M3's, and until then from its byte backlog; so is a connected server's session in the local WebUI, which the daemon relays over that server's binary framing. Not restored by a snapshot: the main screen behind an active alternate screen, a scroll region, origin mode, the window title and the cursor style. The snapshot frame carries the PTY offset it stands at, so link spans (`anchor_byte`) keep mapping onto the grid after it.
         - **Input mode**: the browser asks for `mode=auto`: read-write when the viewer holds `executor.attach_terminal` for the session (its owner and operators), read-only otherwise. The `hello` frame names the granted mode and, when read-only, the reason, which the panel shows above the terminal. "Watch only" asks for `mode=observer` explicitly. Read-only stays enforced on the serving side.
         - **Keys, paste and focus**: every keystroke xterm.js produces is sent as one `input` frame, including control keys; a paste arrives as one `input` frame, wrapped in bracketed-paste markers exactly when the agent enabled that mode. The terminal takes keyboard focus when the Terminal view opens on a read-write attachment and on click; with focus reporting on, focus changes reach the agent as `CSI I` / `CSI O`. Browser shortcuts that are not terminal input (e.g. Ctrl+T, Cmd+C with a selection) keep their browser meaning.
-        - **Resize**: never automatic (see Terminal size & column layout). A read-write viewer may press **Fit agent to window**, which sends one `resize` with the grid that fits the panel; it resizes the agent for every attached viewer.
+        - **Resize** (operator decision 2026-11-05, R2, superseding "never automatic" and **Fit agent to window**): the PTY is sized to the smallest grid of the active viewers, tmux's rule; fonts are fixed, a viewer's grid is its panel's size divided by its cell size, a hidden or idle viewer stops counting and the PTY grows back, a flicker does not resize it, and the agent gets `SIGWINCH` only when the effective grid changes. Requirements TSIZE-AREQ1 to TSIZE-AREQ8: [WebUI-Terminal-Size.md](WebUI-Terminal-Size.md).
         - **Reconnection**: a dropped socket reconnects with capped exponential backoff (1 s doubling to 30 s), and every reconnect starts with a fresh snapshot, which replaces the screen (it begins with a terminal reset), so nothing is painted twice. A browser attached to a session the server relays from its own hub is repainted from a new snapshot when it falls behind the live stream or when the recorder's stream moves (a reconnect's resend, or skipped bytes), instead of drawing a gap or a duplicate; on the other paths a follower that falls behind still skips frames. An `exit` frame ends the attachment; the panel then shows the recording.
         - **Electron**: the Agent Harbor GUI loads the daemon's WebUI ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md)), so the same component, defaults and transport apply unchanged; nothing in the panel is browser-specific beyond `WebSocket` and `localStorage`.
         - **Tests**: the snapshot model round-trips (feeding its snapshot to a fresh terminal reproduces screen, cursor and modes); the hub keeps it across recorder reconnects (resent bytes skipped, a gap rebuilt from `recording.ahr`); the WebSocket serves `hello` + snapshot to a follower that attaches after the start of the stream has left the in-memory backlog, and `mode=auto` grants read-only to a role without `executor.attach_terminal`; unit tests for the panel (hello, focus, default view and its memory); and a headless-browser test against a real daemon and a real session that renders a screen painted before the backlog's horizon, types into it, and pastes with bracketed paste.
       - **Click-to-open in the terminal**: File paths in the xterm.js buffer are linkified from the executor's source map, which arrives as ordinary session events on the existing `GET /api/v1/sessions/{id}/events` stream (`RecAgentEvent` link-span records) and is overlaid on the terminal grid by `anchor_byte` — the same correlation snapshot indicators use, no new PTY frame. Clicking opens in the files/diff sidebar via the same map-driven logic as activity-text links (see [`Click-To-Open-File.md`](Click-To-Open-File.md)).
-      - **Smart links** (operator decision 2026-11-05, R24: _"Smart processing of the terminal output in the WebUI such that certain things like session identifiers and file paths are automatically turned into clickable links. File paths are loaded in the sidebar. Session names switch to other sessions."_): beyond the executor spans above, the panel recognizes session ids (UUIDs and short ids of 8 or more characters), session names the hub knows (`description`, `@<label>`, `<host>:<label>`), file paths with `:line[:col]`, and `http(s)` URLs in its own buffer through an xterm.js link provider, never by rewriting the byte stream. A token links only once it resolves: sessions against the hub's session list, paths through the executor span, then `resolve-path`, then a file-metadata check. A file opens in the files sidebar at its line, a session switches the page by a client-side route change (warmed on hover, TDP-AREQ1 and TDP-AREQ14), a URL opens in a new tab. Links are underlined with a tooltip naming the action, reachable from the keyboard (Ctrl+Shift+L, **Links…**), followed by read-only viewers too, and correct across wrapped rows and the alternate screen. Requirements TLINK-AREQ1 to TLINK-AREQ8: [WebUI-Terminal-Links.md](WebUI-Terminal-Links.md).
+      - **Smart links** (operator decision 2026-11-05, R24: _"Smart processing of the terminal output in the WebUI such that certain things like session identifiers and file paths are automatically turned into clickable links. File paths are loaded in the sidebar. Session names switch to other sessions."_): beyond the executor spans above, the panel recognizes session ids (UUIDs and short ids of 8 or more characters), session names the hub knows (`description`, `@<label>`, `<host>:<label>`), session handles (the tmux `host:window` slug the hub reports as `handle`, operator decision 2026-11-06, R32: they are "exactly the strings agents quote in their output"), file paths with `:line[:col]`, and `http(s)` URLs in its own buffer through an xterm.js link provider, never by rewriting the byte stream. A token links only once it resolves: sessions against the hub's session list, paths through the executor span, then `resolve-path`, then a file-metadata check. A file opens in the files sidebar at its line, a session switches the page by a client-side route change (warmed on hover, TDP-AREQ1 and TDP-AREQ14), a URL opens in a new tab. Links are underlined with a tooltip naming the action, reachable from the keyboard (Ctrl+Shift+L, **Links…**), followed by read-only viewers too, and correct across wrapped rows and the alternate screen. Requirements TLINK-AREQ1 to TLINK-AREQ9: [WebUI-Terminal-Links.md](WebUI-Terminal-Links.md).
+      - **Predictive local echo (planned)**: Over a slow link, printable keystrokes are drawn dim at once and reconciled with the server's echo. Adaptive by measured round trip, on by default, toggleable per viewer, and off in read-only views. See [Live Terminal: Predictive Local Echo](#live-terminal-predictive-local-echo-planned) (LECHO-AREQ1..7).
     - **Event Timeline**: Scrollable, time-travel-enabled activity stream
       - **Event Types**: Thinking events, tool usage, file edits, status updates
       - **Fidelity (authoritative requirements AFID-AREQ1–7, `[status:proposed]`, operator request R19, 2026-11-05)**: the timeline preserves every fact the third-party agent's native TUI shows for each state (header, user prompt, thinking, status line, tool calls with full arguments, full tool output behind an expand, edits with their diff hunks, sub-agents as attributed cards with their nested events and a working drill-down, questions with option descriptions/previews/recommended flag, permission prompts, errors, compaction, plan mode, todos, cost/context, idle) in at least the native detail, in native order, with true attribution, no silent truncation, and truthful indicators. Plan, todo, error and status events produce cards. Tests assert a per-state checklist derived from the native screen, not the last accepted output. Full text: [Activity-View-Fidelity.md](Activity-View-Fidelity.md).
@@ -1339,6 +1424,89 @@ A compact filter bar sits between draft cards and existing task cards:
   Route-level tests assert that tenant-lifecycle, fleet, and host-management routes/controls are
   absent from the customer WebUI and that their APIs reject customer tokens.
 
+#### Live Terminal: Predictive Local Echo (PLANNED)
+
+> **Status:** ☐ Planned. Implementation: [Webui-Predictive-Local-Echo.milestones.org](../milestones/Webui-Predictive-Local-Echo.milestones.org).
+> Design reference: VS Code's terminal typeahead (MIT, microsoft/vscode `src/vs/workbench/contrib/terminalContrib/typeAhead/`).
+> Mosh's prediction engine (GPL-3.0) is a design reference only; no code is used.
+
+Over a remote link, the live terminal (above) shows a typed character only after the
+round trip to the agent's echo. This section adds predictive local echo: the panel draws
+printable keystrokes at once, dim, and then reconciles them with the server's output.
+
+**Decision record.** Operator, 2026-11-06, relayed by the fleet manager `agent-upgrades`:
+"I've been using mosh with the agent's TUIs and it's mostly fine. Let's adopt the VS Code
+solution. We can make it a toggle in the configuration (on by default)."
+
+##### LECHO-AREQ1 — Typed characters appear before the server echoes them
+
+- **Outcome:** on a high-latency link, a viewer sees each printable character they type
+  appear in the live terminal without waiting for the agent's echo.
+- **Rationale:** the operator has used mosh's prediction with agent TUIs and found it "mostly
+  fine"; the adopted design is VS Code's.
+- **Observed:** with injected echo latency, the glyph is written at keystroke time, and the
+  server's echo later confirms it (milestone M1, `predicts-at-keystroke-time`).
+
+##### LECHO-AREQ2 — On by default, configurable, and toggleable per viewer
+
+- **Outcome:** local echo is on for every viewer unless the configuration key
+  `terminal-local-echo` ([Configuration.md](Configuration.md#keys)) is `false`, or the viewer
+  turns it off in the panel. The per-viewer toggle is local to that browser and changes
+  nothing for other viewers or for the agent.
+- **Decision record:** operator, 2026-11-06, "We can make it a toggle in the configuration (on by default)."
+- **Observed:** the default is `true`, and a toggled-off panel writes no prediction
+  (milestone M2, `config-default-on`, `viewer-toggle-off`).
+
+##### LECHO-AREQ3 — Predictions appear only when the link is slow
+
+- **Outcome:** predictions are shown only while the measured round trip (keystroke to its
+  echo) is at or above the threshold. Below it, the viewer sees the server's output alone.
+  The feature turns on and off by measured round trip, so no setting has to be tuned by hand.
+- **Observed:** with an echo under the threshold, nothing is predicted; over it, predictions
+  are shown (milestone M1, `no-prediction-under-threshold`, `enables-over-threshold`).
+
+##### LECHO-AREQ4 — The server's output is the record
+
+- **Outcome:** after any server output, the grid the viewer sees equals what it would show
+  without predictions. A wrong prediction is removed at the first server output that
+  disagrees with it. Predictions are never sent to the agent; only the keystroke is.
+- **Observed:** the injected-latency harness ends with the grid equal to the echoed text at
+  every latency, and a mispredicted character is rolled back (milestone M1,
+  `rolls-back-on-mismatch`, `grid-equals-echo`).
+
+##### LECHO-AREQ5 — Predicted text is drawn dim
+
+- **Outcome:** a predicted character is drawn in a faint style (SGR 2), so the viewer can tell
+  it from confirmed output.
+- **Observed:** a prediction is written as `ESC[2m` + text + `ESC[22m` (milestone M1, `dim-style`).
+
+##### LECHO-AREQ6 — It never predicts where the echo cannot be trusted
+
+- **Outcome:**
+  - no prediction in a read-only or observer view, a recorded replay, or an ended session;
+  - none while the program is on the alternate screen;
+  - none after repeated misses, which suspend predictions for a while. Agent TUIs such as
+    Claude Code and Codex redraw their own input box, and predictions against that redraw
+    are wrong.
+- **Observed:** each case has a unit test; the real-agent fixtures are milestone M3.
+
+##### LECHO-AREQ7 — The borrowed design is credited
+
+- **Outcome:** the implementation derives from VS Code's MIT-licensed typeahead. Its
+  copyright and licence notice stay in the source. No code from mosh (GPL-3.0) is copied.
+- **Rationale:** this workspace is AGPL-3.0-only; the design can be reused with attribution,
+  and the GPL code cannot be copied into it.
+- **Observed:** the notice is present in `webui/shared/src/lib/terminal-local-echo.ts`.
+
+##### Open questions (for the developer)
+
+1. **How the browser learns `terminal-local-echo`.** The key lives in the agent's
+   configuration; a browser has no access to it. The panel's default is on either way. The
+   served-settings path is to be confirmed before M2.
+2. **Threshold values.** The predictor uses 30 ms on and 15 ms off (VS Code's default,
+   with its half-threshold hysteresis). Mosh's SRTT trigger is 30 ms on and 20 ms off. Confirm
+   or choose.
+
 #### Scheduled Tasks View (PLANNED)
 
 The Scheduled Tasks view is a sibling of the regular task feed,
@@ -1486,6 +1654,48 @@ What a user sees:
 > the form is reached by its address. Its copy says how to set a password
 > (`ah server set-password`) when the hub has none.
 
+### WSIGN-AREQ1: Any page, signed out, leads to sign-in and back `[status:proposed]`
+
+Operator decision, 2026-11-05 (R3), verbatim: "Hitting any page on the hub
+when I'm not authenticated should take me to a login screen (including the
+home page). Once I log in, I should reach the original page I've requested."
+This supersedes "A 401 on another page does not redirect to the form in local
+mode" for a server that requires sign-in (a hub with REST authentication, the
+hosted platform). Owner: the webui-signin session (taken over from
+webui-term on 2026-11-06). Design:
+
+- A page whose first API read answers `401` (or a server that reports sign-in
+  required in its capabilities) replaces itself with the sign-in page: the
+  password form (`/auth/password`, or the passkey page in `passkey` mode) on
+  a single-user hub, `/auth/login` on the hosted platform. It shows no part
+  of the page that was asked for.
+- _How a single-user page knows._ `GET /api/v1/auth/webui/sign-in` (open, no
+  session) also answers `required`: `true` when the server is a single-user
+  hub with REST authentication configured, `false` otherwise. The WebUI
+  reads it before the first page renders. With `required: true` the login
+  redirect is on (`setHostedLoginRedirectEnabled`'s single-user counterpart)
+  and its target is the password form, or the passkey page in `passkey` mode.
+  With `required: false` (a workstation daemon reached through its one-time
+  link) a `401` still does not redirect, as before. The WebUI then asks
+  `GET /api/v1/auth/webui/session` (WSIGN-AREQ3); a `401` there redirects at
+  once, before any page's own reads, so a signed-out visit never draws a
+  page and then replaces it.
+- A `401` that reaches the error boundary while the redirect is on renders
+  the interim "Sign in required" state ("Taking you to the sign-in page..."),
+  never "Something went wrong".
+- The requested path, query and fragment go along as `next` (today's
+  `loginRedirectTarget` drops the fragment; it keeps it). After sign-in
+  the browser goes to `next` only when it is a path on this origin (it starts
+  with one `/` and not `//` or `/\`, has no scheme and no host); otherwise
+  to `/` (`resolvePostLoginTarget`).
+- A session that expires while a page is open does the same on its next
+  `401`, keeping the page's path as `next`.
+- The sign-in page itself, its files and the health probe never redirect.
+- Check: `test_hub_signed_out_page_goes_to_sign_in_and_back` (WebUI e2e,
+  a real hub): `/`, `/tasks/<id>?at=1` and a deep settings page each land on
+  the form and, after sign-in, on the page asked for; a `next` naming
+  another origin lands on `/`.
+
 **Addresses that name no page** (amended 2026-11-04 by the agent fixing
 agent-harbor#664 at the operator's direction; reported to the operator, not
 separately approved). The WebUI is served at the root of the daemon's or hub's
@@ -1500,6 +1710,313 @@ hosted sign-in is on, otherwise the password form `/auth/password`. It is
 never an empty page. The page shows no internal data, so it needs no session.
 This does not decide the proposed sign-in gate above: a `401` on an internal
 page still does not redirect.
+
+### WSIGN-AREQ2: The sign-in pages look like Agent Harbor, and offer "Keep me signed in" `[status:proposed]`
+
+Operator decision, 2026-11-06 (ledger R31): the login page is designed to
+match the rest of Agent Harbor, and it offers a "Keep me signed in" option.
+Operator report, 2026-11-06, verbatim: "The login page is still not designed
+to match the style of the rest of agent harbor." This requirement, the flow,
+the session and its lifetime are owned by the webui-signin session (moved from
+webui-term and agreed with the page owner, webui-taskpage, on 2026-11-06;
+webui-taskpage reviews the screenshots). The session and its lifetime are
+WSIGN-AREQ3 and WSIGN-AREQ4 below and
+[Self-Hosted-Fleet.md §3.9](Self-Hosted-Fleet.md#39-browser-access-to-the-hubs-webui-optional).
+Today the OSS pages (`/auth/password`, `/auth/passkey`) are unstyled forms
+(a bare `<main>` with browser-default controls), so a signed-out visitor sees
+the one page that looks nothing like the product.
+
+- _Design:_ one shared View, `SignInShell` (in
+  `webui/shared/src/components/sign-in/`, so the platform's `LoginPage` can
+  import it), used by every sign-in page of the WebUI (`/auth/password`, `/auth/passkey`, and the device page; the hosted
+  platform's `/auth/login` page adopts it when its owner chooses, it is a
+  different repo). It is a page with no navigation, no page title or
+  placeholder of the page asked for (WSIGN-AREQ1, PLCS-AREQ1), so it carries
+  nothing from the app shell except the look:
+  - the page background and a centred card on the app's surface tokens
+    (`bg-surface-page`, card `bg-surface-card`, `border-bdr`, the same radius and
+    shadow as the dashboard cards), dark and light with the app's theme, 24 rem
+    wide at most, 16 px gutter on a phone;
+  - the Agent Harbor mark and name above the form, the heading ("Sign in") and
+    one line of context ("to the Agent Harbor hub"; the hub's assigned name is
+    not shown, since the sign-in methods answer does not carry it);
+  - the fields on the app's input style (the one the dashboard's draft card
+    uses): visible label, 40 px tall, brand-cyan focus ring, `autocomplete`
+    and `inputmode` set, the password field with a show/hide toggle that is
+    a button with an accessible name;
+  - one primary button (brand cyan, full width) that shows a busy state while
+    the request is in flight and cannot be pressed twice;
+  - messages (a wrong or throttled password, an unreachable hub, the plain-HTTP
+    warning, the "this hub signs in with a passkey" notice) in a status region
+    with the app's error and warning colours and an icon, never colour alone;
+    `role="alert"` as today. The texts stay as `password-sign-in` and
+    `passkey-sign-in` produce them: this requirement changes the look, not
+    what is said or revealed (neither answer names any state of the hub),
+    with the two additions below;
+  - _no password set_ (SETPW-AREQ3, `401 password_not_set`): a notice, not
+    an error, that names the exact command the hub sent (`command`, for
+    example `ah server set-password` or
+    `AH_HOME=/var/lib/agent-harbor ah server set-password`) in a code block
+    with a copy button, and the second way,
+    `ah server set-password --server <name>` from a computer whose `ah` reaches
+    this hub. The password field stays, so the page works once it is set;
+  - _throttled_ (`429` with `Retry-After`): "Too many attempts. Try again in
+    N s.", where N counts down once a second from `Retry-After` to zero. The
+    button is disabled until it reaches zero, and then the message clears.
+    The countdown is the only timer on the page, and it stops at zero. A
+    second line says "Your password was not changed.", and a wait of a
+    minute or more also names the local time it ends, so a lockout never
+    reads as a forgotten password. The `429` body's message states the wait
+    the same way (taken from webui-term's handoff draft, 2026-11-06);
+  - the alternative method as a secondary link under the form ("Use a passkey
+    instead" / "Use a password instead") only when the hub offers it. The
+    passkey page offers the password in `password` mode (where that page
+    enrols a passkey). The password page offers a passkey only when the
+    hub's sign-in methods answer reports a passkey that signs in alone
+    alongside the password, which none of today's modes does (in
+    `password+passkey` the passkey is the second factor); it follows the
+    rule for a mode that would;
+  - keyboard: Tab order label, field, toggle, checkbox, button; Enter submits;
+    focus starts in the first field; no animation beyond the focus ring and the
+    busy state (R26: nothing infinite).
+- _Keep me signed in:_ a checkbox under the password (and on the passkey page),
+  labelled "Keep me signed in on this device" with the hint "Not for shared
+  computers" and **unchecked by default**. Checked, the request carries
+  `keepSignedIn: true`; the hub then issues the longer-lived session (the
+  lifetimes and how they slide are WSIGN-AREQ4: the page states no number).
+  When both factors are required the choice is made on the password step and the
+  ticket carries it to the passkey step, so it is asked once. The page stores
+  nothing about the choice (no `localStorage`, no cookie of its own): the next
+  visit starts unchecked. A hub that does not know the field ignores it, and the
+  page works unchanged. The checkbox is shown on a plain-HTTP non-localhost
+  origin too, next to the existing warning, which stays.
+- _Storybook and tests first:_ stories for the password form (default, busy,
+  wrong password, throttled with its countdown, no password set with this
+  hub's command, unreachable, plain-HTTP warning, passkey-only notice, both
+  factors with the passkey prompt, phone width, light and dark);
+  component tests for the keyboard contract, the busy state, the checkbox
+  default and that `keepSignedIn` is sent only when it is checked; a visual
+  regression baseline per theme; the existing sign-in tests
+  (`auth-pages.test.tsx`, `login-transport-flow.test.tsx`) keep passing
+  unchanged, which is how this proves it changed no behaviour. A Playwright
+  test against a real hub signs in with the box checked and asserts the
+  request body; whether the session outlives the browser and a restart is
+  WSIGN-AREQ3's and WSIGN-AREQ4's test.
+- _Not in scope:_ the hosted platform's `LoginPage` (the platform repo; it can adopt `SignInShell`);
+  a "Forgot password" flow (the hub sets passwords with `ah server set-password`,
+  and the page's copy says so when the hub has none).
+
+### WSIGN-AREQ3: A sign-in survives a hub restart, and can be revoked `[status:proposed]`
+
+Operator decision, 2026-11-06, relayed by the manager session (agent-upgrades):
+a WebUI session is lost at every hub restart or pin upgrade, because the
+secrets are an in-memory map of SHA-256 digests (`crate::data_auth::UiAuth`)
+with a 12-hour life. "Persist the digests (with expiry and revocation) in the
+hub DB." What stays: a 256-bit random secret handed to the browser once, only
+its digest kept, the cookie `HttpOnly` and `SameSite=Strict`. Owner:
+webui-signin. Design:
+
+- _What is persisted._ A **web session**, the cookie session of a browser: one
+  minted by a password sign-in, a passkey sign-in or a redeemed one-time link
+  (SETPW-AREQ4). A login code (two minutes, single use) and the Electron GUI's
+  token (bound to its control-socket connection) stay in memory only, as today.
+- _Table._ `webui_sessions` in the server's own database (the SQLite
+  `daemon.sqlite` of a hub or workstation; the PostgreSQL migration set has
+  the same table): `secret_digest` (hex SHA-256 of the secret, primary key),
+  `method` (`password`, `passkey` or `login-link`), `keep_signed_in` (0 or 1),
+  `created_at`, `last_used_at`, `expires_at` (Unix seconds) and `revoked_at`
+  (null until revoked). No secret, no client address and no user agent is
+  stored. A server built without a database (the embedded server, unit tests)
+  keeps web sessions in memory, as today.
+- _Minting._ The row is written before the cookie is sent. If the write
+  fails, the sign-in answers `503` with no cookie, and the failure is logged
+  (WSIGN-AREQ6). Live web sessions are bounded by `MAX_OUTSTANDING_UI_SECRETS`,
+  as the in-memory UI secrets are; a sign-in beyond it answers `503`.
+- _Checking._ At start the server loads every row that is neither revoked nor
+  expired, and answers each request from memory, with no database read per
+  request. Rows that expired or were revoked are deleted at start and once an
+  hour; the hourly pass spares a row for two minutes past its recorded expiry,
+  because memory may have slid it within the last minute.
+- _Ordering._ (Amended 2026-11-06 after review.) A mint writes its row and
+  adds the session to memory as one step that a "revoke every session"
+  cannot fall between, and the live count stays under the bound across
+  concurrent mints. A sign-in reads a revocation generation before it checks
+  the credential and mints only if no "revoke every session" ran since, so a
+  sign-in that proved the old password cannot outlive the change.
+- _Sliding._ Each authenticated request moves the session's expiry forward
+  (WSIGN-AREQ4) in memory. The new `last_used_at` and `expires_at` are written
+  at most once a minute per session, so a restart costs a session at most a
+  minute of its sliding.
+- _Revocation._ `POST /api/v1/auth/webui/sign-out` (cookie, same-origin, as
+  every state-changing cookie request) marks the cookie's session revoked,
+  writes that before it answers `204`, and clears the cookie (`Max-Age=0`).
+  The WebUI's account menu offers "Sign out". Setting the password through the
+  admin API (SETPW-AREQ2) revokes every web session, since a changed password
+  means the old one may be known. Setting it with the local file write
+  (`ah server set-password` on the hub) cannot reach the running hub's memory,
+  so it ends no session, and the command says so and names `--server` for
+  the way that does.
+- _Reading one's session._ `GET /api/v1/auth/webui/session` answers `200
+{"method", "keepSignedIn", "expiresAt"}` for the cookie's live web session,
+  and `401` otherwise. For a "keep me signed in" session it also re-sends the
+  cookie with a fresh `Max-Age` (WSIGN-AREQ4). The WebUI calls it once per
+  page load (WSIGN-AREQ1).
+- Checks (`crates/ah-rest-server/tests/webui_sessions.rs`, each on a real
+  SQLite file shared by two server instances started one after the other):
+  `webui_session_survives_a_restart`, `webui_sign_out_revokes_across_a_restart`,
+  `webui_session_expired_before_a_restart_is_refused`,
+  `webui_session_database_holds_no_secret` (the database file's bytes do not
+  contain the secret), and `webui_session_mint_fails_closed` (a database that
+  refuses the write yields `503` and no cookie).
+
+### WSIGN-AREQ4: "Keep me signed in" chooses a browser-length or a long session `[status:proposed]`
+
+Operator decision, 2026-11-06, verbatim: "I think there should be an option
+'Keep me signed in' on the login page." Relayed with it: unchecked, a short
+sliding session that ends with the browser; checked, a long one (days),
+sliding on use; both lifetimes configurable. Owner: webui-signin. Design:
+
+- _The request._ `POST /api/v1/auth/password/session` and `POST
+/api/v1/auth/passkey/sign-in/session` take an optional `keepSignedIn`
+  boolean (absent means `false`). In `password+passkey` mode the password step
+  records the choice with the ticket it issues, and the passkey step uses that
+  recorded choice, so a value sent to the passkey step with a ticket is
+  ignored. A redeemed one-time link is a browser-length session.
+- _Unchecked (a browser-length session)._ The cookie has neither `Max-Age`
+  nor `Expires`, so it ends when the browser does. On the hub the session
+  ends after `webui.session-idle-hours` (default 12) without a request, and
+  each request starts that period again.
+- _Checked (a long session)._ The cookie has `Max-Age` of
+  `webui.keep-signed-in-days` (default 30) in seconds. The session ends after
+  that many days without a request, and each request starts the period again.
+  `GET /api/v1/auth/webui/session` re-sends the cookie with the full
+  `Max-Age`, so the browser's copy slides too.
+- _Configuration._ Both keys are under `[webui]` in the user configuration of
+  the server, read at start (`crates/ah-cli/src/webui_sign_in.rs`). Each is a
+  whole number: hours from 1 to 168, days from 1 to 400 (browsers cap a
+  cookie's lifetime at 400 days,
+  <https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-the-max-age-attribute>).
+  A value outside its range, or not a whole number, is replaced by the default
+  and logged as an error.
+- Checks: `webui_browser_session_cookie_has_no_max_age`,
+  `webui_kept_session_cookie_has_max_age` (in `webui_sessions.rs`),
+  `webui_session_slides_on_use` (a unit test of `crate::webui_session` with an
+  injected clock, since a real session cannot be left idle for hours),
+  `webui_keep_signed_in_rides_the_ticket`
+  (`webui_passkey_sign_in.rs`), and `webui_session_lifetimes_from_configuration`
+  (`webui_sign_in.rs` unit tests).
+
+### WSIGN-AREQ5: Behind TLS the cookie is `Secure`, and the client is the real one `[status:proposed]`
+
+Operator decision, 2026-11-06, relayed by the manager session: add `Secure`
+when the request came over HTTPS; nginx on 443 is coming
+([Self-Hosted-Fleet.md §3.3.1](Self-Hosted-Fleet.md)); trust
+`X-Forwarded-Proto` only from a configured proxy. Owner: webui-signin. Design:
+
+- _Configuration._ `webui.trusted-proxies` under `[webui]`: a list of IP
+  addresses (default empty). A request whose socket peer is one of them is a
+  proxied request. For one, the scheme is the last `X-Forwarded-Proto` entry
+  and the client address is the last `X-Forwarded-For` entry: the entries the
+  proxy wrote, after any the client sent. For every other request the two
+  headers are ignored, the scheme is `http` and the client is the socket's
+  peer. An entry that does not parse leaves the scheme `http` and the client
+  the peer (and the client entry is logged); an address with a port
+  (`192.0.2.5:1234`, `[2001:db8::1]:443`) is read without it. Trusting a
+  loopback address trusts every process on the host, including its agents,
+  to name the client, so the server logs a warning at start when the list
+  holds one; a proxy address no local agent uses is preferred.
+- _The cookie._ Every `Set-Cookie` for `ah_ui_session` (sign-in, refresh,
+  sign-out) adds `Secure` when the request's scheme is `https`.
+- _The client address._ The password throttle and the sign-in log
+  (WSIGN-AREQ6) key on that client address, so browsers behind one proxy do
+  not share a throttle bucket, and a client cannot choose its bucket.
+- The proxy configuration this expects is nginx's
+  `proxy_set_header X-Forwarded-Proto $scheme;` and
+  `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`
+  (<https://nginx.org/en/docs/http/ngx_http_proxy_module.html#var_proxy_add_x_forwarded_for>).
+- Checks (`webui_sessions.rs`): `webui_cookie_is_secure_only_through_a_trusted_proxy`
+  (a forged `X-Forwarded-Proto: https` from an untrusted peer gets no
+  `Secure`) and `webui_throttle_keys_on_the_forwarded_client`.
+
+### WSIGN-AREQ6: Every sign-in outcome is logged and counted `[status:proposed]`
+
+Operator report, 2026-11-06, relayed by the manager session: the hub logs
+nothing about sign-in. The operator's correction the same day shows why it
+matters: a `too_many_attempts` they saw came from two probes from
+`127.0.0.1` within a second, not from a lockout of theirs, and nothing was
+logged that could tell the cases apart. Log every outcome at info level, with its time, address
+and outcome and never the password, and add a counter. Owner: webui-signin.
+Design:
+
+- _One line per outcome_, at `info` on the `ah_audit` target, event
+  `webui_sign_in`, with `method` (`password`, `passkey`, `login-link` or
+  `sign-out`), `outcome` and `client` (WSIGN-AREQ5's address, or `unknown`).
+  The time is the log line's own. The outcomes are `signed_in`,
+  `passkey_pending`, `wrong_password`, `password_not_set`, `throttled` (with
+  `retry_after_s`), `wrong_passkey`, `cross_site`, `not_offered`,
+  `invalid_link`, `signed_out`, `not_signed_in` (a sign-out with no live
+  session) and `error`. A line never holds a password, a secret, a ticket, a
+  challenge or a digest. The throttled, cross-site and not-offered outcomes,
+  which return early today, are logged too. A request the tenant middleware
+  refuses before it reaches a sign-in route (a sign-out with a dead cookie on
+  a hub) is logged by the middleware's own `auth_failure` line instead.
+- _Counter._ The server counts each `(method, outcome)` since it started.
+  `GET /api/v1/auth/webui/sign-in/stats` answers `{"since": <Unix seconds>,
+"counts": {"password.signed_in": 3, …}}` to the owner (a header credential,
+  or a web session's cookie), and `401` to anyone else.
+- Checks: `every_sign_in_outcome_is_logged_once` (captures the `ah_audit`
+  events of each outcome and asserts the fields and the absence of the
+  password) and `sign_in_stats_count_each_outcome` (`webui_sessions.rs`).
+
+### WSID-AREQ1: A session shows its handle, the name agents quote `[status:implemented in part]`
+
+Operator decision, 2026-11-06 (ledger R32): the WebUI shows a session's handle,
+the same string agents quote in terminal output. The handle itself (grammar,
+uniqueness, resolution) belongs to [Session-Handles.md](Session-Handles.md)
+(SH-AREQ1 to 7); this requirement is only how the WebUI shows it.
+Amended 2026-11-07 from the proposed `host:name` string to the shape the hub
+now sends (SH-AREQ6): the first draft assumed `handle` was a string and the
+scope always a host.
+
+- _Source:_ the page never builds a handle. The server sends
+  `handle: { scope, qualifier, name, display }` on the REST `Session` and on
+  inbox items, and `superseded: true` when the session no longer holds it. The
+  page shows `handle.display` (`<qualifier>:<name>`, for example
+  `nixos-ci-bare-001:webui-pageperf`) exactly as sent, character for character:
+  no trimming, no case change. A child session's `name` is already its
+  parent's name plus `.<suffix>`; the page does not compose it. A session
+  without a handle (an older server, a session written before handles) shows no
+  handle and no placeholder, and never its raw id as a "handle". A superseded
+  handle is shown struck through with a title that says the session no longer
+  holds it.
+- _Full or short:_ SH-AREQ6 has the full form shown when the viewer can see
+  sessions of more than one scope, and a short form otherwise. The page shows
+  the full `display` always until the hub names the short form on the wire
+  (not built).
+- _Task details page:_ the handle is a monospace chip in the header's info row,
+  next to the agent label, with a copy button (`aria-label` "Copy handle
+  <handle>") and the full handle as its text, never truncated in the middle (on
+  a phone the info row wraps, TDP-AREQ9). The page title and the breadcrumb's
+  current segment stay as they are. The chip follows the focused session.
+- _Session list and cards:_ the sidebar's session rows show the handle as a
+  second, muted monospace line under the title; the dashboard's session cards
+  show it first in the meta line. A long handle truncates at its end with the
+  whole handle in the `title` attribute. The description stays the title.
+- _Sidebar rows and the server:_ a row shows its handle when its record carries
+  one. `GET /tasks/{id}/sessions` does not carry `handle` yet, so on a task
+  route only the focused session's row shows it; on a standalone session route,
+  whose graph is built from `GET /sessions`, every row does.
+- _Search (not built):_ the sidebar search matching a handle (a substring of the
+  display, or a `handle:` filter of the history query) needs the history query
+  to know the field; it is open.
+- _Test:_ `wsid_areq1_*` in `webui/shared/src/lib/session-handle.test.ts`
+  (display as sent, child, superseded, none), `SessionCard.test.tsx` (card),
+  `SessionHandleChip.test.tsx` (chip and copy), `TaskListItem.test.tsx` (row),
+  `task-details-session-resolution-vm.test.ts` (standalone graph) and
+  `task-details-mock-services.test.tsx` (the page: chip and focused row, none
+  without a handle). End to end against a real hub: open a session whose
+  `GET /sessions/{id}` carries `handle` and read the chip.
+- _Depends on:_ SH-AREQ6 (landed on `agents` in 179b4ed2d).
 
 ### Health Page (Electron only) `(proposed)`
 
@@ -2204,6 +2721,28 @@ and it is unrelated to `/portal/usage` (Agent Harbor's own billing usage).
   after provider API: error (status_5xx)"). The page never asks for a refresh
   on its own (Account-Limits-Dashboard.md § "The fallback chain of an active
   refresh", "The WebUI refreshes live").
+- ☐ **Refresh on view (AL53, planned).** Once the table is drawn, the page asks
+  its daemon to refresh the rows with no reading, a rolled-over window or a
+  stale one (`POST /api/v1/account-limits/refresh:view`, trigger `view`, under
+  the unattended bounds), and each row turns "queued", "Refreshing…" and then
+  to its reading on its own; nothing waits for it, and the hub's own WebUI
+  sends nothing after its `503`. This replaces "never asks for a refresh on
+  its own" for page opens only
+  ([Account-Limits-Dashboard.md § Refresh on view](Account-Limits-Dashboard.md#refresh-on-view-al53-planned)).
+- ☐ **Numeric usage (AL54, planned).** The 5-hour and weekly cells print the
+  share (`42%`) in the severity colour of the shared thresholds (green below
+  75 %, amber from 75 %, red from 90 % and when limited), with light-theme
+  text tokens that meet 4.5:1, followed by the pace word (`42% under`). No
+  bar is drawn, in the table or the row detail, and there is no toggle (Open Question 28 is open); the pace stays in the word, the ETA and the hover
+  text. It supersedes AL44's bars and its "no printed percentage"
+  ([Account-Limits-Dashboard.md § Numeric usage coloured by severity](Account-Limits-Dashboard.md#numeric-usage-coloured-by-severity-al54-planned)).
+- ☐ **Dead accounts (AL55, planned).** Retired accounts and logins expired or
+  signed out for 7 days leave the main table for a collapsed "Dead accounts
+  (N)" group, with a "Dead" state filter and a "Show dead accounts" toggle.
+  On the hub's fleet view a retired copy cannot be told apart yet, and
+  entries that no device holds stay listed; holders and a "Forget" button
+  are AL55-hub, blocked until the operator assigns its owner
+  ([Account-Limits-Dashboard.md § Dead accounts](Account-Limits-Dashboard.md#dead-accounts-al55-planned)).
 - ☐ **Fleet view from the hub (AL41).** The page's reads return the hub's
   fleet view through the daemon's relay, and a header line or warning
   banner says where the data comes from, including when it is the local

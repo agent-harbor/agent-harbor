@@ -97,7 +97,9 @@ pub use channel::{
     ChannelDecisionOutcome, ChannelRouting, ChannelSharedContext, ConversationUnit,
     OutboundAffordance, ReachableWorkspace, RelatedSession, WorkspacePin,
 };
-pub use context::{DecisionContext, DecisionPoint, ImplementerState, OutstandingRequest};
+pub use context::{
+    DecisionContext, DecisionPoint, ImplementerState, OutstandingRequest, QuestionGate,
+};
 pub use framework::{DecisionError, DecisionFramework, DecisionOutcome};
 pub use llm::{HttpManagerLlm, ManagerLlm, ManagerLlmError, ScriptedManagerLlm};
 pub use personal_assistant::{

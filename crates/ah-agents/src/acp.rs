@@ -839,6 +839,9 @@ fn task_event_to_agent_events(task_event: SessionEvent) -> Vec<AgentEvent> {
             level: "info".into(),
             message: format!("[priority] {from} -> {to} (by {by})"),
         }],
+        // A usage record (LRC-AREQ1) feeds the viewers' usage ledgers; the
+        // agent's event stream carries no counterpart.
+        SessionEvent::LlmUsage { .. } => Vec::new(),
     }
 }
 

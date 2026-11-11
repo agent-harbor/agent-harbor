@@ -28,6 +28,7 @@ const STATUS_OPTIONS = [
   { value: 'resuming', label: 'Resuming' },
   { value: 'stopping', label: 'Stopping' },
   { value: 'stopped', label: 'Stopped' },
+  { value: 'interrupted', label: 'Interrupted' },
   { value: 'completed', label: 'Completed' },
   { value: 'failed', label: 'Failed' },
   { value: 'cancelled', label: 'Cancelled' },
@@ -103,13 +104,37 @@ const mockFocusValue = {
  * Uses mock context values instead of real providers to avoid LiveStore
  * initialization and backend dependencies.
  */
-export const StorybookProviders: Component<{ children: JSX.Element }> = props => {
+/**
+ * `sessions` and `drafts` fill the session and draft state the task feed reads
+ * (the page's services, specs/WebUI-Testing-Architecture.md, WTA-AREQ5); a story
+ * that passes neither renders the empty state, as before.
+ */
+export const StorybookProviders: Component<{
+  children: JSX.Element;
+  sessions?: readonly unknown[];
+  drafts?: readonly unknown[];
+}> = props => {
+  const sessionValue = () =>
+    props.sessions
+      ? {
+          ...mockSessionValue,
+          sessionsData: () => ({
+            items: [...props.sessions!] as never[],
+            total: props.sessions!.length,
+          }),
+          filteredSessions: () => [...props.sessions!] as never[],
+        }
+      : mockSessionValue;
+  const draftValue = () =>
+    props.drafts
+      ? { ...mockDraftValue, drafts: () => [...props.drafts!] as never[] }
+      : mockDraftValue;
   // Note: Router is NOT included here because Storybook's preview.tsx
   // already wraps every story in a <Router> + <Route> decorator.
   return (
     <ToastContext.Provider value={mockToastValue}>
-      <SessionContext.Provider value={mockSessionValue}>
-        <DraftContext.Provider value={mockDraftValue}>
+      <SessionContext.Provider value={sessionValue()}>
+        <DraftContext.Provider value={draftValue()}>
           <FocusContext.Provider value={mockFocusValue}>
             <BreadcrumbProvider>
               <TokenUsageProvider>{props.children}</TokenUsageProvider>

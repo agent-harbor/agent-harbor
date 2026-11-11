@@ -109,6 +109,13 @@ pub struct AgentLaunchConfig {
     /// snapshots are on.
     pub activity_cmd: Option<String>,
 
+    /// The status-line command for agents whose status line reports their
+    /// prompt cache (Claude Code 2.1.251 and later): `ah agent status-line`,
+    /// which forwards the report to the session recorder and prints the
+    /// user's own status line (`specs/Inbox-Prioritization.md` § "Sources,
+    /// in order of precedence").
+    pub status_line_cmd: Option<String>,
+
     /// Model to use for the agent (optional, agent-specific defaults apply)
     pub model: Option<String>,
 
@@ -613,6 +620,7 @@ impl AgentLaunchConfig {
             web_search: false,
             snapshot_cmd: None,
             activity_cmd: None,
+            status_line_cmd: None,
             model: None,
             acp_binary: None,
             acp_stdio_command: None,
@@ -944,6 +952,11 @@ impl AgentLaunchConfig {
 
     pub fn activity_cmd(mut self, cmd: impl Into<String>) -> Self {
         self.activity_cmd = Some(cmd.into());
+        self
+    }
+
+    pub fn status_line_cmd(mut self, cmd: impl Into<String>) -> Self {
+        self.status_line_cmd = Some(cmd.into());
         self
     }
 

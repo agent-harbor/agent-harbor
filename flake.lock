@@ -4914,11 +4914,11 @@
     "platform": {
       "flake": false,
       "locked": {
-        "lastModified": 1793776022,
-        "narHash": "sha256-grbyjGbu6R46FrefbcUa6MSnG7la/M3OUB5US/hJmK8=",
+        "lastModified": 1794149598,
+        "narHash": "sha256-oGbMI1vOJBLNeGAaMdGwxfJJsc/7OoQEj5Qedd0tQrQ=",
         "owner": "agent-harbor",
         "repo": "platform",
-        "rev": "cf6e07d2e3567170a1d15c010f516204500a4154",
+        "rev": "14112e585887fcb08c76d128ace1bcee12a15de2",
         "type": "github"
       },
       "original": {

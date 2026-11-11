@@ -13,16 +13,17 @@ use ah_core::control_plane_wire::{
     CleanupArenaWorkspaceResponse, CleanupWorkspaceResponse, ClearTaskResponse, ControlRequest,
     ControlResponse, DesktopGrantsRequest, DesktopGrantsResponse, DesktopRequest,
     DesktopRequestGrantRequest, DesktopRequestGrantResponse, DesktopResponse,
-    GetFleetTargetsResponse, GetInitialTasksResponse, GetRemoteSessionsResponse,
-    GetServerConnectionsResponse, LaunchCommandsResponse, LaunchTaskResponse,
-    MintDesktopCapabilityRequest, MintDesktopCapabilityResponse, MintSessionCapabilityRequest,
-    MintSessionCapabilityResponse, MintUiCredentialRequest, MintUiCredentialResponse,
-    OpenSessionSocketTunnelResponse, PrepareSessionResponse, PrepareWorkspaceResponse,
-    ReconcileFleetResponse, RegisterExternalSessionResponse, SaveDraftResponse, SendPromptResponse,
-    SessionRouteResponse, SessionStreamFramePush, SetMcpConfigPathResponse, StopTaskResponse,
-    SubscribeAckResponse, SubscribeSessionEventsRequest, SubscribeSessionEventsResponse,
-    TaskEventPush, UI_CREDENTIAL_CONNECTION_GUI_TOKEN, UI_CREDENTIAL_GUI_TOKEN,
-    UI_CREDENTIAL_LOGIN_CODE, UnsubscribeSessionEventsResponse,
+    GetFleetEnrollmentsResponse, GetFleetTargetsResponse, GetInitialTasksResponse,
+    GetRemoteSessionsResponse, GetServerConnectionsResponse, LaunchCommandsResponse,
+    LaunchTaskResponse, MintDesktopCapabilityRequest, MintDesktopCapabilityResponse,
+    MintSessionCapabilityRequest, MintSessionCapabilityResponse, MintUiCredentialRequest,
+    MintUiCredentialResponse, OpenSessionSocketTunnelResponse, PrepareSessionResponse,
+    PrepareWorkspaceResponse, QueueWriteWireResponse, ReconcileFleetResponse,
+    RegisterExternalSessionResponse, SaveDraftResponse, SendPromptResponse, SessionRouteResponse,
+    SessionStreamFramePush, SetMcpConfigPathResponse, StopTaskResponse, SubscribeAckResponse,
+    SubscribeSessionEventsRequest, SubscribeSessionEventsResponse, TaskEventPush,
+    UI_CREDENTIAL_CONNECTION_GUI_TOKEN, UI_CREDENTIAL_GUI_TOKEN, UI_CREDENTIAL_LOGIN_CODE,
+    UnsubscribeSessionEventsResponse,
 };
 use ah_core::task_manager::{
     PreparedSession, SaveDraftResult, TaskLaunchParams, TaskLaunchResult, TaskManager,
@@ -133,6 +134,47 @@ pub type FleetReconciler = Arc<
 /// tell "this daemon reconciled and there was nothing to do" from "this daemon
 /// does not do fleet reconciliation at all".
 pub const FLEET_RECONCILER_UNCONFIGURED: &str = "fleet reconciler not configured in this daemon";
+
+/// Login-First-Onboarding M6: the daemon-side callable that answers the
+/// `GetFleetEnrollments` control RPC with this daemon's own fleet enrollments.
+///
+/// Injected for the same reason as [`FleetReconciler`]: the enrollment pool and
+/// its status row type live in `ah-cli`. The `Ok` payload is the JSON array of
+/// rows `ah login status` renders
+/// (`ah_cli::enroll::control_protocol::EnrollmentStatus`). It is a pure read:
+/// rows carry names, addresses, states and certificate validity, never a
+/// credential (specs/Fleet-Observability.md FOBS-AREQ4).
+pub type FleetStatusReporter = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// What a daemon with no fleet status reporter wired in answers
+/// `GetFleetEnrollments` with: an error, so a caller can tell "this daemon runs
+/// no enrollments" (an empty list) from "this daemon cannot say".
+pub const FLEET_STATUS_UNCONFIGURED: &str = "fleet enrollment status not configured in this daemon";
+
+/// Daemon-as-single-writer: the daemon-side callable that performs the viewer
+/// queue write a `QueueWrite` control request carries
+/// (`specs/Agent-Notification-Channel.md` § "The daemon is the single writer").
+///
+/// Injected for the same reason as [`FleetStatusReporter`]: the daemon's queue,
+/// its allowlist and the workspace feed live in `ah-cli` and below, none of
+/// which this crate depends on. The argument is the request's JSON payload and
+/// the `Ok` value the JSON reply; both are defined by
+/// `ah_notification_routing::queue_forward`.
+pub type QueueWriter = Arc<
+    dyn Fn(Vec<u8>) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// What a daemon with no queue writer wired in answers `QueueWrite` with. The
+/// viewer reads it as "write the file yourself".
+pub const QUEUE_WRITER_UNCONFIGURED: &str = "queue writer not configured in this daemon";
 
 /// What a daemon with no upstream connection pool answers to
 /// `GetServerConnections` (an error, not an empty list, for the same reason as
@@ -566,6 +608,13 @@ pub struct ControlPeer {
     /// The desktop input service (GA7, DMI-AREQ1). `None` on a daemon with no
     /// desktop backend, which answers desktop requests `backend-unavailable`.
     desktop: Option<Arc<crate::desktop_input::DesktopService>>,
+    /// Answers `GetFleetEnrollments` (Login-First-Onboarding M6). `None` on a
+    /// daemon with no fleet enrollment pool, which answers it with
+    /// [`FLEET_STATUS_UNCONFIGURED`].
+    fleet_status: Option<FleetStatusReporter>,
+    /// Performs `QueueWrite` requests. `None` on a daemon with no notification
+    /// queue, which answers them with [`QUEUE_WRITER_UNCONFIGURED`].
+    queue_writer: Option<QueueWriter>,
 }
 
 impl ControlPeer {
@@ -577,6 +626,8 @@ impl ControlPeer {
             ui_minter: None,
             session_minter: None,
             desktop: None,
+            fleet_status: None,
+            queue_writer: None,
         }
     }
 
@@ -589,6 +640,8 @@ impl ControlPeer {
             ui_minter,
             session_minter: None,
             desktop: None,
+            fleet_status: None,
+            queue_writer: None,
         }
     }
 
@@ -636,6 +689,73 @@ impl ControlPeer {
     ) -> Self {
         self.desktop = desktop;
         self
+    }
+
+    /// Answer `GetFleetEnrollments` from `reporter` (Login-First-Onboarding
+    /// M6, `ah login status`). A connection without one answers it with
+    /// [`FLEET_STATUS_UNCONFIGURED`].
+    ///
+    /// Carried on the connection rather than threaded through the dispatcher
+    /// beside [`FleetReconciler`] because the request is answered in the
+    /// connection loop, as the other per-daemon reads that need an injected
+    /// service (the desktop requests) are.
+    pub fn with_fleet_status(mut self, reporter: Option<FleetStatusReporter>) -> Self {
+        self.fleet_status = reporter;
+        self
+    }
+
+    /// Perform `QueueWrite` requests with `writer` (daemon-as-single-writer).
+    /// A connection without one answers them [`QUEUE_WRITER_UNCONFIGURED`].
+    pub fn with_queue_writer(mut self, writer: Option<QueueWriter>) -> Self {
+        self.queue_writer = writer;
+        self
+    }
+}
+
+/// Perform a viewer's queue write and wrap the answer. The reply's
+/// `result_json` is a JSON `Result<serde_json::Value, String>`: the writer's
+/// JSON reply on `Ok`, and on `Err` why the daemon could not even attempt it.
+async fn answer_queue_write(
+    request: &ah_core::control_plane_wire::QueueWriteWireRequest,
+    control_peer: &ControlPeer,
+) -> ControlResponse {
+    let result: Result<serde_json::Value, String> = match control_peer.queue_writer.as_ref() {
+        Some(write) => write(request.payload_json.clone()).await.and_then(|raw| {
+            serde_json::from_slice(&raw).map_err(|e| format!("decode the queue write reply: {e}"))
+        }),
+        None => Err(QUEUE_WRITER_UNCONFIGURED.to_string()),
+    };
+    match serde_json::to_vec(&result) {
+        Ok(result_json) => ControlResponse::QueueWrite(QueueWriteWireResponse {
+            request_id: request.request_id,
+            result_json,
+        }),
+        Err(e) => ControlResponse::internal(
+            request.request_id,
+            &format!("encode QueueWrite result: {e}"),
+        ),
+    }
+}
+
+/// Answer `GetFleetEnrollments` with the reporter's rows, or with an `Err`
+/// naming why there are none to give. The reply's `result_json` is a JSON
+/// `Result<serde_json::Value, String>` whose `Ok` is the reporter's array.
+async fn answer_fleet_enrollments(request_id: u64, control_peer: &ControlPeer) -> ControlResponse {
+    let result: Result<serde_json::Value, String> = match control_peer.fleet_status.as_ref() {
+        Some(report) => report().await.and_then(|raw| {
+            serde_json::from_str(&raw).map_err(|e| format!("decode fleet enrollment rows: {e}"))
+        }),
+        None => Err(FLEET_STATUS_UNCONFIGURED.to_string()),
+    };
+    match serde_json::to_vec(&result) {
+        Ok(result_json) => ControlResponse::GetFleetEnrollments(GetFleetEnrollmentsResponse {
+            request_id,
+            result_json,
+        }),
+        Err(e) => ControlResponse::internal(
+            request_id,
+            &format!("encode GetFleetEnrollments result: {e}"),
+        ),
     }
 }
 
@@ -1201,6 +1321,21 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
             send(&writer, ControlResponse::MintDesktopCapability(response)).await;
             continue;
         }
+        // Login-First-Onboarding M6: this daemon's own fleet enrollments, from
+        // the reporter the connection carries.
+        if let ControlRequest::GetFleetEnrollments(r) = &req {
+            let response = answer_fleet_enrollments(r.request_id, &control_peer).await;
+            send(&writer, response).await;
+            continue;
+        }
+        // Daemon-as-single-writer: a viewer's queue write, performed by the
+        // writer the connection carries. Past the steering gate above, which
+        // refuses it to a peer that is not attested unsandboxed.
+        if let ControlRequest::QueueWrite(r) = &req {
+            let response = answer_queue_write(r, &control_peer).await;
+            send(&writer, response).await;
+            continue;
+        }
         // Account Limits AL2c: likewise for a capture wrapper's limit-ingest
         // capability, which only an attested unsandboxed launcher obtains.
         if let ControlRequest::MintSessionCapability(r) = &req {
@@ -1578,6 +1713,16 @@ fn steering_request(req: &ControlRequest) -> Option<(u64, SteeringKind)> {
         // (`ah-tui/src/view_model/agents_selector_model.rs`), which is the
         // process that launches sandboxes.
         ControlRequest::CleanupWorkspace(r) => Some((r.request_id, SteeringKind::CleanupWorkspace)),
+        // Daemon-as-single-writer: a queue write names a session and an
+        // organization and appends to, supersedes or retracts that session's
+        // queue, which an agent reads as instructions from Agent Harbor. A
+        // sandboxed peer that could send it could put text in another session's
+        // input, or retract a stall notice the supervisor needs. The legitimate
+        // callers are the viewers (`ah` launchers, recorders, reviewers), which
+        // create sandboxes and so are not inside one; a viewer that is inside
+        // one is refused, and falls back to the direct write the sandbox then
+        // denies, as it did before this request existed.
+        ControlRequest::QueueWrite(r) => Some((r.request_id, SteeringKind::QueueWrite)),
         // ── Outside the gate, one stated verdict each ───────────────────
         //
         // Every variant below carries its own reason, not a position in a
@@ -1701,6 +1846,11 @@ fn steering_request(req: &ControlRequest) -> Option<(u64, SteeringKind)> {
         | ControlRequest::GetServerConnections(_)
         | ControlRequest::GetRemoteSessions(_)
         | ControlRequest::GetFleetTargets(_) => None,
+        // Login-First-Onboarding M6: a snapshot of this daemon's own fleet
+        // enrollments. It carries only the correlation id, names no session,
+        // writes nothing, and answers names, addresses, states and certificate
+        // validity, never a credential.
+        ControlRequest::GetFleetEnrollments(_) => None,
         // The three routed reads are **not** pure reads, and saying so is the
         // point of this comment. With `server` empty they go through
         // `SessionRoutingTable::resolve`, which on an index miss fans an
@@ -1750,6 +1900,7 @@ enum SteeringKind {
     Prepare,
     CleanupArena,
     CleanupWorkspace,
+    QueueWrite,
 }
 
 impl SteeringKind {
@@ -1767,6 +1918,7 @@ impl SteeringKind {
             Self::Prepare => "PrepareSession",
             Self::CleanupArena => "CleanupArenaWorkspace",
             Self::CleanupWorkspace => "CleanupWorkspace",
+            Self::QueueWrite => "QueueWrite",
         }
     }
 
@@ -1833,6 +1985,14 @@ impl SteeringKind {
             Self::CleanupArena => {
                 let result: Result<(), String> = Err(reason);
                 ControlResponse::CleanupArenaWorkspace(CleanupArenaWorkspaceResponse {
+                    request_id,
+                    result_json: serde_json::to_vec(&result)
+                        .unwrap_or_else(|error| error.to_string().into_bytes()),
+                })
+            }
+            Self::QueueWrite => {
+                let result: Result<serde_json::Value, String> = Err(reason);
+                ControlResponse::QueueWrite(QueueWriteWireResponse {
                     request_id,
                     result_json: serde_json::to_vec(&result)
                         .unwrap_or_else(|error| error.to_string().into_bytes()),
@@ -2450,6 +2610,28 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
                     session_url: Vec::new(),
                     error: b"session capabilities are minted only by the connection loop".to_vec(),
                 }),
+            )
+            .await;
+        }
+        ControlRequest::QueueWrite(r) => {
+            // Answered by the connection loop, which carries the writer.
+            send(
+                &writer,
+                ControlResponse::internal(
+                    r.request_id,
+                    "queue writes are answered only by the connection loop",
+                ),
+            )
+            .await;
+        }
+        ControlRequest::GetFleetEnrollments(r) => {
+            // Answered by the connection loop, which carries the reporter.
+            send(
+                &writer,
+                ControlResponse::internal(
+                    r.request_id,
+                    "fleet enrollments are answered only by the connection loop",
+                ),
             )
             .await;
         }

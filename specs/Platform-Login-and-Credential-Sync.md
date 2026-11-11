@@ -58,7 +58,7 @@ that can decrypt a secret.
   ([Self-Hosted-Fleet.md §3.9](Self-Hosted-Fleet.md#39-browser-access-to-the-hubs-webui-optional)) is
   not a vault unlock method, and not platform identity. `ah login` does not
   use it: it signs in with the hub's API key (Self-Hosted-Fleet §3.1).
-- Replacing executor enrollment / mTLS identity (`ah enroll`,
+- Replacing executor enrollment / mTLS identity (the unattended `ah login`,
   `ah-identity-provider`) — that is machine-to-control-plane PKI, a separate
   concern from user credentials.
 - Managing the lifecycle of the upstream secrets themselves (e.g., it does not
@@ -163,7 +163,7 @@ ah login [--server <NAME|URL>] [--device-name <NAME>]
    platform session is also what makes the host reachable. The per-user daemon
    watches the session store and, whenever a session exists for a server,
    enrolls this host as an owner-scoped executor of that server for as long as
-   the daemon runs — no `ah enroll`, no bootstrap token, no administrator. The
+   the daemon runs — no operator enrollment, no bootstrap token, no administrator. The
    mechanism is normative in
    [Executor-Enrollment.md §2.4](Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine);
    its daemon-side lifecycle is in

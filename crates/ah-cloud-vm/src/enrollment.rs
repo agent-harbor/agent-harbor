@@ -205,12 +205,13 @@ mod tests {
         });
 
         let deadline = Duration::from_millis(100);
+        let poll_interval = Duration::from_secs(1);
         let started = Instant::now();
         let result = wait_for_enrollment_with_opts(
             &format!("http://{address}"),
             "vm-stalled",
             WaitOptions {
-                poll_interval: Duration::from_secs(1),
+                poll_interval,
                 deadline,
             },
         );
@@ -220,13 +221,19 @@ mod tests {
             &format!("result={result:?}\nwall_time={wall_time:?}\ndeadline={deadline:?}\n"),
         );
 
+        let elapsed = match result {
+            Ok(EnrollmentWait::TimedOut { elapsed }) => elapsed,
+            other => panic!("expected timeout after stalled response, got {other:?}"),
+        };
+        // `wait_for_enrollment_with_opts` starts its clock after building the blocking
+        // reqwest client, which brings up a tokio runtime; the deadline governs the
+        // polling, not that setup. So assert the elapsed the call reports, against what
+        // the deadline must beat: one poll interval. A contended runner measured
+        // 1.551855708s of wall time against a 100 ms deadline.
         assert!(
-            matches!(result, Ok(EnrollmentWait::TimedOut { .. })),
-            "expected timeout after stalled response, got {result:?}"
-        );
-        assert!(
-            wall_time < Duration::from_secs(1),
-            "stalled response overran the overall deadline: {wall_time:?}"
+            elapsed < poll_interval,
+            "the overall deadline did not bound the poll: elapsed={elapsed:?}, \
+             deadline={deadline:?}, poll_interval={poll_interval:?}, wall_time={wall_time:?}"
         );
     }
 }

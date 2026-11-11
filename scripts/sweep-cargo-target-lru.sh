@@ -50,23 +50,19 @@
 #   * CARGO_TARGET_DIR or CARGO_BUILD_TARGET_DIR in its environment names it;
 #   * its argv names a path inside it;
 # or when a `.cargo-lock` in it is flock-held (tested with a non-blocking flock
-# that is released at once).
+# that is released at once), or a mount point lies below it. The detector, and
+# how it treats a process whose /proc it cannot read, is shared with the
+# in-target pruning: scripts/lib/cargo-target-holders.sh.
 #
-# Fail toward keeping, with one measured refinement. Of 992 processes on the
-# host this was written on, 809 had a /proc this user cannot read: every other
-# user's and root's, plus 9 of this user's own that are non-dumpable
-# (sshd-session, systemd --user, a keyring daemon, and an
-# `agentharborfs-fuse-host` run FROM this root with a file capability). Treating
-# every unreadable process as "holds everything" would make the sweep a no-op
-# on every multi-user host. So an unreadable process is judged by its argv,
-# which /proc keeps world-readable and which names the binary it was run from
-# -- that is what catches the fuse host above. Only an unreadable process whose
-# argv is ALSO empty, that is neither a zombie nor a kernel thread, and that is
-# still so half a second later (a process passing through exit or exec shows
-# an empty argv for an instant) holds everything: zero such processes existed
-# on that host.
-#
-# Without /proc (macOS) nothing can be proved unheld, so nothing is evicted.
+# Without /proc (macOS) nothing can be proved unheld, so nothing is evicted,
+# and the sweep says so rather than report a quiet success: on any host but
+# Linux it refuses before it locates or launches anything, prints why and the
+# sweeps that do work there, and exits 78 (EX_CONFIG, this repo's "the host
+# cannot supply what this run needs"; ah_refuse_off_linux in
+# scripts/lib/cargo-target-holders.sh). The dev shell launches it with its
+# output discarded and its status ignored, so shell entry is unaffected. A
+# Linux host whose /proc is unreadable or namespaced still exits 0 with
+# "nothing evicted": the sweep can run there, it just cannot see every holder.
 #
 # COST
 # ----
@@ -90,6 +86,13 @@ set -euo pipefail
 # fed by a process substitution runs external commands while the substituted
 # process is still alive -- `scan_flocks` and scripts/sweep-cargo-target.sh
 # both hit it. Command substitutions into here-strings do not.
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+self="$script_dir/$(basename "${BASH_SOURCE[0]}")"
+# The holder detector, and the off-Linux refusal and alternatives that --help
+# prints, so sourced before the arguments are read.
+# shellcheck source=scripts/lib/cargo-target-holders.sh
+. "$script_dir/lib/cargo-target-holders.sh"
 
 cap_spec=""
 cap_percent=40
@@ -152,9 +155,15 @@ Usage: scripts/sweep-cargo-target-lru.sh [options]
   --assume-free-gb=N    Use N GiB as the volume's free space. For tests.
   -h, --help            Show this help.
 
+Linux only. Without /proc (macOS) nothing can be proved unheld, so there the
+sweep evicts nothing and exits 78 (specs/Cargo-Target-Lifetime.md,
+"Out of scope").
+
 See the comment block at the top of this script and
 docs/contributors/Cargo-Target-Disk-Policy.md § 6.
+
 EOF
+  ah_no_proc_alternatives
 }
 
 for arg in "$@"; do
@@ -220,9 +229,14 @@ if [[ -n "$cap_spec" ]]; then
   }
 fi
 
+# ── Linux only ────────────────────────────────────────────────────────────
+# Before the root is located or a worker launched: without /proc no dir can be
+# proved unheld, and a run that could never evict anything must not look like
+# one that found nothing to evict.
+ah_refuse_off_linux sweep-cargo-target-lru "target dir" \
+  "Nothing was evicted." || exit $?
+
 # ── Locate the root ───────────────────────────────────────────────────────
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-self="$script_dir/$(basename "${BASH_SOURCE[0]}")"
 # shellcheck source=scripts/lib/cargo-target-root.sh
 . "$script_dir/lib/cargo-target-root.sh"
 target_root="$(ah_cargo_target_root "$root_override")"
@@ -242,17 +256,10 @@ fi
 [[ "$target_root" == /* ]] || target_root="$PWD/$target_root"
 canonical_root="$(cd "$target_root" && pwd -P)"
 
-if [[ "$(uname -s)" != Linux ]] || [[ ! -r /proc/self/stat ]]; then
-  # Quiet from the dev shell: this is the expected state on macOS.
-  ((background)) || echo "sweep-cargo-target-lru: no /proc on this host, so no dir can be proved unheld; nothing evicted"
-  exit 0
-fi
-# Inside a PID namespace (a container, `unshare -p`, a bubblewrap sandbox)
-# /proc lists only that namespace's processes, so every build outside it would
-# look unheld. 4026531836 is PROC_PID_INIT_INO, the fixed inode of the initial
-# PID namespace (include/linux/proc_ns.h).
-if [[ "$(stat -L -c %i /proc/self/ns/pid 2>/dev/null)" != 4026531836 ]]; then
-  ((background)) || echo "sweep-cargo-target-lru: not in the host's PID namespace, so processes outside it cannot be seen; nothing evicted"
+if unavailable="$(ah_holders_unavailable)"; then
+  # Only a Linux host gets here (macOS was refused above): /proc is
+  # unreadable or namespaced. Quiet from the dev shell.
+  ((background)) || echo "sweep-cargo-target-lru: $unavailable; nothing evicted"
   exit 0
 fi
 
@@ -472,33 +479,17 @@ declare -A held_by=()
 hold_all=""
 probes="${AH_CARGO_TARGET_LRU_PROBES:-proc,flock,mount}"
 
-# True when PID is this sweep or one of its descendants. A process that has
-# exited is reported as ours too: it holds nothing any more.
-is_ours() {
-  local pid="$1" stat rest ppid depth=0
-  while ((depth++ < 64)); do
-    [[ "$pid" == "$$" ]] && return 0
-    ((pid > 1)) || return 1
-    read -r stat 2>/dev/null <"/proc/$pid/stat" || return 0
-    rest="${stat##*) }"
-    read -r _ ppid _ <<<"$rest"
-    pid="$ppid"
-  done
-  return 1
-}
-
 # Record that PID holds the dir that PATH lies in, if PATH is inside the root.
 note_path() {
   local pid="$1" how="$2" path="$3" prefix rest id
   for prefix in "$canonical_root/" "$target_root/"; do
-    [[ "$path" == *"$prefix"* ]] || continue
-    rest="${path#*"$prefix"}"
+    [[ "$path" == "$prefix"* ]] || continue
+    rest="${path#"$prefix"}"
     id="${rest%%/*}"
     # A link to a deleted dir reads "<path> (deleted)". Strip only that: an id
     # may itself contain spaces.
     id="${id% (deleted)}"
     [[ -n "$id" && -n "${is_dir[$id]:-}" ]] || continue
-    is_ours "$pid" && return 0
     [[ -n "${held_by[$id]:-}" ]] ||
       held_by[$id]="pid $pid ($(cat "/proc/$pid/comm" 2>/dev/null || echo '?')) $how"
     return 0
@@ -507,116 +498,43 @@ note_path() {
 }
 
 scan_processes() {
-  local p pid line path how args a stat rest state flags
-  # Links: cwd, exe, and every fd. One `find` over all of /proc rather than a
-  # readlink per entry; unreadable entries are skipped silently and handled
-  # by the argv rule below.
-  while IFS=' ' read -r path line; do
-    pid="${path#/proc/}"
-    pid="${pid%%/*}"
-    case "$path" in
-    */cwd) how=cwd ;;
-    */exe) how=exe ;;
-    *) how=fd ;;
-    esac
-    note_path "$pid" "$how" "$line"
-  done <<<"$(find /proc/[0-9]*/cwd /proc/[0-9]*/exe /proc/[0-9]*/fd/ -maxdepth 1 \
-    \( -lname "$canonical_root/*" -o -lname "$target_root/*" \) -printf '%p %l\n' 2>/dev/null)"
-
-  # Mapped files, including ones whose fd has been closed.
-  while IFS= read -r line; do
-    pid="${line#/proc/}"
-    pid="${pid%%/*}"
-    note_path "$pid" mmap "${line#*:}"
-  done <<<"$(grep -F -H -e "$canonical_root/" -e "$target_root/" /proc/[0-9]*/maps 2>/dev/null)"
-
-  # CARGO_TARGET_DIR / CARGO_BUILD_TARGET_DIR in the environment.
-  # NUL-separated, turned into lines: a here-string cannot carry NULs, and a
-  # target dir path with a newline in it is not one Cargo would accept anyway.
-  while IFS= read -r line; do
-    [[ "$line" == /proc/* ]] || continue
-    pid="${line#/proc/}"
-    pid="${pid%%/*}"
-    note_path "$pid" env "${line#*=}/"
-  done <<<"$(grep -a -z -H -E '^CARGO(_BUILD)?_TARGET_DIR=' /proc/[0-9]*/environ 2>/dev/null | tr '\0' '\n')"
-
-  # argv, for every process -- the only signal for one whose /proc is closed.
-  local suspects=() pass
-  for p in /proc/[0-9]*; do
-    pid="${p#/proc/}"
-    args=()
-    mapfile -d '' -t args 2>/dev/null <"$p/cmdline" || continue
-    for a in "${args[@]:-}"; do
-      [[ -n "$a" ]] && note_path "$pid" argv "$a/"
-    done
-    ((${#args[@]} == 0)) && [[ ! -r "$p/environ" ]] && suspects+=("$pid")
-  done
-
-  # An unreadable process with an empty argv holds everything -- unless it is
-  # a zombie, a kernel thread, or merely passing through exit or exec, where
-  # the argv is empty for an instant. Measured: two such transients in one
-  # test run on a busy host, gone a moment later. So look again after a pause.
-  for pass in 1 2; do
-    ((${#suspects[@]})) || break
-    ((pass == 1)) || sleep 0.5
-    local still=()
-    for pid in "${suspects[@]}"; do
-      p="/proc/$pid"
-      read -r stat 2>/dev/null <"$p/stat" || continue
-      rest="${stat##*) }"
-      read -r state _ _ _ _ _ flags _ <<<"$rest"
-      [[ "$state" == [ZX] ]] && continue
-      (((flags & 0x00200000) != 0)) && continue # PF_KTHREAD
-      args=()
-      mapfile -d '' -t args 2>/dev/null <"$p/cmdline" || continue
-      if ((${#args[@]})); then
-        for a in "${args[@]}"; do
-          [[ -n "$a" ]] && note_path "$pid" argv "$a/"
-        done
-        continue
-      fi
-      is_ours "$pid" && continue
-      still+=("$pid")
-    done
-    suspects=("${still[@]:-}")
-    [[ -n "${suspects[0]:-}" ]] || suspects=()
-  done
-  if ((${#suspects[@]})); then
-    pid="${suspects[0]}"
-    hold_all="pid $pid ($(cat "/proc/$pid/comm" 2>/dev/null || echo '?')): /proc unreadable and argv empty"
-  fi
+  local pid how path
+  while IFS=$'\t' read -r pid how path; do
+    [[ -n "$pid" ]] || continue
+    if [[ "$pid" == ALL ]]; then
+      hold_all="$how"
+      continue
+    fi
+    note_path "$pid" "$how" "$path"
+  done <<<"$(ah_holder_scan "$canonical_root/" "$target_root/")"
   return 0
 }
 
-# A mount point at or below a dir. Removing the dir would recurse into the
-# mounted filesystem -- a leftover FUSE or bind mount from a test -- and delete
-# what it exposes, which can be anything on the host. Mount points are field 5
-# of mountinfo, octal-escaped (proc_pid_mountinfo(5)).
+# A mount point at or below a dir (ah_mount_points_under).
 scan_mounts() {
   local mp prefix rest id
   while IFS= read -r mp; do
+    [[ -n "$mp" ]] || continue
     for prefix in "$canonical_root/" "$target_root/"; do
-      [[ "$mp/" == "$prefix"?* ]] || continue
+      [[ "$mp" == "$prefix"?* ]] || continue
       rest="${mp#"$prefix"}"
       id="${rest%%/*}"
       [[ -n "${is_dir[$id]:-}" ]] || continue
-      [[ -n "${held_by[$id]:-}" ]] || held_by[$id]="mount point ${mp#"$prefix"}"
+      [[ -n "${held_by[$id]:-}" ]] || held_by[$id]="mount point ${rest%/}"
       break
     done
-  done <<<"$(awk '{ print $5 }' /proc/self/mountinfo 2>/dev/null |
-    sed -e 's/\\040/ /g' -e 's/\\011/\t/g' -e 's/\\134/\\/g')"
+  done <<<"$(ah_mount_points_under "$canonical_root/" "$target_root/")"
   return 0
 }
 
-# A `.cargo-lock` someone holds: a non-blocking exclusive flock fails. The
-# probe's own lock is released as soon as `true` exits.
+# A `.cargo-lock` someone holds.
 scan_flocks() {
   local id lock
   for id in "${!is_dir[@]}"; do
     [[ -d "$target_root/$id" ]] || continue
     while IFS= read -r lock; do
       [[ -n "$lock" ]] || continue
-      if ! flock -n -x "$lock" true 2>/dev/null; then
+      if ah_flock_is_held "$lock"; then
         [[ -n "${held_by[$id]:-}" ]] || held_by[$id]="flock on ${lock#"$target_root/$id/"}"
         break
       fi

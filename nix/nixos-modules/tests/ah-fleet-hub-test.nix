@@ -16,7 +16,7 @@
 #
 # The script mints a bootstrap token on the hub with the named key, places it
 # on the executor and starts the daemon: the unit's ExecStartPre runs
-# `ah enroll install --bootstrap-token-file … --unless-enrolled` and the daemon
+# `ah login --bootstrap-token-file … --unless-enrolled` and the daemon
 # redeems the token and connects over QUIC. The executor verifies the hub's
 # certificate against the hub's IP (no AH_INSECURE_TLS), which only works
 # because the fleet certificate carries the gateway URL's IP as a SAN. Then:

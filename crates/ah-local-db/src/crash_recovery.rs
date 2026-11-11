@@ -69,10 +69,12 @@ use crate::session_events::{SessionEventError, SessionEventStore};
 use crate::shards::{SalvageWindowStore, ShardError, ShardResult, ShardStore};
 
 /// The session statuses that mean `Dormant`: no live process, durable history,
-/// resumable. A daemon or host crash leaves a session `stopped`
-/// ([`SessionStore::mark_running_sessions_stopped`]); a park leaves it
-/// `paused`.
-pub const DORMANT_SESSION_STATUSES: &[&str] = &["paused", "stopped"];
+/// resumable. A daemon or host crash leaves a session `interrupted`
+/// ([`SessionStore::mark_running_sessions_interrupted`]); a deliberate stop
+/// leaves it `stopped`; a park leaves it `paused`
+/// (`specs/Session-Activity-States.md` § A stop or a lost execution does not
+/// end a session).
+pub const DORMANT_SESSION_STATUSES: &[&str] = &["paused", "stopped", "interrupted"];
 
 /// The transient `Resuming` status.
 pub const RESUMING_SESSION_STATUS: &str = "resuming";
@@ -186,7 +188,7 @@ pub enum ResumeAccountError {
 /// `specs/Credentials-Management.md` § Durable Persistence and Lifecycle
 /// Preservation, item 2).
 ///
-/// 1. A `Dormant` session (see [`DORMANT_SESSION_STATUSES`], e.g. `stopped`
+/// 1. A `Dormant` session (see [`DORMANT_SESSION_STATUSES`], e.g. `interrupted`
 ///    after a daemon or host crash) is moved to `Resuming` atomically; a
 ///    session a resumer already moved to `Resuming`, or that is being launched,
 ///    is re-bound in place; an ended session is refused.
@@ -846,14 +848,14 @@ mod tests {
         store.insert(&record).await.unwrap();
 
         // The daemon crashes: startup reconciliation parks the Live session
-        // (Dormant).
+        // (Dormant, `interrupted`: NI-OD5).
         assert_eq!(
-            store.mark_running_sessions_stopped("2026-10-16T08:30:00Z").await.unwrap(),
+            store.mark_running_sessions_interrupted("2026-10-16T08:30:00Z").await.unwrap(),
             1
         );
         assert_eq!(
             store.get("corp-session").await.unwrap().unwrap().status,
-            "stopped"
+            "interrupted"
         );
 
         // At resume time corp-account-b has far more headroom than
@@ -921,7 +923,7 @@ mod tests {
         // The healthiest remaining account (personal-account) is forbidden by
         // the session's repositories; the resume falls back to the permitted
         // corp-account-b and records the switch.
-        store.mark_running_sessions_stopped("2026-10-16T09:00:00Z").await.unwrap();
+        store.mark_running_sessions_interrupted("2026-10-16T09:00:00Z").await.unwrap();
         let mut after_limits = ah_credentials::InMemoryLimitSnapshots::new();
         let after_deletion = vec![
             claude_account("personal-account", 100, &mut after_limits),
@@ -983,7 +985,7 @@ mod tests {
         assert_eq!(durable.associated_account(), Some("corp-account-b"));
 
         // With no permitted account at all, the session stays Dormant.
-        store.mark_running_sessions_stopped("2026-10-16T10:00:00Z").await.unwrap();
+        store.mark_running_sessions_interrupted("2026-10-16T10:00:00Z").await.unwrap();
         let mut personal_limits = ah_credentials::InMemoryLimitSnapshots::new();
         let only_personal = vec![claude_account(
             "personal-account",
@@ -1007,7 +1009,7 @@ mod tests {
         ));
         assert_eq!(
             store.get("corp-session").await.unwrap().unwrap().status,
-            "stopped"
+            "interrupted"
         );
     }
 

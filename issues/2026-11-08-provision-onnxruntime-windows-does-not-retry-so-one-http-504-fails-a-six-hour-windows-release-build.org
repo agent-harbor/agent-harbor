@@ -1,0 +1,80 @@
+#+TITLE: provision-onnxruntime-windows.py does not retry, so one HTTP 504 fails a six-hour Windows release build
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-08
+  :observed_in: release run 42434308640 (tag v0.6.17 @ e02ab8096), attempt 1, job "Build Windows installers (x64)" (128589866631, ephemeral runner garm-d9tww89e1uny); script read at agents @ 197168dce
+  :area: =scripts/provision-onnxruntime-windows.py= (=fetch_archive()=); =Justfile= =build-cli-windows-x64= / =build-cli-windows-arm64=
+  :END:
+
+* Observed
+
+  The step "Build Windows Electron installers (NSIS + MSI)" (=dev-exec just
+  build-electron-windows-x64=) started at 02:48:02Z. After the release
+  =cargo build= of =build-cli-windows-x64= had run for about six hours, the
+  recipe's last line provisioned ONNX Runtime and failed on its one download:
+
+  #+begin_example
+  09:03:38Z python3 "C:\actions-runner\_work\agent-harbor\agent-harbor/scripts/provision-onnxruntime-windows.py" --arch x64 --dest "C:\actions-runner\_work\agent-harbor\agent-harbor/target/x86_64-pc-windows-msvc/release"
+  09:04:58Z Downloading https://github.com/microsoft/onnxruntime/releases/download/v1.24.2/onnxruntime-win-x64-1.24.2.zip
+  09:05:09Z provision-onnxruntime-windows: HTTP Error 504: Gateway Time-out
+  09:05:09Z error: recipe `build-cli-windows-x64` failed on line 8332 with exit code 1
+  #+end_example
+
+  The job failed, so attempt 1 of the release could not publish: the
+  publish job requires =build-windows-x64=. Attempt 2 (=gh run rerun
+  --failed=) rebuilt it from scratch on =garm-r2fzpmax7lhq= in 7 h 22 min
+  (12:03:35Z to 19:25:18Z), and the release was published at 20:37:47Z.
+  So one gateway time-out from github.com cost a whole Windows build and
+  delayed v0.6.17 by most of a day.
+
+  The script makes one attempt. =fetch_archive()= calls
+  =urllib.request.urlopen(url, timeout=120)= once; =main()= catches the
+  resulting =OSError= (=urllib.error.HTTPError= is one), prints it and
+  returns 1. Nothing in the script or in the recipe repeats the download. The
+  archive cache (=--cache-dir=, default =%LOCALAPPDATA%\agent-harbor\onnxruntime=)
+  does not help on an ephemeral runner, which starts with it empty. And the
+  download is the recipe's last step, after =cargo build= and
+  =stage-windows-cli-binaries.py=, so a failure there throws away the most
+  expensive work in the job.
+
+* Expected
+
+  Not specified. Proposed: a transient transport failure of a pinned,
+  hash-checked download (HTTP 5xx, a connection reset or a time-out)
+  is retried a few times with a backoff before the build fails. A 4xx (a
+  wrong URL or version) and a SHA-256 mismatch still fail at once. The
+  release workflow makes this build a gate: =.github/workflows/release.yml='s
+  publish job requires =build-windows-x64= ("Linux x64, macOS (incl. its
+  Homebrew staging) and Windows x64 are required", the comment on its
+  =if:=), so one unretried download decides whether a release can publish.
+  The =setup-nix= action that this workflow
+  uses already follows the same rule for its GitHub API query ("RETRY
+  TRANSPORT FAILURES, BUT NEVER CREDENTIAL ONES", in
+  =metacraft-labs/devops-modules= =.github/setup-nix=).
+
+* Evidence
+
+  - Job log: =gh api repos/agent-harbor/agent-harbor/actions/jobs/128589866631/logs=.
+  - =scripts/provision-onnxruntime-windows.py=, =fetch_archive()= and =main()=.
+  - =Justfile=, =build-cli-windows-x64=: =cargo build=, then
+    =stage-windows-cli-binaries.py=, then this script.
+
+* Suggested direction
+
+  - Retry in =fetch_archive()=: three or four attempts with exponential
+    backoff for =HTTPError= 5xx and =URLError= / =TimeoutError=, and none for
+    4xx or a hash mismatch. Each failed attempt goes to stderr, so a log
+    shows what was retried. A unit test can serve the archive from a local
+    HTTP server that answers 504 first.
+  - Independently, fetch the archive before =cargo build= (a recipe step of
+    its own, or a dependency of =build-cli-windows-*=), so that a download
+    that fails for good fails in seconds, not after six hours. The
+    trade-off: the download then happens even when the build would fail.
+  - Both apply to =--arch arm64= too, which =build-cli-windows-arm64= uses.
+
+* Related
+
+  - =2026-11-02-the-windows-cli-recipes-unify-ah-clis-voice-and-semantic-index-features-into-ah-background-exe.org=,
+    another finding about the same recipes.

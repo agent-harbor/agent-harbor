@@ -128,7 +128,10 @@ impl HostedDaemon {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .expect("write the daemon PID file");
@@ -162,6 +165,15 @@ fn ah(home: &Path, args: &[&str]) -> std::process::Output {
         .env("AH_DESKTOP_INPUT_VIA_DAEMON", "1")
         .env("AH_DESKTOP_SUBSTRATE", "native")
         .env_remove("AH_SOCKET_DIR")
+        // `scripts/run-test-suite.sh` points every test at a suite-wide
+        // daemon with these two, and they take precedence over `AH_HOME`
+        // (`resolve_active_pid_file_path`, `resolve_control_socket_path`).
+        // Inherited, they sent the CLI to that daemon's absent PID file
+        // instead of this test's, so it tried to spawn one and
+        // `AH_DAEMON_INPROC` refused: "no in-process daemon entry was
+        // provided".
+        .env_remove("AH_DAEMON_PID_FILE")
+        .env_remove("AH_DAEMON_CONTROL_SOCK")
         .output()
         .expect("run the ah binary")
 }
@@ -185,10 +197,73 @@ async fn ah_async(home: PathBuf, args: Vec<String>) -> std::process::Output {
     .expect("the child ran")
 }
 
+/// The reason the hosted-daemon tests cannot run on macOS.
+///
+/// On macOS the daemon admits a desktop caller only when the caller is
+/// "signed like the daemon" (`ah_server::desktop_input::classify`,
+/// `specs/Sensitive-Data-Sources.md` § "Daemon authentication as implemented
+/// (SDS5)"). An unsigned build accepts its own executable and nothing else
+/// unless a same-build CLI record sits beside it
+/// (`ah_ipc::codesign::same_build_cli`). The daemon hosted here is THIS test
+/// binary, and the client is the `ah` binary, a different executable, so the
+/// daemon correctly refuses every request before it reaches the backend.
+/// That refusal is asserted by
+/// `on_macos_the_hosted_daemon_refuses_the_ah_binary_it_cannot_attest`; the
+/// routing these tests check needs a daemon that is the `ah` binary, which is
+/// the NEEDS-LIVE step named in the module documentation.
+const HOSTED_DAEMON_CANNOT_ATTEST: &str = "on macOS the daemon hosted in this test binary \
+     refuses the `ah` binary as not signed like the daemon (an unsigned build accepts only \
+     its own executable), so no desktop request reaches it; \
+     on_macos_the_hosted_daemon_refuses_the_ah_binary_it_cannot_attest covers the refusal";
+
+/// Skip (recorded, never a silent pass) a test whose `ah` child must be
+/// admitted by the daemon hosted in this process, where it cannot be
+/// ([`HOSTED_DAEMON_CANNOT_ATTEST`]).
+macro_rules! require_an_attestable_hosted_daemon {
+    () => {
+        if cfg!(target_os = "macos") {
+            ci_skip_tracker::skip_void!(HOSTED_DAEMON_CANNOT_ATTEST);
+        }
+    };
+}
+
+/// On macOS the daemon hosted in this test binary refuses the `ah` binary at
+/// attestation: the request fails `not-authorized` naming the signature rule,
+/// and nothing reaches the backend, so nothing is done in either process.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_macos_the_hosted_daemon_refuses_the_ah_binary_it_cannot_attest() {
+    let backend = FakeBackend::granted();
+    let daemon = HostedDaemon::start(backend.clone()).await;
+
+    let output = ah_async(
+        daemon.home.clone(),
+        vec!["desktop".into(), "click".into(), "12".into(), "34".into()],
+    )
+    .await;
+    assert!(
+        !output.status.success(),
+        "the unattested CLI must be refused"
+    );
+    let err = stderr(&output);
+    assert!(
+        err.contains("not an Agent Harbor binary signed like the daemon")
+            && err.contains("accepts only its own executable"),
+        "the refusal names the signature rule: {err}"
+    );
+    assert!(!stdout(&output).contains("clicked"), "{}", stdout(&output));
+    assert!(
+        backend.calls().is_empty(),
+        "nothing reached the backend: {:?}",
+        backend.calls()
+    );
+}
+
 /// The CLI's click is performed by the daemon's process, and the CLI reports
 /// the daemon's result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_cli_click_is_performed_by_the_daemon_process() {
+    require_an_attestable_hosted_daemon!();
     let backend = FakeBackend::granted();
     let daemon = HostedDaemon::start(backend.clone()).await;
 
@@ -220,6 +295,7 @@ async fn the_cli_click_is_performed_by_the_daemon_process() {
 /// `ah desktop type` is routed the same way and types nothing in the CLI.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_cli_type_is_performed_by_the_daemon_process() {
+    require_an_attestable_hosted_daemon!();
     let backend = FakeBackend::granted();
     let daemon = HostedDaemon::start(backend.clone()).await;
 
@@ -238,6 +314,7 @@ async fn the_cli_type_is_performed_by_the_daemon_process() {
 /// perform the click itself instead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_missing_grant_is_reported_with_the_fix_and_nothing_is_done_in_the_cli() {
+    require_an_attestable_hosted_daemon!();
     let backend = FakeBackend::with_grants(GrantState::Denied, GrantState::Granted);
     let daemon = HostedDaemon::start(backend.clone()).await;
 
@@ -282,6 +359,7 @@ async fn an_unreachable_daemon_is_reported_and_the_cli_does_not_act() {
 /// until `ah desktop resume`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_all_and_resume_are_the_kill_switch_over_the_daemon() {
+    require_an_attestable_hosted_daemon!();
     let backend = FakeBackend::granted();
     let daemon = HostedDaemon::start(backend.clone()).await;
 
@@ -396,6 +474,7 @@ fn backend_with_invented_tree() -> Arc<FakeBackend> {
 /// CLI prints the result it filtered from the daemon's tree.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_cli_tree_and_tree_filtering_verbs_are_performed_by_the_daemon() {
+    require_an_attestable_hosted_daemon!();
     let cases: [(&[&str], &str); 5] = [
         (&["desktop", "tree"], "Invented Button"),
         (
@@ -430,6 +509,7 @@ async fn the_cli_tree_and_tree_filtering_verbs_are_performed_by_the_daemon() {
 /// prints the lists the daemon answered with.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_cli_windows_and_list_apps_are_performed_by_the_daemon() {
+    require_an_attestable_hosted_daemon!();
     let windows = FakeBackend::granted();
     windows.set_output(
         "windows",
@@ -469,6 +549,7 @@ async fn the_cli_windows_and_list_apps_are_performed_by_the_daemon() {
 /// daemon like `click`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_cli_action_and_focus_are_performed_by_the_daemon() {
+    require_an_attestable_hosted_daemon!();
     let (output, calls) =
         run_routed(FakeBackend::granted(), &["desktop", "action", "0", "click"]).await;
     assert_one_call_by_the_daemon("desktop action", &output, &calls);
@@ -489,6 +570,7 @@ async fn the_cli_action_and_focus_are_performed_by_the_daemon() {
 /// the CLI, because the daemon's working directory is not the caller's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_cli_screenshot_and_record_are_performed_by_the_daemon() {
+    require_an_attestable_hosted_daemon!();
     let scratch = tempfile::tempdir().expect("scratch output dir");
     let shot = scratch.path().join("shot.png");
     let shot_arg = shot.to_string_lossy().into_owned();
@@ -520,6 +602,7 @@ async fn the_cli_screenshot_and_record_are_performed_by_the_daemon() {
 /// Screen Recording, not Accessibility, and nothing is captured in the CLI.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_capture_without_screen_recording_is_grant_missing_and_nothing_is_done_in_the_cli() {
+    require_an_attestable_hosted_daemon!();
     let backend = FakeBackend::with_grants(GrantState::Granted, GrantState::Denied);
     let scratch = tempfile::tempdir().expect("scratch output dir");
     let shot = scratch.path().join("denied.png");

@@ -13,6 +13,8 @@ The TUI is built with **Ratatui**, a Rust library for building terminal user int
 
 See docs/research/TUI for helpful information for developing with Ratatui.
 
+The TUI follows the WebUI's product rules where both show the same data; in particular it shows no dollar costs for sessions ([WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui), operator's decision of 2026-10-13): time-based signals only.
+
 Backends:
 
 - REST: Connect to a remote REST service and mirror the WebUI experience for task creation, with windows created locally (or remotely via SSH) for launched tasks.
@@ -60,6 +62,11 @@ The dashboard screen has the following elements:
     Specified in
     [Account-Limits-Dashboard.md § TUI limits page](Account-Limits-Dashboard.md#tui-limits-page)
     (milestone AL43; the live check is pending).
+    ☐ Planned: on open the page asks the local daemon to refresh its no-data, rolled-over and
+    stale rows after its first frame (AL53); the 5h and weekly cells print the share coloured by
+    severity and the pace word, with no bar, and bold and underline under `NO_COLOR` (AL54);
+    retired accounts and logins expired or signed out for 7 days collapse into a last line
+    `▸ N dead accounts (d)` (AL55).
 
 - **Tasks**: Chronological list of recent tasks (completed/merged, active, draft) displayed as bordered cards, with draft tasks always visible at the top, sorted newest first.
   - Uses 1 character of padding between screen edges and cards for clean visual spacing.

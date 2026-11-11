@@ -38,11 +38,14 @@ Logging in performs three actions automatically:
 On a headless build server where you do not sign in interactively, you can either run `ah login` via device-code flow or provision a machine-scoped executor service using a bootstrap token or enterprise PKI (`SPIFFE/SPIRE` or `HashiCorp Vault`):
 
 ```bash
-# Mint a single-use token from your logged-in workstation with capability labels
-ah executors mint-token --name build-linux-01 --labels os=linux,arch=x86_64,gpu=rtx4090,ram=128gb
+# Mint a single-use token from your logged-in workstation
+ah executors mint-token --server <server-name> --executor-id build-linux-01
 
-# On the headless server: install the systemd / launchd / Windows executor service
-sudo ah enroll install --token <enrolment-token> --server https://agent-harbor.com
+# On the headless server: start the systemd / launchd / Windows enrollment
+# service and enroll the host unattended with the token
+sudo ah login service enable
+sudo ah login --server https://agent-harbor.com --fleet-url <fleet-url> \
+  --bootstrap-token-file /run/secrets/ah-bootstrap-token
 ```
 
 Manage your enlisted executors at any time:

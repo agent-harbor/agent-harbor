@@ -19,10 +19,12 @@ import {
   AH_SESSION_OUTPUT,
   CLAUDE_CODE_TOOL_OUTPUT,
   CODEX_OUTPUT,
+  FLEET_HANDLE_OUTPUT,
+  HANDLE_NEAR_MISSES,
   NEAR_MISSES,
   UNIFIED_DIFF,
 } from './__fixtures__/terminal-output';
-import { findTerminalTokens, type TerminalToken } from './terminal-link-tokens';
+import { findSessionHandles, findTerminalTokens, type TerminalToken } from './terminal-link-tokens';
 
 /** `kind:value[:line[:col]]` for every token of every line, in order. */
 function summarize(lines: string[]): string[] {
@@ -154,5 +156,77 @@ describe('TLINK-AREQ2: near-misses are not tokens', () => {
     expect(
       summarize(['~/.ah/sessions/1b2c3d4e-5f60-4718-9a2b-3c4d5e6f7a8b/recording.ahr']),
     ).toEqual(['path:~/.ah/sessions/1b2c3d4e-5f60-4718-9a2b-3c4d5e6f7a8b/recording.ahr']);
+  });
+});
+
+describe('TLINK-AREQ9: session handles', () => {
+  it('tlink_areq9_fleet_output_handles_are_tokens', () => {
+    const handles = FLEET_HANDLE_OUTPUT.flatMap(line => {
+      const tokens = findSessionHandles(line);
+      expectRangesMatchText(line, tokens);
+      return tokens.map(token => `${token.kind}:${token.value}`);
+    });
+    expect(handles).toEqual([
+      'session-handle:nixos-ci-bare-003:webui-term@agent-upgrades',
+      'session-handle:nixos-ci-bare-004:webui-taskpage@agent-upgrades',
+      'session-handle:nixos-ci-bare-003:inbox@agent-upgrades',
+      'session-handle:nixos-ci-bare-001:lu-m3',
+      'session-handle:nixos-ci-bare-001:lu-m5',
+      'session-handle:nixos-ci-bare-001:lu-m3',
+      // Shaped like a handle; it links only if `host` is a host the hub lists.
+      'session-handle:host:window',
+      'session-handle:nixos-ci-bare-003:hub-launch',
+      'session-handle:nixos-ci-bare-002:hub-session-identity@agent-upgrades',
+      // The sentence's full stop is not part of the name.
+      'session-handle:nixos-ci-bare-002:hub-session-identity@agent-upgrades',
+      'session-handle:Nixos-CI-Bare-002:hub-session-identity@agent-upgrades',
+    ]);
+  });
+
+  it('tlink_areq9_handle_near_misses_are_not_tokens', () => {
+    for (const line of [...HANDLE_NEAR_MISSES, ...NEAR_MISSES]) {
+      expect(findSessionHandles(line), line).toEqual([]);
+    }
+    // A letter outside ASCII continues the host, as any word character does.
+    expect(findSessionHandles('éfoo:bar')).toEqual([]);
+    // A handle inside a URL is part of the URL.
+    expect(findSessionHandles('https://hub.example/tasks/nixos-ci-bare-003:hub-launch')).toEqual(
+      [],
+    );
+  });
+
+  it('tlink_areq9_handle_shapes_do_not_take_paths_or_ids_away', () => {
+    // Which one links is the resolver's call (the hub may not know the
+    // handle); the other tokens are still recognized.
+    const lines = [
+      'README.md:intro text',
+      'see Cargo.toml:dependencies',
+      '0f5c77d1:running',
+      'ask mac-mini.local:webui-qa@agent-upgrades.',
+    ];
+    expect(summarize(lines)).toEqual([
+      'path:README.md',
+      'path:Cargo.toml',
+      'session-id:0f5c77d1',
+      'path:mac-mini.local',
+    ]);
+    expect(lines.flatMap(line => findSessionHandles(line).map(token => token.value))).toEqual([
+      'README.md:intro',
+      'Cargo.toml:dependencies',
+      '0f5c77d1:running',
+      'mac-mini.local:webui-qa@agent-upgrades',
+    ]);
+  });
+
+  it('tlink_areq9_handle_names_follow_the_session_handles_grammar', () => {
+    // Session-Handles.md SH-AREQ2: a name is lowercase, with at most one
+    // inner `@`; a child session adds `.<suffix>` to its parent's handle.
+    const line =
+      'ask nixos-ci-bare-002:review-2.corner-cases or nixos-ci-bare-003:brisk-otter-42, ' +
+      'not build-03:Notes, build-03:a@b@c, build-03:_x or build-03:Hub-launch';
+    expect(findSessionHandles(line).map(token => token.value)).toEqual([
+      'nixos-ci-bare-002:review-2.corner-cases',
+      'nixos-ci-bare-003:brisk-otter-42',
+    ]);
   });
 });

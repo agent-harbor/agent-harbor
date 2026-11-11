@@ -1,0 +1,203 @@
+#+TITLE: A GC root in a private /tmp is no root at all
+
+* Issue
+  :PROPERTIES:
+  :status: FIXED in two steps -- the helper (bd4bd95419) and then the test's own
+           sandbox (see "The first fix was right and the test stayed blind")
+  :recorded: 2026-11-08
+  :observed_in: =lint= job 128803508750 on promotion sha ddca13f39a (gpu-server-001)
+  :area: scripts/lib/nix-gc-roots.sh, tests/nix_gc_roots_test.py
+  :END:
+
+* Observed
+
+  =lint= has been failing its =Verify release builds hold a GC root until their
+  outputs are copied= step, two cases at once:
+
+  #+begin_example
+  the store deleted a rooted path
+  FAIL unrooted_path_is_deleted_rooted_path_is_kept
+  stub: --delete SUCCEEDED on /nix/store/gk7k5...-ah-portable -- the caller's root did not hold
+  Missing executable /nix/store/gk7k5...-ah-portable/bin/ah
+  FAIL electron_stager_survives_collection
+  Nix GC roots FAILED
+  #+end_example
+
+  The first case uses the real =nix= and the real helper, so it is the one that
+  matters: =nix build --out-link= ran, and =nix-store --delete= then took the
+  path it had just rooted.
+
+* Ruled out first
+
+  - *An automatic collection racing the test.* The daemon journal on
+    gpu-server-001 logs *no* collection at all on 2026-11-08 -- =journalctl -u
+    nix-daemon= has zero =deleting garbage= / =freed= lines for the day. The host
+    has 164G free against =min-free = 32G=, so nothing was under pressure.
+  - *The host.* The same mechanism, run by hand in a login shell on that host,
+    registers its root and has the delete refused.
+  - *The =nix= shim.* =scripts/nix-env.sh= exports =BASH_ENV= so every bash gets
+    the =nix= function from =scripts/nix-override-shim.sh=, but
+    =Sandbox.environment= drops =BASH_ENV=, and case 1 restores the real =PATH=.
+    The test ran the real =nix=.
+
+* Cause
+
+  =nix build --out-link L= records an *indirect* root: a link under
+  =/nix/var/nix/gcroots/auto= that points at =L=. The *daemon* resolves that link
+  when it decides what is live, and a root it cannot resolve is stale -- ignored,
+  silently.
+
+  The helper put =L= under =${TMPDIR:-/tmp}=. Every self-hosted runner here is a
+  systemd service with =PrivateTmp=yes=:
+
+  #+begin_example
+  $ systemctl show github-runner-agent-harbor-001.service -p PrivateTmp -p PrivateTmpEx
+  PrivateTmp=yes
+  PrivateTmpEx=connected
+  #+end_example
+
+  So the out-link lives in a /tmp that exists only inside the job's mount
+  namespace. The build can read it; the daemon cannot. The output is collectable
+  the moment =nix build= returns.
+
+  One script, one host, one store path, the only difference being the namespace:
+
+  #+begin_example
+  === inside a PrivateTmp=yes unit (the runner's view) ===
+  P=/nix/store/gjhvqz3k8rq0xgfp7p4jrgsl4qn76jgx-fx
+  roots=/tmp/ah-nix-gc-roots.pF7yQg  client sees its own link: yes
+  valid before delete: yes
+  RESULT: delete SUCCEEDED -> root did NOT hold
+
+  === the same script, shared /tmp (a developer's view) ===
+  P=/nix/store/gjhvqz3k8rq0xgfp7p4jrgsl4qn76jgx-fx
+  roots=/tmp/ah-nix-gc-roots.OdBPte  client sees its own link: yes
+  valid before delete: yes
+  RESULT: delete refused -> root HELD
+  #+end_example
+
+  And, separately, that a root whose link the resolver cannot see is dropped
+  without a word -- the same path, rooted, before and after its link was moved
+  out from under it:
+
+  #+begin_example
+  with a VISIBLE link:  delete refused   (root HELD)
+  with a DANGLING link: delete SUCCEEDED (the root is silently ignored)
+  #+end_example
+
+* Why this is a product defect, not a flaky test
+
+  The helper exists to stop a release losing an output it had already built. Its
+  own header records the loss it was written for: release dry run 41948982353,
+  =ah-portable-release= built at 07:01, taken by an auto-GC at 07:44, =cp= failing
+  at 08:22 with =cannot stat .../bin/ah=.
+
+  That release runs on these same runners. Since the roots never held there, the
+  helper has been protecting nothing in CI since it was added, and that loss can
+  still happen. The test was right; the code was wrong. Three call sites were
+  affected -- =scripts/stage-electron-linux-portable-cli.sh=,
+  =scripts/stage-linux-cli-binaries.sh=, and three Justfile recipes
+  (=build-ai-agents-darwin=, =build-sandbox-tools-darwin=,
+  =build-onnxruntime-portable-darwin=).
+
+  The daemon GC roots elsewhere in the tree are not affected: =nix/darwin-module.nix=,
+  =nix/home-manager-module.nix=, =nix/nixos-modules/ah-user-daemon.nix= and
+  =nix/lib/agent-harbor-wrapper.nix= all =--add-root= into a real state directory
+  (=~/.local/state/agent-harbor/nix-gcroots=, =/var/lib/agent-harbor/...=), never
+  into /tmp.
+
+* Fix
+
+  =ah_nix_gc_roots_begin= now puts the roots under the tree it lives in --
+  =<tree>/target/ah-nix-gc-roots.XXXXXX=, derived from =${BASH_SOURCE[0]}= so it
+  holds wherever the caller is -- and never in =TMPDIR=. =target/= is gitignored,
+  and the path is canonicalised after =mkdir -p= because =target= may itself be a
+  symlink. The EXIT trap is unchanged, so nothing outlives the caller.
+
+  Verified on gpu-server-001, new helper, both namespaces:
+
+  #+begin_example
+  === NEW helper inside PrivateTmp=yes (the runner's view) ===
+  roots=.../tree/target/ah-nix-gc-roots.diEwoC
+  RESULT: delete refused -> root HELD
+  === NEW helper with a shared /tmp ===
+  RESULT: delete refused -> root HELD
+  #+end_example
+
+* Test changes
+
+  - New case =roots_live_where_the_daemon_can_resolve_them=: asserts the roots
+    directory is =<tree>/target/...=, is *not* under =TMPDIR=, leaves nothing in
+    =TMPDIR=, and is gone when the shell exits. This is the contract that was
+    broken, stated where a reader will meet it.
+  - =unrooted_path_is_deleted_rooted_path_is_kept= now sources the *sandbox's*
+    copy of the helper, so its roots land in the sandbox tree instead of this
+    checkout's =target/=.
+  - The leftover check in =electron_stager_survives_collection= follows the roots
+    to =<tree>/target= and still watches =TMPDIR=.
+  - The STUB_NIX diagnostic added earlier printed =AH_NIX_GC_ROOTS_DIR=<unset>=,
+    which was never informative: the helper sets that variable without
+    =export=, so a child =nix= can never see it. It now prints the roots the
+    client could see and names the private-/tmp cause.
+
+* The first fix was right and the test stayed blind
+
+  The helper fix went to CI and =lint= failed again, which the diagnostic in the
+  same change explained in one line (run 42508069873, job 128815734438, on
+  =agents-to-dev-2026-10-29= head a9e5c3362f, 2026-11-08 18:53Z):
+
+  #+begin_example
+  stub: --delete SUCCEEDED on /nix/store/50zj8a9rvxmawvca3f11kf1xdvid9wpi-ah-portable -- the caller's root did not hold
+  stub: roots this client could see: <none>
+  stub: a root the daemon cannot resolve is ignored without a word
+  stub: (private /tmp -- see the note in scripts/lib/nix-gc-roots.sh)
+  FAIL unrooted_path_is_deleted_rooted_path_is_kept
+  PASS roots_live_where_the_daemon_can_resolve_them
+  FAIL electron_stager_survives_collection
+  Nix GC roots FAILED
+  #+end_example
+
+  =<none>= is the tell. Not a root that failed to hold: *no root at all* in the
+  daemon's answer. And the new contract case passed beside the two failures,
+  which is the shape of an assertion that checks obedience rather than effect.
+
+  The sandbox is built by =tempfile.TemporaryDirectory()=, which follows TMPDIR,
+  and under =nix develop= TMPDIR is =/tmp/nix-shell.XXXXXX=:
+
+  #+begin_example
+  /tmp/nix-shell.dXqXIA/ah-nix-gc-roots-test-_yji0f7w/tree/scripts/lib/nix-gc-roots.sh
+  #+end_example
+
+  So =<tree>/target= was still inside the job's private /tmp. Inside that
+  sandbox no location is daemon-visible, so no choice the helper makes within it
+  can be right, and the two cases that exercise a real root could not pass
+  wherever the roots went.
+
+  Two changes followed. The sandbox now lives under the checkout's =target/= (a
+  real path on the host, gitignored), and
+  =roots_live_where_the_daemon_can_resolve_them= builds a fixture through the
+  helper and asserts =nix-store --query --roots= returns something for it --
+  the daemon's own answer, which is what the case claims to test.
+
+  The production fix never changed: both Linux stagers and the three
+  =build-*-darwin= recipes source the helper from the checkout, so their roots go
+  under the checkout's =target/=, which the daemon resolves. Verified on
+  aarch64-darwin: all six cases pass, including the new assertion.
+
+  The lesson is about the assertion, not the paths: "the helper put its roots
+  where I told it to" is cheap to satisfy and was satisfied while the mechanism
+  was still broken. "The daemon reports a root" cannot be satisfied by obedience
+  alone.
+
+* Note for the fleet
+
+  Any build on these runners that keeps a Nix output alive through an out-link or
+  =nix-store --add-root= in =/tmp= or =/var/tmp= has the same hole. The rule: a GC
+  root's link must sit on a path the *daemon* can resolve, which rules out the
+  private tmp of any =PrivateTmp=yes= service.
+
+  It is only about what the daemon must resolve, so not every temporary file in
+  =TMPDIR= is suspect. =scripts/nix-override-shim.sh= writes its
+  =--reference-lock-file= into =${TMPDIR:-/tmp}= and that is correct as it stands:
+  flake locks are read by the =nix= client, in the same namespace that wrote the
+  file. Checked while tracing this, so nobody has to re-derive it.

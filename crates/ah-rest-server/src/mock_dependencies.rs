@@ -349,7 +349,9 @@ impl MockServerDependencies {
             workspace_events: Default::default(),
             side_effects: Default::default(),
             cache_warmth: Default::default(),
+            proxy_usage: Default::default(),
             reconnect_window: Default::default(),
+            upgrade_marks: Default::default(),
             inbox: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
@@ -525,6 +527,9 @@ impl MockServerDependencies {
             grantee_sso_gate: None,
             switch_os: None,
             scheduled_tasks_wakeup_tx: None,
+            scheduled_tasks_clock: std::sync::Arc::new(
+                ah_scheduled_tasks_runtime::SystemClock::new(),
+            ),
             scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             // LR3: tests that exercise the `/vm-sessions/launch`
             // handler inject a `StubVmSessionLauncher` via post-build
@@ -869,6 +874,7 @@ impl SessionStore for ScenarioSessionStore {
                     head_snapshot: None,
                     activity: Default::default(),
                     description: None,
+                    handle: None,
                     withheld: Vec::new(),
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
@@ -883,6 +889,7 @@ impl SessionStore for ScenarioSessionStore {
                     extras_request: crate::models::StoredExtrasRequest::from_task_request(
                         request.extras.as_ref(),
                     ),
+                    manager_request: None,
                     provisioned_workspace_cleanup: None,
                     session,
                     logs: vec![],
@@ -1258,6 +1265,7 @@ impl ScenarioSessionStore {
                     "resuming" => SessionStatus::Resuming,
                     "stopping" => SessionStatus::Stopping,
                     "stopped" => SessionStatus::Stopped,
+                    "interrupted" => SessionStatus::Interrupted,
                     "completed" => SessionStatus::Completed,
                     "failed" => SessionStatus::Failed,
                     _ => SessionStatus::Running,
@@ -2234,7 +2242,9 @@ impl RealAgentDependencies {
             workspace_events: Default::default(),
             side_effects: Default::default(),
             cache_warmth: Default::default(),
+            proxy_usage: Default::default(),
             reconnect_window: Default::default(),
+            upgrade_marks: Default::default(),
             inbox: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
@@ -2394,6 +2404,9 @@ impl RealAgentDependencies {
             grantee_sso_gate: None,
             switch_os: None,
             scheduled_tasks_wakeup_tx: None,
+            scheduled_tasks_clock: std::sync::Arc::new(
+                ah_scheduled_tasks_runtime::SystemClock::new(),
+            ),
             scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             // LR3: default launcher; tests inject a stub via post-build
             // AppState mutation.

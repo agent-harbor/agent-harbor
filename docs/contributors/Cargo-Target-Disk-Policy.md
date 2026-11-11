@@ -276,7 +276,11 @@ that state half a second later, holds everything. There were none on that
 host. The second look is needed because a process that is exiting or
 exec'ing shows an empty argv for an instant. Two such processes stopped a
 test run before the second look was added. Without `/proc` (macOS) nothing can be proved
-not held, so the sweep evicts nothing. The same holds inside a PID namespace (a
+not held, so the sweep evicts nothing, and it says so: on any host but Linux it
+refuses before locating the root or launching a worker, prints the reason and
+the sweeps that work there (the list in § 7), and exits 78. The dev shell's
+detached launch discards its output and ignores its status, so entering the
+shell is unaffected. The same holds inside a PID namespace (a
 container, `unshare -p`, a sandbox): its `/proc` lists none of the host's
 processes, so the sweep refuses to run anywhere but the initial PID namespace.
 
@@ -355,6 +359,139 @@ their last build). The 9 directories built within 6 h and the 4 held ones stay.
 With free space injected at 50 GiB, one directory (84.4 GiB, 16 h) would go,
 just enough to clear the floor.
 
+### 7. One target dir is capped per profile, by pruning LRU units inside it
+
+**Decision (2026-11-08, CTL-M2).** A target dir that several sessions build
+into at different revisions is kept within a per-profile cap by pruning whole
+Cargo units inside it, least recently used first. Implemented by
+`scripts/prune-cargo-target-units.sh` (`just prune-cargo-target-units`), run
+by `scripts/run-test-suite.sh` before and after every suite and by the dev
+shell at most hourly; tested by `tests/prune-cargo-target-units-test` (part of
+`just test-sweep-cargo-target`). Requirements: CTL-AREQ2..5 in
+`specs/Cargo-Target-Lifetime.md`.
+
+**Why § 6 is not enough.** § 6 evicts whole directories, and a directory four
+sessions build into all day is never idle and often held. On 2026-11-05 one directory on a
+fleet host, `fdf1f40a97e16149`, grew 142 → 243 → 296 GB in 12 h
+while four sessions ran `scripts/run-test-suite.sh` at their own revisions,
+and twice left the host with 12–16 GB free. `debug/deps` held one set of test
+binaries per revision (`ah_rest_server` 62 times, `mock_server` 41 times).
+Each checkout gets its own unit hashes for the workspace members
+(`scripts/rustc-workspace-wrapper.sh` is part of the hash), so every new
+worktree adds a full set; the dependency crates are built once and shared.
+Pruning `deps` and `incremental` by hand to 161 GB did not stop the regrowth,
+and an age cutoff removes nothing, because every revision is rebuilt within
+the day (`issues/2026-10-20-…`).
+
+**The rule.**
+
+1. A _profile_ is `<target>/<profile>` or `<target>/<triple>/<profile>` with a
+   `.fingerprint/`. The cap applies to its `deps/`, `build/`,
+   `.fingerprint/`, `examples/` and `incremental/` together.
+2. A _unit_ is every file that carries one Cargo unit hash
+   (`<name>-<16 hex>`): its `.fingerprint/` and `build/` dirs and its `deps/`
+   and `examples/` files. It is removed whole, fingerprint first, so Cargo
+   never trusts half of one: without its fingerprint a unit is simply rebuilt.
+   An `incremental/<crate>-<id>` dir is its own entry; rustc names it by its
+   stable crate id, which is not Cargo's hash, and it is only a cache.
+3. A unit's _last use_ is the latest of the newest mtime of its files (Cargo
+   rewrites fingerprints and dep-info whenever it rebuilds one); the last
+   suite-end that recorded it; and the last use of any unit that depends on
+   it, read from the dependency fingerprints in `.fingerprint/*/*.json`.
+   Access times are not used: `/home` here is mounted without them, and ZFS
+   `atime=off` is common. Cargo writes nothing for a fresh unit, so without the records
+   and the dependency edges a revision whose suite found everything fresh, and
+   the dependency crates every revision links, would look unused.
+4. Least recently used first, until the profile is within the cap. Never
+   pruned: a unit used within the last hour; a unit of a suite that is still
+   running; a unit with a held file; a unit containing a symlink.
+
+**Use-stamps and records.** `run-test-suite.sh` writes a use-stamp
+(`<target>/.unit-prune/suites/<run-id>`: owner pid, its start time, the
+checkout id) before the suite. While the owner lives, every unit written since
+the stamp, every unit the checkout's last record names, and everything those
+depend on belong to a running suite. After the suite it records the units its
+build wrote, plus the still-valid part of the checkout's previous record
+(`<target>/.unit-prune/used/<checkout-id>`), and drops the stamp. An entry a
+new unit of the same name and kinds supersedes (another feature set: a focused
+`-p` run and a workspace run unify features differently) stays in the record
+with the time of its last use, so it ages as if unused but is still kept
+while a suite of the checkout runs: the next focused run goes back to it and
+finds it fresh, and nothing else would say it is in use. A stamp whose owner
+died is ignored and removed. Stamps and records are written even with
+pruning off, so that sessions that do prune still see this one.
+
+**Held** is CTL-M1's detector (`scripts/lib/cargo-target-holders.sh`, shared
+with § 6), applied to files: a process's cwd, executable, open fd or mapping
+inside a unit (also by inode, which catches a binary run through its uplifted
+hard link), a path in its argv or `CARGO_TARGET_DIR`, or a mount point. A held
+path at or above a profile dir, such as a nested target dir that a live
+`CARGO_TARGET_DIR` names, defers that profile. `CARGO_TARGET_DIR` naming the
+target dir itself does not: every dev shell and agent session on the checkout
+carries it, so honouring it would mean never pruning the very directory this
+exists for. The use-stamps protect those sessions' suites instead.
+
+**Concurrency.** Each profile is pruned while holding its `.cargo-lock`, the
+lock Cargo takes for a whole build, so no build starts in it meanwhile; a
+build that already holds it defers the profile to the next run. The holder
+scan runs after that lock is taken, just before deleting. One run per target
+dir (`<target>/.unit-prune/lock`, skipped when busy).
+
+**Linux only.** Held is read from `/proc`, so on macOS no unit can be proved
+not held and the spec puts it out of scope (CTL-AREQ3 wins over the cap). The
+script does not pretend otherwise: on any host but Linux it refuses before it
+writes anything (no stamp, record or state dir, no detached worker), prints
+the reason and the alternatives below, and exits 78. `run-test-suite.sh` does
+not call it there, and the dev shell's detached launch discards its output and
+ignores its status. On macOS, free target space with the tools that need no
+`/proc`, in this order: `just reap-orphan-test-binaries`,
+`just sweep-cargo-deps` (it reports) then `--apply`,
+`just sweep-cargo-target --free-floor-gb=N`, and as a last resort
+`just free-disk-space` (this checkout's target only).
+
+**Defaults, and the numbers behind them.**
+
+| knob                                  | default             | why                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ------------------------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--cap` (`AH_CARGO_TARGET_PRUNE_CAP`) | 120 GiB per profile | One revision of this workspace's `debug` units is 20–40 GiB (below), plus 3–5 GiB of incremental sessions. 120 GiB holds the current revisions of about three sessions with the shared dependencies, and would have held the 296 GB directory of 2026-11-05 to about 130 GB. It stays under § 6's whole-root cap on the smallest fleet host measured (279 GB), so § 6 can still keep a few such dirs side by side. |
+| `--min-age-minutes`                   | 60                  | A unit used within the hour belongs to a build or suite that is probably still iterating; suites that run longer are protected by their use-stamp, not by age.                                                                                                                                                                                                                                                     |
+| interval (`run-test-suite.sh`)        | 10 min              | `AH_CARGO_TARGET_PRUNE_INTERVAL_MINUTES`. Before and after every suite would otherwise mean twice a minute for focused runs; the records are written on every suite regardless.                                                                                                                                                                                                                                    |
+| time bound (`run-test-suite.sh`)      | 120 s               | `AH_CARGO_TARGET_PRUNE_TIMEOUT_SECONDS`. A killed run leaves units without fingerprints, which Cargo rebuilds and the next run removes.                                                                                                                                                                                                                                                                            |
+| interval (dev shell)                  | 60 min              | The same cadence as § 6's launch.                                                                                                                                                                                                                                                                                                                                                                                  |
+
+Measured read-only on a fleet dev host, 2026-11-08, grouping each `debug/`
+by unit hash (never pruned, only `find`):
+
+| dir                | units  | unit bytes | incremental | unit kinds | most copies of one kind                               | newest unit per kind |
+| ------------------ | ------ | ---------- | ----------- | ---------- | ----------------------------------------------------- | -------------------- |
+| `a83624ce66e3e91a` | 25,236 | 124.8 GiB  | 80.7 GiB    | 4,082      | 40 (`ah-rest-server` lib; 5,526 units, 104 GiB total) | 1.3 GiB              |
+| `5a328a82d4e06f8b` | 15,563 | 109.4 GiB  | 72.3 GiB    | 4,086      | 27 (`nix` lib; `ah-rest-server` 3,138 units, 80 GiB)  | 40.1 GiB             |
+
+About 4,100 unit kinds make up one revision, and each was present 4–6 times
+on average. "Newest unit per kind" is an upper bound for one full revision
+only when the newest build was a full test build (`5a328a82…`); the other
+dir's newest builds were check builds. Dividing the unit bytes by the average
+number of copies gives the 20–30 GiB lower figure.
+
+**The fixture, and the cost.** The scenario test builds a two-crate workspace
+on a shared path crate with a build script, in a new checkout per revision.
+Without pruning, its `debug` grew 32.0 → 59.4 → 86.8 MiB over three rounds of
+two revisions; with pruning, it stayed at 37.4 MiB against a 41.5 MiB cap, and
+the shared crate was never rebuilt. On a synthetic profile of 25,000 units and
+125,000 files, a dry run took 7.5 s and pruning 18,600 units 15 s; a profile
+under its cap costs one `find` (0.5 s there).
+
+**What is not covered.** A unit Cargo found fresh in a build that did not go
+through `run-test-suite.sh` (a plain `cargo build` in a shell) is used only by
+mtime and the dependency edges, so after an hour it can be pruned and is
+rebuilt on the next build: a cost, not a breakage. The exception is a unit
+first built outside the wrapper (`cargo build --tests`, or `cargo nextest run`
+called directly) that a later suite of the same checkout finds fresh: no
+record names it until a suite rebuilds it, so while that suite runs it is
+protected only by its age and, once its test binary runs, by being held. A
+test binary of a session whose suite runs outside the wrapper is likewise
+protected only while it runs.
+
 ## The first sweep under this policy, 2026-09-23
 
 Recorded because the point of the policy is the numbers, and because the
@@ -406,9 +543,16 @@ du -sh ~/.cache/ah/cargo-target/*
 just sweep-cargo-target --dry-run
 just sweep-cargo-target --free-floor-gb=100
 
-# Whole target dirs, LRU, under the cap (the dev shell runs this hourly)
+# Whole target dirs, LRU, under the cap (the dev shell runs this hourly).
+# Linux only: on macOS it exits 78 and names the sweeps that work there.
 just sweep-cargo-target-lru --dry-run
 cat ~/.cache/ah/cargo-target/.lru-sweep/sweep.log
+
+# Units inside this shell's target dir, LRU, under the per-profile cap
+# (run-test-suite.sh runs this around every suite). Linux only: on macOS it
+# exits 78 and names the sweeps above and below that work there.
+just prune-cargo-target-units --dry-run
+cat "$CARGO_TARGET_DIR/.unit-prune/prune.log"
 
 # The bulk of the space (83%); reports only unless --apply
 just sweep-cargo-deps --dry-run

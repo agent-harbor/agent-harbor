@@ -185,13 +185,22 @@ fn f4() -> KeyEvent {
     KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE)
 }
 
-fn turn_complete(input_tokens: u64, output_tokens: u64) -> ah_core::SessionEvent {
-    ah_core::SessionEvent::TurnComplete {
-        stop_reason: "end_turn".to_string(),
-        input_tokens,
-        output_tokens,
-        ts: chrono::Utc::now(),
-    }
+/// A main request's usage record (LRC-AREQ1) of `tokens` uncached input
+/// tokens on a 200K-window model: the live feed `N% ctx` is built from.
+fn main_request(id: &str, tokens: u64) -> ah_rest_api_contract::SessionEvent {
+    ah_rest_api_contract::SessionEvent::LlmUsage(ah_rest_api_contract::SessionLlmUsageEvent {
+        request_id: id.as_bytes().to_vec(),
+        role: b"main".to_vec(),
+        model: b"claude-sonnet-4-5".to_vec(),
+        usage: Some(std::sync::Arc::new(ah_rest_api_contract::TokenUsage {
+            input_tokens: Some(tokens),
+            output_tokens: Some(0),
+            ..ah_rest_api_contract::TokenUsage::default()
+        })),
+        source: b"local-proxy".to_vec(),
+        completed_at_ms: 1,
+        ..Default::default()
+    })
 }
 
 fn rows_contain(rows: &[AgentActivityRow], needle: &str) -> bool {
@@ -727,10 +736,10 @@ fn render_footer_row(session: &mut SwitchableSession, width: u16, height: u16) -
 /// are concatenated into one labeled combined golden so the switch affordances
 /// are visually pinned and reviewable side by side:
 ///
-/// 1. Native view (seeded session)  → interactive ` F4 Switch to AH TUI `.
-/// 2. Activity, known agent (Codex) → interactive ` F4 Switch to Codex TUI `.
-/// 3. Activity, unrecognized agent  → interactive ` F4 Switch to Native TUI `.
-/// 4. ACP session (no native view)  → passive ` Codex (ACP) ` label.
+/// 1. Native view (seeded session)  → interactive `F4 Switch to AH TUI`.
+/// 2. Activity, known agent (Codex) → interactive `F4 Switch to Codex TUI`.
+/// 3. Activity, unrecognized agent  → interactive `F4 Switch to Native TUI`.
+/// 4. ACP session (no native view)  → passive `Codex (ACP)` label.
 ///
 /// Generate/refresh with `UPDATE_GOLDENS=1`; a plain run compares byte-for-byte
 /// against the committed `__goldens__/footer_states/all_four.golden`.
@@ -784,7 +793,7 @@ fn footer_states_golden() {
 }
 
 /// The native SessionViewer footer and the Agent Activity footer render the
-/// IDENTICAL unified spine (session-health metrics + `Context: N%`) given the
+/// IDENTICAL unified spine (session-health metrics + `N% ctx`) given the
 /// same inputs; only the right-docked affordance slot differs. This pins the
 /// footer-redesign invariant that the bar is stable across a runtime UI switch.
 #[test]
@@ -794,9 +803,10 @@ fn native_and_activity_share_identical_footer_spine() {
 
     let mut session = make_session_with_native_view(ActiveUi::Native, true);
     session.set_agent_display_name(Some("Codex".to_string()));
-    // A TurnComplete drives the live token usage: 60K/200K → 30%. The native
-    // footer picks this up via the switchable session's context propagation.
-    session.feed_session_event(&turn_complete(50_000, 10_000));
+    // A main request's usage record drives `N% ctx`: 60K/200K → 30%
+    // (LRC-AREQ3). The native footer picks it up via the switchable
+    // session's context propagation.
+    session.feed_contract_session_event(main_request("req_main-1", 60_000));
 
     let native_footer = render_footer_row(&mut session, WIDTH, HEIGHT);
 
@@ -805,11 +815,11 @@ fn native_and_activity_share_identical_footer_spine() {
     assert!(session.active().is_activity());
     let activity_footer = render_footer_row(&mut session, WIDTH, HEIGHT);
 
-    // Both footers carry the identical health + Context spine segments.
+    // Both footers carry the identical health + `N% ctx` spine segments.
     for seg in [
         "\u{26E8} 0 halts prevented",
         "\u{25F3} 0 changes recorded \u{b7} 0 MB",
-        "Context: 30%",
+        "30% ctx",
     ] {
         assert!(
             native_footer.contains(seg),
@@ -926,12 +936,13 @@ fn live_record_session(settings: Settings) -> SwitchableSession {
 }
 
 /// `specs/ah-agent-record.md` §6.0.2 for the LIVE recorder (the issue: a live
-/// `ah agent record` / `ah claude` session showed no switch affordance and F4
-/// did nothing). The session the live viewer builds offers the
-/// "Switch to AH TUI" click target and the leader caption
+/// `ah agent record` / `ah claude` session could not switch and F4 did
+/// nothing). The session the live viewer builds shows the leader caption
 /// "Ctrl+^ to execute AH commands" on the native view (§6.0.5 LRK-AREQ5; the
-/// bare-key "F4 ..." / "F10 Close session" hints are gone, since both keys
-/// are followers of the leader there), F4 flips to the Agent Activity
+/// bare-key "F10 Close session" hint is gone, since the key is a follower of
+/// the leader there) and no switch affordance
+/// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ4: the leader and the
+/// palette reach the switch), F4 flips to the Agent Activity
 /// view whose footer names the recorded agent, both models stay hydrated while
 /// hidden (PTY bytes and `SessionEvent`s fed meanwhile are shown after the
 /// flip), and the flips never touch the live terminal modes: the recorder
@@ -954,9 +965,8 @@ fn live_record_session_offers_switch_and_keeps_live_terminal_modes() {
     session.render(&mut terminal).unwrap();
     let native = buffer_string(&terminal);
     assert!(
-        native.contains("Switch to AH TUI") && !native.contains("F4 Switch to AH TUI"),
-        "the live native footer offers the switch as a click target without a key \
-         (LRK-AREQ5):\n{native}"
+        !native.contains("Switch to AH TUI") && !native.contains("AH TUI"),
+        "the live native row shows no switch affordance (SVSB-AREQ4):\n{native}"
     );
     assert!(
         native.contains("Ctrl+^ to execute AH commands") && !native.contains("F10 Close session"),
@@ -1005,7 +1015,7 @@ fn live_record_session_offers_switch_and_keeps_live_terminal_modes() {
         back.contains("HIDDEN-OUTPUT"),
         "PTY output produced while hidden is shown after flipping back:\n{back}"
     );
-    assert!(back.contains("Switch to AH TUI") && back.contains("Ctrl+^ to execute AH commands"));
+    assert!(!back.contains("Switch to AH TUI") && back.contains("Ctrl+^ to execute AH commands"));
 
     // Neither flip reconfigured the terminal: the live recorder never enters the
     // alternate screen or captures the mouse.
@@ -1045,12 +1055,13 @@ fn live_record_session_honours_toggle_key_override() {
 
     session.render(&mut terminal).unwrap();
     let native = buffer_string(&terminal);
-    // The native view's switch is a follower of the leader (LRK-AREQ5/6): it
-    // carries no key there; the overridden key shows in the leader-mode row
+    // The native view's switch is a follower of the leader (LRK-AREQ5/6) and
+    // its row shows no affordance (SVSB-AREQ4); the overridden key shows in
+    // the leader-mode row
     // (`live_recorder_leader_key::lrk_status_row_follows_a_leader_override`).
     assert!(
-        native.contains("Switch to AH TUI") && !native.contains("F7 Switch to AH TUI"),
-        "the native affordance names no key:\n{native}"
+        !native.contains("Switch to AH TUI"),
+        "the native row shows no switch affordance:\n{native}"
     );
     assert!(
         !session.key_resolves_toggle(f4()),
@@ -1067,31 +1078,66 @@ fn live_record_session_honours_toggle_key_override() {
 }
 
 /// `specs/ah-agent-record.md` §6.0.5 LRK-AREQ5: the live native status row
-/// always ends with `<leader> to execute AH commands` (default `Ctrl+^`),
-/// at 120 columns and wider, and shows neither bare-key hint of before. A
-/// narrower row (100 columns) keeps the indicators and shortens the caption
-/// to `Ctrl+^ AH commands` and the affordance to `AH TUI` instead.
+/// ends with `<leader> to execute AH commands` (default `Ctrl+^`) at 100
+/// columns and wider, and shows no bare-key hint of before and no switch
+/// affordance (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ4). The exact
+/// rows and the narrowing are pinned by `status_row_layout.rs`.
 #[test]
 fn live_record_session_status_row_names_the_leader() {
-    let mut session = live_record_session(Settings::default());
-    let row = render_footer_row(&mut session, 100, 30);
-    assert!(
-        row.ends_with("  AH TUI  Ctrl+^ AH commands") && row.contains("Context: "),
-        "width 100: the short forms, every indicator kept: {row:?}"
-    );
-    for width in [120_u16, 160] {
+    for width in [100_u16, 120, 160] {
         let mut session = live_record_session(Settings::default());
         let row = render_footer_row(&mut session, width, 30);
         assert!(
-            row.ends_with("Ctrl+^ to execute AH commands"),
+            row.ends_with("Ctrl+^ to execute AH commands") && row.contains("% ctx"),
             "width {width}: the status row ends with the leader caption: {row:?}"
         );
-        assert!(row.contains("Switch to AH TUI"), "width {width}: {row:?}");
-        for gone in ["F4 Switch to AH TUI", "F10 Close session"] {
+        for gone in ["Switch to AH TUI", "AH TUI ", "F10 Close session"] {
             assert!(
                 !row.contains(gone),
                 "width {width}: `{gone}` is gone: {row:?}"
             );
         }
     }
+}
+
+/// LRC-AREQ1: the live view takes the recorder's usage records into its
+/// usage ledger (what the status row's cost and context figures read), each
+/// provider request once however many times the feed repeats it, and keeps
+/// them off the Activity timeline.
+#[test]
+fn live_view_counts_each_usage_record_once() {
+    use ah_llm_usage::{RequestRole, UsageSource};
+    let mut session = make_session(ActiveUi::Native);
+    let record = |id: &str, role: RequestRole| {
+        ah_rest_api_contract::SessionEvent::LlmUsage(ah_rest_api_contract::SessionLlmUsageEvent {
+            request_id: id.as_bytes().to_vec(),
+            role: role.as_str().as_bytes().to_vec(),
+            source: UsageSource::RemoteProxy.as_str().as_bytes().to_vec(),
+            ..Default::default()
+        })
+    };
+    let rows_before = session.activity_rows().len();
+    assert!(session.feed_contract_session_event(record("req_1", RequestRole::Main)));
+    assert!(session.feed_contract_session_event(record("req_2", RequestRole::Subagent)));
+    // A replay of a request already counted changes nothing.
+    assert!(!session.feed_contract_session_event(record("req_1", RequestRole::Main)));
+    let ledger = session.usage_ledger();
+    let counted: Vec<(&str, RequestRole)> = ledger
+        .records()
+        .iter()
+        .map(|record| (record.request_id.as_str(), record.role))
+        .collect();
+    assert_eq!(
+        counted,
+        vec![
+            ("req_1", RequestRole::Main),
+            ("req_2", RequestRole::Subagent)
+        ]
+    );
+    assert!(!ledger.figures_partial());
+    assert_eq!(
+        session.activity_rows().len(),
+        rows_before,
+        "no timeline row for a usage record"
+    );
 }

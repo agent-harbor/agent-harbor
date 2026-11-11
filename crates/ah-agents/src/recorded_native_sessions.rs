@@ -238,6 +238,9 @@ pub struct RecordedNativeSessions {
     /// it (the last line wins when several list it).
     sessions: HashMap<(String, String), String>,
     paths: HashSet<PathBuf>,
+    /// Every listed entry by the Agent Harbor session that recorded it, in
+    /// ledger order.
+    by_session: HashMap<String, Vec<RecordedNativeSessionEntry>>,
     /// Lines that were not a ledger entry (a torn write, say); they list
     /// nothing.
     pub unreadable_lines: u64,
@@ -271,8 +274,22 @@ impl RecordedNativeSessions {
 
     /// List `entry`.
     pub fn insert(&mut self, entry: RecordedNativeSessionEntry) {
+        self.by_session.entry(entry.session_id.clone()).or_default().push(entry.clone());
         self.sessions.insert((entry.agent, entry.native_session_id), entry.session_id);
         self.paths.insert(entry.native_path);
+    }
+
+    /// The native session the Agent Harbor session `session_id` recorded for
+    /// `agent` (an import agent name): the last line that lists one. This is
+    /// how a runner learns the native session id of the conversation it
+    /// carries across an upgrade (`specs/Live-Upgrades.md` § Stop and resume,
+    /// step 1).
+    pub fn native_session_of(
+        &self,
+        session_id: &str,
+        agent: &str,
+    ) -> Option<&RecordedNativeSessionEntry> {
+        self.by_session.get(session_id)?.iter().rev().find(|entry| entry.agent == agent)
     }
 
     /// Whether the native session `native_session_id` of `agent` (an import
@@ -361,6 +378,34 @@ mod tests {
             "NEXTEST",
             ah_core::AH_TEST_HOME_ENV
         ])));
+    }
+
+    /// A runner finds the native session its own session recorded, by the
+    /// session id and the agent, the last line winning; another session's
+    /// line, another agent's, and a session with none list nothing.
+    #[test]
+    fn a_session_finds_the_native_session_it_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.jsonl");
+        let second = dir.path().join("second.jsonl");
+        std::fs::write(&first, "{}\n").unwrap();
+        std::fs::write(&second, "{}\n").unwrap();
+        let path = dir.path().join(LEDGER_FILE_NAME);
+        RecordedNativeSessionsLedger::new(path.clone(), "ah-1")
+            .record(&AgentType::ClaudeCode, "native-a", &first)
+            .unwrap();
+        RecordedNativeSessionsLedger::new(path.clone(), "ah-1")
+            .record(&AgentType::ClaudeCode, "native-b", &second)
+            .unwrap();
+        RecordedNativeSessionsLedger::new(path.clone(), "ah-2")
+            .record(&AgentType::ClaudeCode, "native-c", &first)
+            .unwrap();
+        let listed = RecordedNativeSessions::load(&path).unwrap();
+        let found = listed.native_session_of("ah-1", "claude-code").unwrap();
+        assert_eq!(found.native_session_id, "native-b");
+        assert_eq!(found.native_path, std::fs::canonicalize(&second).unwrap());
+        assert!(listed.native_session_of("ah-1", "codex").is_none());
+        assert!(listed.native_session_of("ah-3", "claude-code").is_none());
     }
 
     #[test]

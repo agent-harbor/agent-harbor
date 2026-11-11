@@ -30,6 +30,7 @@
  * (the established WebUI VM-binding idiom).
  */
 
+import { Present } from '../../common/Present';
 import { For, Show, createSignal, type Accessor, type JSX } from 'solid-js';
 
 import type { LoginRequest, RemoteViewStatusResponse } from '@agent-harbor/rest-client';
@@ -296,7 +297,7 @@ function LocalDesktopHandoff(props: { request: LoginRequest }): JSX.Element {
       data-testid="login-required-local-desktop"
     >
       <span class="text-sm text-secondary">A sign-in window has opened on this desktop.</span>
-      <Show when={href()}>
+      <Present when={href()}>
         {url => (
           <a
             href={url()}
@@ -308,7 +309,7 @@ function LocalDesktopHandoff(props: { request: LoginRequest }): JSX.Element {
             Bring the login window to the front →
           </a>
         )}
-      </Show>
+      </Present>
     </div>
   );
 }

@@ -2505,7 +2505,8 @@ exit 19
             std::fs::write(
                 &wrapper,
                 format!(
-                    "#!/bin/sh\nLIMA_HOME='{}' exec '{}' \"$@\"\n",
+                    "#!/bin/sh\nprintf 'x\\n' >> '{}'\nLIMA_HOME='{}' exec '{}' \"$@\"\n",
+                    dir.path().join("limactl-calls").display(),
                     dir.path().join("home").display(),
                     limactl.display()
                 ),
@@ -2522,6 +2523,15 @@ exit 19
                 limactl_path: wrapper.to_string_lossy().into_owned(),
             };
             Some(Self { dir, orch })
+        }
+
+        /// How many times the wrapper ran `limactl`, which is exactly one per
+        /// `run_limactl`. This is the structural form of "did it retry?": the
+        /// churn loop runs one `limactl` per iteration, so the count *is* the
+        /// iteration count, measured instead of inferred from a clock.
+        fn limactl_calls(&self) -> usize {
+            std::fs::read_to_string(self.dir.path().join("limactl-calls"))
+                .map_or(0, |log| log.lines().count())
         }
 
         fn instance_dir(&self, name: &str) -> PathBuf {
@@ -2666,7 +2676,6 @@ exit 19
             println!("SKIP: limactl not found in PATH");
             return;
         };
-        let started = Instant::now();
         let result = home.orch.retry_through_instance_churn(
             INSTANCE_CHURN_RETRY,
             &["stop", "--force", "ah-absent"],
@@ -2674,14 +2683,24 @@ exit 19
             |_| Ok(()),
             || Ok(None),
         );
-        let elapsed = started.elapsed();
         assert!(
             matches!(result, Err(VmError::OperationFailed(_))),
             "stopping a missing instance must fail: {result:?}"
         );
-        assert!(
-            elapsed < INSTANCE_CHURN_RETRY.initial_delay * 20,
-            "a non-churn failure must not be retried; took {elapsed:?}"
+        // Counted, not timed. This asserted `elapsed <
+        // INSTANCE_CHURN_RETRY.initial_delay * 20` -- 2 s -- and failed twice
+        // on CI's darwin runner at 2.133s and 2.047s, the second only 2.4%
+        // over. A retry costs one `initial_delay` sleep, 100 ms, so 2 s was
+        // never measuring retries: it was measuring how long one `limactl`
+        // takes, which on a loaded host is itself about two seconds. The churn
+        // loop runs exactly one `limactl` per iteration, so the invocation
+        // count is the iteration count and says what the test means directly,
+        // at any host speed.
+        assert_eq!(
+            home.limactl_calls(),
+            1,
+            "a non-churn failure must not be retried: limactl ran {} times",
+            home.limactl_calls()
         );
     }
 

@@ -45,6 +45,7 @@ pub mod ca;
 pub mod capture;
 pub mod credential_pipe;
 pub mod custody;
+pub mod fd_limit;
 pub mod health;
 pub mod injection;
 pub mod observability;
@@ -58,11 +59,16 @@ pub mod server_verifier;
 pub mod shim_link;
 pub mod state;
 pub(crate) mod switch_coordinator;
+#[cfg(all(test, unix))]
+pub(crate) mod test_process;
+pub mod token_answers;
+pub mod traffic_report;
 pub mod transient;
+pub mod usage_feed;
 
 pub use auth::{
     AuthenticatedDevice, DeviceIdentity, DeviceToken, DeviceTokenVerifier, StaticTokenVerifier,
-    TokenRejection, TokenVerdict, VerifierError,
+    TokenRejection, TokenVerdict, VerifierError, VerifierStatus,
 };
 pub use capture::{
     AccountEventLine, Binding, CaptureSession, CaptureSessionError, CaptureSessionIssued,
@@ -86,3 +92,4 @@ pub use state::{
     CaCustody, CaMetadata, CaStateDir, CredentialEvidence, KeyLocation, KeySource, KeySourceRecord,
     ProxyCa,
 };
+pub use usage_feed::{UsageForwarder, UsagePoster, UsageSink};

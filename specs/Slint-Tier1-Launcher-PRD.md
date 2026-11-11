@@ -158,8 +158,10 @@ Today the listener waits for `<leader>, please ...` with the built-in leader
 - When enabled, the listener waits for the Manager's name at the start of an
   utterance, `{name}, ...` (for example, a user who named the Manager Vega
   says `Vega, run the tests`). The name is the leader token the user chooses
-  in onboarding; there is no default leader, and `Harbor` is never one.
-  Until a name is chosen the listener does not run. An optional leader
+  in onboarding, from a Category and a Name dropdown or by typing one. The
+  picker opens with a default selection the user must confirm (MN-Q18); the
+  leader has no configuration default and no fallback, and `Harbor` is never
+  one. Until a name is chosen the listener does not run. An optional leader
   suffix (empty by default) makes the listener require a word after the name,
   such as `Vega, please ...`. The spoken prefix is removed
   before the remainder is sent to the Manager Agent.
@@ -179,7 +181,12 @@ Today the listener waits for `<leader>, please ...` with the built-in leader
   `background.always-on-voice` in the user's configuration, so it survives
   restarts; a system-enforced value pins the item (shown as "managed").
   `--always-on-audio` / `AH_BACKGROUND_ALWAYS_ON_AUDIO` override the saved
-  choice for one run.
+  choice for one run. While no workspace has a Manager name, the item reads
+  **Listen for your Manager's name**, is shown disabled, and clicking it opens
+  the naming step (Settings → Voice) instead of switching the listener on; the
+  mode reports `ModeUnavailable::NoManagerName`, rendered "Name your Manager
+  first" (MN-Q14, decided 2026-11-04 by Zahary Karadjov;
+  [Voice-Channel.md → Before a name is chosen](Voice-Channel.md#before-a-name-is-chosen)).
 - Detection: voice activity splits the microphone stream into utterances. An
   open-vocabulary keyword spotter (sherpa-onnx KWS, the 3.3M-parameter
   gigaspeech model, in the prototypes) checks each utterance for the names, and
@@ -454,8 +461,8 @@ the dedicated [Slint design brief](Design-System/Slint-Tier1-Launcher-Design-Bri
 
 - Direct mode shortcuts are configurable.
 - Hold-to-talk shortcut, always-on enabled/disabled state, leader token (the
-  Manager's name, with no default), leader suffix (empty by default), silence
-  timeout, max capture duration, microphone device, and
+  Manager's name, with no configuration default), leader suffix (empty by
+  default), silence timeout, max capture duration, microphone device, and
   audio-save policy are configurable. Microphone selection uses explicit
   `default`, `id:<device-id>`, or `name:<device-name>` forms.
 - Last-used coding selections and web chat selections are remembered separately.

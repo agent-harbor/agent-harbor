@@ -1222,7 +1222,10 @@ mod tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: Some(directory.path().join("task-manager.sock")),
+            database: None,
             build: None,
+            commit: None,
+            log_file: None,
         };
         crate::pidfile::write_pid_file_atomic(&pid_file, &published).expect("publish");
         assert_eq!(
@@ -1542,7 +1545,10 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .unwrap();
@@ -1613,7 +1619,10 @@ mod tests {
                             fleet: None,
                             acp_sock: None,
                             task_manager_sock: None,
+                            database: None,
                             build: None,
+                            commit: None,
+                            log_file: None,
                         },
                     )?;
                     Ok(())
@@ -1681,7 +1690,10 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .expect("write pid file");
@@ -1773,7 +1785,10 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .unwrap();
@@ -1812,7 +1827,10 @@ mod tests {
                         fleet: None,
                         acp_sock: None,
                         task_manager_sock: None,
+                        database: None,
                         build: None,
+                        commit: None,
+                        log_file: None,
                     },
                 )?;
                 Ok(())
@@ -1859,7 +1877,10 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .unwrap();
@@ -1898,7 +1919,10 @@ mod tests {
                         fleet: None,
                         acp_sock: None,
                         task_manager_sock: None,
+                        database: None,
                         build: None,
+                        commit: None,
+                        log_file: None,
                     },
                 )?;
                 Ok(())
@@ -1947,7 +1971,10 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .unwrap();
@@ -1988,7 +2015,10 @@ mod tests {
                         fleet: None,
                         acp_sock: None,
                         task_manager_sock: None,
+                        database: None,
                         build: None,
+                        commit: None,
+                        log_file: None,
                     },
                 )?;
                 Ok(())
@@ -2042,7 +2072,10 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .unwrap();
@@ -2081,7 +2114,10 @@ mod tests {
                         fleet: None,
                         acp_sock: None,
                         task_manager_sock: None,
+                        database: None,
                         build: None,
+                        commit: None,
+                        log_file: None,
                     },
                 )?;
                 Ok(())
@@ -2135,7 +2171,10 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .unwrap();
@@ -2174,7 +2213,10 @@ mod tests {
                         fleet: None,
                         acp_sock: None,
                         task_manager_sock: None,
+                        database: None,
                         build: None,
+                        commit: None,
+                        log_file: None,
                     },
                 )?;
                 Ok(())

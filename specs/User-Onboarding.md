@@ -101,7 +101,7 @@ already present.
 When a user invokes `ah` with an interactive user-facing entrypoint:
 
 - `ah` (no subcommand — default `tui` or `webui` entrypoint),
-- `ah tui`, or
+- `ah tui` (without a subcommand), or
 - `ah webui`,
 
 and **all** of the following hold:
@@ -121,7 +121,9 @@ requiring the user to re-run `ah`. If the user cancels the onboarding wizard (`E
 > `ah server`, `ah daemon`, `ah config`, `ah lint`, `ah credentials`, etc.) and any invocation with
 > `--non-interactive`, `--json`, or non-TTY stdio **never** auto-trigger the interactive onboarding
 > wizard, ensuring scripts, CI harnesses, and remote daemon spawns never hang waiting for terminal
-> input.
+> input. The `ah tui` subcommands (`ah tui dashboard`, `ah tui acp-client`) are direct subcommands
+> too: Agent Harbor runs them inside multiplexer panes (an agent launch spawns `ah tui acp-client`),
+> where a wizard would stand in front of the dashboard or agent the user started.
 
 ### Automatic Desktop App & WebUI Trigger
 
@@ -324,6 +326,12 @@ pub enum ModeUnavailable {
     /// `AlwaysOnVoice` only: this computer has no background process to host
     /// the microphone listener. Rendered "Needs the Agent Harbor desktop app".
     ListenerNotInstalled,
+    /// `AlwaysOnVoice` only: no workspace has a Manager name yet
+    /// (`voice.desktop.leader` resolves to nothing), so there is no name to
+    /// listen for. Rendered "Name your Manager first". Choosing the disabled
+    /// control opens the Manager name step instead of switching the mode
+    /// (MN-Q14, decided 2026-11-04 by Zahary Karadjov).
+    NoManagerName,
 }
 
 pub struct DetectedBrowserProfile {
@@ -467,20 +475,23 @@ Exposed by `ah-rest-server` at `/api/onboard/*`:
 }
 
 // GET /api/onboard/sign-in/status?flow_id=01JB…
-// Response (once sign-in completes, immediately pulls vault + refreshes detection):
+// Response (once sign-in completes, immediately pulls vault + refreshes detection).
+// The same camelCase connection block as `platformConnection` in GET /api/onboard/status:
 {
-  "signed_in": true,
+  "signedIn": true,
   "account": "alice@example.com",
   "enrollment": {
     "state": "connected",
-    "executor_id": "byo-9f2c…-alice-mbp",
-    "fleet_size": 4
+    "executorId": "byo-9f2c…-alice-mbp",
+    "fleetSize": 4
   },
-  "vault_sync": {
+  "vaultSync": {
     "synced": true,
-    "synced_agents": ["codex", "claude-code"],
-    "synced_browser_profiles": ["default"],
-    "synced_services": ["ChatGPT", "Claude"]
+    "syncedAgents": ["codex", "claude-code"],
+    "syncedBrowserProfiles": ["default"],
+    "syncedServices": ["ChatGPT", "Claude"]
+    // "error": "…" — present when the pull was incomplete (vault locked,
+    // relay unreachable, awaiting approval on another device); never fatal
   }
 }
 
@@ -506,9 +517,10 @@ platform session and enrolls the host, and the onboarding backend immediately
 executes a vault pull (`VaultSyncClient::sync_once(..., SyncDirection::Pull)`) and
 materializes synced credentials (`vault_bridge::materialize_into_registry`) and
 synced browser profiles (`vault_bridge::materialize_browser_profiles_from_vault`).
-`sign-in/status` reports both the fleet enrollment state and the `vault_sync`
-summary so subsequent onboarding steps skip importing credentials that were
-already synced from the user's account.
+`sign-in/status` reports both the fleet enrollment state and the `vaultSync`
+summary (`VaultSyncSummary`, absent until the pull after sign-in has finished)
+so subsequent onboarding steps skip importing credentials that were already
+synced from the user's account.
 
 **Request/Response Examples:**
 
@@ -726,9 +738,16 @@ skipped in Steps 4 and 5.
      - Synced browser profiles and AI service session cookies
        (`vault_bridge::materialize_browser_profiles_from_vault`) into
        `~/.local/share/agent-browser-profiles/`.
-  3. Onboarding **re-runs** `detect_agents()`, `detect_browser_profiles()`, and `detect_modes()`
-     against the freshly materialized state and recomputes `StepPlan` so Steps 4 and 5 reflect the
-     synced vault!
+  3. Onboarding **re-runs** `detect_agents()` and `detect_browser_profiles()` against the freshly
+     materialized state, re-derives the resident modes (the run-modes step was probed while the
+     machine was signed out, and `not-signed-in` is the one unavailability reason a sign-in clears,
+     so that reason is cleared; platform support, management and policy do not change with a
+     sign-in), and recomputes `StepPlan` so Steps 2, 4 and 5 reflect the synced vault. Newly synced
+     agents are pre-selected; an agent the user had already deselected stays deselected. The
+     connect step keeps its place as Step 1 in the recomputed plan, and is not revisited by
+     Backspace once its sign-in has succeeded.
+  4. While the pull and the re-detection run, the step shows "✓ Signed in" and "Syncing your
+     account's credentials and browser sessions…" rather than the device-grant prompt.
 - On success the wizard shows what the user just gained, including synced credentials:
 
   ```text
@@ -848,7 +867,7 @@ its phrasing is normative rather than a copywriting detail:
   ([Executor-Enrollment.md §2.4.5](Executor-Enrollment.md#245-authorization-self-enrolling-your-own-machine-is-not-an-admin-action)),
   and stating it is what makes the checked-by-default choice defensible.
 - **Do not name the mechanism.** No "executor", "enrollment", "SVID", or
-  "QUIC". Those are real and specified, and they belong in `ah enroll status`
+  "QUIC". Those are real and specified, and they belong in `ah login status`
   and the fleet view — not in a consent checkbox.
 
 **Failure handling:** a failed registration or a failed reconciliation is
@@ -868,7 +887,7 @@ Both keys record the user's choice. `autostart` is the run-at-startup setting
 the startup service reads at login; `ah server autostart status` reports it
 together with the registration the platform supervisor holds. For
 `accept-remote-tasks` the live enrollment state is reported by
-`ah server remote-tasks status` and `ah enroll status`.
+`ah server remote-tasks status` and `ah login status`.
 
 #### Step 3: Terminal Multiplexer Selection (Mandatory)
 
@@ -980,6 +999,12 @@ multiplexer = "zellij"
 
 1. `detect_agents()` checks the Agent Harbor credential registry (`accounts.toml` + `keys/`) first,
    which Step 1's post-login vault sync just populated via `vault_bridge::materialize_into_registry`.
+   It reads the registry and the vault sync ledger (`vault/sync-state.toml`) in the credentials
+   directory the configuration names (`[credentials] storage-path`, else `$AH_HOME/credentials`,
+   else the user configuration directory's `credentials/`; [Configuration.md](Configuration.md)),
+   the same directory the sign-in sync and the imports write. `ah onboard` passes its own
+   resolution (`detect_agents_in`); the REST status endpoint resolves the discovered system and
+   user files.
 2. Any installed agent that already has a valid credential in the synced vault (`VaultSynced`) or
    local registry (`LocalRegistry`) is marked `authenticated = true`, `already_synced = true`, and
    **automatically pre-selected**.
@@ -994,8 +1019,19 @@ multiplexer = "zellij"
    - If no local system credentials exist (`CredentialSource::None`), the user can authenticate via
      the provider web flow (`a`) or skip that agent.
 5. Multi-select with Space bar (checkboxes); at least one authenticated agent must be selected to
-   proceed.
+   proceed. The cursor rests on every installed agent, including one that is not authenticated yet
+   (so `a` can reach it), and skips agents that are not installed; Space toggles only selectable
+   agents.
 6. Backspace returns to Step 3.
+7. `i` and `a` act on the agent under the cursor, with the account name `default`. Pressing either
+   on an agent with `already_synced == true` starts nothing and says the agent is already synced
+   (or already held); `i` on an agent without local system credentials says so and points at `a`.
+   While an import or provider authentication runs, the wizard **releases the terminal** (leaves
+   the alternate screen and raw mode) and takes it back afterwards: both run the `ah credentials`
+   code, which may print its report, ask for the vault passphrase when the vault cannot be unlocked
+   without one, or explain the browser window it opened, and none of that can happen inside the
+   raw-mode alternate screen. On return the agents are re-detected, an agent that is now selectable
+   is selected, and the step shows the outcome (or the error) under the list.
 
 **Authentication Workflow (for Unsynced Agents Only):**
 
@@ -1145,8 +1181,9 @@ After selections are confirmed, the wizard shows a completion screen:
 │                                                      │
 │                                                      │
 │     Agent Harbor Account                             │
-│        alice@example.com — 4 machines in your fleet  │
-│        2 agent credentials & 1 browser profile synced│
+│        alice@example.com                             │
+│        2 agent credentials & 1 browser profile       │
+│        synced from your vault                        │
 │                                                      │
 │     This Computer                                    │
 │        Starts automatically · accepts remote tasks   │
@@ -1159,7 +1196,8 @@ After selections are confirmed, the wizard shows a completion screen:
 │        Codex (synced from vault)                     │
 │                                                      │
 │     Browser Credentials                              │
-│        Already synced from vault (0 local migrated)  │
+│        Already synced from vault: ChatGPT, Claude    │
+│        No local cookies migrated                     │
 │                                                      │
 │  Next steps:                                         │
 │     Run `ah tui`                                     │
@@ -1169,6 +1207,12 @@ After selections are confirmed, the wizard shows a completion screen:
 │  Press any key to exit...                            │
 └──────────────────────────────────────────────────────┘
 ```
+
+The account section appears only on a signed-in machine. When the vault pull after sign-in (or
+before the wizard, on a re-run) did not complete, it adds `Vault not fully synced: <reason>`
+instead of claiming a sync. The browser section lists the AI services local browsers hold that
+the vault already synced, then what was migrated (`N cookies migrated, M skipped`, and any
+warnings), or `No local cookies migrated`.
 
 **Post-Wizard Output:**
 
@@ -1221,8 +1265,12 @@ yet show the enforced value in its place.
 Running `ah onboard` after initial configuration exists:
 
 - Reads existing config and pre-selects previous choices
-- If already signed in, runs a non-blocking vault pull before entering the wizard so any credentials
-  added on other machines are reflected immediately, and skips Step 1 (Connect)
+- If already signed in, runs a best-effort vault pull with the stored platform session before
+  detection and before entering the wizard, so any credentials added on other machines are
+  reflected immediately, and skips Step 1 (Connect). The pull never fails onboarding: a locked
+  vault, an unreachable relay, or a pull that does not finish within 30 seconds is recorded in the
+  connection's `vault_sync.error`, shown on the completion screen, and the wizard falls back to
+  local detection
 - Multiplexer: Pre-selected with ◉ indicator
 - Agents: Previously selected and vault-synced agents have ☑ checkboxes
 - User can change selections freely
@@ -1752,10 +1800,10 @@ cookies are already covered by synced vault browser profiles, **this step is ski
 #### Step 8: Manager Name & Voice
 
 The GUI form of [Manager Name and Voice Setup](#manager-name-and-voice-setup):
-the suggestion pool as a grid of name buttons grouped by style, "Let me choose
-my own name", where to save the name, then the optional say-it check, voice
-enrollment and always-on offer. "Next" stays disabled until a name is chosen;
-the step has no "Skip" button.
+the Category and Name dropdowns on one screen, with the default selection and
+"Let me choose my own name" as the Name list's last entry (MN-Q18), where to
+save the name, then the optional say-it check, voice enrollment and always-on
+offer. "Next" confirms the selected name; the step has no "Skip" button.
 
 #### Step 9: Completion Screen
 
@@ -1906,18 +1954,27 @@ this section on 2026-11-03 with the answers recorded under
 [Decisions for this step](#manager-name-onboarding-decisions) (drafted for
 VMP-M9 of
 [2026-11-02-Voice-Mode-Prototypes](../milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org)).
-The scope choice in step 1 and the large set of suggestions were written on
-2026-11-04 to carry out the answers to MN-Q8, MN-Q10 and the suggestion pool;
-that wording awaits the operator's review.
+The scope choice in step 1 was written on 2026-11-04 to carry out the answer
+to MN-Q8 and awaits the operator's review. Suggesting all 20 admitted names
+now was decided 2026-11-04 by Zahary Karadjov (MN-Q17). How step 1 offers
+them, the Category and Name dropdowns with a default selection the user
+confirms, is MN-Q18 (decided 2026-11-03 and 2026-11-06 by Zahary Karadjov);
+it replaced the 2026-11-04 wording, which showed the pool as a grid grouped by
+style with nothing preselected. MN-Q18 supersedes no earlier decision: MN-Q10
+still holds, because the default selection is not a configuration default.
+The default name itself, Vega, awaits the operator's confirmation. The
+questions raised while writing it (MN-Q14 to MN-Q17) were decided 2026-11-04 by
+Zahary Karadjov; [Onboarding without a person to answer](#manager-name-non-interactive)
+carries out MN-Q15.
 
 This step asks the user to name their Manager and to set up voice. The rules
 it applies are in
 [Voice-Channel.md → Manager Name, Wake Detection and Voice Enrollment](Voice-Channel.md#manager-name-and-voice-enrollment):
 what the name is used for, the vetting rules, the suggestion pool, the say-it
 check, voice enrollment and several Manager names. This section defines only
-the flow. The decisions referred to as `MN-Q1` to `MN-Q9` and `MN-Q12` are
-recorded there, and `MN-Q10`, `MN-Q11` and `MN-Q13`
-[below](#manager-name-onboarding-decisions).
+the flow. The decisions referred to as `MN-Q1` to `MN-Q9`, `MN-Q12`, `MN-Q14`,
+`MN-Q16` and `MN-Q17` are recorded there, and `MN-Q10`, `MN-Q11`, `MN-Q13`,
+`MN-Q15` and `MN-Q18` [below](#manager-name-onboarding-decisions).
 
 ### Place in the wizards
 
@@ -1932,18 +1989,29 @@ reaches it through the onboarding REST API
 
 ### Flow
 
-1. **Choose a name** (required). The step shows the whole suggestion pool
-   ([Voice-Channel.md → The suggestion pool](Voice-Channel.md#the-suggestion-pool)),
-   grouped by style (pets and playful names, classical names and stars,
-   helpers and scientists, maritime names) and in a new random order within
-   each group each time it is shown, so that no name is the habitual first
-   choice. It leaves out names the user already gives another Manager. A
-   last choice, **"Let me choose my own name"**, takes a typed name and checks
-   it against the vetting rules. When the name fails a rule, the step says
-   which rule and why, and the user may keep it anyway or pick another (MN-Q4).
-   Nothing is preselected, and the step does not continue until a name is
-   chosen: the user always picks a suggested name or types one, and there is
-   no default. The step never suggests "Harbor" and never fills in a name.
+1. **Choose a name** (required). One screen holds two dropdown menus
+   (MN-Q18):
+   - **Category** lists the styles of the suggestion pool
+     ([Voice-Channel.md → The suggestion pool](Voice-Channel.md#the-suggestion-pool)):
+     Classical and stars, Pets and playful, Helpers and scientists, Maritime.
+   - **Name** lists the admitted names of the selected category in
+     alphabetical order, leaving out names the user already gives another
+     Manager. Its last entry, **"Let me choose my own name"**, opens a text
+     field. A typed name is checked against the vetting rules; when it fails
+     one, the step says which rule and why, and the user may keep it anyway or
+     pick another (MN-Q4).
+
+   When the step opens, **Classical and stars → Vega** is selected (MN-Q18;
+   the default name awaits the operator's confirmation, see the decision). If
+   the default name is not available, because it left the pool or the user
+   already gives it to another Manager, the first name of the default
+   category is selected instead. Changing the category selects that
+   category's first name. The selection is only a starting point: nothing is
+   saved until the user confirms the step, and the step cannot be skipped
+   (MN-Q10). `voice.desktop.leader` still has no configuration default, and a
+   run with nobody to confirm the step never writes the preselected name
+   ([Onboarding without a person to answer](#manager-name-non-interactive)).
+   The step never offers "Harbor".
 
    ```text
    ┌─ Onboarding — Step 6/6 — Name your Manager ──────────┐
@@ -1952,18 +2020,13 @@ reaches it through the onboarding REST API
    │  "Vega, run the tests". Pick a name that is easy to  │
    │  say and rare in conversation.                       │
    │                                                      │
-   │  Classical and stars                                 │
-   │     ◯ Vega      ◯ Onyx      ◯ Hermes    ◯ Electra    │
-   │  Pets and playful                                    │
-   │     ◯ Wiggles   ◯ Marbles   …                        │
-   │  Maritime                                            │
-   │     ◯ Morgan    ◯ Bonny     …                        │
-   │  ↓ more names                                        │
-   │     ◯ Let me choose my own name                      │
+   │  Category  [ Classical and stars           ▾ ]       │
+   │  Name      [ Vega                          ▾ ]       │
    │                                                      │
    │  Save for: ◉ every workspace  ◯ this workspace       │
    │                                                      │
-   │  ↑/↓/←/→ move · Enter choose · Backspace back        │
+   │  ↑/↓ move · Space open list · Enter confirm          │
+   │  Backspace back                                      │
    └──────────────────────────────────────────────────────┘
    ```
 
@@ -2040,14 +2103,63 @@ reaches it through the onboarding REST API
   ([CLI/onboard.md](CLI/onboard.md)) runs this step alone in the terminal, and
   **Settings → Voice** in the desktop app runs it in the GUI. Run inside a
   workspace, either one offers "this workspace" as the place to save the name.
-- **Offered once to earlier users** (MN-Q11). A user who completed onboarding
-  before this step existed (`[onboarding].completed = true` with no
-  `[onboarding].voice`) is offered the step once, at the next automatic
+- **Offered once to earlier users** (MN-Q11). A user whose onboarding
+  completed without this step (`[onboarding].completed = true` with no
+  `[onboarding].voice`), because it ran before the step existed or ran
+  [without a person to answer](#manager-name-non-interactive) and without a
+  name (MN-Q15), is offered the step once, at the next automatic
   onboarding check, alone and not as the whole wizard. Declining that offer
   is recorded (`[onboarding].voice = "offered"`) and is not asked again;
   the user can still reach the step directly. Until the user names the
   Manager, always-on listening does not run
   ([Voice-Channel.md → Before a name is chosen](Voice-Channel.md#before-a-name-is-chosen)).
+
+<a id="manager-name-non-interactive"></a>
+
+### Onboarding without a person to answer
+
+_Decided 2026-11-04 by Zahary Karadjov (MN-Q15): a run without a person to
+answer finishes every other step and leaves naming to the next interactive run
+(the MN-Q11 offer), a script that knows a name passes `--manager-name <NAME>`,
+and always-on voice stays unavailable until a name is chosen. The rest of this
+section was written 2026-11-05 to carry out that answer and awaits the
+operator's review: that the option is accepted only with `--non-interactive`
+or `--defaults`, the user scope it saves to, the warning on stderr, the exit
+codes, the pinned value, the `[onboarding].voice` record, and that a scripted
+name counts as a skipped say-it check._
+
+`ah onboard --non-interactive` and `ah onboard --defaults` have nobody to
+choose a name or to confirm the step's default selection, which is not a
+configuration default (MN-Q18), so they never choose a name themselves:
+
+- **Without `--manager-name`**, the run finishes every other step and leaves
+  this one undone. It writes `[onboarding].completed` as usual but not
+  `[onboarding].voice`, so the next interactive run makes the one-time offer of
+  [Redoing it and reaching it directly](#manager-name-redoing-it) (MN-Q11). The
+  run's summary says that the Manager has no name yet and names
+  `ah onboard --step manager-name`. It exits `0`: an unnamed Manager is the
+  specified state, not a failure.
+- **With `--manager-name <NAME>`** ([CLI/onboard.md](CLI/onboard.md)), for a
+  script that knows the name, the name is the script's choice, taken as a name
+  the user typed. The option is accepted only with `--non-interactive` or
+  `--defaults`; an interactive run asks for the name. It is checked against
+  vetting rules 1 to 5; a rule it fails is printed as the same warning the
+  interactive step shows, on stderr, and the name is accepted (MN-Q4). It is not ranked on synthetic voices (MN-Q16). It
+  is written in the user scope, the "every workspace" choice of step 1; a
+  workspace's own name is set by running the step in that workspace. A name
+  another workspace already uses is refused as in step 1: the run fails
+  (exit `1`) before any step runs, and nothing is written. A pinned
+  `voice.desktop.leader` is not overwritten and is reported like any other
+  pinned value. The step's record is written as
+  `[onboarding].voice = "completed"`.
+- **The voice parts are not run.** The say-it check and voice enrollment need
+  the user's voice, so neither runs, and always-on is not switched on. Without
+  a name `AlwaysOnVoice` reports `NoManagerName`, so always-on voice stays
+  unavailable until a name is chosen
+  ([Voice-Channel.md → Before a name is chosen](Voice-Channel.md#before-a-name-is-chosen)).
+  With a scripted name the say-it check counts as skipped, so always-on is not
+  enabled until the user runs the check through
+  `ah onboard --step manager-name` or Settings → Voice (MN-Q5).
 
 ### Per-workspace Manager names
 
@@ -2108,13 +2220,16 @@ Each is edited in place; the earlier wording is quoted here.
 
 The same `Data Structures` block gains the `ModeUnavailable` variant
 `ListenerNotInstalled`, for a computer without the listener's background
-process.
+process, and, by MN-Q14 (decided 2026-11-04 by Zahary Karadjov), the variant
+`NoManagerName`, for a computer where no workspace has a Manager name.
 
 <a id="manager-name-onboarding-decisions"></a>
 
 ### Decisions for this step
 
-Each answer was approved 2026-11-03 by Zahary Karadjov.
+MN-Q10, MN-Q11 and MN-Q13 were approved 2026-11-03 by Zahary Karadjov,
+MN-Q15 was decided 2026-11-04 by Zahary Karadjov, and MN-Q18 was decided
+2026-11-03 and 2026-11-06 by Zahary Karadjov.
 
 - **MN-Q10:** naming the Manager is not skippable. There is no skip path and no
   fallback to "Harbor"; "Harbor" is never suggested and never a default.
@@ -2124,9 +2239,25 @@ Each answer was approved 2026-11-03 by Zahary Karadjov.
 - **MN-Q13:** onboarding offers always-on voice. The three approved statements
   listed in [Changes to approved text](#manager-name-changes-to-approved-text)
   are changed, and the `ListenerNotInstalled` unavailable reason is added.
+- **MN-Q15:** onboarding without a person to answer finishes every other step
+  and leaves naming to the next interactive run (the MN-Q11 offer). A script
+  that knows a name passes `ah onboard --manager-name <NAME>`. Always-on voice
+  stays unavailable until a name is chosen
+  ([Onboarding without a person to answer](#manager-name-non-interactive)).
+- **MN-Q18** (decided 2026-11-03 and 2026-11-06 by Zahary Karadjov): the user
+  chooses the name with two dropdown menus on one screen, a category and a
+  name from that category's list, with a default selection already made. The
+  operator chose Classical → Lyra on 2026-11-03. Lyra then failed its second
+  ranking run on 2026-11-04 (12/24 detected, 13/16 heard, transcribed as
+  "Lara") and left the pool, so this spec proposes **Vega**, the only
+  classical name measured twice and admitted both times. Vega as the default
+  awaits the operator's confirmation. The default selection is not a configuration
+  default: MN-Q10 holds, the step still has to be confirmed, and nothing is
+  saved without that confirmation.
 
-The questions raised while carrying these out (MN-Q14 to MN-Q17) are in
-[Voice-Channel.md → Open questions](Voice-Channel.md#manager-name-open-questions).
+The other questions raised while carrying these out, MN-Q14, MN-Q16 and
+MN-Q17 (decided 2026-11-04 by Zahary Karadjov), are recorded in
+[Voice-Channel.md → Decisions](Voice-Channel.md#manager-name-decisions).
 
 ---
 
@@ -2345,7 +2476,7 @@ In Step 6 (Agent Setup):
 - `e2e_onboard_sign_in_enrolls_machine` — drives the wizard against a **real**
   `ah server` and a real daemon (only the LLM is mocked), completes the device
   flow, and asserts the machine appears in `GET /api/v1/executors` without any
-  `ah enroll` invocation anywhere in the test
+  operator enrollment (no unattended `ah login`) anywhere in the test
 - `e2e_onboard_default_modes_take_effect` — asserts that after a default-path
   run the login registration exists and points at the current binary, that the
   machine accepts remote tasks (it appears in `GET /api/v1/executors`), and
@@ -2552,8 +2683,6 @@ Same backend logic, different presentation:
 - Should wizard offer to install missing agents? (e.g., `brew install codex`)
 - Should daemon installation be mandatory or optional?
 - Should wizard support offline mode (no REST API calls)?
-- The Manager name and voice setup step's remaining open questions (MN-Q14 to MN-Q17) are in
-  [Voice-Channel.md → Open questions](Voice-Channel.md#manager-name-open-questions).
 
 ---
 

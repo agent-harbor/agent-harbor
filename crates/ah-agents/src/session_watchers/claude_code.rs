@@ -313,6 +313,52 @@ impl ClaudeRecordsSeen {
     }
 }
 
+/// The model Claude Code reports running: the `message.model` of the
+/// transcript's main-thread assistant records, as a session that named no
+/// model at launch learns it (`specs/Auto-Daemonization.md` § AHR streaming
+/// upstream, step 0).
+///
+/// [`Self::observe`] answers a model only when it differs from the last one
+/// answered, so a session's first assistant message reports it and a later
+/// one only a change (`/model`). It skips what is no model: a sub-agent's
+/// record (`isSidechain`, which may run a model of its own), a blank value,
+/// and the [`crate::claude_code::SYNTHETIC_MODEL`] Claude Code writes on the
+/// messages it makes up itself (an API error, an interruption).
+#[derive(Debug, Default)]
+pub struct ClaudeReportedModel {
+    reported: Option<String>,
+}
+
+impl ClaudeReportedModel {
+    /// The model `event` reports, when it is a new one.
+    pub fn observe(&mut self, event: &SessionFileEvent) -> Option<String> {
+        // Every event of a record carries the same line: read it once.
+        if event.record_part != 0
+            || !matches!(
+                event.entry_type,
+                SessionEntryType::AgentMessage { .. } | SessionEntryType::ToolUse { .. }
+            )
+        {
+            return None;
+        }
+        let record: serde_json::Value = serde_json::from_str(event.raw_json.as_deref()?).ok()?;
+        if record.get("type").and_then(serde_json::Value::as_str) != Some("assistant")
+            || record.get("isSidechain").and_then(serde_json::Value::as_bool) == Some(true)
+        {
+            return None;
+        }
+        let model = record.pointer("/message/model")?.as_str()?.trim();
+        if model.is_empty()
+            || model == crate::claude_code::SYNTHETIC_MODEL
+            || self.reported.as_deref() == Some(model)
+        {
+            return None;
+        }
+        self.reported = Some(model.to_string());
+        self.reported.clone()
+    }
+}
+
 /// What [`ClaudeCodeSessionWatcher::collect_record_uuids`] could not read
 /// a record `uuid` from.
 #[derive(Debug, Default)]
@@ -431,6 +477,17 @@ pub struct ClaudeCodeSessionWatcher {
 }
 
 impl ClaudeCodeSessionWatcher {
+    /// Whether `event` is the copy of a record Claude Code wrote again, whose
+    /// first copy was already converted (the watch reads each record once). It
+    /// keeps the copy's raw line, so a reader of raw lines must skip it to
+    /// read each record once.
+    pub fn is_record_written_again(event: &SessionFileEvent) -> bool {
+        matches!(
+            &event.entry_type,
+            SessionEntryType::Unknown { description } if description == RECORD_WRITTEN_AGAIN
+        )
+    }
+
     /// Create a new Claude Code session watcher.
     ///
     /// # Arguments
@@ -2146,6 +2203,46 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// An assistant record of `model`, threaded onto `parent`; a sub-agent's
+    /// when `sidechain`.
+    fn make_assistant_of_model(parent: &str, model: &str, sidechain: bool) -> String {
+        let mut record: serde_json::Value =
+            serde_json::from_str(&make_tool_use("Read", "call-1", parent)).expect("fixture JSON");
+        record["message"]["model"] = serde_json::json!(model);
+        record["isSidechain"] = serde_json::json!(sidechain);
+        record.to_string()
+    }
+
+    /// The model a native Claude Code session reports is its first
+    /// main-thread assistant record's `message.model`, reported once and
+    /// again only when it changes; a sub-agent's model, the `<synthetic>`
+    /// stand-in and a blank model are never reported.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_reported_model_is_the_first_assistant_model_and_each_change() {
+        let user = make_user_message("hello", None);
+        let synthetic = make_assistant_of_model(&entry_uuid(&user), "<synthetic>", false);
+        let blank = make_assistant_of_model(&entry_uuid(&synthetic), " ", false);
+        let first = make_assistant_of_model(&entry_uuid(&blank), "claude-test-model-a", false);
+        let again = make_assistant_of_model(&entry_uuid(&first), "claude-test-model-a", false);
+        let sub_agent = make_assistant_of_model(&entry_uuid(&again), "claude-test-model-s", true);
+        // A record with no model at all (an older writer's).
+        let unnamed = make_assistant_message("text", &entry_uuid(&sub_agent));
+        let switched = make_assistant_of_model(&entry_uuid(&unnamed), "claude-test-model-b", false);
+        let transcript = [
+            user, synthetic, blank, first, again, sub_agent, unnamed, switched,
+        ]
+        .join("\n");
+
+        let mut reported = ClaudeReportedModel::default();
+        let models: Vec<String> = parse_lines(&transcript)
+            .into_iter()
+            .flat_map(|(_, events)| events)
+            .filter_map(|event| reported.observe(&event))
+            .collect();
+        assert_eq!(models, ["claude-test-model-a", "claude-test-model-b"]);
     }
 
     /// A `queued_command` attachment is input that reached the model while

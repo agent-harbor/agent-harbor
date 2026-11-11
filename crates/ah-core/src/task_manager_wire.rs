@@ -235,6 +235,172 @@ pub enum TaskManagerMessage {
     /// another identity that held the session may since have gone. Appended
     /// last to keep every prior SSZ union selector stable.
     RecorderControlVerdict(u8),
+    /// Follower → recorder: the first frame a viewer sends when it wants the
+    /// session's screen snapshot rather than the retained backlog frames
+    /// (Live-Upgrades LU-M3, `specs/Live-Upgrades-M3-Snapshot-Attach-Design.md`).
+    /// The value is a version byte; [`SCREEN_BACKLOG_REQUEST_CURRENT`] is the
+    /// only value defined today. A recorder that predates this frame fails to
+    /// decode it and logs it as an unknown payload, so a viewer may send it
+    /// unconditionally. Appended last to keep every prior SSZ union selector
+    /// stable.
+    ScreenBacklogRequest(u8),
+    /// Task manager → recorder: prepare to replace the agent executable
+    /// (Live-Upgrades "Stop and resume", step 1). The runner waits for a safe
+    /// checkpoint, captures the session, copies the agent's native session
+    /// files, fences its viewers and answers with [`Self::UpgradePrepared`].
+    /// It does not stop the agent. A recorder that predates this frame fails
+    /// to decode it, and its control link
+    /// (`ah_tui::recorder_control_link::read_inbound`) reads a decode error as
+    /// a lost connection: it drops the link and reconnects with backoff, so
+    /// the request is lost and the session's control link flaps once. Nothing
+    /// else happens to the session, and the daemon asks once for each pending
+    /// change, so it does not repeat. Appended last to keep every prior SSZ
+    /// union selector stable.
+    PrepareUpgrade(PrepareUpgradePayload),
+    /// Recorder → follower (and the task manager, which follows the session):
+    /// the runner is about to replace the agent (Live-Upgrades step 2, the
+    /// fence). From this frame on a viewer draws the upgrade placeholder and
+    /// buffers keystrokes instead of sending them. Appended last to keep every
+    /// prior SSZ union selector stable.
+    RunnerReplacing(RunnerReplacingPayload),
+    /// Recorder → task manager: the answer to [`Self::PrepareUpgrade`], once
+    /// the runner has fenced its viewers or has aborted the transition.
+    /// Appended last to keep every prior SSZ union selector stable.
+    UpgradePrepared(UpgradePreparedPayload),
+}
+
+/// The version byte of [`TaskManagerMessage::ScreenBacklogRequest`] this build
+/// sends and understands.
+pub const SCREEN_BACKLOG_REQUEST_CURRENT: u8 = 1;
+
+/// Payload of [`TaskManagerMessage::PrepareUpgrade`].
+///
+/// Both fields are UTF-8 text carried as bytes, like every payload of this
+/// union, and are what the daemon's own recheck found: they identify the
+/// pending change the runner is asked to prepare for, and are not trusted
+/// further than that (the runner starts nothing from them in this step).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct PrepareUpgradePayload {
+    /// The agent executable a new launch would run now.
+    pub target_agent: Vec<u8>,
+    /// The program the new runner (and the resume command) is started from:
+    /// the `ah` launcher executable of the Agent Harbor build to move to
+    /// (`<runtime root>/bin/ah`), an executable file and not the runtime root.
+    /// Empty when the request names none: the old runner then uses its own
+    /// executable.
+    pub target_runner: Vec<u8>,
+}
+
+impl PrepareUpgradePayload {
+    pub fn new(target_agent: &str, target_runner: &str) -> Self {
+        Self {
+            target_agent: target_agent.as_bytes().to_vec(),
+            target_runner: target_runner.as_bytes().to_vec(),
+        }
+    }
+
+    pub fn target_agent_text(&self) -> String {
+        String::from_utf8_lossy(&self.target_agent).into_owned()
+    }
+
+    pub fn target_runner_text(&self) -> String {
+        String::from_utf8_lossy(&self.target_runner).into_owned()
+    }
+}
+
+/// [`RunnerReplacingPayload::reason`] of an agent upgrade.
+pub const RUNNER_REPLACING_UPGRADE: &str = "upgrade";
+
+/// Payload of [`TaskManagerMessage::RunnerReplacing`].
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct RunnerReplacingPayload {
+    /// The `runner_generation` of the runner that is being replaced.
+    pub generation: u64,
+    /// Why: [`RUNNER_REPLACING_UPGRADE`].
+    pub reason: Vec<u8>,
+    /// The agent version that stops; `?` when it is not known.
+    pub from: Vec<u8>,
+    /// The agent version that resumes; `?` when it is not known.
+    pub to: Vec<u8>,
+}
+
+impl RunnerReplacingPayload {
+    /// The fence of an agent upgrade from `from` to `to`.
+    pub fn upgrade(generation: u64, from: &str, to: &str) -> Self {
+        Self {
+            generation,
+            reason: RUNNER_REPLACING_UPGRADE.as_bytes().to_vec(),
+            from: from.as_bytes().to_vec(),
+            to: to.as_bytes().to_vec(),
+        }
+    }
+
+    pub fn reason_text(&self) -> String {
+        String::from_utf8_lossy(&self.reason).into_owned()
+    }
+
+    pub fn from_text(&self) -> String {
+        String::from_utf8_lossy(&self.from).into_owned()
+    }
+
+    pub fn to_text(&self) -> String {
+        String::from_utf8_lossy(&self.to).into_owned()
+    }
+}
+
+/// How a runner answered [`TaskManagerMessage::PrepareUpgrade`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpgradePrepareOutcome {
+    /// The runner fenced its viewers: the transition goes on.
+    Fenced,
+    /// The runner did not fence (input arrived before the fence, or the
+    /// request could not be carried out); the detail says why.
+    Aborted,
+}
+
+/// Payload of [`TaskManagerMessage::UpgradePrepared`].
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct UpgradePreparedPayload {
+    /// [`UPGRADE_PREPARED_FENCED`] or [`UPGRADE_PREPARED_ABORTED`].
+    pub outcome: u8,
+    /// For an abort, why (`input` is the spec's reason for input before the
+    /// fence); empty for a fence.
+    pub detail: Vec<u8>,
+}
+
+/// [`UpgradePreparedPayload::outcome`]: the runner fenced.
+pub const UPGRADE_PREPARED_FENCED: u8 = 1;
+/// [`UpgradePreparedPayload::outcome`]: the runner aborted.
+pub const UPGRADE_PREPARED_ABORTED: u8 = 0;
+
+impl UpgradePreparedPayload {
+    pub fn fenced() -> Self {
+        Self {
+            outcome: UPGRADE_PREPARED_FENCED,
+            detail: Vec::new(),
+        }
+    }
+
+    pub fn aborted(reason: &str) -> Self {
+        Self {
+            outcome: UPGRADE_PREPARED_ABORTED,
+            detail: reason.as_bytes().to_vec(),
+        }
+    }
+
+    /// The outcome; one this build does not know reads as an abort, never as
+    /// a fence.
+    pub fn outcome(&self) -> UpgradePrepareOutcome {
+        if self.outcome == UPGRADE_PREPARED_FENCED {
+            UpgradePrepareOutcome::Fenced
+        } else {
+            UpgradePrepareOutcome::Aborted
+        }
+    }
+
+    pub fn detail_text(&self) -> String {
+        String::from_utf8_lossy(&self.detail).into_owned()
+    }
 }
 
 /// [`TaskManagerMessage::RecorderControlVerdict`]: the registration was
@@ -378,13 +544,17 @@ impl SessionEventSeqPayload {
     /// Decode the events the frame carries, in order. A frame from a build that
     /// encoded the awaiting-input kind as a third field of the park (commit
     /// d1cc792b and the builds of its window) decodes into the park and its
-    /// kind, so a mixed fleet keeps the park it would otherwise drop
+    /// kind, so a mixed fleet keeps the park it would otherwise drop. Likewise
+    /// a commit attribution of build 9825f3f6, which carried the patch id
+    /// inside the commit event, decodes into the commit and its patch id
     /// (`specs/Live-Upgrades.md` LU-AREQ7; `specs/Session-Events.md` § Wire
     /// compatibility).
     pub fn decode_events(&self) -> Result<Vec<SessionEvent>, ssz::DecodeError> {
         match <SessionEvent as Decode>::from_ssz_bytes(&self.event_bytes) {
             Ok(event) => Ok(vec![event]),
-            Err(error) => legacy_awaiting_input(&self.event_bytes).ok_or(error),
+            Err(error) => legacy_awaiting_input(&self.event_bytes)
+                .or_else(|| legacy_commit_with_patch_id(&self.event_bytes))
+                .ok_or(error),
         }
     }
 }
@@ -516,6 +686,64 @@ pub fn socket_dir() -> std::path::PathBuf {
     ensure_socket_dir(&base_dir);
 
     base_dir
+}
+
+/// The directory runners write their manifests to by default
+/// (`specs/Daemon-Hot-Upgrades.md` § Session Runner Manifest:
+/// `${XDG_RUNTIME_DIR}/ah/runners`, `AH_SOCKET_DIR` overriding the base),
+/// without creating it.
+pub fn runner_manifests_dir() -> std::path::PathBuf {
+    configured_socket_dir().join("runners")
+}
+
+/// The file name of `session_id`'s runner manifest in
+/// [`runner_manifests_dir`]: the id with every byte outside
+/// `[A-Za-z0-9_-]` written `%XX`: an id with a `/` stays one file, no id
+/// names a hidden file or a parent, and with every `.` encoded no manifest
+/// name (`<id>.json`) is another session's agent file (`<id>.agent.json`).
+pub fn runner_manifest_file_name(session_id: &str) -> String {
+    let mut name = String::with_capacity(session_id.len() + 5);
+    for byte in session_id.bytes() {
+        let plain = byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+        if plain {
+            name.push(char::from(byte));
+        } else {
+            name.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    name.push_str(".json");
+    name
+}
+
+/// The file name of the manifest of `session_id`'s runner of `generation`
+/// (`{id}.{generation}.json`, the id encoded as in
+/// [`runner_manifest_file_name`]). A numeric part cannot be `agent`, so no
+/// generation's manifest is the session's agent file.
+pub fn runner_generation_manifest_file_name(session_id: &str, generation: u64) -> String {
+    let first = runner_manifest_file_name(session_id);
+    let stem = first.strip_suffix(".json").unwrap_or(&first);
+    format!("{stem}.{generation}.json")
+}
+
+/// `session_id`'s agent file: `{session_id}.agent.json` in
+/// [`runner_manifests_dir`], wherever its manifest is, so a daemon finds it
+/// by the session id alone (`specs/Live-Upgrades.md` § Detecting a pending
+/// upgrade).
+pub fn runner_agent_file(session_id: &str) -> std::path::PathBuf {
+    runner_agent_file_for_manifest(
+        &runner_manifests_dir().join(runner_manifest_file_name(session_id)),
+    )
+}
+
+/// The agent file beside the runner manifest at `manifest`
+/// (`{session_id}.agent.json`, `specs/Live-Upgrades.md` § Detecting a pending
+/// upgrade).
+pub fn runner_agent_file_for_manifest(manifest: &std::path::Path) -> std::path::PathBuf {
+    let stem = manifest
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    manifest.with_file_name(format!("{stem}.agent.json"))
 }
 
 /// Resolve the configured socket directory without creating or modifying it.
@@ -1402,6 +1630,23 @@ pub fn task_manager_socket_path() -> std::path::PathBuf {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// A session id is one file name in the runners directory whatever it
+    /// holds, and the agent file sits beside its manifest.
+    #[test]
+    fn runner_manifest_names_are_one_file_per_session() {
+        assert_eq!(runner_manifest_file_name("01JZABC"), "01JZABC.json");
+        assert_eq!(
+            runner_manifest_file_name("demo-repo/feature"),
+            "demo-repo%2Ffeature.json"
+        );
+        assert_eq!(runner_manifest_file_name("../x"), "%2E%2E%2Fx.json");
+        assert_eq!(runner_manifest_file_name("x.agent"), "x%2Eagent.json");
+        assert_eq!(
+            runner_agent_file_for_manifest(std::path::Path::new("/run/ah/runners/s1.json")),
+            std::path::Path::new("/run/ah/runners/s1.agent.json")
+        );
+    }
     #[cfg(unix)]
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     #[cfg(unix)]
@@ -1638,6 +1883,86 @@ mod tests {
             "the capability leaked into Debug output: {printed}"
         );
         assert!(printed.contains("ses-1"), "{printed}");
+    }
+
+    /// The upgrade frames of Live-Upgrades "Stop and resume" (steps 1 and 2) are
+    /// APPENDED to the SSZ union after `ScreenBacklogRequest`, in the order the
+    /// spec introduces them, so every earlier selector keeps its byte; each
+    /// round-trips with its fields, and a payload that is not UTF-8 reads back
+    /// lossily rather than failing the decode.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn upgrade_frames_are_appended_and_round_trip() {
+        use ssz::Encode;
+        let mut log = WireFailureLog::new("upgrade-frames");
+        let screen = TaskManagerMessage::ScreenBacklogRequest(SCREEN_BACKLOG_REQUEST_CURRENT);
+        let prepare = TaskManagerMessage::PrepareUpgrade(PrepareUpgradePayload::new(
+            "/nix/store/new-claude/bin/claude",
+            "/nix/store/new-ah",
+        ));
+        let replacing = TaskManagerMessage::RunnerReplacing(RunnerReplacingPayload::upgrade(
+            7, "2.1.312", "2.1.320",
+        ));
+        let prepared = TaskManagerMessage::UpgradePrepared(UpgradePreparedPayload::fenced());
+        let aborted = TaskManagerMessage::UpgradePrepared(UpgradePreparedPayload::aborted("input"));
+        log.record(format!(
+            "screen={} prepare={} replacing={} prepared={}",
+            screen.as_ssz_bytes()[0],
+            prepare.as_ssz_bytes()[0],
+            replacing.as_ssz_bytes()[0],
+            prepared.as_ssz_bytes()[0]
+        ));
+        let base = screen.as_ssz_bytes()[0];
+        assert_eq!(base, 25, "existing selectors must not move");
+        assert_eq!(prepare.as_ssz_bytes()[0], base + 1);
+        assert_eq!(replacing.as_ssz_bytes()[0], base + 2);
+        assert_eq!(prepared.as_ssz_bytes()[0], base + 3);
+
+        for frame in [
+            prepare.clone(),
+            replacing.clone(),
+            prepared,
+            aborted.clone(),
+        ] {
+            let (mut writer, mut reader) = tokio::io::duplex(1024);
+            frame.write_to(&mut writer).await.expect("write upgrade frame");
+            let decoded =
+                TaskManagerMessage::read_from(&mut reader).await.expect("read upgrade frame");
+            log.record(format!("frame={frame:?} decoded={decoded:?}"));
+            assert_eq!(decoded, frame);
+        }
+
+        let TaskManagerMessage::PrepareUpgrade(request) = prepare else {
+            unreachable!()
+        };
+        assert_eq!(
+            request.target_agent_text(),
+            "/nix/store/new-claude/bin/claude"
+        );
+        assert_eq!(request.target_runner_text(), "/nix/store/new-ah");
+        let TaskManagerMessage::RunnerReplacing(fence) = replacing else {
+            unreachable!()
+        };
+        assert_eq!(fence.generation, 7);
+        assert_eq!(fence.reason_text(), RUNNER_REPLACING_UPGRADE);
+        assert_eq!(
+            (fence.from_text(), fence.to_text()),
+            ("2.1.312".into(), "2.1.320".into())
+        );
+        let TaskManagerMessage::UpgradePrepared(reply) = aborted else {
+            unreachable!()
+        };
+        assert_eq!(reply.outcome(), UpgradePrepareOutcome::Aborted);
+        assert_eq!(reply.detail_text(), "input");
+        assert_eq!(
+            UpgradePreparedPayload {
+                outcome: 200,
+                detail: vec![0xff]
+            }
+            .outcome(),
+            UpgradePrepareOutcome::Aborted,
+            "an outcome this build does not know is never read as a fence"
+        );
     }
 
     /// The publication barrier must be announced *in band* and strictly after
@@ -3374,4 +3699,71 @@ fn legacy_awaiting_input(bytes: &[u8]) -> Option<Vec<SessionEvent>> {
             },
         ),
     ])
+}
+
+/// The commit attribution as build 9825f3f6 (the first pin-12 candidate)
+/// encoded it: the patch id inserted between the commit id and the parents.
+/// Every other build carries the patch id in its own union variant, after the
+/// commit event, so that the commit event keeps one layout across pins.
+#[derive(SszDecode)]
+struct LegacyCommitAttributedWithPatchIdEvent {
+    session_id: Vec<u8>,
+    repo_fingerprint: Vec<u8>,
+    project_fingerprint: Vec<u8>,
+    commit_sha: Vec<u8>,
+    patch_id_sha256: Vec<u8>,
+    parent_shas: Vec<Vec<u8>>,
+    authored_at: Vec<u8>,
+    lines_added: u64,
+    lines_removed: u64,
+    /// The `i64` as its two's-complement `u64` (`ssz_i64`).
+    doc_lines_delta: u64,
+    timestamp: u64,
+}
+
+/// The events of a 9825f3f6 commit attribution frame: the commit, then its
+/// patch id when it had one. `None` when the bytes are not that frame, so the
+/// caller reports the original error.
+fn legacy_commit_with_patch_id(bytes: &[u8]) -> Option<Vec<SessionEvent>> {
+    use ah_rest_api_contract::{SessionGitCommitAttributedEvent, SessionGitCommitPatchIdEvent};
+    let commit_selector =
+        SessionEvent::SessionGitCommitAttributed(SessionGitCommitAttributedEvent {
+            session_id: Vec::new(),
+            repo_fingerprint: Vec::new(),
+            project_fingerprint: Vec::new(),
+            commit_sha: Vec::new(),
+            parent_shas: Vec::new(),
+            authored_at: Vec::new(),
+            lines_added: 0,
+            lines_removed: 0,
+            doc_lines_delta: 0,
+            timestamp: 0,
+        })
+        .as_ssz_bytes()[0];
+    if bytes.first().copied() != Some(commit_selector) {
+        return None;
+    }
+    let legacy = LegacyCommitAttributedWithPatchIdEvent::from_ssz_bytes(&bytes[1..]).ok()?;
+    let patch_id = (!legacy.patch_id_sha256.is_empty()).then(|| {
+        SessionEvent::SessionGitCommitPatchId(SessionGitCommitPatchIdEvent {
+            session_id: legacy.session_id.clone(),
+            repo_fingerprint: legacy.repo_fingerprint.clone(),
+            commit_sha: legacy.commit_sha.clone(),
+            patch_id_sha256: legacy.patch_id_sha256,
+            timestamp: legacy.timestamp,
+        })
+    });
+    let commit = SessionEvent::SessionGitCommitAttributed(SessionGitCommitAttributedEvent {
+        session_id: legacy.session_id,
+        repo_fingerprint: legacy.repo_fingerprint,
+        project_fingerprint: legacy.project_fingerprint,
+        commit_sha: legacy.commit_sha,
+        parent_shas: legacy.parent_shas,
+        authored_at: legacy.authored_at,
+        lines_added: legacy.lines_added,
+        lines_removed: legacy.lines_removed,
+        doc_lines_delta: legacy.doc_lines_delta as i64,
+        timestamp: legacy.timestamp,
+    });
+    Some(std::iter::once(commit).chain(patch_id).collect())
 }

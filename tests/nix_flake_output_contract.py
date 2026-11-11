@@ -24,9 +24,9 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 
 # Reviewed current-release identity, independent of the mutable lock under test.
-PLATFORM_REV = "cf6e07d2e3567170a1d15c010f516204500a4154"
-PLATFORM_NAR = "sha256-grbyjGbu6R46FrefbcUa6MSnG7la/M3OUB5US/hJmK8="
-PLATFORM_LAST_MODIFIED = 1793776022
+PLATFORM_REV = "14112e585887fcb08c76d128ace1bcee12a15de2"
+PLATFORM_NAR = "sha256-oGbMI1vOJBLNeGAaMdGwxfJJsc/7OoQEj5Qedd0tQrQ="
+PLATFORM_LAST_MODIFIED = 1794149598
 
 WORKFLOW = ROOT / ".github/workflows/cloud-adapter-mocks.yml"
 MOCK_RUNNER = ROOT / "tests/mock-cloud/run.sh"
@@ -46,7 +46,7 @@ LINT_LOG_GLOB = f"{LINT_LOG_DIR}/nix-flake-output-contract.*.log"
 # not merely a few ordered snippets. A future behavioral shim edit must update
 # this digest in a reviewed contract change. Full-line comments are excluded so
 # comment-only copies of required commands cannot authorize an executable path.
-EXPECTED_PLATFORM_SHIM_ACTIVE_SHA256 = "6a017bf180b840a42f0d558cf153e100e884b80393121aa16f422a029b0b74c7"
+EXPECTED_PLATFORM_SHIM_ACTIVE_SHA256 = "865383891d30d311c7a2c72cf311456c1048556c14adcc55c74d58a525534581"
 
 # This wrapper is the required lint CI entrypoint. Its first oracle checks the
 # remaining executable commands here, so a commented, reordered, or masked
@@ -833,6 +833,10 @@ def validate_exact_platform_source_shim(shim: str) -> None:
         "'.nodes.platform.locked |= {type: \"git\", url: $url, rev, narHash, lastModified, shallow: true}'",
         'ah_platform_source_ref || return 66',
         'if [[ "${AH_BUILD_CHANNEL:-}" == release ]]; then',
+        # Nix refuses a --reference-lock-file path with a symlink in it, and on
+        # macOS /tmp is one (release dry run 41948982353).
+        'release_lock_dir="$(cd "${TMPDIR:-/tmp}" && pwd -P)" || {',
+        'release_lock="$(mktemp "${release_lock_dir}/ah-platform-release-lock.XXXXXX")" || {',
         'if ! ah_platform_release_lock >"$release_lock"; then',
         'command nix "$@" --reference-lock-file "$release_lock" --no-update-lock-file || status=$?',
         'command nix "$@" --override-input platform "$AH_PLATFORM_OVERRIDE_REF"',
@@ -2535,6 +2539,11 @@ def assert_exact_platform_shim_mutations_rejected() -> int:
             "release-lock-keeps-github-entry",
             "'.nodes.platform.locked |= {type: \"git\", url: $url, rev, narHash, lastModified, shallow: true}'",
             "'.'",
+        ),
+        (
+            "release-lock-path-through-symlink",
+            'release_lock="$(mktemp "${release_lock_dir}/ah-platform-release-lock.XXXXXX")" || {',
+            'release_lock="$(mktemp "${TMPDIR:-/tmp}/ah-platform-release-lock.XXXXXX")" || {',
         ),
         (
             "release-ignores-lock-write-failure",

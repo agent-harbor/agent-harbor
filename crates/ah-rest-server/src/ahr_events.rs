@@ -28,9 +28,14 @@ use ah_rest_api_contract::SessionEvent;
 use ah_third_party_sinks::ahr_event_stream::event_stream_payload;
 use anyhow::{Context, Result};
 use fs2::FileExt;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tracing::{debug, trace, warn};
 
@@ -1179,23 +1184,7 @@ pub fn visit_session_events(
         let Some(block_events) = block_events else {
             break;
         };
-        for ahr_event in block_events {
-            if let ah_recorder::ahr_events::AhrEvent::AgentEvent { payload, .. } = ahr_event {
-                match serde_json::from_slice::<SessionEvent>(&payload) {
-                    Ok(event) => {
-                        count += 1;
-                        visit(event);
-                    }
-                    Err(e) => {
-                        warn!(
-                            error = %e,
-                            path = %events_ahr_path.display(),
-                            "Failed to deserialize SessionEvent from AHR payload, skipping"
-                        );
-                    }
-                }
-            }
-        }
+        count += visit_block_session_events(events_ahr_path, block_events, &mut visit);
     }
 
     debug!(
@@ -1205,6 +1194,404 @@ pub fn visit_session_events(
     );
 
     Ok(count)
+}
+
+/// Decode the [`SessionEvent`] records among one block's events, in order,
+/// passing each to `visit`. A record that fails to deserialize is skipped
+/// with a warning. Returns how many were visited.
+fn visit_block_session_events(
+    events_ahr_path: &Path,
+    block_events: Vec<ah_recorder::ahr_events::AhrEvent>,
+    visit: &mut impl FnMut(SessionEvent),
+) -> usize {
+    let mut count = 0;
+    for ahr_event in block_events {
+        if let ah_recorder::ahr_events::AhrEvent::AgentEvent { payload, .. } = ahr_event {
+            match serde_json::from_slice::<SessionEvent>(&payload) {
+                Ok(event) => {
+                    count += 1;
+                    visit(event);
+                }
+                Err(e) => {
+                    warn!(
+                        error = %e,
+                        path = %events_ahr_path.display(),
+                        "Failed to deserialize SessionEvent from AHR payload, skipping"
+                    );
+                }
+            }
+        }
+    }
+    count
+}
+
+/// A reader that follows a growing `events.ahr`, decoding only what was
+/// appended since its last read: the hub's recording-backed SSE tail
+/// (agent-harbor#667, where every open stream re-decoded the whole recording
+/// twice a second).
+///
+/// Writers append whole Brotli blocks, each decodable on its own, so a read
+/// resumes at the end of the last complete block it decoded. The reader keeps
+/// the file open and remembers that offset: a recording that has not grown is
+/// not decoded at all, and one that was replaced or shrank (a re-import,
+/// [`AhrEventWriterRegistry::truncate_session`]) is read again from its
+/// start. A block still being written is left for the next read.
+pub struct SessionEventsTail {
+    path: PathBuf,
+    /// The file [`Self::offset`] belongs to, while it is held open. Held,
+    /// like a cached writer's, so that its identity cannot be reused by a
+    /// replacement while it is compared ([`FileIdentity`]); a reader that
+    /// [`Self::release_file`]s it between reads relies on [`Self::head`]
+    /// instead.
+    file: Option<File>,
+    /// The identity of the file [`Self::offset`] belongs to.
+    identity: Option<FileIdentity>,
+    /// The file's first [`TAIL_HEAD_LEN`] bytes when it was last decoded,
+    /// to notice it was rewritten in place.
+    head: Vec<u8>,
+    /// The end of the last complete block decoded.
+    offset: u64,
+    /// The offset of a block that could not be decoded and the file's length
+    /// then: until the file changes, reading it again would decode the same
+    /// prefix only to stop there again.
+    stalled: Option<(u64, u64)>,
+    /// The session events in the file before [`Self::offset`].
+    event_count: usize,
+    #[cfg(test)]
+    pub(crate) test_hooks: TailTestHooks,
+}
+
+/// What a test observes of a [`SessionEventsTail`]'s reads.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TailTestHooks {
+    /// Reads that opened the file to decode blocks.
+    pub(crate) decodes: Arc<AtomicUsize>,
+    /// Blocks decoded, over all reads.
+    pub(crate) blocks: Arc<AtomicUsize>,
+    /// Called at the start of each read that decodes.
+    pub(crate) before_decode: Option<Box<dyn Fn() + Send>>,
+}
+
+/// How many leading bytes of a recording [`SessionEventsTail`] compares to
+/// notice that it was rewritten in place: its first block header's magic,
+/// version, header length and first timestamp.
+const TAIL_HEAD_LEN: usize = 16;
+
+/// The session events one [`SessionEventsTail::read_new`] found.
+#[derive(Debug, Default)]
+pub struct TailRead {
+    /// The index of `events[0]` among all the session events of the file.
+    pub first_index: usize,
+    pub events: Vec<SessionEvent>,
+}
+
+/// What [`SessionEventsTail::read_new_blocks`] hands its visitor.
+pub enum TailBlock {
+    /// What was read before is forgotten: the blocks that follow start at
+    /// the beginning of the file.
+    Restart,
+    /// The records of one complete block, in file order.
+    Block(Vec<ah_recorder::ahr_events::AhrEvent>),
+}
+
+impl SessionEventsTail {
+    /// A reader of `events_ahr_path` that has read nothing yet.
+    pub fn new(events_ahr_path: PathBuf) -> Self {
+        Self {
+            path: events_ahr_path,
+            file: None,
+            identity: None,
+            head: Vec::new(),
+            offset: 0,
+            stalled: None,
+            event_count: 0,
+            #[cfg(test)]
+            test_hooks: TailTestHooks::default(),
+        }
+    }
+
+    /// The session events appended since the last read (on the first read,
+    /// all of them). A file that does not exist yet has none.
+    ///
+    /// Blocking: decoding is proportional to the bytes appended.
+    pub fn read_new(&mut self) -> Result<TailRead> {
+        let path = self.path.clone();
+        let mut restarted = false;
+        let mut events = Vec::new();
+        let mut count = 0;
+        self.read_new_blocks(|block| match block {
+            TailBlock::Restart => {
+                restarted = true;
+                events.clear();
+                count = 0;
+            }
+            TailBlock::Block(block_events) => {
+                count += visit_block_session_events(&path, block_events, &mut |event| {
+                    events.push(event)
+                });
+            }
+        })?;
+        if restarted {
+            self.event_count = 0;
+        }
+        let first_index = self.event_count;
+        self.event_count += count;
+        Ok(TailRead {
+            first_index,
+            events,
+        })
+    }
+
+    /// Visit the complete blocks appended since the last read (on the first
+    /// read, all of them), each as its records. [`TailBlock::Restart`] comes
+    /// before any block whenever what was read before is forgotten: the file
+    /// was replaced, shrank, was rewritten in place, or is gone. A file that
+    /// does not exist yet has no blocks.
+    ///
+    /// Blocking: decoding is proportional to the bytes appended.
+    pub fn read_new_blocks(&mut self, mut visit: impl FnMut(TailBlock)) -> Result<()> {
+        let mut reopened = false;
+        let current = match FileIdentity::of(&self.path) {
+            Ok(identity) => identity,
+            Err(error) => {
+                // Gone, or not identifiable (on Windows a removed file can
+                // linger while delete-pending): let go of the handle, which
+                // must never hold up a re-import.
+                self.restart(None, None, &mut visit);
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    return Ok(());
+                }
+                return Err(anyhow::Error::new(error).context(format!(
+                    "Failed to identify events AHR file at {}",
+                    self.path.display()
+                )));
+            }
+        };
+        if self.file.is_none() || self.identity.as_ref() != Some(&current) {
+            let file = match File::open(&self.path) {
+                Ok(file) => file,
+                Err(error) => {
+                    self.restart(None, None, &mut visit);
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        return Ok(());
+                    }
+                    return Err(anyhow::Error::new(error).context(format!(
+                        "Failed to open events AHR file at {}",
+                        self.path.display()
+                    )));
+                }
+            };
+            // The file was opened between two identifications naming the
+            // same file, so it is that file; a replacement in between is
+            // read at the next read.
+            if FileIdentity::of(&self.path).ok().as_ref() != Some(&current) {
+                self.restart(None, None, &mut visit);
+                return Ok(());
+            }
+            if self.identity.as_ref() == Some(&current) {
+                // The same file again, after [`Self::release_file`]; its
+                // first bytes are compared below.
+                self.file = Some(file);
+                reopened = true;
+            } else {
+                self.restart(Some(file), Some(current), &mut visit);
+            }
+        }
+        let Some(file) = &self.file else {
+            return Ok(());
+        };
+        let len = file
+            .metadata()
+            .with_context(|| format!("Failed to stat events AHR file at {}", self.path.display()))?
+            .len();
+        if len < self.offset {
+            // Truncated in place: read it again from its start.
+            self.rewind(&mut visit);
+        }
+        if len == self.offset || self.stalled == Some((self.offset, len)) {
+            // Nothing appended. A file opened again after
+            // [`Self::release_file`] may be a replacement that was given the
+            // freed identity, and a stalled one may have been rewritten in
+            // place: their first bytes tell.
+            let Some(file) = &self.file else {
+                return Ok(());
+            };
+            if self.offset == 0
+                || !(reopened || self.stalled.is_some())
+                || read_head(&self.path, file, len)? == self.head
+            {
+                return Ok(());
+            }
+            self.rewind(&mut visit);
+        }
+
+        #[cfg(test)]
+        {
+            self.test_hooks.decodes.fetch_add(1, Ordering::SeqCst);
+            if let Some(before_decode) = &self.test_hooks.before_decode {
+                before_decode();
+            }
+        }
+
+        let Some(file) = self.file.take() else {
+            return Ok(());
+        };
+        let read = self.decode_from_offset(&file, len, &mut visit);
+        self.file = Some(file);
+        read
+    }
+
+    /// [`Self::read_new_blocks`]'s decoding, of `file` (`len` bytes long) from
+    /// [`Self::offset`].
+    fn decode_from_offset(
+        &mut self,
+        file: &File,
+        len: u64,
+        visit: &mut impl FnMut(TailBlock),
+    ) -> Result<()> {
+        let mut handle: &File = file;
+        let head = read_head(&self.path, file, len)?;
+        if self.offset > 0 && head != self.head {
+            // Rewritten in place (a recorder that created its file again):
+            // the offset is not a block boundary of the new contents.
+            self.rewind(visit);
+        }
+        self.head = head;
+
+        let mut retried = false;
+        loop {
+            let start = self.offset;
+            handle.seek(SeekFrom::Start(start)).with_context(|| {
+                format!(
+                    "Failed to seek in events AHR file at {}",
+                    self.path.display()
+                )
+            })?;
+            let consumed = Rc::new(Cell::new(0));
+            let mut reader = AhrReader::from_reader(CountingReader {
+                inner: BufReader::new(handle),
+                consumed: Rc::clone(&consumed),
+            });
+            let mut blocks = 0;
+            let failure = loop {
+                match reader.read_next_block() {
+                    Ok(Some(block_events)) => {
+                        #[cfg(test)]
+                        self.test_hooks.blocks.fetch_add(1, Ordering::SeqCst);
+                        blocks += 1;
+                        visit(TailBlock::Block(block_events));
+                        self.offset = start + consumed.get();
+                    }
+                    Ok(None) => break None,
+                    // A block still being written: it runs to the end of the file.
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::UnexpectedEof
+                            && start + consumed.get() >= len =>
+                    {
+                        break None;
+                    }
+                    Err(error) => break Some(error),
+                }
+            };
+            let Some(error) = failure else {
+                self.stalled = None;
+                return Ok(());
+            };
+            if blocks == 0
+                && start > 0
+                && !retried
+                && self.stalled.is_none_or(|(at, _)| at != start)
+            {
+                // The offset may no longer be a block boundary (the file
+                // was rewritten to the same first bytes): read it again
+                // from its start, once.
+                debug!(
+                    path = %self.path.display(),
+                    error = %error,
+                    "Unreadable AHR block after the tail's offset; reading the file again"
+                );
+                retried = true;
+                self.rewind(visit);
+                continue;
+            }
+            // The block at the offset cannot be decoded: leave it until the
+            // file changes.
+            self.stalled = Some((self.offset, len));
+            if blocks == 0 && start == 0 {
+                return Err(anyhow::Error::new(error).context(format!(
+                    "Failed to read events from AHR file at {}",
+                    self.path.display()
+                )));
+            }
+            debug!(
+                path = %self.path.display(),
+                error = %error,
+                "Stopped at an unreadable AHR block; returning the events before it"
+            );
+            return Ok(());
+        }
+    }
+
+    /// Whether the last read stopped at a block that could not be decoded,
+    /// so that what was read is only a prefix of the recording.
+    pub fn is_stalled(&self) -> bool {
+        self.stalled.is_some()
+    }
+
+    /// Close the file between reads, for a reader of many recordings that
+    /// must not hold a descriptor for each. The next read opens it again and
+    /// resumes if it is the same file with the same first bytes.
+    pub fn release_file(&mut self) {
+        self.file = None;
+    }
+
+    /// Forget what was read: the next read starts at the beginning of `file`.
+    fn restart(
+        &mut self,
+        file: Option<File>,
+        identity: Option<FileIdentity>,
+        visit: &mut impl FnMut(TailBlock),
+    ) {
+        self.file = file;
+        self.identity = identity;
+        self.head.clear();
+        self.rewind(visit);
+    }
+
+    /// Read the same file again from its start.
+    fn rewind(&mut self, visit: &mut impl FnMut(TailBlock)) {
+        self.offset = 0;
+        self.stalled = None;
+        self.event_count = 0;
+        visit(TailBlock::Restart);
+    }
+}
+
+/// The first [`TAIL_HEAD_LEN`] bytes of `file` (`len` bytes long), at `path`.
+fn read_head(path: &Path, file: &File, len: u64) -> Result<Vec<u8>> {
+    let mut handle: &File = file;
+    let mut head = vec![0; len.min(TAIL_HEAD_LEN as u64) as usize];
+    handle
+        .seek(SeekFrom::Start(0))
+        .and_then(|_| handle.read_exact(&mut head))
+        .with_context(|| format!("Failed to read events AHR file at {}", path.display()))?;
+    Ok(head)
+}
+
+/// A reader counting the bytes read through it, for
+/// [`SessionEventsTail::read_new`] to know where each block ends.
+struct CountingReader<R> {
+    inner: R,
+    consumed: Rc<Cell<u64>>,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        self.consumed.set(self.consumed.get() + read as u64);
+        Ok(read)
+    }
 }
 
 /// Visit only session-info [`SessionEvent`] records in an AHR events file,
@@ -1231,6 +1618,8 @@ pub fn visit_session_info_events(
         );
         return Ok(0);
     }
+    #[cfg(test)]
+    session_info_decodes::observe(events_ahr_path);
 
     let mut reader = AhrReader::new(events_ahr_path).with_context(|| {
         format!(
@@ -1242,9 +1631,7 @@ pub fn visit_session_info_events(
     let mut session_info_count = 0;
     let agent_event_count = reader
         .visit_agent_event_records(|_ts_ns, _event_idx, event_kind_tag, payload| {
-            if event_kind_tag != EVENT_TAG_SESSION_INFO
-                && !(event_kind_tag == EVENT_TAG_AGENT_MESSAGE && is_error_event_payload(payload))
-            {
+            if !is_session_info_record(event_kind_tag, payload) {
                 return Ok(());
             }
             match serde_json::from_slice::<SessionEvent>(payload) {
@@ -1277,6 +1664,97 @@ pub fn visit_session_info_events(
     );
 
     Ok(agent_event_count)
+}
+
+/// [`visit_session_info_events`] over the records of one block, as
+/// [`SessionEventsTail::read_new_blocks`] hands them: the session-info and
+/// `error` events among them are visited. Returns the number of agent events
+/// in the block, of every kind.
+pub fn visit_block_session_info_events(
+    events_ahr_path: &Path,
+    block_events: Vec<ah_recorder::ahr_events::AhrEvent>,
+    mut visit: impl FnMut(SessionEvent),
+) -> usize {
+    #[cfg(test)]
+    session_info_decodes::observe(events_ahr_path);
+    let mut agent_event_count = 0;
+    for ahr_event in block_events {
+        let ah_recorder::ahr_events::AhrEvent::AgentEvent {
+            event_kind_tag,
+            payload,
+            ..
+        } = ahr_event
+        else {
+            continue;
+        };
+        agent_event_count += 1;
+        if !is_session_info_record(event_kind_tag, &payload) {
+            continue;
+        }
+        match serde_json::from_slice::<SessionEvent>(&payload) {
+            Ok(event) => visit(event),
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    path = %events_ahr_path.display(),
+                    "Failed to deserialize session-info SessionEvent from AHR payload, skipping"
+                );
+            }
+        }
+    }
+    agent_event_count
+}
+
+/// What tests observe of the session-info decoders, per recording: how many
+/// times one was decoded (a whole file by [`visit_session_info_events`], or a
+/// block by [`visit_block_session_info_events`]), and a hook run as each
+/// decode starts, on the thread that decodes.
+#[cfg(test)]
+pub(crate) mod session_info_decodes {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, LazyLock, Mutex};
+
+    type Hook = Arc<dyn Fn() + Send + Sync>;
+
+    static DECODES: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
+    static HOOKS: LazyLock<Mutex<HashMap<PathBuf, Hook>>> = LazyLock::new(Default::default);
+
+    /// How many times the recording at `path` was decoded.
+    pub(crate) fn count(path: &Path) -> usize {
+        DECODES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(path)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Run `hook` as each decode of the recording at `path` starts.
+    pub(crate) fn on_decode(path: &Path, hook: impl Fn() + Send + Sync + 'static) {
+        HOOKS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(path.to_path_buf(), Arc::new(hook));
+    }
+
+    pub(super) fn observe(path: &Path) {
+        *DECODES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(path.to_path_buf())
+            .or_default() += 1;
+        let hook = HOOKS.lock().unwrap_or_else(|p| p.into_inner()).get(path).cloned();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+/// Whether an agent-event record is one [`visit_session_info_events`] decodes.
+fn is_session_info_record(event_kind_tag: u8, payload: &[u8]) -> bool {
+    event_kind_tag == EVENT_TAG_SESSION_INFO
+        || (event_kind_tag == EVENT_TAG_AGENT_MESSAGE && is_error_event_payload(payload))
 }
 
 /// Whether an AHR payload is, by its first bytes, a JSON `SessionEvent::Error`.

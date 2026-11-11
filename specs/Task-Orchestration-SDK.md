@@ -206,7 +206,10 @@ Body:
 
 The server constructs the full `CreateSessionRequest` by merging this
 body with the parent task's `agents`, `sandbox`, `fleet`, `runtime`,
-`output`, `llmProvider`, and `delivery` fields. Returns the
+`output`, `llmProvider`, and `delivery` fields. A body that names no `agent`
+runs the agent of the task's **first** session — the oldest by creation time,
+which is the session the task was created with — never that of whichever
+sub-session the server happens to list first. Returns the
 `SessionInfo` shape from [REST-Service/API.md §Get Task Sessions (DAG)](REST-Service/API.md#get-task-sessions-dag).
 
 #### Working copies of sub-sessions
@@ -728,6 +731,16 @@ signature, `sdk` scope, tenant, and a non-terminal task. That is stated
 explicitly because `ask` is the one capability that spends real money on
 the caller's behalf.
 
+**Attributed to the calling session when it is identifiable.** When the
+token carries a [session claim](#authentication-and-scope) naming a session
+of its task in its tenant, a `deep-research` ask (the default modality)
+records one `SessionDeepResearchCompleted` event per provider whose brief
+completed in that session's event stream, as `ah ask --deep-research` does
+inside a recorded session ([Public Telemetry Badges](Public-Telemetry-Badges.md),
+"Deep research briefs"). A token without the claim, a claim the re-check
+refuses, and an `instant` or `deep-think` ask record nothing. Attribution is
+best effort and never changes the response.
+
 **Not role-gated**, also unlike `spawnSession` / `channels.notify` /
 `writeLoopState`. Those are gated because a prompt-injected implementer
 could fan out work or spoof the user's channel; `ask` can do neither,
@@ -920,6 +933,24 @@ Language wrappers pick up `AH_SDK_SOCK` (or the supervisor endpoint)
 automatically. A raw bearer in `AH_SDK_TOKEN` is permitted **only** for a
 fully-trusted, non-third-party local context and is never used for a
 third-party-reachable agent.
+
+**The session claim.** A token the server mints for the launch of one
+specific session also carries that session's id as the optional signed claim
+`sessionId` (a JWT string claim beside `taskId`, covered by the token's HS256
+signature like every other claim). Exactly three launches add it: the
+`AgentHarbor` and `ManagerHarness` task executor launches, whose token names
+the startup anchor session the executor runs as (the session its sub-sessions
+name as their parent), and the dispatch of a placed manager-harness session,
+whose token names that session. Every other token
+carries none: the one `POST /tasks/{id}/sdk-token` returns (an `ah exec`
+workflow loop runs in no session), and an operation execution's token. The
+claim grants nothing and widens no scope; a token without it, including every
+token minted before it existed, verifies exactly as before. Its one reader is
+[`POST /api/v1/ask`](#asking-a-model), which attributes a completed
+deep-research ask to the claimed session. Before doing so the server re-checks
+that the claimed session is a session of the token's `taskId` in the token's
+tenant (the signed claim is not trusted alone); when it is not, nothing is
+attributed and the ask proceeds unchanged.
 
 A Manager Agent cannot mint additional tokens. M19 mints only the
 manager's task-scoped token. (Graph-Workflows GW4 adds one more the SERVER

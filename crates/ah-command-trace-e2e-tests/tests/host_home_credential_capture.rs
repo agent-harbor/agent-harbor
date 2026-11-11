@@ -242,13 +242,9 @@ impl World {
             );
         }
 
-        let fake_agent_cli =
-            ah_test_paths::find_executable("fake_agent_cli").unwrap_or_else(|| {
-                panic!(
-                    "`fake_agent_cli` not found. Build it with: cargo build -p ah-agents \
-                 (`just test-rust-package ah-command-trace-e2e-tests` pre-builds it)"
-                )
-            });
+        // Another package's binary: built for this run by the nextest setup
+        // script, so it is never an older build left in the target directory.
+        let fake_agent_cli = ah_test_paths::require_workspace_binary("fake_agent_cli");
         let env_log = temp.path().join("env.log");
         let cwd_log = temp.path().join("cwd.log");
         let argv_log = temp.path().join("argv.log");
@@ -509,6 +505,7 @@ async fn run_without_terminal(
 ) -> Outcome {
     let log_path = unique_log(label);
     let mut cmd = Command::new(ah_path());
+    clear_enclosing_session_env(&mut cmd);
     cmd.args(args).current_dir(&world.workspace);
     for key in env.1 {
         cmd.env_remove(key);
@@ -587,6 +584,10 @@ fn run_on_terminal_driven(
         }
         None => CommandBuilder::new(ah_path()),
     };
+    // The builder copied this process's environment; an enclosing `ah`
+    // session's launch variables must not reach the `ah` under test (the
+    // redirecting shell passes its environment on unchanged).
+    clear_enclosing_session_env_with(|key| cmd.env_remove(key));
     cmd.args(args);
     cmd.cwd(&world.workspace);
     for key in env.1 {

@@ -186,6 +186,7 @@ pub(crate) fn hosted_task_session(
         extras_request: crate::models::StoredExtrasRequest::from_task_request(
             request.extras.as_ref(),
         ),
+        manager_request: request.manager.clone(),
         provisioned_workspace_cleanup: None,
         session: Session {
             id: session_id.clone(),
@@ -238,6 +239,7 @@ pub(crate) fn hosted_task_session(
             head_snapshot: None,
             activity: Default::default(),
             description: None,
+            handle: None,
             withheld: Vec::new(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{session_id}"),
@@ -499,6 +501,42 @@ async fn abandon_hosted_task(
     }
 }
 
+/// The SDK environment (`AH_SDK_TOKEN`, `AH_SDK_BASE_URL`) of a task
+/// executor's launch. The executor runs as its startup anchor session
+/// (`anchor_session_id`, the session its events fan out to), so the token is
+/// minted for that session's launch and carries the session claim
+/// (`specs/Task-Orchestration-SDK.md` § "Authentication and scope", "The
+/// session claim"); a deep-research ask the executor's manager makes is then
+/// attributed to it. With no anchor session the token carries no claim.
+fn executor_launch_sdk_environment(
+    state: &AppState,
+    task_id: &str,
+    tenant_ctx: &TenantContext,
+    anchor_session_id: Option<&str>,
+) -> ServerResult<Vec<(String, String)>> {
+    let sdk_base_url = crate::sdk_auth::sdk_base_url_for_state(state).ok_or_else(|| {
+        ServerError::Internal(
+            "Cannot mint manager SDK token without a resolvable REST server port".to_string(),
+        )
+    })?;
+    let org_id = Some(tenant_ctx.org_id().as_ref());
+    match anchor_session_id {
+        Some(session_id) => crate::sdk_auth::manager_sdk_environment_for_session_launch(
+            &state.sdk_tokens,
+            task_id,
+            org_id,
+            session_id,
+            &sdk_base_url,
+        ),
+        None => crate::sdk_auth::manager_sdk_environment_for_tenant(
+            &state.sdk_tokens,
+            task_id,
+            org_id,
+            &sdk_base_url,
+        ),
+    }
+}
+
 async fn create_executor_startup_anchor_session(
     state: &AppState,
     task_id: &str,
@@ -536,6 +574,7 @@ async fn create_executor_startup_anchor_session(
         extras_request: crate::models::StoredExtrasRequest::from_task_request(
             request.extras.as_ref(),
         ),
+        manager_request: request.manager.clone(),
         provisioned_workspace_cleanup: None,
         session: Session {
             id: session_id.clone(),
@@ -586,6 +625,7 @@ async fn create_executor_startup_anchor_session(
             head_snapshot: None,
             activity: Default::default(),
             description: None,
+            handle: None,
             withheld: Vec::new(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{}", session_id),
@@ -1185,6 +1225,10 @@ pub(crate) async fn create_task_from_body(
              and tell the caller nothing, which is the failure the ceiling exists to prevent"
         )));
     }
+    // The spend policy a task is created under must be fully readable. A misspelled
+    // `[spend]` or `[org.roles.*.budget]` key anywhere on the layers is refused here,
+    // not only at config load, so no task starts under a silently dropped cap.
+    crate::budget::refuse_misspelled_spend_policy(&state, &tenant_ctx, &team_ctx).await?;
     let request: CreateTaskRequest = serde_json::from_slice(body_bytes).map_err(|e| {
         tracing::error!(error = %e, body_len = body_bytes.len(), "Failed to deserialize CreateTaskRequest");
         ServerError::BadRequest(format!("Invalid request body: {e}"))
@@ -2012,20 +2056,12 @@ pub(crate) async fn create_task_from_body(
                 executor_config = executor_config.llm_provider(llm.clone());
             }
 
-            let sdk_base_url =
-                crate::sdk_auth::sdk_base_url_for_state(&state).ok_or_else(|| {
-                    ServerError::Internal(
-                        "Cannot mint manager SDK token without a resolvable REST server port"
-                            .to_string(),
-                    )
-                })?;
-            executor_config =
-                executor_config.env_vars(crate::sdk_auth::manager_sdk_environment_for_tenant(
-                    &state.sdk_tokens,
-                    &task_id,
-                    Some(tenant_ctx.org_id().as_ref()),
-                    &sdk_base_url,
-                )?);
+            executor_config = executor_config.env_vars(executor_launch_sdk_environment(
+                &state,
+                &task_id,
+                &tenant_ctx,
+                startup_session_ids.first().map(String::as_str),
+            )?);
 
             // Forward the ACP agent command from the first agent config, if present.
             if let Some(acp_cmd) =
@@ -2309,20 +2345,12 @@ pub(crate) async fn create_task_from_body(
                 executor_config = executor_config.llm_provider(llm.clone());
             }
 
-            let sdk_base_url =
-                crate::sdk_auth::sdk_base_url_for_state(&state).ok_or_else(|| {
-                    ServerError::Internal(
-                        "Cannot mint manager SDK token without a resolvable REST server port"
-                            .to_string(),
-                    )
-                })?;
-            executor_config =
-                executor_config.env_vars(crate::sdk_auth::manager_sdk_environment_for_tenant(
-                    &state.sdk_tokens,
-                    &task_id,
-                    Some(tenant_ctx.org_id().as_ref()),
-                    &sdk_base_url,
-                )?);
+            executor_config = executor_config.env_vars(executor_launch_sdk_environment(
+                &state,
+                &task_id,
+                &tenant_ctx,
+                startup_session_ids.first().map(String::as_str),
+            )?);
 
             // Pass the startup session ID so the manager harness includes it as
             // parentSessionId in all sub-session creation requests.
@@ -3620,7 +3648,7 @@ fn reconcile_task_status_with_session_statuses(
         if session_statuses.iter().any(|session_status| {
             matches!(
                 session_status,
-                SessionStatus::Failed | SessionStatus::Stopped
+                SessionStatus::Failed | SessionStatus::Stopped | SessionStatus::Interrupted
             )
         }) {
             ah_rest_api_contract::TaskStatus::Failed
@@ -4087,6 +4115,7 @@ fn is_terminal_session_status(status: &SessionStatus) -> bool {
             | SessionStatus::Failed
             | SessionStatus::Cancelled
             | SessionStatus::Stopped
+            | SessionStatus::Interrupted
     )
 }
 

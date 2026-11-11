@@ -1574,6 +1574,7 @@ async fn admit_sub_session(
         head_snapshot: None,
         activity: Default::default(),
         description: None,
+        handle: None,
         withheld: Vec::new(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),
@@ -1613,6 +1614,7 @@ async fn admit_sub_session(
 
     let mut internal = InternalSession {
         extras_request: None,
+        manager_request: None,
         provisioned_workspace_cleanup: None,
         session: session.clone(),
         logs: Vec::new(),
@@ -1971,6 +1973,7 @@ pub async fn submit_result(
             | SessionStatus::Failed
             | SessionStatus::Cancelled
             | SessionStatus::Stopped
+            | SessionStatus::Interrupted
     ) {
         return Err(ServerError::Conflict(format!(
             "session {session_id} has already ended ({}); a result is submitted by a \
@@ -3259,11 +3262,88 @@ pub async fn ask(
         );
     }
 
+    // Badge attribution of a deep-research ask to the session the token was
+    // minted for. Best effort for the same reason as the booking above.
+    if request.modality == crate::ask_service::AskModality::DeepResearch {
+        record_sdk_deep_research_briefs(&state, &tenant_ctx, &sdk, &results).await;
+    }
+
     Ok(Json(AskResponse {
         results,
         asks_spent: spent,
         ask_limit: state.ask_accounting.limit(),
     }))
+}
+
+/// Attribute the briefs of a completed deep-research ask to the calling
+/// session (`specs/Public-Telemetry-Badges.md` § "Deep research briefs"):
+/// one `SessionDeepResearchCompleted` event per provider whose brief
+/// completed — no error, non-empty content — added to the session the SDK
+/// token's session claim names ([`SdkAuthContext::session_id`]), so it lands
+/// in that session's durable event log and `events.ahr`. The event carries
+/// the blinded `brief_id` and the provider mapping `ah ask --deep-research`
+/// uses ([`ah_badge_attribution::research`]), never the brief.
+///
+/// Records nothing when the token carries no session claim (an `ah exec`
+/// workflow's token, a REST caller's), or when the claimed session is not a
+/// session of the token's task in the token's tenant: the claim is signed,
+/// but it is re-checked here so attribution never reaches a session outside
+/// the scope the rest of the token is confined to. Never fails the ask, whose
+/// answer the caller has already paid for; returns how many briefs it
+/// recorded.
+async fn record_sdk_deep_research_briefs(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    sdk: &SdkAuthContext,
+    results: &[crate::ask_service::AskProviderResult],
+) -> usize {
+    let Some(session_id) = sdk.session_id.as_deref().filter(|id| !id.trim().is_empty()) else {
+        return 0;
+    };
+    match crate::sdk_auth::session_belongs_to_task(state, tenant_ctx, session_id, &sdk.task_id)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!(
+                task_id = %sdk.task_id,
+                session_id,
+                "the SDK token's session claim names no session of its task; \
+                 the deep-research ask is not attributed"
+            );
+            return 0;
+        }
+        Err(err) => {
+            tracing::warn!(
+                task_id = %sdk.task_id,
+                session_id,
+                error = %err,
+                "could not check the SDK token's session claim; \
+                 the deep-research ask is not attributed"
+            );
+            return 0;
+        }
+    }
+
+    let completed_at = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    let mut recorded = 0;
+    for result in results.iter().filter(|r| r.error.is_none() && !r.content.trim().is_empty()) {
+        let event = ah_rest_api_contract::SessionEvent::session_deep_research_completed(
+            session_id,
+            ah_badge_attribution::research::provider_for(&result.provider),
+            ah_badge_attribution::research::brief_id(&result.content),
+            completed_at,
+        );
+        match state.session_store.add_session_event(session_id, event).await {
+            Ok(()) => recorded += 1,
+            Err(err) => tracing::warn!(
+                session_id,
+                provider = %result.provider,
+                "could not record a deep-research brief: {err:#}"
+            ),
+        }
+    }
+    recorded
 }
 
 /// How many providers this ask is about to reach.
@@ -3565,6 +3645,7 @@ async fn record_ask_session(
         head_snapshot: None,
         activity: Default::default(),
         description: None,
+        handle: None,
         withheld: Vec::new(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),
@@ -3598,6 +3679,7 @@ async fn record_ask_session(
 
     let internal = InternalSession {
         extras_request: None,
+        manager_request: None,
         provisioned_workspace_cleanup: None,
         session,
         logs: Vec::new(),
@@ -3954,6 +4036,15 @@ pub(crate) fn task_workspace(
     Ok(PathBuf::from(workspace))
 }
 
+/// The sessions of task `task_id`, oldest first (creation time, then id).
+///
+/// The order is part of the contract: a sub-session that names no agent or
+/// working copy inherits the task's FIRST session's
+/// (`specs/Task-Orchestration-SDK.md` § "`spawnSession`", "Working
+/// copies of sub-sessions"), and the first is the session the task was
+/// created with. The session store answers in no defined order (its rows are
+/// merged through a map), so without this a task with two sessions inherited
+/// from either of them.
 pub(crate) async fn task_sessions(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -3983,6 +4074,10 @@ pub(crate) async fn task_sessions_in(
             false,
         )
         .await
+        .map(|mut sessions| {
+            sessions.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+            sessions
+        })
         .map_err(|err| ServerError::Internal(format!("failed to list task sessions: {err}")))
 }
 
@@ -5109,6 +5204,7 @@ mod tests {
             subject: "sdk-team-test".to_string(),
             role: "manager".to_string(),
             origin: None,
+            session_id: None,
         };
         let request = |parent: &str| SpawnSubSessionRequest {
             role: "reviewer".to_string(),
@@ -5227,6 +5323,7 @@ mod tests {
             subject: format!("session:{role}"),
             role: role.to_string(),
             origin: None,
+            session_id: None,
         }
     }
 
@@ -5576,6 +5673,42 @@ mod tests {
             repo.to_string_lossy(),
             "the executor provisions FROM the task's workspace"
         );
+    }
+
+    /// A sub-session that names no agent runs the agent of the task's FIRST
+    /// session, however many sessions running other agents the task has
+    /// since: the inheritance reads the task's sessions oldest first, not in
+    /// the session store's (map) order. Found by the OpenTelemetry M5 campaign
+    /// test, whose unnamed Reviewer sometimes ran as the Codex Implementer
+    /// spawned just before it.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_unnamed_sub_session_inherits_the_first_sessions_agent() {
+        let task_id = "sdk-sub-session-inherits-first-agent";
+        let (state, tenant, _root, _repo) = workspace_fixture(task_id).await;
+        let first = spawn(&state, &tenant, task_id, spawn_request(None, "manage"))
+            .await
+            .expect("the first session");
+        // Creation times are stored to the millisecond: keep the first
+        // strictly the oldest.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        for index in 0..16 {
+            let mut sibling = spawn_request(None, &format!("implement part {index}"));
+            sibling.agent = Some(SubSessionAgent::Name("codex".to_string()));
+            spawn(&state, &tenant, task_id, sibling).await.expect("a Codex sibling");
+        }
+        for attempt in 0..3 {
+            let mut unnamed = spawn_request(None, "review");
+            unnamed.agent = None;
+            let child = spawn(&state, &tenant, task_id, unnamed).await.expect("spawn");
+            let record = state.session_store.get_session(&child.id).await.unwrap().unwrap();
+            assert_eq!(
+                record.session.agent.agent.software,
+                AgentSoftware::Claude,
+                "attempt {attempt}: the unnamed sub-session inherits {}'s agent",
+                first.id
+            );
+        }
     }
 
     /// `workingCopy` and `workspace` are refused together.

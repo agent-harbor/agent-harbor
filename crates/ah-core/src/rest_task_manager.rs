@@ -824,6 +824,7 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
         ah_rest_api_contract::SessionEvent::SessionGitCommitAttributed(_)
         | ah_rest_api_contract::SessionEvent::SessionPullRequestAttributed(_)
         | ah_rest_api_contract::SessionEvent::SessionRepoInventorySample(_)
+        | ah_rest_api_contract::SessionEvent::SessionGitCommitPatchId(_)
         | ah_rest_api_contract::SessionEvent::SessionDeepResearchCompleted(_) => {
             SessionEvent::Log {
                 level: LogLevel::Debug,
@@ -832,6 +833,21 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
                 ts: datetime_ts,
             }
         }
+        // The agent's prompt-cache report feeds the warmth estimate, not the
+        // timeline.
+        ah_rest_api_contract::SessionEvent::AgentCacheReport(_) => SessionEvent::Log {
+            level: LogLevel::Debug,
+            message: "the agent reported its prompt cache".to_string(),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        // A usage record (LRC-AREQ1) is bridged 1:1: every view that reads the
+        // session's events feeds its usage ledger from it (the status row's
+        // `N% ctx`, LRC-AREQ3). It is not a timeline item.
+        ah_rest_api_contract::SessionEvent::LlmUsage(event) => SessionEvent::LlmUsage {
+            record: Box::new(ah_domain_types::LlmUsageRecord::from(&event)),
+            ts: datetime_ts,
+        },
     }
 }
 

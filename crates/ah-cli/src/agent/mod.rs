@@ -36,6 +36,7 @@ pub mod managed_home_env;
 pub mod models;
 pub mod monitor;
 pub mod notification_hook;
+pub mod status_line;
 pub mod turn_boundary;
 // `network` and `request_domain` wire the (currently Unix-only) egress-broker
 // stack into agent launch. The broker itself depends on Unix-domain sockets,

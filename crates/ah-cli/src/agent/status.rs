@@ -609,6 +609,21 @@ impl AgentStatusArgs {
                     e.lines_removed
                 );
             }
+            SessionEvent::SessionGitCommitPatchId(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] COMMIT PATCH ID: {}",
+                    timestamp,
+                    String::from_utf8_lossy(&e.commit_sha)
+                );
+            }
+            SessionEvent::AgentCacheReport(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] AGENT CACHE REPORT: warm={} expires_at={:?}",
+                    timestamp, e.warm, e.expires_at
+                );
+            }
             SessionEvent::SessionPullRequestAttributed(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!(
@@ -627,6 +642,17 @@ impl AgentStatusArgs {
                     e.tracked_code_loc,
                     e.tracked_doc_loc,
                     e.test_count_label()
+                );
+            }
+            SessionEvent::LlmUsage(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] LLM USAGE: {} {} {}{}",
+                    timestamp,
+                    String::from_utf8_lossy(&e.model),
+                    String::from_utf8_lossy(&e.role),
+                    e.request_id_str(),
+                    if e.estimated { " (estimated)" } else { "" }
                 );
             }
             SessionEvent::SessionDeepResearchCompleted(e) => {
@@ -687,6 +713,7 @@ fn format_status(status: &SessionStatus) -> String {
         // state: "Finished" alone reads as an outcome, and this one is not.
         SessionStatus::Finished => "Finished (resources held)".to_string(),
         SessionStatus::Reclaimed => "Reclaimed (resources released)".to_string(),
+        SessionStatus::Interrupted => "Interrupted".to_string(),
     }
 }
 

@@ -88,6 +88,12 @@ pub struct ScanOutcome {
 }
 
 impl DetachScanner {
+    /// Whether the keys seen so far end inside a sequence: a detach prefix or a
+    /// leader whose command is not complete yet.
+    pub fn is_pending(&self) -> bool {
+        self.prefix_seen || self.leader_pending.is_some()
+    }
+
     pub fn scan(&mut self, input: &[u8]) -> ScanOutcome {
         let mut forward = Vec::with_capacity(input.len());
         for (index, &byte) in input.iter().enumerate() {
@@ -209,7 +215,7 @@ impl RawModeGuard {
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
         if self.engaged {
-            let _ = crossterm::terminal::disable_raw_mode();
+            crate::viewer_upgrade::leave_raw_mode();
         }
     }
 }
@@ -261,7 +267,19 @@ pub fn tui_program_override(value: Option<std::ffi::OsString>) -> Option<std::ff
 struct ViewerState {
     screen: std::sync::Arc<std::sync::Mutex<crate::attach_screen::AttachScreen>>,
     suspended: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// What the viewer is busy with beyond showing the agent: nothing
+    /// ([`HOLDER_IDLE`]), an interaction of the user's ([`HOLDER_INTERACTING`]:
+    /// a pending `Ctrl+^` chord, the palette, the AH TUI) or an upgrade
+    /// ([`HOLDER_UPGRADING`]). Each waits for the other to end
+    /// (`specs/Live-Upgrades.md` § Trigger).
+    holder: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// What the status row reports after its caption (a failed upgrade).
+    notice: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
+
+const HOLDER_IDLE: u8 = 0;
+const HOLDER_INTERACTING: u8 = 1;
+const HOLDER_UPGRADING: u8 = 2;
 
 impl ViewerState {
     fn new(agent_rows: u16, agent_cols: u16) -> Self {
@@ -270,7 +288,52 @@ impl ViewerState {
                 crate::attach_screen::AttachScreen::new(agent_rows, agent_cols),
             )),
             suspended: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            holder: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(HOLDER_IDLE)),
+            notice: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// Take the viewer for an interaction of the user's; `false` while an
+    /// upgrade holds it. Taking it again while interacting succeeds.
+    fn begin_interaction(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        match self.holder.compare_exchange(HOLDER_IDLE, HOLDER_INTERACTING, SeqCst, SeqCst) {
+            Ok(_) | Err(HOLDER_INTERACTING) => true,
+            Err(_) => false,
+        }
+    }
+
+    fn end_interaction(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _ = self.holder.compare_exchange(HOLDER_INTERACTING, HOLDER_IDLE, SeqCst, SeqCst);
+    }
+
+    /// Take the viewer for an upgrade; `false` while the user is interacting.
+    fn begin_upgrade(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.holder
+            .compare_exchange(HOLDER_IDLE, HOLDER_UPGRADING, SeqCst, SeqCst)
+            .is_ok()
+    }
+
+    fn end_upgrade(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _ = self.holder.compare_exchange(HOLDER_UPGRADING, HOLDER_IDLE, SeqCst, SeqCst);
+    }
+
+    fn notice(&self) -> Option<String> {
+        self.notice.lock().ok().and_then(|notice| notice.clone())
+    }
+
+    fn set_notice(&self, text: Option<String>) {
+        if let Ok(mut notice) = self.notice.lock() {
+            *notice = text;
+        }
+    }
+
+    /// The status row for a `rows` by `cols` window, with the current notice.
+    fn status_row(&self, rows: u16, cols: u16) -> Vec<u8> {
+        attach_chrome::status_row(rows, cols, self.notice().as_deref())
     }
 
     fn feed(&self, bytes: &[u8]) {
@@ -284,21 +347,70 @@ impl ViewerState {
     }
 }
 
+/// Watches the agent's output for a full terminal reset (RIS, `ESC c`), which
+/// clears the whole terminal, the viewer's status row and its scroll region
+/// included. The screen snapshot a late viewer is painted from starts with
+/// one, and an agent may send one itself. A reset split across two writes is
+/// still seen.
+#[derive(Default)]
+struct FullResetWatch {
+    after_escape: bool,
+}
+
+impl FullResetWatch {
+    /// Whether `bytes`, following everything seen before, contain a full reset.
+    fn saw_reset(&mut self, bytes: &[u8]) -> bool {
+        let mut seen = false;
+        for &byte in bytes {
+            if self.after_escape && byte == b'c' {
+                seen = true;
+            }
+            self.after_escape = byte == 0x1b;
+        }
+        seen
+    }
+}
+
 /// The follower's stdout: the agent's output goes to the terminal and to the
 /// screen model, so the model always matches what the viewer has drawn. While
 /// the AH TUI has the terminal the output goes to the model only.
-struct ScreenWriter {
-    inner: tokio::io::Stdout,
+///
+/// After output that reset the terminal, the viewer's chrome (the scroll region
+/// and the status row) is drawn again at the next flush, which the follower
+/// issues after each frame, so it lands after the whole frame. The chrome is not
+/// the agent's: it never reaches the screen model.
+struct ScreenWriter<W> {
+    inner: W,
     state: ViewerState,
+    /// The viewer's window, `(cols, rows)`, read when the chrome is redrawn.
+    window: fn() -> (u16, u16),
+    resets: FullResetWatch,
+    /// Chrome bytes still to write before the next flush completes.
+    chrome: Vec<u8>,
+    chrome_lost: bool,
 }
 
-impl AsyncWrite for ScreenWriter {
+impl<W> ScreenWriter<W> {
+    fn new(inner: W, state: ViewerState, window: fn() -> (u16, u16)) -> Self {
+        Self {
+            inner,
+            state,
+            window,
+            resets: FullResetWatch::default(),
+            chrome: Vec::new(),
+            chrome_lost: false,
+        }
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for ScreenWriter<W> {
     fn poll_write(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         if self.state.suspended.load(std::sync::atomic::Ordering::SeqCst) {
+            // The TUI has the terminal; the chrome is repainted when it exits.
             self.state.feed(buf);
             return std::task::Poll::Ready(Ok(buf.len()));
         }
@@ -306,7 +418,11 @@ impl AsyncWrite for ScreenWriter {
             // Feed only what the terminal took: a partial write is retried by the
             // caller with the rest, which must not reach the model twice.
             std::task::Poll::Ready(Ok(written)) => {
-                self.state.feed(&buf[..written]);
+                let this = &mut *self;
+                this.state.feed(&buf[..written]);
+                if this.resets.saw_reset(&buf[..written]) {
+                    this.chrome_lost = true;
+                }
                 std::task::Poll::Ready(Ok(written))
             }
             other => other,
@@ -317,7 +433,30 @@ impl AsyncWrite for ScreenWriter {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        let this = &mut *self;
+        if this.state.suspended.load(std::sync::atomic::Ordering::SeqCst) {
+            // The AH TUI took the terminal after the reset; the chrome is
+            // repainted when it exits, and must not be drawn over it.
+            this.chrome_lost = false;
+        }
+        if this.chrome_lost && this.chrome.is_empty() {
+            this.chrome_lost = false;
+            let (cols, rows) = (this.window)();
+            this.chrome = this.state.status_row(rows, cols);
+        }
+        while !this.chrome.is_empty() {
+            match std::pin::Pin::new(&mut this.inner).poll_write(cx, &this.chrome) {
+                std::task::Poll::Ready(Ok(0)) => {
+                    return std::task::Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+                }
+                std::task::Poll::Ready(Ok(written)) => {
+                    this.chrome.drain(..written);
+                }
+                std::task::Poll::Ready(Err(error)) => return std::task::Poll::Ready(Err(error)),
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+        }
+        std::pin::Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(
@@ -338,7 +477,13 @@ async fn paint(bytes: &[u8]) {
 /// Repaint the agent's screen from the model, then the status row.
 async fn repaint_agent(state: &ViewerState) {
     let (cols, rows) = current_viewport();
-    paint(&attach_chrome::repaint(&state.snapshot(), rows, cols)).await;
+    paint(&attach_chrome::repaint(
+        &state.snapshot(),
+        rows,
+        cols,
+        state.notice().as_deref(),
+    ))
+    .await;
 }
 
 /// What the palette made of one chunk of keys.
@@ -383,10 +528,21 @@ fn palette_step(chunk: &[u8], filter: &str) -> PaletteStep {
     PaletteStep::Filter(format!("{filter}{typed}"))
 }
 
+/// The session's snapshot mode as the attached viewer learns it: empty until
+/// the server answers (or for good, when it cannot), which reads as a session
+/// that takes snapshots (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1).
+pub type SnapshotModeCell = std::sync::Arc<std::sync::OnceLock<ah_tui::view_model::FsSnapshotMode>>;
+
 /// Show the palette and read keys until one of them closes it or names a
-/// command. `rest` holds keys that came in the same read as the leader.
-async fn palette_session(mut rest: Vec<u8>, stdin: &mut tokio::io::Stdin) -> Option<Command> {
-    let rows_all = attach_chrome::palette_rows();
+/// command. `rest` holds keys that came in the same read as the leader;
+/// `snapshots` is the session's snapshot mode as known when the palette
+/// opens, which decides whether the recorded-changes command is listed.
+async fn palette_session(
+    mut rest: Vec<u8>,
+    stdin: &mut tokio::io::Stdin,
+    snapshots: ah_tui::view_model::FsSnapshotMode,
+) -> Option<Command> {
+    let rows_all = attach_chrome::palette_rows(snapshots);
     let mut filter = String::new();
     let (cols, rows) = current_viewport();
     paint(&attach_chrome::palette(
@@ -434,15 +590,22 @@ async fn run_tui(state: &ViewerState) {
     // that expects a terminal it can configure, so the viewer lets go of raw
     // mode for the child's run; crossterm keeps the saved state, so re-entering
     // raw mode is only meaningful after this explicit disable.
-    let _ = crossterm::terminal::disable_raw_mode();
+    crate::viewer_upgrade::leave_raw_mode();
     let program = tui_program_override(std::env::var_os(TUI_COMMAND_ENV));
     let status =
         tokio::task::spawn_blocking(move || -> std::io::Result<std::process::ExitStatus> {
             match program {
-                Some(program) => std::process::Command::new(program).status(),
+                // The pane's respawn spec is this viewer's, not the TUI's: a viewer
+                // the TUI opened must not take it for its own.
+                Some(program) => std::process::Command::new(program)
+                    .env_remove(crate::viewer_respawn::NATIVE_SPEC_ENV)
+                    .status(),
                 None => {
                     let ah = std::env::current_exe()?;
-                    std::process::Command::new(ah).arg("tui").status()
+                    std::process::Command::new(ah)
+                        .arg("tui")
+                        .env_remove(crate::viewer_respawn::NATIVE_SPEC_ENV)
+                        .status()
                 }
             }
         })
@@ -468,19 +631,136 @@ async fn run_tui(state: &ViewerState) {
     repaint_agent(state).await;
 }
 
+/// Compare the viewer's build with the host's current build every
+/// [`crate::viewer_upgrade::POLL_INTERVAL`] and move to the current one when
+/// they differ (`specs/Live-Upgrades.md` § Viewer Upgrades). An upgrade waits
+/// for an interaction of the user's to end. A build whose upgrade failed is
+/// not tried again by this viewer; a later build is.
+async fn watch_for_upgrades(upgrade: crate::viewer_upgrade::ViewerUpgrade, state: ViewerState) {
+    use crate::viewer_upgrade::{POLL_INTERVAL, current_build, pending_upgrade};
+    let mut failed: Vec<std::path::PathBuf> = Vec::new();
+    loop {
+        tokio::time::sleep(POLL_INTERVAL).await;
+        let Some(target) = pending_upgrade(&upgrade.own_root, current_build()) else {
+            continue;
+        };
+        if failed.iter().any(|root| root == target.root()) || !state.begin_upgrade() {
+            continue;
+        }
+        let reason = upgrade_in_place(&upgrade, &state, &target).await;
+        // Still here: the new build was not run. The viewer stays on its build
+        // and says so where the user looks.
+        tracing::warn!(
+            component = "ah-cli",
+            operation = "viewer_upgrade",
+            version = %target.version(),
+            reason = %reason,
+            "the viewer stays on its build"
+        );
+        failed.push(target.root().to_path_buf());
+        state.set_notice(Some(format!(
+            "viewer upgrade to {} failed: {reason}",
+            target.version()
+        )));
+        state.suspended.store(false, std::sync::atomic::Ordering::SeqCst);
+        state.end_upgrade();
+        repaint_agent(&state).await;
+    }
+}
+
+/// Hold the pane with the placeholder, hand the restart state to `target`,
+/// check it, and `execve` it (§ Restart in place, § Failure). Returns only when
+/// the new build was not run, with the reason; the state file is gone then.
+async fn upgrade_in_place(
+    upgrade: &crate::viewer_upgrade::ViewerUpgrade,
+    state: &ViewerState,
+    target: &crate::viewer_upgrade::UpgradeTarget,
+) -> String {
+    use crate::viewer_upgrade::{CHECK_BUDGET, check_new_build};
+    // The agent's output keeps reaching the screen model, not the terminal,
+    // so it cannot draw over the placeholder.
+    state.suspended.store(true, std::sync::atomic::Ordering::SeqCst);
+    let rows_text = state.screen.lock().map(|screen| screen.rows_text()).unwrap_or_default();
+    let (cols, rows) = current_viewport();
+    paint(&attach_chrome::placeholder(
+        &rows_text,
+        rows,
+        cols,
+        &upgrade.title,
+        &target.version(),
+    ))
+    .await;
+
+    // The state goes away on every path but the `execve`, an abort of this
+    // task (a detach or the session's end during the check) included.
+    let state_file = StateFile(upgrade.state_file.clone());
+    let mut restart = upgrade.state.clone();
+    restart.terminal = crate::viewer_upgrade::user_terminal_mode();
+    if let Err(error) = restart.write(&state_file.0) {
+        return format!("its restart state could not be written: {error:#}");
+    }
+    if let Err(reason) = check_new_build(target, &state_file.0, CHECK_BUDGET).await {
+        return reason;
+    }
+    exec_in_place(target, state_file)
+}
+
+/// A restart state file, removed when dropped unless it was handed to the new
+/// build.
+struct StateFile(std::path::PathBuf);
+
+impl Drop for StateFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Replace this process with the checked new build. The terminal stays raw: the
+/// state file carries the mode to restore, and the new viewer restores it when
+/// it exits ([`crate::viewer_upgrade::RestartState::terminal`]).
+#[cfg(unix)]
+fn exec_in_place(target: &crate::viewer_upgrade::UpgradeTarget, state_file: StateFile) -> String {
+    let error = crate::viewer_upgrade::exec_new_build(target, &state_file.0);
+    format!("it could not be run: {error}")
+}
+
+#[cfg(not(unix))]
+fn exec_in_place(_target: &crate::viewer_upgrade::UpgradeTarget, _state_file: StateFile) -> String {
+    "a viewer upgrades in place only on Unix".to_string()
+}
+
+/// How a viewer predicts the echo of its keys (`crate::show_execution`).
+#[derive(Debug, Clone, Copy)]
+pub struct Prediction {
+    pub mode: PredictionMode,
+    /// The measured round trip above which prediction turns on.
+    pub threshold: Duration,
+    pub transport: PredictionTransport,
+}
+
 /// Run an attached terminal over `stream` until the user detaches or the
 /// session ends.
+///
+/// `snapshots` receives whether the session takes filesystem snapshots, asked
+/// in the background so the attach never waits for it: without them the
+/// palette does not offer the recorded-changes command
+/// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1). The status row shows
+/// only the leader caption, so it has no changes segment either way.
 ///
 /// `read_only` suppresses the input path entirely rather than filtering it:
 /// a viewer has nothing to send, and not opening the path at all is one fewer
 /// place for a bypass to hide. The executor enforces this again regardless.
+///
+/// With `upgrade`, the viewer moves to the host's current build in place when
+/// it changes ([`watch_for_upgrades`]); on success this process is replaced and
+/// the call never returns.
 pub async fn run_attached_terminal<S>(
     stream: S,
     read_only: bool,
-    prediction_mode: PredictionMode,
-    prediction_threshold: Duration,
-    prediction_transport: PredictionTransport,
+    prediction: Prediction,
     on_close: Option<OnClose>,
+    snapshots: SnapshotModeCell,
+    upgrade: Option<crate::viewer_upgrade::ViewerUpgrade>,
 ) -> Result<AttachExit>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -492,7 +772,7 @@ where
     let (window_cols, window_rows) = current_viewport();
     let (agent_cols, agent_rows) = attach_chrome::agent_viewport(window_rows, window_cols);
     let state = ViewerState::new(agent_rows, agent_cols);
-    paint(&attach_chrome::status_row(window_rows, window_cols)).await;
+    paint(&state.status_row(window_rows, window_cols)).await;
 
     // The follower reads its "stdin" from here; we feed it the user's keys
     // minus the commands and the detach sequence.
@@ -535,6 +815,12 @@ where
                     }
                     return;
                 }
+                // A chord the user has started is an interaction an upgrade waits
+                // for; while an upgrade holds the viewer, the keys still reach the
+                // agent, and only the viewer's own commands wait.
+                if scanner.is_pending() {
+                    input_state.begin_interaction();
+                }
                 let mut next = outcome.command;
                 let mut rest = outcome.rest;
                 while let Some(command) = next.take() {
@@ -546,33 +832,53 @@ where
                                 on_close();
                             }
                         }
+                        // The placeholder owns the screen during an upgrade.
+                        Command::SwitchTui | Command::Palette
+                            if !input_state.begin_interaction() => {}
                         Command::SwitchTui => run_tui(&input_state).await,
                         Command::Palette => {
-                            next = palette_session(std::mem::take(&mut rest), &mut stdin).await;
+                            // While the palette is open, the agent's output goes to the
+                            // screen model only, so it cannot draw over the palette's rows;
+                            // the screen is repainted from the model when it closes.
+                            input_state.suspended.store(true, std::sync::atomic::Ordering::SeqCst);
+                            next = palette_session(
+                                std::mem::take(&mut rest),
+                                &mut stdin,
+                                snapshots.get().copied().unwrap_or_default(),
+                            )
+                            .await;
+                            input_state.suspended.store(false, std::sync::atomic::Ordering::SeqCst);
                             repaint_agent(&input_state).await;
                         }
                     }
                 }
+                if !scanner.is_pending() {
+                    input_state.end_interaction();
+                }
             }
         }))
     };
+
+    // LU-M4: the viewer moves to the current build in place when it changes.
+    let upgrade_task =
+        upgrade.map(|upgrade| tokio::spawn(watch_for_upgrades(upgrade, state.clone())));
 
     let (exit_tx, exit_rx) = crossbeam_channel::bounded::<u32>(1);
     let follower = tokio::spawn(run_follower_with_options(
         stream,
         FollowerStdio {
             stdin: follower_stdin,
-            stdout: ScreenWriter {
-                inner: tokio::io::stdout(),
-                state: state.clone(),
-            },
+            stdout: ScreenWriter::new(tokio::io::stdout(), state.clone(), current_viewport),
         },
         FollowerOptions {
-            prediction_mode,
-            prediction_transport,
-            prediction_threshold,
+            prediction_mode: prediction.mode,
+            prediction_transport: prediction.transport,
+            prediction_threshold: prediction.threshold,
             control_rx: Some(control_rx),
             exit_status_tx: Some(exit_tx),
+            // The viewer paints from the recorder's screen, so a late attach shows
+            // the agent's current screen, not the frames still retained.
+            request_screen_backlog: true,
             ..FollowerOptions::default()
         },
     ));
@@ -594,9 +900,13 @@ where
     if let Some(task) = input_task {
         task.abort();
     }
+    if let Some(task) = upgrade_task {
+        task.abort();
+    }
     resize_task.abort();
-    // The scrolling region is the terminal's again.
-    paint(b"\x1b[r").await;
+    // The scrolling region is the terminal's again, and the cursor is shown:
+    // an upgrade placeholder this viewer drew may have hidden it.
+    paint(b"\x1b[r\x1b[?25h").await;
     Ok(exit)
 }
 
@@ -622,7 +932,7 @@ fn spawn_resize_forwarder(
             // While the AH TUI has the terminal, the status row belongs to the
             // viewer's screen, not the TUI's: it is repainted when the TUI exits.
             if !state.suspended.load(std::sync::atomic::Ordering::SeqCst) {
-                paint(&attach_chrome::status_row(window_rows, window_cols)).await;
+                paint(&state.status_row(window_rows, window_cols)).await;
             }
             if control_tx.send(FollowerToServer::Resize { cols, rows }).is_err() {
                 return;
@@ -673,6 +983,161 @@ mod tests {
         }
     }
     use super::*;
+
+    /// A full reset is seen whole, split across two writes, and not in output
+    /// that only has an escape before some other byte.
+    #[test]
+    fn full_reset_watch_sees_a_reset_split_across_writes() {
+        let mut watch = FullResetWatch::default();
+        assert!(!watch.saw_reset(b"plain \x1b[0m output"));
+        assert!(watch.saw_reset(b"before\x1bcafter"));
+        assert!(!watch.saw_reset(b"ends with an escape \x1b"));
+        assert!(watch.saw_reset(b"c continues it"));
+        assert!(!watch.saw_reset(b"\x1b"));
+        assert!(!watch.saw_reset(b"[?25l"));
+    }
+
+    fn fixed_window() -> (u16, u16) {
+        (100, 30)
+    }
+
+    /// One 20x6 screen of the cases where the vt100 fork follows tmux and
+    /// upstream vt100 does not (`specs/ah-agent-record.md` § 7.2, "Where the
+    /// parser follows xterm"): a cursor up after a last-column character, a
+    /// character with VS16, an emoji ZWJ sequence and an IND.
+    const FORK_CASES: &str = "\x1b[2;1Habcdefghijklmnopqrst\x1b[AX\
+        \x1b[3;1H\u{26a0}\u{fe0f}Y\
+        \x1b[4;1H\u{2764}\u{fe0f}\u{200d}\u{1f525}W\
+        \x1b[5;1Hp\x1bDq";
+
+    /// The cells tmux 3.6a lays [`FORK_CASES`] out in, as (row, column,
+    /// contents, two columns wide), measured in a detached 20x6 session
+    /// written with `stty -opost`; its cursor ends at row 5, column 2.
+    fn tmux_layout_of_fork_cases() -> Vec<(u16, u16, String, bool)> {
+        let mut cells = vec![(0, 19, "X".to_string(), false)];
+        cells.extend(('a'..='t').zip(0..).map(|(c, col)| (1, col, c.to_string(), false)));
+        cells.extend([
+            (2, 0, "\u{26a0}\u{fe0f}".to_string(), true),
+            (2, 2, "Y".to_string(), false),
+            (3, 0, "\u{2764}\u{fe0f}\u{200d}\u{1f525}".to_string(), true),
+            (3, 2, "W".to_string(), false),
+            (4, 0, "p".to_string(), false),
+            (5, 1, "q".to_string(), false),
+        ]);
+        cells
+    }
+
+    /// A log file unique to one test run, under the system's temporary
+    /// directory; its path and size are printed when the test fails.
+    struct TestLog {
+        path: std::path::PathBuf,
+        file: std::fs::File,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join("ah-cli-session-attach-terminal-test-logs");
+            std::fs::create_dir_all(&dir).expect("create the test log directory");
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock after the epoch")
+                .as_nanos();
+            let path = dir.join(format!("{name}-{}-{nanos}.log", std::process::id()));
+            let file = std::fs::File::create(&path).expect("create the test log");
+            Self { path, file }
+        }
+
+        fn record(&mut self, message: impl AsRef<str>) {
+            use std::io::Write as _;
+            writeln!(self.file, "{}", message.as_ref()).expect("write the test log");
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                use std::io::Write as _;
+                let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.path.display()
+                );
+            }
+        }
+    }
+
+    /// A 20-column window of seven rows: the agent's six and the status row.
+    fn small_window() -> (u16, u16) {
+        (20, 7)
+    }
+
+    /// The viewer repaints the agent's screen from its model (after the
+    /// palette or the AH TUI) with the cells tmux shows for the same output:
+    /// the model is the fork's parser, with no filter of its own. The window
+    /// is stood in for by a 20x7 vt100 screen fed the repaint; it positions
+    /// every row and the cursor absolutely, and fed to tmux it gives the
+    /// same layout. Fails with the fork at 2a2fc6a: X wraps onto row 1, the
+    /// VS16 character and the heart are narrow cells, and `q` is printed on
+    /// `p`'s row.
+    #[tokio::test]
+    async fn the_viewer_repaints_the_agents_screen_as_tmux_lays_it_out() {
+        let mut log = TestLog::new("the-viewer-repaints-the-agents-screen-as-tmux-lays-it-out");
+        let state = ViewerState::new(6, 20);
+        let mut writer = ScreenWriter::new(Vec::<u8>::new(), state.clone(), small_window);
+        writer.write_all(FORK_CASES.as_bytes()).await.expect("write");
+        writer.flush().await.expect("flush");
+        let (cols, rows) = small_window();
+        let repaint = attach_chrome::repaint(&state.snapshot(), rows, cols, None);
+        log.record(format!("repaint: {:?}", String::from_utf8_lossy(&repaint)));
+        let mut window = vt100::Parser::new(rows, cols, 0);
+        window.process(&repaint);
+        let screen = window.screen();
+        let mut cells = Vec::new();
+        for row in 0..6 {
+            for col in 0..cols {
+                if let Some(cell) = screen.cell(row, col).filter(|cell| cell.has_contents()) {
+                    cells.push((row, col, cell.contents().to_string(), cell.is_wide()));
+                }
+            }
+        }
+        assert_eq!(
+            cells,
+            tmux_layout_of_fork_cases(),
+            "the agent's rows after the repaint, as (row, column, contents, wide)"
+        );
+        assert_eq!(screen.cursor_position(), (5, 2), "the window's cursor");
+    }
+
+    /// Output that resets the terminal wipes the viewer's status row and
+    /// scroll region; the next flush draws them again, after the output, and
+    /// the chrome never reaches the screen model (a late viewer's snapshot
+    /// starts with such a reset).
+    #[tokio::test]
+    async fn screen_writer_redraws_the_chrome_after_a_reset() {
+        let state = ViewerState::new(29, 100);
+        let mut writer = ScreenWriter::new(Vec::<u8>::new(), state.clone(), fixed_window);
+        writer.write_all(b"\x1bcSNAPSHOT").await.expect("write");
+        writer.flush().await.expect("flush");
+        let chrome = attach_chrome::status_row(30, 100, None);
+        let mut expected = b"\x1bcSNAPSHOT".to_vec();
+        expected.extend_from_slice(&chrome);
+        assert_eq!(
+            writer.inner, expected,
+            "the chrome follows the reset's output"
+        );
+        let model = state.snapshot();
+        assert!(
+            !String::from_utf8_lossy(&model).contains(attach_chrome::STATUS_CAPTION),
+            "the chrome must stay out of the agent's screen model"
+        );
+
+        // Output without a reset leaves the chrome alone.
+        writer.inner.clear();
+        writer.write_all(b"more output").await.expect("write");
+        writer.flush().await.expect("flush");
+        assert_eq!(writer.inner, b"more output".to_vec());
+    }
 
     #[test]
     #[serial_test::parallel(env)]

@@ -455,3 +455,49 @@ fn test_openapi_spec_documents_the_llm_traffic_errors_and_defaults() {
             && refusal["properties"].get("detail").is_some()
     );
 }
+
+/// NI-OD6 (`specs/REST-Service/API.md` § Stop / Cancel): the served spec
+/// documents `DELETE /api/v1/sessions/{id}` with its optional JSON body
+/// `{ "reason": "..." }` (`DeleteSessionRequest`), which a client may omit.
+///
+/// @spec specs/Session-Activity-States.md#abandoning-a-session-is-deleting-it
+#[test]
+fn test_openapi_spec_documents_the_session_delete_reason() {
+    let openapi = serde_json::to_value(ApiDoc::openapi()).expect("serialize the OpenAPI spec");
+    let delete = openapi
+        .pointer("/paths/~1api~1v1~1sessions~1{id}/delete")
+        .unwrap_or_else(|| panic!("DELETE /api/v1/sessions/{{id}} is documented"));
+    let body = delete
+        .pointer("/requestBody")
+        .unwrap_or_else(|| panic!("the DELETE documents its body: {delete:#}"));
+    assert_ne!(
+        body.pointer("/required"),
+        Some(&serde_json::Value::Bool(true)),
+        "the body is optional: {body:#}"
+    );
+    // `Option<DeleteSessionRequest>` renders as "null or the request".
+    let schema = body
+        .pointer("/content/application~1json/schema")
+        .unwrap_or_else(|| panic!("a JSON body: {body:#}"));
+    let references: Vec<&str> = std::iter::once(schema)
+        .chain(
+            schema
+                .pointer("/oneOf")
+                .and_then(|one_of| one_of.as_array())
+                .into_iter()
+                .flatten(),
+        )
+        .filter_map(|schema| schema.pointer("/$ref").and_then(|r| r.as_str()))
+        .collect();
+    assert_eq!(
+        references,
+        vec!["#/components/schemas/DeleteSessionRequest"],
+        "{body:#}"
+    );
+    assert!(
+        openapi
+            .pointer("/components/schemas/DeleteSessionRequest/properties/reason")
+            .is_some(),
+        "DeleteSessionRequest carries `reason`"
+    );
+}

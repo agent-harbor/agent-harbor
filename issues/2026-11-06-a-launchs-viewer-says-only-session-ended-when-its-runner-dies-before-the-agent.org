@@ -1,0 +1,57 @@
+#+TITLE: A launch's viewer says only "Session <id> ended." when its runner dies before the agent starts
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-06
+  :observed_in: agent-harbor agents at b3c64099a1 with the command-trace shim built from a62f0a2a2 (nixos-ci-bare-002, 2026-11-06), first on lu-m3 at a62f0a2a2 (nixos-ci-bare-001, 2026-11-05); attach viewer opted in with AH_FOREGROUND_VIEWER=1
+  :area: crates/ah-cli/src/detach.rs (hand_off_with, confirm_user_unit_running), crates/ah-cli/src/session_cmd.rs (report_attach_exit)
+  :evidence: journalctl --user on nixos-ci-bare-001, ah-runner-05a7d282-6603-48e7-a2b7-2ef27a06db31.service (core dump of its __ah-supervise-command-tree child two seconds after the unit started); coredumpctl info 2984941 there
+  :END:
+
+* Observed
+
+  On 2026-11-05 every test of =live_upgrades_m3= failed on lu-m3 with "the
+  agent never started". The launch's pane showed only:
+
+  #+begin_example
+  Session 05a7d282-6603-48e7-a2b7-2ef27a06db31 ended.
+  Pane is dead (status 1)
+  #+end_example
+
+  The runner's command-tree supervisor
+  (=ah __ah-supervise-command-tree ah claude --no-record …=) had died of
+  SIGSEGV two seconds after the runner unit started: two copies of the
+  command-trace shim recursed through each other's =write= hook (fixed on
+  agents by 0d108c7e86; lu-m3 had merged agents before it). The runner
+  exited 1 and wrote why into =$AH_HOME/detached-runs/<id>/detached-run.log=.
+  Nothing told the person at the pane that the runner had failed, or where
+  that log was:
+
+  - The viewer cannot tell a runner that failed from an agent that exited
+    without a status: both are "Session <id> ended." and exit 1
+    (=UNREPORTED_STATUS_EXIT=).
+  - =confirm_user_unit_running= checks the unit only once, after
+    =DETACHED_CHILD_GRACE=; a runner that fails later than that is handed to
+    the viewer as running.
+  - Only the run directory holds the cause. In =live_upgrades_m3= that
+    directory is inside the fixture's =TempDir=, so every failing test
+    deleted it, and the investigation needed the user journal and
+    =coredumpctl=.
+
+  With the in-process viewer of today the same failure printed the
+  launch's own error in the pane.
+
+* Expected
+
+  Live-Upgrades.md § What the foreground viewer still owes the person who
+  launched it: "a person expects the pane to behave as if the agent ran in
+  it". A launch that fails before its agent starts printed why in its pane
+  before LU-M3. The section does not say what the viewer shows when the
+  runner dies before the agent starts. Not specified. Proposed:
+
+  When the session ends without an agent exit status and the run's runner
+  exited with a failure, the viewer says the runner failed, with its exit
+  status or signal, and names its =detached-run.log= (or prints its last
+  lines, as the =--detach= early-death message already does). The LU-M3
+  tests then show the cause in the launch pane they already log.

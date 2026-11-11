@@ -1,4 +1,4 @@
-<!-- cspell:ignore LINKMAP NOLOAD -->
+<!-- cspell:ignore LINKMAP NOLOAD replacee replacees -->
 
 # stackable-hooks Design Document
 
@@ -115,6 +115,145 @@ This design ensures that:
 - All hooks execute regardless of which library won the interpose slot
 - The hook execution order is deterministic (based on priorities, not load order)
 
+#### macOS: several copies of one library
+
+The scheme above is for **different** libraries. Two copies of **one**
+library (two files of the same build, or two builds of it, such as an agent
+given a command-trace shim by its launcher and another by the propagation
+of an outer session's shim) do not work under it, because of how dyld
+chains interposers of the same function:
+
+- each copy's `__interpose` replacee is bound with every earlier copy's
+  interposing applied, so the first copy's replacee is the real function
+  and each later copy's is the previous copy's dispatcher;
+- every image's calls reach the copy loaded **last**, and a copy's own
+  calls (which dyld does not interpose with its own tuples) reach another
+  copy's dispatcher;
+- a lookup of the real function by scanning the images
+  (`resolve_by_scanning`) is interposed the same way, so it returned the
+  other copy's dispatcher, which both copies then cached as "real".
+
+`HOOK_DEPTH` is per copy, so a hook's own libc call (the spawn hook's probe
+of the target image, which `posix_spawn`s) ran the other copy's dispatcher
+with a depth of zero, whose hook made the same call back into the first
+copy, until the stack overflowed (issue
+`2026-11-08-on-macos-live-anti-halting-concludes-an-mcp-server-and-misses-an-acp-agents-stall`).
+
+So exactly one copy is active:
+
+1. **Role** (`copy_role`, decided once in a constructor): the copies of a
+   library are the loaded `MH_DYLIB` images that interpose something,
+   export `__STACKABLE_PROPAGATION_REGISTRY` and have the same install-name
+   file name (`LC_ID_DYLIB`) as this one. With one, this copy is `Alone`
+   and nothing below applies. Otherwise the last loaded one is `Active`
+   (it is where every other image's calls arrive) and the others are
+   `Inactive`. Another library built on stackable-hooks has a different
+   install name and keeps its hooks. Each copy keeps its role in a cell of
+   its own, one `AtomicU8` in a section of its own, `__DATA,__stk_copy_role`,
+   which another copy reads with `getsectiondata` on that copy's image (as
+   it reads the `__interpose` tuples): no symbol lookup, so stripping the
+   symbols does not hide it, and `#[used]` keeps it through dead stripping
+   and LTO. `__DATA` stays writable for the life of the process (dyld makes
+   `__DATA_CONST` read-only after binding, not `__DATA`), and every access
+   to the cell, by its own copy or another, is atomic, so the cell is shared
+   memory between images as a `static` atomic is between threads. The
+   section's name is its layout contract: a different layout takes a
+   different name. A copy that finds another copy already decided `Alone`
+   or `Active` is `Inactive` whatever the load order: that is a copy loaded
+   with `dlopen` after the process started. The copies loaded with the
+   process are all in dyld's image list before any of them decides, so
+   among them the rule is the load order alone; a copy loaded later finds
+   the active one already decided and defers to it, rather than making a
+   second active copy as the image list alone would. Whatever calls dyld
+   routes to the late copy reach the real function past the copies, as an
+   inactive copy's do (3), so the active copy's hooks run once per call and
+   their own libc calls never re-enter them. An image without the section
+   is a copy built before it: its role is unknown, so it is never read as
+   decided and never claimed (below); it is counted by load order alone, as
+   every copy was before the roles were shared.
+2. **Inactive copies pass calls through**: they register no hook nodes and no
+   propagation node, and their dispatchers call the real function at once
+   (resolved as in 3, cached in the copy itself). The active copy's own
+   calls reach them and so reach the real function, exactly as a single
+   copy's own calls do. `this_copy_is_active()` lets the library built on
+   stackable-hooks skip its own initialisation in an inactive copy (the
+   command-trace shim's recorder connection and self-report).
+3. **The real function**: with several copies, `resolve_original` starts
+   from the copy's own tuple's replacee and, while that lies in a copy of
+   the library, replaces it with the replacee of that copy's tuple whose
+   replacement it is (`resolve_past_copies`). With one copy it scans as
+   before.
+
+4. **A copy deciding while another is loaded** (`copy_election::elect`):
+   a role read from the image list and the other cells is stale the moment
+   it is read. A copy that looked before a second copy was listed (and so
+   would be `Alone`) and a second copy, loaded with `dlopen` on another
+   thread, that looks before the first has set its cell (and so would be
+   `Active`, the last loaded) both ran their hooks. The cells close that
+   window with compare-and-swap and no waiting:
+   - a cell is set exactly once, from undecided, and never changes again;
+   - a copy that would run its hooks beside others first **claims** every
+     copy loaded before it that is still undecided, setting that copy's
+     cell from undecided to `Inactive`; a claim that finds the cell already
+     `Alone` or `Active` means that copy decided first, and the claimer is
+     `Inactive`;
+   - a copy then sets its own cell from undecided to its decision; if a
+     later copy claimed it first, the claim is its role.
+
+   Of two copies that would both run their hooks, the later-loaded one
+   always sees the earlier one (it was listed before the later one's code
+   could run) and claims it, so both race on the earlier copy's one cell,
+   where exactly one compare-and-swap wins: either the earlier copy decided
+   first and the later yields, or the later claimed first and the earlier
+   adopts `Inactive`. The copy loaded last is claimed by no one, so after
+   every copy has decided exactly one runs its hooks. Copies loaded
+   together decide as before (the later copy claims only what the earlier
+   would have decided anyway). In the race itself the late copy can win;
+   the launch copy then passes calls through, and the hooks see only the
+   calls dyld routes to the late copy (dyld does not rebind the images
+   already loaded to a `dlopen`ed image's interposers), which loses tracing
+   for the rest but never crashes. The window is open only to a thread that
+   loads a copy before the launch copy has set its cell, which it does in
+   its constructor (or in a hooked call made before it): a thread started
+   by an earlier initializer. That is code of the process's own running
+   before `main`, which can make its system calls directly anyway, so the
+   trade-off gives a process no way out of tracing it lacks already
+   (`specs/Command-Execution-Tracing.md`, "Several copies of the shim").
+
+   No copy waits for another, deliberately. A "deciding" marker that other
+   copies honour would make a copy that meets it either wait or guess.
+   Waiting can deadlock: a copy loaded with `dlopen` runs its constructor
+   on the `dlopen`ing thread with dyld's loader lock held, while the copy it
+   would wait for may itself be blocked entering dyld (its election calls
+   `dladdr` and reads the image list, which take that lock). Guessing
+   either leaves two copies active or none. A claim instead settles the
+   other copy's role on the spot, and a copy that is claimed while it
+   decides adopts the claim when its own compare-and-swap fails. Two
+   threads of one copy deciding at once race the same way on its own cell,
+   and the loser adopts the winner's role. The unit tests in
+   `copy_election.rs` play these orderings, and a threaded case runs
+   four copies each deciding at once with the copies loaded up to it.
+
+**Limitations:** copies older than this guard do not take part (an older
+copy beside a current one still runs its hooks: loaded after the current one
+it is harmless, since the current one is then an inactive pass-through, but
+loaded before it the two still overflow the stack); a copy built before the
+role section (`__stk_copy_role`, including the builds that exported the
+role as the symbol `__STACKABLE_COPY_ROLE` instead) has no role a current
+copy can read or claim, so a current copy loaded beside it with `dlopen` is
+elected by load order and both run their hooks, as before; only code in the
+older copy could change either. The role is per library, not per symbol, so
+a symbol hooked only by an inactive copy (a different build that hooks
+more) is not hooked. The crash with an older copy loaded first was measured
+on macOS 26 with a C program spawning `/bin/zsh` (2026-11-08); it does not
+arise from Agent Harbor's own launches, which never `dlopen` the shim and,
+by the launcher rule in `specs/Command-Execution-Tracing.md`, hand a child
+the shim its parent already runs.
+`ah-command-trace-shim/tests/stacked_shim_copies_macos.rs` covers two
+inserted copies in either order, a copy loaded with `dlopen`, and a stand-in
+for a copy built before the role section (a C library with the shim's
+install name and no section), inserted before and after the shim.
+
 #### Linux (`ld_preload.rs`)
 
 On Linux with glibc, we use the classic `LD_PRELOAD` mechanism, with the
@@ -146,10 +285,46 @@ same shared registry as macOS:
    by counting the objects that export `__STACKABLE_PROPAGATION_REGISTRY`;
    with one copy the resolution is `dlsym(RTLD_NEXT)` alone, as before.
 
+3. **A later copy's exported hook**: the resolver that runs is the first
+   copy's (`__stackable_call_real_<symbol>` is interposed like the
+   dispatcher). When the first copy is an older library without the
+   resolver above (an installed shim older than the one a test or a
+   nested launch preloads on top of it), its `dlsym(RTLD_NEXT)` still finds
+   a later copy's exported hook. That hook then passes the call straight to
+   the real function (resolved as in 2 and cached in the copy itself, not in
+   the shared registry) instead of calling the dispatcher: ELF interposition
+   binds callers of the symbol to an earlier definition, so the call reached
+   it as an earlier copy's real function, and that copy's dispatcher has
+   already run the shared hook chain. A copy decides this for each symbol,
+   on the first call while other copies are loaded: it is a later copy when
+   an object loaded before it (in link-map order) defines the symbol's
+   registry. Which definition wins `dlsym(RTLD_DEFAULT)` is not asked: an
+   unrelated interposer, or the main program, ahead of an older copy wins
+   it while the older copy's resolver still lands on the later copy. An
+   earlier library that interposes the symbol without being a
+   stackable-hooks copy does not count, so this copy's hooks still run
+   under it. With one copy loaded the hook dispatches as before, after one
+   atomic load.
+
 **Limitations:**
 
-- The fixed resolver is the first copy's: a process whose first copy is an
-  older, unfixed library still recurses.
+- Two older copies loaded before a current one still recurse between
+  themselves (the second older copy's hook calls the first one's
+  dispatcher), and a copy older than v0.6.16 is not counted at all (it
+  exports no `__STACKABLE_PROPAGATION_REGISTRY`). Only code in the older
+  copies could change either. A current copy could pre-seed the cached real
+  function in the shared registry (its layout is shared, and an older
+  `call_real` resolves only while it is null), which would stop the
+  recursion, but it would not make the process run: two copies older than
+  0d108c7e86 also link the shared propagation registry into a cycle in
+  their own `execve` code (measured on aarch64 NixOS, 2026-11-09: two such
+  copies with a current one loaded last die of `SIGSEGV`, and with the
+  current one between them a child's first `execve` exhausts a 1 GiB
+  address space), while two copies that carry 0d108c7e86 do not recurse
+  with each other. Only a pre-0d108c7e86 copy followed by a 0d108c7e86 one
+  would gain, so this is not done.
+- A caller that looks a hooked symbol up in a later copy's own handle
+  (`dlsym(handle, …)`) reaches the real function without the hooks.
 - A copy loaded later with `dlopen` is not counted.
 - The copies share the registry's layout. Copies built from versions whose
   `__StackableShared_<symbol>` or node layout differ must not be loaded
@@ -288,28 +463,40 @@ Low-priority hooks (priority 1000) on subprocess functions:
 
 - `execve`, `execvp`, `execv`, `execvpe` (Linux), `execveat` (Linux)
 - `posix_spawn`, `posix_spawnp`
+- Linux: `fexecve`, `pidfd_spawn`, `pidfd_spawnp`, and the glibc functions
+  that reach the kernel through internal symbols no hook sees (`execl`,
+  `execle`, `execlp`, `system`, `popen`, `wordexp`, with the `_IO_popen` and
+  `__libc_system` aliases), re-implemented in `exec_wrappers.c` over the
+  hooked entry points and exported through `exec_trampolines.rs`
+  (`specs/Command-Execution-Tracing.md` § 8)
 
 **Hook Flow:**
 
-1. Lock the propagation registry
-2. Traverse the linked list of nodes
-3. Collect paths where `enabled.load(Ordering::Acquire)` is `true`
-4. Unlock the registry
-5. Join paths with `:` (Unix) or `;` (Windows)
-6. Create new environment array with modified `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES`
-7. Call next hook or real function with modified environment
-8. Free the temporary environment array
+1. Walk the registry without its lock (it only grows at its head; a lock
+   another thread held at a `fork` would never be released in the child),
+   at most 64 nodes, and collect the paths whose `enabled` flag is set
+2. Rebuild the child's environment from the caller's `envp` (`NULL` is an
+   empty environment on Linux, as for `execve(2)`) and the configuration the
+   libraries latched at load (`latched_env`): pinned variables at their
+   values from load, overridable ones restored when removed or emptied, and
+   `LD_AUDIT` dropped in a veto-armed process
+3. Keep the caller's `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` value byte for
+   byte and append each collected path it does not already name, by path or
+   by file identity (the variable is created when absent): the child must
+   still load the libraries its parent preloaded
+4. Call the next hook or the real function with that environment; in a
+   veto-armed process an environment that cannot be built refuses the exec
+   with `ENOMEM` instead of passing the caller's on
+5. Release the environment block
 
 #### Memory Management
 
-Environment modification:
-
-- `modify_envp_with_injection()` - Allocates new envp array via `libc::malloc`
-- Duplicates each string via `libc::strdup`
-- Returns new NULL-terminated array
-- `free_modified_envp()` - Frees each string and the array itself
-
-This ensures the modified environment doesn't reference temporary Rust data.
+The rebuild runs in the child of a `vfork`, and of a `fork` from a
+multithreaded process, so it allocates nothing from the heap and takes no
+lock: it measures the child's environment, maps exactly that much with
+`mmap(2)`, writes it there, and `free_modified_envp()` unmaps it. A block
+that grew between measuring and writing (another thread's `setenv`) is
+discarded rather than overrun.
 
 ### Rationale for Per-Library Tracking
 

@@ -36,7 +36,7 @@ pub use explain::explanation;
 pub use selector::{
     Boost, BoostReason, DEFAULT_BOOST_THRESHOLD, DEFAULT_LOCAL_BOOST_THRESHOLD_SECS,
     DEFAULT_RECENCY_WINDOW_SECS, InboxCandidate, InboxItemKind, RankedItem, SelectorConfig,
-    next_change, rank,
+    next_change, rank, stake_qualifies,
 };
 
 #[cfg(test)]

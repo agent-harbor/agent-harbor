@@ -1005,7 +1005,7 @@ impl<'a> OperationContext<'a> {
         if let Some(observed) = observed.filter(|observed| observed.status.is_terminal()) {
             if matches!(
                 observed.status,
-                SessionStatus::Cancelled | SessionStatus::Stopped
+                SessionStatus::Cancelled | SessionStatus::Stopped | SessionStatus::Interrupted
             ) {
                 // The operation is still running, so its own cancel (which
                 // settles it first) did not do this: the session was ended

@@ -4,7 +4,7 @@
 
 - **Client** — the user running the `ah task` command (and optionally opening an SSH session through the server).
 - **Server** — the central service running `ah server` (address supplied to clients/executors via the `remote-server` option).
-- **Executors** — machines running `ah server enrollment-agent` (the enrollment-daemon, configured via `ah enroll install` to point at one or more `remote-server`s).
+- **Executors** — machines running `ah server enrollment-agent` (the enrollment-daemon, configured via the unattended `ah login` to point at one or more `remote-server`s).
 
 ---
 
@@ -61,7 +61,7 @@ distinguished by subcommand.
     (Linux) / `com.agent-harbor.enrollment-daemon.plist` (macOS) /
     `AgentHarborEnrollmentDaemon` (Windows). The Nix package ships
     this unit pre-installed but **dormant** (not enabled); the
-    operator activates it with `ah enroll daemon enable`, never
+    operator activates it with `ah login service enable`, never
     needs `nixos-rebuild switch` to add or change enrollments
     after that.
 
@@ -112,7 +112,7 @@ but exposes a unified surface to both sides:
   the attacker any reach into enrollment B's connection or state —
   the daemon enforces strict per-enrollment isolation across its
   internal connection pool.
-- One row in `ah enroll list` output per enrollment, keyed by the
+- One row in `ah login list` output per enrollment, keyed by the
   operator-chosen `<name>` (defaults to the server URL's
   hostname).
 
@@ -122,7 +122,7 @@ a specific enrollment by either:
 - Passing `--enrollment <name>` explicitly, or
 - Setting the env var `AH_ENROLLMENT=<name>`, or
 - Falling back to the host-wide **default enrollment** declared in
-  `enrollments.toml` (set via `ah enroll set-default <name>`).
+  `enrollments.toml` (set via `ah login set-default <name>`).
 
 Why one process and not N: the operational story is simpler
 (one unit to install, one process to monitor, one log to read),
@@ -164,11 +164,13 @@ Reaching it requires the auto-daemonization machinery to start the
 enrollment daemon as reliably as it today starts the per-user
 daemon; until it does, the provenance split above is normative.
 
-### 2.3 Data-driven enrollment management — `ah enroll`
+### 2.3 Data-driven enrollment management — `ah login`
 
-`ah enroll` is the user-facing command tree for managing the
-enrollment-daemon's enrollment list and the OS service that runs
-the daemon. All add / remove / reconfigure operations update
+The operator forms of `ah login` (formerly `ah enroll`, folded into `ah login`
+by Login-First-Onboarding M6; [CLI/login.md](CLI/login.md#unattended-enrollment-and-enrollment-management)
+is the command reference) manage the enrollment-daemon's enrollment list and
+the OS service that runs the daemon. All add / remove / reconfigure
+operations update
 `$STATE/agent-harbor/enrollment-daemon/enrollments.toml` and signal
 the running daemon to hot-reload its connection pool. None of
 them require the operator to write a systemd unit, edit a Nix
@@ -176,10 +178,10 @@ expression, or reboot.
 
 ```
 # OS-service lifecycle (one-time, per host)
-ah enroll daemon enable                    # systemctl enable + start the host's one ah-enrollment-daemon unit
-ah enroll daemon disable                   # stop + disable
-ah enroll daemon status                    # is the daemon running? for how long? since when?
-ah enroll daemon restart                   # forced restart (rare; hot-reload covers most cases)
+ah login service enable                   # systemctl enable + start the host's one ah-enrollment-daemon unit
+ah login service disable                  # stop + disable
+ah login service status                   # is the daemon running? for how long? since when?
+ah login service restart                  # forced restart (rare; hot-reload covers most cases)
 
 # Operator token minting (on a machine with a server catalog entry)
 ah executors mint-token --server <name>    # wraps POST /api/v1/executors/bootstrap-token
@@ -188,29 +190,32 @@ ah executors mint-token --server <name>    # wraps POST /api/v1/executors/bootst
                   [--project-id <id>]
                                            # prints the bootstrap token, fleet_url and the
                                            # server-namespaced executor id to feed into
-                                           # `ah enroll install` on the target host
+                                           # the unattended `ah login` on the target host
 
 # Enrollment management (any time, any frequency, data-driven)
-ah enroll install --remote-server <url>
-                  [--fleet-url <url>]      # dedicated QUIC gateway (the mint's fleet_url)
-                  [--bootstrap-token <t>]  # single-use capability; redeemed by the daemon
-                  [--name <id>]
-                  [--identity-provider spiffe|files|vault|exec]
-                  [--identity-spiffe-socket <path>]
-                  [--identity-cert <path> --identity-key <path>]
-                  [--default]
-ah enroll list                       # all enrollments + per-enrollment status + last connect
-ah enroll status [<name>]            # detail for one or all
-ah enroll pause <name>               # tell the daemon to disconnect this one but keep the config
-ah enroll resume <name>              # reconnect
-ah enroll set-default <name>         # mark which enrollment local sessions use by default
-ah enroll uninstall <name>           # remove from enrollments.toml + wipe identity materials
-ah enroll reload                     # force daemon to re-read enrollments.toml right now
+ah login --server <url>                    # the unattended form: writes an operator enrollment
+         [--fleet-url <url>]               # dedicated QUIC gateway (the mint's fleet_url)
+         [--bootstrap-token <t>            # single-use capability; redeemed by the daemon
+          | --bootstrap-token-file <path>
+          | --api-key-file <path>]         # mints the token itself
+         [--unless-enrolled]
+         [--enrollment <name>]
+         [--identity-provider spiffe|files|vault|exec]
+         [--identity-spiffe-socket <path>]
+         [--identity-cert <path> --identity-key <path>]
+         [--default]
+ah login list                        # all enrollments + per-enrollment status + last connect
+ah login status [<name>]             # detail for one or all
+ah login pause <name>                # tell the daemon to disconnect this one but keep the config
+ah login resume <name>               # reconnect
+ah login set-default <name>          # mark which enrollment local sessions use by default
+ah logout --enrollment <name>        # remove from enrollments.toml + wipe identity materials
+ah login reload                      # force daemon to re-read enrollments.toml right now
 ```
 
 Behaviour notes:
 
-- `install` writes a new entry into
+- The unattended `ah login` writes a new entry into
   `$STATE/agent-harbor/enrollment-daemon/enrollments.toml` and
   pokes the daemon's local control socket
   (`$RUNTIME/agent-harbor/enrollment-daemon.ctl.sock`) with a
@@ -218,10 +223,10 @@ Behaviour notes:
   against the new config, spins up new connections, tears down
   removed ones, leaves unchanged ones alone. No restart, no
   dropped sessions for unaffected enrollments.
-- `install` is **idempotent** keyed by `<name>`. Re-installing
-  with different flags updates the entry and triggers a per-
+- The unattended `ah login` is **idempotent** keyed by `<name>`. Re-running
+  it with different flags updates the entry and triggers a per-
   enrollment reconnect on the daemon side.
-- **Operator token handoff.** `ah enroll install --bootstrap-token <t>`
+- **Operator token handoff.** `ah login --bootstrap-token <t>`
   stages a short-lived, single-use enrollment capability and
   `--fleet-url <url>` records the dedicated QUIC gateway to dial; the
   daemon redeems the token at `POST {remote-server}/api/v1/executors/enroll`
@@ -229,40 +234,40 @@ Behaviour notes:
   by `ah executors mint-token --server <name>` (§3.7), which resolves a
   `[servers.<name>]` catalog entry and calls
   `POST /api/v1/executors/bootstrap-token`, printing the token, the `fleet_url` and the server-namespaced
-  `executor_id`, together with a ready-to-paste `ah enroll install` line that
+  `executor_id`, together with a ready-to-paste `ah login` line that
   carries the server URL, `--fleet-url` and `--bootstrap-token`. This is the **operator** path for a shared fleet, gated on
   `executor.admin`/`ManageExecutors`; it is deliberately distinct from the
   daemon's automatic self-enrollment (§2.4), which mints its own token under
-  `executor.self_enroll` and needs no `ah enroll install` at all.
+  `executor.self_enroll` and needs no operator enrollment at all.
   `--bootstrap-token` requires `--identity-provider spiffe`.
 - **All `enrollments.toml` mutations are atomic and lock-guarded.**
-  Every writer — `ah enroll install/uninstall`, `ah enroll set-default`,
-  and the cloud-VM bootstrap seeding
+  Every writer — the unattended `ah login`, `ah logout --enrollment`,
+  `ah login set-default`, and the cloud-VM bootstrap seeding
   ([Cloud-VM-Bootstrap-Wire.md §9](Cloud-VM-Bootstrap-Wire.md#9-bootstrap-lifecycle-and-handoff-to-the-enrollment-agent-daemon)
   Phase 1) — takes an exclusive lock on the state directory, reads the
   current TOML, applies an **upsert keyed by the enrollment `<name>`**,
   and installs the result by **temp-write + atomic rename**, never an
-  in-place append. This keeps a concurrent seed + `install` (common on a
+  in-place append. This keeps a concurrent seed + `ah login` (common on a
   cloud VM's first boot, where the bootstrap script and an operator's
-  `ah enroll` can race) safe and prevents a torn half-written entry from
+  unattended `ah login` can race) safe and prevents a torn half-written entry from
   being hot-reloaded. Because the key is the operator-chosen `<name>` —
   and an auto-derived `<name>` hashes the **full** `remote-server` URL,
   not just its hostname — two servers that share a hostname but differ by
   path (`https://ap.example.com/prod` vs `…/staging`) never collide.
-- `uninstall` removes the entry, signals reload, and **wipes the
+- `ah logout --enrollment` removes the entry, signals reload, and **wipes the
   per-enrollment identity materials** under
   `$STATE/agent-harbor/enrollment-daemon/<name>/`. Without the
   identity wipe a leftover SVID could be picked up by a future
-  `install` with the same name and bind to the wrong cluster.
+  enrollment with the same name and bind to the wrong cluster.
 - The OS service unit is installed by the OS package
   (`pkgs.ah` on Nix; the platform-equivalent on Homebrew /
   apt / dnf / Chocolatey). The unit is shipped in the **disabled**
-  state; `ah enroll daemon enable` is the activation point. This
+  state; `ah login service enable` is the activation point. This
   is what makes the system NixOS-friendly: adding the package to
   `environment.systemPackages` is a configuration change that
-  benignly does nothing until the operator runs `ah enroll daemon
+  benignly does nothing until the operator runs `ah login service
 enable`, and afterwards all enrollment management happens
-  through `ah enroll {install,uninstall,…}` against the running
+  through the operator forms of `ah login` against the running
   daemon's state directory — no further Nix generations.
 
 #### 2.3.1 Access control (Unix groups)
@@ -278,8 +283,8 @@ The daemon's runtime sockets and on-disk state are group-owned:
 | `$STATE/agent-harbor/enrollment-daemon/<name>/identity.{crt,key}` | `ah-enroll` | `ah-enroll`        | `0600` (daemon-only) |
 
 - **`ah-enroll-admin` group** — users in this group can run the
-  `ah enroll {install, uninstall, pause, resume, set-default,
-reload, daemon}` commands. These commands write to
+  operator forms of `ah login` (the unattended form, `pause`, `resume`,
+  `set-default`, `reload`, `service`) and `ah logout --enrollment`. These commands write to
   `enrollments.toml` and signal the control socket.
 - **`ah-enroll-client` group** — users (and per-session UID
   contexts) in this group can connect to the local IPC sockets
@@ -336,10 +341,10 @@ Activation is a runtime concern, not a system-generation concern:
 
 ```sh
 # After `nixos-rebuild switch` brings in the package:
-sudo ah enroll daemon enable
-ah enroll install --remote-server https://ap.example.com --name prod --default
-ah enroll install --remote-server https://ap-staging.example.com --name staging
-ah enroll list
+sudo ah login service enable
+ah login --server https://ap.example.com --identity-provider spiffe --enrollment prod --default
+ah login --server https://ap-staging.example.com --identity-provider spiffe --enrollment staging
+ah login list
 ```
 
 A headless host that nobody signs in to can instead enroll declaratively
@@ -348,14 +353,17 @@ A headless host that nobody signs in to can instead enroll declaratively
 server, the fleet URL and a `bootstrapTokenFile` (a token from
 `ah executors mint-token`, delivered as a systemd credential). Before the daemon
 starts, the unit runs
-`ah enroll install --bootstrap-token-file … --unless-enrolled`, so the first
-start redeems the token and later starts leave the enrolled identity alone.
+`ah login --server … --bootstrap-token-file … --unless-enrolled`, so the first
+start redeems the token and later starts leave the enrolled identity alone. An
+entry may name an `apiKeyFile` instead: a revocable API key that the unattended `ah login`
+(`--api-key-file`) uses to mint a fresh token only while the host is not yet
+enrolled, for hosts whose secrets arrive too late for a 15-minute token.
 
 A second AH server added six months later involves zero NixOS
 configuration churn:
 
 ```sh
-ah enroll install --remote-server https://ap.new-cluster.example.com --name new
+ah login --server https://ap.new-cluster.example.com --identity-provider spiffe --enrollment new
 # daemon hot-reloads; existing enrollments stay connected; new one comes up
 ```
 
@@ -365,13 +373,12 @@ described under
 is the same single-host daemon, started by `ah-bootstrap.service`
 on first boot after the bootstrap script seeds an initial entry
 into `enrollments.toml` from the cloud-init payload. Adding more
-enrollments to a live cloud VM later uses the same `ah enroll
-install` path as any other host.
+enrollments to a live cloud VM later uses the same unattended `ah login` path as any other host.
 
 #### 2.3.3 The identity an agent session runs as
 
 The daemon's own service account (`ah-enroll` on Unix, **LocalSystem**
-on Windows once `ah enroll daemon enable` has registered the SCM
+on Windows once `ah login service enable` has registered the SCM
 service) is deliberately **not** the identity an agent session runs as.
 A LocalSystem child would have full machine privilege, and neither
 account is right for the workspace repositories the agent edits.
@@ -531,7 +538,7 @@ not necessarily the SVID. Two cases:
   fleet entry, and its history is continuous. No human is involved in either
   case; that is the whole point of the token being daemon-minted.
 
-Only `ah logout`, an explicit `ah enroll uninstall <name>`, or a server-side
+Only `ah logout`, an explicit `ah logout --enrollment <name>`, or a server-side
 revoke removes the device from the fleet for good.
 
 #### 2.4.2 How the daemon enrolls itself
@@ -563,7 +570,7 @@ platform session it already holds:
 Steps 2–3 run in the background and never block the `ah` command that spawned
 the daemon. A self-enrollment failure — offline, expired login, server
 unreachable, permission denied — is recorded on the enrollment row and surfaced
-by `ah enroll status`, but it **never** fails the user's actual command. Local
+by `ah login status`, but it **never** fails the user's actual command. Local
 work does not depend on the fleet being reachable.
 
 #### 2.4.3 Device identity
@@ -581,13 +588,13 @@ as long as that state directory survives.
 The human-facing **device name** defaults to the hostname (`AH_DEVICE_NAME`
 when set, the same name a direct session's registration gives its host,
 [Auto-Daemonization.md](Auto-Daemonization.md) AD-AREQ6) and is what
-`ah enroll list`, the WebUI fleet view, and the tray tooltip display; it is
+`ah login list`, the WebUI fleet view, and the tray tooltip display; it is
 settable with `ah login --device-name` and is never used as an identity.
 
 #### 2.4.4 `source = "auto"` rows are daemon-owned
 
 An enrollment row carries a `source` field: `operator` (the §2.3 default, written
-by `ah enroll install`) or `auto` (written by the daemon). The distinction is
+by the unattended `ah login`) or `auto` (written by the daemon). The distinction is
 load-bearing in exactly three places:
 
 - **Reconciliation.** On every start the daemon reconciles `auto` rows against
@@ -598,13 +605,20 @@ load-bearing in exactly three places:
 - **Presence semantics.** An `auto` executor going `Lost` is the expected
   outcome of closing a laptop and MUST NOT raise the operator alert an
   `operator` executor's disappearance raises (§6.7.1).
-- **Display.** `ah enroll list` tags the row so it is obvious which enrollments
+- **Display.** `ah login list` tags the row so it is obvious which enrollments
   a user manages and which the daemon manages on their behalf.
 
-`ah enroll install --remote-server <url>` against a server that already has an
-`auto` row **promotes** that row to `operator` in place, keeping the existing
-SVID. This is the escape hatch for a user who wants their machine to stay
-enrolled on terms they control rather than the daemon's.
+The unattended `ah login --bootstrap-token[-file]` (formerly `ah enroll install`)
+against a server that already has an `auto` row **promotes** that row to
+`operator` in place, keeping the existing SVID ([CLI/login.md](CLI/login.md#unattended-enrollment-and-enrollment-management)).
+This is the escape hatch for a user who wants their machine to stay
+enrolled on terms they control rather than the daemon's. A bootstrap token given with a
+promotion is not used when the `auto` row already holds an SVID, and
+`--api-key-file` mints none then: the row's staged bootstrap payload names the
+executor the SVID was issued to, and replacing it with the token's would make
+the `Hello` claim another executor.
+The per-user daemon is told to drop the row's connection loop, and
+`ah server enrollment-agent` takes it over.
 
 #### 2.4.5 Authorization: self-enrolling your own machine is not an admin action
 
@@ -618,7 +632,7 @@ It is therefore gated on a distinct verb, `executor.self_enroll` (§3.4.1),
 granted to ordinary members by default, and the resulting executor is created
 **owner-scoped**: placement only considers it for sessions whose requesting
 principal is its enrolling user, unless the user (or an admin acting on the
-tenant's policy) explicitly widens it with `ah enroll share --team <id>`. A
+tenant's policy) explicitly widens it with `ah login share --team <id>`. A
 tenant that does not want personal laptops in its fleet at all revokes
 `executor.self_enroll` org-wide, and the daemon's self-enrollment then fails
 closed with a diagnostic naming the policy — it does not silently fall back to
@@ -691,18 +705,26 @@ friction:
   row is revoked or expired, the gateway closes the connection and delivers
   nothing more on it (`access_point::recheck_live_identity`,
   `command_dispatch_worker`). Revocation no longer waits for a reconnect.
-- **A service daemon renews its SVID.** SVIDs live for an hour
-  (`enrollment::DEFAULT_SVID_TTL_SECS`). An enrollment daemon renews the SVID
-  it redeemed itself (one under its identity directory) once two thirds of
-  its lifetime have passed, over the existing rotation path:
+- **An SVID does not expire unless its lifetime is configured**
+  ([Identity-Lifetimes.md](Identity-Lifetimes.md), operator decision
+  2026-11-10). By default the server issues an SVID whose `not_after` is
+  `99991231235959Z` (RFC 5280's "no well-defined expiration date"), and
+  revocation is what ends it. An operator may set a lifetime with
+  `platform.executor_svid_lifetime_secs` (`AH_EXECUTOR_SVID_LIFETIME_SECS`).
+- **A service daemon renews an SVID that expires.** An enrollment daemon
+  renews the SVID it redeemed itself (one under its identity directory) once
+  two thirds of its lifetime have passed, over the existing rotation path:
   `POST /api/v1/executors/enroll` with `method = "svid_renewal"`, proving
-  possession of the current key (§3.7, "Renewal"). It then tells the gateway
-  over the live connection (`ControlMessage::SvidRenewed`), which checks that
-  the new serial is the same identity, rebinds its lease to it and keeps the
-  connection. The next reconnect presents the new certificate. A daemon whose
-  renewal keeps failing reaches the old certificate's expiry and is treated
-  as before: its connection is closed, and an `auto` row re-runs the §2.4.2
-  mint.
+  possession of the current key (§3.7, "Renewal"). Renewal does not depend on
+  the QUIC connection: the daemon renews on schedule while connected, and
+  again before every reconnect attempt once renewal is due, so a hub that
+  drops the connection cannot let the SVID lapse. After a renewal on a live
+  connection it tells the gateway (`ControlMessage::SvidRenewed`), which
+  checks that the new serial is the same identity, rebinds its lease to it
+  and keeps the connection. The next reconnect presents the new certificate.
+  An SVID that expired anyway, but was not revoked, is renewed before the
+  next reconnect; it does not become terminal. An SVID with no expiry is
+  never renewed.
 
 **Session-scoped identities.** A per-session VM holds its own SVID inside the
 session domain, so that identity is what the session can steal. It is
@@ -730,8 +752,9 @@ launch whose lease intent fails boots nothing. Such an identity:
 - lives no longer than its session's hard deadline (D5 below, Batch K2b): the
   token carries the deadline (`session_deadline`, the launch plus the maximum
   session lifetime), the issuance records it
-  (`issued_svids.session_deadline`), the SVID's `not_after` is the earlier of
-  the one-hour lifetime and the deadline, a renewal is capped the same way,
+  (`issued_svids.session_deadline`), the SVID's `not_after` is the deadline,
+  or the configured SVID lifetime when that is earlier, a renewal is capped
+  the same way,
   and nothing is issued or renewed once it has passed
   (`401 session_deadline_passed` at redemption);
 - cannot share an executor id with a pool executor of its organization: an
@@ -856,8 +879,10 @@ platform-provisioned host, and only the platform makes an executor one:
    - **D5. A session instance ends.** A `session_instance` lease gets a hard
      deadline: its start plus the maximum session lifetime, **24 hours** by
      default and overridable by the operator. A session-scoped SVID's
-     `not_after` is the earlier of the default one-hour lifetime and that
-     deadline, and no renewal extends past it.
+     `not_after` is that deadline, or the configured SVID lifetime when that
+     is earlier (an SVID has no lifetime of its own by default since
+     2026-11-10; [Identity-Lifetimes.md](Identity-Lifetimes.md)), and no
+     renewal extends past it.
    - **D6. A Windows managed host takes hosted work only when it is bound to a
      single principal.** Until the Windows guest runtime exists (K4), hosted
      work for a Windows managed host that serves more than one principal is
@@ -932,7 +957,7 @@ Built‑in providers:
 
 - SPIFFE (default): Reads X.509 SVID + trust bundle from the SPIRE Workload API UDS, auto‑rotates, and enforces `PeerPolicy::SpiffeId` against the server. Implemented in `crates/ah-identity-provider/src/spiffe_provider.rs` (feature `spiffe`). Wired in the enrollment-daemon's production connector for the bootstrap-from-carrier path (it materializes files from the redeemed JWT and feeds them through `FilesIdentityProvider`); native SPIRE Workload API dispatch from `ProductionConnector::connect` is the documented next step.
 - Files: Reads PEM keypair and CA bundle from disk, watches for changes (inotify/kqueue) and hot‑reconnects; enforces `SanAllowlist` with DNS/URI and optional SPKI pins. Shipped end-to-end (`crates/ah-identity-provider/src/lib.rs::FilesIdentityProvider`); dispatched from `ProductionConnector::connect` at `crates/ah-cli/src/server/enrollment_pool.rs:1212`.
-- Vault: Fetches short‑lived certs from Vault PKI (AppRole/JWT/etc.), renews on TTL, and enforces `SanAllowlist`. Provider module `crates/ah-identity-provider/src/vault_provider.rs` is feature-complete with HTTP-API integration and unit tests; the enrollment-daemon's production dispatch bails today (`enrollment_pool.rs:1310`), so operators using Vault PKI must use `ah enroll install --identity-provider files` after pre-rotating the certs out-of-band. See [Credentials-Integration-Audit.md §1.3](Credentials-Integration-Audit.md#13-production-dispatch-the-gap) and [Credentials-Integration-Guide.md §3.3](Credentials-Integration-Guide.md#33-executor-install-the-enrollment-daemon) for the workaround and the planned wiring.
+- Vault: Fetches short‑lived certs from Vault PKI (AppRole/JWT/etc.), renews on TTL, and enforces `SanAllowlist`. Provider module `crates/ah-identity-provider/src/vault_provider.rs` is feature-complete with HTTP-API integration and unit tests; the enrollment-daemon's production dispatch bails today (`enrollment_pool.rs:1310`), so operators using Vault PKI must use `ah login --identity-provider files` after pre-rotating the certs out-of-band. See [Credentials-Integration-Audit.md §1.3](Credentials-Integration-Audit.md#13-production-dispatch-the-gap) and [Credentials-Integration-Guide.md §3.3](Credentials-Integration-Guide.md#33-executor-install-the-enrollment-daemon) for the workaround and the planned wiring.
 - Exec: Runs an external command that prints PEM materials; refreshes on a fixed interval; enforces `SanAllowlist`. Provider module `crates/ah-identity-provider/src/exec_provider.rs` is feature-complete and wired into `ah-cli/src/agent/enroll.rs::load_identity`; the enrollment-daemon's production dispatch path (`enrollment_pool.rs:1310`) does not yet read `--exec-command` from the enrollment registry. Same audit reference as Vault.
 
 Runtime behavior:
@@ -1097,7 +1122,7 @@ either relation.
   never a forked chain.
 - **An allow is atomic with the effect it authorizes.** When an allow
   authorizes a durable change, the decision and the change commit in **one**
-  transaction signed for the caller's org. An example is `ah enroll share`,
+  transaction signed for the caller's org. An example is `ah login share`,
   which writes an `executor_team_authorizations` row. The chain lock is that
   transaction's first statement. The policy read pins the recorded
   `policy_version` and `access_epoch`, and the ownership and membership checks
@@ -1184,7 +1209,7 @@ Two enrollment methods are supported:
    single-use, narrow-expiry (≤ 15 min) JWT scoped to a specific VM
    id, tenant, and project. The provisioner embeds the token in the
    VM's first-boot configuration. At first boot the in-VM
-   `ah enroll install --remote-server <url> --bootstrap /var/lib/ah/bootstrap.json` (image-baked) or, equivalently, the enrollment-daemon's startup Phase-2 redemption (per Cloud-VM-Bootstrap-Wire.md §9)
+   enrollment-daemon's startup Phase-2 redemption of the staged `bootstrap.json` (per Cloud-VM-Bootstrap-Wire.md §9)
    redeems it at `POST {server_url}/api/v1/executors/enroll`. The
    server returns an X.509 SVID + trust bundle (directly or via
    SPIRE workload registration) and records the token's `jti` to
@@ -1226,8 +1251,14 @@ Two enrollment methods are supported:
    renewal revokes the renewed serial too, so no renewal outlives a
    revocation. The old serial stays valid until it expires, so a connection
    that presented it keeps working; the executor rebinds it to the new serial
-   (§3.1.1). A revoked, expired, unknown or foreign serial, a bad signature,
-   a stale time and a replayed proof are refused with `401 renewal_refused`.
+   (§3.1.1). An **expired** serial is renewed when it is unrevoked and is the
+   identity's newest issuance, so an executor that stayed disconnected past
+   its SVID's lifetime renews on reconnect instead of re-enrolling
+   ([Identity-Lifetimes.md](Identity-Lifetimes.md) §2). An expired serial
+   that a later issuance superseded renews nothing, so an old key cannot mint
+   a new identity. A revoked, unknown or foreign serial, an expired
+   superseded one, a certificate not yet valid, a bad signature, a stale time
+   and a replayed proof are refused with `401 renewal_refused`.
    A key held by a TPM or KMS (K3) changes only who signs; the proof stays
    the same.
 
@@ -1325,7 +1356,7 @@ of the host's enrollments: the single process holds **N parallel
 per-enrollment connection loops** — one per `(this executor, remote-server)`
 enrollment — each with its own SVID, IdentityProvider context, and outbound
 QUIC connection, but sharing one systemd unit, one state directory, one set
-of local IPC sockets, and one router. Adding a server (`ah enroll install`)
+of local IPC sockets, and one router. Adding a server (the unattended `ah login`)
 adds a connection loop inside the running daemon; it does **not** spawn a
 second daemon process. The daemon mediates between the local agent processes
 on the host and whichever enrollment each targets (via the record's
@@ -1899,6 +1930,13 @@ State machine the server tracks per executor:
    (Hello received)→ │   Available    │ ─── heartbeat 5s ──┐
                      └────────────────┘                    │
                             │                              │
+            ≥1 missed       │                              │
+            heartbeat       ▼                              │
+                     ┌────────────────┐                    │
+                     │ Stale (display │ ── heartbeat ─────┤
+                     │ only, 5s)      │   resumes          │
+                     └────────────────┘                    │
+                            │                              │
             ≥3 missed       │                              │
             heartbeats      ▼                              │
                      ┌────────────────┐                    │
@@ -1923,10 +1961,29 @@ State machine the server tracks per executor:
 
 - **`Available`** — last Heartbeat within 5 s. Eligible for new
   `LaunchSession` placement.
+- **`Stale`** — 1 or 2 missed heartbeats (5-10 s at the default
+  interval). A display state only: the executor is still eligible for
+  placement, nothing is raised, and the UI and `ah hubs` may mark the
+  executor as "not heard from just now". A heartbeat restores `Available`.
 - **`Degraded`** — between 3 and 6 missed heartbeats (15-30 s).
   Existing sessions continue to be billed; no new placements; UI
   surfaces "executor degraded". A heartbeat arriving in this
   window restores `Available` without affecting running sessions.
+  Entering `Degraded` is the moment the fleet monitor's
+  `executor.unreachable` is raised for the executor's sessions, and leaving
+  it (by a heartbeat, or after `Lost` by a reattach) raises
+  `executor.recovered`
+  ([Fleet-Observability.md](Fleet-Observability.md) FOBS-AREQ11,
+  [Fleet-Monitoring.md](Fleet-Monitoring.md) § Events). There is no separate
+  `offline` state.
+- **Thresholds are counts of missed heartbeats, not seconds.** `Stale` at
+  `stale_after_missed` (default 1), `Degraded` at `degraded_after_missed`
+  (default 3) and `Lost` at `lost_after_missed` (default 6), each counted at the
+  executor's configured heartbeat interval. They are fleet-wide hub settings
+  kept next to the interval, and the seconds quoted in this section are the
+  derived defaults for the 5 s interval (at a 30 s interval: 30 s, 90 s and
+  180 s). The counts are a manager decision (relayed 2026-11-06) that the
+  operator can override.
 - **`Lost`** — 6+ missed heartbeats. Server stops trusting the
   executor's "alive" claim but keeps the executor row and its
   session graph in memory for the `reattach_window` (default
@@ -1996,7 +2053,8 @@ Executor-side reconnect (the `ah-enrollment-daemon.service` unit):
   reconnect loop: 1 s, 2 s, 5 s, 10 s, 30 s, 60 s (capped).
 - Each reconnect attempt uses the **current** SVID — the SPIRE
   agent / file-IDP watcher rotates SVIDs in the background, and the
-  daemon renews the SVID it redeemed itself (§3.1.1, §3.7 "Renewal");
+  daemon renews the SVID it redeemed itself (§3.1.1, §3.7 "Renewal"),
+  first renewing it when it is due or has expired;
   the daemon picks up new materials on the next reconnect without
   re-running enrollment, and keeps the live connection across a
   renewal.
@@ -2848,14 +2906,15 @@ in {
 > enrollments in `enrollments.toml`):
 >
 > ```sh
-> ah enroll daemon enable
-> ah enroll install --remote-server https://ap.example.com --name prod \
+> ah login service enable
+> ah login --server https://ap.example.com --enrollment prod \
 >   --identity-provider spiffe --identity-spiffe-socket /run/spire/sockets/agent.sock --default
-> ah enroll install --remote-server https://ap-staging.example.com --name staging
+> ah login --server https://ap-staging.example.com --enrollment staging \
+>   --identity-provider spiffe
 > ```
 >
 > Use the declarative `services.agent-harbor.enrollment-daemon` module on
-> Nix-managed hosts; use `ah enroll` on hosts where the operator manages
+> Nix-managed hosts; use the unattended `ah login` on hosts where the operator manages
 > services imperatively. Both drive the same single host daemon (§2.2/§2.3.2);
 > neither declares a per-server unit.
 >

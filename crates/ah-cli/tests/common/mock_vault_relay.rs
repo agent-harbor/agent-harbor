@@ -63,12 +63,22 @@ pub struct MockVaultRelay {
 impl MockVaultRelay {
     /// Bind an ephemeral loopback port and serve the relay on it.
     pub async fn start() -> Self {
+        Self::start_with_routes(Router::new()).await
+    }
+
+    /// [`Self::start`], also serving `extra` on the same address.
+    ///
+    /// A platform serves its vault relay beside its other endpoints, so a
+    /// suite that signs in through the device grant before syncing mounts its
+    /// stand-in grant routes here and points one server URL at both.
+    pub async fn start_with_routes(extra: Router) -> Self {
         let state = MockState::default();
         let app = Router::new()
             .route("/api/v1/vault/objects", get(list_objects))
             .route("/api/v1/vault/objects/:id", put(put_object).get(get_object))
             .route("/api/v1/llm-proxy/registration", get(get_registration))
-            .with_state(state.clone());
+            .with_state(state.clone())
+            .merge(extra);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock vault relay");
         let base_url = format!("http://{}", listener.local_addr().expect("relay addr"));

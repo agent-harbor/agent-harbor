@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: scheduler built (2026-11-10); open: no production Manager LLM configuration, no item-open signal
   :recorded: 2026-11-05
   :observed_in: agent-harbor inbox @ cc8554b6df5 (code read)
   :area: packages/loop-driver (ManagerHeartbeatRunner, smart-loop strategy), crates/ah-manager-agent/src/decision (DecisionFramework, timing), crates/ah-core/src/task_executor.rs (ExecutorConfig)
@@ -74,3 +74,31 @@
     gives the time for a bias, but no spec names the bias at which the
     Manager acts, so the elapsed delay for an item governed by a curve is
     undefined.
+
+* Decision (2026-11-10)
+
+  The operator decided where the scheduler lives: in Rust, in the REST
+  server and the daemon. It keeps one timer per waiting item, and at the
+  fire time computed by the item's timing mode it calls
+  =DecisionFramework::decide=, for every session the server sees. This is
+  written into =specs/Manager-Agent.md= § The evaluation scheduler. The
+  three questions above are recorded there as proposals, not yet approved.
+
+* Resolution (2026-11-10)
+
+  The scheduler is built in =crates/ah-rest-server/src/evaluation_scheduler.rs=
+  (specs/Manager-Agent.md § The evaluation scheduler, "How it is built"). The
+  three points this issue listed were decided by the operator on 2026-11-10:
+  a deferred evaluation re-plans at the next point on the elapsed schedule;
+  warmth is judged at planning; the elapsed schedule waits for the acting bias
+  (its key and value, manager.acting-bias = 0.5, are proposed for the
+  operator to confirm).
+
+  Two things keep it from changing a shipped daemon or hub, both recorded as
+  ☐ open in that section:
+
+  - No production configuration gives the server a Manager LLM, so the
+    scheduler starts only where a test installs one.
+  - Nothing reports that the operator has an item open, so in production no
+    item is held.
+

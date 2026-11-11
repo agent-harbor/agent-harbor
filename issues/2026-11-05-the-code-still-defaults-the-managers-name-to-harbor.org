@@ -1,4 +1,4 @@
-#+TITLE: The code still defaults the Manager's name to =Harbor= and the leader suffix to =please=, which the approved Manager-naming decisions forbid (MN-Q10: no default name; MN-Q1: the suffix is empty by default)
+#+TITLE: The code still defaults the Manager's name to =Harbor= and the leader suffix to =please=, which the approved Manager-naming decisions forbid (MN-Q10: no configuration default and no fallback name; MN-Q1: the suffix is empty by default)
 
 * Issue
   :PROPERTIES:
@@ -42,14 +42,22 @@
 
 * Expected
 
-  The decisions approved 2026-11-03 by Zahary Karadjov:
+  The decisions approved 2026-11-03 by Zahary Karadjov, as worded since the
+  Manager-naming commit 6e638fa59 (MN-Q18, decided 2026-11-06 by Zahary
+  Karadjov):
 
   - specs/Voice-Channel.md § "Manager Name, Wake Detection and Voice
-    Enrollment" → "The name is the leader token": "there is no default name,
-    neither a configuration default, a fallback, nor a value used before
-    onboarding has run"; § "Desktop Global Audio Entry": "There is no default
-    name: "Harbor" is never a default, a fallback or a suggestion. Until the
-    user has chosen a name, always-on listening does not run".
+    Enrollment" → "The name is the leader token": "The step opens with a
+    suggested name already selected (MN-Q18), which the user confirms or
+    changes; that selection is not a default name. There is no configuration
+    default, no fallback, and no value used before the user has confirmed a
+    name"; § "Desktop Global Audio Entry": "The name has no configuration
+    default and no fallback …, and "Harbor" is never a default, a fallback or
+    a suggestion. Until the user has chosen a name, always-on listening does
+    not run". The onboarding picker's default selection
+    (specs/User-Onboarding.md § "Manager Name and Voice Setup", step 1) lives
+    in the picker only: it is not a value the listener or the configuration
+    may fall back to, so it does not license a code default either.
   - The same section → "Before a name is chosen" (written 2026-11-04 to carry
     out MN-Q10, awaiting the operator's review): the listener does not listen
     for a workspace without a name, does not run at all when no workspace has
@@ -58,14 +66,16 @@
   - § "Configuration" and specs/Configuration.md § "=[voice.desktop]= Section":
     =voice.desktop.leader= has no default; =voice.desktop.leader_suffix=
     defaults to empty (MN-Q1).
-  - specs/Slint-Tier1-Launcher-PRD.md § "Always-On Leader Keyword": "there is
-    no default leader, and =Harbor= is never one. Until a name is chosen the
-    listener does not run."
+  - specs/Slint-Tier1-Launcher-PRD.md § "Always-On Leader Keyword": "the
+    leader has no configuration default and no fallback, and =Harbor= is never
+    one. Until a name is chosen the listener does not run."
 
   How switching always-on on is refused while there is no name, and what the
-  tray item shows then, are open (MN-Q14 in Voice-Channel.md § "Open
-  questions"), so a fix of the refusal's API shape waits for that answer. The
-  default itself does not: no value may stand in for the user's choice.
+  tray item shows then, were decided 2026-11-04 by Zahary Karadjov (MN-Q14,
+  Voice-Channel.md § "Before a name is chosen"): =AlwaysOnVoice= reports
+  =ModeUnavailable::NoManagerName=, rendered "Name your Manager first", and the
+  tray item reads "Listen for your Manager's name", disabled, and opens the
+  naming step when clicked. No value may stand in for the user's choice.
 
 * Evidence
 
@@ -84,7 +94,7 @@
   and remove =LeaderPhraseConfig='s =Default= (tests construct the phrase they
   test explicitly); let the suffix be empty, and format the phrase without a
   separator when it is. With no leader resolved, do not start the always-on
-  thread and report the switch unavailable, in the form MN-Q14 settles. Update
+  thread and report the switch unavailable with =NoManagerName= (MN-Q14). Update
   the =--help= text and docs/research/Linux-Desktop-Audio-Entry.md. Reading the
   saved =voice.desktop.leader= per workspace is the other half, recorded in the
   related issue below.

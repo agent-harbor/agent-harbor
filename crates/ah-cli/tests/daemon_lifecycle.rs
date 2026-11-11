@@ -243,7 +243,16 @@ async fn pid_file_is_atomic_and_well_formed() {
     let raw = std::fs::read_to_string(&env.pid_file).expect("read PID file");
     let parsed: DaemonPidFile = serde_json::from_str(&raw).expect("parse PID file");
     assert_eq!(parsed.pid, std::process::id());
-    assert_eq!(parsed.version, env!("CARGO_PKG_VERSION"));
+    // The PID file's `version` is the payload identity every strict client
+    // compares with its own (f54d688f2c, `specs/Live-Upgrades.md` § Daemon
+    // identity), not the bare crate version: this daemon runs in-process, so
+    // it is the identity `own_payload_version` computes in this process.
+    assert_eq!(parsed.version, daemon::own_payload_version());
+    assert!(
+        parsed.version.starts_with(env!("CARGO_PKG_VERSION")),
+        "the identity starts with this build's version: {}",
+        parsed.version
+    );
     assert!(
         chrono::DateTime::parse_from_rfc3339(&parsed.started_at).is_ok(),
         "started_at must be RFC 3339, got: {}",
@@ -455,7 +464,10 @@ async fn live_pid_file_is_rejected() {
         fleet: None,
         acp_sock: None,
         task_manager_sock: None,
+        database: None,
         build: None,
+        commit: None,
+        log_file: None,
     };
     write_pid_file_atomic(&env.pid_file, &bogus).expect("seed PID file");
 
@@ -498,7 +510,10 @@ async fn stale_pid_file_is_replaced() {
         fleet: None,
         acp_sock: None,
         task_manager_sock: None,
+        database: None,
         build: None,
+        commit: None,
+        log_file: None,
     };
     write_pid_file_atomic(&env.pid_file, &stale).expect("seed stale PID file");
 

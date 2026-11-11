@@ -223,35 +223,39 @@ names only; real speech was not measured.
 ## Admitted suggestion pool
 
 The names onboarding suggests
-(`specs/Voice-Channel.md` → "The suggestion pool"). A name is admitted when it
+(`specs/Voice-Channel.md` → "The suggestion pool"), each under the category
+onboarding's Category dropdown shows it in (MN-Q18,
+`specs/User-Onboarding.md` → "Manager Name and Voice Setup"). The spec's
+table lists the same names, categories and runs; `check_name_pool.py` checks
+that they agree. A name is admitted when it
 meets the bar approved on 2026-11-03 (MN-Q3) in every run that measured it:
 at least 19/24 detected, at least 15/16 heard as the name by Whisper, and no
 false alarm. A name that meets the bar but fails vetting rule 1 on reading is
 listed under [Left out by rule 1](#left-out-by-rule-1) with its reason.
 "Harbor" fails the bar and is never admitted.
 
-| Name    | Style                  | Detected     | Whisper      | Real speech          |
+| Name    | Category               | Detected     | Whisper      | Real speech          |
 | ------- | ---------------------- | ------------ | ------------ | -------------------- |
-| Vega    | classical and stars    | 19/24, 24/24 | 15/16, 16/16 | none on 41 (October) |
-| Electra | classical and stars    | 24/24        | 16/16        | not measured         |
-| Draco   | classical and stars    | 24/24        | 16/16        | not measured         |
-| Apollo  | classical and stars    | 21/24        | 16/16        | not measured         |
-| Argus   | classical and stars    | 21/24        | 16/16        | not measured         |
-| Hermes  | classical and stars    | 21/24        | 16/16        | none on 41           |
-| Onyx    | classical and stars    | 21/24        | 16/16        | none on 41           |
-| Rigel   | classical and stars    | 20/24        | 16/16        | none on 41           |
-| Caspian | classical and stars    | 19/24        | 16/16        | not measured         |
-| Wiggles | pets and playful       | 24/24        | 16/16        | none on 41           |
-| Marbles | pets and playful       | 19/24        | 15/16        | none on 41           |
-| Rufus   | pets and playful       | 24/24        | 16/16        | not measured         |
-| Alfred  | helpers and scientists | 24/24        | 16/16        | none on 41           |
-| Cedric  | helpers and scientists | 24/24        | 16/16        | not measured         |
-| Leopold | helpers and scientists | 21/24        | 16/16        | not measured         |
-| Magnus  | helpers and scientists | 21/24        | 16/16        | not measured         |
-| Silas   | helpers and scientists | 21/24        | 16/16        | not measured         |
-| Morgan  | maritime               | 24/24        | 16/16        | none on 41           |
-| Sparrow | maritime               | 24/24        | 16/16        | none on 41           |
-| Bonny   | maritime               | 22/24        | 16/16        | none on 41           |
+| Vega    | Classical and stars    | 19/24, 24/24 | 15/16, 16/16 | none on 41 (October) |
+| Electra | Classical and stars    | 24/24        | 16/16        | not measured         |
+| Draco   | Classical and stars    | 24/24        | 16/16        | not measured         |
+| Apollo  | Classical and stars    | 21/24        | 16/16        | not measured         |
+| Argus   | Classical and stars    | 21/24        | 16/16        | not measured         |
+| Hermes  | Classical and stars    | 21/24        | 16/16        | none on 41           |
+| Onyx    | Classical and stars    | 21/24        | 16/16        | none on 41           |
+| Rigel   | Classical and stars    | 20/24        | 16/16        | none on 41           |
+| Caspian | Classical and stars    | 19/24        | 16/16        | not measured         |
+| Wiggles | Pets and playful       | 24/24        | 16/16        | none on 41           |
+| Marbles | Pets and playful       | 19/24        | 15/16        | none on 41           |
+| Rufus   | Pets and playful       | 24/24        | 16/16        | not measured         |
+| Alfred  | Helpers and scientists | 24/24        | 16/16        | none on 41           |
+| Cedric  | Helpers and scientists | 24/24        | 16/16        | not measured         |
+| Leopold | Helpers and scientists | 21/24        | 16/16        | not measured         |
+| Magnus  | Helpers and scientists | 21/24        | 16/16        | not measured         |
+| Silas   | Helpers and scientists | 21/24        | 16/16        | not measured         |
+| Morgan  | Maritime               | 24/24        | 16/16        | none on 41           |
+| Sparrow | Maritime               | 24/24        | 16/16        | none on 41           |
+| Bonny   | Maritime               | 22/24        | 16/16        | none on 41           |
 
 20 names. "Real speech" is the false alarms on the developer's 41 recordings;
 the 10 names first measured in November were not checked against real speech
@@ -261,8 +265,14 @@ were never measured against each other's clips, so vetting rule 5 holds
 within each batch but has not been measured across the whole pool. Both gaps
 are closed by one whole-pool run with a real person's recordings (below).
 
+Onboarding suggests all 20 names now, gaps included (MN-Q17, decided
+2026-11-04 by Zahary Karadjov). The spec requires the pool to be grown and
+that whole-pool run with real recordings to be made before onboarding ships
+(`specs/Voice-Channel.md` → "What is suggested now, and what must happen
+before onboarding ships").
+
 This is more than the handful of names first recommended, but it is not yet
-the large set the operator asked for: it gives 3 to 9 names per style, and
+the large set the operator asked for: it gives 3 to 9 names per category, and
 the helpers and scientists group has no scientist (Faraday, Volta, Fermi,
 Turing, Edison and Gauss all failed).
 
@@ -307,7 +317,7 @@ In order:
 ## What makes a good name
 
 - **Two clear syllables with distinct consonants** win (Wiggles, Sprocket,
-  Biscuit, Alfred, Lyra, Onyx). Short is not a penalty; repeated syllables
+  Biscuit, Alfred, Vega, Onyx). Short is not a penalty; repeated syllables
   (Kiki, Zuzu) and vowel-heavy or long names (Orion, Polaris, Athena) are.
 - **It must read as a name, and be rare in conversation.** Ordinary words
   (Mentor, Sage, Flint), homophones (Sirius / serious), very common first
@@ -320,9 +330,16 @@ In order:
 
 ## Recommendation for onboarding
 
-Onboarding shows the whole admitted pool, grouped by style and shuffled
-within each group, plus "Let me choose my own name"; there is no default name
-and nothing is preselected. Then comes the optional "say it five times" check
-with the user's voice, which also warns about sound-alikes for a name the
-user typed. Every name in the suggestion pool is pre-measured with
-`rank-names.sh` and meets the bar above. "Harbor" is never suggested.
+Onboarding asks for the name with two dropdowns on one screen, Category and
+then Name, which lists that category's admitted names and, last, "Let me choose
+my own name" (MN-Q18, decided 2026-11-03 and 2026-11-06 by Zahary Karadjov;
+`specs/User-Onboarding.md` → "Manager Name and Voice Setup"). The step opens
+with a default selection, which the user confirms or changes. The operator
+chose Classical → Lyra; Lyra then failed its second run (above), so the spec
+proposes Classical → Vega, which awaits the operator's confirmation. The
+default selection is not a configuration default: `voice.desktop.leader` has
+none, nothing falls back to a name, and nothing is saved until the user
+confirms the step. Then comes the optional "say it five times" check with the
+user's voice, which also warns about sound-alikes for a name the user typed.
+Every name in the suggestion pool is pre-measured with `rank-names.sh` and
+meets the bar above. "Harbor" is never suggested.

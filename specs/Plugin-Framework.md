@@ -832,7 +832,7 @@ The host defines four kinds. They share the frame/compositing model and differ i
 - **`slot`** is a tiny box in a host-managed inline location. The host
   registers each location and the content it accepts; a manifest names the
   location of each slot it contributes (`"slots": [{ "id": "ci", "location":
-"session-viewer.status-bar" }]`). `[status:proposed]` The first location is
+"session-viewer.status-bar" }]`). The first location is
   `session-viewer.status-bar`: a widget the user names in the status bar's
   template as `<plugin-id>.<id>`. It takes typed content through `slot/upsert`
   (its forms widest first, each a short text with an optional theme role, whether
@@ -884,6 +884,20 @@ first-party server-driven-UI story, the host provides a small client runtime.
   The plugin may therefore use any terminal-rendering library it likes. (A
   structured **cell buffer** is an equivalent wire alternative to a raw ANSI
   byte stream; see [Open Questions](#open-questions).)
+- **Cells.** The parser is the recorder's (the vt100 fork that follows xterm
+  and tmux, [ah-agent-record.md](ah-agent-record.md) § 7.2, "Where the parser
+  follows xterm"), and each cell of its screen is drawn in the box's cell at
+  the same row and column, with the cell's colours and attributes. A cell
+  draws its first character, and a wide cell draws it over both its columns,
+  except a wide cell that holds more than one character: a character with
+  VARIATION SELECTOR-16 or an emoji cluster (a ZWJ sequence, an emoji with a
+  skin-tone modifier, a flag). That cell draws all its characters, without
+  a ZWJ it ends with, when `unicode-width` measures them two columns wide,
+  which ratatui lays out as one grapheme over both columns; the session
+  viewer draws such a cell the same way. Its first character alone can be
+  one column wide (`❤` of `❤️‍🔥`, a regional indicator) and would drop the
+  rest of the cluster. An empty cell, or one starting with a control
+  character, draws a blank.
 - **Focus + input.** When a contribution is focused, `ah-tui` forwards key
   events to the plugin; resize sends new box dimensions so the plugin re-renders
   to the new size.

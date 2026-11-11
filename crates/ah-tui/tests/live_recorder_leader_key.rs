@@ -442,8 +442,9 @@ fn lrk_native_view_routes_bare_keys_to_the_agent_and_followers_to_ah() {
 // LRK-AREQ5: the status row names the leader
 // ---------------------------------------------------------------------------
 
-/// The native row ends with `Ctrl+^ to execute AH commands`; the switch stays
-/// a click target without a key; leader mode lists the followers in order.
+/// The native row ends with `Ctrl+^ to execute AH commands` and shows no
+/// switch affordance (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ4); leader
+/// mode lists the followers in order, the switch among them.
 #[test]
 fn lrk_status_row_names_the_leader_and_lists_followers_in_leader_mode() {
     let mut log =
@@ -457,8 +458,7 @@ fn lrk_status_row_names_the_leader_and_lists_followers_in_leader_mode() {
         idle.ends_with("Ctrl+^ to execute AH commands"),
         "the native row ends with the leader caption: {idle:?}"
     );
-    assert!(idle.contains("Switch to AH TUI"), "{idle:?}");
-    assert!(!idle.contains("F4 Switch to AH TUI"), "{idle:?}");
+    assert!(!idle.contains("Switch to AH TUI"), "{idle:?}");
     assert!(!idle.contains("F10 Close session"), "{idle:?}");
 
     press(&mut log, &mut session, &mut sw, leader());
@@ -867,8 +867,9 @@ fn footer_at(session: &mut SwitchableSession, width: u16) -> String {
 }
 
 /// A live session whose status row carries every indicator: halts, recorded
-/// changes and their disk use, the scroll position (the agent printed more
-/// than a screen) and `Context: N%`.
+/// changes and their disk use, and `N% ctx`. The agent printed more than
+/// a screen, which adds no scroll position to the row
+/// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ2).
 fn busy_live_session() -> SwitchableSession {
     let mut session = live_session(Settings::default());
     for i in 0..300 {
@@ -879,91 +880,119 @@ fn busy_live_session() -> SwitchableSession {
 }
 
 /// At 120 columns, without the inbox segment, the status row shows every
-/// indicator, `Context: N%`, the switch affordance and the leader caption;
-/// narrower rows first shorten the caption to `<leader> AH commands`, then the
-/// affordance to `AH TUI`, before an indicator is cut off; wide rows show the
-/// full forms.
+/// indicator, `N% ctx` and the leader caption, and never a switch
+/// affordance or a scroll position (SVSB-AREQ2, SVSB-AREQ4). Narrowing column
+/// by column follows `specs/Session-Viewer-Status-Bar.md` § "When the row is
+/// too narrow": the caption shortens to `<leader> AH commands` before any
+/// indicator takes a compact form, and to `<leader>` only after the changes
+/// segment gave up its disk size. The exact rows are pinned by
+/// `status_row_layout.rs`.
 #[test]
 fn lrk_status_row_keeps_every_indicator_at_120_columns() {
     let mut log = TestLog::new("lrk_status_row_keeps_every_indicator_at_120_columns");
     let mut session = busy_live_session();
-    let wide = footer_at(&mut session, 160);
-    log.line(format!("160: {wide:?}"));
-    let scroll = wide
-        .split_whitespace()
-        .find(|w| w.contains('/') && w.chars().all(|c| c.is_ascii_digit() || c == '/'))
-        .unwrap_or_else(|| panic!("the scroll indicator is shown: {wide:?}"))
-        .to_string();
-    let indicators = [
-        "halts prevented",
-        "changes recorded",
-        " MB",
-        scroll.as_str(),
-        "Context: ",
-    ];
-    let shows_indicators = |row: &str| {
-        indicators.iter().all(|i| row.contains(i))
-            && row.split("Context: ").nth(1).is_some_and(|rest| {
-                rest.trim_start().chars().take_while(char::is_ascii_digit).count() > 0
-                    && rest.contains('%')
-            })
-    };
-    assert!(shows_indicators(&wide), "{wide:?}");
-    assert!(wide.contains("Switch to AH TUI"), "{wide:?}");
-    assert!(wide.ends_with("Ctrl+^ to execute AH commands"), "{wide:?}");
-
-    let at_120 = footer_at(&mut session, 120);
-    log.line(format!("120: {at_120:?}"));
-    assert!(
-        shows_indicators(&at_120),
-        "every indicator and Context: N% at 120 columns: {at_120:?}"
-    );
-    assert!(at_120.contains("Switch to AH TUI"), "{at_120:?}");
-    assert!(
-        at_120.ends_with("Ctrl+^ to execute AH commands") || at_120.ends_with("Ctrl+^ AH commands"),
-        "{at_120:?}"
-    );
-
-    // Narrowing column by column: the caption shortens first, then the
-    // affordance, and the indicators stay whole while both short forms fit.
-    let mut saw_short_caption = false;
-    let mut saw_short_affordance = false;
-    for width in (60..=120).rev() {
+    let indicators = ["halts prevented", "changes recorded", " MB", "% ctx"];
+    let shows_indicators = |row: &str| indicators.iter().all(|i| row.contains(i));
+    for width in [160, 120] {
         let row = footer_at(&mut session, width);
         log.line(format!("{width}: {row:?}"));
-        let full_caption = row.ends_with("Ctrl+^ to execute AH commands");
-        let short_caption = row.ends_with("Ctrl+^ AH commands");
-        assert!(full_caption || short_caption, "{width}: {row:?}");
-        let full_affordance = row.contains("Switch to AH TUI");
-        if full_caption {
-            assert!(
-                full_affordance && !saw_short_caption,
-                "{width}: the caption shortens before the affordance: {row:?}"
-            );
-        } else {
-            saw_short_caption = true;
-        }
-        if !full_affordance {
-            assert!(
-                short_caption && row.contains(" AH TUI "),
-                "{width}: {row:?}"
-            );
-            saw_short_affordance = true;
-        } else {
-            assert!(
-                !saw_short_affordance,
-                "{width}: the affordance does not grow back as the row narrows: {row:?}"
-            );
-        }
-        if shows_indicators(&row) {
-            continue;
-        }
+        assert!(shows_indicators(&row), "{width}: {row:?}");
         assert!(
-            short_caption && !full_affordance,
-            "{width}: an indicator was cut off before both short forms: {row:?}"
+            row.ends_with("Ctrl+^ to execute AH commands"),
+            "{width}: {row:?}"
         );
     }
-    assert!(saw_short_caption && saw_short_affordance);
+
+    let mut saw_short_caption = false;
+    let mut saw_key_caption = false;
+    for width in (30..=120).rev() {
+        let row = footer_at(&mut session, width);
+        log.line(format!("{width}: {row:?}"));
+        for gone in ["Switch to AH TUI", "AH TUI", "\u{2195}", "/300"] {
+            assert!(!row.contains(gone), "{width}: `{gone}` in {row:?}");
+        }
+        let full_caption = row.ends_with("Ctrl+^ to execute AH commands");
+        let short_caption = row.ends_with("Ctrl+^ AH commands");
+        let key_caption = !full_caption && !short_caption && row.ends_with("Ctrl+^");
+        assert!(
+            full_caption || short_caption || key_caption,
+            "{width}: {row:?}"
+        );
+        if full_caption {
+            assert!(
+                shows_indicators(&row) && !saw_short_caption,
+                "{width}: nothing narrows before the caption: {row:?}"
+            );
+        }
+        saw_short_caption |= short_caption;
+        if key_caption {
+            assert!(
+                !row.contains(" MB"),
+                "{width}: the caption loses its words only after the disk size: {row:?}"
+            );
+            saw_key_caption = true;
+        } else {
+            assert!(
+                !saw_key_caption,
+                "{width}: the caption does not grow back as the row narrows: {row:?}"
+            );
+        }
+    }
+    assert!(saw_short_caption && saw_key_caption);
+}
+
+/// A session run with `--fs-snapshots disable` is not offered the
+/// recorded-changes command (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1):
+/// the palette does not list it, the leader followed by its key runs nothing
+/// (and not the search, whose `Ctrl+S` the key also matches), and the row
+/// shows no changes segment.
+#[test]
+fn lrk_recorded_changes_are_not_offered_without_snapshots() {
+    use ah_tui::view_model::FsSnapshotMode;
+    let mut log = TestLog::new("lrk_recorded_changes_are_not_offered_without_snapshots");
+    let mut session = live_session(Settings::default());
+    session.set_fs_snapshot_mode(FsSnapshotMode::Disabled);
+    let mut sw = RecordingSwitch::default();
+
+    let row = footer(&mut session);
+    log.line(format!("row: {row:?}"));
+    assert!(row.contains("halts prevented"), "{row:?}");
+    assert!(
+        !row.contains("changes recorded") && !row.contains('\u{25F3}'),
+        "{row:?}"
+    );
+
+    press(&mut log, &mut session, &mut sw, leader());
+    let outcome = press(
+        &mut log,
+        &mut session,
+        &mut sw,
+        KeyEvent::new(
+            KeyCode::Char('s'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ),
+    );
+    assert_eq!(
+        outcome,
+        LiveKeyOutcome::Consumed,
+        "leader Ctrl+Shift+S runs nothing"
+    );
+
+    press(&mut log, &mut session, &mut sw, leader());
+    press(&mut log, &mut session, &mut sw, key(KeyCode::Char('?')));
+    let ops: Vec<_> = session.palette().unwrap().entries().iter().map(|e| e.operation).collect();
+    assert!(
+        !ops.contains(&KeyboardOperation::ShowRecordedChanges),
+        "{ops:?}"
+    );
+    assert!(
+        ops.contains(&KeyboardOperation::IncrementalSearchForward),
+        "{ops:?}"
+    );
+
+    // The recorder loop running the operation anyway opens nothing.
+    session.native_mut().run_operation(KeyboardOperation::ShowRecordedChanges);
+    assert!(!session.native().changes_modal_open());
 }
 
 /// A paste while the palette is open goes into its search, one after the

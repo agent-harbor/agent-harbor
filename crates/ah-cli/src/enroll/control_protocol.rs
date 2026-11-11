@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Length-prefixed JSON control-socket protocol used by
-//! `ah server enrollment-agent` and the `ah enroll {reload,status,…}`
+//! `ah server enrollment-agent` and the `ah login {reload,status,…}`
 //! client commands. M9 contract; M10 will extend the response shape
 //! for per-enrollment connection diagnostics.
 //!
@@ -96,7 +96,7 @@ impl std::fmt::Debug for ImportTokenSecret {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EnrollmentStatus {
     pub name: String,
     pub remote_server: String,
@@ -106,7 +106,7 @@ pub struct EnrollmentStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     /// Provenance of the row (Executor-Enrollment.md §2.4.4), so
-    /// `ah enroll list` can tag which enrollments the user manages and which
+    /// `ah login list` can tag which enrollments the user manages and which
     /// the daemon manages on their behalf. `#[serde(default)]` keeps a client
     /// talking to a pre-Fleet-Connect daemon working: the absent field reads
     /// back as `operator`, which is all such a daemon could have had.
@@ -128,13 +128,77 @@ pub struct EnrollmentStatus {
     /// See [`EnrollmentStatus::remint_attempts`].
     #[serde(default)]
     pub remints_succeeded: u64,
+    /// Login-First-Onboarding M6 (Fleet-Observability.md §4.2): where the
+    /// connection loop is in its life. [`EnrollmentStatus::state`] keeps the
+    /// M9 `active|paused` shape older clients decode; this is the finer
+    /// answer to "is this enrollment connected right now". Absent from a
+    /// daemon that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<EnrollmentConnection>,
+    /// The fleet endpoint the connection loop dials: the row's `fleet-url`,
+    /// else its `remote-server` (the connector's own choice), with any
+    /// userinfo, query and fragment removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialed_address: Option<String>,
+    /// RFC 3339 time the current connecting episode began: set when the loop
+    /// starts (or loses its connection) and cleared once a connection is up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connecting_since: Option<String>,
+    /// The number of the connection attempt in progress, or last made, in the
+    /// current connecting episode (1 for the first). `0` before any attempt.
+    #[serde(default)]
+    pub attempt: u32,
+    /// RFC 3339 `notAfter` of the enrollment's identity certificate, when the
+    /// identity is a certificate on this host's disk (the `spiffe` bootstrap
+    /// path and the `files` provider). Absent for `vault` and `exec`, whose
+    /// certificate is fetched on every connect, and before the first SVID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_after: Option<String>,
+    /// Whether [`EnrollmentStatus::not_after`] has passed. Present exactly
+    /// when `not_after` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expired: Option<bool>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EnrollmentStatusState {
+    #[default]
     Active,
     Paused,
+}
+
+/// Where an enrollment's connection loop is (Fleet-Observability.md §4.2).
+///
+/// The public spelling of the pool's runtime state
+/// (`crate::server::enrollment_pool::RuntimeState`). `connected` is published
+/// when the QUIC connection is up, which is before the access point has
+/// answered the `Hello`; a refused identity moves it on to `lost`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EnrollmentConnection {
+    /// Dialing, or waiting out the back-off before the next dial.
+    Connecting,
+    /// The QUIC connection is up.
+    Connected,
+    /// The connection ended and the loop is about to reconnect.
+    Degraded,
+    /// The last attempt failed; the loop retries after its back-off.
+    Lost,
+    /// The enrollment is paused; the loop does not dial.
+    Paused,
+}
+
+impl std::fmt::Display for EnrollmentConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Connecting => "connecting",
+            Self::Connected => "connected",
+            Self::Degraded => "degraded",
+            Self::Lost => "lost",
+            Self::Paused => "paused",
+        })
+    }
 }
 
 /// Bind the Unix-domain control socket. When no group resolution has

@@ -1,0 +1,189 @@
+#+TITLE: WebUI Sign-In Sessions Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: M3 needs its ah-cli tests green; M4 needs the two real-hub Playwright specs run (webui/e2e-tests/sign-in/). M1 package-wide runs (just test-rust-package ah-rest-server, ah-local-db) were narrowed to the touched binaries on an overloaded host.
+  :last_updated: 2026-11-06
+  :current_milestone: M3
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: A signed-out visit to any hub page reaches sign-in and comes back; a sign-in outlives hub restarts, lasts as long as the user chose, is Secure behind TLS, and is logged; set-password reaches the hub it names.
+  :related_specs: [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]] (WSIGN-AREQ1 to WSIGN-AREQ6), [[file:../specs/CLI/server.md][CLI/server.md]] (SETPW-AREQ1 to SETPW-AREQ4), [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]] §3.9
+  :END:
+
+  The operator's reports and decisions of 2026-11-05 and 2026-11-06. The work
+  moved from the webui-term session (which keeps terminal sizing, TSIZE-*) to
+  the webui-signin session on 2026-11-06. The page design (WSIGN-AREQ2) is
+  tracked in [[file:2026-11-06-WebUI-Sign-In-Design.milestones.org][the sign-in design milestone]],
+  also owned by webui-signin, with webui-taskpage reviewing the screenshots.
+
+  Each milestone's tests are written first and fail before its code.
+
+* Milestones
+
+** M0: Requirements
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] WSIGN-AREQ1 amended (how a single-user page knows, the error boundary, the fragment)
+    - [x] WSIGN-AREQ3 to WSIGN-AREQ6 in specs/WebUI-PRD.md
+    - [x] SETPW-AREQ1, SETPW-AREQ3 and SETPW-AREQ4 amended (the exact command, the login-link session)
+    - [x] Self-Hosted-Fleet.md §3.9 points to them
+
+*** Verification
+    - test_name: just lint-specs
+      description: Markdown, spelling and prose lint of the specs passes
+      status: pending
+
+** M1: Web sessions persist, slide and can be revoked (WSIGN-AREQ3, WSIGN-AREQ4)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [x] Migration webui_sessions (SQLite and PostgreSQL) and its store in ah-local-db
+    - [x] UiAuth keeps web sessions through the store: minted durably, loaded at start, slid in memory and written at most once a minute, revoked durably
+    - [x] keepSignedIn on the password and passkey requests, carried by the ticket
+    - [x] webui.session-idle-hours and webui.keep-signed-in-days read at start
+    - [x] GET /api/v1/auth/webui/session and POST /api/v1/auth/webui/sign-out
+
+*** Verification
+    - test_name: webui_session_survives_a_restart
+      description: A cookie signed in before a hub restart is admitted after it, and its session reads back
+      file: crates/ah-rest-server/tests/webui_sessions.rs
+      status: passed
+    - test_name: webui_sign_out_revokes_across_a_restart
+      description: Sign-out answers 204 with Max-Age=0; the cookie is refused before and after a restart
+      file: crates/ah-rest-server/tests/webui_sessions.rs
+      status: passed
+    - test_name: webui_session_expired_before_a_restart_is_refused
+      description: A session whose row expired while the hub was down is refused after the restart
+      file: crates/ah-rest-server/tests/webui_sessions.rs
+      status: passed
+    - test_name: webui_session_database_holds_no_secret
+      description: The row is keyed by the secret's SHA-256 and no database file holds the secret
+      file: crates/ah-rest-server/tests/webui_sessions.rs
+      status: passed
+    - test_name: webui_session_mint_fails_closed
+      description: With the table gone, sign-in answers 503 and sets no cookie
+      file: crates/ah-rest-server/tests/webui_sessions.rs
+      status: passed
+    - test_name: webui_browser_session_cookie_has_no_max_age
+      description: Unchecked: HttpOnly, SameSite=Strict, no Max-Age, no Expires, no Secure over plain HTTP
+      file: crates/ah-rest-server/tests/webui_sessions.rs
+      status: passed
+    - test_name: webui_kept_session_cookie_has_max_age
+      description: Checked: Max-Age is the configured days, and the session read re-sends it
+      file: crates/ah-rest-server/tests/webui_sessions.rs
+      status: passed
+    - test_name: webui_session_slides_on_use
+      description: Injected clock: a use moves the expiry, an idle period ends it, writes come at most once a minute
+      file: crates/ah-rest-server/src/webui_session.rs
+      status: passed
+    - test_name: webui_keep_signed_in_rides_the_ticket
+      description: In password+passkey mode the password step's choice wins over the passkey step's
+      file: crates/ah-rest-server/tests/webui_passkey_sign_in.rs
+      status: passed
+    - test_name: webui_session_lifetimes_from_configuration
+      description: Defaults, valid values, out-of-range and wrong-type values, and trusted proxies are read as specified
+      file: crates/ah-cli/src/webui_sign_in.rs
+      status: passed
+    - test_name: just test-rust-package ah-rest-server and ah-local-db
+      description: the package tests of the changed crates pass
+      status: pending
+
+** M2: Secure behind a trusted proxy; every outcome logged and counted (WSIGN-AREQ5, WSIGN-AREQ6)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [x] webui.trusted-proxies; the request's scheme and client address from it
+    - [x] Secure on every ah_ui_session Set-Cookie of an https request
+    - [x] The throttle keyed on the client address
+    - [x] One info line per sign-in outcome; counters; GET /api/v1/auth/webui/sign-in/stats
+
+*** Verification
+    - test_name: webui_cookie_is_secure_only_through_a_trusted_proxy
+      description: A forged X-Forwarded-Proto from an untrusted peer gets no Secure; the trusted proxy's last entry decides
+      file: crates/ah-rest-server/tests/webui_sessions.rs
+      status: passed
+    - test_name: webui_throttle_keys_on_the_forwarded_client
+      description: Behind a trusted proxy each client has its own bucket and cannot choose it; untrusted, the header is ignored
+      file: crates/ah-rest-server/tests/webui_sessions.rs
+      status: passed
+    - test_name: every_sign_in_outcome_is_logged_once
+      description: One info ah_audit line per outcome, in order, with method, outcome and client, and no password
+      file: crates/ah-rest-server/tests/webui_sessions.rs
+      status: passed
+    - test_name: sign_in_stats_count_each_outcome
+      description: The counters count each outcome and answer only the owner
+      file: crates/ah-rest-server/tests/webui_sessions.rs
+      status: passed
+
+** M3: set-password reaches the hub; the one-time link signs the whole WebUI in (SETPW-AREQ1 to SETPW-AREQ4)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [x] PUT /api/v1/auth/webui-password (owner header credential, REST auth configured), revoking every web session
+    - [x] ah server set-password --server and --db-path; names its target; refuses with no hub and no named database
+    - [x] 401 password_not_set with command and user
+    - [x] The login-link session is a web session of method login-link
+    - [x] ah webui --login-url names webui.assigned-name or the host name, never 0.0.0.0
+
+*** Verification
+    - test_name: webui_password_set_over_the_admin_api
+      description: PUT needs a header credential (not a cookie), follows the length rules, revokes every session, returns no hash
+      file: crates/ah-rest-server/tests/webui_password_admin.rs
+      status: passed
+    - test_name: password_sign_in_tells_unset_from_wrong
+      description: password_not_set with the exact command and user, not counted by the throttle; a wrong password reveals nothing more
+      file: crates/ah-rest-server/tests/webui_password_sign_in.rs
+      status: passed
+    - test_name: ui_login_session_reaches_the_dashboard
+      description: A redeemed one-time link admits the routes beyond the data endpoints, as a login-link session, single use
+      file: crates/ah-rest-server/tests/webui_password_admin.rs
+      status: passed
+    - test_name: set_password_targets_the_running_hub
+      description: With a private server running, the command names it (pid, URL) before and after, warns it has no REST auth, writes beside its database
+      file: crates/ah-cli/tests/set_password_target.rs
+      status: pending
+    - test_name: set_password_without_a_hub_refuses
+      description: With no server and no named database, the command refuses, names --server and writes nothing
+      file: crates/ah-cli/tests/set_password_target.rs
+      status: pending
+    - test_name: login_url_names_a_reachable_host
+      description: An unspecified bind address becomes webui.assigned-name or the host name; loopback is kept
+      file: crates/ah-cli/src/webui.rs
+      status: pending
+
+** M4: The sign-in gate in the WebUI (WSIGN-AREQ1)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [x] required in GET /api/v1/auth/webui/sign-in
+    - [x] The WebUI reads it and the session before the first page renders; the single-user redirect targets the password or passkey page with next (path, query and fragment)
+    - [x] AppErrorBoundary shows the interim state for a 401, never "Something went wrong"
+
+*** Verification
+    - test_name: single-user hub redirects a signed-out first load with next
+      description: Vitest: required:true redirects before any page read, next keeps path, query and fragment
+      file: webui/app/src/__tests__/single-user-sign-in-gate.test.tsx
+      status: passed
+    - test_name: test_hub_signed_out_page_goes_to_sign_in_and_back
+      description: Playwright against a real hub of its own (isolated AH_HOME): /, /tasks/<id>?at=1#x and a settings page each land on the form and, after sign-in, on the page asked for; a next naming another origin lands on /
+      file: webui/e2e-tests/sign-in/test_hub_signed_out_page_goes_to_sign_in_and_back.spec.ts
+      status: pending

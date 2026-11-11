@@ -81,6 +81,8 @@ pub fn session_event_kind_tag(event: &ah_rest_api_contract::SessionEvent) -> u8 
         SessionEvent::Delegation(_) => EVENT_TAG_SUB_AGENT_START,
         SessionEvent::Orchestration(_) => EVENT_TAG_SESSION_INFO,
         SessionEvent::LlmRequest(_) => EVENT_TAG_AGENT_MESSAGE,
+        // Written beside the `LlmRequest` it accounts for, with the same tag.
+        SessionEvent::LlmUsage(_) => EVENT_TAG_AGENT_MESSAGE,
         SessionEvent::ContextFiles(_) => EVENT_TAG_AGENT_MESSAGE,
         SessionEvent::FleetFence(_) | SessionEvent::FleetHost(_) => EVENT_TAG_SESSION_INFO,
         SessionEvent::SessionStarted(_)
@@ -111,7 +113,9 @@ pub fn session_event_kind_tag(event: &ah_rest_api_contract::SessionEvent) -> u8 
         SessionEvent::SessionGitCommitAttributed(_)
         | SessionEvent::SessionPullRequestAttributed(_)
         | SessionEvent::SessionRepoInventorySample(_)
-        | SessionEvent::SessionDeepResearchCompleted(_) => EVENT_TAG_SESSION_INFO,
+        | SessionEvent::SessionGitCommitPatchId(_)
+        | SessionEvent::SessionDeepResearchCompleted(_)
+        | SessionEvent::AgentCacheReport(_) => EVENT_TAG_SESSION_INFO,
     }
 }
 

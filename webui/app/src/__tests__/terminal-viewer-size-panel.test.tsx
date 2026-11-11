@@ -6,8 +6,9 @@
  * place of the activity column; when a sidebar opens or closes the column, the
  * panel keeps its font fixed ("the browser should not scale the font",
  * operator, 2026-11-05), computes the cols x rows its pane holds and reports
- * them as this viewer's size. It never sends a resize to the agent's pty: the
- * terminal sizing work takes the minimum over the active viewers.
+ * them as this viewer's size, on the terminal socket as a `viewer` report
+ * (specs/WebUI-Terminal-Size.md, TSIZE-AREQ2). It never sends a resize to the
+ * agent's pty: the server takes the minimum over the active viewers.
  *
  * This renders the REAL {@link TerminalPanel}. Mocks, and why: xterm.js (it
  * needs a canvas and real layout; the mock renders a screen element whose size
@@ -114,16 +115,22 @@ afterEach(() => {
   xterm.term = undefined;
 });
 
-function fakeSocket(): TerminalSocket & { sent: unknown[] } {
-  const sent: unknown[] = [];
+function fakeSocket(): TerminalSocket & { sent: string[]; open(): void } {
+  const sent: string[] = [];
+  const listeners = new Map<string, Array<(event: { data: string }) => void>>();
   return {
     sent,
-    addEventListener() {},
-    send(payload: unknown) {
+    addEventListener(type: string, handler: (event: { data: string }) => void) {
+      listeners.set(type, [...(listeners.get(type) ?? []), handler]);
+    },
+    send(payload: string) {
       sent.push(payload);
     },
     close() {},
-  } as unknown as TerminalSocket & { sent: unknown[] };
+    open() {
+      for (const handler of listeners.get('open') ?? []) handler({ data: '' });
+    },
+  } as unknown as TerminalSocket & { sent: string[]; open(): void };
 }
 
 /** The pane gets this content size, as the browser lays it out in the column. */
@@ -165,6 +172,8 @@ describe('TDP-AREQ10: the terminal keeps its font and reports its size', () => {
     sizePane(560, 700);
     fire();
     expect(reports.at(-1)).toEqual({ cols: 71, rows: 44 });
+    // ...and the pane says so, for anything that watches it (the e2e checks).
+    expect(screen.getByTestId('terminal-panel').getAttribute('data-viewer-size')).toBe('71x44');
 
     // It closes again.
     sizePane(900, 700);
@@ -191,8 +200,17 @@ describe('TDP-AREQ10: the terminal keeps its font and reports its size', () => {
 
   it('tdp_areq10_sidebar_toggle_does_not_resize_agent_pty', async () => {
     const socket = await mountPanel(() => undefined);
+    sizePane(900, 700);
+    socket.open();
     sizePane(400, 300);
     observers.forEach(callback => callback());
-    expect(socket.sent, 'nothing is sent upstream when the pane changes size').toHaveLength(0);
+    // Longer than the viewer report's 150 ms debounce.
+    await new Promise(resolve => setTimeout(resolve, 200));
+    // Only this viewer's reports go upstream, with the grid its pane holds;
+    // the server decides the pty's size.
+    expect(socket.sent.map(frame => JSON.parse(frame))).toEqual([
+      { type: 'viewer', cols: 115, rows: 44, active: true },
+      { type: 'viewer', cols: 51, rows: 19, active: true },
+    ]);
   });
 });

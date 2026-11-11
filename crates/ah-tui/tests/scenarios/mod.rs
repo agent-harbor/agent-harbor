@@ -15,9 +15,11 @@
 //! - `plan_card`: Plan entries and updates
 //! - `user_input`: User input card scenarios
 
+pub mod activity_fidelity;
 pub mod command_execution;
 pub mod dual_ui_parity;
 pub mod file_operations;
 pub mod plan_card;
+pub mod preservation;
 pub mod thought_card;
 pub mod user_input;

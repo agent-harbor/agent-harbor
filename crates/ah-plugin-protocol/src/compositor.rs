@@ -61,6 +61,40 @@ pub fn cell_modifiers(cell: &vt100::Cell) -> Modifier {
     modifiers
 }
 
+/// The text a vt100 cell is drawn with in a ratatui buffer
+/// (`specs/Plugin-Framework.md`, "The Frame Protocol", TUI "Cells"; the
+/// session viewer follows the same rule, `specs/ah-agent-record.md` § 7.2).
+///
+/// A cell draws its first character, which ratatui lays out over both
+/// columns of a wide cell. A wide cell holding more than one character (a
+/// character the parser made wide with VARIATION SELECTOR-16, or an emoji
+/// cluster: a ZWJ sequence, an emoji with a skin-tone modifier, a flag)
+/// draws them all, which ratatui lays out as one grapheme two columns wide,
+/// when `unicode-width` measures them two columns wide and `in_last_column`
+/// is false: its first character alone can be one column wide (`❤` of
+/// `❤️‍🔥`, a regional indicator). A ZWJ the cluster ends with is left out,
+/// so ratatui does not join the next cell's character to it. A caller whose
+/// parser is wider than the grid the cell was laid out on passes
+/// `in_last_column` for that grid's last column, where the cell was one
+/// column wide. An empty cell, or one starting with a control character,
+/// draws a blank.
+#[must_use]
+pub fn cell_symbol(cell: &vt100::Cell, in_last_column: bool) -> &str {
+    let contents = cell.contents();
+    match contents.chars().next() {
+        Some(c) if !c.is_control() && cell.is_wide() && contents.len() > c.len_utf8() => {
+            let cluster = contents.trim_end_matches('\u{200d}');
+            if !in_last_column && unicode_width::UnicodeWidthStr::width(cluster) == 2 {
+                cluster
+            } else {
+                &contents[..c.len_utf8()]
+            }
+        }
+        Some(c) if !c.is_control() => &contents[..c.len_utf8()],
+        _ => " ",
+    }
+}
+
 /// VT-parse `ansi` sized to `area` and composite the resulting screen into the
 /// buffer, clipped to `area`. `default_bg` is the theme background used for cells
 /// that carry the terminal-default background.
@@ -86,15 +120,15 @@ pub fn composite_ansi_into_rect(ansi: &[u8], area: Rect, buf: &mut Buffer, defau
                 continue;
             };
 
-            let ch = match cell.contents().chars().next() {
-                Some(c) if !c.is_control() => c,
-                _ => ' ',
-            };
+            // The parser has the box's width: a cell in its last column is
+            // never wide, and cell_symbol draws a narrow cell's first
+            // character.
+            let symbol = cell_symbol(cell, false);
             let style = Style::default()
                 .fg(map_fg(cell.fgcolor()))
                 .bg(map_bg(cell.bgcolor(), default_bg))
                 .add_modifier(cell_modifiers(cell));
-            target.set_char(ch);
+            target.set_symbol(symbol);
             target.set_style(style);
         }
     }

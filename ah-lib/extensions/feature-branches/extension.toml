@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extension.toml - the built-in `feature-branches` practice
+# (specs/Enabled-Practices.md, "Branching practices").
+#
+# One named feature branch per change, landing through review. It provides the
+# `branching-model` slot with only the slot's contract options, and declares
+# no landing-branch rules. A feature-branch repository's landing branch is the
+# branch its reviews merge into, which differs between repositories, so
+# `landing-branch` has no default: `ah implement` asks for a designation when
+# task input names none.
+name = "feature-branches"
+title = "Feature branches"
+version = "1.0.0"
+description = "One named feature branch per change, landing through review."
+readme = "README.md"
+categories = ["practice"]
+provides = ["branching-model"]
+
+[[options]]
+key = "landing-branch"
+type = "string"
+label = "Landing branch"
+description = "Default landing branch for milestone files when task input names none: the branch reviewed changes merge into."
+
+[[options]]
+key = "publish-landing-branch-on-start"
+type = "bool"
+label = "Publish the landing branch on start"
+description = "Commit and publish a newly assigned :landing_branch: before dispatching implementation."
+default = false
+
+[[prompt_fragments]]
+id = "branching-rules"
+target = "base"
+roles = ["implementation", "reviewer"]
+order = 200
+path = "prompts/branching-rules.md"

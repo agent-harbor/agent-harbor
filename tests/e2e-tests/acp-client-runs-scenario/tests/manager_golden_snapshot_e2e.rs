@@ -567,9 +567,12 @@ fn assert_or_update_golden_at(
 
 /// Build the DecisionPoint the parked confirmation question corresponds to, with
 /// the feedback id as its request id (so the Manager answer marks THAT request
-/// Answered) and a deterministic neutral context.
+/// Answered) and a deterministic neutral context. The agent is held on an ACP
+/// `session/request_permission`, so the wait is a permission gate: answering
+/// it needs `permissions` (`specs/Agent-Question-Automation.md` § "Answering
+/// a permission gate").
 fn parked_decision_point(fid: i64) -> DecisionPoint {
-    DecisionPoint::parked(fid.to_string(), PARKED_QUESTION, vec![])
+    DecisionPoint::parked_on_permission(fid.to_string(), PARKED_QUESTION, vec![])
 }
 
 /// The deterministic decision context the golden is pinned to (neutral autonomy

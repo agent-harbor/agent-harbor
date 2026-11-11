@@ -67,7 +67,19 @@ let
       ++ map (m: "${m}/package.json\n${builtins.readFile (../. + "/${m}/package.json")}") localMembers
     )
   );
-  # Moved for db609145a3 (`feat(electron): add the Health window with per-issue
+  # Moved for the 0.6.17 version bump, which rewrites the `version` field of
+  # every workspace member's package.json. No dependency changed and yarn.lock
+  # is untouched, so the fixed-output hash below did not move. The platform
+  # input moved with the same bump, to a commit that changes only its
+  # Cargo.lock, so platform/package.json is unchanged too.
+  #
+  # Moved before that for the Electron build fix that added a
+  # `build:electron` script and
+  # dropped `|| true` from `build:dev` in electron-app/package.json. Another
+  # `scripts`-only edit: the dependency SET and yarn.lock are unchanged, so the
+  # fixed-output hash below did not move, for the reason given next.
+  #
+  # Moved before that for db609145a3 (`feat(electron): add the Health window with per-issue
   # fix actions`), which edited two `scripts` entries in
   # electron-app/package.json -- `build` and `build:dev` swap
   # `electron-builder` for a second `vite build --config
@@ -76,11 +88,11 @@ let
   #
   # The review this assertion exists to force, and its answer this time: the
   # dependency SET is UNCHANGED. The fingerprint above hashes each manifest in
-  # full, so a `scripts` edit moves it; `git diff` over that file is six lines
-  # and none of them is a dependency, and yarn.lock is untouched. The offline
-  # cache's content follows resolutions, not scripts, so the fixed-output hash
-  # below correctly did NOT move with this pin -- which is the case the
-  # `just repin-webui-deps` output asks to have explained here.
+  # full, so a `scripts` edit moves it; yarn.lock is untouched, and the
+  # offline cache's content follows resolutions, not scripts, so the
+  # fixed-output hash below correctly did NOT move with this pin. The same
+  # was true of the previous move, db609145a3 (the Health window's `build`
+  # and `build:dev` edits).
   #
   # Contrast the previous move, bd442f4bee, which added `@electron/fuses`
   # (^1.8.0) to electron-app's devDependencies: there the SET changed, so the
@@ -90,7 +102,7 @@ let
   # commit time, and the `webui-deps-pin` pre-push hook evaluates it for the
   # pushed commit, so the next such change is refused there; both name
   # `just repin-webui-deps`, which moves every pin in one step.
-  expectedDependencyManifestFingerprint = "2feda4b58fba1915860bc5776abcc0efb155b837849850e950b04c831046bc67";
+  expectedDependencyManifestFingerprint = "d0c099fbfa78a6292a921324cb06b56b95bb927bc5cb94124579b76dc6625357";
 
   # cp commands that place each workspace member's package.json into a staging
   # dir, used to build the deps-only source for the cache FOD.

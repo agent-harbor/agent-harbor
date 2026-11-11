@@ -1491,6 +1491,53 @@ impl Multiplexer for TmuxMultiplexer {
         Ok(())
     }
 
+    /// `respawn-pane -k`: tmux ends the pane's process and runs `cmd` in the
+    /// same pane (<https://man7.org/linux/man-pages/man1/tmux.1.html>,
+    /// `respawn-pane [-k] [-c start-directory] [-e environment] [-t target-pane]
+    /// [shell-command]`).
+    ///
+    /// The directory and the environment are passed as `split_pane` passes
+    /// them: the directory in tmux's form for this platform, the environment
+    /// inline when it fits tmux's command buffer and through a launcher
+    /// script when it does not. A respawn that cannot carry its environment
+    /// fails rather than starting the viewer without it, so its caller can
+    /// reopen the viewer elsewhere. The pane's own options (`remain-on-exit`)
+    /// survive the respawn.
+    fn respawn_pane(
+        &self,
+        pane: &PaneId,
+        cmd: &str,
+        opts: &CommandOptions,
+    ) -> Result<(), MuxError> {
+        self.ensure_pane_exists(pane)?;
+        let mut args: Vec<String> = vec!["respawn-pane".into(), "-k".into()];
+        if let Some(cwd) = opts.cwd {
+            args.extend_from_slice(&["-c".to_string(), tmux_working_dir_arg(cwd)]);
+        }
+        let large_env = opts.env.filter(|env_vars| !tmux_env_fits_inline(env_vars));
+        if let Some(env_vars) = opts.env.filter(|env_vars| tmux_env_fits_inline(env_vars)) {
+            push_tmux_inline_env_args(&mut args, env_vars);
+        }
+        args.push("-t".into());
+        args.push(pane.to_string());
+        match large_env {
+            Some(env_vars) => {
+                let script = write_env_launcher_script(env_vars, Some(cmd)).ok_or_else(|| {
+                    MuxError::CommandFailed(format!(
+                        "could not write the launcher script carrying {} bytes of environment \
+                         for tmux respawn-pane",
+                        tmux_env_arg_bytes(env_vars)
+                    ))
+                })?;
+                args.push(format!("sh {}", script.display()));
+            }
+            None => args.push(cmd.into()),
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.run_tmux_command(&args)?;
+        Ok(())
+    }
+
     fn focus_window(&self, window: &WindowId) -> Result<(), MuxError> {
         if !is_session_attached(&self.socket, &self.session_name) {
             debug!(
@@ -3284,6 +3331,84 @@ esac
             thread::sleep(Duration::from_millis(100)); // Give time for signal to be processed
             let _ = tmux.run_tmux_command(&["kill-session", "-t", "test-split-cmd"]);
         }
+    }
+
+    /// `respawn_pane` replaces the pane's process in place
+    /// (`specs/Live-Upgrades.md` § Restart in place, OD-3): the pane keeps its
+    /// id, its process is a new one, and that process runs the given command
+    /// with the given environment, in the given directory.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn respawn_pane_replaces_the_process_in_place() {
+        skip_tmux_runtime_tests_on_windows!();
+        skip_in_ci!("tmux not available in CI environment");
+
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let session_name = format!("test-respawn-{timestamp}");
+        let _server_guard = TmuxServerGuard::new();
+        if !TmuxMultiplexer::default().is_available() {
+            return;
+        }
+        let tmux = TmuxMultiplexer::with_session_name(session_name.clone());
+        let window_id = tmux
+            .open_window(&WindowOptions {
+                env: None,
+                title: Some("respawn-test"),
+                cwd: Some(Path::new("/tmp")),
+                profile: None,
+                focus: false,
+                init_command: Some("sleep 300"),
+            })
+            .unwrap();
+        let pane_id = format!("{window_id}.0");
+        let pane_pid = |tmux: &TmuxMultiplexer| {
+            tmux.run_tmux_command(&["display-message", "-p", "-t", &pane_id, "#{pane_pid}"])
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        let before = pane_pid(&tmux);
+
+        let dir = tempfile::tempdir().unwrap();
+        tmux.respawn_pane(
+            &pane_id,
+            "sh -c 'echo respawned-with-$LU_RESPAWN_MARK-in-$(pwd); exec sleep 300'",
+            &CommandOptions {
+                cwd: Some(dir.path()),
+                env: Some(&[("LU_RESPAWN_MARK", "carried")]),
+            },
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let screen = loop {
+            let screen = tmux.run_tmux_command(&["capture-pane", "-p", "-t", &pane_id]).unwrap();
+            if screen.contains("respawned-with-") || std::time::Instant::now() >= deadline {
+                break screen;
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        let after = pane_pid(&tmux);
+        let panes = tmux.list_panes(&window_id).unwrap();
+        let _ = tmux.run_tmux_command(&["kill-session", "-t", &session_name]);
+
+        assert!(panes.contains(&pane_id), "the pane keeps its id: {panes:?}");
+        assert_ne!(before, after, "the pane runs a new process");
+        let canonical = dir.path().canonicalize().unwrap();
+        assert!(
+            screen.contains(&format!(
+                "respawned-with-carried-in-{}",
+                canonical.display()
+            )) || screen.contains(&format!(
+                "respawned-with-carried-in-{}",
+                dir.path().display()
+            )),
+            "the new process runs the command with the given environment, in the given \
+             directory: {screen}"
+        );
     }
 
     /// Verifies command execution and text sending to panes.

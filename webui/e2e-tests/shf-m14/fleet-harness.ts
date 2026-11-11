@@ -15,7 +15,7 @@
  *   QUIC, `AH_API_KEY` authenticated, BYO executors enabled, file-backed
  *   SQLite.
  * - {@link enrollExecutor}: an `ah server enrollment-agent` enrolled through
- *   `ah enroll install --bootstrap-token-file` with a token minted by the
+ *   `ah login --bootstrap-token-file` with a token minted by the
  *   operator route; its stand-in agent records where it ran.
  * - {@link startWorkstation}: an `ah daemon serve` whose `[servers.hub]`
  *   catalog entry reaches the hub with its API key in an `api_key_file`, and
@@ -261,6 +261,8 @@ export async function startHub(root: string, log: TestLog): Promise<Hub> {
   fs.mkdirSync(path.join(home, 'sockets'), { recursive: true });
   const restPort = await freeTcpPort();
   const fleetPort = await freeUdpPort();
+  // Benchmarks that probe the hub from another machine need a reachable listener.
+  const restHost = process.env.AH_BENCH_REST_HOST ?? '127.0.0.1';
   const apiKey = `sk-m14-${randomUUID().replace(/-/g, '')}`;
   const pidFile = path.join(home, 'daemon.pid');
   const restBase = `http://127.0.0.1:${restPort}`;
@@ -270,6 +272,8 @@ export async function startHub(root: string, log: TestLog): Promise<Hub> {
     [
       'server',
       'start',
+      '--rest-host',
+      restHost,
       '--rest-port',
       String(restPort),
       '--fleet-listen',
@@ -373,17 +377,16 @@ export async function enrollExecutor(
   await runAh(
     `enroll-${displayId}`,
     [
-      'enroll',
+      'login',
       '--state-dir',
       stateDir,
       '--control-socket',
       controlSock,
-      'install',
-      '--remote-server',
+      '--server',
       hub.restBase,
       '--fleet-url',
       hub.fleetUrl,
-      '--name',
+      '--enrollment',
       'hub',
       '--identity-provider',
       'spiffe',

@@ -102,6 +102,13 @@ struct ScreenTracker {
     skip: u64,
     /// Whether `model` holds the stream from its first byte.
     complete: bool,
+    /// Whether the recorder announced the agent's terminal size (`PtyResize`).
+    /// Until it does, `model` lays the output out on its default 80x24 grid,
+    /// which is not the grid the agent drew on: a recorder built before it
+    /// announced its size on connecting never does, unless the agent's
+    /// terminal is resized (2026-11-05: a 197-column session painted on
+    /// 80 columns).
+    sized: bool,
 }
 
 impl ScreenTracker {
@@ -112,6 +119,7 @@ impl ScreenTracker {
             offset: None,
             skip: 0,
             complete: true,
+            sized: false,
         }
     }
 
@@ -147,11 +155,19 @@ impl ScreenTracker {
     }
 
     /// Whether the model shows what the session's terminal shows. Besides
-    /// `complete`, the model must have seen the stream at all: an entry made
-    /// for a follower before any recorder spoke to this server (it just
-    /// restarted, or the entry was swept) is blank, not the session's screen.
+    /// `complete` and `sized`, the model must have seen the stream at all: an
+    /// entry made for a follower before any recorder spoke to this server (it
+    /// just restarted, or the entry was swept) is blank, not the session's
+    /// screen. When it is not trustworthy, the snapshot is rebuilt from the
+    /// session's `recording.ahr`, which records the agent's size.
     fn trustworthy(&self) -> bool {
-        self.complete && (self.offset.is_some() || self.model.has_output())
+        self.complete && self.sized && (self.offset.is_some() || self.model.has_output())
+    }
+
+    /// The agent's terminal is `cols`x`rows` from here on.
+    fn resize(&mut self, cols: u16, rows: u16) {
+        self.model.resize(cols, rows);
+        self.sized = true;
     }
 }
 
@@ -382,7 +398,7 @@ impl TaskSocketHub {
             }
             TaskManagerMessage::PtyResize((cols, rows)) => {
                 terminal.last_size = Some((*cols, *rows));
-                terminal.screen.model.resize(*cols, *rows);
+                terminal.screen.resize(*cols, *rows);
             }
             TaskManagerMessage::PtyExit(_) => {
                 terminal.ended_at = Some(now);
@@ -943,6 +959,7 @@ mod tests {
         let hub = TaskSocketHub::new();
         let session = "sess-offsets";
         hub.record(session, TaskManagerMessage::BacklogFloor(0)).await;
+        hub.record(session, TaskManagerMessage::PtyResize((80, 24))).await;
         hub.record(session, TaskManagerMessage::PtyData(b"abc".to_vec())).await;
         hub.record(session, TaskManagerMessage::PtyData(b"def".to_vec())).await;
         // Reconnect: resend from 2 ("cdef"), then new output.
@@ -979,6 +996,7 @@ mod tests {
         let hub = TaskSocketHub::new();
         let session = "sess-exited";
         hub.record(session, TaskManagerMessage::BacklogFloor(0)).await;
+        hub.record(session, TaskManagerMessage::PtyResize((80, 24))).await;
         hub.record(session, TaskManagerMessage::PtyData(b"done".to_vec())).await;
         hub.record(session, TaskManagerMessage::PtyExit(3)).await;
         let snapshot = hub.subscribe_screen(session).await.snapshot.expect("complete");
@@ -994,6 +1012,7 @@ mod tests {
         let hub = TaskSocketHub::new();
         let session = "sess-resend";
         hub.record(session, TaskManagerMessage::BacklogFloor(0)).await;
+        hub.record(session, TaskManagerMessage::PtyResize((80, 24))).await;
         hub.record(session, TaskManagerMessage::PtyData(b"abcdef".to_vec())).await;
         // Reconnect: resend from 2; part of it has arrived.
         hub.record(session, TaskManagerMessage::BacklogFloor(2)).await;
@@ -1028,7 +1047,38 @@ mod tests {
         assert!(subscription.snapshot.is_none());
         assert_eq!(subscription.raw.floor, None);
         hub.record("sess-unheard", TaskManagerMessage::BacklogFloor(0)).await;
+        hub.record("sess-unheard", TaskManagerMessage::PtyResize((80, 24))).await;
         assert!(hub.subscribe_screen("sess-unheard").await.snapshot.is_some());
+    }
+
+    /// A recorder built before recorders announced their size on connecting
+    /// (2026-11-05: session 1655739a, recorded since before the daemon's
+    /// upgrade) never sends a `PtyResize` unless its terminal is resized. The
+    /// hub then modelled a 197-column agent on its default 80x24 grid and
+    /// offered that as the session's screen. A model that never learned the
+    /// agent's size offers no snapshot (the caller rebuilds one from the
+    /// recording, which records the size) until the size is announced.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_model_that_never_learned_the_agents_size_offers_no_snapshot() {
+        let hub = TaskSocketHub::new();
+        let session = "sess-unsized";
+        hub.record(session, TaskManagerMessage::BacklogFloor(0)).await;
+        hub.record(session, TaskManagerMessage::PtyData(vec![b'x'; 197])).await;
+        let subscription = hub.subscribe_screen(session).await;
+        assert!(
+            subscription.snapshot.is_none(),
+            "an 80x24 guess is not the agent's screen"
+        );
+        assert_eq!(
+            subscription.raw.floor,
+            Some(0),
+            "the caller rebuilds from the recording"
+        );
+
+        hub.record(session, TaskManagerMessage::PtyResize((197, 42))).await;
+        let snapshot = hub.subscribe_screen(session).await.snapshot.expect("sized now");
+        assert_eq!(snapshot[0], TaskManagerMessage::PtyResize((197, 42)));
     }
 
     /// A stream that starts again after an exit (the recorder came back)
@@ -1039,6 +1089,7 @@ mod tests {
         let hub = TaskSocketHub::new();
         let session = "sess-again";
         hub.record(session, TaskManagerMessage::BacklogFloor(0)).await;
+        hub.record(session, TaskManagerMessage::PtyResize((80, 24))).await;
         hub.record(session, TaskManagerMessage::PtyData(b"one".to_vec())).await;
         hub.record(session, TaskManagerMessage::PtyExit(0)).await;
         hub.record(session, TaskManagerMessage::BacklogFloor(1)).await;

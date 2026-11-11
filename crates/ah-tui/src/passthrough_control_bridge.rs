@@ -57,6 +57,20 @@ pub struct BridgeConfig {
     pub session_socket: PathBuf,
     /// The PTY's size at spawn.
     pub pty_size: (u16, u16),
+    /// The recorder's upgrade driver, when it has one: where the task
+    /// manager's `PrepareUpgrade` requests go, and where the frames the
+    /// driver wants delivered to the task manager (`UpgradePrepared`,
+    /// `RunnerReplacing`) come from.
+    pub upgrade: Option<BridgeUpgrade>,
+}
+
+/// The bridge's two ends of the recorder's upgrade driver
+/// (`specs/Live-Upgrades.md` § Stop and resume, steps 1 and 2).
+pub struct BridgeUpgrade {
+    /// `PrepareUpgrade` requests read from the control link.
+    pub requests: mpsc::UnboundedSender<ah_core::task_manager_wire::PrepareUpgradePayload>,
+    /// Frames for the task manager, delivered reliably and in order.
+    pub frames: mpsc::UnboundedReceiver<TaskManagerMessage>,
 }
 
 /// Run the bridge until the recorder's session socket goes away (the
@@ -65,6 +79,11 @@ pub async fn run(config: BridgeConfig) {
     let (inject_tx, mut inject_rx) = mpsc::unbounded_channel();
     let (signal_tx, mut signal_rx) = mpsc::unbounded_channel();
     let (resize_tx, mut resize_rx) = mpsc::unbounded_channel();
+    // Without a driver, requests go nowhere (the receiver is dropped).
+    let (prepare_tx, upgrade_frames) = match config.upgrade {
+        Some(BridgeUpgrade { requests, frames }) => (requests, Some(frames)),
+        None => (mpsc::unbounded_channel().0, None),
+    };
     let link = Arc::new(RecorderControlLink::spawn(
         LinkConfig {
             socket: config.task_manager_socket.clone(),
@@ -78,8 +97,20 @@ pub async fn run(config: BridgeConfig) {
             inject: inject_tx,
             signal: signal_tx,
             resize: resize_tx,
+            prepare: prepare_tx,
         },
     ));
+    // The driver's frames reach the task manager whether or not the session
+    // socket is connected at the moment: the socket is released while a
+    // session is handed over.
+    let upgrade_forwarder = upgrade_frames.map(|mut frames| {
+        let link = Arc::clone(&link);
+        tokio::spawn(async move {
+            while let Some(frame) = frames.recv().await {
+                link.send_frame(frame).await;
+            }
+        })
+    });
 
     // What has been handed to the link, kept across connections so a
     // reconnect's resent backlog is not forwarded twice.
@@ -144,6 +175,10 @@ pub async fn run(config: BridgeConfig) {
         debug!(session_id = %config.session_id, "session socket closed; reconnecting");
     }
     info!(session_id = %config.session_id, "headless recording ended; closing its control link");
+    if let Some(forwarder) = upgrade_forwarder {
+        forwarder.abort();
+        let _ = forwarder.await;
+    }
     match Arc::try_unwrap(link) {
         Ok(link) => link.close(CLOSE_TIMEOUT).await,
         Err(_) => debug!("the control link is still shared; it closes when dropped"),
@@ -322,6 +357,7 @@ mod tests {
             session_id: "ses-bridge".into(),
             session_socket: session_path.clone(),
             pty_size: (80, 24),
+            upgrade: None,
         }));
 
         // The task manager side: a registration, the floor and the spawn size.
@@ -446,6 +482,7 @@ mod tests {
             session_id: "ses-resend".into(),
             session_socket: session_path.clone(),
             pty_size: (80, 24),
+            upgrade: None,
         }));
         let mut control = accept_control(&mut tm).await;
 
@@ -525,6 +562,7 @@ mod tests {
             session_id: "ses-input".into(),
             session_socket: session_path.clone(),
             pty_size: (80, 24),
+            upgrade: None,
         }));
         let mut control = accept_control(&mut tm).await;
         let follower = accept(&mut session).await;
@@ -547,5 +585,50 @@ mod tests {
             next_frame(&mut follower).await,
             TaskManagerMessage::InjectInput(b"kept".to_vec())
         );
+    }
+    /// A headless recording's upgrade driver is wired through the bridge: the
+    /// task manager's `PrepareUpgrade` reaches the driver's request channel,
+    /// and the frames the driver hands the bridge (`RunnerReplacing`,
+    /// `UpgradePrepared`) reach the task manager in order, also while the
+    /// session socket cannot be reached.
+    #[tokio::test]
+    async fn the_bridge_carries_prepare_upgrade_to_the_driver_and_its_frames_back() {
+        use ah_core::task_manager_wire::{
+            PrepareUpgradePayload, RunnerReplacingPayload, UpgradePreparedPayload,
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tm_path = dir.path().join("tm.sock");
+        let session_path = dir.path().join("sess.sock");
+        let mut tm = ah_core::task_manager_ipc::IpcListener::bind(&tm_path).expect("bind tm");
+        let (requests, mut requested) = mpsc::unbounded_channel();
+        let (frames_tx, frames) = mpsc::unbounded_channel();
+        // No session socket is ever served: the frames must not depend on it.
+        let _bridge = tokio::spawn(run(BridgeConfig {
+            task_manager_socket: tm_path.clone(),
+            session_id: "ses-upgrade".into(),
+            session_socket: session_path,
+            pty_size: (80, 24),
+            upgrade: Some(BridgeUpgrade { requests, frames }),
+        }));
+        let mut control = accept_control(&mut tm).await;
+
+        let request = PrepareUpgradePayload::new("/new/claude", "/new/ah");
+        TaskManagerMessage::PrepareUpgrade(request.clone())
+            .write_to(&mut control)
+            .await
+            .expect("send the request");
+        let routed = tokio::time::timeout(Duration::from_secs(10), requested.recv())
+            .await
+            .expect("routed in time")
+            .expect("open");
+        assert_eq!(routed, request);
+
+        let fence =
+            TaskManagerMessage::RunnerReplacing(RunnerReplacingPayload::upgrade(1, "1", "?"));
+        let answer = TaskManagerMessage::UpgradePrepared(UpgradePreparedPayload::fenced());
+        frames_tx.send(fence.clone()).unwrap();
+        frames_tx.send(answer.clone()).unwrap();
+        assert_eq!(next_frame(&mut control).await, fence);
+        assert_eq!(next_frame(&mut control).await, answer);
     }
 }

@@ -671,4 +671,38 @@ describe('SessionCard ViewModel Tests', () => {
       expect(local.truncatedPrompt).toBe('claude-code session');
     });
   });
+
+  // Live Upgrades: the session list shows what `ah session list` prints in
+  // its UPGRADE column, and `reconnecting`.
+  describe('Upgrade state', () => {
+    it('carries the upgrade state of a running session to the view', () => {
+      const vm = new SessionCardVM(
+        createTestConfig({
+          session: createTestSession({
+            agent: { type: 'claude-code', version: '2.1.312' },
+            agent_upgrade_pending: true,
+            reconnecting: true,
+          }),
+        }),
+      );
+      expect(vm.viewProps.upgradeState).toEqual({
+        reconnecting: true,
+        upgrade: { kind: 'agent-pending', label: 'pending agent 2.1.312→?' },
+      });
+    });
+
+    it('follows the live status, not the one the session was listed with', () => {
+      const vm = new SessionCardVM(
+        createTestConfig({
+          session: createTestSession({ status: 'running', runner_behind: true }),
+          sessionStatus: 'completed',
+        }),
+      );
+      expect(vm.viewProps.upgradeState).toBeNull();
+    });
+
+    it('has none for a session with no mark', () => {
+      expect(new SessionCardVM(createTestConfig()).viewProps.upgradeState).toBeNull();
+    });
+  });
 });

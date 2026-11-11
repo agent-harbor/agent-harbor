@@ -7,13 +7,14 @@
 //! These tests drive the Runner with stub clock + dispatcher and
 //! assert:
 //!
-//!   * A dispatch error whose message carries the spec-canonical
-//!     `"NoMatchingExecutor"` substring lands on the run row's
-//!     `failure_reason` column (verification point 25).  When the
-//!     parent task has `notify_on_failure = true`, the Runner emits
-//!     the spec's notification intent on its tracing-target log
-//!     stream (the Notification Routing wire is deferred -- see the
-//!     §S.8 deferred-work block for the integration plan).
+//!   * A dispatch that fails with the typed
+//!     [`DispatchError::NoMatchingExecutor`] lands on the run row's
+//!     `failure_reason` column (verification point 25), and, because the
+//!     parent task has `notify_on_failure = true`, the Runner publishes
+//!     exactly one `ScheduledTaskFailed` notification through the
+//!     dispatcher's `notify_failure` hook (the server's dispatcher routes
+//!     it through Notification Routing; the real-server path is covered by
+//!     `e2e_scheduler_defects_fixed`).
 //!   * The timeout watcher flips a row whose
 //!     `started_at + timeout_secs < now` to `Failed` with
 //!     `failure_reason = "Timeout"` (verification point 26).
@@ -112,9 +113,10 @@ where
     }
 }
 
-/// Verification 25: a dispatch error carrying the `NoMatchingExecutor`
-/// marker substring lands as `failure_reason = "NoMatchingExecutor"`
-/// on the run row.
+/// Verification 25: a dispatch that fails with no matching executor
+/// lands as `failure_reason = "NoMatchingExecutor"` on the run row and
+/// publishes one notification (issue
+/// `2026-10-11-scheduled-run-failures-are-neither-classified-nor-notified`).
 #[tokio::test]
 #[file_serial(scheduled_tasks_runtime)]
 async fn scheduled_run_failure_emits_notification() {
@@ -130,24 +132,17 @@ async fn scheduled_run_failure_emits_notification() {
         t0() + ChronoDuration::seconds(2),
         None,
         // Verification 25 requires that notify_on_failure causes the
-        // ScheduledTaskFailed notification intent to be emitted.  The
-        // Notification Routing wire is deferred (see S.8 deferred-work
-        // block); the runtime currently logs the intent on its
-        // tracing target and the run-row failure_reason is the
-        // assertable contract.
+        // ScheduledTaskFailed notification to be published.
         true,
     );
     store.create_task(&task).await.expect("create_task");
 
     let clock = StubClock::new(t0());
-    // The production dispatcher signals an unmatched-executor outcome
-    // by surfacing "NoMatchingExecutor" verbatim in the rejection
-    // message (matches the spec's stable failure_reason tag).
-    let dispatcher = StubFireDispatcher::always_fails(DispatchError::Rejected(
-        "NoMatchingExecutor: no enrolled executor matches \
-             task.required_executor_features={\"gpu\"}"
-            .into(),
-    ));
+    // The production dispatchers map the tasks endpoint's
+    // `no_matching_executor` refusal to this typed error.
+    let dispatcher = StubFireDispatcher::always_fails(DispatchError::NoMatchingExecutor {
+        unmet: vec!["gpu.cuda".to_string()],
+    });
     let (runner, handle) = Runner::new(
         db.pool().clone(),
         clock.clone(),
@@ -184,8 +179,19 @@ async fn scheduled_run_failure_emits_notification() {
         failed.failure_reason
     );
     assert!(
-        failed.error.as_deref().unwrap_or("").contains("NoMatchingExecutor"),
-        "free-text error must still mention the cause for operator visibility"
+        failed.error.as_deref().unwrap_or("").contains("gpu.cuda"),
+        "free-text error must still name the unmet feature for operator visibility: {:?}",
+        failed.error
+    );
+    let notified = dispatcher.notified_snapshot();
+    assert_eq!(
+        notified,
+        vec![(
+            task.id.clone(),
+            failed.id.clone(),
+            Some("NoMatchingExecutor".to_string())
+        )],
+        "exactly one ScheduledTaskFailed notification for the failed run"
     );
 
     drop(_wakeup_tx);

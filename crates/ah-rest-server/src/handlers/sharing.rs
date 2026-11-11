@@ -815,7 +815,7 @@ pub async fn stream_permalink(
     )
     .await;
 
-    build_session_event_sse(&state, &session_id, after, redact).await
+    build_session_event_sse(&state, &session_id, after, redact, None).await
 }
 
 // ── Collaborative Driving (M8) ───────────────────────────────────────────────

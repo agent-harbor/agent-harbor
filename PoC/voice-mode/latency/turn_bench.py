@@ -555,6 +555,169 @@ def determinism(runs_by_config: dict) -> dict:
     return out
 
 
+# A measured stall counts as one when it is longer than the feed lag m4's
+# idle rule allows (guard.IdleThreshold.feed_lag_max): below it, the feeding
+# kept real time by the definition every m4 run is held to.
+STALL_MIN_SECS = guard.IdleThreshold().feed_lag_max
+
+
+def _stale_verdicts(rec: dict) -> dict:
+    """seq -> (judging event, verdict event, the "resumed" event between
+    them) for each verdict of a record that went stale because speech resumed
+    before it arrived."""
+    events = rec.get("events") or []
+    out = {}
+    for i, e in enumerate(events):
+        if e.get("kind") != "verdict" or not str(e.get("outcome", "")).startswith("stale: speech resumed"):
+            continue
+        judging = next((x for x in events[:i] if x.get("kind") == "judging" and x.get("seq") == e.get("seq")), None)
+        if judging is None:
+            continue
+        j = events.index(judging)
+        resumed = next((x for x in events[j:i] if x.get("kind") in ("resumed", "retracted")
+                        and (x.get("kind") == "resumed" or x.get("how") == "speech resumed")), None)
+        out[e["seq"]] = (judging, e, resumed)
+    return out
+
+
+def _pause_of(pos, pauses):
+    """The labelled pause a position belongs to (analyze()'s attribution)."""
+    starts = [i for i, p in enumerate(pauses) if p["start"] <= pos]
+    return starts[-1] if starts else None
+
+
+def explain_by_stall(runs: list[dict], utt: str, labels: dict) -> dict:
+    """Whether a disagreement between the runs of one configuration on one
+    utterance is explained by a measured event-loop stall (the operator's
+    answer to Q1, decided 2026-11-07 by Zahary Karadjov; m1-mini mode only).
+
+    It is, exactly when every condition below holds, from what each run's
+    record carries (its events with their wall times and frame numbers, its
+    feed lag and its loop lag during inference):
+    1. Smart Turn said the same thing in every run: the same verdicts (seq,
+       complete or not) at the same audio positions, and, up to the last
+       verdict that went stale, the same probability (to 3 decimals): the
+       model got the same audio and gave the same answer; only when it
+       arrived differs. A later verdict's probability may differ, because a
+       pause held instead of cut leaves more of the turn in the audio the
+       next judgement gets; its outcome (complete or not) may not.
+    2. The runs split into stalled runs and the rest. In a stalled run one or
+       more verdicts went stale because speech resumed before they arrived,
+       where the same verdict was applied in the other runs; the other runs
+       (at least one) agree with each other exactly.
+    3. Each stalled run differs from the others only at the pauses those
+       stale verdicts judged (the same end, the same retractions).
+    4. For each stale verdict:
+       a. the run's event loop stalled: the loop lag measured during this
+          utterance's judgements, and the utterance's feed lag, both exceed
+          STALL_MIN_SECS (m4's feed lag limit);
+       b. the stall falls in this verdict's window: between the judgement's
+          submission and the resumed speech, frame feeding fell behind real
+          time by more than STALL_MIN_SECS (wall time elapsed minus the
+          frames fed × 20 ms; frames are fed every 20 ms while the loop keeps
+          up). The loop's lag samples are not timestamped in the export, so
+          this is the evidence that places the stall inside the window;
+       c. the verdict missed by less than the stall: it arrived after speech
+          resumed by less than the measured loop stall;
+       d. without the stall it would have been in time: in every other run
+          the same judgement took less time (submission to arrival) than
+          speech took to resume in the stalled run.
+    Anything else (a different verdict, a difference elsewhere, a stall too
+    short or outside the window, no stall recorded) is unexplained, and the
+    determinism rule fails as before.
+
+    Returns {"explained": bool, "why": [reasons it is not], "stalls": [one
+    per stale verdict: run, seq, pause, its numbers]}."""
+    why, stalls = [], []
+    recs = {r["name"]: next((x for x in r.get("records") or [] if x.get("utt") == utt), None) for r in runs}
+    analyses = {r["name"]: next((a for a in r.get("analyses") or [] if a["utt"] == utt), None) for r in runs}
+    if any(v is None for v in recs.values()) or any(v is None for v in analyses.values()):
+        return {"explained": False, "why": [f"{utt}: not in every run"], "stalls": []}
+
+    stale = {n: _stale_verdicts(recs[n]) for n in recs}
+    last_stale = max((s for st in stale.values() for s in st), default=0)
+
+    def verdicts(a):
+        return [(v["seq"], v["complete"], v["pos"], (None if v["p"] is None else round(v["p"], 3))
+                 if v["seq"] <= last_stale else "after") for v in a["verdicts"]]
+
+    first = next(iter(analyses.values()))
+    if any(verdicts(a) != verdicts(first) for a in analyses.values()):
+        why.append(f"{utt}: Smart Turn's verdicts differ between the runs (not only their timing)")
+    stalled = {n: {s: v for s, v in st.items() if any(s not in stale[m] for m in recs if m != n)}
+               for n, st in stale.items()}
+    stalled = {n: st for n, st in stalled.items() if st}
+    others = [n for n in recs if n not in stalled]
+    if not stalled:
+        why.append(f"{utt}: no run had a verdict go stale that the other runs applied")
+    if not others:
+        why.append(f"{utt}: no run without a stale verdict to compare with")
+    if why:
+        return {"explained": False, "why": why, "stalls": []}
+    ref = signature(analyses[others[0]])
+    for n in others[1:]:
+        if signature(analyses[n]) != ref:
+            why.append(f"{utt}: the runs without a stale verdict ({others[0]}, {n}) disagree too")
+    pauses = labels["pauses"]
+    for n, st in stalled.items():
+        rec, sig = recs[n], signature(analyses[n])
+        judged = {_pause_of(next(v["pos"] for v in analyses[n]["verdicts"] if v["seq"] == s), pauses) for s in st}
+        if sig["end"] != ref["end"] or sig["retractions"] != ref["retractions"]:
+            why.append(f"{n}/{utt}: the end or the retractions differ, not only the judged pauses")
+        diff = {i for i, (a, b) in enumerate(zip(sig["pauses"], ref["pauses"])) if a != b}
+        if len(sig["pauses"]) != len(ref["pauses"]) or not diff <= judged:
+            why.append(f"{n}/{utt}: pauses {sorted(diff - judged)} differ, which no stale verdict judged")
+        stall, feed = rec.get("loop_lag_max_inference"), rec.get("feed_lag")
+        for s, (judging, verdict, resumed) in sorted(st.items()):
+            where = f"{n}/{utt} verdict {s}"
+            if resumed is None or not all(isinstance(x, (int, float)) for x in
+                                          (verdict.get("submitted"), verdict.get("arrived"), resumed.get("t"))):
+                why.append(f"{where}: the resumed speech or the verdict's times are not recorded")
+                continue
+            to_resume = resumed["t"] - verdict["submitted"]
+            late = verdict["arrived"] - resumed["t"]
+            behind = to_resume - (resumed["frame"] - judging["frame"]) * FRAME_SECS
+            other_steps = []
+            for m in others:
+                v = next((x for x in recs[m]["events"] if x.get("kind") == "verdict" and x.get("seq") == s), None)
+                if v is not None and isinstance(v.get("arrived"), (int, float)) and isinstance(v.get("submitted"),
+                                                                                              (int, float)):
+                    other_steps.append(round(v["arrived"] - v["submitted"], 4))
+            item = {"run": n, "seq": s, "pause": _pause_of(next(v["pos"] for v in analyses[n]["verdicts"]
+                                                                if v["seq"] == s), pauses),
+                    "loop_stall": stall, "feed_lag": feed, "feed_behind_in_window": round(behind, 4),
+                    "step": round(verdict["arrived"] - verdict["submitted"], 4), "speech_resumed_after": round(to_resume, 4),
+                    "late_by": round(late, 4), "inference_secs": verdict.get("secs"), "other_runs_steps": other_steps}
+            stalls.append(item)
+            if not (isinstance(stall, (int, float)) and stall > STALL_MIN_SECS
+                    and isinstance(feed, (int, float)) and feed > STALL_MIN_SECS):
+                why.append(f"{where}: no event-loop stall over {STALL_MIN_SECS} s recorded (loop lag {stall}, "
+                           f"feed lag {feed})")
+                continue
+            if behind <= STALL_MIN_SECS:
+                why.append(f"{where}: feeding fell only {behind:.3f} s behind between the judgement and the resumed "
+                           "speech, so the stall is not shown inside this verdict's window")
+            if not 0 < late < stall:
+                why.append(f"{where}: the verdict was {late:.3f} s late, not less than the {stall:.3f} s stall")
+            if not other_steps or max(other_steps) >= to_resume:
+                why.append(f"{where}: the other runs' step for this judgement ({other_steps}) would not have been in "
+                           f"time either (speech resumed {to_resume:.3f} s after it)")
+    return {"explained": not why, "why": why, "stalls": stalls}
+
+
+def stall_explanations(runs: list[dict], determinism_table: dict, utterances: list[dict]) -> dict:
+    """explain_by_stall for every utterance whose decisions differ, per
+    configuration (runs with their analyses). {config: {utt: explanation}}."""
+    labels = {u["id"]: u["labels"] for u in utterances if "labels" in u}
+    out = {}
+    for name, d in determinism_table.items():
+        rs = [r for r in runs if r.get("config") == name]
+        for utt in d.get("differing_utterances") or []:
+            out.setdefault(name, {})[utt] = (explain_by_stall(rs, utt, labels[utt]) if utt in labels else
+                                            {"explained": False, "why": [f"{utt}: no labels"], "stalls": []})
+    return out
+
+
 # --------------------------------------------------------------------------
 # validity and the export
 # --------------------------------------------------------------------------
@@ -562,12 +725,8 @@ def determinism(runs_by_config: dict) -> dict:
 def run_reasons(run: dict, threshold: guard.IdleThreshold) -> list[str]:
     """Why a run's latency does not count (guard.IdleThreshold's conductor-host part, and feed lag)."""
     out = threshold.host_reasons(run.get("load_before"), "before") + threshold.host_reasons(run.get("load_after"), "after")
-    lag = run.get("feed_lag_max")
-    if not isinstance(lag, (int, float)):
-        out.append("feed lag not recorded")
-    elif lag > threshold.feed_lag_max:
-        out.append(f"feed lag {lag:.3f} s > {threshold.feed_lag_max} s")
-    return out
+    # On m1-mini (guard.EverydayThreshold) the load and feed lag must be recorded, with no limit.
+    return out + threshold.feed_lag_reasons(run.get("feed_lag_max"), prefix="")
 
 
 def config_rows(runs: list[dict]) -> dict:
@@ -603,7 +762,7 @@ def config_rows(runs: list[dict]) -> dict:
     return {"rows": rows, "determinism": det}
 
 
-def choose(rows: dict, complete_latency: bool) -> dict:
+def choose(rows: dict, complete_latency: bool, everyday: bool = False) -> dict:
     """The CRITERION applied to the rows."""
     c = CRITERION
 
@@ -647,7 +806,8 @@ def choose(rows: dict, complete_latency: bool) -> dict:
         how = "none eligible: lowest false cut-off + fallback rate"
     return {"config": pick, "how": how, "eligible": ok, "ineligible": {n: w for n, w in reasons.items() if w},
             "provisional": not complete_latency,
-            "latency_basis": "measured (idle runs)" if complete_latency else "diagnostic (runs above the idle threshold)"}
+            "latency_basis": ("measured (everyday-use runs on m1-mini)" if everyday else "measured (idle runs)")
+            if complete_latency else "diagnostic (runs above the idle threshold)"}
 
 
 def build_export(runs: list[dict], utts: list[dict], meta: dict, threshold: guard.IdleThreshold) -> dict:
@@ -660,6 +820,7 @@ def build_export(runs: list[dict], utts: list[dict], meta: dict, threshold: guar
     complete_decisions = all(rows.get(n, {}).get("runs", 0) >= MIN_DECISION_RUNS for n in CONFIGS)
     return {
         "schema": SCHEMA, "meta": meta, "criterion": CRITERION, "threshold": threshold.as_dict(),
+        "host_mode": "m1-mini" if isinstance(threshold, guard.EverydayThreshold) else "m4",
         "configs": CONFIGS, "utterances": utts,
         "runs": runs,
         "determinism": table["determinism"],
@@ -667,7 +828,8 @@ def build_export(runs: list[dict], utts: list[dict], meta: dict, threshold: guar
         "status": {"decisions": "complete" if complete_decisions else "incomplete",
                    "deterministic": all(table["determinism"].get(n, {}).get("identical") for n in CONFIGS),
                    "latency": "measured" if complete_latency else "blocked"},
-        "choice": choose(rows, complete_latency) if len(rows) == len(CONFIGS) else None,
+        "choice": choose(rows, complete_latency, isinstance(threshold, guard.EverydayThreshold))
+        if len(rows) == len(CONFIGS) else None,
     }
 
 
@@ -679,21 +841,35 @@ def markdown(export: dict, stem: str) -> str:
     rows, st, ch = export["rows"], export["status"], export["choice"]
     loads = [r["load_before"]["loadavg"][0] for r in export["runs"] if r.get("load_before")]
     acc = [r for r in export["runs"] if r["accepted"]]
+    everyday = export.get("host_mode") == "m1-mini"
     lines = [
         "# End-of-turn detection (VMP-M4)", "",
         f"Bench `{export['meta'].get('stamp')}` on {export['meta'].get('host')}, exported "
         f"{export['meta'].get('generated')}. Generated by `turn_bench.py` from `{Path(stem).name}.json`; "
-        "`check_turn_results.py` recomputes every number here.", "",
+        f"`check_turn_results.py{' --host-mode m1-mini' if everyday else ''}` recomputes every number here.", ""]
+    if everyday:
+        lines += [f"**{guard.EVERYDAY_LABEL}**", ""]
+    lines += [
         "## Validity", "",
-        f"- {len(export['runs'])} runs (one configuration over all {len(export['utterances'])} utterances each), "
-        f"{len(acc)} within the idle threshold (m4 1-min load ≤ "
-        f"{export['threshold']['load_fraction']} × CPUs before and after, memory pressure normal, feed lag ≤ "
-        f"{export['threshold']['feed_lag_max']} s). m4 load before the runs: "
-        f"{_f(min(loads, default=None))}–{_f(max(loads, default=None))}.",
+        (f"- {len(export['runs'])} runs (one configuration over all {len(export['utterances'])} utterances each), "
+         f"{len(acc)} with their load, memory pressure and feed lag recorded (m1-mini everyday mode: no load "
+         "limit; a run is discarded only when it fails outright). m1-mini load before the runs: "
+         f"{_f(min(loads, default=None))}–{_f(max(loads, default=None))}; memory pressure before / after: "
+         + ", ".join(sorted({f"{(r.get('load_before') or {}).get('memory_pressure')}/"
+                             f"{(r.get('load_after') or {}).get('memory_pressure')}" for r in export["runs"]}))
+         + "." if everyday else
+         f"- {len(export['runs'])} runs (one configuration over all {len(export['utterances'])} utterances each), "
+         f"{len(acc)} within the idle threshold (m4 1-min load ≤ "
+         f"{export['threshold']['load_fraction']} × CPUs before and after, memory pressure normal, feed lag ≤ "
+         f"{export['threshold']['feed_lag_max']} s). m4 load before the runs: "
+         f"{_f(min(loads, default=None))}–{_f(max(loads, default=None))}."),
         f"- Decisions: {st['decisions']}; identical in every run of every configuration: "
         f"{'yes' if st['deterministic'] else 'NO'} (determinism below). Decisions are a function of the audio "
         "and the models' outputs, so where they repeat they count at any load.",
         f"- Latency: **{st['latency']}**. " + (
+            "Every configuration has completed runs with their load recorded; the latency columns are everyday-use "
+            "figures from all of them (the load of each run is in the Runs table)."
+            if st["latency"] == "measured" and everyday else
             "Every configuration has a run within the idle threshold; the latency columns are from those runs."
             if st["latency"] == "measured" else
             "Not every configuration has a run within the idle threshold: the latency columns of those without one "
@@ -736,11 +912,15 @@ def markdown(export: dict, stem: str) -> str:
                   f"Eligible: {', '.join(ch['eligible']) or 'none'}.", ""]
         for n, why in ch["ineligible"].items():
             lines.append(f"- {n}: {'; '.join(why)}")
-    lines += ["", "## Runs", "", "| Run | config | repeat | attempt | m4 load before / after | feed lag | "
-              "loop lag max during inference | latency counts |", "|-|-|-|-|-|-|-|-|"]
+    lines += ["", "## Runs", "",
+              f"| Run | config | repeat | attempt | {'m1-mini' if everyday else 'm4'} load before / after | "
+              + ("memory pressure before / after | " if everyday else "") + "feed lag | "
+              "loop lag max during inference | latency counts |", "|-|-|-|-|-|-|-|-|" + ("-|" if everyday else "")]
     for r in export["runs"]:
+        mem = (f"{r['load_before'].get('memory_pressure')} / {r['load_after'].get('memory_pressure')} | "
+               if everyday else "")
         lines.append(f"| {r['name']} | {r['config']} | {r['repeat']} | {r.get('attempt', 1)} | "
-                     f"{_f(r['load_before']['loadavg'][0])} / {_f(r['load_after']['loadavg'][0])} | "
+                     f"{_f(r['load_before']['loadavg'][0])} / {_f(r['load_after']['loadavg'][0])} | {mem}"
                      f"{_f(r['feed_lag_max'], 3)} | {_f(r['loop_lag_max_inference'], 3)} | "
                      f"{'yes' if r['accepted'] else 'no: ' + '; '.join(r['reasons'])} |")
     return "\n".join(lines) + "\n"
@@ -795,6 +975,9 @@ def wait_until_idle(args, threshold) -> dict:
     started, last_print = time.time(), None
     while True:
         host = guard.host_load()
+        stop = threshold.stop_reasons(host)
+        if stop:
+            raise HostsBusy("; ".join(stop))
         reasons = threshold.host_reasons(host, "now")
         if not reasons:
             return host
@@ -826,7 +1009,7 @@ def one_run(args, name, k, attempt, utts, model, worker, before) -> dict:
 def bench(args, utts) -> int:
     from turns import SmartTurnModel, SmartTurnWorker
 
-    threshold = guard.IdleThreshold()
+    threshold = guard.threshold_for(args.host_mode)
     model, worker = SmartTurnModel(), SmartTurnWorker()
     runs_dir = OUT / "runs"
     (runs_dir / "rejected").mkdir(parents=True, exist_ok=True)
@@ -850,14 +1033,14 @@ def bench(args, utts) -> int:
             accepted = False
             for attempt in range(first, first + (1 if args.any_load else args.attempts)):
                 before = guard.host_load() if args.any_load else wait_until_idle(args, threshold)
-                print(f"[{i}/{len(plan)}] {run_name} attempt {attempt} (m4 load {before['loadavg'][0]:.2f})", flush=True)
+                print(f"[{i}/{len(plan)}] {run_name} attempt {attempt} (load {before['loadavg'][0]:.2f})", flush=True)
                 run = one_run(args, name, k, attempt, utts, model, worker, before)
                 reasons = run_reasons(run, threshold)
                 labels = {u["id"]: u["labels"] for u in utts}
                 s = summarize_config([analyze(labels[x["utt"]], x) for x in run["records"]])
                 print(f"    {run['wall']:.0f}s: false cut-offs {s['cut']}/{s['mid_pauses']}, fallback "
                       f"{s['fallback']}, latency median {_f(s['latency']['median'])} p90 {_f(s['latency']['p90'])}, "
-                      f"retractions {s['retractions']['n']}; m4 load after {run['load_after']['loadavg'][0]:.2f}"
+                      f"retractions {s['retractions']['n']}; load after {run['load_after']['loadavg'][0]:.2f}"
                       f"{'' if not reasons else '; latency does not count: ' + '; '.join(reasons)}", flush=True)
                 target = path if not reasons else runs_dir / "rejected" / f"{run_name}-a{attempt}.json"
                 target.write_text(json.dumps(run, default=str))
@@ -888,7 +1071,7 @@ def export_now(args, utts):
             "voice": VOICE, "fallback_secs": FALLBACK_SECS, "lead_secs": LEAD_SECS,
             "talker_first_audible": TALKER_FIRST_AUDIBLE, "versions": versions()}
     export = build_export(runs, [{k: v for k, v in u.items() if k != "wav"} for u in utts], meta,
-                          guard.IdleThreshold())
+                          guard.threshold_for(args.host_mode))
     for r in export["runs"]:
         r.pop("analyses", None)
     md, js = write_export(export, args.export)
@@ -920,6 +1103,10 @@ def main(argv=None) -> int:
     ap.add_argument("--idle-wait", type=float, default=900,
                     help="seconds to wait for an idle m4 before a run; then exit 3 (default %(default)s)")
     ap.add_argument("--attempts", type=int, default=4, help="runs of a case until one is within the threshold")
+    ap.add_argument("--host-mode", choices=guard.HOST_MODES, default="m4",
+                    help="m4 (idle host, guard.IdleThreshold; the default) or m1-mini (everyday load, "
+                         "guard.EverydayThreshold: load, memory pressure and feed lag recorded with no limit, so "
+                         "every run that completes counts; the bench stops if memory pressure turns critical)")
     ap.add_argument("--export", type=Path, metavar="STEM", help="write STEM.json and STEM.md from the stamp's runs")
     ap.add_argument("--summarize", action="store_true", help="only write the export from the saved runs")
     ap.add_argument("--labels", action="store_true", help="only generate the WAVs and print their labels")

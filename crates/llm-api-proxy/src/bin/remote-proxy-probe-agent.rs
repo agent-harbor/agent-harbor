@@ -50,6 +50,15 @@
 //! whether the answer's refresh token is the placeholder's, and the SHA-256
 //! of its access token.
 //!
+//! With `--script PATH`, it plays a scripted session instead of its one
+//! request: several provider requests with their own headers and bodies, and
+//! the Claude Code transcript entries each one leaves (`run_script`).
+//!
+//! With `--wait-after PATH`, it stays running once its requests are done
+//! until PATH exists (at most two minutes), as an interactive agent stays
+//! between turns: a test then sees what its session's consumers received
+//! while the session ran.
+//!
 //! With `--extra-request METHOD:PATH` (repeatable), it then sends each of
 //! those requests to the provider host, each on a connection (and a
 //! `CONNECT`) of its own, as an agent's session requests are (Claude Code's
@@ -63,6 +72,7 @@
 //! [--login-token-pointer PTR] [--login-account-pointer PTR]
 //! [--login-refresh-pointer PTR] [--refresh-on-status CODE]
 //! [--refresh-host HOST] [--refresh-path PATH] [--extra-request METHOD:PATH]...
+//! [--script PATH] [--wait-after PATH]
 //! [-- AGENT-ARGS...]`. `--version` prints a version and exits.
 
 // A test helper binary: it reports on stdout and stderr by design.
@@ -114,6 +124,12 @@ struct Options {
     /// connection (and so a `CONNECT`) of its own, after the provider
     /// request.
     extra_requests: Vec<(String, String)>,
+    /// `--script PATH`: the session this probe plays instead of its one
+    /// request ([`run_script`]).
+    script: Option<PathBuf>,
+    /// `--wait-after PATH`: stay running after the requests until PATH
+    /// exists.
+    wait_after: Option<PathBuf>,
     agent_args: Vec<String>,
 }
 
@@ -143,6 +159,8 @@ fn parse_options() -> Result<Option<Options>, String> {
         refresh_host: String::new(),
         refresh_path: "/oauth2/token".to_string(),
         extra_requests: Vec::new(),
+        script: None,
+        wait_after: None,
         agent_args: Vec::new(),
     };
     while let Some(arg) = args.next() {
@@ -150,6 +168,8 @@ fn parse_options() -> Result<Option<Options>, String> {
         match arg.as_str() {
             "--version" => return Ok(None),
             "--report" => report = Some(PathBuf::from(value("--report")?)),
+            "--script" => options.script = Some(PathBuf::from(value("--script")?)),
+            "--wait-after" => options.wait_after = Some(PathBuf::from(value("--wait-after")?)),
             "--host" => options.host = value("--host")?,
             "--path" => options.path = value("--path")?,
             "--api-key-env" => options.api_key_env = value("--api-key-env")?,
@@ -339,9 +359,15 @@ fn main() {
     // Every attempt, as an agent's own retry loop makes them.
     let mut attempts = Vec::new();
     let mut refreshes = Vec::new();
-    let outcome = loop {
-        let outcome = send_request(&options, &mut files_read);
-        attempts.push(serde_json::json!({
+    // `--script`: the scripted session replaces the one request.
+    let scripted = options.script.as_ref().map(|path| run_script(&options, path, &mut files_read));
+    let outcome = if let Some((outcome, steps)) = scripted {
+        attempts = steps;
+        outcome
+    } else {
+        loop {
+            let outcome = send_request(&options, &mut files_read);
+            attempts.push(serde_json::json!({
             "status": outcome.status,
             "account_id": outcome.account_id,
             "token_sha256": outcome.token_sha256,
@@ -350,15 +376,21 @@ fn main() {
             "body": outcome.status.filter(|status| *status >= 400).map(|_| outcome.body.clone()),
             "error": outcome.error,
         }));
-        if options.refresh_on_status.is_some() && outcome.status == options.refresh_on_status {
-            refreshes.push(send_refresh(&options, &mut files_read));
+            if options.refresh_on_status.is_some() && outcome.status == options.refresh_on_status {
+                refreshes.push(send_refresh(&options, &mut files_read));
+            }
+            let retry = options.retry_status.is_some() && outcome.status == options.retry_status;
+            if !retry || attempts.len() >= options.max_attempts as usize {
+                break outcome;
+            }
+            std::thread::sleep(Duration::from_millis(200));
         }
-        let retry = options.retry_status.is_some() && outcome.status == options.retry_status;
-        if !retry || attempts.len() >= options.max_attempts as usize {
-            break outcome;
-        }
-        std::thread::sleep(Duration::from_millis(200));
     };
+    // `--wait-after`: the session stays up, as an interactive agent's does
+    // between turns.
+    if let Some(release) = &options.wait_after {
+        wait_for_file(release);
+    }
     // `--extra-request`: each status (and an error answer's body).
     let extra_requests: Vec<serde_json::Value> = options
         .extra_requests
@@ -754,9 +786,13 @@ fn wait_until_released(options: &Options) {
     if let Some(ready) = &options.ready_file {
         let _ = std::fs::write(ready, b"ready");
     }
-    let Some(release) = &options.wait_for else {
-        return;
-    };
+    if let Some(release) = &options.wait_for {
+        wait_for_file(release);
+    }
+}
+
+/// Wait until `release` exists; give up after two minutes.
+fn wait_for_file(release: &std::path::Path) {
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     while !release.exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
@@ -818,4 +854,135 @@ fn send_extra_request(
             "error": error,
         }),
     }
+}
+
+/// `--script PATH`: play a session as an agent makes it, request by request,
+/// each on a connection (and a `CONNECT`) of its own, and keep a Claude Code
+/// transcript of it, as Claude Code does (LRC-AREQ1's transcript fallback).
+///
+/// The script is JSON:
+/// `{"session": "<uuid>", "requests": [{"headers": {...}, "body": {...},
+/// "transcript": [<entry>...]}]}`. Each request is a `POST` of `body` to
+/// `--path` with `headers` and the API key. After its answer, its
+/// `transcript` entries are appended, one JSON line each, to
+/// `$HOME/.claude/projects/<cwd with every non-alphanumeric character as
+/// "-">/<session>.jsonl` (Claude Code's store layout), each given the
+/// session's `sessionId`, the working directory's `cwd` and the time it was
+/// written as its `timestamp`. Returns the last
+/// request's outcome and every request's status.
+fn run_script(
+    options: &Options,
+    path: &std::path::Path,
+    files_read: &mut Vec<PathBuf>,
+) -> (Outcome, Vec<serde_json::Value>) {
+    let fail = |error: String| {
+        (
+            Outcome {
+                error: Some(error),
+                ..Outcome::default()
+            },
+            Vec::new(),
+        )
+    };
+    let script =
+        match std::fs::read_to_string(path)
+            .map_err(|error| error.to_string())
+            .and_then(|text| {
+                serde_json::from_str::<serde_json::Value>(&text).map_err(|e| e.to_string())
+            }) {
+            Ok(script) => script,
+            Err(error) => return fail(format!("--script: {error}")),
+        };
+    files_read.push(path.to_path_buf());
+    // The session id the launcher gave the agent (`--session-id`), as Claude
+    // Code names its transcript after it; else the script's.
+    let session = options
+        .agent_args
+        .windows(2)
+        .find(|pair| pair[0] == "--session-id")
+        .map(|pair| pair[1].clone())
+        .or_else(|| script["session"].as_str().map(str::to_string))
+        .unwrap_or_else(|| "probe-session".to_string());
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let slug: String = cwd
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let transcript = home
+        .join(".claude")
+        .join("projects")
+        .join(slug)
+        .join(format!("{session}.jsonl"));
+    if let Some(dir) = transcript.parent() {
+        if let Err(error) = std::fs::create_dir_all(dir) {
+            return fail(format!("transcript directory: {error}"));
+        }
+    }
+    let api_key = std::env::var(&options.api_key_env).unwrap_or_default();
+    let mut outcome = Outcome::default();
+    let mut steps = Vec::new();
+    for request in script["requests"].as_array().into_iter().flatten() {
+        let body = request["body"].to_string();
+        let headers: String = request["headers"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(name, value)| format!("{name}: {}\r\n", value.as_str().unwrap_or_default()))
+            .collect();
+        let raw = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\n{header}: {api_key}\r\n{headers}\
+             content-type: application/json\r\ncontent-length: {length}\r\nconnection: \
+             close\r\n\r\n{body}",
+            path = options.path,
+            host = options.host,
+            header = options.api_key_header,
+            length = body.len(),
+        );
+        outcome = Outcome::default();
+        match exchange_https(
+            &options.host,
+            &raw,
+            options.direct_addr,
+            files_read,
+            &mut outcome.route,
+        ) {
+            Ok((status, body)) => {
+                outcome.status = Some(status);
+                outcome.body = body;
+            }
+            Err(error) => outcome.error = Some(error),
+        }
+        steps.push(serde_json::json!({"status": outcome.status, "error": outcome.error}));
+        let mut lines = String::new();
+        for entry in request["transcript"].as_array().into_iter().flatten() {
+            let mut entry = entry.clone();
+            if let Some(object) = entry.as_object_mut() {
+                object.insert("sessionId".into(), session.clone().into());
+                object.insert("cwd".into(), cwd.to_string_lossy().into_owned().into());
+                // Written now, as Claude Code stamps its entries.
+                object.insert(
+                    "timestamp".into(),
+                    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true).into(),
+                );
+            }
+            lines.push_str(&entry.to_string());
+            lines.push('\n');
+        }
+        if !lines.is_empty() {
+            let appended = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&transcript)
+                .and_then(|mut file| file.write_all(lines.as_bytes()));
+            if let Err(error) = appended {
+                outcome.error = Some(format!("transcript: {error}"));
+            }
+        }
+        if !outcome.status.is_some_and(|status| (200..300).contains(&status)) {
+            break;
+        }
+    }
+    (outcome, steps)
 }

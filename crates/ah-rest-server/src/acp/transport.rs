@@ -2904,7 +2904,11 @@ fn should_fanout_terminal_message(msg: &TaskManagerMessage) -> bool {
         | TaskManagerMessage::TerminalStatusPublished(_)
         | TaskManagerMessage::ProducerDrained(_)
         | TaskManagerMessage::RegisterRecorderControl(_)
-        | TaskManagerMessage::RecorderControlVerdict(_) => false,
+        | TaskManagerMessage::RecorderControlVerdict(_)
+        | TaskManagerMessage::ScreenBacklogRequest(_)
+        | TaskManagerMessage::PrepareUpgrade(_)
+        | TaskManagerMessage::RunnerReplacing(_)
+        | TaskManagerMessage::UpgradePrepared(_) => false,
     }
 }
 
@@ -2963,7 +2967,11 @@ fn terminal_to_params(session_id: &str, msg: &TaskManagerMessage) -> Value {
         | TaskManagerMessage::TerminalStatusPublished(_)
         | TaskManagerMessage::ProducerDrained(_)
         | TaskManagerMessage::RegisterRecorderControl(_)
-        | TaskManagerMessage::RecorderControlVerdict(_) => json!({}),
+        | TaskManagerMessage::RecorderControlVerdict(_)
+        | TaskManagerMessage::ScreenBacklogRequest(_)
+        | TaskManagerMessage::PrepareUpgrade(_)
+        | TaskManagerMessage::RunnerReplacing(_)
+        | TaskManagerMessage::UpgradePrepared(_) => json!({}),
     }
 }
 

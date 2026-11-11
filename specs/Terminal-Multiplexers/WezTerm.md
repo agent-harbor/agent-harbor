@@ -174,6 +174,18 @@ Notes:
 - CWD control: `--cwd <path>` on `spawn`; for splits, current pane’s CWD is inherited unless overridden by preceding `--cwd` and `bash -lc 'cd ... && ...'`.
 - Non‑interactive injection: `wezterm cli send-text --no-paste --pane-id <id> 'command && echo done' && wezterm cli send-text --pane-id <id> "\r"`.
 
+## Replacing a Pane's Process (Respawn)
+
+WezTerm has no primitive for it, so `respawn_pane` reports `NotAvailable`.
+`wezterm cli` can spawn, split and kill panes but cannot start a new process
+in an existing pane. `exit_behavior = "Hold"` keeps a dead pane on screen,
+but it cannot run anything in it again. Splitting a new pane and killing the
+old one gives a new pane id and moves the layout, which a respawn must keep.
+A crashed viewer in a WezTerm pane is therefore not reopened in place
+([Live-Upgrades.md § Restart in place](../Live-Upgrades.md#restart-in-place)).
+Viewer upgrades do not depend on this: they replace the viewer's process
+with `execve` in every backend.
+
 ## Scripting Interactive Answers (Send Keys)
 
 - Primary method: `send-text` – sends raw bytes; `--no-paste` simulates typing (may trigger shell keybindings sensitive to input rate).

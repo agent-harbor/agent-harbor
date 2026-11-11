@@ -38,7 +38,10 @@ server's `GET /api/v1/search/sessions`, which searches every session it
 recorded or imported, in full, and ranks a session that created a pull
 request ahead of sessions that only listed it. The table has one row per hit
 (score, session, agent, kind, origin, update time, title), then where the match was
-and the snippet; `--format json` prints the server's response, with
+and the snippet, the working directory, and the session's provenance where it
+has one (`native: <host>:<path> (native id <id>)`, an imported session's). The
+kind is `harbor` for a session the server holds and `native` for one found in
+place; it does not tell imported from recorded sessions (FSA10). `--format json` prints the server's response, with
 `origin_server` naming the server asked. `--server` takes the
 authentication flags every REST command takes (`--api-key`,
 `--bearer-token`, `--team`, `--remote-server`). On this machine's daemon the

@@ -190,9 +190,10 @@ a time.
 | **resources held**     | `running`               | `finished`                                           |
 | **resources released** | —                       | `reclaimed`, or `completed` / `failed` / `cancelled` |
 
-The outcome statuses (`completed`, `failed`, `cancelled`, plus `stopped`) say
-**how** the work ended, and carry the claim that nothing of that session's is
-still allocated. They were, for a long time, the whole terminal end of the
+The outcome statuses (`completed`, `failed`, `cancelled`) say **how** the
+work ended, and carry the claim that nothing of that session's is still
+allocated. (`stopped` was once counted among them; it is a dormant status,
+below.) They were, for a long time, the whole terminal end of the
 taxonomy, which left the top-right cell empty:
 
 - `finished` — **the work ended and this session's resources have not been
@@ -214,7 +215,7 @@ siblings, for the thirty minutes until its run ended, because `running` was
 false about the agent and `completed` was false about the clone. The only way
 to avoid saying something false was to say nothing until the end.
 
-Three consequences are normative.
+Three consequences of `finished` and `reclaimed` are normative.
 
 1. **Both new statuses are terminal.** No further events arrive for a session
    whose work has ended; the teardown that releases a `finished` session's
@@ -243,6 +244,24 @@ The status `finished` is not the event `session.finished`. The event
 notification about a whole unit of work reaching its outcome; the status is one
 session's statement that its own work has stopped. A fan-out publishes one
 event and settles N child statuses.
+
+Two dormant statuses sit outside the two-axis table above, because they
+end an execution and not the session (operator decision NI-OD5, 2026-11-10;
+[Session-Activity-States.md § A stop or a lost execution does not end a session](Session-Activity-States.md#a-stop-or-a-lost-execution-does-not-end-a-session)):
+
+- `stopped` — **someone decided the session stops**: an operator, a manager
+  or policy. It is resumed on request.
+- `interrupted` — **the execution was lost and nobody decided it**: a crash
+  of the agent process, a recorder that vanished, a daemon restart or host
+  reboot that left the row `running`, a launch that lost its terminal. It is
+  the evidence the recovery rules of §5 restore and resume from (SS-2: a
+  process exit, a lost recorder connection or a host reboot is not
+  completion proof). Before NI-OD5 every one of these causes wrote
+  `stopped`.
+
+Both are in `SessionStatus::is_terminal`'s set, because no further event of
+that execution arrives, and both are `Dormant` and resumable; neither
+releases the session's resources nor claims an outcome.
 
 ### 2.2 Children before parents, on both axes
 

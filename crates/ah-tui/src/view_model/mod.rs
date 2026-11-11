@@ -63,7 +63,9 @@ pub mod autocomplete;
 pub mod branch_creation_model;
 pub mod branch_selector_model;
 pub mod changes_modal;
+pub mod context_breakdown;
 pub mod credentials_model;
+pub mod dashboard_inbox;
 pub mod dashboard_model;
 pub mod domain_approval_model;
 pub mod extras_defaults;
@@ -108,6 +110,7 @@ pub use fleet_status::{
 };
 pub use hydration::{
     hydrate_activity_rows, hydrate_activity_rows_system_clock, hydrate_agent_session_view_model,
+    recorded_usage_events,
 };
 pub use plan_modal::{
     PLAN_EDITOR_TEMPLATE, PlanIterationPicker, PlanModalFocus, PlanModalViewModel,
@@ -117,7 +120,7 @@ pub use plan_modal::{
 pub use repository_selector_model::{
     RepositoryDisplayItem, RepositoryIcon, RepositorySelectorViewModel, RepositorySortOrder,
 };
-pub use session_indicators::{DockEdge, ScrollIndicator, SessionIndicatorsViewModel};
+pub use session_indicators::{FsSnapshotMode, SessionIndicatorsViewModel};
 pub use session_viewer_model::{
     DisplayItem, SessionViewerFocusState as RecorderFocusState, SessionViewerMode,
     SessionViewerMouseAction, SessionViewerMsg as RecorderMsg,

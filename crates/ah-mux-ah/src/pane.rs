@@ -538,6 +538,25 @@ pub enum PaneState {
     NotStarted,
 }
 
+/// What a pane's owner wants done when the pane's process ends on its own: a
+/// command to run in the pane in its place, or `None` to let the pane end.
+///
+/// This is how the native multiplexer reopens a crashed viewer in its own pane
+/// (`specs/Live-Upgrades.md` § Restart in place, OD-3): the policy is asked
+/// once per exit, with the state the process ended in, and never for a process
+/// the owner ended itself ([`AhPane::kill`]).
+pub type ExitPolicy = Box<dyn FnMut(PaneState) -> Option<RespawnCommand> + Send + Sync>;
+
+/// A command an [`ExitPolicy`] runs in a pane in place of the one that ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RespawnCommand {
+    /// A shell command, as [`AhPane::spawn`] takes it.
+    pub command: String,
+    pub cwd: Option<std::path::PathBuf>,
+    /// Variables added to the pane's environment.
+    pub env: Vec<(String, String)>,
+}
+
 /// A terminal pane with its own PTY and terminal state
 pub struct AhPane {
     /// Unique identifier for this pane
@@ -625,6 +644,14 @@ pub struct AhPane {
     /// Channel sender for writing to the PTY (used by async writer task)
     /// TODO: Implement async writer task for non-blocking PTY writes
     _write_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
+
+    /// What to do when the pane's process ends on its own ([`ExitPolicy`]).
+    exit_policy: Option<ExitPolicy>,
+
+    /// Whether the exit of the pane's current (or last) process needs no
+    /// policy: it was already handled, or the owner ended it with
+    /// [`Self::kill`]. A spawn clears it.
+    exit_handled: bool,
 }
 
 impl AhPane {
@@ -653,6 +680,41 @@ impl AhPane {
             cols,
             rows,
             _write_tx: None,
+            exit_policy: None,
+            exit_handled: true,
+        }
+    }
+
+    /// Set (or clear) what happens when the pane's process ends on its own.
+    pub fn set_exit_policy(&mut self, policy: Option<ExitPolicy>) {
+        self.exit_policy = policy;
+    }
+
+    /// Ask the [`ExitPolicy`] about a process that ended on its own since the
+    /// last call, and run the command it names in the pane ([`Self::respawn`]).
+    /// Returns whether the pane was respawned. The policy is asked once per
+    /// exit, and never about a process the owner ended with [`Self::kill`].
+    pub fn apply_exit_policy(&mut self) -> bool {
+        if self.exit_handled || !matches!(self.state, PaneState::Exited(_) | PaneState::Signaled(_))
+        {
+            return false;
+        }
+        self.exit_handled = true;
+        let state = self.state;
+        let Some(respawn) = self.exit_policy.as_mut().and_then(|policy| policy(state)) else {
+            return false;
+        };
+        let env: Vec<(&str, &str)> = respawn
+            .env
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        match self.respawn(Some(&respawn.command), respawn.cwd.as_deref(), Some(&env)) {
+            Ok(()) => true,
+            Err(error) => {
+                warn!(pane_id = %self.id, %error, "could not respawn the pane after its process ended");
+                false
+            }
         }
     }
 
@@ -722,6 +784,13 @@ impl AhPane {
         {
             false
         }
+    }
+
+    /// The pid of the process the pane runs, while it has one: the identity a
+    /// caller compares to tell an in-place `execve` (same pid) from a respawn
+    /// (a new one).
+    pub fn process_id(&self) -> Option<u32> {
+        self.child.as_ref().map(std::process::Child::id)
     }
 
     /// Check if the pane process is running
@@ -857,6 +926,27 @@ impl AhPane {
             process.arg("-c").arg(command);
         }
         self.spawn_process(process, cwd, env)
+    }
+
+    /// Replace this pane's process with `command`, in place: the process the
+    /// pane runs, and the tree it still has, is ended ([`Self::kill`]); the
+    /// screen starts empty, the title is cleared, and `command` runs in the
+    /// same pane, at the same size. This is the native multiplexer's respawn
+    /// (`specs/Live-Upgrades.md` § Restart in place, OD-3): how a crashed
+    /// viewer reopens in its own pane. A crashed process has no tree left to
+    /// end: what it forked was reparented when it died. If ending the old
+    /// process fails, the pane is left without a process and the error is
+    /// returned.
+    pub fn respawn(
+        &mut self,
+        command: Option<&str>,
+        cwd: Option<&Path>,
+        env: Option<&[(&str, &str)]>,
+    ) -> Result<(), PaneError> {
+        self.kill()?;
+        self.terminal_state = TerminalState::new(self.rows, self.cols);
+        self.title.clear();
+        self.spawn(command, cwd, env)
     }
 
     /// Spawn an executable and argument vector directly in this pane.
@@ -999,6 +1089,7 @@ impl AhPane {
         self.exit_output_deadline = None;
         self.unreported_drained_bytes = 0;
         self.state = PaneState::Running;
+        self.exit_handled = false;
         self.cwd = cwd.map(|path| path.to_string_lossy().into_owned());
         self.terminal_state.set_write_reply(Arc::new(move |data| {
             // SAFETY: the callback is owned by the pane's terminal state and the
@@ -1270,6 +1361,8 @@ impl AhPane {
 
     /// Kill the child process
     pub fn kill(&mut self) -> Result<(), PaneError> {
+        // The owner ends this process: no exit policy runs for it.
+        self.exit_handled = true;
         let Some(root_pid) = self.child_pid() else {
             return Ok(());
         };
@@ -1367,6 +1460,17 @@ impl AhPane {
         ))
     }
 
+    /// Respawn is not supported on this platform: it fails as [`Self::spawn`]
+    /// does.
+    pub fn respawn(
+        &mut self,
+        command: Option<&str>,
+        cwd: Option<&Path>,
+        env: Option<&[(&str, &str)]>,
+    ) -> Result<(), PaneError> {
+        self.spawn(command, cwd, env)
+    }
+
     /// Direct argv spawning is not supported on this platform.
     pub fn spawn_argv(
         &mut self,
@@ -1424,6 +1528,107 @@ mod tests {
     #[cfg(unix)]
     fn test_log_size(log: &std::fs::File) -> u64 {
         log.metadata().map(|metadata| metadata.len()).unwrap_or(0)
+    }
+
+    /// `respawn` replaces the pane's process in place (`specs/Live-Upgrades.md`
+    /// § Restart in place, OD-3): the old process is gone, the new one runs
+    /// the given command in the same pane, and the screen starts empty rather
+    /// than showing what the old process drew.
+    #[cfg(unix)]
+    #[test]
+    fn respawn_replaces_the_process_in_place() {
+        use std::io::Write as _;
+
+        let (mut log, log_path) = process_test_log("respawn_replaces_the_process_in_place");
+        let read_screen = |pane: &mut AhPane, marker: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let _ = pane.read_and_process();
+                let contents = pane.terminal_state().parser().screen().contents();
+                if contents.contains(marker) || Instant::now() >= deadline {
+                    return contents;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let mut pane = AhPane::new("respawn-pane".to_string(), 80, 24);
+        pane.spawn(Some("echo old-viewer; exec sleep 300"), None, None)
+            .expect("spawn the first process");
+        let first = read_screen(&mut pane, "old-viewer");
+        let old_pid = pane.child_pid().expect("the first process runs");
+        writeln!(log, "first={first:?} pid={old_pid}").expect("write log");
+
+        pane.respawn(Some("echo new-viewer; exec sleep 300"), None, None)
+            .expect("respawn");
+        let second = read_screen(&mut pane, "new-viewer");
+        let new_pid = pane.child_pid().expect("the new process runs");
+        writeln!(
+            log,
+            "second={second:?} pid={new_pid} state={:?}",
+            pane.state()
+        )
+        .expect("write log");
+        let old_gone = nix::sys::signal::kill(old_pid, None).is_err();
+        let _ = pane.kill();
+
+        let hint = format!("log={} ({} bytes)", log_path.display(), test_log_size(&log));
+        assert!(first.contains("old-viewer"), "{hint}");
+        assert_ne!(old_pid, new_pid, "{hint}");
+        assert!(old_gone, "the old process is ended: {hint}");
+        assert!(second.contains("new-viewer"), "{hint}");
+        assert!(
+            !second.contains("old-viewer"),
+            "the screen starts empty: {hint}"
+        );
+    }
+
+    /// A process that ends on its own is replaced by what the exit policy
+    /// names, once per exit, with the state it ended in; a process the owner
+    /// ends with `kill` is not, and neither is one whose policy declines.
+    #[cfg(unix)]
+    #[test]
+    fn exit_policy_respawns_a_process_that_ended_on_its_own() {
+        use std::io::Write as _;
+        use std::sync::Mutex;
+
+        let (mut log, log_path) = process_test_log("exit_policy_respawns");
+        let wait_until = |pane: &mut AhPane, done: &dyn Fn(&AhPane) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let _ = pane.read_and_process();
+                pane.check_child_status();
+                pane.apply_exit_policy();
+                if done(pane) || Instant::now() >= deadline {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let policy_seen = seen.clone();
+        let mut pane = AhPane::new("exit-policy".to_string(), 80, 24);
+        pane.set_exit_policy(Some(Box::new(move |state| {
+            let mut seen = policy_seen.lock().unwrap();
+            seen.push(state);
+            (seen.len() == 1).then(|| RespawnCommand {
+                command: "echo respawned; exec sleep 300".to_string(),
+                cwd: None,
+                env: vec![("LU_M4_RESPAWN".to_string(), "1".to_string())],
+            })
+        })));
+        pane.spawn(Some("exit 7"), None, None).expect("spawn");
+        wait_until(&mut pane, &|pane| {
+            pane.terminal_state().parser().screen().contents().contains("respawned")
+        });
+        let respawned_pid = pane.process_id();
+        writeln!(log, "seen={:?} pid={respawned_pid:?}", seen.lock().unwrap()).unwrap();
+        // The owner ends the respawned process: the policy is not asked.
+        let _ = pane.kill();
+        wait_until(&mut pane, &|_| false);
+        let hint = format!("log={} ({} bytes)", log_path.display(), test_log_size(&log));
+        assert_eq!(*seen.lock().unwrap(), vec![PaneState::Exited(7)], "{hint}");
+        assert!(respawned_pid.is_some(), "{hint}");
+        assert!(!pane.is_running(), "{hint}");
     }
 
     /// Verifies pane creation with correct initial state

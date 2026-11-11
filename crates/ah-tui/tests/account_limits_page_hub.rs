@@ -27,8 +27,10 @@
 //! namespace of its own (`ah-cli`'s fleet harness,
 //! `crates/ah-cli/tests/common/account_limits_fleet.rs`, included here), with
 //! real databases; readings are recorded through the store. The `ah` binary
-//! is built by the nextest setup script `build-ah-for-account-limits-tests`
-//! (`AH_TEST_AH_BINARY`). Invented accounts, devices and keys only.
+//! is built by the nextest setup script `build-workspace-bin-ah`
+//! (`AH_TEST_WORKSPACE_BIN_ah`), with the workspace test build's features,
+//! `account-limits-test-support` among them. Invented accounts, devices and
+//! keys only.
 
 #[path = "../../ah-cli/tests/common/account_limits_fleet.rs"]
 mod account_limits_fleet;

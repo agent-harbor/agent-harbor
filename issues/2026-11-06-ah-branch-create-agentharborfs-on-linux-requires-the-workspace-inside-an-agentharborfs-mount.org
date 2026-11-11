@@ -1,0 +1,65 @@
+#+TITLE: ah branch create --fs-snapshots agentharborfs on Linux requires the workspace to already reside inside an AgentHarborFS mount (control file not found), unlike ZFS/Btrfs
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-06
+  :observed_in: agent-harbor on =gpu-server-002= (NixOS), ah built at tip (carries FSS-AREQ-WARM5); =~/= is on ZFS. Non-dev-mode.
+  :area: AgentHarborFS FUSE provider on Linux (=crates/ah-fs-snapshots/src/agentharborfs.rs= — the control-file probe in =prepare_writable_workspace=), vs the ZFS/Btrfs providers which clone the enclosing dataset in place
+  :END:
+
+* Observed
+
+  #+begin_example
+  ah branch create --name <slug> --cwd /home/zahary/ah/dev/agent-harbor \
+      --fs-snapshots agentharborfs --working-copy cow-overlay --json
+  #+end_example
+  #+begin_example
+  Error: Provider 'agentharborfs' failed to prepare cow-overlay working-copy mode:
+    AgentHarborFS FUSE mode failed (explicitly requested): AgentHarborFS control
+    file not found while probing /home/zahary/ah/dev/agent-harbor. Ensure the path
+    resides inside the mounted filesystem. Try --fs-snapshots=git or --fs-snapshots=auto
+  #+end_example
+
+  =ah health= ranks AgentHarborFs score **5** (vs ZFS 90) and notes
+  "AgentHarborFS FUSE mount unavailable for =/home/zahary/m/dev=", while "FUSE
+  (AgentHarborFS backend): OK" — the FUSE backend is present, but the home path
+  is not inside an AgentHarborFS mount, so branching it is refused.
+
+* Expected
+
+  The ZFS and Btrfs providers prepare an isolated working copy of an **existing**
+  path by cloning the enclosing dataset/subvolume in place
+  (=specs/FS-Snapshots/FS-Snapshots-Overview.md= § "What a retained ZFS snapshot
+  may capture": "a CoW clone of the enclosing dataset is a new dataset the
+  session owns"). A user picking =--fs-snapshots agentharborfs= on Linux
+  reasonably expects the same "branch this path" semantics the provider trait
+  presents (=prepare_writable_workspace(repo, mode)= takes an arbitrary =repo=
+  path, :64-68).
+
+  AgentHarborFS on Linux instead requires the path to **already** be inside an
+  AgentHarborFS FUSE mount (a control-file probe), with no on-demand mount of an
+  arbitrary path — so it is not a drop-in alternative to ZFS/Btrfs for an
+  ordinary home-dir workspace. Either:
+  - AgentHarborFS should mount the backing FUSE filesystem for an arbitrary
+    requested path itself (parity with the ZFS/Btrfs clone-in-place behaviour), or
+  - the requirement and its one-time setup (stage the base inside an
+    AgentHarborFS mount) must be documented, and the error must say how to create
+    the mount rather than only "ensure the path resides inside the mounted
+    filesystem".
+
+  Note: ZFS stays the proven Linux default for real work; this is a
+  parity/usability gap that matters for dogfooding AgentHarborFS on Linux and
+  for any future Linux host without ZFS/Btrfs.
+
+* Suggested direction
+
+  Trace the control-file probe in the AgentHarborFS Linux provider: decide
+  whether an arbitrary path can be served by mounting the FUSE overlay on
+  demand (as the macOS/Windows path-preserving mounts do for
+  =--home-isolation=), or formalise the "stage inside an AgentHarborFS mount"
+  prerequisite with a setup command and an actionable error.
+
+* Cross-references
+  - =issues/2026-11-06-ah-branch-create-agentharborfs-fails-on-macos-because-the-fs-snapshots-daemon-is-not-running-and-cannot-be-spawned-on-demand.org= (the macOS sibling: a daemon-lifecycle blocker).
+  - dotfiles =docs/agentharborfs-dogfood-notes.md= (the shared trial channel).

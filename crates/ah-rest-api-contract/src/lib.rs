@@ -21,11 +21,13 @@ pub mod fleet_servers;
 pub mod link_map;
 pub mod llm_proxy;
 pub mod llm_traffic_chunks;
+pub mod llm_traffic_sources;
 pub mod login_mailboxes;
 pub mod org;
 pub mod recording;
 pub mod redaction;
 pub mod sandbox_jobs;
+pub mod session_handles;
 pub mod session_lifecycle;
 pub mod session_search;
 pub mod sharing;
@@ -33,6 +35,7 @@ pub mod speculation;
 pub mod sudo;
 pub mod suggestions;
 pub mod switch_os;
+pub mod telemetry_otel;
 pub mod types;
 pub mod validation;
 pub mod workflow;
@@ -65,6 +68,7 @@ pub use login_mailboxes::{
     login_mailbox_problem,
 };
 pub use recording::*;
+pub use session_handles::*;
 pub use session_lifecycle::*;
 pub use session_search::*;
 pub use speculation::*;
@@ -74,6 +78,7 @@ pub use switch_os::{
     SwitchOsFence, SwitchOsFencedFile, SwitchOsMaterialization, SwitchOsRequest, SwitchOsResponse,
     SwitchOsTargetAccount, TargetAccountCandidate, plan_switch_os_account,
 };
+pub use telemetry_otel::*;
 pub use types::*;
 
 /// Generate OpenAPI schema for the API contract types
@@ -128,6 +133,9 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             CreateTaskResponse,
             TaskLinks,
             Session,
+            SessionHandleView,
+            SessionReferenceCandidate,
+            AmbiguousSessionReference,
             TaskInfo,
             WorkspaceInfo,
             DevcontainerInfo,
@@ -156,6 +164,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionSubAgentEvent,
             SessionDelegationEvent,
             SessionLlmRequestEvent,
+            SessionLlmUsageEvent,
             SessionContextFilesEvent,
             SessionOrchestrationEvent,
             SessionDeliverer,
@@ -180,7 +189,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionAwaitingInputEvent,
             SessionAwaitingInputKindEvent,
             SessionActivityObservationEvent,
-            SessionGitCommitAttributedEvent,
+            SessionGitCommitAttributedEvent, SessionGitCommitPatchIdEvent,
             SessionPullRequestAttributedEvent,
             SessionRepoInventorySampleEvent,
             SessionDeepResearchCompletedEvent,
@@ -200,6 +209,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionAccountSwitchedEvent,
             SessionAgentQuestionKind,
             SessionAgentQuestionOption,
+            PermissionOptionKind,
             SessionAgentQuestionEvent,
             SessionLoginRequiredEvent,
             SessionPriorityChangedEvent,
@@ -304,6 +314,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FollowerInfo,
             SessionEndpoints,
             SessionControlRequest,
+            DeleteSessionRequest,
             PaginationQuery,
             FilterQuery,
             LogQuery,
@@ -478,6 +489,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FleetAvailabilityCheckResponse,
             // Executor summary types (M12)
             ExecutorSummaryResponse,
+            FleetServerExecutorSummary,
             OsExecutorCount,
             // Milestone progress types (M13)
             MilestoneProgressResponse,

@@ -106,6 +106,7 @@ mod task_names {
     pub(super) const BRANCH_MAINTENANCE: &str = "branch maintenance worker";
     pub(super) const FEEDBACK_DELIVERY_RECOVERY: &str = "feedback delivery recovery";
     pub(super) const INBOX_CACHE_EXPIRY_NOTIFIER: &str = "inbox cache-expiry notifier";
+    pub(super) const MANAGER_EVALUATION_SCHEDULER: &str = "manager evaluation scheduler";
 }
 
 /// Prefix used when announcing the server's listening port.
@@ -370,6 +371,16 @@ impl Server {
             );
         }
 
+        // Inbox Prioritization M6: the Manager's evaluation scheduler
+        // (`specs/Manager-Agent.md` § The evaluation scheduler). Started only
+        // when the server was given a Manager LLM.
+        if let Some(scheduler) = crate::evaluation_scheduler::start_evaluation_scheduler(&state) {
+            dependency_tasks.push(
+                task_names::MANAGER_EVALUATION_SCHEDULER,
+                scheduler.abort_handle(),
+            );
+        }
+
         // Enabled-Practices EP17: the workspace feed's commit sweep. A startup
         // pass, then one per `workspace_feed_sweep_interval`: the tracked
         // branches of every enrolled workspace's repositories, from the
@@ -592,9 +603,14 @@ impl Server {
         // reaper scheduled task before constructing the Runner so the
         // dispatcher's SystemTaskHandler short-circuit kicks in on the
         // first daily fire.  Idempotent on restart.
-        if let Err(err) = crate::scheduled_task_system_handlers::ensure_audit_log_reap_seeded(
-            state.background_db.pool(),
-            crate::scheduled_task_system_handlers::DEFAULT_RETENTION_DAYS,
+        // Boxed: this boot future is built on the caller's stack before it
+        // is boxed, and every byte an inline sub-future adds to it counts
+        // against a test thread's stack.
+        if let Err(err) = Box::pin(
+            crate::scheduled_task_system_handlers::ensure_audit_log_reap_seeded(
+                state.background_db.pool(),
+                crate::scheduled_task_system_handlers::DEFAULT_RETENTION_DAYS,
+            ),
         )
         .await
         {
@@ -624,7 +640,9 @@ impl Server {
             // spawned before the server binds, so it has no port to call.
             let dispatcher = crate::scheduled_launch::AdmittingFireDispatcher::new(state.clone())
                 .with_system_task_handler(system_task_handler);
-            let clock = ah_scheduled_tasks_runtime::SystemClock::new();
+            // The handlers' clock: `next_fire_at` they write and the
+            // Runner's due query read one "now".
+            let clock = std::sync::Arc::clone(&state.scheduled_tasks_clock);
             let cfg = ah_scheduled_tasks_runtime::RunnerConfig {
                 poll_interval: std::time::Duration::from_secs(5),
                 log_tag: Some("scheduled-tasks-runner".to_string()),
@@ -1103,6 +1121,13 @@ impl Server {
             .route(
                 "/config/reload",
                 post(handlers::config_reload::config_reload),
+            )
+            // Hierarchical spend policy: the effective ceilings and the layer
+            // that pins each one (GET), and an admin-only validation of an org or
+            // team policy (PUT, not persisted until M2). See `budget.rs`.
+            .route(
+                "/spend/policies",
+                get(crate::budget::get_spend_policies).put(crate::budget::put_spend_policies),
             )
             // POST /tasks - create a simple task (single session) or long-horizon task (with loop_type)
             .route("/tasks", post(handlers::tasks::create_task))
@@ -1598,6 +1623,17 @@ impl Server {
             )
             // Session-Analytics M5 — Analytics screen rollups
             .route("/analytics", get(handlers::analytics::get_analytics))
+            // OpenTelemetry export health (OpenTelemetry-Observability-Export
+            // M5): the host's exporter status and the canary self-test, both
+            // host-administrator only. See handlers/telemetry_otel.rs.
+            .route(
+                "/telemetry/otel/status",
+                get(handlers::telemetry_otel::get_otel_status),
+            )
+            .route(
+                "/telemetry/otel/test-export",
+                post(handlers::telemetry_otel::post_otel_test_export),
+            )
             .route(
                 "/sessions/:id/moments",
                 post(handlers::sessions::create_session_moment),
@@ -1626,6 +1662,12 @@ impl Server {
             .route(
                 "/sessions/:id/recording",
                 get(handlers::sessions::download_session_recording),
+            )
+            // Session-Handles.md SH-AREQ7: a handle, id or id prefix read
+            // into one session, or every candidate.
+            .route(
+                "/sessions/resolve",
+                get(handlers::sessions::resolve_session_reference),
             )
             .route("/sessions/:id", get(handlers::sessions::get_session))
             .route(
@@ -1812,6 +1854,11 @@ impl Server {
                 "/sessions/:id/llm-traffic/export",
                 get(handlers::session_llm_traffic::export_llm_traffic),
             )
+            // What every traffic source held (specs/LLM-Traffic-Sources.md).
+            .route(
+                "/sessions/:id/llm-traffic/availability",
+                get(handlers::session_llm_traffic::get_llm_traffic_availability),
+            )
             // Fleet-Session-Archive FSA5 — search the session index of the
             // caller's tenant, and excerpt one session around a match.
             .route(
@@ -1940,7 +1987,7 @@ impl Server {
                 post(handlers::executor_enrollment::self_enroll),
             )
             // Fleet Connect M1 — widen an owner-scoped enrollment to a team
-            // the caller is a live member of (`ah enroll share --team <id>`).
+            // the caller is a live member of (`ah login share --team <id>`).
             .route(
                 "/executors/:id/share",
                 post(handlers::executor_enrollment::share_executor),
@@ -2819,11 +2866,26 @@ impl Server {
                     "/auth/password/session",
                     post(crate::webui_password::password_session),
                 )
+                // SETPW-AREQ2: the owner sets the WebUI password over the admin
+                // API (`ah server set-password --server`). Not tenant-exempt.
+                .route(
+                    "/auth/webui-password",
+                    axum::routing::put(crate::webui_password::set_password),
+                )
                 // Self-Hosted-Fleet §3.9 (step 2b): the passkey sign-in. The sign-in
                 // routes authenticate their own caller; enrolment needs a WebUI session.
                 .route(
                     "/auth/webui/sign-in",
                     get(crate::webui_passkey::sign_in_methods),
+                )
+                // WSIGN-AREQ3 and WSIGN-AREQ6: the browser's own session, its
+                // sign-out, and the sign-in counters. Not tenant-exempt: on a hub
+                // with REST authentication they need the session or a credential.
+                .route("/auth/webui/session", get(crate::webui_session::session))
+                .route("/auth/webui/sign-out", post(crate::webui_session::sign_out))
+                .route(
+                    "/auth/webui/sign-in/stats",
+                    get(crate::webui_session::sign_in_stats),
                 )
                 .route(
                     "/auth/passkey/sign-in/options",
@@ -2920,6 +2982,10 @@ impl Server {
             .route(
                 "/onboard/import-credentials",
                 post(handlers::onboard::import_credentials),
+            )
+            .route(
+                "/onboard/reauth-provider",
+                post(handlers::onboard::reauth_provider),
             )
             .route(
                 "/onboard/browser-profiles",
@@ -3211,6 +3277,20 @@ impl Server {
                     handlers::hosted_platform::hosted_webui_access_middleware,
                 )));
             }
+        }
+
+        // Session-Handles.md SH-AREQ7: every `/api/v1/sessions/{id}/…` route
+        // takes a handle or an id prefix where it takes a session id. The
+        // reference is resolved before routing, so the layer wraps the whole
+        // application as its fallback service: a route's `{id}` capture is
+        // fixed once the router has matched it. Single-user servers only (see
+        // `resolve_session_path_reference`).
+        if !matches!(config.deployment_mode, crate::DeploymentMode::MultiTenant) {
+            let resolver = axum::middleware::from_fn_with_state(
+                webui_state.clone(),
+                crate::session_handles::resolve_session_path_reference,
+            );
+            app = Router::new().fallback_service(tower::Layer::layer(&resolver, app));
         }
 
         // REAL-HOSTED surface: merge the DB-backed `platform_router` (from the
@@ -4232,6 +4312,9 @@ fn llm_proxy_routes() -> Router<AppState> {
             "/llm-proxy/registration",
             get(handlers::llm_proxy::get_registration).put(handlers::llm_proxy::put_registration),
         )
+        // LRC-AREQ1: the remote proxy's usage records, forwarded on the
+        // sessions' event streams.
+        .route("/llm-proxy/usage", post(handlers::llm_proxy::post_usage))
 }
 
 /// The account limits dashboard's routes, relative to `/api/v1`
@@ -4481,6 +4564,7 @@ impl BoundServer {
                     session_listener,
                     gated.into_make_service_with_connect_info::<SocketAddr>(),
                 )
+                .tcp_nodelay(true)
                 .await
                 {
                     warn!(%error, "the session listener stopped");
@@ -4491,10 +4575,19 @@ impl BoundServer {
         // The peer address reaches handlers as `ConnectInfo`: the remote LLM
         // proxy routes refuse to issue a token over plain HTTP to a
         // non-loopback peer (`handlers::llm_proxy`, decision Q29).
+        //
+        // `TCP_NODELAY` on every accepted connection: the terminal WebSocket
+        // sends an echo and the agent's redraw as two small frames moments
+        // apart, and Nagle's algorithm holds the second until the client
+        // acknowledges the first, a whole network round trip later
+        // (specs/WebUI-Terminal-Size.md TSIZE-AREQ8;
+        // issues/2026-11-06-hub-listener-does-not-set-tcp-nodelay.org).
+        // https://www.rfc-editor.org/rfc/rfc896
         let rest_server = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
+        .tcp_nodelay(true)
         .with_graceful_shutdown(shutdown);
 
         // M3: the supervisor's per-bot workers run as a detached task

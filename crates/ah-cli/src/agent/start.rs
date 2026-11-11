@@ -95,6 +95,16 @@ const RECORD_TASK_PROMPT_ENV: &str = "AH_RECORD_TASK_PROMPT";
 const SELECTION_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 const PRESERVE_NATIVE_SESSION_FILES_ENV: &str = "AH_PRESERVE_NATIVE_SESSION_FILES";
 const MAX_REMOTE_CREDENTIAL_FILE_BYTES: u64 = 1024 * 1024;
+/// The refusal of a base-URL proxy launch whose subscription login would need
+/// cloaking while it is off (`specs/3rd-Party-Agents/Credential-Switching.md`
+/// § Configuration flags (ACS-M2)). The proxy refuses with the same code.
+const LLM_PROXY_CLOAKING_DISABLED: &str = "llm_proxy_cloaking_disabled";
+/// Printed once by a launch that cloaks (decision Q3).
+const BASE_URL_CLOAKING_DISCLAIMER: &str = "warning: cloaking is on for this session: the LLM API \
+     proxy sends its subscription login under another client's identity. A provider can tell an \
+     impersonated client by behaviour other than its headers, so cloaked requests may be refused \
+     or the account restricted. [credentials.interventions] cloaking-risk-acknowledged = true \
+     accepts that risk for the accounts this session uses.";
 const VM_SESSION_DAEMON_PUBLICATION_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 const VM_SESSION_DAEMON_RESTART_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 const REMOTE_STARTING_POINT_TOOL_ID: &str = "ah-remote-starting-point";
@@ -563,6 +573,7 @@ pub(crate) async fn monitor_bootstrap_for_launch(
     binding: Option<&ah_agents::notification_capability::HookBinding>,
     proxied: bool,
     probed_version: Option<Option<String>>,
+    resumed_conversation: Option<String>,
 ) -> Option<(
     ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec,
     ah_agents::notification_capability::MonitorBootstrapLaunch,
@@ -603,7 +614,10 @@ pub(crate) async fn monitor_bootstrap_for_launch(
             ..
         }
     )
-    .then(|| uuid::Uuid::new_v4().to_string());
+    // A launch that resumes a conversation in place (a live agent upgrade)
+    // keeps that conversation's id: the proxy tells the session's own
+    // conversation by it, and the launcher pins no new one over it.
+    .then(|| resumed_conversation.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()));
     let Some(spec) = monitor_bootstrap_spec(
         &capability,
         &ah_binary,
@@ -7374,8 +7388,13 @@ impl AgentStartArgs {
             branch: self.branch.clone(),
             priority: resolved.level,
             description: self.description.clone(),
+            // `ah agent start` takes no `--name`. A launcher's name travels on
+            // the `LaunchSession` it registers itself
+            // (`crate::agent_launchers::AgentLaunch`), never through these
+            // arguments.
+            name: None,
         };
-        Ok(crate::session_priority::settle_unrecorded_launch_priority(
+        crate::session_priority::settle_unrecorded_launch_priority(
             &resolved,
             self.task_manager_socket.as_deref(),
             launch,
@@ -7383,7 +7402,7 @@ impl AgentStartArgs {
              list, the inbox or `ah session priority` can see; launch with `ah session new`, \
              `ah <agent>` or `ah task` to give the session a priority",
         )
-        .await)
+        .await
     }
 
     // ---------------------------------------------------------------------
@@ -8512,6 +8531,23 @@ impl AgentStartArgs {
                 agent_software.cli_arg()
             );
         };
+        // What this launch runs, for the runner that started it, so its daemon
+        // can tell when a newer executable is installed
+        // (`specs/Live-Upgrades.md` § Detecting a pending upgrade). Only when
+        // the runner named a file for it and this is its own child, and only
+        // for an agent on this host: a devcontainer or VM runs its own
+        // executable, which this host's resolution does not see. The version
+        // is the session's own.
+        if matches!(
+            self.execution_target(),
+            ExecutionTarget::Host | ExecutionTarget::LocalSandbox
+        ) {
+            ah_agents::agent_record::record_this_launch(agent_software, None);
+        } else {
+            // Nothing to record, but the claim is this launch's: no launch
+            // under it may take the session's file.
+            ah_agents::agent_record::decline_this_launch();
+        }
 
         // Check if this ACP launch explicitly requested direct local socket
         // forwarding. Recorded sessions usually inherit AH_TASK_MANAGER_SOCKET
@@ -8816,6 +8852,11 @@ impl AgentStartArgs {
             session_binding.as_ref(),
             turn_delivery,
             config.notification_hook.as_ref().map(|hook| hook.agent_version.clone()),
+            (agent_software == AgentSoftware::Claude)
+                .then(|| {
+                    ah_agents::passthrough_args::claude_in_place_resume_id(&config.passthrough_args)
+                })
+                .flatten(),
         )
         .await
         {
@@ -10746,6 +10787,14 @@ impl AgentStartArgs {
         let base_url = credential_materials.provider_kind.base_url();
         let model_mappings = Self::proxy_model_mappings(credential_materials.provider_kind);
 
+        // ACS-M2, decision Q3: the base-URL proxy can send a subscription
+        // login only under a forged client identity, so such a session runs
+        // only under the cloaking opt-in, and is refused here, before the
+        // proxy is asked for anything and before the agent starts.
+        let cloaking = Self::base_url_cloaking_for_launch(
+            credential_materials.credential_info.auth_mode,
+            self.base_url_cloaking_allowed(),
+        )?;
         let auth_mode_str =
             Self::proxy_auth_mode_str(credential_materials.credential_info.auth_mode);
         let provider_headers = ah_credentials::provider_headers::provider_headers(
@@ -10800,6 +10849,9 @@ impl AgentStartArgs {
                     "base_url": base_url,
                     "headers": provider_headers,
                     "auth_mode": auth_mode_str,
+                    // The proxy's own check of the same opt-in: it refuses
+                    // the forged path for a provider without it.
+                    "cloaking": cloaking,
                     "alternate_credentials": alternate_credentials_json,
                     "dynamic_credential_source": credential_materials.dynamic_credential_source.clone()
                 }
@@ -11411,6 +11463,62 @@ impl AgentStartArgs {
                 .await
                 .with_context(|| format!("Failed to write {}", target.display()))?;
             Self::set_owner_read_write_permissions(&target).await?;
+        }
+        Ok(true)
+    }
+
+    /// Whether this launch's configuration opts into cloaking
+    /// (`[credentials.interventions] cloaking = "on"` with
+    /// `cloaking-risk-acknowledged = true`), as the policy floor resolves the
+    /// two keys, so a repository's `.agents/config.toml` cannot opt in.
+    ///
+    /// A configuration that does not load opts into nothing: cloaking is
+    /// off by default, and a launch that would need it is then refused
+    /// rather than cloaked on a value nobody could read.
+    fn base_url_cloaking_allowed(&self) -> bool {
+        let repo_path = self.session_repo_root();
+        match crate::config::load_config(repo_path.as_deref(), None, None) {
+            Ok(result) => result.clamped_keys.base_url_cloaking(),
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "Failed to load the configuration; the base-URL proxy does not cloak"
+                );
+                false
+            }
+        }
+    }
+
+    /// Whether a base-URL proxy session with a credential of `auth_mode`
+    /// cloaks (`specs/3rd-Party-Agents/Credential-Switching.md`
+    /// § Configuration flags (ACS-M2), decision Q3; review row 9).
+    ///
+    /// Only a subscription login needs cloaking on this path: the proxy
+    /// sends it under Claude Code's or Codex's identity. With the opt-in it
+    /// cloaks, and the disclaimer is printed once for the launch; without
+    /// it the launch is refused with [`LLM_PROXY_CLOAKING_DISABLED`]. Any
+    /// other credential never cloaks, whatever the configuration says.
+    fn base_url_cloaking_for_launch(
+        auth_mode: AgentAuthMode,
+        cloaking_allowed: bool,
+    ) -> anyhow::Result<bool> {
+        if auth_mode != AgentAuthMode::OAuthSubscription {
+            return Ok(false);
+        }
+        if !cloaking_allowed {
+            anyhow::bail!(
+                "{LLM_PROXY_CLOAKING_DISABLED}: the LLM API proxy at --llm-api-proxy-url can send \
+                 this session's subscription login only by making its requests look like another \
+                 client (cloaking), which is off. Use an API key, run without \
+                 --llm-api-proxy-url, or opt in with [credentials.interventions] cloaking = \"on\" \
+                 and cloaking-risk-acknowledged = true in your own configuration"
+            );
+        }
+        // The user's notice, not log noise: the "CLI user interface output"
+        // escape hatch of `specs/Logging-Guidelines.md`.
+        #[allow(clippy::disallowed_methods)]
+        {
+            eprintln!("{BASE_URL_CLOAKING_DISCLAIMER}");
         }
         Ok(true)
     }
@@ -13007,6 +13115,16 @@ impl AgentStartArgs {
         );
         if let Ok(ah_path) = ah_full_path() {
             config = config.activity_cmd(format!("{ah_path} agent fs snapshot 2>/dev/null"));
+            // The agent-reported cache source (`specs/Inbox-Prioritization.md`
+            // § "Sources, in order of precedence"); the launcher installs it
+            // only where the agent's status line reports its cache. The path is
+            // quoted for the shell Claude Code runs it in: Git Bash drops the
+            // backslashes of an unquoted Windows path, and any shell splits one
+            // with spaces.
+            config = config.status_line_cmd(format!(
+                "{} agent status-line",
+                crate::credentials::service_oauth::shell_quote(&ah_path)
+            ));
             if let Some(provider) = continuous {
                 config = config.snapshot_cmd(format!(
                     "{ah_path} agent fs snapshot --fs-snapshots {} 2>/dev/null",
@@ -18611,6 +18729,9 @@ fn task_event_to_session_event(
         CoreSessionEvent::PriorityChanged { from, to, by, ts } => Some(
             ApiSessionEvent::priority_changed(*from, *to, by, ts.timestamp_millis() as u64),
         ),
+        CoreSessionEvent::LlmUsage { record, .. } => Some(ApiSessionEvent::LlmUsage(
+            ah_rest_api_contract::SessionLlmUsageEvent::from(&**record),
+        )),
     }
 }
 
@@ -19087,14 +19208,21 @@ fn map_tool_status_to_session_status(
 ///
 /// Search order:
 /// 1. `AH_CMDTRACE_SHIM_PATH` (explicit override)
-/// 2. Sibling directories of the current executable (binary distributions)
-/// 3. The workspace `target/<profile>/deps` (dev builds)
+/// 2. The shim already loaded into this process
+///    ([`ah_command_trace_proto::shim_artifact::loaded_in_process`]), so an
+///    agent started under a session's shim loads that one copy
+///    (`specs/Command-Execution-Tracing.md`, "Several copies of the shim")
+/// 3. Sibling directories of the current executable (binary distributions)
+/// 4. The workspace `target/<profile>/deps` (dev builds)
 fn find_command_trace_shim() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("AH_CMDTRACE_SHIM_PATH") {
         let candidate = PathBuf::from(path);
         if candidate.is_file() {
             return Some(candidate);
         }
+    }
+    if let Some(loaded) = ah_command_trace_proto::shim_artifact::loaded_in_process() {
+        return Some(loaded);
     }
 
     let mut search_dirs = Vec::new();

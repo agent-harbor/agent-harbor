@@ -14,7 +14,8 @@
  * bar (TDP-AREQ5, `TaskPriorityLight`), which also owns the keys 1 to 4.
  */
 
-import { Show, createEffect } from 'solid-js';
+import { Present } from '../../lib/Present';
+import { createEffect } from 'solid-js';
 
 import type { SessionCacheWarmth } from '@agent-harbor/rest-client';
 import { WarmthChip } from '@agent-harbor/webui-shared/components/inbox/InboxChips';
@@ -47,20 +48,20 @@ export function InboxItemStrip(props: InboxItemStripProps) {
       data-session-id={props.sessionId}
     >
       <WarmthChip warmth={warmth()} serverNowMs={serverNow()} />
-      <Show when={item()}>
+      <Present when={item()}>
         {current => (
           <span class="min-w-0 truncate text-secondary" data-testid="inbox-explanation">
             {liveExplanation(current(), serverNow())}
           </span>
         )}
-      </Show>
-      <Show when={inbox?.arrivedByNavigation() && inbox.position()}>
+      </Present>
+      <Present when={inbox?.arrivedByNavigation() && inbox.position()}>
         {place => (
           <span class="font-mono text-muted" data-testid="inbox-position">
             {place().index} of {place().total}
           </span>
         )}
-      </Show>
+      </Present>
     </div>
   );
 }

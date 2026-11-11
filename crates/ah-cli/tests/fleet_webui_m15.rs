@@ -29,7 +29,7 @@
 //! Nothing is faked (`common/oss_hub_harness.rs`,
 //! `common/fleet_executor_harness.rs`): a real `ah server start` hub process,
 //! a real `ah server enrollment-agent` executor enrolled through
-//! `ah enroll install`, and a real `ah daemon serve` in this process for the
+//! `ah login --bootstrap-token-file`, and a real `ah daemon serve` in this process for the
 //! workstation (`common/workstation_harness.rs`). The session is created at
 //! the hub directly (never through the daemon), so the daemon can only learn
 //! of it from the hub. The only stand-in is the agent the executor runs. The

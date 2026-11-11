@@ -278,7 +278,7 @@ for any of them. The dormant systemd unit shipped by M12 and the
 group-based permission model from M11 are the building blocks; M14
 presence transitions ("Lost"/"Reaped") are the trigger for the
 server-side activation. Idle shutdown is opt-out via
-`ah enroll daemon set --idle-shutdown=never`.
+`ah login service set --idle-shutdown never`.
 
 **Multi-server enrollment** is how a workstation joins a wider
 fleet. The same local executor enrolls with additional remote
@@ -287,7 +287,7 @@ servers, and for the user's own machine this happens
 platform session, and the daemon self-enrolls this host with that
 server for as long as it runs (see
 [Executor-Enrollment.md §2.4](../Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine)).
-`ah enroll install --remote-server https://team.example.com`
+The unattended `ah login --server https://team.example.com --bootstrap-token-file <PATH>`
 remains available for hosts nobody is interactively signed in to —
 shared build machines, cloud VMs, air-gapped deployments — and for
 promoting an automatic enrollment to an operator-managed one.
@@ -346,7 +346,7 @@ are scoped to the single VM they were issued for:
    one-time `jti`, narrow expiry (≤ 15 min) — and the daemon
    embeds it in the same `user-data` payload at a well-known path
    (e.g. `/var/lib/ah/enrollment.json`). At first boot,
-   `ah enroll install --bootstrap /var/lib/ah/bootstrap.json` (image-baked, run as part of `ah-bootstrap.service` seeding the enrollment registry; the running `ah-enrollment-daemon.service` then performs the JWT redemption)
+   `ah server bootstrap-from-carrier` (run by `ah-bootstrap.service`, which reads the carrier and seeds the enrollment registry; the running `ah-enrollment-daemon.service` then performs the JWT redemption)
    posts the token to `POST /api/v1/executors/enroll` on the named
    server. The server validates the JWT, MUST reject any replay
    of the same `jti`, and either returns a fresh X.509 SVID +
@@ -1374,6 +1374,7 @@ Each session object includes:
 - `baseSnapshot` / `headSnapshot`: (optional) Snapshot anchors for the session branch.
 - `allowedTools`: (optional) The task's tool allow-list as the session's launch applies it ([Per-task tool allow-list](#per-task-tool-allow-list)). Absent when the task set none: the agent then holds every tool of its CLI.
 - `description`: (optional) The one-line label the operator gave the launch (`--description`), shown by `ah session list` and `show`. Absent when the launch had none.
+- `handle`: (optional) The session's handle, the name it is quoted by ([Session-Handles.md](../Session-Handles.md) SH-AREQ1, SH-AREQ6): `{ "scope", "qualifier", "name", "display" }`, where `scope` is `host`, `workspace`, `project` or `org`, `qualifier` names the scope's instance (the device name for `host`), and `display` is always the full form `<qualifier>:<name>` (`nixos-ci-bare-002:webui-term-links@agent-upgrades`). A client that shows sessions of one scope only may shorten it to `@<name>`. A child session (`<parent>.<suffix>`, such as an `ah review` reviewer, whose parent is a session of the store) has no handle of its own and is shown with its parent's followed by `.<suffix>`. A session that holds a handle of its own is shown with it, so a dotted id whose head names no session (an imported `foo.bar`) shows its own handle. `"superseded": true` is present when the session no longer holds the handle (it moved to another session with `--replace`, or was claimed after the session ended), which the session keeps in its record. Absent for a session written before handles existed. Inbox items carry the same `handle` on their `session`, and the inbox `label` names a session with a handle by it (`<display> · <title>`).
 - `withheld`: (optional) The fields this server does not know because the machine running the session withholds them — `workspace` (its path), `prompt`, `vcs` — for a session registered by another machine's daemon (`PUT /api/v1/sessions/{id}/direct`). A withheld field is empty or `null`, never a placeholder. Absent when nothing is withheld.
 - `failure_reason`: (optional) Why a `failed` session failed, in words for a person: what `ah session show` prints as `Failure:`. Absent for every other status, and cleared when a later `running` or `paused` status shows the session recovered. It is the first error the session recorded: a task refused before it started ([its Extensions](#create-task--session), for one), an error the agent reported (a turn its model rejected), or the agent's exit. An agent whose recorder reports a non-zero exit status `N` fails its session with `agent exited with status N`. When `N` is `128 + S` for one of the standard signals `S` that end a process on the host running the agent (`SIGTERM`, `SIGKILL`, `SIGSEGV`, `SIGINT`, ...), the signal is named, as in `agent exited with status 143 (SIGTERM)`: that is the shell's report of a process the signal ended. It is a convention, not proof, because an agent can also exit with such a status itself, so the number is always kept. An agent whose recorder saw no exit status at all (its terminal closed first) reads `agent ended without reporting an exit status`. The exit is also logged as `[exit] status=N`. An earlier error stays the reason, because it is the more specific one.
 - `recent_events`: Array of the last 3 events for active sessions (for SSR pre-population)
@@ -1473,18 +1474,25 @@ snapshot**, not a byte tail, wherever the serving side keeps a terminal model
 of the session (the server's `TaskSocketHub` for sessions it relays — local
 and direct sessions — and, after Live-Upgrades LU-M3, the recorder's session
 socket of a placed session). The binary framing of a local session keeps the
-retained frames until LU-M3 settles how `ah session attach` repaints the
-user's own terminal. A snapshot is
+retained frames by default until LU-M3 settles how `ah session attach`
+repaints the user's own terminal; it is painted from a snapshot when it names
+`backlog=screen`, as `ah session view` does (it draws into a terminal model
+of its own, which the retained frames would start mid-stream). A binary
+snapshot is preceded by a `BacklogFloor` at the PTY offset it stands at, when
+known, and a binary follower painted from one is repainted from a fresh one,
+as the JSON one is, when it lags or the stream moves. A snapshot is
 a `PtyResize` to the agent's grid, then one `PtyData` that resets the terminal
 (`ESC c`) and repaints up to 500 lines of scrollback, the visible screen, the
 alternate screen, the cursor (position and visibility), the drawing
 attributes and the input modes (application cursor and keypad, bracketed
 paste, mouse protocol and encoding, focus reporting). The model is fed from
 PTY offset 0; when the server joined the stream late (it restarted, or the
-recorder skipped bytes) it is rebuilt for the attach from `recording.ahr` up
-to the in-memory backlog's floor, then the backlog. When neither is possible
-the retained frames are sent, as before, and the server logs a warning when
-they start mid-stream. The builder is
+recorder skipped bytes), or its recorder never announced the agent's
+terminal size (a recorder older than that announcement, whose model would
+lay the output out on a default 80x24 grid), it is rebuilt for the attach
+from `recording.ahr` up to the in-memory backlog's floor, then the backlog.
+When neither is possible the retained frames are sent, as before, and the
+server logs a warning when they start mid-stream. The builder is
 `ah_recorder::screen_snapshot`, shared by every serving side; what it does not
 restore is listed in WebUI-PRD.md ("Snapshot on attach"). A snapshot's JSON
 `pty` frame carries `"snapshot": true` and, when known, the PTY `offset` it
@@ -1529,6 +1537,18 @@ the machine and its last-seen time).
 
 - `GET /api/v1/sessions/{id}` → session details including current status, workspace summary, recent events, and change statistics.
 
+  **`{id}` takes a handle.** On a single-user server, the `{id}` of every `/api/v1/sessions/{id}/…` route accepts what `GET /api/v1/sessions/resolve` accepts (below): an exact session id, a full handle, a short handle or an id prefix, percent-encoded or not (`/api/v1/sessions/nixos-ci-bare-002:review-2`, `/api/v1/sessions/%40review-2`). The reference is read before routing and replaced by the id it names, so every route and its authorization see that id. A reference naming more than one session is decided once the caller is authenticated, among the candidates the caller may address, as the resolve route decides it: one such candidate is the session the route serves, several answer `409` with those candidates, and none answers `404`. One naming nothing reaches the route as sent and meets its ordinary `404`. A `404` for a reference that was replaced by an id (the session is one the caller may not address) names the reference as sent, never the id it was replaced by. Three routes take the id exactly as sent and never resolve it, because a machine addresses its session there by the id it chose: `PUT /api/v1/sessions/{id}/direct` and the recording uploads `POST …/recording/append` and `POST …/recording/finalize` (a daemon resumes an upload from the acknowledgements these return, so no other recording route is part of it). The recording read routes (`GET …/recording`, `GET …/recording/moments`, `POST …/recording/seek`, `GET …/recording/history`) resolve the reference like every other route. A canonical UUID id (with or without a child suffix) is used as given with no lookup. A multi-tenant server does not resolve `{id}` references yet (its store claims no handles until [Session-Handles milestone M7](../../milestones/2026-11-06-Session-Handles.milestones.org)); its resolve route answers exact ids and id prefixes.
+
+- `GET /api/v1/sessions/resolve?ref=<reference>` → the session a reference names ([Session-Handles.md](../Session-Handles.md) SH-AREQ7), tried in this order:
+  1. an exact session id;
+  2. a full handle `<qualifier>:<name>`;
+  3. a short handle `@<name>`, or a bare name that holds an `@`, matched in every scope the caller can see;
+  4. a session id prefix of at least 4 characters, by the rule of [CLI/session.md § Session id prefixes](../CLI/session.md#session-id-prefixes) (an abbreviated UUID matches case-insensitively; a prefix with `.` matches segment-wise; one without prefers top-level sessions).
+
+  A handle whose name ends in `.<suffix>` that no session holds whole names the child `<holder>.<suffix>` of the session holding the rest (`host:review-2.corner-cases`).
+
+  Response `200 OK`: the session as `GET /api/v1/sessions/{id}` shows it, with `"superseded": true` when the reference was a handle with no live holder: it resolves to the session that held it last, whose binding was released or which has ended. Response `409 Conflict` when it names more than one session: `{ "code": "ambiguous_session_reference", "message", "candidates": [{ "id", "handle" }] }`, each candidate with its full handle. A short handle is ambiguous when two scopes' live sessions hold it; when exactly one live session holds it, that one is the answer even if other scopes held it before. Response `404` when it names nothing the caller may address. Tenant-scoped like the other session routes, and a candidate outside the caller's selected team is left out as the `{id}` routes would refuse it.
+
   **Response includes change statistics for completed sessions:**
 
   ```json
@@ -1555,7 +1575,7 @@ the machine and its last-seen time).
 #### Stop / Cancel
 
 - `POST /api/v1/sessions/{id}/stop` → graceful stop (agent asked to wrap up).
-- `DELETE /api/v1/sessions/{id}` → force terminate and cleanup. The session is deleted only once its cancellation (stopping the agent, releasing its workspace) has succeeded; a cancellation that fails answers `500` and leaves the session in place, so the `DELETE` can be retried rather than reporting a session gone whose workspace is still held.
+- `DELETE /api/v1/sessions/{id}` → force terminate and cleanup. The session is deleted only once its cancellation (stopping the agent, releasing its workspace) has succeeded; a cancellation that fails answers `500` and leaves the session in place, so the `DELETE` can be retried rather than reporting a session gone whose workspace is still held. It is the only way to abandon a session: the inbox has no dismiss action. An optional JSON body `{ "reason": "..." }` (`DeleteSessionRequest`) names why; no body, an empty body, `{}`, `{ "reason": null }` and a blank reason (only whitespace) delete without a reason, and any other body is `400 Bad Request` with nothing deleted; a deleted session leaves every channel (the session list and detail, the inbox, session search and the chat history), a recording-only session included, and is not created again (a direct session's re-registration and recording upload answer `410 Gone`, below); a deleted sub-session's reason is published, as unverified text, to its parent as its `session.finished` when the deleting caller can see that parent (operator decision NI-OD6, 2026-11-10; [Session-Activity-States.md § Abandoning a session is deleting it](../Session-Activity-States.md#abandoning-a-session-is-deleting-it)).
 
 #### Pause / Resume
 
@@ -1564,13 +1584,197 @@ the machine and its last-seen time).
 
 #### Switch Session Account
 
-`[status:proposed]` (2026-11-04).
+Approved 2026-11-05 (operator).
 
 - `POST /api/v1/sessions/{id}/account-switch` with `{ "target_account"?: string }`
   → `200 { "previous_account", "account" }`. Switches the session's LLM
   account now; `409 { "reason": "pinned" | "no_alternate" | "target_not_permitted" }`.
   Semantics in
   [Remote-LLM-Proxy-Account-Selection.md § Operator-initiated switch](../Remote-LLM-Proxy-Account-Selection.md#operator-initiated-switch).
+
+#### Context Breakdown
+
+Approved by the operator on 2026-11-11
+([LLM-Request-Capture.md LRC-AREQ4](../LLM-Request-Capture.md#lrc-areq4)). A
+normal request and response, computed **on demand** by the component that holds
+the request's plaintext; it is not an event and never travels on a session's
+event stream.
+
+- `GET /api/v1/sessions/{id}/context-breakdown[?requestId=<id>][&refresh=true]`
+  → `200` `ContextBreakdown`. `requestId` names the request the caller wants (the
+  viewer sends the id of its latest `main` usage record); without it the holder
+  answers for the last `main` request that completed with usage. A request
+  other than the one the holder keeps is `409`. `refresh=true` recomputes
+  instead of answering from the per-`(session, requestId)` cache, at most once
+  a minute per session. Content type `application/json; charset=utf-8`;
+  field names are camelCase and token counts are unsigned integers.
+- **Authorization.** The caller needs what reading the session's usage records
+  needs ([Usage records](#logs-and-events)): for a session the hub holds a
+  row for, the session's launcher on record, under the row's ordinary rules;
+  for a session with no row, the user its records are bound to. Every other
+  caller, and a session that does not exist, gets `404`. No credential is `401`.
+- **Where it runs.** On the hub, for a session a remote proxy serves: the hub
+  queues the ask for that proxy (below) and waits for its answer for at most
+  60 seconds. On the daemon, for a local-MITM session: the daemon asks the
+  recorder that holds the capture, over a channel only the session's own user
+  can open. A session in local-MITM mode is answered only by its own device's
+  daemon; the hub has no route to it (`503` `holder_unreachable`). The hub
+  and the daemon hold no answer: not in a store, a cache or a log.
+- **Latency.** It may take seconds (a large request is tokenized locally, and
+  the holder stops at 30 seconds); a client shows a loading state. Counting
+  makes no network call. At
+  most one computation per session runs at once (a second ask joins it), at most
+  4 per user at a time.
+
+```json
+{
+  "sessionId": "ses-...",
+  "requestId": "req_011CV...",
+  "model": "claude-sonnet-4-5-20250929",
+  "answeredAtMs": 1762500123456,
+  "computedAtMs": 1762500101000,
+  "window": { "tokens": 1000000, "source": "record" },
+  "prompt": { "tokens": 21057 },
+  "output": { "tokens": 287 },
+  "counting": {
+    "method": "claude-legacy-bpe",
+    "estimated": true,
+    "reason": "proportional",
+    "scale": 0.97
+  },
+  "parts": [
+    { "kind": "system", "tokens": 3120, "estimated": true },
+    { "kind": "tools", "tokens": 9410, "estimated": true },
+    { "kind": "memory", "tokens": 1850, "estimated": true },
+    { "kind": "messages", "tokens": 6677, "estimated": true }
+  ],
+  "toolSets": [
+    { "label": "built-in", "tokens": 7010, "tools": 17 },
+    { "label": "mcp__playwright", "tokens": 2400, "tools": 21 }
+  ],
+  "files": [
+    {
+      "path": "src/foo.rs",
+      "tokens": 3100,
+      "ranges": [
+        { "start": 1, "end": 200 },
+        { "start": 410, "end": 460 }
+      ],
+      "rangesTruncated": false,
+      "access": ["read", "edit"],
+      "calls": 3,
+      "estimated": true
+    },
+    {
+      "path": "CLAUDE.md",
+      "tokens": 1850,
+      "ranges": null,
+      "access": ["memory"],
+      "calls": 1,
+      "estimated": true
+    }
+  ],
+  "filesOmitted": { "count": 0, "tokens": 0 },
+  "otherToolResults": { "tokens": 840, "count": 6 },
+  "largestItems": [
+    { "kind": "toolResult", "tool": "Bash", "turn": 14, "tokens": 1900, "estimated": true },
+    { "kind": "attachment", "mediaType": "image/png", "turn": 3, "tokens": 1250, "estimated": true }
+  ],
+  "cache": {
+    "readTokens": 21054,
+    "write5mTokens": 0,
+    "write1hTokens": 0,
+    "writeDefaultTokens": 0,
+    "uncachedTokens": 3,
+    "lifetime": "5m",
+    "expiresInMs": 184000,
+    "expired": false
+  },
+  "costIfColdMicroUsd": 79240,
+  "priceBasis": { "tableVersion": "2026-11-05", "model": "claude-sonnet-4-5-20250929" }
+}
+```
+
+- `window`: `tokens` is the effective context window; `source` is `record` (the
+  usage record's `contextWindowTokens`), `catalog` (the price table) or
+  `default` (200,000).
+- `prompt.tokens` is the provider-reported prompt of that request (uncached,
+  cache-read and cache-write input); `output.tokens` its output. `parts` always
+  holds the four kinds in this order and their `tokens` sum to `prompt.tokens`
+  exactly; a request that offers no tools has a `tools` part of `0`. `estimated`
+  on a part, tool set, file or item is `false` only under `tiktoken` with the
+  fragment counted.
+- `counting.method` is `tiktoken` (OpenAI models), `sentencepiece-gemma`
+  (Gemini models, only once the license question of LRC-AREQ4 is settled),
+  `claude-legacy-bpe` (Claude models) or `estimated` (every fragment,
+  characters divided by 4 rounded up). Counting is offline: no provider
+  endpoint is called. `counting.estimated` is `true` for every method but
+  `tiktoken`, and `counting.reason` says why: `proportional` (the tokenizer is
+  not the model's own, so each part is a proportional share of the provider's
+  exact prompt total; always so for Claude), `no_tokenizer` (the family has no
+  tokenizer in the build, or its license is unsettled), `unsupported_model` (a
+  model newer than the pinned tiktoken table) or `budget` (the 30-second limit
+  ran out); `ok` only for an exact tokenizer. `scale` is the provider's prompt
+  tokens over the sum of the counts, before the parts were rescaled; a value far
+  from 1 says the count and the provider disagree.
+- `toolSets` partitions the `tools` part, built-in tools in one set (`built-in`)
+  and one set per MCP server (`mcp__<server>` for Claude Code's
+  `mcp__<server>__<tool>` names); `tools` is the number of definitions.
+- `files` is the primary content: at most 200 entries, by descending tokens.
+  `ranges` are one-based, inclusive, sorted and merged, at most 64 per file
+  (`rangesTruncated: true` when more existed); `null` means the lines are
+  unknown or the whole file with no range to give (a memory file, a patch, a
+  `Glob` listing, a `tail`). `access` is a non-empty, sorted set of `read`,
+  `edit`, `write`, `search`, `list`, `patch`, `mention`, `memory`. `calls`
+  counts the tool calls (or injections) that put the file in the context,
+  and `tokens` sums theirs, so a file read twice counts twice. A file's tokens
+  lie inside the `messages` or `memory` part, and `files` never total more than
+  the two together. `filesOmitted` sums the files cut by the 200-entry bound.
+- `otherToolResults` are the tool results no extractor attributes to a file.
+  `largestItems` has at most 10 entries by descending tokens, each a
+  `toolResult` (`tool`, `turn`) or an `attachment` (`mediaType`, `turn`),
+  named by tool and turn and never by content; `turn` is the one-based index of
+  the conversation turn (user message) the item belongs to.
+- `cache`: the token counts are the request's usage categories (`uncachedTokens`
+  is `UsageBreakdown::uncached_input`). `lifetime` is `5m`, `1h`, `default`
+  (OpenAI's one automatic lifetime) or `unknown`. `expiresInMs` is the time left
+  at `answeredAtMs` by the holder's own cache observation, a duration because
+  the holder does not see the viewer's clock, `0` with `expired: true` once it
+  has passed, and absent when the lifetime is unknown. A client counts it down
+  from receipt, adding the answer's age.
+- `costIfColdMicroUsd` is the API-equivalent cost in millionths of a dollar of
+  the next request of this size with the cache cold: the cacheable prefix
+  (cache-read plus cache-write tokens) at the write rate of the tier in use,
+  the uncached remainder at the input rate, output excluded. It and `priceBasis`
+  are absent, never 0, for an unpriced model.
+- `answeredAtMs` and `computedAtMs` are the holder's clock (Unix ms): when this
+  answer was made, and when the parts were counted (they differ when the answer
+  came from the cache). The cache-state and cost fields are always recomputed at
+  `answeredAtMs`.
+- Nothing in the body carries request or response text. A path is cut at 1024
+  bytes, the whole body is at most 256 KiB, and a holder that would exceed
+  that drops the smallest files into `filesOmitted` until it fits.
+
+**Errors** are Problem+JSON ([API Conventions](#api-conventions)) with an extra
+`code`:
+
+| Status | `code`               | When                                                                                                                                                                                                                                                                                         |
+| ------ | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `400`  | `invalid_request_id` | `requestId` is empty, over 256 bytes or has a control character; or `refresh` is not a boolean                                                                                                                                                                                               |
+| `401`  | `unauthorized`       | no credential                                                                                                                                                                                                                                                                                |
+| `404`  | `session_not_found`  | no such session, or the caller may not read its records (never told apart)                                                                                                                                                                                                                   |
+| `409`  | `request_superseded` | `requestId` is not the request the holder keeps; the body carries `latestRequestId`, and the client asks again without it                                                                                                                                                                    |
+| `410`  | `body_unavailable`   | the holder no longer has the body; `reason` is `session_ended`, `evicted` (the holder's bound or idle limit), `too_large` (over 16 MiB) or `not_captured` (no completed `main` request with usage was captured by this holder, as on a transcript-only session or after the proxy restarted) |
+| `422`  | `unparseable_body`   | the held body is not a JSON request of a known provider dialect (nothing can be counted)                                                                                                                                                                                                     |
+| `429`  | `too_many_requests`  | the per-user or per-session limit above, or `refresh` inside its minute; `Retry-After` names the seconds                                                                                                                                                                                     |
+| `502`  | `holder_error`       | the holder answered with an error of its own, or an answer the hub's validation refused (wrong session, over 256 KiB, not the schema)                                                                                                                                                        |
+| `503`  | `holder_unreachable` | no proxy is polling for this session, or the session is local-MITM and the caller reached the hub                                                                                                                                                                                            |
+| `504`  | `holder_timeout`     | no answer in 60 seconds                                                                                                                                                                                                                                                                      |
+
+A family with no tokenizer is not an error: the `200` answer is marked
+`counting.estimated: true` with its `reason`. A session that ended, or whose
+holder dropped the body, answers `410` for ever after; the breakdown is
+available only while the capture session lives.
 
 #### Update Session
 
@@ -1809,6 +2013,52 @@ and `project_id` query filters.
   its own: a boost ends, or a cache starts expiring or goes cold. A client
   fetches again then (and the WebUI when its session list changes) instead of
   polling.
+
+<a id="claim-an-inbox-item"></a>
+
+#### Claim an inbox item
+
+- `POST /api/v1/inbox/items/{itemId}/claim`
+- `DELETE /api/v1/inbox/items/{itemId}/claim`
+
+A Manager about to decide a waiting item claims it, so that no other Manager
+decides the same wait at the same time (operator decision, 2026-11-10;
+[Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler),
+"Which Manager evaluates which item"). The evaluation scheduler, a `smart`
+loop's decision point and an agentic campaign manager all claim here.
+
+- Body: `{ "claimant": "<session id of the deciding Manager>" }`.
+- `200 OK` with `{ "claimant", "expiresAt" }` when the item was unclaimed, or
+  already claimed by the same claimant (which renews it); `409 Conflict` with
+  the current claim when another Manager holds it; `404 Not Found` when the
+  item is not waiting (it was answered, or never existed).
+- `DELETE` releases the caller's claim (`204`); a Manager releases it when its
+  decision is delivered or it defers. A claim lapses on its own after
+  10 minutes (operator decision, 2026-11-11).
+- A claim never refuses the operator: their answer ends the item and the
+  claim with it.
+
+<a id="viewing-heartbeat"></a>
+
+#### Viewing heartbeat
+
+- `PUT /api/v1/sessions/{id}/viewing`
+
+Tells the server that the operator is looking at the session now (operator
+decision, 2026-11-10;
+[Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler)).
+Every surface that shows a session's waiting item sends it while the item is
+visible: the WebUI task page, the TUI, the inbox detail and
+`ah session attach`. While a heartbeat for the session is live, the Manager's
+evaluation scheduler holds the item the session waits on, and the hold lapses
+about 60 seconds after the last heartbeat.
+
+- No request body. `204 No Content`; `404 Not Found` for a session the caller
+  cannot see (the session list's scoping). It is idempotent and records
+  nothing on the session's timeline: it is not an answer and moves no
+  timeline.
+- The hold lasts 60 s after the last heartbeat, and a surface sends one every
+  20 s while the item is visible (operator decision, 2026-11-11).
 
 #### Send Prompt to Existing Session
 
@@ -2105,6 +2355,61 @@ The `mountPath` field in the `ready` event provides the actual filesystem path w
 
 - `isSessionTied`: `true` for requests that are part of the conversation flow (contain tool results, match the main system prompt). `false` for auxiliary requests (summarization, context compression, title generation) that don't produce session file entries.
 
+**Usage records** (`specs/LLM-Request-Capture.md` LRC-AREQ1): one per LLM request the
+session made, whichever proxy served it, with no request or response body
+(`ah_rest_api_contract::SessionLlmUsageEvent`):
+
+```json
+{
+  "type": "llm_usage",
+  "requestId": "req_011CV...",
+  "role": "main",
+  "model": "claude-sonnet-4-5-20250929",
+  "usage": { "input_tokens": 3, "cache_read_input_tokens": 21054, "output_tokens": 287 },
+  "estimated": false,
+  "source": "remote-proxy",
+  "account": "work",
+  "windowHeaders": { "anthropic-ratelimit-unified-5h-utilization": "0.12" },
+  "sessionId": "ses-...",
+  "providerHost": "api.anthropic.com",
+  "startedAtMs": 1762500000000,
+  "completedAtMs": 1762500004200,
+  "contextWindowTokens": 1000000,
+  "timestamp": 1762500004
+}
+```
+
+- `role`: `main`, `subagent`, `compaction` or `auxiliary`; a reader treats any other
+  value as `auxiliary`.
+- `source`: `local-proxy` (the device's own capture), `remote-proxy` (the remote
+  proxy, forwarded by the hub) or `transcript` (the agent's transcript, the fallback;
+  figures built on such records are partial). `gap` is not a record but a marker
+  from the hub: records may have been lost on the way to this reader. It carries
+  no `requestId` and no `usage`, counts no request, and marks the figures partial.
+- `estimated`: the response stream was cut before its final usage.
+- `contextWindowTokens` (optional; M4): the context window the request ran with, as
+  the holder of the request decided it (1,000,000 when the request asked for the
+  1M window, else the model's catalog window, absent when unknown). A reader
+  measures occupancy against it when present
+  ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)).
+- Readers count each `requestId` once.
+- On a session's owner stream (not `?view=shared`), the hub also sends the usage
+  records its remote proxy posted (`POST /api/v1/llm-proxy/usage`) as they arrive,
+  as `session` frames without an `id`, so `Last-Event-ID` keeps naming the timeline
+  cursor; a reconnecting client gets the hub's in-memory backlog of them again, and
+  a client that fell behind gets a `gap` marker and the backlog again. A session the
+  hub holds no row for is served these records alone, and only to the user its
+  records are bound to (`POST /api/v1/llm-proxy/usage`); another caller gets `404`.
+  A session with a row is served under its ordinary team and ownership rules, and
+  only with the records of its launcher on record. Each stream is pinned to the
+  owner it was opened for, live and in any backlog it is sent again: when that
+  owner's binding goes (its quota, its expiry, or the launcher's takeover), the stream gets a `gap` marker
+  and never another owner's records, and a stream of a session with no row then
+  ends. A
+  stream that would end with the session's history (no live tail and no recording
+  to follow) follows them only when a proxy bound the session, and otherwise ends
+  as before.
+
 **Sub-Agent Events** (when an agent uses the `Task` tool or similar sub-agent dispatch):
 
 ```json
@@ -2179,7 +2484,7 @@ them identically:
 
   Optional request headers:
   - `X-AH-Frame-Count`: integer count of frames in this batch. Used as a sanity check; the server may reject mismatched batches with `400 Bad Request`.
-  - `X-AH-Recording-Generation`: required for an _imported_ session (`POST /api/v1/sessions/import` below), ignored for any other: the `recording_generation` of the registration the upload belongs to. Without it the append is `400`; naming another generation than the stored one (an upload a re-import superseded) it is `409 Conflict` with `{"error": "stale recording generation", "recording_generation": <stored>, "received_recording_generation": <sent>}`, and nothing is written. The client registers again. [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow), "Recording generation", has the serialization with the re-import's truncation.
+  - `X-AH-Recording-Generation`: required for a session whose recording only its origin uploads, under recording generations (`sessions.recording_generation` set, [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow) "Session properties"; today an _imported_ session, `POST /api/v1/sessions/import` below), ignored for any other (live, direct and continuation sessions): the `recording_generation` of the registration the upload belongs to. Without it the append is `400`; naming another generation than the stored one (an upload a re-import superseded) it is `409 Conflict` with `{"error": "stale recording generation", "recording_generation": <stored>, "received_recording_generation": <sent>}`, and nothing is written. The client registers again. [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow), "Recording generation", has the serialization with the re-import's truncation.
 
   Earlier drafts of this endpoint accepted a JSON body with `frames` (base64-encoded) and `lastEventSeq` fields. That encoding has been retired in favor of the raw binary upload because (a) AHR frames are already a binary format on disk, so base64 inflates the upload by ~33% with no benefit, and (b) the JSON envelope forces both leader and server to allocate the entire batch in memory before parsing. Servers MAY accept the legacy JSON body indefinitely for backward compatibility — when received, it MUST behave identically to a binary upload of the decoded `frames` bytes with `lastEventSeq` moved into the `X-AH-Last-Event-Seq` header.
 
@@ -2209,11 +2514,11 @@ them identically:
   { "finalizedAt": "2026-04-25T12:30:00Z" }
   ```
 
-  The handler also flushes any registered AHR event writer for the session. Response `501 Not Implemented` if the server has no recordings directory configured. An imported session's finalize carries `X-AH-Recording-Generation` as its appends do, with the same `400` and `409`.
+  The handler also flushes any registered AHR event writer for the session. Response `501 Not Implemented` if the server has no recordings directory configured. The finalize of a session under recording generations carries `X-AH-Recording-Generation` as its appends do, with the same `400` and `409`.
 
 - `PUT /api/v1/sessions/{id}/direct`
 
-  Register, or update, a live session that runs on the calling machine and reports to that machine's local daemon (a direct launch such as `ah claude`, [Auto-Daemonization.md § AHR streaming upstream](../Auto-Daemonization.md#ahr-streaming-upstream), AD-AREQ1). The local daemon calls it over its connection to this server, with the catalog entry's credential, before the session's first `recording/append`, and again whenever the session's status, or what it learns of the agent (a model selected after launch, a version detected late), changes. Served by a single-user server; a multi-tenant server answers `404`.
+  Register, or update, a live session that runs on the calling machine and reports to that machine's local daemon (a direct launch such as `ah claude`, [Auto-Daemonization.md § AHR streaming upstream](../Auto-Daemonization.md#ahr-streaming-upstream), AD-AREQ1). The local daemon calls it over its connection to this server, with the catalog entry's credential, before the session's first `recording/append`, and again whenever the session's status, what it learns of the agent (a model selected after launch, a version detected late), or the session's upgrade state changes. Served by a single-user server; a multi-tenant server answers `404`.
 
   Required request header `X-AH-Device-Id`: the calling machine's device id (the one `ah` keeps for this machine, as for account-limit batches). It is the session's **origin**: the first registration of `{id}` records it, and every later registration and every `recording/append` and `recording/finalize` of the session must name the same one. The device id is a label the caller declares, not a credential: on a single-user server the credential already carries the user's whole authority, and the origin keeps the sessions of the user's machines apart (one machine's daemon does not overwrite or answer for another's); it does not authenticate the machine.
 
@@ -2224,26 +2529,35 @@ them identically:
     "agent": "claude-code",
     "agentVersion": "2.0.15",
     "model": "opus",
+    "authMode": "subscription",
     "host": "build-07",
     "description": "nightly flaky-test triage",
+    "name": "webui-term-links@agent-upgrades",
     "daemonVersion": "0.6.16",
     "daemonCommit": "3c6591578f8a0e2b9d1c4f7a6e5b3d2c1a0f9e8d",
     "daemonInstance": "primary",
     "status": "running",
     "startedAt": "2026-10-27T10:00:00Z",
-    "endedAt": null
+    "endedAt": null,
+    "runnerBehind": true
   }
   ```
 
-  This is everything the server may learn of the session besides its events: the agent with its version and model, the name of the machine it runs on, the operator's description, the daemon that sends it, the status and the times. `agent` is optional (1–64 ASCII letters, digits, `-`, `_`, `.`). `agentVersion` and `model` are optional, each 1–128 printable ASCII characters, and are sent only when the machine knows them: a launch-time stand-in (`latest`, `default`, `unknown`) is not a value and is omitted, and the server stores an omitted one as not reported (an empty string in `Session.agent`), never as a guess. `host` is optional: the machine's device name (its host name, or `AH_DEVICE_NAME` when set), 1–253 ASCII letters, digits, `-`, `_`, `.`. `description` is optional: the launch's `--description` ([CLI/session.md](../CLI/session.md#ah-session-new)), one line of at most 200 characters with no control characters; a launch without one sends none, and nothing derives one from the working directory. A machine whose host name or description would not pass these rules omits the field instead of having its registration refused. `status` is a session status; `endedAt` is set once the status is terminal. Every registration carries the whole identity, and a re-registration replaces the stored one.
+  This is everything the server may learn of the session besides its events: the agent with its version and model, the authentication mode of its credentials, the name of the machine it runs on, the operator's description, the daemon that sends it, the status and the times. `agent` is optional (1–64 ASCII letters, digits, `-`, `_`, `.`). `agentVersion` and `model` are optional, each 1–128 printable ASCII characters, and are sent only when the machine knows them. The model is the launch's (a model chosen after `--`, else `ah`'s `--model`) until the session's `model_selected` event reports the agent's own, which replaces it ([Auto-Daemonization.md](../Auto-Daemonization.md) § AHR streaming upstream, step 0). A launch-time stand-in (`latest`, `default`, `unknown`) is not a value and is omitted, and the server stores an omitted one as not reported (an empty string in `Session.agent`), never as a guess. `host` is optional: the machine's device name (its host name, or `AH_DEVICE_NAME` when set), 1–253 ASCII letters, digits, `-`, `_`, `.`. `description` is optional: the launch's `--description` ([CLI/session.md](../CLI/session.md#ah-session-new)), one line of at most 200 characters with no control characters; a launch without one sends none, and nothing derives one from the working directory. A machine whose host name or description would not pass these rules omits the field instead of having its registration refused. `status` is a session status; `endedAt` is set once the status is terminal. Every registration carries the whole identity, and a re-registration replaces the stored one.
+
+  `name` is optional: the session's name on its machine ([Session-Handles.md](../Session-Handles.md) SH-AREQ1), the launch's `--name` or the name its daemon generated, a slug of SH-AREQ2 (1–64 characters, `[a-z0-9]` then `[a-z0-9._-]`, at most one inner `@`). A refused name is named by its rule, never echoed; a daemon whose name would be refused omits it. `replace` is optional (default `false`, omitted when false): the launch passed `--replace`. The server claims the name in the host scope the registration names (`host`; this server's own device name when it names none or names one it drops as invalid), and never refuses a registration over a name (SH-AREQ5): with `replace` the handle moves to the registered session (the one that held it keeps it, superseded); without it, a name a live session of that host holds is not taken over and the session is given a generated name (`<adjective>-<noun>-<nn>`). A session without a `name` is given a generated one too. Only the first registration claims a handle: a re-registration never changes it. A child session (`<parent>.<suffix>` whose parent is a session of this server) gets no handle of its own; a dotted id whose head names no session is a session of its own and claims one. A registration claimed in this server's own host scope (one with no `host`) never takes a name over: its `replace` is ignored, so another machine's session cannot move the handle of one of this server's own sessions, and a held name gets it a generated one.
 
   `daemonVersion`, `daemonCommit` and `daemonInstance` name the daemon that sends the registration, so the server shows which build records each session (operator decision of 2026-11-04, [Fleet-Observability.md D6](../Fleet-Observability.md#d6-the-daemons-version-in-a-registration)). All three are optional. A daemon from before that decision sends none of them. `daemonVersion` is what `ah --version` prints for the daemon's binary (a development build's includes its branch), 1–128 ASCII letters, digits, `.`, `+`, `-`, `_`, with any other character sent as `-`. `daemonCommit` is the commit the binary was built from, 7–64 lowercase hexadecimal characters, and is sent only when the build embeds one. `daemonInstance` is `primary` for the daemon that holds the machine's reverse stream, `isolated` for another daemon without a worktree suffix (an `AH_HOME`, an `AH_SOCKET_DIR` or a custom `--acp-uds`), or the `<dirname>-<hash>` suffix of a daemon a dev shell started for an agent-harbor checkout: 1–128 ASCII letters, digits, `-`, `_`, `.`, with any other character of the directory name sent as `_`, and never the checkout's path. A daemon whose values would not pass these rules omits the field. Unlike the agent's version and model, a re-registration that omits one does not keep the stored value: it reports the daemon now sending, which may be a different build.
+
+  `authMode` is optional: the authentication mode of the credentials account the launch picked, `subscription` or `api_key` (operator decision of 2026-11-10, [Auto-Daemonization.md](../Auto-Daemonization.md) AD-AREQ6). The server keys a session's cache-warmth surface on it ([Inbox-Prioritization.md](../Inbox-Prioritization.md) § Surface identification). A launch that picked no account omits it, and the server never infers a mode, so the session's warmth stays `unknown`. The registration carries no plan or plan state, and names no account: any account may serve the session, as the repository and resource access rules allow (operator decision of 2026-11-10). The server reads the plan and plan state from its account-limits ledger, for the account that served the session's latest recorded request; until a request is recorded the estimate uses the registered mode alone. Any other value is refused with `400`, naming the field. Like the agent's model, a re-registration that omits it keeps the stored value.
+
+  `runnerBehind` and `agentUpgradePending` are the session's upgrade state as its daemon judges it ([Live-Upgrades.md § Display](../Live-Upgrades.md#display)): its runner is on an older Agent Harbor build than the one installed on its machine, and a new launch of its agent would run another executable. Both are optional booleans, sent only when true, and a daemon sends them only for a `running` session. A re-registration replaces them like the rest of the registration, so one that omits them clears them. The server shows them as the `Session`'s `runner_behind` and `agent_upgrade_pending` while the session is `running`, as reported rather than judged: it sees neither the origin's installed version nor its runners. A daemon from before them sends neither, and its sessions read unmarked.
 
   The server's `SessionView` of a direct session (`GET /api/v1/sessions/{id}`) carries an `origin` object with the same three fields, each absent when the daemon did not report it, and `{}` when it reported none. A session that is not a direct one has no `origin`, and neither has a direct session the server recorded before it kept the daemon, until its daemon registers it again.
 
   The server's `Session` of a direct session names its origin's host in `workspace.host` and carries the operator's `description` as the label that identifies it in place of the withheld working directory. What is withheld is listed in the session's `withheld` array (`workspace`, `prompt`, `vcs`) and is never filled in with a placeholder: `workspace.mountPath` and `task.prompt` are empty strings, `vcs` is all `null`, and `workspace.snapshotProvider` is empty until the session's own `session_metadata` event names the kind of workspace. Clients show a withheld field as withheld (`ah session show` prints `Workspace: not disclosed by its host (runs on <host>)`).
 
-  Response `201 Created` for a new registration, `200 OK` for an update, both `{ "sessionId": "…", "origin": "…" }`. Response `409 Conflict` (`{"code": "session_conflict"}`) when `{id}` is a session this server holds that was not registered by this origin — a session it placed itself, an imported one, or one another machine registered — and nothing changes. `400` for a missing device id or a malformed body.
+  Response `201 Created` for a new registration, `200 OK` for an update, both `{ "sessionId": "…", "origin": "…", "handle": { "scope", "qualifier", "name", "display" } }`: `handle` is the one the server gave the session (SH-AREQ5), and is absent from a server that claims no handles. The daemon adopts its `name` as the session's name on its machine (SH-AREQ3) when all of these hold: the registration sent a `name`; the answered `name` differs from it; the answered `qualifier` folds (lowercase, the device-name rule of SH-AREQ1) to the same qualifier as the registration's `host`, so a handle given in another scope, such as this server's own for a registration with no `host`, is never adopted; and the session has not changed its name before, that is, its handle history on the daemon's machine has no binding released as `renamed`. The last rule makes the adoption happen at most once per session: a daemon registering one session with several servers that answer different names follows the first and keeps that name. When the answered name is held by another live session on the daemon's machine, or the rename fails, the daemon logs a warning and keeps its name; the registration and the upload go on. The next registration carries the adopted name, which the server keeps (it gives a session its handle once). Response `409 Conflict` (`{"code": "session_conflict"}`) when `{id}` is a session this server holds that was not registered by this origin — a session it placed itself, an imported one, or one another machine registered — and nothing changes. A registration the server fails to write for any other reason is `500`, never `409`. `400` for a missing device id or a malformed body. Response `410 Gone` (`{"code": "session_deleted"}`) when `{id}` is a session deleted on this server (`DELETE /api/v1/sessions/{id}`): nothing is created, and the same `410` answers the session's `recording/append` and `recording/finalize`. The daemon reads it as "stop": it never registers or uploads that session to this server again, and keeps its own copy ([Session-Activity-States.md § Abandoning a session is deleting it](../Session-Activity-States.md#abandoning-a-session-is-deleting-it)). A `404` is different: the server lost the session, and the daemon registers it again.
 
   The session's status is its origin's: the server records what a registration names and writes no event of its own into the session's recording (a server-written record would take the sequence number of the origin's next one), not on a status change and not when it restarts with the session still running.
 
@@ -2272,7 +2586,7 @@ them identically:
   - For `diff`, `logs`, `files`, `fileMetadata`, `fileContent` and `fileDiff`: `application/json` `{"status": <http status>, "body": <the response, or the error body>}`, at most 16 MiB. A file may be binary and the answer is JSON, so a successful `fileContent` body is `{"path", "snapshotId", "contentType", "bytesB64"}`: the file's bytes in standard, padded base64, with the content type, snapshot and path the origin served them with. A file larger than 11 MiB (whose encoded answer would not fit) is answered `413` with `{"code": "file_too_large_for_relay"}`.
   - For `attach`: `application/vnd.ah.attach-stream`, streamed for as long as the attachment lasts. It starts with one length-prefixed (`u32` little-endian) JSON `AttachOk` or `AttachErr` (the enrollment channel's answers, with their codes), followed, after `AttachOk`, by the session's follower-protocol frames (backlog first, then live output). The server relays it to `WS /api/v1/sessions/{id}/terminal` exactly as it relays an executor's attach stream. Read-only is enforced by the daemon as well: it drops input for a `ro` attachment.
 
-  `GET /sessions/{id}/logs` of a direct session is answered by its origin over this stream, and so are `GET /sessions/{id}/files`, `…/files/{path}`, `…/files/content/{path}` and `…/diff/{path}`: the server relays the origin's status and body, its errors included (an origin's `503 inspection_in_progress` keeps its `Retry-After`, taken from the body's `retryAfterSeconds`), and never answers them from its own inspection store, which holds no launch baseline for a workspace on another machine. It decodes `fileContent` bytes and serves them raw, applying any share-token redaction and answering `Range` requests itself. While no reverse stream of the session's origin is live, the terminal WebSocket and `GET /sessions/{id}/diff` of a direct session answer `503` with `{"code": "origin_unreachable"}` (`origin_no_answer` when the origin does not answer in 30 s), and so do `GET /sessions/{id}/logs` (what was uploaded holds no terminal output, so answering from it would print an interactive session as silent) and the file endpoints above; `ah session list` and `show` keep answering from what the daemon uploaded.
+  `GET /sessions/{id}/logs` of a direct session is answered by its origin over this stream, and so are `GET /sessions/{id}/files`, `…/files/{path}`, `…/files/content/{path}` and `…/diff/{path}`: the server relays the origin's status and body, its errors included (an origin's `503 inspection_in_progress` keeps its `Retry-After`, taken from the body's `retryAfterSeconds`), and never answers them from its own inspection store, which holds no launch baseline for a workspace on another machine. It decodes `fileContent` bytes and serves them raw, applying any share-token redaction and answering `Range` requests itself. While no reverse stream of the session's origin is live, the terminal WebSocket and `GET /sessions/{id}/diff` of a direct session answer `503` with `{"code": "origin_unreachable"}` (`origin_no_answer` when the origin does not answer in 5 s for the panel reads, which are the diff, participants, file list, file metadata, per-file diff and snapshot list, and in 30 s for logs and file content; PLB-AREQ7 in `WebUI-Task-Page-Load-Budget.md`), and so do `GET /sessions/{id}/logs` (what was uploaded holds no terminal output, so answering from it would print an interactive session as silent) and the file endpoints above; `ah session list` and `show` keep answering from what the daemon uploaded.
 
   `GET /sessions/{id}/participants` and `GET /sessions/{id}/fs-snapshots` of a direct session are answered by its origin over this stream too (`participants`, `fsSnapshots`; the answer is `{"status", "body"}` as for `diff`), and answer `503 origin_unreachable` while it is not live: the server relays the attachments but does not know the ones made on the machine itself, and knows nothing of its snapshots.
 
@@ -2316,7 +2630,7 @@ them identically:
 
 - `GET /api/v1/search/sessions?q=<query>&limit=<n>&agent=<agent>&stream=<bool>`
 
-  Search the server's session index (every recorded session, live or imported, indexed in full: messages, tool calls and inputs, bounded tool output, metadata and URLs) for the caller's tenant, and rank what matched; the index, its ranking and its bounds are [Fleet-Session-Archive.md §4](../Fleet-Session-Archive.md#4-index), the hit schema [Federated-Session-Search.md §5](../Federated-Session-Search.md#5-hit-classification--data-schema). `q` is required (`400` without it); `limit` is 1 to 100 (default 20); `agent` keeps one agent's sessions. A hit names only a session the caller may address (its tenant, and its team where teams scope sessions).
+  Search the server's session index (every recorded session, live or imported, indexed in full: messages, tool calls and inputs, bounded tool output, metadata and URLs) for the caller's tenant, and rank what matched; the index, its ranking and its bounds are [Fleet-Session-Archive.md §4](../Fleet-Session-Archive.md#4-index), the hit schema [Federated-Session-Search.md §5](../Federated-Session-Search.md#5-hit-classification--data-schema). A hit carries the session's provenance (`node_hostname`, `native_session_id`, `native_file_path`) where it has one, and `has_filesystem_snapshots` from the session's own snapshot state; since FSA10 it has no `imported` field. `q` is required (`400` without it); `limit` is 1 to 100 (default 20); `agent` keeps one agent's sessions. A hit names only a session the caller may address (its tenant, and its team where teams scope sessions).
 
   Response `200 OK`:
 
@@ -2337,7 +2651,6 @@ them identically:
         "matched_snippet": "…The ledger flush now retries with jittered backoff after a lease conflict…",
         "score": 0.96,
         "has_filesystem_snapshots": false,
-        "imported": true,
         "native_session_id": "c3c3…",
         "native_file_path": "/home/u/.claude/projects/-work-ledger/c3c3….jsonl",
         "node_hostname": "build-03",
@@ -2353,11 +2666,11 @@ them identically:
 
   With `stream=true` the hits arrive as `hit` events, then the server's `progress` and a `done` event ([Federated-Session-Search.md §3.1](../Federated-Session-Search.md#31-asynchronous-streaming-architecture)): Server-Sent Events when the request accepts `text/event-stream`, newline-delimited `{"event": …, "data": …}` objects otherwise. Before searching, the server indexes the tenant's sessions whose entry is missing or older than their recording. `503 history-unavailable` when the server has no chat history master key.
 
-  On a single-user server this route and the excerpt below are SDS5 **data endpoints** of the `session-history` source ([Sensitive-Data-Sources.md](../Sensitive-Data-Sources.md) § Daemon authentication as implemented (SDS5)): they accept the GUI token (`AhUiToken`), the WebUI's `ah_ui_session` cookie (`GET`), a validated REST credential, or a session capability token whose grant lists `session-history`; anything else is `401` `data-auth-required`, and a session token without the grant `403` `data-source-not-granted`. Each read is charged to the caller's read budget (a search one snippet per hit, an excerpt one transcript; over budget `403 step-up-required` for a human, `429 read-budget-exhausted` otherwise), credentials in titles, snippets, paths and turns are masked, and the read is audited (SDS6). A multi-tenant server keeps its tenant authentication and scoping and does not budget, mask or audit these reads.
+  On a single-user server this route and the excerpt below are SDS5 **data endpoints** of the `session-history` source ([Sensitive-Data-Sources.md](../Sensitive-Data-Sources.md) § Daemon authentication as implemented (SDS5)): they accept the GUI token (`AhUiToken`), the WebUI's `ah_ui_session` cookie (`GET`), a validated REST credential, or a session capability token whose grant lists `session-history`; anything else is `401` `data-auth-required`, and a session token without the grant `403` `data-source-not-granted`. Each read is charged to the caller's read budget (a search one snippet per hit, an excerpt one transcript; over budget `403 step-up-required` for a human, `429 read-budget-exhausted` otherwise), credentials in titles, snippets, paths and turns are masked, and the read is audited (SDS6). A multi-tenant server keeps its tenant authentication and scoping and applies the same defenses per caller (Fleet-Session-Archive FSA11; [Sensitive-Data-Sources.md](../Sensitive-Data-Sources.md) § Read budgets on a multi-tenant server): the read budget is per organization and user (the authenticated platform user; callers that name no user, such as an `AhSdkToken`, share one per organization), held in the server process's memory and reset on a restart; over budget is `429 read-budget-exhausted` with `errors.retryAfterSeconds`; hits and excerpts are always masked (hosted has no step-up); and each read is recorded in the organization's audit chain, or not served (`503`).
 
 - `GET /api/v1/sessions/{id}/excerpt?around=<query>&context=<n>&max=<n>`
 
-  The turns of session `{id}`'s index entry around the first `max` (default 3, at most 20) turns that match `around`, with `context` turns (default 2, at most 10) on each side (`ah session show {id} --around`). A session route: the session team scope applies, and another tenant's session is `404`. On a single-user server it is a `session-history` data endpoint, as the search above is.
+  The turns of session `{id}`'s index entry around the first `max` (default 3, at most 20) turns that match `around`, with `context` turns (default 2, at most 10) on each side (`ah session show {id} --around`). A session route: the session team scope applies, and another tenant's session is `404`. It is a `session-history` data endpoint, as the search above is, in both deployment modes.
 
   Response `200 OK`:
 
@@ -3550,7 +3863,7 @@ Endpoints for querying registered executor hosts and fleet availability.
     not an administrative act on a shared fleet (§2.4.5).
   - **Scope**: the resulting executor is **owner-scoped**. Placement considers
     it only for sessions whose requesting principal is the enrolling user,
-    until it is widened (`ah enroll share --team <id>`).
+    until it is widened (`ah login share --team <id>`).
   - **Identity**: `executor_id` is derived deterministically from
     `(tenant, device_id)`, so a machine that was reaped and comes back is bound
     to the **same** executor row rather than creating a second fleet entry.
@@ -3666,6 +3979,9 @@ Endpoints for querying registered executor hosts and fleet availability.
     on its server, which the daemon opens with the catalog entry's credential
     (the transport `ah session attach` uses through the daemon); the session
     is raised to its full event and PTY stream while the socket is open.
+    The daemon sends a WebSocket Ping every 20 s and closes a socket that
+    has sent nothing (a Pong included) for 45 s, so a half-open connection
+    does not keep the session raised.
     `mode=observer` is passed on and enforced by the daemon too. Both
     framings are served (the JSON envelope the WebUI panel reads, and
     `framing=binary`). A failure to open is answered before the upgrade
@@ -4138,7 +4454,7 @@ finished within the answer deadline (10 s by default) is answered `503` with a
 `Retry-After` header and problem type
 `https://docs.example.com/errors/inspection-in-progress`, extended with `code:
 "inspection_in_progress"` and `retryAfterSeconds`; the capture continues and a
-retry is answered from it. Capture and retention rules, and the answer deadline,
+retry is answered from it. A read the hub relays for a daemon (the diff, participants, snapshot list, file list, file metadata and per-file diff) is not held for the answer deadline: while a capture runs, the daemon answers its `503 inspection_in_progress` at once and the hub relays it, so the hub's 5 s relay timeout never ends a read that a running capture would answer later (PLB-AREQ7 in `WebUI-Task-Page-Load-Budget.md`). Capture and retention rules, and the answer deadline,
 are specified in [Session CLI](../CLI/session.md#ah-session-filesfilediff).
 
 Endpoints for TaskDetails page file browsing and diff viewing:
@@ -4290,6 +4606,8 @@ The following table maps "chat operations" onto the existing session endpoints:
 | Autocomplete (files, commands, …)   | [`GET /api/v1/repositories/{id}/autocomplete`](#repository-autocomplete) with optional `session_id` query param |
 
 **`POST /api/v1/sessions` in a hosted deployment.** The session is placed on a live executor of the caller's organization, serving the active team. A session bound to a task (`taskId`) prefers the executor the task already runs on. Nothing connected is `503`. `workspacePath` is a path on that executor and is not checked against the server's prefixes. The session is task-less unless `taskId` names a task; a task-less session's executor result ends the session, and it is recovered after a server restart like any placed session ([Hosted-Tenant-Isolation.md §Hosted session placement](../Hosted-Tenant-Isolation.md#hosted-session-placement)).
+
+**`POST /api/v1/sessions` with a name.** The body may carry `name` (the session's name, a slug of [Session-Handles.md](../Session-Handles.md) SH-AREQ2) and `replace` (default `false`). The store claims the name in this server's host scope when it writes the session's row; a session without one is given a generated name. A name a live session of the scope holds is refused with `409 Conflict`, the problem detail naming the session that holds it, and no session is created, unless `replace` is set, which moves the handle to the new session (SH-AREQ5). An invalid name is `400`, naming the rule it broke. `POST /api/v1/tasks` does not take a name yet.
 
 Earlier drafts of this spec proposed a parallel `/sessions/{id}/chat/*` surface with its own messages, threads, attachments, suggestions, and per-session model catalogue endpoints; that surface has been retired in favor of consolidation on the session model above. The Manager-Followup popup in the WebUI is the canonical example of this consolidation: it submits via `appendContextFile` and surfaces results through the same SSE stream the rest of the Task Details page consumes.
 
@@ -4615,7 +4933,7 @@ workspace info/download/snapshot routes are not registered; clients should use
 `GET /api/v1/sessions/{id}`, the AgentHarborFS snapshot endpoints, and the
 workspace-preparation endpoints below instead.
 
-> **IDE launch is not a REST concern.** Opening an editor on the user's machine is intrinsically local: only the user's local OS, AH daemon, or browser can spawn a process there, and a remote/hosted server has no way to reach across the network to do so. The WebUI's "Open IDE" button is therefore wired to the [`agent-harbor://` URL scheme](../Handling-AH-URL-Scheme.md), not to a REST endpoint. The WebUI synthesizes the deep link from the session's metadata (workspace path, executor host, devcontainer config) — all of which is already available via `GET /api/v1/sessions/{id}`. In local mode the user's AH daemon resolves the `agent-harbor://` URL and launches the IDE; in remote/hosted mode the WebUI shows the SSH / Remote-Containers connection commands the user can paste locally. No server-side handler exists or is planned.
+> **IDE launch is not a REST concern.** Opening an editor on the user's machine is intrinsically local: only the user's local OS, AH daemon, or browser can spawn a process there, and a remote/hosted server has no way to reach across the network to do so. The WebUI's "Open IDE" button is therefore wired to the [`agent-harbor://` URL scheme](../Handling-AH-URL-Scheme.md), not to a REST endpoint. The WebUI synthesizes the deep link from the session's metadata (workspace path, executor host, devcontainer config) — all of which is already available via `GET /api/v1/sessions/{id}`. In local mode the `agent-harbor://` handler (the Agent Harbor app) resolves the URL and launches the IDE, reading the session's machine and folder from the user's daemon rather than from the link ([Handling-AH-URL-Scheme.md](../Handling-AH-URL-Scheme.md) § "Opening the session's workspace in an editor", AUL-AREQ3, proposed); in remote/hosted mode the WebUI shows the SSH / Remote-Containers connection commands the user can paste locally. No server-side handler exists or is planned.
 
 #### Tool Execution Pipelines
 
@@ -4730,7 +5048,7 @@ Accepted event types (minimum set):
   - Each entry also carries `capabilities`, the **machine-matchable** projection an agent selects a target with (`ah executor list`, [CLI/executor.md](../CLI/executor.md)): `os`, `arch`, `snapshotProviders`, `sandboxProfiles`, `entitled`, and `entitlementReason` when `entitled` is false. `os` and `arch` are **omitted** here when the server holds no durable evidence of the executor's platform — the display-only `os`/`arch` strings beside them carry the literal `"unknown"` for compatibility, and an absent field is the only rendering of "we do not know" a matcher cannot misread as a value. `entitlementReason` is one of `no-fleet-entitlement`, `other-organization`, `owned-by-another-principal`, so an executor that is visible and unusable says which.
   - The response envelope carries `entitlement`, which makes an empty `items` legible: `{"status": "entitled"}` means the fleet really is that size, and `{"status": "not-entitled", "missingEntitlement": "org.view", "role": "<role>"}` means the caller may not enumerate it and the list says nothing about how many executors exist. `total` is `0` for an unentitled caller, because a count is what the refusal withholds. The two have opposite remedies (enroll a machine, versus obtain membership), and collapsing them to an empty array is what this field exists to prevent.
   - Each entry carries `sessionRoot`, the informational session-root label ([Executor-Enrollment.md §3.1.1](../Executor-Enrollment.md#311-identity-domains)): whether the account the executor runs agent sessions as can become root, as the executor reported it in its `Hello` (`access` is `yes`, `no` or `unknown`, plus `account`, `via` and `detail` when known). An executor that reports nothing, including one that predates the label, reads `{"access": "unknown"}`. It is outside `capabilities` because nothing matches or places on it, and it is the executor's own unverified claim.
-  - Entries backed by a live enrollment also carry `source`: `"operator"` for a host enrolled with `ah enroll install` ([Executor-Enrollment.md §2.3](../Executor-Enrollment.md)), `"auto"` for one the signed-in user's per-user daemon enrolled on their behalf ([§2.4.4](../Executor-Enrollment.md#244-source--auto-rows-are-daemon-owned)). The field is absent when the server holds no durable evidence either way.
+  - Entries backed by a live enrollment also carry `source`: `"operator"` for a host enrolled with the unattended `ah login` ([Executor-Enrollment.md §2.3](../Executor-Enrollment.md)), `"auto"` for one the signed-in user's per-user daemon enrolled on their behalf ([§2.4.4](../Executor-Enrollment.md#244-source--auto-rows-are-daemon-owned)). The field is absent when the server holds no durable evidence either way.
   - Long‑lived executors:
     - Executors register with the Remote Service when `ah serve` starts and send heartbeats including overlay status and addresses (MagicDNS/IP).
     - The `GET /executors` response includes `overlay`: `{ provider, address, magicName, state }` and `controller` hints (typically `server`).
@@ -5840,6 +6158,94 @@ not a marketplace-specific RPC.
     `remediationFile` (file reference) — reported under
     `disabled` — so a session in progress is never silently broken.
 
+#### OpenTelemetry Export Health
+
+The host's OpenTelemetry exporters, for the WebUI's telemetry health view
+([OpenTelemetry-Observability-Export.md](../OpenTelemetry-Observability-Export.md)
+§ "REST and WebUI Diagnostic Surface"). Both routes are **host-administrator
+only**: an administrator on a single-tenant server (its local owner is one), only
+a platform administrator on a multi-tenant server, because the status lists every
+exporter process on the host and the self-test sends traffic to the host's
+collector with the host's credentials. A refusal is `403` and audit-logged; an
+unauthenticated caller is `401`. Neither route is in the SDK token allowlist.
+Neither response carries a header, a credential value or the self-test's canary.
+
+- `GET /api/v1/telemetry/otel/status` → `200` `TelemetryOtelStatusResponse`, the
+  `ah telemetry status --json` document in camelCase:
+
+  ```json
+  {
+    "configured": {
+      "enabled": true,
+      "preset": "langfuse",
+      "protocol": "otlp-http",
+      "endpoint": "https://cloud.langfuse.com/api/public/otel",
+      "source": "configuration"
+    },
+    "processes": [
+      {
+        "component": "llm-api-proxy",
+        "pid": 4242,
+        "instance": 0,
+        "preset": "langfuse",
+        "protocol": "otlp-http",
+        "endpoint": "https://cloud.langfuse.com/api/public/otel",
+        "startedAtUnixMs": 1762700000000,
+        "updatedAtUnixMs": 1762700005000,
+        "state": "active",
+        "queueDepth": 3,
+        "maxQueueSize": 4096,
+        "exportedSpans": 120,
+        "exportedMetricPoints": 48,
+        "droppedItems": 7,
+        "dropped": [{ "signal": "spans", "reason": "queue_full", "count": 7 }],
+        "redactionsApplied": 2
+      }
+    ],
+    "totals": {
+      "activeExporters": 1,
+      "queueDepth": 3,
+      "exportedSpans": 120,
+      "exportedMetricPoints": 48,
+      "droppedItems": 7,
+      "redactionsApplied": 2
+    }
+  }
+  ```
+
+  `configured` is the daemon's own table (absent when none is configured; its
+  `error` names why it cannot export, such as a missing credential variable).
+  `state` is `active`, `stale` (the process died without stopping its exporter) or
+  `stopped`; `totals` sum the active exporters.
+
+- `POST /api/v1/telemetry/otel/test-export` (optional body `{ "timeoutSecs": 15 }`,
+  1–60) → run the canary self-test of `ah telemetry test-export` against the
+  daemon's table: a synthetic `ah.campaign` → `ah.session` → LLM span trace whose
+  prompt carries a fresh canary secret, shielded before serialization and sent to
+  the configured collector. `200` `TelemetryOtelTestExportResponse`:
+
+  ```json
+  {
+    "ok": true,
+    "accepted": true,
+    "canaryReplaced": true,
+    "endpoint": "http://127.0.0.1:4318",
+    "preset": "custom",
+    "exportedSpans": 3,
+    "expectedSpans": 3,
+    "exportedMetricPoints": 4,
+    "droppedItems": 0,
+    "canaryRedactions": 1,
+    "traceId": "0af7651916cd43dd8448eb211c80319c"
+  }
+  ```
+
+  `ok` is false, with `error` naming the failed check, when the collector did not
+  accept every span or the canary was not replaced. `400` for an out-of-range
+  `timeoutSecs`; `409` when no table is configured or a self-test is already
+  running; `422` when the table cannot export (validation error or missing
+  credential variable).
+
 #### Inbound Email
 
 - `POST /api/v1/inbound-email/messages` → the provider-neutral inbound message
@@ -5949,10 +6355,13 @@ SHA-256 of a token; its value appears once, in the issue response.
   again; its revoked tokens stay revoked.
 - `POST /api/v1/llm-proxy/service-tokens` (owner/operator) → `201`
   `IssuedLlmProxyToken`. Body `{ "name": "...", "expires_in_seconds"?: ...,
-"scopes"?: ["account-limits:write"] }` (no expiry and no scope by default;
+"scopes"?: ["account-limits:write", "llm-usage:write"] }` (no expiry and no scope by default;
   an unknown scope is `400`). `account-limits:write` lets the proxy post its
   limit observations to `POST /api/v1/account-limits/observations:batch`
-  (Account Limits Dashboard AL15; used from AL17). Token listings carry the
+  (Account Limits Dashboard AL15; used from AL17). `llm-usage:write` lets it post the
+  usage records of the requests it serves to `POST /api/v1/llm-proxy/usage`
+  (LRC-AREQ1), and poll for and answer the context-breakdown asks of the
+  sessions it serves (LRC-AREQ4, below). Token listings carry the
   `scopes`. The proxy reads it from a file only it can read
   (`--server-service-token-file`, mode `0600`).
 - `POST /api/v1/llm-proxy/tokens/introspect` (**proxy service token only**:
@@ -5999,6 +6408,75 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   `LlmProxyRegistration` (the pushed fields plus `updated_at`), `404` when no
   proxy registered. This is the authenticated fingerprint report a device
   verifies the CA the proxy serves against.
+- `POST /api/v1/llm-proxy/usage` (**proxy service token with the `llm-usage:write`
+  scope**; tenant-exempt, the handler authenticates) → `200` `{ "accepted": N,
+"refused": M }`. Body `{ "items": [{ "capture_session_id", "ah_session_id",
+"device_id", "token_sha256", "record"?: SessionLlmUsageEvent }] }` (at most 500
+  items, unknown fields refused): the usage record of one request the proxy served
+  under a capture session, or, without `record`, the notice that the capture
+  session was opened. `token_sha256` is the SHA-256 of the device proxy token the
+  capture session is bound to, as the proxy authenticated it; the item's owner is
+  that token's issuing user (or, for a token issued without a user, its device).
+  For a session the hub holds a row for, only an item of the session's launcher
+  on record (the creator of its task) is taken; it replaces a binding anyone else
+  made before the row existed, and that binding's records are dropped. A session
+  with no row is bound
+  to the owner of its first item, for a day after that owner's last item. Not
+  attached, and counted in `refused`:
+  - an item whose token is not a device token of the proxy's organization for its
+    `device_id`;
+  - an item for a session another user launched or another owner is bound to;
+  - an item the hub's bounds have no room for.
+
+  The hub keeps each session's records in memory: at most 4096 records and 4 MiB
+  per session. Each owner may hold at most 1024 sessions and 16 MiB per
+  organization, its records and the live channel's buffered copies of them
+  counted; an owner over that drops its own least recently used session, never
+  anyone else's. Each organization may hold at most 64 MiB, its live channel's
+  buffer included, and the hub 512 MiB in all; past either cap, new items are
+  refused. This leaves a denial of service within one organization, chosen over
+  eviction: several of its users together (four at the per-owner limit) can fill
+  its 64 MiB, after which every new item of that organization is refused until
+  their sessions expire (a day after each owner's last item). No organization
+  can fill another's share, and no user can evict or take over another's
+  records. It forwards them on
+  `GET /api/v1/sessions/{ah_session_id}/events` ([Logs and Events](#logs-and-events),
+  "Usage records"). A token without the scope is `403`. A malformed item refuses
+  the whole batch (`400`): an empty or over-long id, a malformed `token_sha256`, a
+  record naming another session, a record with an empty `requestId`, or a record
+  field over its bound (`requestId`,
+  `role`, `source`, `model`, `account` and `providerHost` at most 256 bytes;
+  `windowHeaders` a JSON object of at most 64 string values in 8 KiB;
+  `usage.raw_provider_usage_json` at most 16 KiB; the record at most 32 KiB). The
+  proxy posts them when it verifies tokens with this server
+  (`--token-verifier server:URL`)
+  ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)).
+
+- `GET /api/v1/llm-proxy/context-requests[?wait=<seconds, 0..30>]` (**proxy
+  service token with the `llm-usage:write` scope**; tenant-exempt, the handler
+  authenticates) → `200` `{ "requests": [{ "id", "ah_session_id",
+"capture_session_id", "request_id"?, "refresh", "deadline_ms" }] }` (at most 8
+  entries; empty when `wait` elapses with none). This is how the hub reaches
+  the proxy that holds a session's request bodies for
+  `GET /api/v1/sessions/{id}/context-breakdown` ([Context
+  Breakdown](#context-breakdown)): the proxy keeps no inbound channel from the
+  hub and polls the hub, as it already posts usage to it. The hub lists only the
+  asks for sessions the proxy's organization owns, after the caller's
+  authorization has passed on the hub; each ask is handed to one poller and
+  expires at its `deadline_ms`. A token without the scope is `403`.
+- `POST /api/v1/llm-proxy/context-requests/{id}` (the same token) → `200`.
+  Body `{ "result": ContextBreakdown }` or `{ "error": { "code", "reason"?,
+"latest_request_id"? } }` (at most 256 KiB, unknown fields refused; `code` one
+  of `request_superseded`, `body_unavailable` (with its `reason`),
+  `unparseable_body` and `holder_error` of the Context Breakdown table, which
+  the hub relays with that table's status). The hub
+  validates the answer (it names the asked session, fits the schema and the
+  size) and hands it to the waiting caller without storing it. `404`: the ask is
+  unknown, expired, answered, or another organization's; `400`: a malformed
+  body. At most one ask is outstanding per session, 4 per owner and 256 per
+  organization; past those the caller's ask is `429`. The hub keeps nothing of an
+  ask or an answer past its delivery, and writes neither to a log
+  ([LLM-Request-Capture.md LRC-AREQ4](../LLM-Request-Capture.md#lrc-areq4)).
 
 #### Account Limits
 

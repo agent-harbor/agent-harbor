@@ -42,7 +42,7 @@
 
 use std::{
     env, fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Command,
 };
 
@@ -240,6 +240,18 @@ pub struct AutostartSpec {
     /// only a crash is restarted — the parity of the unit's
     /// `Restart=on-failure`.
     pub keep_alive_after_failure: bool,
+    /// A path that must exist for the supervisor to start the registration at
+    /// all (`ConditionPathExists=`, systemd.unit(5)). Linux only.
+    ///
+    /// A packaged AppImage registers the image itself, whose file the user may
+    /// move or delete; with this condition systemd skips the unit at login
+    /// with one journal line instead of failing it five times
+    /// (specs/Agent-Harbor-GUI.md § "Background Process Login Start From an
+    /// AppImage", rule 4). launchd and the Windows Run key have no
+    /// equivalent, so their renderers refuse a spec that sets it rather than
+    /// drop it. Absolute; part of the artifact, so a different one is stale.
+    /// <https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#ConditionPathExists=>
+    pub condition_path_exists: Option<PathBuf>,
 }
 
 impl AutostartSpec {
@@ -252,6 +264,25 @@ impl AutostartSpec {
             success_exit_statuses: Vec::new(),
             start_now: true,
             keep_alive_after_failure: false,
+            condition_path_exists: None,
+        }
+    }
+
+    /// See [`AutostartSpec::condition_path_exists`].
+    #[must_use]
+    pub fn with_condition_path_exists(mut self, path: impl Into<PathBuf>) -> Self {
+        self.condition_path_exists = Some(path.into());
+        self
+    }
+
+    /// Refuse a spec whose condition a non-systemd renderer cannot express.
+    fn ensure_no_condition(&self, mechanism: &str) -> anyhow::Result<()> {
+        match &self.condition_path_exists {
+            Some(path) => Err(anyhow!(
+                "{mechanism} cannot express ConditionPathExists={}",
+                path.display()
+            )),
+            None => Ok(()),
         }
     }
 
@@ -992,6 +1023,10 @@ pub enum AutostartError {
 
 /// Render a `systemd --user` service following systemd.service(5).
 pub fn render_linux_systemd_unit(spec: &AutostartSpec) -> anyhow::Result<String> {
+    let condition = match &spec.condition_path_exists {
+        None => String::new(),
+        Some(path) => format!("ConditionPathExists={}\n", systemd_condition_path(path)?),
+    };
     let exec = spec
         .argv()?
         .iter()
@@ -1029,6 +1064,7 @@ pub fn render_linux_systemd_unit(spec: &AutostartSpec) -> anyhow::Result<String>
          After=graphical-session.target\n\
          StartLimitIntervalSec={STARTUP_SERVICE_START_LIMIT_INTERVAL_SECS}\n\
          StartLimitBurst={STARTUP_SERVICE_START_LIMIT_BURST}\n\
+         {condition}\
          \n\
          [Service]\n\
          Type=simple\n\
@@ -1046,6 +1082,7 @@ pub fn render_linux_systemd_unit(spec: &AutostartSpec) -> anyhow::Result<String>
 
 /// Render a per-user launchd property list for `~/Library/LaunchAgents`.
 pub fn render_macos_launchd_plist(spec: &AutostartSpec) -> anyhow::Result<String> {
+    spec.ensure_no_condition("a launchd property list")?;
     let mut program_arguments = String::new();
     for arg in spec.argv()? {
         program_arguments.push_str(&format!("\t\t<string>{}</string>\n", xml_escape(&arg)));
@@ -1106,6 +1143,7 @@ pub fn render_macos_launchd_plist(spec: &AutostartSpec) -> anyhow::Result<String
 /// of the mechanism, so [`AutostartEngine::enable`] records it as a note rather
 /// than silently dropping it.
 pub fn render_windows_run_value(spec: &AutostartSpec) -> anyhow::Result<String> {
+    spec.ensure_no_condition("the Windows Run key")?;
     Ok(spec
         .argv()?
         .iter()
@@ -1122,6 +1160,13 @@ pub fn render_windows_run_value(spec: &AutostartSpec) -> anyhow::Result<String> 
 pub fn parse_linux_unit_argv(unit: &str) -> Option<Vec<String>> {
     let line = unit.lines().find_map(|line| line.trim().strip_prefix("ExecStart="))?;
     Some(systemd_split_exec(line))
+}
+
+/// The `ConditionPathExists=` an existing systemd user unit carries, if any.
+pub fn parse_linux_unit_condition_path_exists(unit: &str) -> Option<PathBuf> {
+    unit.lines()
+        .find_map(|line| line.trim().strip_prefix("ConditionPathExists="))
+        .map(|value| PathBuf::from(value.replace("%%", "%")))
 }
 
 /// The environment an existing systemd user unit carries.
@@ -1468,7 +1513,8 @@ impl<'r> AutostartEngine<'r> {
         // next `enable` rewrites it, which is untrue for an installer's unit.
         status.stale = status.managed_by.is_none()
             && (!registration_matches(desired, &argv, &environment)
-                || parse_linux_unit_success_exit_statuses(&unit) != desired.success_exit_statuses);
+                || parse_linux_unit_success_exit_statuses(&unit) != desired.success_exit_statuses
+                || parse_linux_unit_condition_path_exists(&unit) != desired.condition_path_exists);
 
         // The `default.target.wants` symlink is what `systemctl --user enable`
         // creates and what systemd consults at login, so its presence is the
@@ -2290,6 +2336,38 @@ fn systemd_quote_exec_arg(arg: &str) -> anyhow::Result<String> {
     }
     quoted.push('"');
     Ok(quoted)
+}
+
+/// A `ConditionPathExists=` value. systemd takes the rest of the line as the
+/// path, unquoted, and expands `%` specifiers in it, so `%` is doubled; a path
+/// must be absolute and a newline cannot be written at all.
+///
+/// The unit-file parser strips trailing whitespace from the value and joins a
+/// line that ends in `\` with the next one, and systemd ignores (with only a
+/// warning) a condition path that is not normalized, such as one with a `..`
+/// component, so the unit would start without the condition. Those paths
+/// cannot be written faithfully and are refused.
+/// <https://www.freedesktop.org/software/systemd/man/latest/systemd.syntax.html>
+fn systemd_condition_path(path: &Path) -> anyhow::Result<String> {
+    let value = path.to_str().ok_or_else(|| {
+        anyhow!(
+            "ConditionPathExists path is not valid UTF-8: {}",
+            path.display()
+        )
+    })?;
+    let not_normalized = path.components().any(|component| component == Component::ParentDir);
+    if !path.is_absolute()
+        || value.contains(['\0', '\n', '\r'])
+        || value.ends_with([' ', '\t', '\\'])
+        || not_normalized
+    {
+        return Err(anyhow!(
+            "invalid path for systemd ConditionPathExists: {value:?}"
+        ));
+    }
+    // A leading `!` or `|` would change the condition's meaning; an absolute
+    // path cannot start with either.
+    Ok(value.replace('%', "%%"))
 }
 
 /// Inverse of [`systemd_quote_exec_arg`] over a whole `ExecStart=` value.

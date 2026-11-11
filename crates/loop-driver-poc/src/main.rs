@@ -623,6 +623,7 @@ async fn run_from_status_file(
         sandbox_config: args.build_sandbox_config(),
         snapshot_provider: args.fs_snapshots.into(),
         snapshot_min_interval_ms: args.snapshot_min_interval_ms,
+        telemetry: ah_otel::LaunchSessionAttributes::default(),
     };
 
     // Create session runner

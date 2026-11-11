@@ -24,6 +24,8 @@ ah-domain-types = { workspace = true }
 ah-fs-snapshots = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
 ah-lib-loader = { workspace = true }
+# `AH_TELEMETRY_SESSION`: the campaign attributes handed to launched sessions.
+ah-otel = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 # Workspace dependencies
 anyhow = { workspace = true }

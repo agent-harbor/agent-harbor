@@ -45,6 +45,7 @@ pub mod fan_out_parent;
 pub mod handlers;
 pub mod model;
 pub mod publish_await;
+pub mod queue_forward;
 pub mod reaper;
 pub mod request_attention;
 pub mod resolver;
@@ -64,7 +65,7 @@ pub use agent_event_pointer::{
 };
 pub use agent_event_queue::{
     AgentEventQueue, BatchClaim, ClaimOutcome, Drained, QueueError, RETRACTED_REPLACED,
-    RETRACTION_SOURCE, ReaderPeek, Retraction, Supersession,
+    RETRACTION_SOURCE, ReaderPeek, Retraction, SESSION_DELETION_SOURCE, Supersession,
 };
 pub use agent_injection::{
     InjectionClaim, InjectionClaimer, InjectionReader, InjectionRoute, PeekFailure, PeekedBatch,
@@ -97,13 +98,14 @@ pub use agent_session_presence::{
 pub use agent_session_producers::{
     AgentSessionProgress, ArtifactName, ArtifactNameError, ConfirmationClaim, ConfirmationRefusal,
     ConfirmationWorkspace, ConfirmedArtifact, DEFAULT_SLOW_THRESHOLD, FinishedRun, ISSUE_CONFIRMED,
-    ISSUES_DIR, MILESTONES_DIR, RateLimitWaitGate, ReportedOutcome, ResolvedSlowThreshold, RunStep,
-    RunTally, SESSION_FINISHED, SESSION_SLOW, SLOW_THRESHOLD_ENV, SLOW_THRESHOLD_KEY,
-    SLOW_THRESHOLD_PER_COMMAND_KEY, SlowThresholdInputs, TerminalOutcome, ThresholdError,
-    ThresholdSource, VerifiedConfirmation, VerifiedWithdrawal, WithdrawalRefusal, WorkerVerdict,
-    artifact_path, confirmation_follow_up, confirmation_summary, executive_summary_of,
-    finished_summary, human_duration, issue_confirmed_event, issue_confirmed_kind,
-    one_bounded_line, register_issue_confirmed_producer, register_m3_producers, report_command,
+    ISSUES_DIR, MILESTONES_DIR, OPERATOR_DELETION_SOURCE, OperatorDeletion, RateLimitWaitGate,
+    ReportedOutcome, ResolvedSlowThreshold, RunStep, RunTally, SESSION_FINISHED, SESSION_SLOW,
+    SLOW_THRESHOLD_ENV, SLOW_THRESHOLD_KEY, SLOW_THRESHOLD_PER_COMMAND_KEY, SlowThresholdInputs,
+    TerminalOutcome, ThresholdError, ThresholdSource, VerifiedConfirmation, VerifiedWithdrawal,
+    WithdrawalRefusal, WorkerVerdict, artifact_path, confirmation_follow_up, confirmation_summary,
+    executive_summary_of, finished_summary, human_duration, issue_confirmed_event,
+    issue_confirmed_kind, one_bounded_line, operator_deletion_publisher,
+    register_issue_confirmed_producer, register_m3_producers, report_command,
     resolve_slow_threshold, session_finished_kind, session_slow_kind, slow_summary,
     spawn_announcement, verify_confirmation, verify_withdrawal,
 };
@@ -139,6 +141,10 @@ pub use model::{
     TimeWindow, Trust, Urgency,
 };
 pub use publish_await::{AwaitCancellation, AwaitOutcome, PendingAwaitRegistry};
+pub use queue_forward::{
+    DAEMON_WRITE_BUDGET, ForwardUnavailable, QUEUE_WRITE_PROTOCOL_VERSION, QueueWrite,
+    QueueWriteForwarder, QueueWriteReply, QueueWriteRequest, RefusalKind, execute_queue_write,
+};
 pub use reaper::{DEFAULT_REAPER_INTERVAL, TtlReaper};
 pub use request_attention::{
     AmpaAttentionOpts, AmpaRateLimitOpts, AttentionKind, DesktopAttentionOpts,

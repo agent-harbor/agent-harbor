@@ -75,6 +75,62 @@ export interface LlmTrafficExchangeSummary {
   responseBytes: number;
   redactions: number;
   bodies: LlmTrafficBodies;
+  /** Where the record came from; `remote-proxy` records carry no bodies. */
+  origin?: LlmTrafficOrigin;
+}
+
+/** Where an exchange's record came from (`specs/LLM-Traffic-Sources.md`). */
+export type LlmTrafficOrigin = 'session' | 'remote-proxy';
+
+/** A source of a session's traffic. */
+export type LlmTrafficSourceKind = 'session-events' | 'proxy-capture' | 'relay-tunnels';
+
+/** What one source held. */
+export type LlmTrafficSourceState =
+  | 'read'
+  | 'empty'
+  | 'off'
+  | 'unreachable'
+  | 'pending'
+  | 'not-applicable';
+
+/**
+ * The overall availability. `none` is the only state in which a surface may
+ * say there is no traffic (LTS-AREQ1).
+ */
+export type LlmTrafficAvailabilityState = 'bodies' | 'metadata' | 'none' | 'unknown';
+
+/** One source's report. */
+export interface LlmTrafficSourceReport {
+  kind: LlmTrafficSourceKind;
+  state: LlmTrafficSourceState;
+  records: number;
+  reason?: string;
+  detail?: string;
+}
+
+/** `GET /api/v1/sessions/{id}/llm-traffic/availability`, and the list's `availability`. */
+export interface LlmTrafficAvailability {
+  state: LlmTrafficAvailabilityState;
+  /** A stable code (`recording_off`, `source_unreachable`, …). */
+  reason: string;
+  /** One sentence for a person. */
+  detail: string;
+  sources: LlmTrafficSourceReport[];
+}
+
+/** One tunnel record of the device relay. */
+export interface LlmTrafficTunnel {
+  seq: number;
+  atMs?: number;
+  method: string;
+  target: string;
+  route: string;
+  refused: boolean;
+  status: number;
+  code?: string;
+  cause?: string;
+  detail?: string;
 }
 
 /** What kind of conversation a thread is. */
@@ -115,6 +171,9 @@ export interface LlmTrafficList {
   exchanges: LlmTrafficExchangeSummary[];
   threads: LlmTrafficThread[];
   links: LlmTrafficLinks;
+  /** Absent from servers older than the traffic-sources report. */
+  availability?: LlmTrafficAvailability;
+  tunnels?: LlmTrafficTunnel[];
 }
 
 /** The kind of a content block. */

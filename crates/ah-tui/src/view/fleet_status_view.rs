@@ -277,9 +277,10 @@ fn session_status_color(status: &SessionStatusVM, theme: &Theme) -> Color {
         // `Finished` is a successful-looking end on the display: the work
         // stopped and nothing is claimed to have gone wrong.
         SessionStatusVM::Finished => theme.success,
-        SessionStatusVM::Paused | SessionStatusVM::Stopped | SessionStatusVM::Reclaimed => {
-            theme.muted
-        }
+        SessionStatusVM::Paused
+        | SessionStatusVM::Stopped
+        | SessionStatusVM::Interrupted
+        | SessionStatusVM::Reclaimed => theme.muted,
         SessionStatusVM::Queued | SessionStatusVM::Unknown => theme.text,
     }
 }

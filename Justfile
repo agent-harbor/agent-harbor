@@ -245,7 +245,7 @@ CARGO_BUILD_AH_REMOTE_SESSION_DAEMON := "-p ah-remote-session-daemon"
 # `account-limits-test-support` (crates/ah-cli/Cargo.toml): the test `ah` is
 # built as `cargo test -p ah-cli` builds it, so its daemon account limits
 # collectors never call a real provider (Account Limits AL25).
-CARGO_BUILD_AH_CLI := "-p ah-cli --features ah-cli/account-limits-test-support"
+CARGO_BUILD_AH_CLI := "-p ah-cli --features ah-cli/account-limits-test-support,ah-cli/attach-tui-seam"
 # The standalone plain Git project materializer and its fault-injecting
 # fixture are spawned by the ah-cli and ah-git-materializer WA2 tests, and the
 # conformance runner of ah-project-materializer by the ah-git-materializer ones.
@@ -513,7 +513,8 @@ prek-watched *args:
 # Match the lint job in .github/workflows/ci.yml
 ci-lint:
     yarn install
-    {{PRECOMMIT_CMD}} {{PRECOMMIT_CONFIG}} run --all-files
+    SKIP=clippy {{PRECOMMIT_CMD}} {{PRECOMMIT_CONFIG}} run --all-files
+    {{PRECOMMIT_CMD}} {{PRECOMMIT_CONFIG}} run --all-files --hook-stage pre-push clippy-workspace
     # Note: Test catalog linting requires nightly Rust for rustdoc JSON generation.
     # Run `just ci-lint-test-catalog` separately if you have nightly toolchain available.
     # This is intentionally not integrated into the main ci-lint to avoid CI failures
@@ -1160,7 +1161,11 @@ test-incremental-migration-embedding *args:
 
 # Run focused tests for a single package without pre-building the global
 # helper-binary set. Use this only for tests that do not spawn repo helper
-# binaries from target/debug; use test-rust-package when in doubt.
+# binaries from target/debug; use test-rust-package when in doubt. A test
+# whose other-package binaries are declared as nextest setup scripts
+# (`.config/nextest.toml`, e.g. `scripts/build-workspace-binaries-for-tests.sh`)
+# gets them built fresh here too: nextest runs the setup for the selected
+# tests, whichever recipe started it.
 [doc("Run one package's tests, building only that package (the fastest single-test loop)")]
 [positional-arguments]
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
@@ -1170,6 +1175,17 @@ test-rust-package-focused pkg *args: clean-ci-skipped-tests
 [positional-arguments]
 test-live-upgrades-viewer *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --features attach-tui-seam --profile single -E "binary(live_upgrades_m3)" '"$({{quote-args}})"
+
+# Live-Upgrades LU-AREQ7: what lets a build run beside the previous fleet
+# pin's, in both directions, through a daemon hand-over and its rollback. The
+# SessionEvent SSZ golden bytes (the pinned build's bytes decode here, and this
+# build writes them), the decoders of older layouts, and the migration runner
+# opening a database a newer build migrated (class `ahead`). Run on every pin
+# candidate before the pin is cut (specs/Live-Upgrades.md § Fleet Procedure).
+[doc("Run the cross-pin compatibility checks a pin candidate must pass (LU-AREQ7)")]
+[positional-arguments]
+test-pin-compatibility *args: clean-ci-skipped-tests
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-rest-api-contract -p ah-core -p ah-db-migrations -p ah-local-db --profile single -E "binary(session_event_wire_golden) | binary(awaiting_input_kind_lu_m5) | binary(awaiting_input_mixed_build) | binary(commit_patch_id_mixed_build) | binary(newer_build_database) | (package(ah-db-migrations) & test(/newer_build/))" '"$({{quote-args}})"
 
 # Plugin Framework X10: the complete `ah-plugin-host` package — its unit tests
 # and the integration tests the generic `--lib` shard never runs — except the
@@ -2250,6 +2266,23 @@ test-appimage-linux-post-takeover-rollback-upgrade:
 voice-models *args:
     python3 "{{root-dir}}/scripts/provision-voice-local-models.py" {{args}}
 
+# Get a Gemini API key for the voice PoC's cloud talker (VMP-M8), verify it
+# and seal it in the macOS login Keychain, where
+# PoC/voice-mode/keys/with-gemini-key reads it for the bench. Two routes:
+# `gcloud services api-keys create` (shows the account and project and asks
+# first) or Google AI Studio's key page; see PoC/voice-mode/keys/README.md.
+# The operator runs it from a terminal: the key is read with hidden input.
+#
+# A shebang recipe, so it bypasses `set shell` (scripts/nix-env.sh) on
+# purpose: it needs only bash, curl, /usr/bin/security and the operator's
+# own gcloud, and entering the repository's dev shell could start a long
+# Nix build before the operator is even asked anything.
+[doc("Get, verify and seal the voice PoC's Gemini API key (VMP-M8)")]
+[positional-arguments]
+voice-gemini-key-setup *args:
+    #!/usr/bin/env bash
+    exec "{{root-dir}}/PoC/voice-mode/keys/gemini-key-setup" "$@"
+
 # Generate sample WAVs for configured local TTS backends.
 voice-samples config="configs/voice/local-models.toml" output-dir=".ah/voice-samples" *args:
     cargo run -p ah-cli --bin ah -- voice samples --config "{{root-dir}}/{{config}}" --output-dir "{{root-dir}}/{{output-dir}}" {{args}}
@@ -2371,6 +2404,19 @@ capture-agent-request-fixtures:
     {{CARGO_DEBUG_ENV}} cargo run -p llm-api-proxy --bin capture-agent-request-fixtures -- \
         --corpus "{{root-dir}}/crates/llm-api-proxy/tests/fixtures/recorded-agent-requests" \
         --out "{{root-dir}}/agent-requests"
+
+# Enabled-Practices EP3: refresh the pinned snapshot of the Metacraft branching
+# policy (fixtures/metacraft-branching-policy/) from a metacraft-dev-guidelines
+# checkout on `latest`, rewriting SOURCE.toml (repository URL, branch, commit,
+# SHA-256 per file). Refuses a dirty or non-`latest` checkout. The
+# agents-branch-workflow practice's agreement test reads only the snapshot, so a
+# refresh is a reviewed change: a policy change fails that test until the
+# practice's fragment follows it (specs/Enabled-Practices.md, "Branching
+# practices").
+[doc('Refresh fixtures/metacraft-branching-policy from a metacraft-dev-guidelines checkout on latest')]
+[positional-arguments]
+refresh-branching-policy-snapshot checkout="../metacraft-dev-guidelines":
+    "{{root-dir}}/scripts/refresh-branching-policy-snapshot.sh" "$1"
 
 # Multi-Version-Agent-Compatibility M5: canonicalise the recorded tool
 # definitions of one specific agent version into
@@ -4734,6 +4780,13 @@ test-arm64-yarn-failure-diagnostics-contract:
 test-migration-range-check:
     cd "{{root-dir}}" && python3 -m unittest -q scripts.test_check_migrations_append_only
 
+# The milestone hooks build `ah` only for a commit that stages code, and every
+# cargo-starting hook refuses below a free-disk floor
+# (scripts/hooks/ah_lint_gate.py, cargo_disk_guard.py). Synthetic repositories,
+# stub cargo/ah/df: nothing builds and no disk is filled.
+test-ah-lint-gate:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_ah_lint_gate
+
 # The installed git hooks enter the dev shell when run outside it
 # (scripts/install-git-hooks.sh): re-entry happens once, not inside the shell,
 # and a shell that cannot be entered is reported as such. Stub prek and stub
@@ -4763,10 +4816,15 @@ test-reap-orphan-test-binaries:
 # Then the LRU eviction of whole target dirs: least-recently-used first until
 # the cap and free-space floor hold, never a dir a live process holds (cwd, fd,
 # mmap, exe, argv, CARGO_TARGET_DIR, flock) or the current shell's, and the
-# detached, rate-limited, locked launch the dev shell performs.
+# detached, rate-limited, locked launch the dev shell performs. Then the
+# pruning inside one target dir, on a real two-crate fixture that two
+# revisions build into: within its cap, the current revision rebuilds
+# nothing, and held artifacts, a live session's units and everything outside
+# the root survive.
 test-sweep-cargo-target:
     @bash "{{root-dir}}/tests/sweep-cargo-target-test"
     @bash "{{root-dir}}/tests/sweep-cargo-target-lru-test"
+    @bash "{{root-dir}}/tests/prune-cargo-target-units-test"
 
 # Validate current executable flake outputs and fail-closed installer evaluation.
 test-nix-flake-output-contract:
@@ -4785,6 +4843,17 @@ test-nix-package-channel:
 # Real portable release selector, committed-source checks and Cargo closures.
 test-electron-linux-release-channels:
     @python3 "{{root-dir}}/tests/electron_linux_release_channels.py"
+
+# Every release recipe builds, and refuses to package without, the preloads and
+# renderers the Electron windows load. `--contract-only` skips the real build.
+[positional-arguments]
+test-electron-build-outputs *args:
+    @python3 "{{root-dir}}/tests/electron_build_outputs_test.py" "$@"
+
+# Release outputs stay GC-rooted until copied. Uses the real Nix store with a
+# handful of tiny fixture paths.
+test-nix-gc-roots:
+    @python3 "{{root-dir}}/tests/nix_gc_roots_test.py"
 
 # Keep ah-cli's compile-time macOS launchd unit inside the filtered Nix
 # workspace source without admitting the whole packaging tree.
@@ -6665,6 +6734,56 @@ test-tpwi-m29-c2: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p acp-client-runs-scenario --test scenario_session_through_the_real_relay_m29 --profile single'
 
 # ----------------------------------------------------------------------------
+# TPWI M29 C3: the embed SDK on our own origin
+# ----------------------------------------------------------------------------
+# The only Phase C row that is not a Rust harness run: its subject is the
+# browser. `@agent-harbor/embed` and `@agent-harbor/embed-protocol` are loaded
+# from their SHIPPED `dist/` into a real Chromium, in a page served over TLS
+# from `https://ide.codetracer.test`, and every vector in
+# `js-libs/embed-protocol/src/generated/manifest-vectors.ts` is run through the
+# manifest parser IN THE PAGE. The page is handed `{ id, input }` only; the
+# expected outcomes stay on the Node side.
+#
+# Three things this recipe does that `yarn ... run test` would not:
+#
+#  - it BUILDS both packages first, in dependency order. `embed` resolves
+#    `embed-protocol` through its `dist/`, and the test refuses a `dist/` older
+#    than its own `src/` — the row's subject is the *shipped* parser, so a stale
+#    emit would make the whole measurement be about the wrong bytes. This is
+#    `js-libs-embed-check`'s build order and the reason it exists.
+#  - it selects the row through its own vitest configuration. The file is
+#    excluded from the package's default `vitest run`, because it needs a
+#    browser and the installed dev certificate, and `just js-libs-embed-check`
+#    has to stay runnable without either. Excluded rather than self-skipping: a
+#    test that skips when a precondition is missing reports `ok` and exits 0.
+#  - it invokes vitest through `yarn … exec` rather than adding a
+#    `package.json` script. `nix/webui-csr.nix` fingerprints EVERY workspace
+#    member's `package.json` in full — `scripts` included, because the hash is
+#    over the file text rather than over its dependency fields — so a script
+#    entry here moves `dependencyManifestFingerprint` and every Nix build that
+#    reaches the WebUI (`nix build .#ah` among them) then fails at evaluation
+#    until `just repin-webui-deps` runs. A test entry point is not worth a
+#    dependency repin, so the invocation lives in this recipe instead.
+#  - nothing here supplies a certificate. The test reads
+#    `/etc/mcl-dev-certs/codetracer.test/{fullchain.pem,key.pem}` and
+#    `/etc/mcl-dev-certs/root-ca.crt` from those literal paths, per
+#    `metacraft-dev-guidelines/policies/environment-domains-and-dev-certificates.md`
+#    §5 — no CA of its own, no path from the environment. A missing leaf FAILS
+#    the run and names the path; it never skips. That is M29 unit A2's
+#    deliverable, and A2 is infra's work, not this repository's.
+#
+# No resolution change is needed and none is wanted: the hostname is mapped per
+# connection, with Chromium's `--host-resolver-rules` and with SNI on the Node
+# client, exactly as the M29 plan's A2 records for this lane.
+test-tpwi-m29-c3:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{root-dir}}"
+    yarn workspace @agent-harbor/embed-protocol run build
+    yarn workspace @agent-harbor/embed run build
+    yarn workspace @agent-harbor/embed-protocol exec vitest run --config vitest.tpwi-m29-c3.config.ts
+
+# ----------------------------------------------------------------------------
 # Edition-split CI: durable-HA *_pg tests against a REAL Postgres
 # ----------------------------------------------------------------------------
 # Audit-gap G6: no CI job used to provision Postgres, so the large `*_pg` test
@@ -8030,10 +8149,10 @@ build-electron-linux-x64: electron-build-webui build-cli-linux-x64
     @echo "Swapping in portable musl-static CLI binaries for the Electron bundle..."
     just stage-electron-linux-portable-cli-x64
     @echo "Compiling Electron main process and preload scripts..."
-    # build:libs first: the main process bundles @agent-harbor/webui-shared
-    # (and its @agent-harbor/rest-client import), which resolve through their
-    # package `exports` to dist/ — absent on a fresh checkout.
-    cd electron-app && yarn generate-build-info && yarn build:libs && yarn vite build
+    # build:dev is the complete build every release target runs: the shared
+    # libraries first (the main process bundles @agent-harbor/webui-shared), then
+    # the main process, both preloads and the onboarding and Health renderers.
+    cd electron-app && yarn generate-build-info && yarn build:dev
     # Explicit formats keep CLI architecture selection authoritative; a bare
     # --linux lets the YAML target list re-add every configured architecture.
     cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux AppImage deb rpm --x64
@@ -8053,10 +8172,10 @@ stage-electron-linux-portable-cli-x64 *args:
 build-electron-linux-arm64: electron-build-webui build-cli-linux-arm64
     @echo "Building Electron app for Linux arm64 (AppImage, deb, rpm)..."
     @echo "Compiling Electron main process and preload scripts..."
-    # build:libs first: the main process bundles @agent-harbor/webui-shared
-    # (and its @agent-harbor/rest-client import), which resolve through their
-    # package `exports` to dist/ — absent on a fresh checkout.
-    cd electron-app && yarn generate-build-info && yarn build:libs && yarn vite build
+    # build:dev is the complete build every release target runs: the shared
+    # libraries first (the main process bundles @agent-harbor/webui-shared), then
+    # the main process, both preloads and the onboarding and Health renderers.
+    cd electron-app && yarn generate-build-info && yarn build:dev
     cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux AppImage deb rpm --arm64
     @echo "Linux arm64 packages built in electron-app/release/"
 
@@ -8199,7 +8318,9 @@ build-ai-agents-darwin:
     fi; \
     echo "Building AI agent binaries for macOS ($TRIPLE) via Nix..."; \
     echo "Building ai-coding-agents package..."; \
-    if ! NIX_OUT=$({{nix}} build .#ai-coding-agents --print-out-paths --no-link); then \
+    source "{{root-dir}}/scripts/lib/nix-gc-roots.sh"; \
+    ah_nix_gc_roots_begin; \
+    if ! NIX_OUT=$(ah_nix_build_rooted ai-coding-agents .#ai-coding-agents); then \
         echo "Error: nix build .#ai-coding-agents failed"; \
         exit 1; \
     elif [ -z "$NIX_OUT" ]; then \
@@ -8365,12 +8486,18 @@ build-sandbox-tools-darwin:
     fi
     @echo "Building portable sandbox-tools for macOS..."
     @mkdir -p nix-out/sandbox-tools
-    @SANDBOX_TOOLS_PATH=$({{nix}} build .#sandbox-tools-portable --print-out-paths --no-link) && \
-        echo "Copying sandbox-tools from $SANDBOX_TOOLS_PATH..." && \
-        chmod -R u+w nix-out/sandbox-tools 2>/dev/null || true && \
-        rm -rf nix-out/sandbox-tools/* && \
-        cp -r "$SANDBOX_TOOLS_PATH/bin" nix-out/sandbox-tools/ && \
-        cp -r "$SANDBOX_TOOLS_PATH/lib" nix-out/sandbox-tools/ 2>/dev/null || mkdir -p nix-out/sandbox-tools/lib
+    @source "{{root-dir}}/scripts/lib/nix-gc-roots.sh"; \
+        ah_nix_gc_roots_begin; \
+        SANDBOX_TOOLS_PATH=$(ah_nix_build_rooted sandbox-tools-portable .#sandbox-tools-portable); \
+        echo "Copying sandbox-tools from $SANDBOX_TOOLS_PATH..."; \
+        chmod -R u+w nix-out/sandbox-tools 2>/dev/null || true; \
+        rm -rf nix-out/sandbox-tools/*; \
+        cp -r "$SANDBOX_TOOLS_PATH/bin" nix-out/sandbox-tools/; \
+        if [ -d "$SANDBOX_TOOLS_PATH/lib" ]; then \
+            cp -r "$SANDBOX_TOOLS_PATH/lib" nix-out/sandbox-tools/; \
+        else \
+            mkdir -p nix-out/sandbox-tools/lib; \
+        fi
     @echo "Portable sandbox-tools ready in nix-out/sandbox-tools/"
 
 # Build the portable ONNX Runtime dylib closure for the macOS app bundle.
@@ -8388,11 +8515,13 @@ build-onnxruntime-portable-darwin:
     fi
     @echo "Building portable ONNX Runtime dylib closure for macOS..."
     @mkdir -p nix-out/onnxruntime
-    @ORT_PORTABLE_PATH=$({{nix}} build .#onnxruntime-portable --print-out-paths --no-link) && \
-        echo "Copying onnxruntime closure from $ORT_PORTABLE_PATH..." && \
-        chmod -R u+w nix-out/onnxruntime 2>/dev/null || true && \
-        rm -rf nix-out/onnxruntime/* && \
-        cp -r "$ORT_PORTABLE_PATH/lib" nix-out/onnxruntime/ && \
+    @source "{{root-dir}}/scripts/lib/nix-gc-roots.sh"; \
+        ah_nix_gc_roots_begin; \
+        ORT_PORTABLE_PATH=$(ah_nix_build_rooted onnxruntime-portable .#onnxruntime-portable); \
+        echo "Copying onnxruntime closure from $ORT_PORTABLE_PATH..."; \
+        chmod -R u+w nix-out/onnxruntime 2>/dev/null || true; \
+        rm -rf nix-out/onnxruntime/*; \
+        cp -r "$ORT_PORTABLE_PATH/lib" nix-out/onnxruntime/; \
         chmod -R u+w nix-out/onnxruntime/lib
     @echo "Portable onnxruntime ready in nix-out/onnxruntime/lib ($(ls -1 nix-out/onnxruntime/lib | wc -l | tr -d ' ') dylibs)"
 
@@ -9160,6 +9289,19 @@ sweep-cargo-target *args:
 [doc('Evict least-recently-built whole target dirs to keep the cargo-target root under its cap (see --help)')]
 sweep-cargo-target-lru *args:
     "{{root-dir}}/scripts/sweep-cargo-target-lru.sh" {{args}}
+
+# Keep ONE target dir (this shell's $CARGO_TARGET_DIR by default) within a
+# per-profile cap by pruning whole Cargo units, least recently used first.
+# Never prunes a unit used within the hour, a unit of a suite that is still
+# running, or one with a file a live process holds; a running cargo (held
+# `.cargo-lock`) defers the profile. scripts/run-test-suite.sh already runs it
+# before and after every suite, and the dev shell hourly; this recipe runs it
+# in the foreground. Start with `--dry-run`. Default cap 120G per profile. See
+# scripts/prune-cargo-target-units.sh --help and
+# docs/contributors/Cargo-Target-Disk-Policy.md § 7.
+[doc('Prune least-recently-used Cargo units inside one target dir to keep each profile under its cap (see --help)')]
+prune-cargo-target-units *args:
+    "{{root-dir}}/scripts/prune-cargo-target-units.sh" {{args}}
 
 # Evict stale `deps/` artifacts from the shared Cargo target root.
 #

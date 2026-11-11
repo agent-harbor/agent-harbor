@@ -167,8 +167,20 @@ pub fn parse_hdiutil_info_plist(xml: &str) -> Result<Vec<HdiutilImage>> {
     Ok(images)
 }
 
-/// Filter parsed images to those whose backing path is under the AH cache dir
-/// (R3.2) and map each to its R3 identity — independent of any DB row.
+/// Filter parsed images to the ones Agent Harbor's FSKit provider created and
+/// map each to its R3 identity — independent of any DB row.
+///
+/// Ownership is BOTH halves of the R3 marker
+/// (`specs/Task-Resource-Management.md` § R3: "an FSKit backing path under the
+/// AH cache dir + `agentharborfs-fskit-<id>` tempdir prefix"): a backing path
+/// under the cache dir that carries no `agentharborfs-fskit-<id>` component is
+/// not a branch attachment and is never ours to reap. Filtering on the cache
+/// dir alone claimed every image under any `.cache/agent-harbor/`, such as the
+/// AgentHarborFS test filesystem `scripts/test-filesystems-config.sh` attaches
+/// at `~/.cache/agent-harbor/fskit_backing.dmg`: a daemon's reconciler then
+/// quarantined it as an unknown resource and tried to detach the developer's
+/// live mount (`hdiutil: couldn't eject "diskN" - Resource busy`), and
+/// `daemon_reconcilers_without_substrates` caught it doing so.
 pub fn fskit_attachments_in_cache(
     images: &[HdiutilImage],
     cache_marker: &str,
@@ -176,10 +188,13 @@ pub fn fskit_attachments_in_cache(
     images
         .iter()
         .filter(|img| img.image_path.contains(cache_marker))
-        .map(|img| FskitAttachment {
-            image_path: img.image_path.clone(),
-            dev_entry: img.whole_disk_dev(),
-            owning_branch_id: fskit_owning_branch_from_path(&img.image_path),
+        .filter_map(|img| {
+            let owning_branch_id = fskit_owning_branch_from_path(&img.image_path)?;
+            Some(FskitAttachment {
+                image_path: img.image_path.clone(),
+                dev_entry: img.whole_disk_dev(),
+                owning_branch_id: Some(owning_branch_id),
+            })
         })
         .collect()
 }
@@ -563,6 +578,38 @@ mod tests {
             Some("ah_42_1700000000_7")
         );
         assert_eq!(discovered[0].kind, ResourceProviderKind::AgentHarborFsFskit);
+    }
+
+    /// An image under the AH cache dir without the `agentharborfs-fskit-<id>`
+    /// component (the AgentHarborFS test filesystem's backing image) is not an
+    /// FSKit branch attachment, so inventory never offers it for reaping.
+    #[test]
+    fn a_cache_dir_image_without_the_branch_prefix_is_not_ours() {
+        let image = |path: &str, dev: &str| HdiutilImage {
+            image_path: path.to_string(),
+            dev_entries: vec![dev.to_string()],
+        };
+        let images = [
+            image(
+                "/Users/dev/.cache/agent-harbor/fskit_backing.dmg",
+                "/dev/disk13",
+            ),
+            image(
+                "/Users/dev/.cache/agent-harbor/fskit_bump_backing.dmg",
+                "/dev/disk14",
+            ),
+            image(
+                "/Users/dev/.cache/agent-harbor/agentharborfs-fskit-b_1/backing.img",
+                "/dev/disk15",
+            ),
+        ];
+        let attachments = fskit_attachments_in_cache(&images, AH_CACHE_MARKER);
+        assert_eq!(
+            attachments.iter().map(|att| att.dev_entry.as_deref()).collect::<Vec<_>>(),
+            vec![Some("/dev/disk15")],
+            "only the branch attachment is AH-owned"
+        );
+        assert_eq!(attachments[0].owning_branch_id.as_deref(), Some("b_1"));
     }
 
     #[test]

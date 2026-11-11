@@ -1,9 +1,8 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Session-health status indicators shared by the SessionViewer status bar
-//! (`specs/ah-agent-record.md` §Status Bar Indicators) and the Agent
-//! Activity footer (`specs/Agent-Activity-TUI-PRD.md` §Footer).
+//! Session-health status indicators shared by every view's status row
+//! (`specs/Session-Viewer-Status-Bar.md` § Segments).
 //!
 //! Two health indicators replace the former raw snapshot count:
 //! - **⛨ N halts prevented** — running count of prevented halts for the session
@@ -12,52 +11,62 @@
 //! - **◳ N changes recorded · S MB** — number of recorded changes (filesystem
 //!   snapshots, one per top-level tool execution) and the disk they consume
 //!   (see `specs/Session-Analytics.md`). Activating it opens the
-//!   recorded-changes management modal.
+//!   recorded-changes management modal. It is shown only while the session
+//!   records changes at all: a session run with `--fs-snapshots disable` shows
+//!   no changes segment, whatever its count (SVSB-AREQ1).
 //!
-//! A conditional **scroll-position indicator** (`42/61 ↕`) is shown *only when
-//! the content is actually scrollable / has been scrolled*, and is docked to the
-//! *opposite* screen edge from the health indicators so that its appearance or
-//! disappearance never shifts them.
+//! The row shows no scroll position (SVSB-AREQ2).
 //!
 //! This module is the lowest presentation layer: it derives render-ready
 //! indicator state purely from model inputs, with no ratatui dependency, so it
 //! can be unit-tested directly (`test_status_bar_viewmodel_indicators`).
 
-/// Which screen edge an indicator group is docked to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DockEdge {
-    /// Docked to the left edge of the bar.
-    Left,
-    /// Docked to the right edge of the bar.
-    Right,
+/// Whether a session takes filesystem snapshots, from the `--fs-snapshots`
+/// selector its launch ran with
+/// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1).
+///
+/// A session whose mode is unknown (a recording that predates the selector's
+/// metadata, a viewer with no source for it) is treated as recording changes,
+/// which is what every view showed before the mode was known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FsSnapshotMode {
+    /// The session takes snapshots: the changes segment and the
+    /// recorded-changes command are offered.
+    #[default]
+    Enabled,
+    /// The session runs with `--fs-snapshots disable` and takes none: its
+    /// recorded-changes count can only be 0, so neither is offered.
+    Disabled,
 }
 
-impl DockEdge {
-    /// The edge opposite this one.
-    pub fn opposite(self) -> DockEdge {
-        match self {
-            DockEdge::Left => DockEdge::Right,
-            DockEdge::Right => DockEdge::Left,
+impl FsSnapshotMode {
+    /// The selector value that disables snapshots (`--fs-snapshots disable`).
+    pub const DISABLE_SELECTOR: &'static str = "disable";
+
+    /// The mode a launch's `--fs-snapshots` selector gives: `disable` takes
+    /// none; any other selector, or none, takes snapshots. Surrounding
+    /// whitespace is ignored, as the recorder's session metadata ignores it.
+    pub fn from_selector(selector: Option<&str>) -> Self {
+        match selector.map(str::trim) {
+            Some(Self::DISABLE_SELECTOR) => Self::Disabled,
+            _ => Self::Enabled,
         }
     }
-}
 
-/// Scroll-position indicator. Only constructed when the content is scrollable or
-/// has been scrolled; docked to the edge opposite the health indicators.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ScrollIndicator {
-    /// 1-based last-visible line number.
-    pub current: usize,
-    /// Total number of content rows.
-    pub total: usize,
-    /// Edge this indicator is docked to (opposite the health indicators).
-    pub dock: DockEdge,
-}
+    /// The mode a session whose snapshots are known to be disabled
+    /// (`snapshots_disabled` of `GET /api/v1/sessions/{id}/fs-snapshots`) has.
+    pub fn from_disabled(disabled: bool) -> Self {
+        if disabled {
+            Self::Disabled
+        } else {
+            Self::Enabled
+        }
+    }
 
-impl ScrollIndicator {
-    /// Rendered label, e.g. `42/61 ↕`.
-    pub fn label(&self) -> String {
-        format!("{}/{} \u{2195}", self.current, self.total)
+    /// Whether the session records changes: the changes segment and the
+    /// recorded-changes command exist only then.
+    pub fn records_changes(self) -> bool {
+        self == Self::Enabled
     }
 }
 
@@ -70,52 +79,32 @@ pub struct SessionIndicatorsViewModel {
     pub changes_recorded: usize,
     /// On-disk bytes the recorded changes consume.
     pub disk_bytes: u64,
-    /// Edge the health indicators are docked to (Left, per spec).
-    pub health_dock: DockEdge,
-    /// Scroll indicator; `Some` only when scrollable/scrolled.
-    pub scroll: Option<ScrollIndicator>,
+    /// Whether the session takes snapshots; the changes segment is shown
+    /// only when it does (SVSB-AREQ1).
+    pub snapshots: FsSnapshotMode,
 }
 
 impl SessionIndicatorsViewModel {
     /// Derive the indicators from model state.
-    ///
-    /// `last_visible_line` is the 1-based index of the last line visible in the
-    /// viewport, `total_rows` the total content rows, and `viewport_rows` the
-    /// height of the scrollable region. The scroll indicator is present only
-    /// when the content is scrollable (taller than the viewport) or has been
-    /// scrolled away from the bottom, and is docked opposite the health group.
     pub fn derive(
         halts_prevented: usize,
         changes_recorded: usize,
         disk_bytes: u64,
-        last_visible_line: usize,
-        total_rows: usize,
-        viewport_rows: usize,
+        snapshots: FsSnapshotMode,
     ) -> Self {
-        let health_dock = DockEdge::Left;
-
-        // Content is scrollable when it does not all fit in the viewport.
-        let scrollable = total_rows > viewport_rows && viewport_rows > 0;
-        // Also treat "has been scrolled" (last visible line is not the last row
-        // while there is more than a viewport of content) as scrollable.
-        let scroll = if scrollable {
-            let current = last_visible_line.clamp(1, total_rows.max(1));
-            Some(ScrollIndicator {
-                current,
-                total: total_rows,
-                dock: health_dock.opposite(),
-            })
-        } else {
-            None
-        };
-
         Self {
             halts_prevented,
             changes_recorded,
             disk_bytes,
-            health_dock,
-            scroll,
+            snapshots,
         }
+    }
+
+    /// Whether the row shows the changes segment: whenever the session takes
+    /// snapshots, even before the first one, and never otherwise
+    /// (SVSB-AREQ1: it follows the snapshot mode, not the count).
+    pub fn shows_changes(&self) -> bool {
+        self.snapshots.records_changes()
     }
 
     /// Disk footprint expressed in whole megabytes (MiB).
@@ -156,11 +145,6 @@ impl SessionIndicatorsViewModel {
             format!("\u{25F3} {}", self.changes_recorded)
         }
     }
-
-    /// Whether the scroll indicator should be rendered.
-    pub fn has_scroll_indicator(&self) -> bool {
-        self.scroll.is_some()
-    }
 }
 
 #[cfg(test)]
@@ -168,25 +152,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scroll_indicator_absent_when_content_fits() {
-        let vm = SessionIndicatorsViewModel::derive(0, 0, 0, 10, 10, 24);
-        assert!(vm.scroll.is_none());
-    }
-
-    #[test]
-    fn scroll_indicator_present_and_docked_opposite_when_scrollable() {
-        let vm = SessionIndicatorsViewModel::derive(3, 5, 412 * 1024 * 1024, 42, 61, 24);
-        let scroll = vm.scroll.expect("scrollable content shows the indicator");
-        assert_eq!(scroll.current, 42);
-        assert_eq!(scroll.total, 61);
-        assert_eq!(scroll.dock, vm.health_dock.opposite());
-        assert_eq!(scroll.dock, DockEdge::Right);
-        assert_eq!(scroll.label(), "42/61 \u{2195}");
-    }
-
-    #[test]
     fn labels_render_expected_text() {
-        let vm = SessionIndicatorsViewModel::derive(3, 5, 412 * 1024 * 1024, 42, 61, 24);
+        let vm =
+            SessionIndicatorsViewModel::derive(3, 5, 412 * 1024 * 1024, FsSnapshotMode::Enabled);
         assert_eq!(vm.halts_label(), "\u{26E8} 3 halts prevented");
         assert_eq!(
             vm.changes_label(),
@@ -197,9 +165,49 @@ mod tests {
 
     #[test]
     fn compact_labels_keep_glyph_and_count() {
-        let vm = SessionIndicatorsViewModel::derive(3, 5, 412 * 1024 * 1024, 42, 61, 24);
+        let vm =
+            SessionIndicatorsViewModel::derive(3, 5, 412 * 1024 * 1024, FsSnapshotMode::Enabled);
         assert_eq!(vm.halts_label_compact(), "\u{26E8} 3");
         assert_eq!(vm.changes_label_compact(true), "\u{25F3} 5 \u{00B7} 412 MB");
         assert_eq!(vm.changes_label_compact(false), "\u{25F3} 5");
+    }
+
+    /// SVSB-AREQ1: the changes segment follows the snapshot mode, not the
+    /// count — shown at 0 with snapshots on, hidden at any count with them off.
+    #[test]
+    fn the_changes_segment_follows_the_snapshot_mode_not_the_count() {
+        for count in [0, 7] {
+            let on = SessionIndicatorsViewModel::derive(0, count, 0, FsSnapshotMode::Enabled);
+            assert!(on.shows_changes(), "snapshots on, {count} changes");
+            let off = SessionIndicatorsViewModel::derive(0, count, 0, FsSnapshotMode::Disabled);
+            assert!(!off.shows_changes(), "snapshots off, {count} changes");
+        }
+    }
+
+    #[test]
+    fn the_snapshot_mode_comes_from_the_launch_selector() {
+        assert_eq!(
+            FsSnapshotMode::from_selector(Some("disable")),
+            FsSnapshotMode::Disabled
+        );
+        assert_eq!(
+            FsSnapshotMode::from_selector(Some("  disable ")),
+            FsSnapshotMode::Disabled
+        );
+        for enabled in [None, Some("auto"), Some("git"), Some("zfs"), Some("")] {
+            assert_eq!(
+                FsSnapshotMode::from_selector(enabled),
+                FsSnapshotMode::Enabled,
+                "{enabled:?}"
+            );
+        }
+        assert_eq!(
+            FsSnapshotMode::from_disabled(true),
+            FsSnapshotMode::Disabled
+        );
+        assert_eq!(
+            FsSnapshotMode::from_disabled(false),
+            FsSnapshotMode::Enabled
+        );
     }
 }

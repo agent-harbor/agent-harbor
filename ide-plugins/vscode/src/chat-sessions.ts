@@ -226,9 +226,11 @@ function statusPriority(status: string): number {
     case 'queued':
     case 'pending':
       return 2;
+    // A lost execution (`interrupted`, NI-OD5) is dormant as a stop is.
     case 'failed':
     case 'cancelled':
     case 'stopped':
+    case 'interrupted':
     case 'completed':
       return 1;
     default:
@@ -251,6 +253,7 @@ function chatStatus(status: string): vscode.ChatSessionStatus | undefined {
     case 'failed':
     case 'cancelled':
     case 'stopped':
+    case 'interrupted':
       return vscode.ChatSessionStatus.Failed;
     case 'running':
     case 'in_progress':

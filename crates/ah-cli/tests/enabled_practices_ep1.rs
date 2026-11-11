@@ -820,14 +820,22 @@ fn e2e_practices_duration_option_validated() {
 }
 
 /// The org-scope `extensions` fragment `ah extensions options` stored in the
-/// home's `state.db`: its document and version.
+/// home's daemon database: its document and version.
+///
+/// `ah extensions options` writes the daemon database, the one every launch
+/// reads its options from: `AH_DAEMON_DB_PATH`, else `$AH_HOME/daemon.sqlite`
+/// (`ah_local_db::Database::default_daemon_path`). The fixture removes
+/// `AH_DAEMON_DB_PATH` and sets `AH_HOME`, so it is `daemon.sqlite` in the
+/// fixture's home (`tests/extras_options.rs` pins that location).
 fn stored_org_fragment(home: &Path) -> (Value, i64) {
     let runtime = tokio::runtime::Runtime::new().expect("runtime");
     runtime.block_on(async {
-        let db =
-            ah_local_db::Database::open_sqlite_path(&home.join("state.db"), &Default::default())
-                .await
-                .expect("open state.db");
+        let db = ah_local_db::Database::open_sqlite_path(
+            &home.join("daemon.sqlite"),
+            &Default::default(),
+        )
+        .await
+        .expect("open the daemon database");
         let fragment = ah_local_db::ConfigFragmentsStore::for_database(&db)
             .get_fragment(
                 ah_local_db::DEFAULT_TENANT_ID,

@@ -1225,6 +1225,7 @@ async fn seed_event_backed_session(
         head_snapshot: None,
         activity: Default::default(),
         description: None,
+        handle: None,
         withheld: Vec::new(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),
@@ -1243,6 +1244,7 @@ async fn seed_event_backed_session(
         .insert_session(
             InternalSession {
                 extras_request: None,
+                manager_request: None,
                 provisioned_workspace_cleanup: None,
                 session,
                 logs: Vec::<LogEntry>::new(),

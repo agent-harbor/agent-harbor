@@ -68,6 +68,12 @@ pub struct ModelPrice {
     /// Last day this row applies (inclusive).
     #[serde(default)]
     pub valid_until: Option<NaiveDate>,
+    /// The model's context window in tokens, the measure of its context
+    /// occupancy (`specs/LLM-Request-Capture.md` LRC-AREQ3); `None` where the
+    /// provider block cites no source for it ([`crate::occupancy`] then uses
+    /// its default).
+    #[serde(default)]
+    pub context_window: Option<u64>,
 }
 
 /// One provider's rows and default multipliers.
@@ -210,6 +216,9 @@ impl PriceTable {
                         .is_some_and(|m| m.values().any(|v| !finite_non_negative(*v)))
                 {
                     return Err(invalid("multipliers must be finite and non-negative"));
+                }
+                if model.context_window == Some(0) {
+                    return Err(invalid("context_window must be positive"));
                 }
             }
         }

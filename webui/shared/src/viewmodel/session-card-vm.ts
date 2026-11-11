@@ -43,9 +43,11 @@ import type {
   MilestoneProgressResponse,
 } from '../api.js';
 import { sessionOrigin } from '../api.js';
+import { sessionHandleDisplay, type SessionHandleDisplay } from '../lib/session-handle.js';
 
 /** The closed vocabulary of a report's `outcome:` line (specs/Sub-Session-Reporting.md). */
 import type { SessionAccountAffinity } from './session-account-affinity-vm.js';
+import { sessionUpgradeState, type SessionUpgradeState } from './session-upgrade-state-vm.js';
 
 export type ReportedOutcome = 'done' | 'partial' | 'blocked' | 'failed';
 
@@ -214,6 +216,11 @@ export interface SessionCardViewProps {
   /** Session unique identifier */
   sessionId: string;
   /**
+   * The handle the server sent on the session record, shown as sent (WSID-AREQ1).
+   * Absent when the session has none; the card then shows no handle.
+   */
+  handle?: SessionHandleDisplay | undefined;
+  /**
    * The session's account affinity and any live rate-limit wait (`RAR6`).
    * Absent for a session on ambient credentials, which then renders as before.
    */
@@ -247,6 +254,11 @@ export interface SessionCardViewProps {
   sessionStatus: string;
   awaitingInput?: boolean | undefined;
   awaitingInputSource?: string | undefined;
+  /**
+   * The upgrade state and `reconnecting` of a running session, shown beside
+   * its status; `null` when there is nothing to show.
+   */
+  upgradeState?: SessionUpgradeState | null | undefined;
   /** The session's priority; the card shows a chip for every level but normal. */
   priority?: SessionPriority | undefined;
   /** The prompt-cache estimate; the card shows it while the agent is stopped. */
@@ -486,6 +498,11 @@ export class SessionCardVM {
   }
 
   /** The machine the session runs on, when the server knows it. */
+  /** The session's handle as the server sent it, or undefined (WSID-AREQ1). */
+  get handle(): SessionHandleDisplay | undefined {
+    return sessionHandleDisplay(this.config.session);
+  }
+
   get host(): string | undefined {
     return this.config.session.workspace?.host?.trim() || undefined;
   }
@@ -621,9 +638,14 @@ export class SessionCardVM {
       detailHref: this.detailHref,
       ...(this.origin ? { origin: this.origin } : {}),
       ...(this.host ? { host: this.host } : {}),
+      ...(this.handle ? { handle: this.handle } : {}),
       sessionStatus: this.sessionStatus,
       awaitingInput: this.config.session.awaiting_input,
       awaitingInputSource: this.config.session.awaiting_input_source,
+      upgradeState: sessionUpgradeState({
+        ...this.config.session,
+        status: this.sessionStatus,
+      }),
       priority: this.config.session.priority,
       cacheWarmth: this.config.session.cacheWarmth,
       failureReason: this.config.session.failure_reason,

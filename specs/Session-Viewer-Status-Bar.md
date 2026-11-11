@@ -1,7 +1,7 @@
 ---
 title: Session Viewer Status Bar
-status: Approved in part; SVSB-AREQ1..7 proposed (2026-11-04)
-last_updated: 2026-11-04
+status: Approved (operator, 2026-11-05)
+last_updated: 2026-11-11
 ---
 
 # Session Viewer Status Bar
@@ -48,11 +48,11 @@ stays put across a runtime UI switch
 
 ## Authoritative requirements
 
-Operator decisions of 2026-11-04, `[status:proposed]` until approved.
+Operator decisions of 2026-11-04 and 2026-11-05, approved 2026-11-05.
 
 <a id="svsb-areq1"></a>
 
-### SVSB-AREQ1: The changes segment follows the snapshot mode `[status:proposed]`
+### SVSB-AREQ1: The changes segment follows the snapshot mode
 
 A session that runs with filesystem snapshots disabled (`--fs-snapshots
 disable`) shows no changes segment in any view, and the recorded-changes
@@ -63,14 +63,14 @@ recorded`.
 
 <a id="svsb-areq2"></a>
 
-### SVSB-AREQ2: No scroll position in the row `[status:proposed]`
+### SVSB-AREQ2: No scroll position in the row
 
 The row shows no scroll position (formerly `42/61 ↕`) in any view. _Why_: it
 carries nothing the operator uses. _Observed_: no `↕` in any rendered row.
 
 <a id="svsb-areq3"></a>
 
-### SVSB-AREQ3: `N% ctx`, clickable `[status:proposed]`
+### SVSB-AREQ3: `N% ctx`, clickable
 
 The context figure reads `N% ctx` and is shown whenever a usage source is
 attached, including the native live recorder of a session launched through
@@ -80,9 +80,39 @@ _Why_: the long label wasted width and the figure was not explorable.
 _Observed_: a remote-proxy Claude Code session shows a nonzero `N% ctx` that
 opens the breakdown.
 
+**As implemented (M3, 2026-11-09).** The usage source is the session's
+usage records (LLM-Request-Capture.md LRC-AREQ1), which reach every view as
+session events (`llm_usage`, bridged into the core session event
+`LlmUsage`) and feed one usage ledger per view:
+
+- the native live recorder attaches its feed from the first frame, so the
+  segment reads `0% ctx` until the first main request completes;
+- the native post-record viewer reads the records of the recording it just
+  finalized, and the `.ahr` replay viewer (`ah agent replay --viewer`, which
+  the dashboard opens for a finished session) those of the recording it
+  replays;
+- `ah session view` reads them from the session's event stream (its history,
+  then live), from the daemon or the hub.
+
+A view with no records (a recording made before the recorder wrote them, a
+structured-only ACP session, which runs outside the recorder) shows no
+segment. The `.ahr` replay viewer, which is not a switchable view, opens the
+same popup from its row's `N% ctx` cells and from `keys:toggle-context-sidebar`
+(`F2`, a bare key there), and closes it on `Esc` or a click outside.
+`ah session attach` draws its own one-line
+chrome (Live-Upgrades-M3-Snapshot-Attach-Design.md § The viewer), not this
+row; its `Ctrl+^ F4` opens the AH TUI.
+
+The follower is `keys:toggle-context-sidebar` (`F2`), the binding that
+Agent-Activity-TUI-PRD.md § Context Sidebar gives the same content, pending
+the operator's confirmation
+(issues/2026-11-09-svsb-areq3-does-not-name-the-key-that-follows-the-leader-to-open-the-context-breakdown.org).
+The command palette lists it as "Show the context breakdown". A click on the
+segment opens the popup in either view of the live recorder.
+
 <a id="svsb-areq4"></a>
 
-### SVSB-AREQ4: No switch affordance in the native live recorder `[status:proposed]`
+### SVSB-AREQ4: No switch affordance in the native live recorder
 
 The native live recorder's row shows no `Switch to AH TUI` affordance. The
 switch remains reachable as the leader followed by
@@ -93,7 +123,7 @@ native live row contains no `Switch to AH TUI`.
 
 <a id="svsb-areq5"></a>
 
-### SVSB-AREQ5: The row's gutter matches the agent's `[status:proposed]`
+### SVSB-AREQ5: The row's gutter matches the agent's
 
 The blank columns at both ends of the row equal the inset the session's
 third-party agent uses for its own rows ([gutter table](#gutters)). _Why_: the
@@ -103,7 +133,7 @@ session the row's first glyph is in the same column as Claude Code's
 
 <a id="svsb-areq6"></a>
 
-### SVSB-AREQ6: The session cost, switchable between real and API-equivalent `[status:proposed]`
+### SVSB-AREQ6: The session cost, switchable between real and API-equivalent
 
 The row shows the session's cost in dollars. Clicking it opens the
 [cost popup](#cost-popup), which breaks the cost down and has a **Show real
@@ -116,7 +146,7 @@ viewer, and the popup shows both figures.
 
 <a id="svsb-areq7"></a>
 
-### SVSB-AREQ7: Runway to rotation, with rotate-now `[status:proposed]`
+### SVSB-AREQ7: Runway to rotation, with rotate-now
 
 The row shows how long the session's current account lasts before a rotation
 is needed. Clicking it opens the [account popup](#account-popup), which shows
@@ -127,7 +157,7 @@ session's next request to another account.
 
 <a id="svsb-areq8"></a>
 
-### SVSB-AREQ8: The row is a user-configurable template of named widgets `[status:proposed]`
+### SVSB-AREQ8: The row is a user-configurable template of named widgets
 
 What the row shows, and in what order, is a template the user sets in
 configuration, naming each widget by its name
@@ -141,7 +171,7 @@ template of `{cost} {spacer} {context}` renders exactly those two widgets.
 
 <a id="svsb-areq9"></a>
 
-### SVSB-AREQ9: Extensions contribute widgets `[status:proposed]`
+### SVSB-AREQ9: Extensions contribute widgets
 
 An [Extension](Extensions.md) can contribute status-bar widgets, which a
 template names as `<plugin-id>.<widget-id>`. A contributed widget behaves like a
@@ -154,7 +184,7 @@ widget named in the template renders, updates, shortens and opens its panel.
 
 <a id="svsb-areq10"></a>
 
-### SVSB-AREQ10: The spending rate, next to the total, by default `[status:proposed]`
+### SVSB-AREQ10: The spending rate, next to the total, by default
 
 The row shows the session's spending rate in dollars per hour (`$4.20/h`) next
 to its total cost, and the default templates show both. The rate follows the
@@ -209,7 +239,8 @@ Label details:
 The row is laid out from its view's template (SVSB-AREQ8). Widgets left of
 `{spacer}` form the left group, those right of it are right-aligned, and
 adjacent widgets in a group are separated by `•` (docked widgets: `switch`,
-`acp`, `leader`, by two spaces). A widget that is not shown at the moment (the
+`acp`, `leader`, by two spaces). The spacer is at least two columns wide, so
+the two groups never read as one. A widget that is not shown at the moment (the
 segment table's "Shown when") takes no space and no separator. The relay
 notice is not a template widget: it always takes the left edge.
 
@@ -358,14 +389,60 @@ Serves: SVSB-AREQ6.
 
 Serves: SVSB-AREQ3.
 
-Shows, for the last main-conversation request, what
+Approved by the operator on 2026-11-11. Shows, for the last main-conversation
+request, what
 [LLM-Request-Capture.md § The context breakdown](LLM-Request-Capture.md#lrc-areq4)
-provides: occupancy against the window; the cached, written and uncached
-shares; the size of each part (system prompt, tool definitions per source,
-memory files, conversation messages, largest tool results and attachments),
-labelled as estimates; the cache lifetime, expiry and cost if cold; and the
-session's compactions with occupancy before and after. The Agent Activity
-view's `F2` context sidebar shows the same content.
+provides. The breakdown is **asked for, not pushed**: it is not carried on the
+event stream and the viewer never requests it per record. Two kinds of rows
+therefore appear:
+
+- **From the usage records the viewer already holds, at once:** occupancy
+  against the window (the record's `contextWindowTokens` when it has one), the
+  cached, written and uncached shares and the output, and the session's
+  compactions with occupancy before and after (the viewer derives them from
+  the records whose role is `compaction`).
+- **From the breakdown endpoint, when the operator opens the popup (a click on
+  `N% ctx`, the leader followed by its key) or the Agent Activity view's `F2`
+  sidebar:** the files still in the context with their line ranges and tokens
+  (the primary list: `src/foo.rs 1-200, 410-460  3.1K`), the parts (system
+  prompt, tool definitions per set, memory files, conversation messages), the
+  largest tool results and attachments (named by tool and turn, never by
+  content), the cache lifetime, the time left before it expires and the cost if
+  cold. The cost if cold also prices an account switch (see the account popup).
+
+The viewer asks `GET /api/v1/sessions/{id}/context-breakdown`
+([REST API § Context Breakdown](REST-Service/API.md#context-breakdown)) for the
+request whose figure it shows, naming it by `requestId`. The answer may take
+seconds (the holder counts tokens), so:
+
+- the endpoint's rows show a **loading state** (`counting…`) while the
+  usage rows are already drawn;
+- an answer is kept per `(session, requestId)`, so reopening the popup for the
+  same request asks nothing; a main request that completes while the popup is
+  open marks the endpoint's rows `stale` (one request old, two, …) and offers
+  `r` to ask again. It does not ask by itself;
+- the time left before the cache expires is a duration at the moment of the
+  answer: the viewer counts it down against its own clock, corrected by the
+  answer's age, and shows `expired` at zero;
+- a count marked `estimated` is shown with a `~` and a footnote. A Claude
+  model's per-part and per-file counts are always estimates (Anthropic
+  publishes no tokenizer for current models, so each is the share of the
+  provider's exact prompt total that an offline tokenizer gives it); the parts
+  still sum to the provider's prompt tokens;
+- an error is shown in place of the endpoint's rows, in words, and never blocks
+  the usage rows: `the session has ended, so its request is no longer held` (a
+  recording or the replay viewer shows this at once and asks nothing for a
+  recording), `the request is no longer held` (evicted), `a newer request
+finished; press r` (the `409`), `the proxy did not answer`, `too many
+requests, try again in Ns`, and for a missing session or a user who may not
+  see it, the same `not available`.
+
+A partial or estimated ledger (LLM-Request-Capture.md LRC-AREQ1) says so at the
+bottom. The Agent Activity view's `F2` context sidebar puts the same rows above
+its list of context files; the files list of the breakdown replaces the
+sidebar's guessed grouping where an answer exists and the grouping
+(`agents_md`, `referenced_guide`, `requested`) stays as the fallback while it
+loads or when it is unavailable.
 
 ### Account popup
 
@@ -475,8 +552,12 @@ sanitized as the host sanitizes all plugin text (no control sequences).
 
 ## Implementation
 
-- `crates/ah-tui/src/view/status_bar.rs`: the shared renderer, `SpinePlan`
-  (degradation), `RightDock` (docked segments).
+- `crates/ah-tui/src/view/status_bar.rs`: the shared renderer (`StatusRow`,
+  `NARROWING_STEPS`).
+- `crates/ah-tui/src/view_model/context_breakdown.rs` and
+  `view/context_breakdown.rs`: the context breakdown's rows, the popup and the
+  sidebar's copy of them; `crates/ah-llm-cost/src/occupancy.rs`: the
+  occupancy and the windows.
 - `crates/ah-tui/src/view_model/session_indicators.rs`: indicator labels.
 - `crates/ah-tui/src/view/session_viewer.rs` (`live_status_dock`) and
   `view/agent_session_view.rs`: hit-zone registration.

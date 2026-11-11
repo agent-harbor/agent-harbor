@@ -2449,6 +2449,9 @@ pub struct AppState {
     /// database's learned-lifetime samples and account plan states; the
     /// default tracker estimates only from what list and detail reads hand it.
     pub cache_warmth: crate::cache_warmth::CacheWarmthTracker,
+    /// The remote proxy's usage records, per session, for the sessions'
+    /// event streams (`crate::proxy_usage`, LRC-AREQ1).
+    pub proxy_usage: Arc<crate::proxy_usage::ProxyUsageBus>,
     /// What each session waits on, for `GET /api/v1/inbox`
     /// ([`crate::inbox::InboxTracker`]), with the selector's settings. The
     /// production dependencies wire it to the session store's events; the
@@ -2460,6 +2463,12 @@ pub struct AppState {
     /// and detail responses. The daemon's recording aggregator opens and
     /// closes it; elsewhere it stays empty.
     pub reconnect_window: crate::reconnect_window::ReconnectWindow,
+    /// The running sessions whose runner is on an older build than the one
+    /// installed, and those with an agent upgrade pending
+    /// (`specs/Live-Upgrades.md` § Display): `runner_behind` and
+    /// `agent_upgrade_pending` on session list and detail responses. The
+    /// daemon installs its source; elsewhere no session is marked.
+    pub upgrade_marks: crate::upgrade_marks::UpgradeMarks,
 
     /// Bounded store for server-side always-on voice VAD sessions.
     pub voice_always_on: Arc<VoiceAlwaysOnStore>,
@@ -3151,6 +3160,14 @@ pub struct AppState {
     /// PATCH handlers silently skip the wake-up step; the Runner will
     /// pick up the change on its next poll.
     pub scheduled_tasks_wakeup_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+
+    /// Scheduled Tasks: the clock the scheduled-task REST handlers and the
+    /// background Runner read "now" from, so `next_fire_at` written by a
+    /// `POST`, `PATCH` or `resume` and the Runner's due query agree.
+    /// [`ah_scheduled_tasks_runtime::SystemClock`] in production; a test
+    /// replaces it before [`crate::server::Server::with_state`] spawns the
+    /// Runner to drive both from an injected clock.
+    pub scheduled_tasks_clock: std::sync::Arc<dyn ah_scheduled_tasks_runtime::Clock>,
 
     /// Scheduled Tasks subsystem (Phase S.4): shutdown channel into
     /// the background [`ah_scheduled_tasks_runtime::Runner`].  When

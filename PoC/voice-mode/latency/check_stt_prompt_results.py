@@ -30,6 +30,21 @@ It fails (exit 1, one line per problem) unless:
   exact WER, and the README links it.
 It prints WER per condition and the paired comparison.
 
+With --host-mode m1-mini (the operator's decision of 2026-11-04, by Zahary
+Karadjov) the threshold must be guard.EverydayThreshold's: every round still
+records the conductor host's load and memory pressure before and after, but
+no load limit applies to it, and since Q2 (decided 2026-11-07 by Zahary
+Karadjov) none to gpu-server-002's either: its load is recorded per round
+and each round's markdown row shows it beside m1-mini's (its GPUs must still
+be idle before a round). An export taken under the superseded 2026-11-04
+rule (guard.SUPERSEDED_THRESHOLDS, gpu-server-002's limit kept) is accepted
+as recorded, with a NOTE, and its rounds are re-checked against the current
+rule. "Measured" needs at least MIN_LATENCY_ROUNDS rounds meeting that; the export
+must say it is m1-mini's, its requests must have alternated the conditions
+(stt_prompt_bench.alternation_problems, from each request's seq), and the
+markdown must carry guard.EVERYDAY_LABEL. Without the option (m4, the
+default) nothing changes, and an m1-mini export fails.
+
 Standard library only.
 """
 
@@ -48,7 +63,7 @@ import guard  # noqa: E402
 import stt_prompt_bench as bench  # noqa: E402
 
 
-def check(export: dict, md: str | None, readme: str | None, name: str) -> list[str]:
+def check(export: dict, md: str | None, readme: str | None, name: str, host_mode: str = "m4") -> list[str]:
     problems: list[str] = []
     if export.get("schema") != bench.SCHEMA:
         problems.append(f"schema {export.get('schema')!r}, expected {bench.SCHEMA!r}")
@@ -56,8 +71,14 @@ def check(export: dict, md: str | None, readme: str | None, name: str) -> list[s
         problems.append("the criterion is not stt_prompt_bench.CRITERION (the metrics were changed)")
     if export.get("conditions") != list(bench.CONDITIONS):
         problems.append(f"conditions {export.get('conditions')}, expected {list(bench.CONDITIONS)}")
-    if export.get("threshold") != guard.IdleThreshold().as_dict():
-        problems.append(f"threshold {export.get('threshold')} is not guard.IdleThreshold's")
+    threshold = guard.threshold_for(host_mode)
+    if not guard.recorded_threshold(export.get("threshold"), host_mode)[0]:
+        problems.append(f"threshold {export.get('threshold')} is not guard.{type(threshold).__name__}'s "
+                        f"(--host-mode {host_mode})")
+    if export.get("host_mode", "m4") != host_mode:
+        problems.append(f"the export is an {export.get('host_mode')} export, checked with --host-mode {host_mode}")
+    if host_mode == "m1-mini" and md is not None and guard.EVERYDAY_LABEL not in " ".join(md.split()):
+        problems.append(f"{name}.md does not say these are everyday-use figures (guard.EVERYDAY_LABEL)")
     screens = export.get("screens") or []
     expected_screens = [{"name": s["name"], "app": s["app"], "title": s["title"], "lines": s["lines"],
                          "prompt": bench.screen_prompt(s)} for s in bench.SCREENS]
@@ -122,12 +143,16 @@ def check(export: dict, md: str | None, readme: str | None, name: str) -> list[s
     if complete and not problems:
         if export.get("summary") != bench.summarize(records):
             problems.append("the summary does not match a recomputation from the records")
-        lat = bench.latency(records, rounds, guard.IdleThreshold())
+        lat = bench.latency(records, rounds, threshold)
         if export.get("latency") != lat:
             problems.append(f"the latency part does not match a recomputation (it should say {lat['status']!r}, "
                             f"accepted rounds {lat['accepted_rounds']})")
         if export.get("repeats_differ") != sum(r["repeats_differ"] for r in records):
             problems.append("repeats_differ total does not match the records")
+        if host_mode == "m1-mini":
+            if export.get("order") != "alternating":
+                problems.append(f"order {export.get('order')!r}: m1-mini rounds must alternate the conditions")
+            problems += bench.alternation_problems(records, nrounds)
     if md is None:
         problems.append(f"{name}.md is missing")
     else:
@@ -143,6 +168,15 @@ def check(export: dict, md: str | None, readme: str | None, name: str) -> list[s
         for r in rounds:
             if str(r.get("round")) not in rows:
                 problems.append(f"{name}.md has no row for round {r.get('round')}")
+            elif host_mode == "m1-mini":
+                # Q2 (decided 2026-11-07 by Zahary Karadjov): gpu-server-002's 1-minute load is
+                # recorded per round, beside m1-mini's, in the round's row.
+                cells = [c.strip() for c in rows[str(r.get("round"))][0].split("|")]
+                for when in ("before", "after"):
+                    load = (r.get(f"server_{when}") or {}).get("loadavg") or ["?"]
+                    if str(load[0]) not in cells:
+                        problems.append(f"{name}.md: round {r.get('round')}'s row does not show gpu-server-002's "
+                                        f"load {when} ({load[0]})")
         conds = (export.get("summary") or {}).get("conditions") or {}
         for c in bench.CONDITIONS:
             if c not in rows:
@@ -158,6 +192,9 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("export")
     ap.add_argument("--readme", default=str(HERE / "README.md"))
+    ap.add_argument("--host-mode", choices=guard.HOST_MODES, default="m4",
+                    help="m4 (idle host, guard.IdleThreshold; the default) or m1-mini (everyday load, "
+                         "guard.EverydayThreshold)")
     args = ap.parse_args(argv)
     path = Path(args.export)
     try:
@@ -172,7 +209,14 @@ def main(argv=None) -> int:
     if readme is None:
         print(f"FAIL: cannot read the README {args.readme}")
         return 1
-    problems = check(export, md, readme, stem.name)
+    problems = check(export, md, readme, stem.name, args.host_mode)
+    if args.host_mode == "m1-mini":
+        print(f"m1-mini mode: {guard.EVERYDAY_LABEL}")
+        ok, note = guard.recorded_threshold(export.get("threshold"), args.host_mode)
+        if ok and note:
+            print(f"NOTE {path.name}: {note}; its rounds are re-checked against the current rule. A run this "
+                  "export replaced is not in it; the operator accepted that replacement (the plan's item (f), Q6, "
+                  "decided 2026-11-08 by Zahary Karadjov)")
     s = export.get("summary") or {}
     for c, v in (s.get("conditions") or {}).items():
         print(f"{c:>6}: exact WER {v.get('wer_exact')} {v.get('wer_exact_ci95')}, word WER {v.get('wer_words')} "

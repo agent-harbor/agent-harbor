@@ -8,6 +8,7 @@
 
 pub mod account_limits;
 pub mod acp_client;
+pub(crate) mod activity_tree;
 pub mod agent_session_loop;
 pub mod click_to_open;
 pub mod clock;
@@ -15,11 +16,13 @@ pub mod compositor;
 pub mod dashboard_loop;
 pub mod error;
 pub mod event;
+pub mod follower_updates;
 pub mod golden;
 pub mod inline_prompt;
 pub mod live_keys;
 pub mod live_mouse;
 pub mod live_relay;
+pub mod live_usage_feed;
 pub mod llm_traffic;
 pub mod msg;
 pub mod native_tui_question_pipe;
@@ -30,6 +33,9 @@ pub mod passthrough_control_bridge;
 pub mod record;
 pub mod recorder_control_link;
 pub mod replay;
+pub mod runner_adopt;
+pub mod runner_handover;
+pub mod runner_upgrade;
 pub mod scheduled_tasks;
 /// The recorded session's safety machinery: its removal policy, its
 /// enforcement self-test, and the gate the question pipe asks before it
@@ -113,7 +119,7 @@ pub use view_model::{
     ViewModel,
     phase_to_status_text,
 };
-pub use viewer::{ViewerConfig, ViewerEventLoop};
+pub use viewer::{ViewerConfig, ViewerContextBreakdown, ViewerEventLoop};
 
 use ratatui::{Terminal, backend::TestBackend};
 

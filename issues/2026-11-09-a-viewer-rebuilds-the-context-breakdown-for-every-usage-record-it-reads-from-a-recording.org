@@ -1,0 +1,44 @@
+#+TITLE: A viewer rebuilds the context breakdown for every usage record it reads from a recording
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-09
+  :observed_in: agent-harbor @ 990866adb + Status-Row-And-Cost-Meter M3 (status-bar, review)
+  :area: crates/ah-tui/src/view_model/context_breakdown.rs (SessionUsage::ingest), crates/ah-tui/src/replay.rs (recording_usage), crates/ah-tui/src/record.rs (recorded_usage_event_feed), crates/ah-llm-cost/src/occupancy.rs
+  :END:
+
+* Observed
+
+  =SessionUsage::ingest= rebuilds =ContextBreakdownViewModel::from_ledger=
+  after every new record: =context_occupancy= and =compactions= each sort the
+  whole ledger by completion time, and =compactions= rescans it around each
+  compaction. A view that reads a recording's records one by one (the =.ahr=
+  replay viewer's =replay::recording_usage=, the post-record viewer's
+  =record::recorded_usage_event_feed= drained through
+  =SwitchableSession::feed_session_event=, the catch-up of =ah session view=)
+  therefore does O(n^2 log n) work in the number of records.
+
+  Measured in release with the M3 code (=context_occupancy= + =compactions=
+  + the ledger's partial/estimated flags after each ingest, one compaction
+  per 100 records): 1,000 records 5 ms, 5,000 records 77 ms, 20,000 records
+  1.3 s. A typical session opens without a visible delay; a very long one
+  (many subagent and auxiliary calls) pays seconds before its first frame.
+  The live recorder's per-record rebuild (O(n log n) per request) is fine.
+
+* Expected
+
+  specs/Session-Viewer-Status-Bar.md SVSB-AREQ3 asks the viewers to show
+  =N% ctx= from the recording's records; nothing in it asks for a per-record
+  rebuild. Reading n records should cost O(n log n): ingest them all, then
+  build the breakdown once (or build it lazily when a frame reads it, and
+  keep =N% ctx= incremental).
+
+* Evidence
+
+  - A timing probe over =ah_llm_cost::occupancy= in the M3 review
+    (numbers above).
+
+* Related
+
+  - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (M3)

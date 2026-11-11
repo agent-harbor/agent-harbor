@@ -280,6 +280,28 @@ impl vt100::Callbacks for TermCallbacks {
     }
 }
 
+/// A line of the frame scrollback as the vt100 formatter wrote it, with the
+/// column count of the screen it was formatted from. The terminal can be
+/// resized after the line was captured, and the line keeps its own width: a
+/// consumer that parses it again needs a parser at least that wide, or the
+/// line wraps there and its start is lost
+/// (`issues/2026-11-09-the-session-viewers-line-parser-panics-on-a-row-wider-than-1000-columns.org`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FormattedLine {
+    bytes: Vec<u8>,
+    cols: u16,
+}
+
+impl FormattedLine {
+    /// Row `row` (a global index: scrollback, then visible rows) of `screen`.
+    fn of_row(screen: &vt100::Screen, row: usize) -> Self {
+        Self {
+            bytes: screen.row_by_global_index_formatted(row),
+            cols: screen.size().1,
+        }
+    }
+}
+
 /// TerminalState maintains accurate terminal state by processing events chronologically
 ///
 /// This state machine processes PTY data and snapshot events in the exact order they
@@ -323,7 +345,7 @@ pub struct TerminalState {
     /// precede the parser's scrollback, in the absolute numbering as in time, and count
     /// toward the same cap ([`Self::scrollback_cap`]): the oldest frame lines are
     /// discarded first (`specs/ah-agent-record.md` section 7.7).
-    frame_scrollback_formatted: Vec<Vec<u8>>,
+    frame_scrollback_formatted: Vec<FormattedLine>,
     /// Plain-text version of frame_scrollback for text-mode callers.
     frame_scrollback_plain: Vec<String>,
     /// Last captured (trimmed) screen frame, stored for overlap detection.
@@ -334,7 +356,7 @@ pub struct TerminalState {
     /// append the non-overlapping "new" lines to avoid massive duplication.
     last_captured_frame_plain: Option<Vec<String>>,
     /// Formatted (ANSI) version of `last_captured_frame_plain`.
-    last_captured_frame_formatted: Option<Vec<Vec<u8>>>,
+    last_captured_frame_formatted: Option<Vec<FormattedLine>>,
     /// The main screen as it was when the program switched to the alternate
     /// screen, as bytes that redraw it (its visible contents, then its cursor
     /// position), or `None` while the program is on the main screen.
@@ -362,6 +384,10 @@ pub struct TerminalState {
     /// Finds each full reset (`ESC c`) in the bytes the parser is fed, so the
     /// held lines can be kept across it ([`Self::keep_held_lines_across_full_reset`]).
     full_reset_scan: FullResetScan,
+    /// The start of an alternate-screen switch at the end of the last PTY
+    /// read, held back until the next read completes it or shows it is
+    /// something else ([`Self::process_data`]).
+    alternate_screen_pending: Vec<u8>,
 }
 
 /// Finds a full reset (RIS, `ESC c`) where the parser performs one, across
@@ -408,6 +434,35 @@ impl FullResetScan {
                 false
             }
         }
+    }
+}
+
+/// The alternate-screen switches [`split_alternate_screen_sequences`] finds.
+const ALTERNATE_SCREEN_SWITCHES: [&[u8]; 6] = [
+    b"\x1b[?1049h",
+    b"\x1b[?1049l",
+    b"\x1b[?47h",
+    b"\x1b[?47l",
+    b"\x1b[?1047h",
+    b"\x1b[?1047l",
+];
+
+/// The length of the start of an alternate-screen switch that `data` ends
+/// with (`ESC`, `ESC [`, ... `ESC [ ? 1049`), or 0.
+fn incomplete_alternate_screen_switch_len(data: &[u8]) -> usize {
+    let longest = ALTERNATE_SCREEN_SWITCHES.iter().map(|s| s.len()).max().unwrap_or(0);
+    let from = data.len().saturating_sub(longest - 1);
+    let Some(esc) = data[from..].iter().rposition(|&b| b == 0x1b) else {
+        return 0;
+    };
+    let tail = &data[from + esc..];
+    if ALTERNATE_SCREEN_SWITCHES
+        .iter()
+        .any(|switch| switch.len() > tail.len() && switch.starts_with(tail))
+    {
+        tail.len()
+    } else {
+        0
     }
 }
 
@@ -553,6 +608,7 @@ impl TerminalState {
             scrollback_cap: scrollback,
             frame_lines_dropped: 0,
             full_reset_scan: FullResetScan::default(),
+            alternate_screen_pending: Vec::new(),
         }
     }
 
@@ -577,8 +633,24 @@ impl TerminalState {
     /// through past frames of TUI output.
     ///
     /// Reference: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Functions-using-CSI-_-ordered-by-the-character_s_
+    ///
+    /// A switch is recognised wherever the PTY reads cut it: the start of one
+    /// at the end of `data` is held back until the next call completes it or
+    /// shows it is something else.
     pub fn process_data(&mut self, data: &[u8]) {
         self.mouse_encodings.scan(data);
+        let joined;
+        let data = if self.alternate_screen_pending.is_empty() {
+            data
+        } else {
+            let mut pending = std::mem::take(&mut self.alternate_screen_pending);
+            pending.extend_from_slice(data);
+            joined = pending;
+            &joined[..]
+        };
+        let held = incomplete_alternate_screen_switch_len(data);
+        let (data, tail) = data.split_at(data.len() - held);
+        self.alternate_screen_pending.extend_from_slice(tail);
         for segment in split_alternate_screen_sequences(data) {
             match segment {
                 AlternateScreenSegment::Data(bytes) => self.process_program_data(bytes),
@@ -656,11 +728,20 @@ impl TerminalState {
     /// frame captured is compared with nothing before it: it must not be
     /// compacted into the lines kept here.
     fn keep_held_lines_across_full_reset(&mut self) {
+        // A model nothing was drawn on has no lines to keep: its rows are the
+        // blank grid it was made with, and no moment stands on them. A
+        // terminal follower (`ah session view`) starts every attach this way:
+        // the screen snapshot it is painted from begins with a full reset, and
+        // keeping its blank grid put a screenful of empty "history" above the
+        // agent's screen, where the view then opened (2026-11-05).
+        if self.is_pristine() {
+            return;
+        }
         let screen = self.parser.screen();
         let parser_lines = screen.used_scrollback_lines() + screen.size().0 as usize;
         for row in 0..parser_lines {
             self.frame_scrollback_plain.push(screen.row_by_global_index(row));
-            self.frame_scrollback_formatted.push(screen.row_by_global_index_formatted(row));
+            self.frame_scrollback_formatted.push(FormattedLine::of_row(screen, row));
         }
         self.frame_lines_dropped += screen.dropped_off_scrollback_lines();
         self.last_captured_frame_plain = None;
@@ -874,6 +955,17 @@ impl TerminalState {
 
     /// Check if the current screen is blank (all rows empty or whitespace-only).
     /// Used to avoid capturing empty frames before the TUI app has written any content.
+    /// Whether nothing has been drawn on this model or recorded against it:
+    /// a blank screen, no scrollback (the parser's or the frame
+    /// scrollback), no line dropped and no snapshot.
+    fn is_pristine(&self) -> bool {
+        self.snapshots.is_empty()
+            && self.frame_scrollback_plain.is_empty()
+            && self.parser.screen().used_scrollback_lines() == 0
+            && self.lines_dropped() == 0
+            && self.is_screen_blank()
+    }
+
     fn is_screen_blank(&self) -> bool {
         let screen = self.parser.screen();
         let rows = screen.size().0 as usize;
@@ -908,10 +1000,10 @@ impl TerminalState {
         // This is reasonably small (<= terminal rows), so O(n^2) overlap checks
         // are fine and keep the logic simple and robust.
         let mut new_plain: Vec<String> = Vec::with_capacity(rows);
-        let mut new_formatted: Vec<Vec<u8>> = Vec::with_capacity(rows);
+        let mut new_formatted: Vec<FormattedLine> = Vec::with_capacity(rows);
         for r in 0..rows {
             new_plain.push(screen.row_by_global_index(r));
-            new_formatted.push(screen.row_by_global_index_formatted(r));
+            new_formatted.push(FormattedLine::of_row(screen, r));
         }
 
         // Trim trailing blank rows — cursor-addressed TUI apps often leave the
@@ -1044,9 +1136,8 @@ impl TerminalState {
                                     for (idx, line) in new_plain.iter().enumerate() {
                                         self.frame_scrollback_plain[start + idx] = line.clone();
                                     }
-                                    for (idx, bytes) in new_formatted.iter().enumerate() {
-                                        self.frame_scrollback_formatted[start + idx] =
-                                            bytes.clone();
+                                    for (idx, line) in new_formatted.iter().enumerate() {
+                                        self.frame_scrollback_formatted[start + idx] = line.clone();
                                     }
                                 } else {
                                     // Defensive fallback: if the doc is shorter than the frame,
@@ -1151,9 +1242,75 @@ impl TerminalState {
         let idx = line_idx.as_usize();
         let fs_len = self.frame_scrollback_formatted.len();
         if idx < fs_len {
-            return self.frame_scrollback_formatted[idx].clone();
+            return self.frame_scrollback_formatted[idx].bytes.clone();
         }
         self.parser.screen().row_by_global_index_formatted(idx - fs_len)
+    }
+
+    /// The column count [`Self::line_content_formatted`] wrote the line at.
+    ///
+    /// A line of the frame scrollback keeps the width the terminal had when
+    /// it was captured, which can differ from the width now; every other
+    /// line has the terminal's current width (the parser cuts its own
+    /// scrollback to it on a resize).
+    pub fn line_formatted_cols(&self, line_idx: InMemoryLineIndex) -> u16 {
+        self.frame_scrollback_formatted
+            .get(line_idx.as_usize())
+            .map_or_else(|| self.parser.screen().size().1, |line| line.cols)
+    }
+
+    /// Every line held in memory (the frame scrollback, the parser's
+    /// scrollback and the screen), formatted and joined with `CR LF`.
+    /// Replayed into a fresh parser as wide as the terminal is now, it
+    /// rebuilds one row per held line, each as the session viewer draws it.
+    ///
+    /// A line of the frame scrollback keeps the width the terminal had when
+    /// it was captured ([`Self::line_formatted_cols`]), which can be wider
+    /// than now. Printed whole, such a line would wrap into an extra row and
+    /// move every row after it down one. Instead it is parsed again in a
+    /// parser one row high at its own width, and only its first columns, as
+    /// many as the terminal has now, are formatted. The viewer draws it cut
+    /// there too. A wide character whose second column falls past the cut is
+    /// left out: printed in the last column it would not fit, and the parser
+    /// would move it to the next row
+    /// (`issues/2026-11-09-the-terminal-snapshot-replays-wrap-a-frame-scrollback-line-wider-than-the-terminal-now.org`).
+    ///
+    /// The formatter writes a line's attributes as changes from the defaults
+    /// and leaves its last ones set, so each line is followed by an SGR reset:
+    /// otherwise the next line's cells with the default attributes, and the
+    /// blank cells it erases, would take the colours a line ended in (a line
+    /// cut inside coloured text, or as wide as the terminal with coloured
+    /// last cells).
+    pub fn snapshot_formatted(&self) -> Vec<u8> {
+        // SGR 0: every attribute back to its default (ECMA-48 8.3.117).
+        const SGR_RESET: &[u8] = b"\x1b[m";
+        let cols = self.parser.screen().size().1;
+        let mut out = Vec::new();
+        for i in 0..self.total_output_lines_in_memory() {
+            if i > 0 {
+                out.extend_from_slice(b"\r\n");
+            }
+            let idx = InMemoryLineIndex(i);
+            let formatted = self.line_content_formatted(idx);
+            let line_cols = self.line_formatted_cols(idx);
+            if line_cols <= cols {
+                out.extend_from_slice(&formatted);
+                out.extend_from_slice(SGR_RESET);
+                continue;
+            }
+            let mut line = vt100::Parser::new(1, line_cols, 0);
+            line.process(&formatted);
+            let screen = line.screen();
+            // A wide cell starting in the last column kept has its second
+            // column past the cut.
+            let last = cols.saturating_sub(1);
+            let straddles = screen.cell(0, last).is_some_and(vt100::Cell::is_wide);
+            let width = if straddles { last } else { cols };
+            let row = screen.rows_formatted(0, width).next().unwrap_or_default();
+            out.extend_from_slice(&row);
+            out.extend_from_slice(SGR_RESET);
+        }
+        out
     }
 
     /// Convert an absolute LineIndex to an InMemoryLineIndex if the line is still in memory
@@ -1193,6 +1350,13 @@ impl TerminalState {
     pub fn line_content_by_line_index_formatted(&self, line_idx: LineIndex) -> Option<Vec<u8>> {
         self.line_index_to_in_memory(line_idx)
             .map(|in_memory_idx| self.line_content_formatted(in_memory_idx))
+    }
+
+    /// [`Self::line_formatted_cols`] by absolute LineIndex. Returns None if
+    /// the line is no longer in memory.
+    pub fn line_formatted_cols_by_line_index(&self, line_idx: LineIndex) -> Option<u16> {
+        self.line_index_to_in_memory(line_idx)
+            .map(|in_memory_idx| self.line_formatted_cols(in_memory_idx))
     }
 
     /// Add a snapshot associated with a specific position (for live recording)
@@ -2671,6 +2835,13 @@ impl TerminalState {
     pub fn dimensions(&self) -> (u16, u16) {
         let size = self.parser.screen().size();
         (size.0, size.1) // Return (rows, cols) standard order
+    }
+
+    /// The text the terminal shows now, one line per row, without formatting or
+    /// scrollback. The activity record reads the idle prompt from it
+    /// (Live-Upgrades.md § Generic signals).
+    pub fn visible_text(&self) -> String {
+        self.parser.screen().contents()
     }
 
     /// Get the underlying vt100 parser (for advanced operations)
@@ -7760,6 +7931,37 @@ mod tests {
         }
     }
 
+    /// A full reset as the first thing a model is fed keeps nothing: there is
+    /// nothing drawn to keep. A terminal follower is painted from a screen
+    /// snapshot that begins with one; keeping the blank grid it started with
+    /// put a screenful of empty lines above the agent's screen
+    /// (2026-11-05, `ah session view`).
+    #[test]
+    fn a_full_reset_of_a_model_nothing_was_drawn_on_keeps_no_lines() {
+        let mut state = TerminalState::new_with_scrollback(40, 120, 1000);
+        state.resize(100, 29);
+        state.process_data(b"\x1bc\x1b[HFIRST-ROW\x1b[3;10HTHIRD-ROW");
+        assert_eq!(
+            state.frame_scrollback_line_count(),
+            0,
+            "no blank history kept"
+        );
+        assert_eq!(state.total_output_lines_in_memory(), 29, "just the screen");
+        assert_eq!(
+            state.line_content(InMemoryLineIndex(0)).trim_end(),
+            "FIRST-ROW",
+            "the first line held is the screen's first row"
+        );
+
+        // Once something was drawn, a reset keeps it as before (section 7.7).
+        state.process_data(b"\x1bcafter");
+        assert_eq!(
+            state.frame_scrollback_line_count(),
+            29,
+            "the drawn screen is kept"
+        );
+    }
+
     /// A full reset (`ESC c`) clears the screen the agent sees but keeps the
     /// lines recorded before it, at their absolute indices, and numbers the
     /// lines after it past them (§7.7). Fails if the reset empties the held
@@ -8066,6 +8268,581 @@ mod tests {
             together.iter().filter(|(_, content)| content == "frame 2 line A").count(),
             1,
             "the frame on the screen at the reset is held once"
+        );
+    }
+
+    /// The row `row` of the screen, one string per cell (a wide character's
+    /// second cell is `"<wide>"`), the first `cols` cells.
+    fn cells(state: &TerminalState, row: u16, cols: u16) -> Vec<String> {
+        let screen = state.parser().screen();
+        (0..cols)
+            .map(|col| {
+                let cell = screen.cell(row, col).expect("cell on screen");
+                if cell.is_wide_continuation() {
+                    "<wide>".to_string()
+                } else {
+                    cell.contents().to_string()
+                }
+            })
+            .collect()
+    }
+
+    /// `specs/ah-agent-record.md` § 7.2, "Where the parser follows xterm":
+    /// after a character in the last column (a pending wrap), `CSI A` and
+    /// `CSI B` leave the cursor in the last column of the row they move to,
+    /// as tmux 3.6 does with these bytes, so the next character is printed
+    /// there. The fork kept the cursor past the last column, and the next
+    /// character wrapped onto column 1 of the row below the target row.
+    #[test]
+    fn a_vertical_move_ends_the_pending_wrap_in_the_last_column() {
+        let mut log = TestLog::new("a_vertical_move_ends_the_pending_wrap_in_the_last_column");
+        let full = "abcdefghijklmnopqrst";
+        for (name, reads, row) in [
+            ("down", vec![format!("\x1b[3;1H{full}\x1b[1BY")], 3u16),
+            ("up", vec![format!("\x1b[3;1H{full}\x1b[1AY")], 1),
+            ("down by two", vec![format!("\x1b[3;1H{full}\x1b[2BY")], 4),
+            ("default count", vec![format!("\x1b[3;1H{full}\x1b[BY")], 3),
+            // The move cut between two reads.
+            (
+                "down, cut",
+                vec![format!("\x1b[3;1H{full}\x1b["), "1BY".to_string()],
+                3,
+            ),
+        ] {
+            let mut state = TerminalState::new_with_scrollback(8, 20, 100);
+            for read in &reads {
+                state.process_data(read.as_bytes());
+            }
+            let rows = visible_rows(&state);
+            log.record(&format!("{name}: {rows:?}"));
+            let mut expected = vec![String::new(); 8];
+            expected[2] = full.to_string();
+            expected[usize::from(row)] = format!("{}Y", " ".repeat(19));
+            assert_eq!(
+                rows, expected,
+                "{name}: Y is in the last column of the row moved to"
+            );
+            assert_eq!(
+                state.parser().screen().cursor_position(),
+                (row, 20),
+                "{name}: the cursor waits after Y in the last column"
+            );
+        }
+        // A move that does not follow a last-column character changes nothing.
+        let mut state = TerminalState::new_with_scrollback(8, 20, 100);
+        state.process_data(b"\x1b[3;1Habc\x1b[1BY");
+        assert_eq!(visible_rows(&state)[3], "   Y");
+    }
+
+    /// `specs/ah-agent-record.md` § 7.2, "Where the parser follows xterm":
+    /// IND (`ESC D`) moves the cursor down one row and keeps its column, and
+    /// NEL (`ESC E`) also returns it to column 1, as tmux 3.6a does with
+    /// these bytes on an 8x20 screen. After a character in the last column
+    /// IND, like LF, keeps the cursor waiting to wrap, so the next character
+    /// wraps one row further; NEL's carriage return ends the wait. The fork
+    /// ignored both, so the next character was printed on the same row, or
+    /// wrapped onto the row right below a last-column character.
+    #[test]
+    fn ind_and_nel_move_down_as_in_tmux() {
+        let mut log = TestLog::new("ind_and_nel_move_down_as_in_tmux");
+        let full = "abcdefghijklmnopqrst";
+        for (name, bytes, expected_rows, cursor) in [
+            (
+                "IND, middle",
+                "\x1b[3;5Hab\x1bDX".to_string(),
+                vec![(2, "    ab".to_string()), (3, "      X".to_string())],
+                (3u16, 7u16),
+            ),
+            (
+                "IND, after a last-column character",
+                format!("\x1b[3;1H{full}\x1bDX"),
+                vec![(2, full.to_string()), (4, "X".to_string())],
+                (4, 1),
+            ),
+            (
+                "NEL, middle",
+                "\x1b[3;5Hab\x1bEX".to_string(),
+                vec![(2, "    ab".to_string()), (3, "X".to_string())],
+                (3, 1),
+            ),
+            (
+                "NEL, after a last-column character",
+                format!("\x1b[3;1H{full}\x1bEX"),
+                vec![(2, full.to_string()), (3, "X".to_string())],
+                (3, 1),
+            ),
+        ] {
+            let mut state = TerminalState::new_with_scrollback(8, 20, 100);
+            state.process_data(bytes.as_bytes());
+            let rows = visible_rows(&state);
+            let position = state.parser().screen().cursor_position();
+            log.record(&format!("{name}: {rows:?}, cursor {position:?}"));
+            let mut expected = vec![String::new(); 8];
+            for (row, text) in expected_rows {
+                expected[row] = text;
+            }
+            assert_eq!(rows, expected, "{name}: the screen tmux shows");
+            assert_eq!(position, cursor, "{name}: the cursor where tmux has it");
+        }
+    }
+
+    /// `specs/ah-agent-record.md` § 7.2, "Where the parser follows xterm":
+    /// an emoji base with VARIATION SELECTOR-16 is two columns wide, as in
+    /// tmux 3.6, Claude Code and `unicode-width`: the text after it starts
+    /// two columns on. The parser makes it a wide cell, so text taken from
+    /// the screen has it once, with no blank after it. A character that is
+    /// already wide, or one that with the selector is not an emoji
+    /// presentation sequence (`a` U+FE0F), keeps its width, and so does a
+    /// character in the last column.
+    #[test]
+    fn a_character_with_vs16_takes_two_columns() {
+        let mut log = TestLog::new("a_character_with_vs16_takes_two_columns");
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        // Stale text under the second column must not survive.
+        state.process_data(b"\x1b[1;1HZZZZZZ\x1b[1;1H");
+        state.process_data("\u{26a0}\u{fe0f}X".as_bytes());
+        let row = cells(&state, 0, 4);
+        log.record(&format!("warning sign: {row:?}"));
+        assert_eq!(row, ["\u{26a0}\u{fe0f}", "<wide>", "X", "Z"]);
+        assert!(state.parser().screen().cell(0, 0).expect("cell").is_wide());
+        assert_eq!(state.parser().screen().cursor_position(), (0, 3));
+        assert_eq!(visible_rows(&state)[0], "\u{26a0}\u{fe0f}XZZZ");
+
+        // The selector cut from its base between two reads, and cut inside
+        // its own UTF-8 bytes.
+        let bytes = "\u{2714}\u{fe0f}X".as_bytes();
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data(&bytes[..3]);
+        state.process_data(&bytes[3..5]);
+        state.process_data(&bytes[5..]);
+        let row = cells(&state, 0, 3);
+        log.record(&format!("check mark, cut: {row:?}"));
+        assert_eq!(row, ["\u{2714}\u{fe0f}", "<wide>", "X"]);
+
+        // Already wide: no extra column.
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data("\u{1f600}\u{fe0f}X".as_bytes());
+        assert_eq!(cells(&state, 0, 3), ["\u{1f600}\u{fe0f}", "<wide>", "X"]);
+
+        // Not an emoji presentation sequence: one column, as unicode-width
+        // counts it. tmux 3.6 makes it two columns; the recorder keeps one
+        // on purpose, so the viewer's line is not shifted
+        // (`specs/ah-agent-record.md` § 7.2).
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data("a\u{fe0f}X".as_bytes());
+        assert_eq!(cells(&state, 0, 2), ["a\u{fe0f}", "X"]);
+
+        // Second-to-last column: the cursor waits after the second column.
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data("\x1b[1;19H\u{26a0}\u{fe0f}X".as_bytes());
+        let rows = visible_rows(&state);
+        log.record(&format!("second-to-last column: {rows:?}"));
+        assert_eq!(rows[1], "X", "X wraps to the next row");
+
+        // Last column: no second column. tmux 3.6 keeps the character there
+        // one column wide and ends the pending wrap: the cursor stays on it,
+        // and the next character is printed over it, not on the next row.
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data("\x1b[1;20H\u{26a0}\u{fe0f}".as_bytes());
+        assert_eq!(cells(&state, 0, 20)[19], "\u{26a0}\u{fe0f}");
+        assert_eq!(state.parser().screen().cursor_position(), (0, 19));
+        state.process_data(b"X");
+        let rows = visible_rows(&state);
+        log.record(&format!("last column: {rows:?}"));
+        assert_eq!(cells(&state, 0, 20)[19], "X", "X is printed over the sign");
+        assert_eq!(rows[1], "", "nothing wraps to the next row");
+
+        // In an OSC string (a window title), the selector draws nothing.
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data("\u{26a0}\u{fe0f}\x1b]0;t\u{26a0}\u{fe0f}\x07X".as_bytes());
+        assert_eq!(cells(&state, 0, 3), ["\u{26a0}\u{fe0f}", "<wide>", "X"]);
+    }
+
+    /// `specs/ah-agent-record.md` § 7.2, "Where the parser follows xterm":
+    /// an emoji ZWJ sequence, an emoji with a skin-tone modifier and a flag
+    /// are each one extended grapheme cluster, two columns wide as a whole
+    /// in tmux 3.6a and in `unicode-width`, by which the viewer lays the
+    /// line out. The parser puts each in one wide cell, so the text after
+    /// it starts two columns on; it gave every emoji in them a cell of its
+    /// own (four or six columns). A flag in the last column stays one
+    /// column wide there, as a character with VS16 does. Characters that
+    /// UAX #29 does not join, or whose cluster `unicode-width` measures
+    /// wider than two columns, keep their cells.
+    #[test]
+    fn an_emoji_cluster_takes_two_columns() {
+        let mut log = TestLog::new("an_emoji_cluster_takes_two_columns");
+        for cluster in [
+            "\u{2764}\u{fe0f}\u{200d}\u{1f525}",
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}",
+            "\u{1f44d}\u{1f3fd}",
+            "\u{1f1e7}\u{1f1ec}",
+        ] {
+            let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+            // Stale text under the second column must not survive.
+            state.process_data(b"\x1b[1;1HZZZZZZ\x1b[1;1H");
+            // Cut between two reads, inside the cluster's UTF-8 bytes.
+            let bytes = format!("{cluster}X").into_bytes();
+            let cut = bytes.len() / 2;
+            state.process_data(&bytes[..cut]);
+            state.process_data(&bytes[cut..]);
+            let row = cells(&state, 0, 4);
+            log.record(&format!("{cluster:?}: {row:?}"));
+            assert_eq!(row, [cluster, "<wide>", "X", "Z"], "{cluster:?}");
+            assert_eq!(
+                state.parser().screen().cursor_position(),
+                (0, 3),
+                "{cluster:?}"
+            );
+            assert_eq!(visible_rows(&state)[0], format!("{cluster}XZZZ"));
+        }
+
+        // Second-to-last column: the cursor waits after the second column.
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data("\x1b[1;19H\u{2764}\u{fe0f}\u{200d}\u{1f525}X".as_bytes());
+        let rows = visible_rows(&state);
+        log.record(&format!("second-to-last column: {rows:?}"));
+        assert_eq!(rows[1], "X", "X wraps to the next row");
+
+        // A flag from the last column: one column wide, and the next
+        // character is printed over it, as tmux 3.6a does.
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data("\x1b[1;20H\u{1f1e7}\u{1f1ec}".as_bytes());
+        assert_eq!(cells(&state, 0, 20)[19], "\u{1f1e7}\u{1f1ec}");
+        assert_eq!(state.parser().screen().cursor_position(), (0, 19));
+        state.process_data(b"X");
+        let rows = visible_rows(&state);
+        log.record(&format!("flag in the last column: {rows:?}"));
+        assert_eq!(cells(&state, 0, 20)[19], "X");
+        assert_eq!(rows[1], "", "nothing wraps to the next row");
+
+        // Not joined: a ZWJ between two characters that are not emoji, and
+        // a heart without VS16 before the ZWJ (three columns in
+        // unicode-width, more than a cell holds).
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data("a\u{200d}bX".as_bytes());
+        assert_eq!(cells(&state, 0, 3), ["a\u{200d}", "b", "X"]);
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data("\u{2764}\u{200d}\u{1f525}X".as_bytes());
+        assert_eq!(
+            cells(&state, 0, 4),
+            ["\u{2764}\u{200d}", "\u{1f525}", "<wide>", "X"]
+        );
+    }
+
+    /// `specs/ah-agent-record.md` § 7.2, "Alternate screen": a switch is
+    /// recognised wherever the PTY reads cut it. Cut between two reads, the
+    /// enter used to reach the parser, which switched to its own alternate
+    /// grid: what the program drew there stopped reaching the frame
+    /// scrollback, and the leave did not redraw the saved main screen.
+    #[test]
+    fn alternate_screen_switches_cut_between_reads_are_recognised() {
+        let mut log = TestLog::new("alternate_screen_switches_cut_between_reads_are_recognised");
+        let enter = b"\x1b[?1049h\x1b[H\x1b[2Jon the alternate screen";
+        let leave = b"\x1b[?1049l";
+        for cut in 1..8 {
+            let mut state = TerminalState::new_with_scrollback(6, 40, 100);
+            state.process_data(b"main screen line\r\n");
+            state.process_data(&enter[..cut]);
+            state.process_data(&enter[cut..]);
+            assert!(
+                !state.parser().screen().alternate_screen(),
+                "enter cut after {cut} bytes: the parser stays on its one screen"
+            );
+            assert_eq!(visible_rows(&state)[0], "on the alternate screen");
+            state.process_data(&leave[..cut]);
+            state.process_data(&leave[cut..]);
+            let rows = visible_rows(&state);
+            log.record(&format!("cut after {cut}: {rows:?}"));
+            assert_eq!(
+                rows[0], "main screen line",
+                "leave cut after {cut}: main screen redrawn"
+            );
+        }
+        // A held-back start that turns out to be something else reaches the
+        // parser unchanged.
+        let mut state = TerminalState::new_with_scrollback(6, 40, 100);
+        state.process_data(b"ab\x1b[?10");
+        state.process_data(b"49x\x1b[1;5Hc");
+        assert_eq!(visible_rows(&state)[0], "ab  c");
+        let mut state = TerminalState::new_with_scrollback(6, 40, 100);
+        state.process_data(b"ab\x1b[");
+        state.process_data(b"Kc");
+        assert_eq!(visible_rows(&state)[0], "abc");
+    }
+
+    /// An agent's terminal can be one row high (a tmux pane shrunk to its
+    /// last row). A line that wraps there scrolls the row it wrapped from
+    /// into the scrollback, as tmux 3.6a does, and the next character is
+    /// printed in the first column. The vt100 fork panicked on that wrap, in
+    /// release builds too (`issues/2026-11-09-the-session-viewers-line-parser-panics-on-a-row-wider-than-1000-columns.org`).
+    #[test]
+    fn a_line_wraps_in_a_terminal_one_row_high() {
+        let mut log = TestLog::new("a_line_wraps_in_a_terminal_one_row_high");
+        let mut state = TerminalState::new_with_scrollback(1, 10, 100);
+        state.process_data(b"abcdefghijKLMNOPQRSTuv");
+        let rows = visible_rows(&state);
+        log.record(&format!("rows: {rows:?}"));
+        assert_eq!(rows, ["uv"]);
+        assert_eq!(state.parser().screen().cursor_position(), (0, 2));
+        let lines: Vec<String> = (0..3).map(|i| state.line_content(InMemoryLineIndex(i))).collect();
+        log.record(&format!("lines: {lines:?}"));
+        assert_eq!(lines, ["abcdefghij", "KLMNOPQRST", "uv"]);
+    }
+
+    /// A line of the frame scrollback keeps the width the terminal had when
+    /// it was captured: a consumer that parses it again (the session viewer)
+    /// needs a parser that wide, or the line wraps and its start is lost.
+    /// After a full reset (`ESC c`) keeps a 1400-column line formatted 1500
+    /// columns wide, and the terminal narrows to 1200, the line is still
+    /// 1500 columns wide, and the parser rebuilds it whole.
+    #[test]
+    fn a_frame_scrollback_line_keeps_the_width_it_was_formatted_at() {
+        let mut log = TestLog::new("a_frame_scrollback_line_keeps_the_width_it_was_formatted_at");
+        let mut state = TerminalState::new_with_scrollback(3, 1500, 100);
+        let line: String = (0..1400).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        state.process_data(line.as_bytes());
+        state.process_data(b"\x1bc");
+        state.resize(1200, 3);
+        let held = InMemoryLineIndex(0);
+        assert_eq!(state.line_content(held), line);
+        assert_eq!(state.line_formatted_cols(held), 1500);
+        let formatted = state.line_content_formatted(held);
+        let mut parser = vt100::Parser::new(1, state.line_formatted_cols(held), 0);
+        parser.process(&formatted);
+        let rebuilt = parser.screen().contents();
+        log.record(&format!("rebuilt {} chars", rebuilt.len()));
+        assert_eq!(rebuilt, line);
+        // A line on the screen has the terminal's width now.
+        let first_on_screen = InMemoryLineIndex(state.total_output_lines_in_memory() - 3);
+        assert_eq!(state.line_formatted_cols(first_on_screen), 1200);
+    }
+
+    /// A snapshot replayed into a parser as wide as the terminal is now has
+    /// one row per held line, although lines of the frame scrollback were
+    /// captured wider: each is cut to the width now, as the viewer draws it,
+    /// and the rows after it stay in place. A wide character whose second
+    /// column falls past the cut is left out; one that ends at the cut is
+    /// kept. Before, the snapshot printed each line whole, so a wider line
+    /// wrapped into an extra row
+    /// (`issues/2026-11-09-the-terminal-snapshot-replays-wrap-a-frame-scrollback-line-wider-than-the-terminal-now.org`).
+    #[test]
+    fn a_snapshot_cuts_a_frame_line_wider_than_the_terminal_now() {
+        let mut log = TestLog::new("a_snapshot_cuts_a_frame_line_wider_than_the_terminal_now");
+        let mut state = TerminalState::new_with_scrollback(3, 40, 100);
+        // In 40 columns: `中` in columns 19 and 20, across the cut at 20, and
+        // in columns 18 and 19, ending at it.
+        let across = format!("{}\u{4e2d}{}", "a".repeat(19), "b".repeat(19));
+        let ending = format!("{}\u{4e2d}{}", "c".repeat(18), "d".repeat(20));
+        state.process_data(format!("{across}\r\n{ending}\r\nshort").as_bytes());
+        // A full reset keeps the frame in the frame scrollback, at 40 columns.
+        state.process_data(b"\x1bc");
+        state.resize(20, 3);
+        state.process_data(b"after");
+        let total = state.total_output_lines_in_memory();
+        let held: Vec<(String, u16)> = (0..total)
+            .map(|i| {
+                let idx = InMemoryLineIndex(i);
+                (state.line_content(idx), state.line_formatted_cols(idx))
+            })
+            .collect();
+        log.record(&format!("held lines: {held:?}"));
+        assert_eq!(
+            held[..3],
+            [
+                (across.clone(), 40),
+                (ending.clone(), 40),
+                ("short".to_string(), 40)
+            ],
+            "the frame is held at the width it was captured at; log {}",
+            log.path.display()
+        );
+        let snapshot = state.snapshot_formatted();
+        log.record(&format!(
+            "snapshot: {:?}",
+            String::from_utf8_lossy(&snapshot)
+        ));
+        let mut parser = vt100::Parser::new(u16::try_from(total).unwrap(), 20, 0);
+        parser.process(&snapshot);
+        let rows: Vec<String> = parser.screen().rows(0, 20).collect();
+        log.record(&format!("replayed rows: {rows:?}"));
+        let mut expected = vec![
+            "a".repeat(19),
+            format!("{}\u{4e2d}", "c".repeat(18)),
+            "short".to_string(),
+        ];
+        // The lines after the frame are 20 columns wide already.
+        expected.extend(held[3..].iter().map(|(line, _)| line.clone()));
+        assert_eq!(
+            rows,
+            expected,
+            "one row per held line; log {}",
+            log.path.display()
+        );
+        assert_eq!(rows[3], "after", "the screen starts right after the frame");
+    }
+
+    /// The formatter writes a line's attributes as changes from the defaults
+    /// and leaves the last ones set, so a snapshot resets them after each
+    /// line: otherwise the next line's cells with the default attributes
+    /// would be replayed in the colours a line ended in. A line of the frame
+    /// scrollback cut inside coloured text ends in them, and so does a line
+    /// as wide as the terminal whose last cells are coloured.
+    #[test]
+    fn a_snapshot_resets_the_attributes_after_each_line() {
+        let mut log = TestLog::new("a_snapshot_resets_the_attributes_after_each_line");
+        let mut state = TerminalState::new_with_scrollback(3, 40, 100);
+        // A 40-column frame of three lines: red on blue, cut at 20 below,
+        // then two plain lines.
+        state.process_data(
+            format!("\x1b[31;44m{}\x1b[m\r\nplain\r\nend", "r".repeat(40)).as_bytes(),
+        );
+        state.process_data(b"\x1bc");
+        state.resize(20, 3);
+        // A line of the screen 20 columns wide ending on blue, then a plain line.
+        state.process_data(format!("\x1b[44m{}\x1b[m\r\nafter", "b".repeat(20)).as_bytes());
+        let total = state.total_output_lines_in_memory();
+        let held: Vec<String> =
+            (0..total).map(|i| state.line_content(InMemoryLineIndex(i))).collect();
+        log.record(&format!("held lines: {held:?}"));
+        assert_eq!(
+            held[..5],
+            [
+                "r".repeat(40),
+                "plain".to_string(),
+                "end".to_string(),
+                "b".repeat(20),
+                "after".to_string()
+            ]
+        );
+        let snapshot = state.snapshot_formatted();
+        log.record(&format!(
+            "snapshot: {:?}",
+            String::from_utf8_lossy(&snapshot)
+        ));
+        let mut parser = vt100::Parser::new(u16::try_from(total).unwrap(), 20, 0);
+        parser.process(&snapshot);
+        let screen = parser.screen();
+        let rows: Vec<String> = screen.rows(0, 20).collect();
+        log.record(&format!("replayed rows: {rows:?}"));
+        assert_eq!(
+            rows[..5],
+            held[..5]
+                .iter()
+                .map(|l| l.chars().take(20).collect::<String>())
+                .collect::<Vec<_>>()
+        );
+        for (row, colours) in [
+            (0, (vt100::Color::Idx(1), vt100::Color::Idx(4))),
+            (3, (vt100::Color::Default, vt100::Color::Idx(4))),
+        ] {
+            for col in [0, 19] {
+                let cell = screen.cell(row, col).unwrap();
+                assert_eq!(
+                    (cell.fgcolor(), cell.bgcolor()),
+                    colours,
+                    "row {row} col {col} keeps its colours; log {}",
+                    log.path.display()
+                );
+            }
+        }
+        // The plain lines after them: their text and the blank cells past it.
+        for row in [1, 4] {
+            for col in [0, 10, 19] {
+                let cell = screen.cell(row, col).unwrap();
+                log.record(&format!(
+                    "row {row} col {col}: fg {:?} bg {:?}",
+                    cell.fgcolor(),
+                    cell.bgcolor()
+                ));
+                assert_eq!(
+                    (cell.fgcolor(), cell.bgcolor()),
+                    (vt100::Color::Default, vt100::Color::Default),
+                    "row {row} col {col} has the default colours; log {}",
+                    log.path.display()
+                );
+            }
+        }
+    }
+
+    /// At one column the cut keeps a frame line's first character, and
+    /// leaves out a wide one, which does not fit: the snapshot still has one
+    /// row per held line.
+    #[test]
+    fn a_snapshot_cut_to_one_column_leaves_out_a_wide_character() {
+        let mut log = TestLog::new("a_snapshot_cut_to_one_column_leaves_out_a_wide_character");
+        let mut state = TerminalState::new_with_scrollback(3, 10, 100);
+        state.process_data("\u{4e2d}abc\r\nxyz".as_bytes());
+        state.process_data(b"\x1bc");
+        state.resize(1, 3);
+        let total = state.total_output_lines_in_memory();
+        let snapshot = state.snapshot_formatted();
+        log.record(&format!(
+            "snapshot: {:?}",
+            String::from_utf8_lossy(&snapshot)
+        ));
+        let mut parser = vt100::Parser::new(u16::try_from(total).unwrap(), 1, 0);
+        parser.process(&snapshot);
+        let rows: Vec<String> = parser.screen().rows(0, 1).collect();
+        log.record(&format!("replayed rows: {rows:?}"));
+        let mut expected = vec![String::new(), "x".to_string()];
+        expected.extend((2..total).map(|_| String::new()));
+        assert_eq!(
+            rows,
+            expected,
+            "one row per held line; log {}",
+            log.path.display()
+        );
+    }
+
+    /// A line holding an emoji cell the program kept apart from the cell
+    /// before it (a skin-tone modifier written before its base) is formatted
+    /// as a row on its own, and the formatter prints the base by moving back
+    /// along the row. That move named the row's own index (row 1), so in the
+    /// snapshot, replayed many rows high, the rest of the line was drawn
+    /// over the first row and its own row was left short. Each line now
+    /// stays on its row
+    /// (`issues/2026-11-10-a-terminal-snapshot-replays-an-emoji-cell-kept-apart-onto-its-first-row.org`).
+    #[test]
+    fn a_snapshot_keeps_an_emoji_cell_kept_apart_on_its_own_row() {
+        let mut log = TestLog::new("a_snapshot_keeps_an_emoji_cell_kept_apart_on_its_own_row");
+        let mut state = TerminalState::new_with_scrollback(3, 20, 100);
+        state.process_data("first\r\nsecond\r\n\x1b[3G\u{1f3fd}\x1b[1G\u{1f44d}".as_bytes());
+        let total = state.total_output_lines_in_memory();
+        let held: Vec<String> =
+            (0..total).map(|i| state.line_content(InMemoryLineIndex(i))).collect();
+        log.record(&format!("held lines: {held:?}"));
+        assert_eq!(held, ["first", "second", "\u{1f44d}\u{1f3fd}"]);
+        let snapshot = state.snapshot_formatted();
+        log.record(&format!(
+            "snapshot: {:?}",
+            String::from_utf8_lossy(&snapshot)
+        ));
+        let mut parser = vt100::Parser::new(u16::try_from(total).unwrap(), 20, 0);
+        parser.process(&snapshot);
+        let rows: Vec<String> = parser.screen().rows(0, 20).collect();
+        log.record(&format!("replayed rows: {rows:?}"));
+        assert_eq!(
+            rows,
+            held,
+            "one row per held line; log {}",
+            log.path.display()
+        );
+        // The two cells stay apart on the replayed row, as on the screen.
+        let cells: Vec<(String, bool)> = (0..4)
+            .filter_map(|col| parser.screen().cell(2, col))
+            .map(|cell| (cell.contents().to_string(), cell.is_wide()))
+            .collect();
+        assert_eq!(
+            cells,
+            [
+                ("\u{1f44d}".to_string(), true),
+                (String::new(), false),
+                ("\u{1f3fd}".to_string(), true),
+                (String::new(), false),
+            ],
+            "the base and the modifier apart; log {}",
+            log.path.display()
         );
     }
 }

@@ -21,8 +21,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use ah_account_limits::{
     AccountHeaders, AccountLimitCollector, AccountRef, AnthropicUnifiedProbeCollector,
-    CollectContext, CollectError, CollectorRank, HttpStatusClass, LimitProvider, LimitSource,
-    WindowKind, WindowStatus, model::CredentialKindFact,
+    CollectContext, CollectError, CollectorRank, HeaderFamily, HttpStatusClass, LimitProvider,
+    LimitSource, WindowKind, WindowStatus, model::CredentialKindFact,
 };
 use ah_cred_test_server::inference::{
     InferenceReply, InferenceScript, UnifiedWindow, unified_headers,
@@ -100,8 +100,9 @@ fn ctx() -> CollectContext {
 }
 
 /// One probe is one request of one output token and one fixed message, and
-/// its answer's unified headers become `proxy_header` windows of the
-/// `anthropic-ratelimit-unified` family, the proxy capture's own reading.
+/// its answer's unified headers become `proxy_header` windows tagged
+/// `setup-token-probe`, so a query on `source_detail` counts probe calls
+/// apart from the proxy's own `anthropic-ratelimit-unified` readings.
 /// Only a setup-token Claude account is served: an OAuth login (free usage
 /// API), an API key and a setup token without a bearer are not, and no
 /// request is made for them.
@@ -139,9 +140,16 @@ async fn test_unified_probe_sends_one_minimal_request_and_records_the_unified_wi
     );
     for window in &collected.windows {
         assert_eq!(window.values.source, LimitSource::ProxyHeader);
+        // The literal is the operator's counting query
+        // (`specs/Account-Limits-Dashboard.md` § "Counting probe calls"):
+        // changing the spelling breaks every saved query.
         assert_eq!(
             window.values.source_detail.as_deref(),
-            Some("anthropic-ratelimit-unified")
+            Some("setup-token-probe")
+        );
+        assert_ne!(
+            window.values.source_detail.as_deref(),
+            Some(HeaderFamily::AnthropicUnified.as_str())
         );
         assert_eq!(window.values.account_id, "claude:work-a");
         assert_eq!(window.values.device_id, "dev-al25-probe");
@@ -220,6 +228,13 @@ async fn test_unified_probe_reads_a_429_and_maps_refusals_without_leaking() {
         .find(|window| window.values.window_kind == WindowKind::Rolling5h)
         .expect("the 5-hour window");
     assert_eq!(five.values.status, WindowStatus::Limited);
+    // A refused probe spent quota too: it is tagged and countable as well.
+    assert!(
+        collected
+            .windows
+            .iter()
+            .all(|window| window.values.source_detail.as_deref() == Some("setup-token-probe"))
+    );
     assert_eq!(
         collected.retry_after,
         Some(std::time::Duration::from_secs(120))

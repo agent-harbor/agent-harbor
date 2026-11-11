@@ -1,0 +1,36 @@
+#+TITLE: The evaluation scheduler forgets its evaluations on restart, and counts a half-done delivery as deferred
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-10
+  :observed_in: agent-harbor inbox-evaluation-scheduler @ dc066ea95 (code review)
+  :area: crates/ah-rest-server/src/evaluation_scheduler.rs (run, ItemTimer), crates/ah-rest-server/src/session_delivery.rs (deliver_manager_decision)
+  :END:
+
+* Observed
+
+  - The timers live only in the runner's memory. After a server or daemon
+    restart every waiting item gets a new =ItemTimer= with no evaluated
+    position and no evaluated deadlines, so an item that already deferred at
+    the acting bias is evaluated again at once, every such item together, and
+    a deadline already evaluated is evaluated a second time.
+  - =deliver_manager_decision= can fail after =carry_out= succeeded (the agent
+    already has the message) when =inbox.finalize()= or
+    =project_finalized_operation= fails. The scheduler sees an error, does not
+    use the point up, and retries it: a second delivery when the item still
+    reads as waiting.
+
+* Expected
+
+  [[file:../specs/Manager-Agent.md][Manager-Agent.md]] § The evaluation
+  scheduler: "A deadline the item was already evaluated at is not evaluated a
+  second time"; a delivered evaluation is the item's last. Both hold only
+  within one process lifetime today.
+
+* Direction
+
+  Persist the per-item evaluation record (evaluated position, evaluated
+  deadlines, delivered) with the wait it belongs to, and make a delivery whose
+  message reached the session count as delivered even when its bookkeeping
+  failed (the durable delivery operation already exists).

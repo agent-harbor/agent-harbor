@@ -16,7 +16,7 @@ use crate::view_model::session_viewer_model::{
     SessionViewerViewModel, TerminalOutputSpan,
 };
 use ah_mux_ah::cursor::{CursorShape, FrameCursor, OverlayCursor, PaneCursor, PaneViewport};
-use ah_plugin_protocol::compositor::cell_modifiers;
+use ah_plugin_protocol::compositor::{cell_modifiers, cell_symbol};
 use ah_recorder::{LineIndex, ScreenLineIndex, TerminalState};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -32,7 +32,9 @@ use vt100;
 /// `default_bg` is the theme background color used when a cell has `vt100::Color::Default`
 /// as its background. This prevents cells from falling back to `Color::Reset` (terminal
 /// native background, usually black) which would create dark patches in themed viewports.
-fn ansi_bytes_to_spans(bytes: &[u8], default_bg: Color) -> Vec<Span<'static>> {
+/// `row_cols` is the column count the recorder formatted the line at
+/// ([`TerminalState::line_formatted_cols`]).
+fn ansi_bytes_to_spans(bytes: &[u8], row_cols: u16, default_bg: Color) -> Vec<Span<'static>> {
     if bytes.is_empty() {
         return vec![Span::raw("")];
     }
@@ -41,20 +43,31 @@ fn ansi_bytes_to_spans(bytes: &[u8], default_bg: Color) -> Vec<Span<'static>> {
     let s = String::from_utf8_lossy(bytes).into_owned();
 
     // Use the existing manual ANSI parsing
-    ansi_content_to_spans(&s, default_bg)
+    ansi_content_to_spans(&s, row_cols, default_bg)
 }
+
+/// The fewest columns [`ansi_content_to_spans`] parses a line in.
+const LINE_PARSER_MIN_COLS: u16 = 1000;
 
 /// Convert VT100 ANSI content to Ratatui spans with proper styling.
 ///
 /// `default_bg` is substituted for `vt100::Color::Default` on background colors so that
 /// cells without an explicit background inherit the TUI theme rather than `Color::Reset`.
-fn ansi_content_to_spans(content: &str, default_bg: Color) -> Vec<Span<'static>> {
+/// `row_cols` is the column count the recorder formatted the line at: the line is
+/// parsed at least that wide, and below [`LINE_PARSER_MIN_COLS`] wider, so its last
+/// column need not be the last one here.
+fn ansi_content_to_spans(content: &str, row_cols: u16, default_bg: Color) -> Vec<Span<'static>> {
     if content.is_empty() {
         return vec![Span::raw(String::new())];
     }
 
-    // Parse the ANSI content to recreate VT100 styling
-    let mut parser = vt100::Parser::new(1, 1000, 0); // 1 row, wide enough for content
+    // Parse the ANSI content to recreate VT100 styling, in one row at least
+    // as wide as the line was formatted at, so the line does not wrap in it:
+    // a wrap would scroll the line's start out of the row
+    // (`issues/2026-11-09-the-session-viewers-line-parser-panics-on-a-row-wider-than-1000-columns.org`).
+    // A line of the frame scrollback keeps the width the agent's terminal
+    // had when it was captured, which can be wider than now.
+    let mut parser = vt100::Parser::new(1, row_cols.max(LINE_PARSER_MIN_COLS), 0);
     parser.process(content.as_bytes());
 
     let screen = parser.screen();
@@ -74,10 +87,22 @@ fn ansi_content_to_spans(content: &str, default_bg: Color) -> Vec<Span<'static>>
             if cell.is_wide_continuation() {
                 continue;
             }
-            let ch = match cell.contents().chars().next() {
-                Some(c) if !c.is_control() => c,
-                _ => ' ',
-            };
+            // A wide cell holding more than one character (a character the
+            // parser made wide with VARIATION SELECTOR-16, or an emoji
+            // cluster it put in one cell, `specs/ah-agent-record.md` § 7.2,
+            // "Where the parser follows xterm") is drawn whole, over the
+            // cell and its continuation (cell_symbol). When the program
+            // writes over the continuation, the parser clears the cell, and
+            // it is drawn as a blank. In the last column of the agent's row
+            // the recorder's parser kept the cell one column wide; this
+            // wider parser widened it again from the formatted line, so its
+            // first character is drawn there, one column wide, as it is
+            // there. A narrow cell can still hold a character with VS16 that
+            // `unicode-width` measures two columns wide only in this
+            // parser's last column, where it is drawn one column wide too:
+            // every other one this parser reads, the recorder's last-column
+            // one included, it has made a wide cell.
+            let symbol = cell_symbol(cell, col + 1 >= row_cols);
 
             // Build the style for this cell
             let mut cell_style = Style::default();
@@ -104,7 +129,7 @@ fn ansi_content_to_spans(content: &str, default_bg: Color) -> Vec<Span<'static>>
             }
 
             current_style = cell_style;
-            current_text.push(ch);
+            current_text.push_str(symbol);
         }
     }
 
@@ -191,80 +216,65 @@ pub fn render_session_viewer_frame(
 
     let status_height = 1u16;
 
-    // Check if task entry should be positioned inline (at a specific line)
-    let inline_task_entry =
-        view_model.task_entry_visible && view_model.current_snapshot_index.is_some();
+    // The task entry is drawn at the bottom, between the terminal lines and
+    // the status row, with or without a selected moment
+    // (`specs/ah-agent-record.md` §6.0.1). A pane too short for it gives it
+    // every row above the status row, as `display_rows` leaves none for
+    // terminal lines.
+    let overlay_height = if view_model.task_entry_visible {
+        Some(
+            view_model
+                .task_entry
+                .full_height()
+                .min(area.height.saturating_sub(status_height)),
+        )
+    } else {
+        None
+    };
+    let has_overlay = overlay_height.is_some();
 
-    let pane_cursor = if inline_task_entry {
-        // Inline positioning: task entry is inserted between terminal lines
-        let chunks = Layout::default()
+    let chunks = if let Some(overlay) = overlay_height {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(0),
+                Constraint::Length(overlay),
+                Constraint::Length(status_height),
+            ])
+            .split(area)
+    } else {
+        Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(1), Constraint::Length(status_height)])
-            .split(area);
+            .split(area)
+    };
 
-        let (terminal_area, status_area) = (chunks[0], chunks[1]);
-
-        let content =
-            render_terminal_content(frame, terminal_area, view_model, hit_registry, theme);
-        if task_entry_focused {
-            overlay_cursor = content.task_entry_cursor.map(OverlayCursor::at);
-        }
-
-        render_status_bar(frame, status_area, view_model, hit_registry, theme);
-        content.pane_cursor
+    let (terminal_area, draft_card_area, status_area) = if has_overlay {
+        (chunks[0], Some(chunks[1]), chunks[2])
     } else {
-        // Bottom positioning: task entry at bottom (legacy behavior or replay mode)
-        let overlay_height = if view_model.task_entry_visible {
-            Some(view_model.task_entry.full_height())
-        } else {
-            None
-        };
-        let has_overlay = overlay_height.is_some();
+        (chunks[0], None, chunks[1])
+    };
 
-        let chunks = if let Some(overlay) = overlay_height {
-            Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Min(1),
-                    Constraint::Length(overlay),
-                    Constraint::Length(status_height),
-                ])
-                .split(area)
-        } else {
-            Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Min(1), Constraint::Length(status_height)])
-                .split(area)
-        };
+    let content = render_terminal_content(frame, terminal_area, view_model, hit_registry, theme);
 
-        let (terminal_area, draft_card_area, status_area) = if has_overlay {
-            (chunks[0], Some(chunks[1]), chunks[2])
-        } else {
-            (chunks[0], None, chunks[1])
-        };
-
-        let content =
-            render_terminal_content(frame, terminal_area, view_model, hit_registry, theme);
-
-        if let Some(task_entry_area) = draft_card_area {
-            if view_model.task_entry_visible {
-                frame.render_widget(Clear, task_entry_area);
-                let entry_cursor = render_clipped_instruction_entry(
-                    frame,
-                    task_entry_area,
-                    &view_model.task_entry,
-                    theme,
-                );
-                if task_entry_focused {
-                    overlay_cursor =
-                        Some(entry_cursor.map_or_else(OverlayCursor::hidden, OverlayCursor::at));
-                }
+    if let Some(task_entry_area) = draft_card_area {
+        if view_model.task_entry_visible {
+            frame.render_widget(Clear, task_entry_area);
+            let entry_cursor = render_clipped_instruction_entry(
+                frame,
+                task_entry_area,
+                &view_model.task_entry,
+                theme,
+            );
+            if task_entry_focused {
+                overlay_cursor =
+                    Some(entry_cursor.map_or_else(OverlayCursor::hidden, OverlayCursor::at));
             }
         }
+    }
 
-        render_status_bar(frame, status_area, view_model, hit_registry, theme);
-        content.pane_cursor
-    };
+    render_status_bar(frame, status_area, view_model, hit_registry, theme);
+    let pane_cursor = content.pane_cursor;
 
     // The incremental search field is drawn over the status row, so it is
     // drawn after it (drawn before it, the status bar hid it).
@@ -496,9 +506,13 @@ fn render_terminal_lines_span(
                 .line_content_by_line_index_formatted(LineIndex(current_line_idx))
                 .unwrap_or_default();
 
-            // Convert ANSI bytes to spans using manual ANSI parsing.
+            // Convert ANSI bytes to spans using manual ANSI parsing, at the
+            // width the line was formatted at.
             // Pass theme.bg so cells with default background use the TUI theme color.
-            let spans = ansi_bytes_to_spans(&line_content_formatted, theme.bg);
+            let row_cols = recording_state
+                .line_formatted_cols_by_line_index(LineIndex(current_line_idx))
+                .unwrap_or_else(|| recording_state.parser().screen().size().1);
+            let spans = ansi_bytes_to_spans(&line_content_formatted, row_cols, theme.bg);
             let mut line = Line::from(spans);
 
             // Dim lines after the branch point
@@ -523,8 +537,6 @@ struct TerminalContentCursors {
     /// (`specs/ah-agent-record.md` §6.0.6 CUR-AREQ2, CUR-AREQ4), when the
     /// agent's terminal has the focus; hidden otherwise.
     pane_cursor: FrameCursor,
-    /// The text cursor of the inline instruction entry, when it is drawn.
-    task_entry_cursor: Option<Position>,
 }
 
 /// The agent's cursor, as its program last set it.
@@ -668,26 +680,6 @@ fn render_terminal_content(
         theme,
     );
 
-    // Render task entry if visible
-    if display_structure.task_entry_height > 0 {
-        let task_entry_height = display_structure.task_entry_height as u16;
-
-        // Calculate terminal chunk for task entry
-        let terminal_chunk = Rect {
-            x: terminal_area.x,
-            y: terminal_area.y + current_row,
-            width: terminal_area.width,
-            height: task_entry_height,
-        };
-
-        // Render task entry
-        frame.render_widget(Clear, terminal_chunk);
-        cursors.task_entry_cursor =
-            render_clipped_instruction_entry(frame, terminal_chunk, &view_model.task_entry, theme);
-
-        current_row += task_entry_height;
-    }
-
     // Render after_task_entry lines
     let after_start_row = current_row;
     let _ = render_terminal_lines_span(
@@ -702,8 +694,8 @@ fn render_terminal_content(
 
     // The agent's cursor is the frame's while its terminal has the focus,
     // on the row that shows its grid row (§6.0.6 CUR-AREQ2): the spans are
-    // the viewports, so the scroll position and the inline instruction entry
-    // between them are accounted for, and a cursor scrolled off is hidden.
+    // the viewports, so the scroll position is accounted for, and a cursor
+    // scrolled off is hidden.
     if view_model.focus_element == SessionViewerFocusState::Terminal {
         let state = view_model.recording_terminal_state.borrow();
         cursors.pane_cursor = place_agent_cursor(
@@ -858,23 +850,24 @@ fn render_status_bar(
     theme: &Theme,
 ) {
     let indicators = view_model.status_bar_indicators();
+    let inset = view_model.status_row_inset();
 
-    // Special state: the exit-confirmation prompt replaces the Context%/affordance
-    // spine with the health metrics + the "ESC again" message (in error color),
-    // preserving today's behavior. The unified bar is the default/base state.
+    // Special state: the exit-confirmation prompt replaces the row with its
+    // left group and the "ESC again" message (in error color)
+    // (`specs/Session-Viewer-Status-Bar.md` § Overlays that replace the row).
     if view_model.exit_confirmation_armed {
         render_exit_confirmation_footer(frame, area, &indicators, view_model, theme);
         return;
     }
 
     // The live recorder's leader-mode row replaces the whole status row with
-    // the followers (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ5).
+    // the followers (`specs/Session-Viewer-Status-Bar.md` § Leader mode).
     if let Some(followers) = view_model
         .live_status
         .as_ref()
         .and_then(|live| live.leader_followers.as_deref())
     {
-        render_leader_followers(frame, area, followers, theme);
+        render_leader_followers(frame, area, followers, theme, inset);
         return;
     }
 
@@ -893,143 +886,101 @@ fn render_status_bar(
     let mut area = area;
     if !notices.is_empty() {
         let notice = notices.join(" \u{b7} ");
-        area = crate::view::status_bar::render_relay_notice(frame, area, &notice, theme);
+        area = crate::view::status_bar::render_relay_notice(frame, area, &notice, theme, inset);
     }
 
-    // Runtime UI-switch affordance (Session-Viewer-UI-Extensions M2): a clickable
-    // switch segment docked at the right of the status bar (left of the live
-    // recorder's segments). Native sessions never carry a passive ACP label, so
-    // the slot is only ever the interactive switch affordance.
-    let slot_label = if view_model.show_switch_affordance {
-        view_model.switch_affordance_label.as_str()
-    } else {
-        ""
-    };
-    let slot_hit = view_model.show_switch_affordance.then_some(SessionViewerMouseAction::SwitchUi);
-
-    // The inbox segment's count, ` N ` (LRK-AREQ7).
-    let inbox_label = view_model
-        .live_status
-        .as_ref()
-        .and_then(|live| live.inbox_count)
-        .map(|count| format!(" {count} "));
-    let dock = match &view_model.live_status {
-        Some(live) => live_status_dock(live, slot_label, slot_hit, inbox_label.as_deref(), theme),
-        None => crate::view::status_bar::RightDock {
-            forms: vec![
-                crate::view::status_bar::DockedSegment::affordance_slot(
-                    slot_label, theme, slot_hit,
-                )
-                .into_iter()
-                .collect(),
-            ],
-            fallbacks: Vec::new(),
-        },
-    };
-    let hits = crate::view::status_bar::render_docked_status_bar(
-        frame,
-        area,
-        theme,
-        &indicators,
-        view_model.footer_context_percent(),
-        &dock,
-    );
+    let row = native_status_row(view_model, &indicators, theme);
+    let hits = crate::view::status_bar::render_status_row(frame, area, theme, &row);
     for (action, rect) in hits {
         hit_registry.register(rect, action);
     }
 }
 
-/// The live recorder's right dock (`specs/ah-agent-record.md` §6.0.5): the
-/// switch affordance `slot_label`, the inbox segment `‹ N ›` (`inbox_label`
-/// is its ` N `) while an inbox source is attached (LRK-AREQ7) and, at the
-/// right edge, the leader caption (LRK-AREQ5), whose click enters leader mode.
+/// The native views' status row in its default template
+/// (`specs/Session-Viewer-Status-Bar.md` § Layout):
 ///
-/// When the row is too narrow for them beside every indicator, the caption
-/// takes its short form `<leader> AH commands`, then the affordance its short
-/// form `AH TUI`, and only then do the indicators degrade (LRK-AREQ5,
-/// `specs/Agent-Activity-TUI-PRD.md` § Footer, "When the row is too narrow").
-/// A row too narrow for the short forms with no indicator at all gives the
-/// segments up in this order: the switch affordance (the leader still reaches
-/// it), the inbox segment (its keys need no leader), then the caption.
-fn live_status_dock<'a>(
-    live: &'a crate::view_model::session_viewer_model::LiveStatusRow,
-    slot_label: &'a str,
-    slot_hit: Option<SessionViewerMouseAction>,
-    inbox_label: Option<&'a str>,
+/// - the native live recorder: `{inbox} {halts} {changes} {spacer} {context}
+///   {leader}`. It has no switch affordance (SVSB-AREQ4): the leader followed
+///   by `keys:toggle-agent-activity-ui` and the command palette reach the
+///   switch. The inbox segment `‹ N ›` is shown while an inbox source is
+///   attached (LRK-AREQ7), the leader caption names the leader and a click on
+///   it enters leader mode (LRK-AREQ5);
+/// - the native post-record viewer: `{halts} {changes} {spacer} {context}
+///   {switch}`.
+///
+/// The changes segment is shown only when the session takes snapshots
+/// (SVSB-AREQ1). The cost, spending-rate, runway and shared widgets of the
+/// templates are not built yet.
+fn native_status_row(
+    view_model: &SessionViewerViewModel,
+    indicators: &crate::view_model::session_indicators::SessionIndicatorsViewModel,
     theme: &Theme,
-) -> crate::view::status_bar::RightDock<'a, SessionViewerMouseAction> {
-    use crate::view::status_bar::{DockedSegment, FOOTER_MARGIN_X, RightDock};
+) -> crate::view::status_bar::StatusRow<SessionViewerMouseAction> {
+    use crate::view::status_bar::{StatusRow, StatusWidget};
 
-    let text = Style::default().fg(theme.text);
-    let caption_segment = |caption: Option<&'a str>| {
-        caption.map(|caption| DockedSegment {
-            text: caption,
-            style: Style::default().fg(theme.accent),
-            gap: FOOTER_MARGIN_X,
-            hit: Some(SessionViewerMouseAction::EnterLeader),
-        })
-    };
-    // `‹`, the count and `›`, with two columns before the caption.
-    let inbox: Vec<DockedSegment<'a, SessionViewerMouseAction>> = inbox_label
-        .map(|count| {
-            vec![
-                DockedSegment {
-                    text: "\u{2039}",
-                    style: text,
-                    gap: 0,
-                    hit: Some(SessionViewerMouseAction::InboxPrev),
-                },
-                DockedSegment {
-                    text: count,
-                    style: text,
-                    gap: 0,
-                    hit: None,
-                },
-                DockedSegment {
-                    text: "\u{203a}",
-                    style: text,
-                    gap: 2,
-                    hit: Some(SessionViewerMouseAction::InboxNext),
-                },
+    let inset = view_model.status_row_inset();
+    let halts = Some(StatusWidget::halts(indicators, theme));
+    let changes = StatusWidget::changes(indicators, theme);
+    let context = view_model.footer_context_percent().map(|percent| {
+        StatusWidget::context(
+            percent,
+            theme,
+            SessionViewerMouseAction::OpenContextBreakdown,
+        )
+    });
+    match &view_model.live_status {
+        Some(live) => {
+            let inbox = live.inbox_count.map(|count| {
+                StatusWidget::inbox(
+                    count,
+                    theme,
+                    SessionViewerMouseAction::InboxPrev,
+                    SessionViewerMouseAction::InboxNext,
+                )
+            });
+            let captions: Vec<&str> = [
+                &live.leader_caption,
+                &live.leader_caption_short,
+                &live.leader_key,
             ]
-        })
-        .unwrap_or_default();
-
-    let full_caption = live.leader_caption.as_deref();
-    let short_caption = live.leader_caption_short.as_deref().or(full_caption);
-    let short_slot = if slot_label.is_empty() {
-        slot_label
-    } else {
-        live.switch_affordance_short.as_deref().unwrap_or(slot_label)
-    };
-    let form = |slot: &'a str, with_inbox: bool, caption: Option<&'a str>| {
-        let mut segments: Vec<_> = DockedSegment::affordance_slot(slot, theme, slot_hit.clone())
             .into_iter()
+            .filter_map(|form| form.as_deref())
             .collect();
-        if with_inbox {
-            segments.extend(inbox.iter().cloned());
+            let leader =
+                StatusWidget::leader(&captions, theme, SessionViewerMouseAction::EnterLeader);
+            StatusRow::new(inset, [inbox, halts, changes], [context, leader])
         }
-        segments.extend(caption_segment(caption));
-        segments
-    };
-    RightDock {
-        forms: vec![
-            form(slot_label, true, full_caption),
-            form(slot_label, true, short_caption),
-            form(short_slot, true, short_caption),
-        ],
-        fallbacks: vec![
-            form("", true, short_caption),
-            form("", false, short_caption),
-        ],
+        None => {
+            // Runtime UI-switch affordance (Session-Viewer-UI-Extensions M2): a
+            // clickable switch segment docked at the right of the row. Native
+            // sessions never carry a passive ACP label.
+            let switch = view_model
+                .show_switch_affordance
+                .then(|| {
+                    StatusWidget::switch(
+                        &view_model.switch_affordance_label,
+                        &view_model.switch_affordance_short,
+                        theme,
+                        SessionViewerMouseAction::SwitchUi,
+                    )
+                })
+                .flatten();
+            StatusRow::new(inset, [halts, changes], [context, switch])
+        }
     }
 }
 
 /// The live recorder's leader-mode status row: the followers in order,
-/// truncated from the right at whole items to fit the row
-/// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ5).
-fn render_leader_followers(frame: &mut Frame<'_>, area: Rect, followers: &[String], theme: &Theme) {
-    let margin = crate::view::status_bar::FOOTER_MARGIN_X as usize;
+/// truncated from the right at whole items to fit the row, between the row's
+/// gutters (`specs/Session-Viewer-Status-Bar.md` § Leader mode).
+fn render_leader_followers(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    followers: &[String],
+    theme: &Theme,
+    inset: u16,
+) {
+    let margin = usize::from(inset);
     let separator = "   ";
     let room = (area.width as usize).saturating_sub(2 * margin);
     let mut spans = vec![Span::raw(" ".repeat(margin))];
@@ -1063,13 +1014,14 @@ fn render_leader_followers(frame: &mut Frame<'_>, area: Rect, followers: &[Strin
     );
 }
 
-/// Render the exit-confirmation footer special state: the session-health
-/// indicators followed by the "Press ESC again to exit" prompt in error color.
+/// Render the exit-confirmation footer special state: the row's left group
+/// (the session-health indicators) followed by the "Press ESC again to exit"
+/// prompt in error color.
 ///
-/// The prompt has priority: on a narrow row the health group degrades by whole
-/// segments to leave it room (`specs/Agent-Activity-TUI-PRD.md` § Footer, "When
-/// the row is too narrow"), and only a row narrower than the prompt itself
-/// clips it.
+/// The prompt has priority: on a narrow row the left group gives up whole
+/// widgets in the row's order to leave it room, and only a row narrower than
+/// the prompt itself clips it (`specs/Session-Viewer-Status-Bar.md`
+/// § Overlays that replace the row).
 fn render_exit_confirmation_footer(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -1077,7 +1029,9 @@ fn render_exit_confirmation_footer(
     view_model: &SessionViewerViewModel,
     theme: &Theme,
 ) {
-    let margin = crate::view::status_bar::FOOTER_MARGIN_X as usize;
+    use crate::view::status_bar::StatusWidget;
+
+    let margin = usize::from(view_model.status_row_inset());
     let msg = view_model
         .status_bar
         .exit_confirmation_message
@@ -1087,7 +1041,14 @@ fn render_exit_confirmation_footer(
     // Both gutters and the prompt (with its separator) come off the row first.
     let health_budget = (area.width as usize)
         .saturating_sub(2 * margin + unicode_width::UnicodeWidthStr::width(prompt.as_str()));
-    let health = crate::view::status_bar::fitted_health_spans(indicators, theme, health_budget);
+    let left: Vec<StatusWidget<()>> = [
+        Some(StatusWidget::halts(indicators, theme)),
+        StatusWidget::changes(indicators, theme),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let health = crate::view::status_bar::fitted_left_group_spans(left, theme, health_budget);
     // Without a health group the prompt needs no leading separator.
     let prompt = if health.is_empty() {
         msg.to_string()

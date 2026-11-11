@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M4 browser test against a real daemon, adversarial review, push to agents; then webui-qa re-tests on the real hub. TDP-AREQ1 wires onWarmSession when its warm-item cache lands.
-  :last_updated: 2026-11-05
-  :current_milestone: M4
+  :next_steps: M5 (TLINK-AREQ9, R32 handles) follows the hub's handle contract (specs/Session-Handles.md SH-AREQ5 to SH-AREQ7, on agents since 179b4ed2dc). webui-qa re-tests on the first pin carrying both. TDP-AREQ1 wires onWarmSession when its warm-item cache lands.
+  :last_updated: 2026-11-06
+  :current_milestone: M5
   :END:
 
 * Introduction
@@ -159,6 +159,105 @@
     - Passed on the merged tree (13.5 s). An earlier run failed at the switch on a page crash, resolved upstream by the page split (issues/2026-11-05-task-page-crashes-after-client-side-switch-between-live-sessions.org).
     - The test follows changed files: an unchanged file cannot open read-only (issues/2026-11-05-session-file-content-refuses-unchanged-files.org).
     - webui-qa re-tests on the real hub after the push.
+
+** M5: Session handles (TLINK-AREQ9, operator request R32)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M4
+   :END:
+
+   The handle (=<host>:<name>=, the tmux host:window slug) is the
+   hub-session-identity work's; the contract was agreed with it on 2026-11-06
+   and landed as specs/Session-Handles.md (2026-11-07):
+   =Session.handle= is ={scope, qualifier, name, display}= with an optional
+   =superseded=, =GET /sessions/{handle}= answers =404= unknown and =409=
+   =ambiguous_session_reference=, qualifier compared case-insensitively, name
+   exactly.
+
+*** Deliverables
+    - [x] terminal-link-tokens.ts: session-handle tokens (shape and bounds of TLINK-AREQ9)
+    - [x] session-link-directory.ts: handle entries, resolveHandle (listed handle, host:description fallback, ask the hub only for a known host)
+    - [x] terminal-smart-links.ts and terminal-link-rest.ts: handle resolution before names, hub lookup by handle with 404 and 409 as answers
+    - [x] rest-client: Session.handle; the directory store reads it
+    - [x] Session-Handles.md alignment: names follow SH-AREQ2, a handle's name links as @name or bare name@manager (SH-AREQ7) ahead of a description, a superseded handle is not the session's (SH-AREQ5)
+
+*** Verification
+    - test_name: tlink_areq9_fleet_output_handles_are_tokens
+      description: Handles quoted in real fleet output (milestone coordination lines, manager relays, tmux window lists) are session-handle tokens with their whole extent
+      status: passing
+      file: webui/shared/src/lib/terminal-link-tokens.test.ts
+    - test_name: tlink_areq9_handle_near_misses_are_not_tokens
+      description: localhost:3000, Cargo.toml:12, user@host:path, host:dir/file, a:b:c, URLs and C:\ paths are not handles
+      status: passing
+      file: webui/shared/src/lib/terminal-link-tokens.test.ts
+    - test_name: tlink_areq9_directory_resolves_handles
+      description: Listed handle matches (host case-insensitive, name exact); host:description fallback for rows without one; a duplicated handle and the viewed session do not link; an unknown name on a known host asks the hub; an unknown host is none
+      status: passing
+      file: webui/shared/src/lib/session-link-directory.test.ts
+    - test_name: tlink_areq9_handle_links_switch_sessions
+      description: A listed handle links to its session over its whole extent, ahead of the bare name inside it; a hub answer links only when its handle is the token; 404 and 409 make no link and are not asked again within the TTL; an unknown host is never asked
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+    - test_name: tlink_areq9_handle_lookup_answers
+      description: The handle is sent percent-encoded to GET /sessions/{id}; 404 and 409 are answers (null); other errors are failures
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-link-rest.test.ts
+    - test_name: tlink_areq9_handle_shapes_do_not_take_paths_or_ids_away
+      description: (review finding) README.md:intro, Cargo.toml:dependencies and 0f5c77d1:running keep their path and id tokens; handles are recognized beside them
+      status: passing
+      file: webui/shared/src/lib/terminal-link-tokens.test.ts
+    - test_name: tlink_areq9_a_handle_shape_the_hub_does_not_know_takes_nothing_away
+      description: (review finding) On a listed host, a path, a multi-word host:label and a short id keep their links and the hub is not asked
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+    - test_name: tlink_areq9_hub_lookups_are_capped
+      description: (review finding) At most 4 handles of a row are asked of the hub
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+    - test_name: tlink_areq9_hub_answers_expire_and_hosts_share_one
+      description: (review finding) A hub answer expires after 60 s; spellings differing in host case share it
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+    - test_name: tlink_areq9_a_handle_loads_the_directory
+      description: (review finding) A row with a handle loads the session list when none has loaded
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+    - test_name: tlink_areq9_a_name_inside_an_unlisted_handle_is_not_its_link
+      description: (review finding) A window relaunched on another host: the hub's answer links, not the listed session with the same label
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+    - test_name: tlink_areq9_a_handle_claims_the_bare_name_inside_it
+      description: A listed handle links over its whole extent, ahead of a description that reads as its name; inside a handle on an unlisted host the bare name links nothing (review finding, 2026-11-07), written alone it links the holder
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+    - test_name: tlink_areq9_handle_names_follow_the_session_handles_grammar
+      description: A child handle (review-2.corner-cases) and a generated name are tokens; an uppercase name, a second @ or a leading _ is not (SH-AREQ2)
+      status: passing
+      file: webui/shared/src/lib/terminal-link-tokens.test.ts
+    - test_name: tlink_areq9_a_handle_name_is_a_session_name
+      description: @<name> and a bare name holding @ link to the handle's holder, ahead of an older session described by the same name; a bare name without @ does not; a name two sessions hold links neither
+      status: passing
+      file: webui/shared/src/lib/session-link-directory.test.ts
+    - test_name: tlink_areq9_a_superseded_handle_is_not_the_sessions_handle
+      description: The directory entry of a session whose handle is superseded carries it flagged; a string or a missing display is no handle
+      status: passing
+      file: webui/app/src/state/__tests__/session-link-directory-store.test.ts
+    - test_name: tlink_areq9_a_superseded_handle_reaches_its_holder
+      description: (review finding, 2026-11-07) A superseded handle resolves to its holder, or to the hub when the holder is not listed; the previous session's description never stands in for it, nor a held handle's spelling
+      status: passing
+      file: webui/shared/src/lib/session-link-directory.test.ts
+    - test_name: tlink_areq9_the_viewed_sessions_own_handle_links_nowhere
+      description: (review finding, 2026-11-07) The viewed session's handle claims its extent with no link, so the session it replaced is not linked from it
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+    - test_name: tlink_areq9_a_letters_only_handle_name_is_not_written_short
+      description: (review finding, 2026-11-07) @main and @test are not links for windows named main and test; their full handles still are
+      status: passing
+      file: webui/shared/src/lib/session-link-directory.test.ts
+
+*** Outstanding Tasks
+    - Retest on the real hub (webui-qa) on the first pin with 179b4ed2dc and this change.
+    - Hosted scopes (project, workspace, organization) use the same =<qualifier>:<name>= display, which the matcher already takes; a PostgreSQL store reports no handles until Session-Handles M7, so they cannot be tested on a hosted server yet.
 
 ** Review findings (adversarial review, 2026-11-05)
    :PROPERTIES:

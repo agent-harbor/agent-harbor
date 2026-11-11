@@ -119,6 +119,43 @@ const LIVE_REUSE: std::time::Duration = std::time::Duration::from_secs(2);
 /// kept for the first request that comes back for it.
 const UNCOLLECTED_REUSE: std::time::Duration = std::time::Duration::from_secs(60);
 
+tokio::task_local! {
+    /// Set while a read the hub relays for a daemon runs (see [`relayed`]).
+    static RELAYED_READ: ();
+}
+
+/// Run `read` as a read the hub relays for a daemon. A relayed read never waits
+/// for a live capture: while one is running it is refused `inspection_in_progress`
+/// at once, so the hub's short relay timeout is never hit by a capture still
+/// running (specs/WebUI-Task-Page-Load-Budget.md, PLB-AREQ7).
+pub async fn relayed<F: std::future::Future>(read: F) -> F::Output {
+    RELAYED_READ.scope((), read).await
+}
+
+/// Whether the current read is one the hub relays.
+fn is_relayed() -> bool {
+    RELAYED_READ.try_with(|_| ()).is_ok()
+}
+
+/// Run a blocking inspection `operation` on a blocking thread. A read relayed
+/// by [`relayed`] stays relayed on that thread, because task-locals do not follow
+/// `spawn_blocking`.
+pub(crate) async fn blocking_read<T, F>(operation: F) -> Result<T, tokio::task::JoinError>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let relayed = is_relayed();
+    tokio::task::spawn_blocking(move || {
+        if relayed {
+            RELAYED_READ.sync_scope((), operation)
+        } else {
+            operation()
+        }
+    })
+    .await
+}
+
 /// The answer deadline: `AH_INSPECTION_ANSWER_DEADLINE_MS` when set (capped at
 /// [`MAX_ANSWER_DEADLINE`]), else [`DEFAULT_ANSWER_DEADLINE`].
 fn answer_deadline() -> std::time::Duration {
@@ -1545,7 +1582,13 @@ impl Inspection {
         );
         if !terminal {
             self.verify_refs()?;
-            return self.live_diff(workspace, answer_deadline());
+            // A relayed read is answered at once; the hub retries (PLB-AREQ7).
+            let deadline = if is_relayed() {
+                std::time::Duration::ZERO
+            } else {
+                answer_deadline()
+            };
+            return self.live_diff(workspace, deadline);
         }
         if !self.finalized {
             return Err(IncompleteInspection::Unfinalized.into());
@@ -2677,8 +2720,14 @@ mod tests {
                 break;
             }
         }
+        // A backstop, not a budget. What this case proves is an ordering: the
+        // helper still holds the lock for the whole of `record_end`, because the
+        // release byte below is only written afterwards. If settlement really did
+        // wait on the agent's lock it would never return and this would trip; how
+        // long it takes otherwise is the host's business, not the lock's, and a
+        // 2s budget here failed on a contended runner while the property held.
         let result = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(120),
             record_end(&f.store, f.directory.path(), &f.session),
         )
         .await;
@@ -3142,6 +3191,39 @@ mod tests {
                 .downcast_ref::<CaptureInProgress>()
                 .is_some(),
             "a collected capture older than the reuse window is not reused"
+        );
+    }
+
+    /// PLB-AREQ7: a read the hub relays for a daemon (`relayed`) during a live capture
+    /// is refused at once, not after the 10 s answer deadline, so the hub's short
+    /// relay timeout is never hit by a capture that is still running.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn session_git_relayed_read_during_a_capture_is_refused_at_once() {
+        let f = Fixture::new().await;
+        let repo = f.repo("repo");
+        f.start().await;
+        fs::write(repo.join("file"), "changed\n").unwrap();
+        let inspection = load(&f.store, &f.session).await.unwrap().unwrap();
+        let slot = live_capture(f.directory.path(), &f.session).unwrap();
+        let workspace = f.directory.path().to_path_buf();
+        // A capture is running and never finishes within this test.
+        slot.slot.lock().unwrap().running = true;
+
+        let started = std::time::Instant::now();
+        let outcome = relayed(blocking_read(move || inspection.diff(&workspace, false)))
+            .await
+            .expect("the blocking read ran");
+        let elapsed = started.elapsed();
+
+        let error = outcome.err().expect("a relayed read during a capture is refused");
+        assert!(
+            error.downcast_ref::<CaptureInProgress>().is_some(),
+            "a relayed read during a capture must be in progress, got {error:#}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(4),
+            "the refusal must be at once, not after the answer deadline; took {elapsed:?}"
         );
     }
 

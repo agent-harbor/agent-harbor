@@ -46,6 +46,13 @@ export const REAL: PanelState = fromPromotionStatus(snapshot(), {
 /** REAL, filtered to the red pull requests (the phase chip pressed). */
 export const REAL_FILTERED_PR_RED: PanelState = withFilter(REAL, 'pr-red');
 
+/**
+ * REAL, filtered to the green pull requests: the two passing-checks rows of
+ * the snapshot (codetracer-php-recorder, nix-blockchain-development), which
+ * sit below the first screen in urgency order.
+ */
+export const REAL_FILTERED_PR_GREEN: PanelState = withFilter(REAL, 'pr-green');
+
 /** HAND-MADE: no repository configured (what the plugin shows today). */
 export const HAND_EMPTY: PanelState = panelState({ message: 'No repositories configured.' });
 

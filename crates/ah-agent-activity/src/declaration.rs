@@ -6,6 +6,7 @@
 //! fields the spec lists. Anything no test has measured is `Unmeasured`, never
 //! `false`: a conservative reader must not take an absence for a fact.
 
+use crate::screen::PromptFrame;
 use crate::tracker::Observability;
 
 /// A fact about an agent that a lab run measured, or that nothing has measured.
@@ -27,14 +28,62 @@ pub struct ResumeBehavior {
     pub rearms_background: bool,
 }
 
+/// Where a restart capture can read the agent's unsent input from (the
+/// declaration's `draft` field, Live-Upgrades.md § Safe checkpoint, "Capture").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftSource {
+    /// The input row of the screen shows a one-row draft whole.
+    Screen,
+    /// The agent keeps its draft only in memory and draws no edge that shows
+    /// where its composer ends (codex), so the screen cannot show a draft
+    /// whole: an empty composer is readable, anything else is not. The
+    /// placeholder is the text the agent draws in an empty composer, which the
+    /// terminal model gives like typed text.
+    EmptyOnly { placeholder: &'static str },
+}
+
+/// How the runner asks an agent to exit at a checkpoint (the declaration's
+/// `quit`, `specs/Live-Upgrades.md` § Per-agent declarations): a line typed at
+/// the idle prompt and submitted with Enter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuitCommand {
+    /// The line typed at the idle prompt, without its Enter.
+    pub line: &'static str,
+    /// The keystrokes that empty the input line before the quit is typed, so
+    /// text the person left there (or a draft the runner has already kept)
+    /// does not become part of the quit and get submitted as a prompt. The
+    /// runner reads the line back with the declaration's `draft` method and
+    /// does not type the quit until it reads empty
+    /// (`specs/Live-Upgrades.md` § Stop and resume, step 3).
+    pub clear_input: &'static [u8],
+}
+
+impl QuitCommand {
+    /// The bytes to write to the agent's terminal: the line, then Enter, in
+    /// one write so no other input falls between them.
+    pub fn keystrokes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.line.len() + 1);
+        bytes.extend_from_slice(self.line.as_bytes());
+        bytes.push(b'\r');
+        bytes
+    }
+}
+
 /// One agent's live-upgrade declaration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveUpgradeDeclaration {
     pub agent: &'static str,
     /// The resume argv, with `{id}` for the native session id.
     pub resume_argv: &'static str,
+    /// How to ask the agent to exit at a checkpoint. `None` when no test has
+    /// measured one for the agent: it cannot be stopped for an upgrade yet.
+    pub quit: Option<QuitCommand>,
     /// The screen pattern of the idle input prompt; empty when nothing has measured it.
     pub idle_prompt: &'static str,
+    /// How the agent frames that input line (measured with the prompt).
+    pub prompt_frame: PromptFrame,
+    /// Where its unsent input can be read from.
+    pub draft: DraftSource,
     /// The agent's own turn-finished signal, if it has one.
     pub turn_end_report: Option<&'static str>,
     /// How the agent reports sub-agents, if it does at all.
@@ -60,23 +109,37 @@ impl LiveUpgradeDeclaration {
 }
 
 /// The declarations of the agents the spec names, with the resume behaviour the
-/// lab measured on 2026-11-03 (`/home/zahary/.cache/lu-m5-lab/results-*.md`).
+/// lab measured (`specs/evidence/live-upgrades-lu-m5/resume-behavior.md`).
 pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
     LiveUpgradeDeclaration {
         agent: "claude-code",
         resume_argv: "claude --resume {id}",
+        // Ctrl-E moves to the end of the line and Ctrl-U deletes back to its
+        // start, the readline bindings Claude Code's input line follows
+        // (https://code.claude.com/docs/en/interactive-mode, "Keyboard
+        // shortcuts"). Not measured against the lab's Claude yet; the runner
+        // reads the line back and aborts the transition when it is not empty,
+        // so a wrong binding costs an upgrade and never a prompt.
+        quit: Some(QuitCommand {
+            line: "/exit",
+            clear_input: b"\x05\x15",
+        }),
         idle_prompt: "❯ ",
+        prompt_frame: PromptFrame::Ruled,
+        draft: DraftSource::Screen,
         turn_end_report: Some("Stop hook"),
         sub_agent_report: Some(
             "PreToolUse on the Agent tool opens a sub-agent, keyed by its tool_use_id; SubagentStop closes it, keyed through the parent transcript's toolUseResult.agentId",
         ),
-        background_store: "background shells are relay keepers reparented to the supervisor",
+        background_store: "background shells are relay keepers reparented to the supervisor; tasks, Monitors and wakeups are in the transcripts (the task ledger, Session-Activity-States.md T1-T9)",
         watcher_classes: "a non-relayed child shell of claude is a Monitor",
         observability: Observability {
             tool_executions: true,
             sub_agents: true,
             watchers: true,
             background: true,
+            // Wakeups are read from the transcripts by the task ledger; until
+            // the recorder runs it (NI-M3) they stay unobservable.
             schedules: false,
             queued_input: true,
         },
@@ -86,12 +149,17 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
             rearms_background: false,
         }),
         tested_versions: &["2.1.312"],
-        quirks: "the harness blocks a standalone `sleep` in tool calls. The Agent tool runs in the background: its PreToolUse hook fires at the call, SubagentStop after the sub-agent finishes, and the main Stop after both (measured on 2.1.312, probe-subagent.sh). The turn-end signal is AH's awaiting-input state, fed by its Stop hook.",
+        quirks: "the harness blocks a standalone `sleep` in tool calls. The Agent tool runs in the background: its PreToolUse hook fires at the call and SubagentStop after the sub-agent finishes (measured on 2.1.312, probe-subagent.sh, where the sub-agent finished before the main Stop). A sub-agent that outlives the turn finishes after the main Stop, which then fires with it running (most background sub-agents of the recorded sessions in Session-Activity-States.md § Evidence). The turn-end signal is AH's awaiting-input state, fed by its Stop hook.",
     },
     LiveUpgradeDeclaration {
         agent: "codex",
         resume_argv: "codex resume {id}",
-        idle_prompt: "",
+        quit: None,
+        idle_prompt: "› ",
+        prompt_frame: PromptFrame::Bare,
+        draft: DraftSource::EmptyOnly {
+            placeholder: "Ask Codex to do anything",
+        },
         turn_end_report: Some("notify agent-turn-complete"),
         sub_agent_report: None,
         background_store: "unknown beyond the process tree (app-server daemon outlives the TUI)",
@@ -115,7 +183,10 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
     LiveUpgradeDeclaration {
         agent: "grok",
         resume_argv: "grok --resume {id}",
-        idle_prompt: "",
+        quit: None,
+        idle_prompt: "❯ ",
+        prompt_frame: PromptFrame::Boxed,
+        draft: DraftSource::Screen,
         turn_end_report: Some("Stop hook"),
         sub_agent_report: None,
         background_store: "none beyond the process tree",
@@ -139,7 +210,10 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
     LiveUpgradeDeclaration {
         agent: "opencode",
         resume_argv: "opencode --session {id}",
-        idle_prompt: "",
+        quit: None,
+        idle_prompt: "┃",
+        prompt_frame: PromptFrame::BarBlock,
+        draft: DraftSource::Screen,
         turn_end_report: Some("root session.status idle (AH plugin)"),
         sub_agent_report: None,
         background_store: "none beyond the process tree",
@@ -163,7 +237,10 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
     LiveUpgradeDeclaration {
         agent: "agy",
         resume_argv: "agy --conversation={id}",
-        idle_prompt: "",
+        quit: None,
+        idle_prompt: "> ",
+        prompt_frame: PromptFrame::Ruled,
+        draft: DraftSource::Screen,
         turn_end_report: Some("Stop hook"),
         sub_agent_report: None,
         background_store: "none beyond the process tree",
@@ -176,14 +253,27 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
             schedules: false,
             queued_input: false,
         },
-        resume_behavior: Measured::Unmeasured,
-        tested_versions: &[],
-        quirks: "measurement blocked: sqlite stores fail under the ZFS lab home, and the scripted shell call is not executed",
+        // Measured on 1.3.5 on 2026-11-08 (specs/evidence/live-upgrades-lu-m5):
+        // the resume shows the conversation and waits; a mid-turn stop leaves
+        // "Interrupted" and the killed command does not survive, and is not
+        // started again. Tool calls are direct, non-relayed children of agy (no
+        // takeover harness, and a Go binary the shim does not see), so tool
+        // executions stay unobservable.
+        resume_behavior: Measured::Measured(ResumeBehavior {
+            turn_after_checkpoint: false,
+            turn_after_midturn: false,
+            rearms_background: false,
+        }),
+        tested_versions: &["1.3.5"],
+        quirks: "the conversation store is <id>.db (1.3.5; earlier builds wrote a .pb trajectory). The title request precedes every first turn. run_command requires WaitMsBeforeAsync, toolSummary and toolAction (1.3.5). The SQLite 'disk I/O error: bad address' seen on 2026-11-03 under one lab host's shim did not reproduce on 2026-11-08 (nixos-ci-bare-002, tmpfs, shim 0.6.16).",
     },
     LiveUpgradeDeclaration {
         agent: "amp",
         resume_argv: "amp threads continue {id}",
+        quit: None,
         idle_prompt: "",
+        prompt_frame: PromptFrame::Bare,
+        draft: DraftSource::Screen,
         turn_end_report: None,
         sub_agent_report: None,
         background_store: "unknown",

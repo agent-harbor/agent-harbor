@@ -80,6 +80,10 @@ pub struct TuiDependencies {
     /// Where the dashboard's account limits page reads (milestone AL43): the
     /// hub-view reader `ah tui` builds. `None` shows no "Limits" button.
     pub account_limits: Option<crate::account_limits::page::AccountLimitsSource>,
+    /// Where the dashboard reads the server's inbox and changes a session's
+    /// priority (Inbox-Prioritization M7): the remote server's REST API, or
+    /// the local daemon's. `None` keeps the dashboard's own order.
+    pub inbox: Option<crate::view_model::dashboard_inbox::InboxSource>,
 }
 pub mod activity_card; // ActivityCard trait for card type abstraction
 pub mod agent_session_view; // Agent Activity mock mode rendering
@@ -89,6 +93,7 @@ pub mod branch_creation; // Branch creation dialog for creating new branches
 pub mod branch_selector; // Branch selector widget for branch management
 pub mod card_rendering; // Specialized card rendering (markdown, code blocks, diff)
 pub mod colors; // Color manipulation utilities
+pub mod context_breakdown; // The context breakdown popup and sidebar content (SVSB-AREQ3)
 pub mod credentials_view; // Credentials screen rendering (Credential-Automation M14, TUI parity)
 pub mod dashboard_view; // Dashboard rendering components
 pub mod dialogs;

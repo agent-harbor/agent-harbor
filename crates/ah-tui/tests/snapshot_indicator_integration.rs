@@ -2074,7 +2074,10 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )?;
         let process = TestDaemonEnvironment::new(
@@ -2138,7 +2141,10 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )?;
         let stale_guard = TestDaemonEnvironment::new(
@@ -2176,7 +2182,10 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )?;
         let caller_guard = TestDaemonEnvironment::new(
@@ -2389,6 +2398,10 @@ struct TestHarness {
     trace_log_path: Option<PathBuf>,
     /// Opt-in AHR path used by replay-based placement assertions.
     recording_path: Option<PathBuf>,
+    /// The scenario proxy's `--request-log`: every request the agent sent,
+    /// with its body. Retained on a failure, because it is the one artifact
+    /// that shows whether a tool's output reached the proxy and in what shape.
+    proxy_request_log: PathBuf,
     /// Local provider-shaped pass-through task used by transparent-capture tests.
     provider_passthrough_task: Option<tokio::task::JoinHandle<()>>,
     /// `AH_REQUEST_CAPTURE_OUT_DIR`, when the config drives transparent capture.
@@ -2605,7 +2618,17 @@ impl TestHarness {
         // with a live child), the request log shows exactly which scripted
         // turn it was waiting on. Mirrors the native-TUI harness, which always
         // passes --request-log for the same reason.
-        let proxy_request_log = temp_canonical.join("llm-api-proxy-requests.jsonl");
+        // Named per run, like the trace log, so that a retained copy in the
+        // shared test-log directory does not overwrite another test's.
+        let proxy_request_log = temp_canonical.join(format!(
+            "llm-api-proxy-requests-{}-{}-{}.jsonl",
+            snapshot_name,
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .context("system clock before UNIX_EPOCH")?
+                .as_nanos()
+        ));
         eprintln!("Proxy request log: {}", proxy_request_log.display());
         proxy_command
             .arg("test-server")
@@ -2844,6 +2867,7 @@ impl TestHarness {
             initial_prompt_submit_retry_sent: false,
             trace_log_path,
             recording_path,
+            proxy_request_log,
             provider_passthrough_task: provider_passthrough.map(|(_, handle)| handle),
             request_capture_dir: transparent_request_capture
                 .then(|| temp_canonical.join("request-capture")),
@@ -3879,9 +3903,10 @@ fn headless_validation_diagnostics(h: &mut TestHarness) -> String {
     let child_alive = h.recorder.child_is_alive();
     let screen = h.recorder.screen_text();
     format!(
-        "{}\n{}\n{}\nchild_alive={child_alive}\ncurrent screen prefix:\n{}",
+        "{}\n{}\n{}\n{}\nchild_alive={child_alive}\ncurrent screen prefix:\n{}",
         retain_failure_artifact("AHR recording", h.recording_path.as_deref()),
         retain_failure_artifact("trace log", h.trace_log_path.as_deref()),
+        retain_failure_artifact("proxy request log", Some(&h.proxy_request_log)),
         retain_failure_dir("request capture", h.request_capture_dir.as_deref()),
         screen_prefix(&screen, 1000),
     )
@@ -8740,9 +8765,10 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
             // in the harness `TempDir`, so they have to be copied out before the
             // failure unwinds past it.
             eprintln!(
-                "{}\n{}",
+                "{}\n{}\n{}",
                 retain_failure_artifact("trace log", h.trace_log_path.as_deref()),
                 retain_failure_artifact("AHR recording", h.recording_path.as_deref()),
+                retain_failure_artifact("proxy request log", Some(&h.proxy_request_log)),
             );
             eprintln!(
                 "No snapshots observed in counter.\nLast screen:\n{}",

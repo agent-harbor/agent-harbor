@@ -37,13 +37,21 @@ export interface SessionLinkDirectoryStore {
   refresh(): Promise<SessionLinkDirectory | undefined>;
 }
 
-/** The directory entry of one listed session: its id, label and host. */
+/** The directory entry of one listed session: its id, label, host and handle. */
 export function directoryEntryOf(session: Session): SessionDirectoryEntry {
   const entry: SessionDirectoryEntry = { id: session.id };
   const label = session.description?.trim();
   if (label) entry.label = label;
   const host = session.workspace?.host?.trim();
   if (host) entry.host = host;
+  // A handle that moved to another session (Session-Handles.md SH-AREQ5) is
+  // kept, flagged: it reaches the holder, and the description of a session
+  // that had a handle is never its `<host>:<label>` spelling.
+  const handle = session.handle?.display?.trim();
+  if (handle) {
+    entry.handle = handle;
+    if (session.handle?.superseded) entry.handleSuperseded = true;
+  }
   return entry;
 }
 

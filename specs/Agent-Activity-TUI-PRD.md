@@ -235,10 +235,12 @@ incremental-search footer, the fork tooltip) and the popups its segments open.
 
 `keys:toggle-context-sidebar` (`F2`) toggles a sidebar on the right listing the
 files loaded into the agent's context, grouped by why they were loaded
-(`agents_md`, `referenced_guide`, `requested`), and, `[status:proposed]`
+(`agents_md`, `referenced_guide`, `requested`), and,
 (2026-11-04), the context breakdown of
-[LLM-Request-Capture.md § LRC-AREQ4](LLM-Request-Capture.md#lrc-areq4): the same
-content as the status bar's `N% ctx` popup.
+[LLM-Request-Capture.md § LRC-AREQ4](LLM-Request-Capture.md#lrc-areq4), fetched
+when the sidebar opens (never pushed): the same content as the status bar's
+`N% ctx` popup, with its files and their line ranges replacing that grouping
+once the answer arrives.
 
 ### Real-Time Behavior
 
@@ -431,7 +433,8 @@ current external-viewer count, matching the WebUI badge
 
 ## Inbox and Progress in the Status Line
 
-☐ Proposed (2026-10-23). The window that follows a session is the terminal's
+Approved as written by the operator (operator decision, 2026-11-10; proposed
+2026-10-23); not yet built. The window that follows a session is the terminal's
 equivalent of the WebUI task-details page, and offers the same means to decide
 (FM-AREQ17 in [Manager-Agent.md](Manager-Agent.md#fm-areq17-the-session-window-is-the-task-details-page-of-the-terminal)):
 

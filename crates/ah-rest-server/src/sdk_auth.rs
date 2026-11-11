@@ -56,6 +56,11 @@ pub struct SdkAuthContext {
     /// execution rather than to a task's Manager or a REST caller
     /// ([`SdkOrigin`]). Signed, so a caller can neither forge nor drop it.
     pub origin: Option<SdkOrigin>,
+    /// The session whose launch the token was minted for
+    /// ([`SdkTokenClaims::session_id`]), when it was. Signed, but a consumer
+    /// still re-checks that the session belongs to [`Self::task_id`] in the
+    /// request's tenant before acting on it.
+    pub session_id: Option<String>,
 }
 
 /// The execution an SDK token was issued to.
@@ -101,6 +106,20 @@ pub struct SdkTokenClaims {
     /// Manager's or a REST caller's token.
     #[serde(rename = "origin", skip_serializing_if = "Option::is_none", default)]
     pub origin: Option<SdkOrigin>,
+    /// The session whose launch the token was minted for
+    /// (`specs/Task-Orchestration-SDK.md` § "Authentication and scope", "The
+    /// session claim"): present only on a token the server mints for one
+    /// session's launch ([`SdkTokenIssuer::mint_session_launch_token`]),
+    /// absent on every other (a REST caller's, an `ah exec` workflow's, an
+    /// operation execution's). Covered by the token's HS256 signature like
+    /// every claim, so a holder can neither add, change nor drop it. It
+    /// grants nothing: `POST /api/v1/ask` reads it only to attribute a
+    /// completed deep-research brief to the session
+    /// (`specs/Public-Telemetry-Badges.md` § "Deep research briefs"), after
+    /// re-checking that the session belongs to this token's task and tenant.
+    /// `default` keeps every token minted before the claim existed verifying.
+    #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none", default)]
+    pub session_id: Option<String>,
 }
 
 /// The environment variable that carries the deployment's SDK token signing
@@ -273,6 +292,38 @@ impl SdkTokenIssuer {
             active_team_id: active_team_id.map(str::to_string),
             role: role.to_string(),
             origin: None,
+            session_id: None,
+        })
+    }
+
+    /// Mint the manager-scoped SDK token given to the launch of session
+    /// `session_id` of `task_id`: a [`Self::mint_manager_token_for_tenant`]
+    /// token that also carries the session claim
+    /// ([`SdkTokenClaims::session_id`]), so a deep-research ask made with it
+    /// is attributed to that session. Only a minter that launches one
+    /// specific session calls this; every other keeps minting without the
+    /// claim.
+    pub fn mint_session_launch_token(
+        &self,
+        task_id: &str,
+        org_id: Option<&str>,
+        session_id: &str,
+    ) -> Result<String, ServerError> {
+        if session_id.trim().is_empty() {
+            return Err(ServerError::Internal(
+                "a session-launch SDK token needs a session id".to_string(),
+            ));
+        }
+        self.mint_claims(SdkTokenClaims {
+            sub: format!("manager:{task_id}"),
+            exp: 0,
+            scope: SDK_SCOPE.to_string(),
+            task_id: task_id.to_string(),
+            org_id: org_id.map(str::to_string),
+            active_team_id: None,
+            role: "manager".to_string(),
+            origin: None,
+            session_id: Some(session_id.to_string()),
         })
     }
 
@@ -300,6 +351,7 @@ impl SdkTokenIssuer {
             origin: Some(SdkOrigin::Operation {
                 operation_id: operation_id.to_string(),
             }),
+            session_id: None,
         })
     }
 
@@ -631,6 +683,25 @@ pub fn manager_sdk_environment_for_tenant(
     ])
 }
 
+/// Build the manager SDK environment variables of the launch of session
+/// `session_id`: as [`manager_sdk_environment_for_tenant`], with the token
+/// carrying the session claim ([`SdkTokenIssuer::mint_session_launch_token`]).
+pub fn manager_sdk_environment_for_session_launch(
+    issuer: &SdkTokenIssuer,
+    task_id: &str,
+    org_id: Option<&str>,
+    session_id: &str,
+    sdk_base_url: &str,
+) -> Result<Vec<(String, String)>, ServerError> {
+    Ok(vec![
+        (
+            "AH_SDK_TOKEN".to_string(),
+            issuer.mint_session_launch_token(task_id, org_id, session_id)?,
+        ),
+        ("AH_SDK_BASE_URL".to_string(), sdk_base_url.to_string()),
+    ])
+}
+
 /// Resolve the SDK base URL to inject into manager/loop-driver processes.
 pub fn sdk_base_url_for_state(state: &AppState) -> Option<String> {
     match state.server_port {
@@ -702,6 +773,7 @@ pub async fn sdk_auth_middleware(
         subject: claims.sub,
         role: claims.role,
         origin: claims.origin,
+        session_id: claims.session_id,
     });
     next.run(req).await
 }
@@ -985,7 +1057,10 @@ fn authorize_session_sdk_tail(method: &Method, tail: &str) -> Result<(), ServerE
     }
 }
 
-async fn session_belongs_to_task(
+/// Whether `session_id` is a session of `task_id` in `tenant_ctx`'s tenant:
+/// the list is read through the tenant, so a session another tenant owns is
+/// never found.
+pub(crate) async fn session_belongs_to_task(
     state: &AppState,
     tenant_ctx: &TenantContext,
     session_id: &str,

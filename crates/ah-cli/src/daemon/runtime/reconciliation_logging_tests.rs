@@ -13,7 +13,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use super::mark_stale_persisted_running_sessions_stopped;
+use super::mark_stale_persisted_running_sessions_interrupted;
 
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<u8>>>);
@@ -94,10 +94,11 @@ async fn the_startup_pass_logs_each_persisted_session_it_stops() {
         .await
         .expect("end one session");
 
-    let stopped = mark_stale_persisted_running_sessions_stopped(
+    let stopped = mark_stale_persisted_running_sessions_interrupted(
         db.pool(),
         &tenant,
         None,
+        &std::collections::HashSet::new(),
         "2026-11-03T06:08:34Z",
     )
     .await
@@ -125,4 +126,64 @@ async fn the_startup_pass_logs_each_persisted_session_it_stops() {
         !text.contains("sess-done"),
         "an ended session is not touched"
     );
+}
+
+/// `daemon_started` (specs/Fleet-Observability.md § 3.2) is logged once with
+/// what an operator needs to tell daemons apart: the version, the commit, the
+/// executable, the pid and its parent, the log file, and whether this is the
+/// machine's primary daemon. A value the build or the platform does not know
+/// is logged as `not reported`.
+#[test]
+fn daemon_started_names_the_build_the_process_and_its_log() {
+    let log = TestLog {
+        path: std::env::temp_dir().join(format!(
+            "ah-cli-daemon-started-logging-{}.log",
+            std::process::id()
+        )),
+        captured: Captured::default(),
+    };
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(log.captured.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .finish();
+    let pid_file = ah_server::pidfile::DaemonPidFile {
+        pid: 4242,
+        version: "0.6.17".to_string(),
+        started_at: "2026-11-07T00:00:00Z".to_string(),
+        control_sock: PathBuf::from("/run/ah/control.sock"),
+        rest: None,
+        fleet: None,
+        acp_sock: None,
+        task_manager_sock: None,
+        database: None,
+        build: None,
+        commit: Some("abc1234".to_string()),
+        log_file: None,
+    };
+    tracing::subscriber::with_default(subscriber, || {
+        super::log_daemon_started(&pid_file, true);
+    });
+
+    let text = log.text();
+    let started: Vec<&str> = text
+        .lines()
+        .filter(|line| {
+            line.contains("event=\"daemon_started\"") || line.contains("event=daemon_started")
+        })
+        .collect();
+    assert_eq!(started.len(), 1, "logged once: {text}");
+    let line = started[0];
+    assert!(line.contains(" INFO "), "{line}");
+    for field in [
+        "version=0.6.17",
+        "commit=abc1234",
+        "pid=4242",
+        "parent_pid=",
+        "exe=",
+        "log_file=not reported",
+        "isolated=true",
+    ] {
+        assert!(line.contains(field), "{field} missing: {line}");
+    }
 }

@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { Show, type JSX } from 'solid-js';
+import { Present } from '../common/Present';
+import { type JSX } from 'solid-js';
 
 import type { TaskDetailsStartingPointMaintenanceVM } from '../../viewmodel/task-details-starting-point-maintenance-vm.js';
 
@@ -47,7 +48,7 @@ export function StartingPointMaintenanceStatus(
   };
 
   return (
-    <Show when={props.status}>
+    <Present when={props.status}>
       {status => (
         <div
           class={`
@@ -66,14 +67,14 @@ export function StartingPointMaintenanceStatus(
           >
             {status().stateLabel}
           </span>
-          <Show when={status().outcome}>
+          <Present when={status().outcome}>
             {outcome => (
               <span class="sr-only" data-testid="task-details-starting-point-maintenance-outcome">
                 {outcome()}
               </span>
             )}
-          </Show>
-          <Show when={status().resolvedSourceCommit}>
+          </Present>
+          <Present when={status().resolvedSourceCommit}>
             {commit => (
               <code
                 class="max-w-24 truncate font-mono text-[10px] text-primary"
@@ -82,8 +83,8 @@ export function StartingPointMaintenanceStatus(
                 {commit()}
               </code>
             )}
-          </Show>
-          <Show when={status().selectedArtifactIdentity}>
+          </Present>
+          <Present when={status().selectedArtifactIdentity}>
             {identity => (
               <>
                 <span class="flex-none text-muted">artifact</span>
@@ -95,8 +96,8 @@ export function StartingPointMaintenanceStatus(
                 </code>
               </>
             )}
-          </Show>
-          <Show when={!status().selectedArtifactIdentity && status().previousArtifactIdentity}>
+          </Present>
+          <Present when={!status().selectedArtifactIdentity && status().previousArtifactIdentity}>
             {identity => (
               <>
                 <span class="flex-none text-muted">previous</span>
@@ -108,8 +109,8 @@ export function StartingPointMaintenanceStatus(
                 </code>
               </>
             )}
-          </Show>
-          <Show when={status().message}>
+          </Present>
+          <Present when={status().message}>
             {message => (
               <span
                 class="max-w-48 truncate text-muted"
@@ -118,8 +119,8 @@ export function StartingPointMaintenanceStatus(
                 {message()}
               </span>
             )}
-          </Show>
-          <Show when={status().consecutiveFailures}>
+          </Present>
+          <Present when={status().consecutiveFailures}>
             {failures => (
               <span
                 class="flex-none text-status-error"
@@ -128,8 +129,8 @@ export function StartingPointMaintenanceStatus(
                 {failures()} failures
               </span>
             )}
-          </Show>
-          <Show when={status().nextRetryAt}>
+          </Present>
+          <Present when={status().nextRetryAt}>
             {nextRetry => (
               <span
                 class="max-w-36 truncate text-status-warning"
@@ -138,10 +139,10 @@ export function StartingPointMaintenanceStatus(
                 retry {nextRetry()}
               </span>
             )}
-          </Show>
+          </Present>
         </div>
       )}
-    </Show>
+    </Present>
   );
 }
 

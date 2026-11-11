@@ -3099,7 +3099,11 @@ impl DaemonState {
                                             | TaskManagerMessage::TerminalStatusPublished(_)
                                             | TaskManagerMessage::ProducerDrained(_)
                                             | TaskManagerMessage::RegisterRecorderControl(_)
-                                            | TaskManagerMessage::RecorderControlVerdict(_),
+                                            | TaskManagerMessage::RecorderControlVerdict(_)
+                                            | TaskManagerMessage::ScreenBacklogRequest(..)
+                                            | TaskManagerMessage::PrepareUpgrade(..)
+                                            | TaskManagerMessage::RunnerReplacing(..)
+                                            | TaskManagerMessage::UpgradePrepared(..),
                                         ) => {
                                             // These recorder-originated or ACP-only messages are
                                             // not controls for this child process. BacklogFloor is
@@ -5213,7 +5217,11 @@ exit 99
             Path::new(ah_domain_types::LINUX_SYSTEM_SOCKET_DIR).join("ah-fs-snapshots-daemon");
         let macos_system = Path::new(ah_domain_types::workspace::MACOS_SYSTEM_SOCKET_DIR)
             .join("ah-fs-snapshots-daemon");
-        for socket in [linux_system, macos_system] {
+        // On macOS `/var` is a symlink to `/private/var`: a daemon given the
+        // resolved spelling serves the same system-wide socket.
+        let macos_system_private =
+            Path::new("/private/var/run/agent-harbor").join("ah-fs-snapshots-daemon");
+        for socket in [linux_system, macos_system, macos_system_private] {
             assert!(!dev_mode_default_open_for(true, &socket), "{socket:?}");
             assert!(!dev_mode_default_open_for(false, &socket), "{socket:?}");
         }

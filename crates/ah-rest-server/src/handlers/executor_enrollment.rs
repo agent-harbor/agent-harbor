@@ -101,7 +101,7 @@ pub struct EnrollErrorBody {
     ///
     /// It is a field rather than a phrase inside `detail` because a daemon has
     /// to put the name in front of a human — on the enrollment row and in
-    /// `ah enroll status` — and scraping it back out of an English sentence
+    /// `ah login status` — and scraping it back out of an English sentence
     /// would make that diagnostic depend on the sentence's wording.
     /// `skip_serializing_if` keeps every body that has no policy behind it
     /// byte-identical to what this route returned before.
@@ -702,7 +702,7 @@ async fn deny_in_tx(
 /// * **Scope** — the resulting executor is owner-scoped: the owner rides on the
 ///   minted token and is written onto `issued_svids` at redemption, and
 ///   placement only considers the executor for that user's own sessions until
-///   `ah enroll share --team <id>` widens it.
+///   `ah login share --team <id>` widens it.
 /// * **Identity** — the `executor_id` is derived from `(tenant, device_id)`, so
 ///   a reaped machine coming back binds to its existing row.
 /// * **Idempotency** — a second mint while a valid SVID is outstanding is
@@ -1081,7 +1081,7 @@ pub struct ShareExecutorResponse {
 ///
 /// Widen an owner-scoped enrollment so placement will also consider it for
 /// sessions requested by live members of `team_id` (§2.4.5's
-/// `ah enroll share --team <id>`).
+/// `ah login share --team <id>`).
 ///
 /// Two independent checks, both against live state rather than a cached claim
 /// (§3.4.1 "evaluated on the receiving server against current DB membership +
@@ -1675,8 +1675,11 @@ async fn handle_svid_renewal(
     if leaf.verify_signature(Some(ca.public_key())).is_err() {
         return refused("the renewal certificate is not signed by this server's executor CA");
     }
-    if !leaf.validity().is_valid() {
-        return refused("the renewal certificate is not valid now");
+    // Identity-Lifetimes.md §2: an expired certificate is still renewable, and
+    // the issuance decides (`rotate_svid_for_identity`); one that is not valid
+    // yet is not.
+    if leaf.validity().not_before.timestamp() > now {
+        return refused("the renewal certificate is not valid yet");
     }
     let Some(spiffe_id) = leaf.subject_alternative_name().ok().flatten().and_then(|san| {
         san.value.general_names.iter().find_map(|name| match name {
@@ -1731,7 +1734,16 @@ async fn handle_svid_renewal(
         }
         return response;
     }
-    match rotate_svid_for_identity(&service, &proof.org_id, &serial_hex, Some(&spiffe_id)).await {
+    match rotate_svid_for_identity(
+        &service,
+        &proof.org_id,
+        &serial_hex,
+        Some(&spiffe_id),
+        "renewal",
+        true,
+    )
+    .await
+    {
         Ok((svid, row)) => {
             info!(
                 target: "ah_audit",
@@ -2187,14 +2199,17 @@ async fn issue_svid_for(
 /// hard deadline. `None` when the deadline has been reached: no SVID, first or
 /// renewed, is issued for a session past it.
 fn svid_lifetime_secs(
-    ttl_secs: i64,
+    configured_secs: Option<i64>,
     session: Option<&ah_local_db::SvidSessionScope>,
     now_unix: i64,
 ) -> Option<i64> {
+    // Identity-Lifetimes.md §2: without a configured lifetime an SVID does not
+    // expire; the issuer caps `i64::MAX` at the unbounded `notAfter`.
+    let lifetime = configured_secs.unwrap_or(i64::MAX);
     match session.and_then(|session| session.deadline) {
-        None => Some(ttl_secs),
+        None => Some(lifetime),
         Some(deadline) if deadline <= now_unix => None,
-        Some(deadline) => Some(ttl_secs.min(deadline - now_unix)),
+        Some(deadline) => Some(lifetime.min(deadline - now_unix)),
     }
 }
 
@@ -2263,7 +2278,7 @@ async fn issue_scoped_svid(
     // Executor-Enrollment §3.1.1, K2, decision D5: a session-scoped SVID never
     // outlives its session's deadline, and none is issued past it.
     let Some(lifetime_secs) = svid_lifetime_secs(
-        service.svid_ttl_secs,
+        service.svid_lifetime_secs,
         session.as_ref(),
         chrono::Utc::now().timestamp(),
     ) else {
@@ -2346,6 +2361,13 @@ async fn issue_scoped_svid(
         spiffe_id = %spiffe_id,
         serial = %issued.serial_hex,
         "issued SVID for cloud-VM enrollment"
+    );
+    log_svid_issued(
+        "enrollment",
+        vm_id,
+        org_id,
+        &issued.serial_hex,
+        issued.not_after_unix,
     );
 
     let body = EnrollResponse {
@@ -2540,7 +2562,7 @@ pub async fn rotate_svid_by_serial(
     tenant: &str,
     serial_hex: &str,
 ) -> Result<Arc<crate::enrollment::svid::IssuedSvid>, RotationError> {
-    rotate_svid_for_identity(service, tenant, serial_hex, None)
+    rotate_svid_for_identity(service, tenant, serial_hex, None, "rotation", false)
         .await
         .map(|(svid, _)| svid)
 }
@@ -2553,6 +2575,11 @@ async fn rotate_svid_for_identity(
     tenant: &str,
     serial_hex: &str,
     expected_spiffe_id: Option<&str>,
+    // How the new SVID is logged: `rotation` or `renewal` (`log_svid_issued`).
+    how: &'static str,
+    // Whether an expired serial may be renewed: only for a renewal, whose
+    // proof is a signature with the serial's own key.
+    renew_expired: bool,
 ) -> Result<(Arc<crate::enrollment::svid::IssuedSvid>, IssuedSvidRow), RotationError> {
     let mut tx = service
         .db
@@ -2588,10 +2615,28 @@ async fn rotate_svid_for_identity(
     if record.revoked_at.is_some() {
         return Err(RotationError::Revoked);
     }
-    // An expired SVID is not renewed: renewal extends a live identity, and
-    // an executor that let its SVID expire re-enrolls.
+    // Identity-Lifetimes.md §2: an expired but unrevoked SVID is renewed, so an
+    // executor that stayed away past its lifetime (a hub too busy to keep its
+    // connection, a machine asleep) renews instead of re-enrolling. Only the
+    // identity's newest issuance renews once expired: a superseded
+    // certificate's key, which may have leaked since, mints nothing. A
+    // rotation, which carries no proof of possession, never renews an expired
+    // serial.
     if record.expires_at <= chrono::Utc::now().timestamp() {
-        return Err(RotationError::Expired);
+        if !renew_expired {
+            return Err(RotationError::Expired);
+        }
+        let superseded = IssuedSvidStore::has_newer_unrevoked_issuance_on(
+            &mut tx,
+            tenant,
+            &record.vm_id,
+            record.issued_at,
+        )
+        .await
+        .map_err(|e| RotationError::Internal(e.to_string()))?;
+        if superseded {
+            return Err(RotationError::Superseded);
+        }
     }
     // Executor-Enrollment §3.1.1: a session-scoped identity lives no longer
     // than its session.
@@ -2606,7 +2651,7 @@ async fn rotate_svid_for_identity(
     // Executor-Enrollment §3.1.1, K2, decision D5: no renewal reaches past the
     // session's hard deadline, and none is issued once it has passed.
     let lifetime_secs = svid_lifetime_secs(
-        service.svid_ttl_secs,
+        service.svid_lifetime_secs,
         record.session.as_ref(),
         chrono::Utc::now().timestamp(),
     )
@@ -2646,6 +2691,15 @@ async fn rotate_svid_for_identity(
         .await
         .map_err(|e| RotationError::Internal(e.to_string()))?;
     tx.commit().await.map_err(|e| RotationError::Internal(e.to_string()))?;
+    // Logged once the new identity is committed, as a rotation or a renewal
+    // (which also logs `executor_svid_renewed` with the old serial).
+    log_svid_issued(
+        how,
+        &row.vm_id,
+        &row.tenant,
+        &svid.serial_hex,
+        svid.not_after_unix,
+    );
     Ok((svid, row))
 }
 
@@ -2657,6 +2711,8 @@ pub enum RotationError {
     Revoked,
     #[error("svid has expired")]
     Expired,
+    #[error("svid has expired and a newer issuance of its identity exists")]
+    Superseded,
     #[error("the session the svid is bound to has ended")]
     SessionEnded,
     #[error("the session the svid is bound to has reached its deadline")]
@@ -2752,6 +2808,31 @@ pub async fn heartbeat(
             presence,
         }),
     )
+}
+
+/// Log `executor_svid_issued` (specs/Fleet-Observability.md § 3.4) for an SVID
+/// handed to an executor: `how` it was issued (`enrollment`, `rotation` or
+/// `renewal`), whose it is and until when it is valid. The certificate and its
+/// key are never logged; the serial names it.
+fn log_svid_issued(
+    how: &'static str,
+    executor_id: &str,
+    org_id: &str,
+    serial_hex: &str,
+    not_after_unix: i64,
+) {
+    let not_after = chrono::DateTime::<chrono::Utc>::from_timestamp(not_after_unix, 0)
+        .map_or_else(|| "not reported".to_string(), |at| at.to_rfc3339());
+    info!(
+        target: "ah_audit",
+        event = "executor_svid_issued",
+        executor_id = %executor_id,
+        how,
+        org_id = %org_id,
+        serial = %serial_hex,
+        not_after = %not_after,
+        "issued an executor SVID"
+    );
 }
 
 #[cfg(test)]
@@ -3009,5 +3090,54 @@ mod byo_tests {
         );
         assert_eq!(org_b_row.source, EnrollmentProvenance::Operator);
         assert_eq!(registry.snapshots_of_executor(executor_id).await.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod svid_logging_tests {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("captured").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// An issued SVID is logged at INFO as `executor_svid_issued` with the
+    /// executor, how it was issued and its expiry as an RFC 3339 time.
+    #[test]
+    fn an_issued_svid_is_logged_with_its_expiry() {
+        let captured = Captured::default();
+        let sink = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || sink.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            super::log_svid_issued("renewal", "exec-1", "org-a", "0a1b", 1_794_067_200);
+        });
+        let text = String::from_utf8_lossy(&captured.0.lock().expect("captured")).into_owned();
+        let issued: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("event=\"executor_svid_issued\""))
+            .collect();
+        assert_eq!(issued.len(), 1, "{text}");
+        for field in [
+            " INFO ",
+            "executor_id=exec-1",
+            "how=\"renewal\"",
+            "org_id=org-a",
+            "serial=0a1b",
+            "not_after=2026-11-07T16:00:00+00:00",
+        ] {
+            assert!(issued[0].contains(field), "{field} missing: {}", issued[0]);
+        }
     }
 }

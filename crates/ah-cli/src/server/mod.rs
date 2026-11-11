@@ -122,7 +122,7 @@ pub enum ServerCommands {
     ///
     /// Reads `$STATE/agent-harbor/enrollment-daemon/enrollments.toml`
     /// and serves the control-socket protocol used by
-    /// `ah enroll {reload,status,pause,resume,…}`. The actual QUIC
+    /// `ah login {reload,status,pause,resume,…}`. The actual QUIC
     /// connection pool lands in M10; M9 ships the CLI surface and
     /// hot-reload plumbing.
     #[command(name = "enrollment-agent")]
@@ -273,7 +273,7 @@ impl ServerArgs {
             Some(ServerCommands::CleanupInstalledVersion(args)) => args.run().await,
             Some(ServerCommands::ActivateRoot(args)) => args.run().await,
             Some(ServerCommands::Footprint(args)) => args.run().await,
-            Some(ServerCommands::SetPassword(args)) => args.run(),
+            Some(ServerCommands::SetPassword(args)) => args.run(config).await,
             // Backwards-compatible flat form `ah server <access-point-flags>`:
             // identical to `ah server start <flags>`, so apply the same
             // SC2 unified-server defaults.

@@ -89,3 +89,15 @@
   The fix belongs with this issue's: tell the row's owner, here the per-user
   daemon over its control socket (or reconcile with paused rows left out of
   =connectable_auto_rows=).
+
+* Note (2026-11-08): =ah enroll= was removed
+
+  Login-First-Onboarding M6 folded =ah enroll= into =ah login=, and every
+  form of =ah enroll= is now an unknown command. Read the commands above,
+  which record what was observed at the time, as their =ah login= forms
+  (CLI/login.md § Planned Changes maps each one):
+  =ah enroll status=, =list=, =pause= and =resume= are =ah login status=,
+  =list=, =pause= and =resume=. M6 phase A (91ad0b39fb) made
+  =ah login status= ask the per-user daemon (=GetFleetEnrollments=) for
+  automatic enrollments; whether that and the pause/resume path resolve this
+  issue has not been re-checked here.

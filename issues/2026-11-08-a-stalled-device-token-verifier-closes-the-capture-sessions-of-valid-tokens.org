@@ -1,0 +1,192 @@
+#+TITLE: A stalled device-token verifier closes the capture sessions of valid tokens, and the agents stay down after it recovers
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-08
+  :observed_in: fleet remote proxy on macbook-2012 (=llm-api-proxy serve-remote=, systemd user unit =agent-harbor-llm-proxy=, =--token-verifier server:=), while the hub ran a session-archive backfill
+  :area: crates/llm-api-proxy/src/remote/server.rs (revalidate_live_tokens, close_sessions_of_token, admission), crates/llm-api-proxy/src/remote/server_verifier.rs (ServerIntrospectionVerifier cache), crates/llm-api-proxy/src/remote/capture.rs (close), crates/llm-api-proxy/src/remote/injection.rs (in-tunnel touch)
+  :related: [[file:2026-11-07-a-session-import-backfill-starves-the-hubs-device-token-introspection.org][the hub-side cause]], [[file:../specs/LLM-Request-Capture.md::#### LRC-AREQ5: A relay whose capture session was closed opens a new one and retries][LRC-AREQ5]]
+  :END:
+
+  The hub that the fleet proxy verifies device tokens with stalled on
+  introspection while it ran a session-archive backfill (now throttled; the
+  hub side is the related issue). Each stall made =serve-remote= close the
+  capture sessions of the tokens it was revalidating. From then on every
+  request of those agents failed (the client saw =ERR_PROXY_TUNNEL=), and an
+  agent recovered only when it was relaunched. The tokens were valid
+  throughout: the hub never said otherwise, it only did not answer in time.
+
+  This issue is about the proxy's policy, not the hub's stall: a hub that is
+  slow for any reason (a backfill, a restart, a database stall) must not
+  take the fleet's running agents down with it.
+
+* Observed
+
+  As relayed by the operator: 63 "device token verifier unavailable" lines in
+  the proxy's journal for the reported incident, sessions closed, agents on
+  =ERR_PROXY_TUNNEL= until relaunched.
+
+  Read-only greps of the same journal (only the verifier and session-close
+  lines, 2026-11-07, times UTC) show the mechanism at work:
+
+  | time   | =cannot revalidate an open connection's device token; closing its capture sessions (fail closed)= | sessions closed, =reason="device token could not be verified"= |
+  |--------+-----------------------------------------------------------------------------------------------------+-----------------------------------------------------------------|
+  | 10:06Z | 1 token                                                                                             | 7 (one device)                                                  |
+  | 10:16Z | 2 tokens                                                                                            | 20 (7 and 13, two devices)                                      |
+  | 10:27Z | 1 token                                                                                             | 3 (one device)                                                  |
+
+  Each warning carries =error=device token verifier unavailable:
+  introspection request: error sending request for url (…)=, the error of a
+  request that did not complete within the client's 10 s budget or could not
+  connect (which of the two was not verified). The same minutes carry
+  hundreds of admission refusals with the same cause (=refused
+  unauthenticated request reason="device token verifier unavailable"=, about
+  300 at 10:06Z and 240 at 10:16Z); a later burst at 19:56Z refused about 130
+  new connections and closed no session. Not verified:
+  - which of these windows is the one the operator reported (none of them
+    has exactly 63 lines);
+  - which relays carried the LRC-AREQ5 reopen (=bda8084e0=, on =agents= since
+    2026-11-07 03:29 +0200) and were started with a
+    =--remote-proxy-capture-session-request= file. A relay without either
+    cannot replace a closed session and needs a relaunch.
+
+* Expected
+
+  The governing text today mandates exactly what happened, so the spec has
+  to change before the code does:
+
+  - [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] § Decisions,
+    Q1: "Device tokens are validated by server introspection; positive
+    answers cached briefly, negative never, outage fails closed".
+  - [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]] §
+    Remote proxy service: "When the server is unreachable or answers anything
+    but an introspection result, the request is refused (=503=): there is no
+    fallback." and "Revalidation fails closed as admission does: when the
+    server cannot be reached and no positive answer younger than the cache
+    TTL is held, the token's capture sessions are closed too, and the device
+    opens a new one once the server answers again."
+  - The same section's account of the 2026-11-06 incident under LRC-AREQ5
+    already records the cost (46 sessions on 5 devices closed by a 30 s hub
+    stall) and the gap ("This section already said that the device opens a
+    new session, but no relay did"). LRC-AREQ5 repairs the relay for new
+    tunnels but leaves a request inside an already-open tunnel answered
+    =502= =remote_proxy_capture_session_expired= ("Out of scope").
+  - [[file:../specs/Remote-LLM-Proxy-Trust.md][Remote-LLM-Proxy-Trust.md]] §
+    Device authentication requires only that "the proxy rejects missing,
+    expired or revoked tokens before any upstream connection". A token the
+    proxy could not check in the last 10 s is none of these.
+
+  What the operator expects, which the spec does not yet say:
+  - a slow or unavailable verifier does not tear down an established session
+    whose token was verified;
+  - it does not make a session unrecoverable: once the verifier answers,
+    everything works without a restart or relaunch;
+  - a token the hub actually rejects (revoked, expired, unknown) is still
+    refused, and its sessions are still closed.
+
+  The spec is not silent but contradicts the expectation, so this needs a
+  new decision (Q117, below).
+
+* Where to look
+
+  1. *Admission.* =handle_connection= (=server.rs=, around line 1051) calls
+     =authenticate= (=auth.rs=), which maps any =VerifierError= to
+     =AuthFailure::Unavailable=; =respond_auth_failure= answers =503= with the
+     plain-text body =device token verifier unavailable=. Each new
+     connection whose token is not in the positive cache sends its own
+     introspection: there is no coalescing, so during a stall every
+     connection of every device queues another request at the hub (the
+     hundreds of refusals per minute above).
+  2. *The cache.* =ServerIntrospectionVerifier::ask= (=server_verifier.rs=)
+     answers from a positive cache while it is younger than
+     =--token-cache-ttl= (default 30 s, =DEFAULT_TOKEN_CACHE_TTL=); past the
+     TTL, =cached= /removes/ the entry, so a stall longer than the remainder
+     of the TTL leaves no record that the token was ever accepted. The
+     introspection request has =DEFAULT_SERVER_TIMEOUT= (10 s) and is not
+     retried; every transport error, timeout or non-2xx becomes
+     =VerifierError::Unavailable=.
+  3. *The close.* A task started in =RemoteProxyServer::run= (=server.rs=,
+     around line 940) calls =revalidate_live_tokens= every
+     =--token-revalidate-interval= (default 30 s) for every token an open
+     connection holds (=LiveTokens=). Its =Err(error)= arm logs =cannot
+     revalidate an open connection's device token; closing its capture
+     sessions (fail closed)= and calls =close_sessions_of_token(shared,
+     &digest, "device token could not be verified")= — the same call the
+     =Rejected= arm makes. The cache TTL equals the revalidation interval,
+     so a tick usually finds the entry lapsed and goes to the hub; one
+     tick that meets a stall closes the sessions.
+  4. *Why it does not heal.* =CaptureSessions::close_bound_to_token=
+     (=capture.rs=) drops each session from the table and =CaptureSession::close=
+     renames =session.json= to =session.closed.json=: the close is
+     permanent and survives a proxy restart. Afterwards:
+     - every request inside a tunnel already open under the session gets
+       =502= =remote_proxy_capture_session_expired= from =CaptureSession::touch=
+       (=injection.rs=, the two =self.session.touch()= sites) for as long as
+       the agent keeps that connection, which the relay cannot see (spec:
+       "Out of scope");
+     - every new =CONNECT= naming the session is refused =403=
+       =remote_proxy_capture_session_expired= by =bound_session= (=server.rs=),
+       which the agent sees as =ERR_PROXY_TUNNEL= unless its relay reopens a
+       session (LRC-AREQ5, which needs a relay build carrying it and a launch
+       that wrote =capture-session-request.json=; while the verifier is still
+       down the reopen request itself is refused =503= and is tried again
+       only after 10 s).
+     The verifier recovering changes none of this, which is why a relaunch
+     (a new capture session) was the only way back.
+
+* Decision
+
+  Operator decision Q117 (2026-11-10), recorded in
+  =specs/Remote-LLM-Proxy.md= § Decisions, with the normative text in
+  =specs/LLM-Request-Capture.md= § Remote proxy service, "Hub outages"
+  (=#device-token-hub-outages=). It replaces Q1's "outage fails closed". A
+  ten-minute grace period with suspension was proposed here first, and the
+  operator rejected it: revoking a device credential is extremely rare,
+  while hub downtime is common, especially during development.
+
+  - When the server does not answer an introspection, the proxy accepts a
+    token on the last answer the server gave that accepted it, for as long
+    as the server stays silent. There is no grace limit and no suspension.
+    An unreachable server never closes a session and never refuses a
+    request.
+  - The positive cache is unchanged (=--token-cache-ttl=, 600 s on the
+    fleet). Past its TTL a token is still asked about again. Only an ask
+    that gets no answer falls back to the last good answer.
+  - Only the server's answer ends a token: revoked, expired or unknown, at
+    admission or at revalidation. That answer means =401=, the token's
+    capture sessions closed, and its last good answer dropped.
+  - Two points the decision leaves implicit, and how the spec settles them:
+    1. An =expires_at= that the last good answer carried is honoured. Once
+       it has passed, an unanswered ask treats the token as expired,
+       because the expiry is the server's own answer.
+    2. The last good answers are bounded by the cache limit (4096), and the
+       answer of a token that an open connection holds is never evicted.
+  - A token the proxy never had a good answer for, asked about while the
+    server is down, is refused =503=
+    =remote_proxy_token_verifier_unavailable=, which names the cause.
+  - Cost, stated in the spec: during a server outage a revoked token keeps
+    working until the server answers again.
+  - Observability: the first stale answer of an outage logs one =warn= line,
+    and recovery logs an =info= line; neither names a token. The status
+    document gains =verifier= (=last_good_tokens=, =stale_acceptances=,
+    =unanswered_since=), and the metrics gain
+    =token_verifier_last_good_tokens= and
+    =token_verifier_stale_acceptances_total=.
+  - Restarts (operator decision, 2026-11-10): the last good answers are
+    kept in =device-token-answers.json= (mode =0600=) in the proxy's
+    =--state-dir= as token digests, device ids and expiries, never tokens,
+    and loaded at start, so a proxy restarted during a server outage still
+    serves known-good tokens. Additions are written debounced (5 s),
+    removals at once; expired entries are dropped at load; an unusable file
+    is logged and treated as empty. A revoked token therefore also survives
+    a restart during an outage.
+
+  The issue stays *open* until a fix is implemented, tested and deployed to
+  the fleet proxy.
+
+* Not covered by the decision
+
+  - The hub's own stall (the related issue, FSA13).
+  - Relays launched before LRC-AREQ5, whose already closed sessions stay
+    closed; they need one relaunch after the fix is deployed.

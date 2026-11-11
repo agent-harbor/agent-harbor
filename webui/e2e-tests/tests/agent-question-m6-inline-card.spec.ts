@@ -121,20 +121,32 @@ test.describe('AQA M6 — inline AGENT QUESTION card', () => {
 
     await page.goto(`/tasks/${SESSION_ID}`, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => document.body.dataset['hydrated'] === 'true');
-    await expect(page.getByTestId('task-details')).toBeVisible();
+    await expect(page.locator('[data-testid="task-details"]:visible')).toBeVisible();
+
+    // A coding session opens on its Terminal (specs/WebUI-PRD.md, "View switch"),
+    // where the agent's own TUI shows a question and takes the answer. This spec
+    // is about the inline card, which lives in the Activity timeline, so the viewer
+    // chooses Activity: "a click on either tab is the viewer's choice". (The mock
+    // harness has no PTY, so there is no TUI to answer through.)
+    await page.locator('[data-testid="center-view-tab-activity"]:visible').click();
 
     // The inline card renders, distinct from a feedback card.
-    const card = page.getByTestId('agent-question-card');
+    const card = page.locator('[data-testid="agent-question-card"]:visible');
     await expect(card).toBeVisible();
     await expect(card).toHaveAttribute('data-question-kind', 'single_choice');
-    await expect(page.getByTestId('agent-question-blocked-banner')).toBeVisible();
+    await expect(
+      page.locator('[data-testid="agent-question-blocked-banner"]:visible'),
+    ).toBeVisible();
     // It is NOT a feedback card.
-    await expect(page.getByTestId('feedback-request-card')).toHaveCount(0);
+    await expect(page.locator('[data-testid="feedback-request-card"]:visible')).toHaveCount(0);
 
     // Answer via the single-choice radio, then submit.
-    await expect(page.getByTestId('agent-question-radio')).toHaveCount(2);
-    await page.getByTestId('agent-question-radio').filter({ hasText: 'SQLite' }).click();
-    await page.getByTestId('agent-question-submit').click();
+    await expect(page.locator('[data-testid="agent-question-radio"]:visible')).toHaveCount(2);
+    await page
+      .locator('[data-testid="agent-question-radio"]:visible')
+      .filter({ hasText: 'SQLite' })
+      .click();
+    await page.locator('[data-testid="agent-question-submit"]:visible').click();
 
     // The answer reached the respond/deliver seam shaped by option id.
     await expect.poll(() => answered).not.toBeNull();
@@ -178,21 +190,25 @@ test.describe('AQA M6 — inline AGENT QUESTION card', () => {
           waitUntil: 'domcontentloaded',
         });
         await page.waitForFunction(() => document.body.dataset['hydrated'] === 'true');
-        await expect(page.getByTestId('shared-session-view')).toBeVisible();
-        const card = page.getByTestId('agent-question-card');
+        await expect(page.locator('[data-testid="shared-session-view"]:visible')).toBeVisible();
+        const card = page.locator('[data-testid="agent-question-card"]:visible');
         await expect(card).toBeVisible();
         await expect(card).toContainText('Postgres');
         await expect(card).toContainText('SQLite');
         await expect(card.getByRole('button')).toHaveCount(0);
         await expect(card.getByRole('radio')).toHaveCount(0);
-        await expect(page.getByTestId('agent-question-submit')).toHaveCount(0);
+        await expect(page.locator('[data-testid="agent-question-submit"]:visible')).toHaveCount(0);
         if (resolved) {
-          await expect(page.getByTestId('agent-question-blocked-banner')).toHaveCount(0);
-          await expect(page.getByTestId('agent-question-answered')).toBeVisible();
+          await expect(
+            page.locator('[data-testid="agent-question-blocked-banner"]:visible'),
+          ).toHaveCount(0);
+          await expect(
+            page.locator('[data-testid="agent-question-answered"]:visible'),
+          ).toBeVisible();
         } else {
-          await expect(page.getByTestId('agent-question-blocked-banner')).toHaveText(
-            'Agent is waiting for an answer',
-          );
+          await expect(
+            page.locator('[data-testid="agent-question-blocked-banner"]:visible'),
+          ).toHaveText('Agent is waiting for an answer');
         }
       } finally {
         await context.cleanup();

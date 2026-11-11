@@ -837,6 +837,7 @@ fn continuation_session(
         .unwrap_or(ah_domain_types::AgentSoftware::Claude);
     crate::models::InternalSession {
         extras_request: None,
+        manager_request: None,
         provisioned_workspace_cleanup: None,
         session: Session {
             id: session_id.to_string(),
@@ -895,6 +896,7 @@ fn continuation_session(
             head_snapshot: None,
             activity: Default::default(),
             description: None,
+            handle: None,
             withheld: Vec::new(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{session_id}"),

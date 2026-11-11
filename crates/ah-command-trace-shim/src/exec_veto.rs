@@ -54,8 +54,8 @@ use std::time::Duration;
 
 use ah_command_trace_client::{ClientConfig, CommandTraceClient};
 use ah_command_trace_proto::exec_veto::{
-    DEFAULT_EXEC_VETO_TIMEOUT, EXEC_VETO_ENV, EXEC_VETO_TIMEOUT_ENV, classify, render_refusal_line,
-    veto_enabled_by,
+    DEFAULT_EXEC_VETO_TIMEOUT, EXEC_VETO_ENV, EXEC_VETO_SESSION_ENV, EXEC_VETO_SOCKET_ENV,
+    EXEC_VETO_TIMEOUT_ENV, classify, render_refusal_line, veto_enabled_by,
 };
 use ah_command_trace_proto::{ExecCheckRequest, command_id_for_pid};
 use once_cell::sync::OnceCell;
@@ -87,49 +87,142 @@ static CONFIG: OnceCell<Option<VetoConfig>> = OnceCell::new();
 static REFUSAL_WRITTEN: AtomicBool = AtomicBool::new(false);
 
 /// The veto's configuration, or `None` when this process is not running under
-/// it. Read from the environment on first use and latched for the lifetime of
-/// the process.
+/// it. Latched when the shim loads ([`latch`], called from its constructor):
+/// read on first use instead, a command could unset the switch in its own
+/// environment before its first exec and meet no veto, and an exec hook in a
+/// forked child would initialise it there.
 pub fn config() -> Option<&'static VetoConfig> {
-    CONFIG
-        .get_or_init(|| {
-            let enabled = std::env::var(EXEC_VETO_ENV)
-                .map(|value| veto_enabled_by(&value))
-                .unwrap_or(false);
-            if !enabled {
-                return None;
-            }
-            let socket_path = std::env::var(crate::core::ENV_SOCKET).ok().filter(|p| !p.is_empty());
-            let timeout = std::env::var(EXEC_VETO_TIMEOUT_ENV)
-                .ok()
-                .and_then(|value| value.trim().parse::<u64>().ok())
-                .filter(|millis| *millis > 0)
-                .map_or(DEFAULT_EXEC_VETO_TIMEOUT, Duration::from_millis);
-            Some(VetoConfig {
-                // An enabled veto with no socket configured is still a live
-                // veto: it has nowhere to ask, so it refuses. Recording the
-                // empty path keeps that path through the same code.
-                socket_path: socket_path.unwrap_or_default(),
-                timeout,
-                session_id: std::env::var("AH_SESSION_ID")
-                    .map(String::into_bytes)
-                    .unwrap_or_default(),
-            })
-        })
-        .as_ref()
+    CONFIG.get_or_init(read_config).as_ref()
+}
+
+/// Latch the veto's configuration, and declare its variables to the hooks as
+/// one pinned group, armed when the veto is on: every child then gets this
+/// process's values, absences included, whatever environment its exec is
+/// given (`specs/Command-Execution-Tracing.md` § 8). Call from the shim's
+/// constructor, before any hook can run an exec.
+pub fn latch() {
+    let armed = config().is_some();
+    #[cfg(target_os = "linux")]
+    if armed {
+        crate::image_judge::latch();
+        own_library::latch();
+    }
+    #[cfg(any(target_env = "gnu", target_os = "macos", target_os = "ios"))]
+    stackable_hooks::declare_pinned_group(
+        ah_command_trace_proto::exec_veto::EXEC_VETO_PINNED_SET,
+        armed,
+    );
+    #[cfg(not(any(target_env = "gnu", target_os = "macos", target_os = "ios")))]
+    let _ = armed;
+}
+
+fn read_config() -> Option<VetoConfig> {
+    let enabled = crate::fork_window::var(EXEC_VETO_ENV)
+        .map(|value| veto_enabled_by(&value))
+        .unwrap_or(false);
+    if !enabled {
+        return None;
+    }
+    // The veto's own endpoint, never the trace socket: a caller may
+    // point tracing elsewhere, never the veto.
+    let socket_path = crate::fork_window::var(EXEC_VETO_SOCKET_ENV).filter(|p| !p.is_empty());
+    let timeout = crate::fork_window::var(EXEC_VETO_TIMEOUT_ENV)
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|millis| *millis > 0)
+        .map_or(DEFAULT_EXEC_VETO_TIMEOUT, Duration::from_millis);
+    Some(VetoConfig {
+        // An enabled veto with no socket configured is still a live
+        // veto: it has nowhere to ask, so it refuses. Recording the
+        // empty path keeps that path through the same code.
+        socket_path: socket_path.unwrap_or_default(),
+        timeout,
+        session_id: crate::fork_window::var(EXEC_VETO_SESSION_ENV)
+            .map(String::into_bytes)
+            .unwrap_or_default(),
+    })
+}
+
+/// How the exec call being judged finds its file.
+#[cfg(target_os = "linux")]
+pub use crate::image_judge::Lookup;
+
+/// How the exec call being judged finds its file (images are judged on
+/// Linux only; the macOS judgment is S5's).
+#[cfg(not(target_os = "linux"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lookup {
+    /// The path as given.
+    AsGiven,
+    /// A name without `/` is searched in `PATH`.
+    Search {
+        /// Whether the `exec*p` retry through `/bin/sh` applies.
+        shell_fallback: bool,
+    },
 }
 
 /// Must this exec be refused?
 ///
 /// `program` is the executable the hook was given (`rm`, `/bin/rm`, `./rm`)
-/// and `argv` the argument vector it was given. `true` means the hook must
-/// **not** call the real exec: the refusal line has already been written to
-/// stderr, and the hook's remaining job is to report `EPERM` to its caller.
+/// and `argv` the argument vector it was given; `lookup` says how the call
+/// finds the file (`execve` takes the path as given, `execvp` searches
+/// `PATH`, `execveat` resolves against a descriptor). `true` means the hook
+/// must **not** call the real exec: the refusal line has already been written
+/// to stderr, and the hook's remaining job is to report `EPERM` to its
+/// caller.
 ///
 /// # Safety
 ///
 /// `program` and `argv` must satisfy the validity requirements of the
 /// exec/spawn call they come from.
-pub unsafe fn refuse_before_exec(program: *const c_char, argv: *const *mut c_char) -> bool {
+pub unsafe fn refuse_before_exec(
+    program: *const c_char,
+    argv: *const *mut c_char,
+    lookup: Lookup,
+) -> bool {
+    unsafe { refuse_in(program, argv, None, lookup) }
+}
+
+/// [`refuse_before_exec`] for a `posix_spawn`: when the spawn's file actions
+/// change directory, the operands are judged against that directory, and a
+/// destructive-class spawn into a directory that cannot be named is refused
+/// (`specs/Command-Execution-Tracing.md` § 8).
+///
+/// # Safety
+///
+/// As [`refuse_before_exec`]; `file_actions` is the spawn's.
+pub unsafe fn refuse_before_spawn(
+    program: *const c_char,
+    argv: *const *mut c_char,
+    file_actions: *const libc::posix_spawn_file_actions_t,
+    lookup: Lookup,
+) -> bool {
+    #[cfg(target_os = "linux")]
+    let directory = crate::spawn_chdir::directory_for(file_actions);
+    #[cfg(not(target_os = "linux"))]
+    let directory = {
+        let _ = file_actions;
+        None
+    };
+    unsafe { refuse_in(program, argv, directory, lookup) }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod spawn_directory {
+    /// Spawn directories are recorded on Linux only.
+    #[derive(Clone, Debug)]
+    pub enum SpawnDirectory {}
+}
+#[cfg(target_os = "linux")]
+use crate::spawn_chdir::SpawnDirectory;
+#[cfg(not(target_os = "linux"))]
+use spawn_directory::SpawnDirectory;
+
+unsafe fn refuse_in(
+    program: *const c_char,
+    argv: *const *mut c_char,
+    directory: Option<SpawnDirectory>,
+    lookup: Lookup,
+) -> bool {
     let Some(config) = config() else {
         return false;
     };
@@ -138,6 +231,66 @@ pub unsafe fn refuse_before_exec(program: *const c_char, argv: *const *mut c_cha
     }
     let program_bytes = unsafe { CStr::from_ptr(program) }.to_bytes().to_vec();
     let args = unsafe { collect_args(argv) };
+
+    // Everything below — reading the image, the round trip, the stderr write
+    // — goes through hooked libc calls; the guard keeps them from re-entering
+    // the trace path. Without the guard we could not ask at all — and "could
+    // not ask" is a refusal, so losing it would turn every nested call into a
+    // denial.
+    let _guard = TraceGuard::try_enter();
+
+    // The file the exec will really run: the target of a descriptor path
+    // (`fexecve`), of `execveat`'s descriptor, or the `PATH` entry a bare
+    // name finds — judged by what it is, not by the name the call used.
+    #[cfg(target_os = "linux")]
+    let image = {
+        let from = match &directory {
+            Some(SpawnDirectory::Known(dir)) => Some(dir.as_path()),
+            _ => None,
+        };
+        crate::image_judge::resolve(&program_bytes, lookup, from)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let _ = lookup;
+
+    // Two refusals that are not about the command but about whether its
+    // children could still be checked at all (Command-Execution-Tracing.md
+    // § 8): this library's own file replaced or removed since it loaded
+    // (a child could not load it), or a shell — the image, a `#!`
+    // interpreter, the `exec*p` fallback — it cannot load into.
+    #[cfg(target_os = "linux")]
+    {
+        let unhookable = own_library::changed_since_load().or_else(|| {
+            image.as_ref().and_then(|image| {
+                crate::image_judge::unhookable(image, args.first().map(Vec::as_slice), lookup)
+            })
+        });
+        if let Some(reason) = unhookable {
+            write_refusal(&args, reason);
+            return true;
+        }
+    }
+
+    // The name the classifier knows the exec by. A file reached through a
+    // descriptor or `execveat` is named by its own path (`/proc/self/fd/7`
+    // says nothing); a dynamic linker under another name is classified as
+    // the linker it is, and named so to the server, which classifies the
+    // same request.
+    #[cfg(target_os = "linux")]
+    let program_bytes = {
+        use std::os::unix::ffi::OsStrExt as _;
+        let name = match &image {
+            Some(image)
+                if image.name != image.open.as_os_str().as_bytes()
+                    || matches!(lookup, Lookup::At { .. }) =>
+            {
+                image.name.clone()
+            }
+            _ => program_bytes,
+        };
+        crate::image_judge::classification_name(&name, image.as_ref().map(|i| i.open.as_path()))
+    };
+
     // The destructive-class test: basename comparisons — the image, then
     // `argv[0]`, then a wrapper chain — plus an argv scan for `find` and
     // `git`. Everything else returns here.
@@ -145,13 +298,24 @@ pub unsafe fn refuse_before_exec(program: *const c_char, argv: *const *mut c_cha
         return false;
     }
 
-    // The round trip and the stderr write both go through hooked libc calls;
-    // the guard keeps them from re-entering the trace path. Without the guard
-    // we could not ask at all — and "could not ask" is a refusal, so losing
-    // it would turn every nested call into a denial.
-    let _guard = TraceGuard::try_enter();
+    // Where relative operands resolve: the spawn's directory when its file
+    // actions change it, this process's otherwise.
+    let cwd = match directory {
+        None => get_current_dir(),
+        #[cfg(target_os = "linux")]
+        Some(SpawnDirectory::Known(dir)) => dir.as_os_str().as_encoded_bytes().to_vec(),
+        #[cfg(target_os = "linux")]
+        Some(SpawnDirectory::Unknown) => {
+            write_refusal(
+                &args,
+                "the directory this spawn changes into cannot be named, so its operands cannot \
+                 be judged",
+            );
+            return true;
+        }
+    };
 
-    let reason = match verdict(config, &program_bytes, &args) {
+    let reason = match verdict(config, &program_bytes, &args, &cwd) {
         Ok(None) => return false,
         Ok(Some(reason)) => reason,
         Err(reason) => reason,
@@ -167,6 +331,7 @@ fn verdict(
     config: &VetoConfig,
     program: &[u8],
     args: &[Vec<u8>],
+    cwd: &[u8],
 ) -> Result<Option<String>, String> {
     if config.socket_path.is_empty() {
         return Err(
@@ -197,7 +362,7 @@ fn verdict(
             command_id: command_id_for_pid(pid),
             pid,
             ppid,
-            cwd: get_current_dir(),
+            cwd: cwd.to_vec(),
             executable: program.to_vec(),
             args: args.to_vec(),
             session_id: config.session_id.clone(),
@@ -285,5 +450,108 @@ mod tests {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::EPERM)
         );
+    }
+}
+
+/// This library's own file, as it was when the process loaded it.
+///
+/// A child loads the library from the path in its `LD_PRELOAD`, and the
+/// dynamic linker skips an entry it cannot open with only a warning — the
+/// child then runs unhooked. So before every veto-armed exec the hook checks
+/// that the file is still the one this process loaded, and refuses the exec
+/// when it is not: a session that can no longer hook its children stops
+/// loudly (`specs/Command-Execution-Tracing.md` § 8, "The library a child
+/// loads is the session's own copy").
+///
+/// The stamp is device, inode, size, modification time **and status-change
+/// time**. The session's copy belongs to the agent's own user, who can make
+/// it writable, rewrite it in place to the same size and put the old
+/// modification time back (`touch -r`); every one of those steps sets
+/// `st_ctime` to now, and nothing lets an unprivileged user set it back
+/// (inode(7), <https://man7.org/linux/man-pages/man7/inode.7.html>). A library
+/// whose file cannot be named at all — `dladdr` fails, or names it by a
+/// relative path a child in another directory would not find — fails closed.
+#[cfg(target_os = "linux")]
+mod own_library {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::MetadataExt as _;
+    use std::path::PathBuf;
+
+    use once_cell::sync::OnceCell;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Stamp {
+        dev: u64,
+        ino: u64,
+        size: u64,
+        mtime: (i64, i64),
+        ctime: (i64, i64),
+    }
+
+    struct Loaded {
+        path: PathBuf,
+        stamp: Stamp,
+    }
+
+    static LOADED: OnceCell<Option<Loaded>> = OnceCell::new();
+
+    fn stamp(path: &std::path::Path) -> Option<Stamp> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(Stamp {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            size: metadata.size(),
+            mtime: (metadata.mtime(), metadata.mtime_nsec()),
+            ctime: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+
+    /// Record this library's path and file, from the shim's constructor.
+    pub fn latch() {
+        LOADED.get_or_init(|| {
+            let mut info = std::mem::MaybeUninit::<libc::Dl_info>::uninit();
+            // SAFETY: dladdr on an address inside this library.
+            let found = unsafe { libc::dladdr(latch as *const libc::c_void, info.as_mut_ptr()) };
+            if found == 0 {
+                return None;
+            }
+            // SAFETY: dladdr filled `info`; dli_fname is a C string or NULL.
+            let name = unsafe { info.assume_init() }.dli_fname;
+            if name.is_null() {
+                return None;
+            }
+            let path = PathBuf::from(std::ffi::OsStr::from_bytes(
+                unsafe { CStr::from_ptr(name) }.to_bytes(),
+            ));
+            if !path.is_absolute() {
+                return None;
+            }
+            let stamp = stamp(&path)?;
+            Some(Loaded { path, stamp })
+        });
+    }
+
+    /// Why the exec must be refused, when this library's file is no longer
+    /// the one this process loaded, or could never be named. Called only in
+    /// a veto-armed process, which latched it at load.
+    pub fn changed_since_load() -> Option<&'static str> {
+        let Some(Some(loaded)) = LOADED.get() else {
+            return Some(
+                "the exec-time veto's library file could not be named when it loaded, so a child \
+                 might not load it and would meet no veto",
+            );
+        };
+        match stamp(&loaded.path) {
+            Some(now) if now == loaded.stamp => None,
+            Some(_) => Some(
+                "the exec-time veto's library was replaced since this session loaded it, so a \
+                 child could not be checked",
+            ),
+            None => Some(
+                "the exec-time veto's library is gone, so a child could not load it and would \
+                 meet no veto",
+            ),
+        }
     }
 }

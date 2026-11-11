@@ -2352,6 +2352,9 @@ mod tests {
                                     format!("Bearer {}", token(PRIMARY)),
                                 )]),
                                 auth_mode: AuthMode::OAuthSubscription,
+                                // The subscription path is what this harness
+                                // switches; it opts into cloaking (ACS-M2).
+                                cloaking: true,
                                 browser_backend: None,
                             },
                             alternate_credentials: Vec::new(),

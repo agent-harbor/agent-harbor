@@ -165,7 +165,7 @@ const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
 /// platform one, because the package is reachable from the parent's cargo graph
 /// (`ah-platform-api` arrives as a path dependency of `ah-rest-server`).
 const SHARED_PGCRYPTO_AUTHORITY_PLATFORM_SELECTORS: &[&str] = &[
-    "(package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))",
+    "(package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m29_c4_byos_session_e2e|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))",
 ];
 /// Platform selectors that must appear ONLY in the platform configs, and must
 /// NOT be added to `.config/nextest.toml`.
@@ -221,6 +221,7 @@ const SHARED_PGCRYPTO_AUTHORITY_PLATFORM_BINARIES: &[&str] = &[
     "pm1_extra_entitlement_pg",
     "sso_secrets_pg",
     "team_integration",
+    "tpwi_m29_c4_byos_session_e2e",
     "tpwi_m2_security_scoped_tables",
     "ws15_share_backends_pg",
 ];
@@ -625,6 +626,12 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         // `link_spans_persist` sibling above.
         path: "crates/ah-recorder/tests/m13_service_token_guard.rs",
         filter_fragments: &["package(ah-recorder) & binary(m13_service_token_guard)"],
+    },
+    CoveredPtySource {
+        // Starts a real `PassthroughRecorder` with a shell on a PTY to prove a
+        // follower's resize reaches the PTY (TSIZE-AREQ5).
+        path: "crates/ah-recorder/tests/passthrough_resize_reaches_pty.rs",
+        filter_fragments: &["package(ah-recorder) & binary(passthrough_resize_reaches_pty)"],
     },
     CoveredPtySource {
         path: "crates/ah-mux/src/iterm2.rs",

@@ -63,16 +63,7 @@ pub(crate) fn spawn_activity_scheduler(
 /// co-owned native SessionViewer across the `spawn_blocking` boundary (the
 /// `Rc<RefCell<TerminalState>>` itself is not `Send`).
 fn dump_terminal_state_bytes(state: &Rc<RefCell<TerminalState>>) -> Vec<u8> {
-    let ts = state.borrow();
-    let total = ts.total_output_lines_in_memory();
-    let mut out: Vec<u8> = Vec::new();
-    for i in 0..total {
-        if i > 0 {
-            out.extend_from_slice(b"\r\n");
-        }
-        out.extend_from_slice(&ts.line_content_formatted(ah_recorder::InMemoryLineIndex(i)));
-    }
-    out
+    state.borrow().snapshot_formatted()
 }
 
 /// The view `deps.ui_mode` starts on.
@@ -140,9 +131,65 @@ struct ViewerSessionParts {
     show_task_entry: bool,
     session_id: Option<String>,
     agent_display_name: Option<String>,
+    status_row_facts: crate::session_viewer_deps::SessionStatusRowFacts,
     keystroke_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     acp_agent_name: Option<String>,
     shared_view_banner: Option<String>,
+}
+
+/// Session-Sharing M14: over a follower, back the native viewer's
+/// snapshot-moment scrubbing with the M13 moment-index RPC (reconciled with
+/// any live-observed markers on the passthrough grid `live`) instead of the
+/// empty local `all_snapshots()`. The leader (no moment index supplied) keeps
+/// the default local moment source — an explicit leader-vs-follower decision.
+fn install_rpc_moment_index(
+    session: &mut crate::switchable::SwitchableSession,
+    index: &ah_rest_api_contract::RecordingMomentIndexResponse,
+    live: Rc<RefCell<TerminalState>>,
+    earliest_buffered_byte: u64,
+) {
+    use crate::view_model::moment_source::RpcMomentSource;
+    let source = RpcMomentSource::from_response(index).with_live(live);
+    session.native_mut().set_moment_source(Box::new(source));
+    session.native_mut().set_earliest_buffered_byte(earliest_buffered_byte);
+    // Session-Sharing M16: carry each moment's AgentHarborFS-snapshot correlation
+    // so seeking a terminal moment resolves the filesystem state to
+    // browse/diff at that moment.
+    session.native_mut().set_moment_fs_correlation(index);
+    tracing::debug!(
+        moments = index.moments.len(),
+        earliest_buffered_byte,
+        "session-viewer(M14): follower scrubbing backed by RPC moment index"
+    );
+}
+
+/// Take every update `updates` holds now, queue its sizes in `sequencer`, and
+/// size the native grid to each one due before the next output chunk. The
+/// grid is the agent's: its output is drawn for the agent's width, and a grid
+/// of another width wraps every line. Returns the moment indexes drained on
+/// the way, for the caller to install.
+fn apply_agent_grid_resizes(
+    session: &mut crate::switchable::SwitchableSession,
+    sequencer: &mut crate::follower_updates::ResizeSequencer,
+    updates: &chan::Receiver<crate::follower_updates::FollowerUpdate>,
+) -> Vec<ah_rest_api_contract::RecordingMomentIndexResponse> {
+    use crate::follower_updates::FollowerUpdate;
+    let mut indexes = Vec::new();
+    while let Ok(update) = updates.try_recv() {
+        match update {
+            FollowerUpdate::AgentGridResize(resize) => sequencer.push(resize),
+            FollowerUpdate::MomentIndex(index) => indexes.push(*index),
+        }
+    }
+    for (cols, rows) in sequencer.due() {
+        tracing::debug!(
+            cols,
+            rows,
+            "session-viewer: sizing the native grid to the agent's"
+        );
+        session.resize_native_grid(cols, rows);
+    }
+    indexes
 }
 
 /// Build the switchable session the viewer loop drives: the native
@@ -167,6 +214,7 @@ fn build_viewer_session(
         show_task_entry,
         session_id,
         agent_display_name,
+        status_row_facts,
         keystroke_tx,
         acp_agent_name,
         shared_view_banner,
@@ -226,6 +274,11 @@ fn build_viewer_session(
     // switch affordance (e.g. " F4 Switch to Codex TUI "); falls back to
     // "Native" when unknown.
     session.set_agent_display_name(agent_display_name);
+    // The status row's gutter follows the session's agent and its changes
+    // segment the session's snapshot mode (`specs/Session-Viewer-Status-Bar.md`
+    // SVSB-AREQ1, SVSB-AREQ5).
+    session.set_status_row_agent(status_row_facts.agent_software);
+    session.set_fs_snapshot_mode(status_row_facts.fs_snapshot_mode);
     // For structured-only ACP sessions (no native view), name the bridged ACP
     // agent in the passive footer label (e.g. " Codex (ACP) "). A no-op for
     // record/replay sessions (`None`), which draw the switch affordance instead.
@@ -262,6 +315,7 @@ pub fn build_session_viewer_switchable(
         show_task_entry: deps.show_task_entry,
         session_id: deps.session_id.clone(),
         agent_display_name: deps.agent_display_name.clone(),
+        status_row_facts: deps.status_row_facts,
         keystroke_tx: deps.keystroke_tx.clone(),
         // `run_session_viewer` never shows the passive ACP label.
         acp_agent_name: None,
@@ -296,6 +350,7 @@ pub async fn run_session_viewer(deps: AgentSessionDependencies) -> anyhow::Resul
         deps.session_share_api,
         deps.session_id,
         deps.agent_display_name,
+        deps.status_row_facts,
         deps.live_pty_rx,
         deps.keystroke_tx,
         // The record/replay path always has a native view and draws the switch
@@ -312,6 +367,7 @@ pub async fn run_session_viewer(deps: AgentSessionDependencies) -> anyhow::Resul
         deps.recording_seek_rpc,
         deps.earliest_buffered_byte,
         deps.backlog_floor_rx,
+        deps.follower_updates_rx,
     )
     .await
 }
@@ -393,6 +449,7 @@ pub fn build_follower_session_view_deps(
         session_share_api: Some(share_api),
         session_id: Some(session_id.into()),
         agent_display_name: None,
+        status_row_facts: Default::default(),
         live_pty_rx: Some(live_pty_rx),
         keystroke_tx: Some(keystroke_tx),
         recording_moment_index,
@@ -402,6 +459,7 @@ pub fn build_follower_session_view_deps(
         // advertises it on attach.
         earliest_buffered_byte: 0,
         backlog_floor_rx: Some(backlog_floor_rx),
+        follower_updates_rx: None,
         // The caller attaches the session's structured event stream for the
         // Agent Activity view (`ah session view` does, from its REST server).
         live_session_event_rx: None,
@@ -500,6 +558,7 @@ pub fn build_shared_view_session_deps(
         session_share_api: None,
         session_id: Some(descriptor.session_id.clone()),
         agent_display_name: None,
+        status_row_facts: Default::default(),
         // No native PTY passthrough and no keystroke forwarding (read-only).
         live_pty_rx: None,
         keystroke_tx: None,
@@ -507,6 +566,7 @@ pub fn build_shared_view_session_deps(
         recording_seek_rpc: None,
         earliest_buffered_byte: 0,
         backlog_floor_rx: None,
+        follower_updates_rx: None,
         // The joined shared-session event stream — the sole data source here.
         live_session_event_rx: Some(session_event_rx),
         // The footer banner: passive "viewing …" for a read-only view, or the
@@ -735,6 +795,9 @@ pub fn run_agent_activity_on_thread(params: AgentActivityParams) -> anyhow::Resu
         params.session_share_api,
         params.session_id,
         params.agent_display_name,
+        // Structured-only ACP sessions: no native view whose gutter could
+        // follow an agent, and no snapshot mode known.
+        Default::default(),
         params.live_pty_rx,
         params.keystroke_tx,
         params.acp_agent_name,
@@ -746,6 +809,7 @@ pub fn run_agent_activity_on_thread(params: AgentActivityParams) -> anyhow::Resu
         None,
         None,
         0,
+        None,
         None,
     )
 }
@@ -809,6 +873,7 @@ fn run_agent_activity_loop_sync(
     // lists / revokes against the right session; `None` for local sessions.
     session_id: Option<String>,
     agent_display_name: Option<String>,
+    status_row_facts: crate::session_viewer_deps::SessionStatusRowFacts,
     // Session-Sharing M12: live in-process follower channels. `live_pty_rx`
     // streams the remote recorder's PTY bytes into the native viewer's grid;
     // `keystroke_tx` carries locally-typed keys back to the remote agent's PTY.
@@ -840,6 +905,7 @@ fn run_agent_activity_loop_sync(
     // the follower forwards its value here and the loop raises the native model's
     // `earliest_buffered_byte` so moments older than it seek instead of clamp.
     backlog_floor_rx: Option<chan::Receiver<u64>>,
+    follower_updates_rx: Option<chan::Receiver<crate::follower_updates::FollowerUpdate>>,
 ) -> anyhow::Result<()> {
     use crate::switchable::{
         ActiveUi, CrosstermModeSwitch, NativeKeyOutcome, SwitchKeyOutcome, SwitchMouseOutcome,
@@ -880,32 +946,30 @@ fn run_agent_activity_loop_sync(
             show_task_entry,
             session_id: session_id.clone(),
             agent_display_name,
+            status_row_facts,
             keystroke_tx,
             acp_agent_name,
             shared_view_banner,
         });
 
-    // Session-Sharing M14: over a follower, back the native viewer's
-    // snapshot-moment scrubbing with the M13 moment-index RPC (reconciled with
-    // any live-observed markers on the passthrough grid) instead of the empty
-    // local `all_snapshots()`. The leader (no moment index supplied) keeps the
-    // default local moment source — an explicit leader-vs-follower decision.
+    // Session-Sharing M14: a follower's scrubbing is backed by the RPC moment
+    // index (`install_rpc_moment_index`), installed with the seek floor in
+    // force: the initial one, raised by the follower's `BacklogFloor`s, so an
+    // index that arrives late (`FollowerUpdate::MomentIndex`) keeps the floor.
+    let mut current_buffered_floor = earliest_buffered_byte;
     if let Some(index) = recording_moment_index.as_ref() {
-        use crate::view_model::moment_source::RpcMomentSource;
-        let source =
-            RpcMomentSource::from_response(index).with_live(native_terminal_state_for_moments);
-        session.native_mut().set_moment_source(Box::new(source));
-        session.native_mut().set_earliest_buffered_byte(earliest_buffered_byte);
-        // Session-Sharing M16: carry each moment's AgentHarborFS-snapshot correlation
-        // so seeking a terminal moment resolves the filesystem state to
-        // browse/diff at that moment.
-        session.native_mut().set_moment_fs_correlation(index);
-        tracing::debug!(
-            moments = index.moments.len(),
-            earliest_buffered_byte,
-            "session-viewer(M14): follower scrubbing backed by RPC moment index"
+        install_rpc_moment_index(
+            &mut session,
+            index,
+            native_terminal_state_for_moments.clone(),
+            current_buffered_floor,
         );
     }
+    // `ah session view`: the agent's terminal size and the late moment index
+    // (`crate::follower_updates`). `never()` without a follower.
+    let mut rx_follower_updates: chan::Receiver<crate::follower_updates::FollowerUpdate> =
+        follower_updates_rx.unwrap_or_else(chan::never);
+    let mut agent_grid_resizes = crate::follower_updates::ResizeSequencer::new();
 
     // Outer/new-pane multiplexer backend selection (Session-Viewer-UI-Extensions
     // M3, ah-agent-record §6.0.4): prefer an already-active external multiplexer
@@ -1343,7 +1407,9 @@ fn run_agent_activity_loop_sync(
                         }
                     }
                     Event::Resize(width, height) => {
-                        let _ = terminal.autoresize();
+                        // A full redraw even at an unchanged size: tmux may
+                        // have changed the pane anyway (`specs/ah-agent-record.md` §6).
+                        let _ = crate::terminal::redraw_in_full_after_resize(&mut *terminal);
                         // M5: keep any live editor pane's PTY in step with the new
                         // terminal geometry (SIGWINCH).
                         session.resize_interactive_panes(width, height);
@@ -1376,7 +1442,23 @@ fn run_agent_activity_loop_sync(
                         // scrollback (so history navigation works) and is rendered
                         // the moment the native view is active (M2 hidden-model
                         // catch-up keeps it current even from the Activity view).
+                        // The agent's size changes that precede this chunk take
+                        // effect first: the bytes were drawn for that grid.
+                        let late_indexes = apply_agent_grid_resizes(
+                            &mut session,
+                            &mut agent_grid_resizes,
+                            &rx_follower_updates,
+                        );
+                        for index in late_indexes {
+                            install_rpc_moment_index(
+                                &mut session,
+                                &index,
+                                native_terminal_state_for_moments.clone(),
+                                current_buffered_floor,
+                            );
+                        }
                         session.feed_pty_bytes(&bytes);
+                        agent_grid_resizes.chunk_fed();
                         needs_redraw = true;
                     }
                     Err(_) => {
@@ -1428,11 +1510,41 @@ fn run_agent_activity_loop_sync(
                             "session-viewer(M14): applying recorder-advertised backlog floor"
                         );
                         session.native_mut().set_earliest_buffered_byte(floor);
+                        current_buffered_floor = floor;
                         needs_redraw = true;
                     }
                     Err(_) => {
                         // Follower closed the floor channel; park the arm.
                         rx_backlog_floor = chan::never();
+                    }
+                }
+            }
+
+            recv(rx_follower_updates) -> msg => {
+                match msg {
+                    Ok(crate::follower_updates::FollowerUpdate::AgentGridResize(resize)) => {
+                        // Applied at its place in the output: now when no
+                        // output it follows is still queued, else just before
+                        // the next chunk (`apply_agent_grid_resizes`).
+                        agent_grid_resizes.push(resize);
+                        apply_agent_grid_resizes(
+                            &mut session,
+                            &mut agent_grid_resizes,
+                            &chan::never(),
+                        );
+                        needs_redraw = true;
+                    }
+                    Ok(crate::follower_updates::FollowerUpdate::MomentIndex(index)) => {
+                        install_rpc_moment_index(
+                            &mut session,
+                            &index,
+                            native_terminal_state_for_moments.clone(),
+                            current_buffered_floor,
+                        );
+                        needs_redraw = true;
+                    }
+                    Err(_) => {
+                        rx_follower_updates = chan::never();
                     }
                 }
             }
@@ -1648,6 +1760,7 @@ async fn run_agent_activity_loop(
     session_share_api: Option<Arc<dyn crate::view_model::share_modal::SessionShareApi>>,
     session_id: Option<String>,
     agent_display_name: Option<String>,
+    status_row_facts: crate::session_viewer_deps::SessionStatusRowFacts,
     live_pty_rx: Option<chan::Receiver<Vec<u8>>>,
     keystroke_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     acp_agent_name: Option<String>,
@@ -1657,6 +1770,7 @@ async fn run_agent_activity_loop(
     recording_seek_rpc: Option<Arc<dyn crate::view_model::moment_source::RecordingRpc>>,
     earliest_buffered_byte: u64,
     backlog_floor_rx: Option<chan::Receiver<u64>>,
+    follower_updates_rx: Option<chan::Receiver<crate::follower_updates::FollowerUpdate>>,
 ) -> anyhow::Result<()> {
     // Convert tokio mpsc to crossbeam channel via a bridge thread if needed
     let crossbeam_rx = if let Some(rx_live) = live_activity_rx {
@@ -1703,6 +1817,7 @@ async fn run_agent_activity_loop(
             session_share_api,
             session_id,
             agent_display_name,
+            status_row_facts,
             live_pty_rx,
             keystroke_tx,
             acp_agent_name,
@@ -1712,6 +1827,7 @@ async fn run_agent_activity_loop(
             recording_seek_rpc,
             earliest_buffered_byte,
             backlog_floor_rx,
+            follower_updates_rx,
         )
     })
     .await?

@@ -6,7 +6,8 @@
  * (specs/WebUI-Terminal-Links.md, TLINK-AREQ1).
  *
  * These functions only *recognize* text that may be a link: a URL, a file
- * path (with an optional `:line[:col]`), or a session id. They never decide
+ * path (with an optional `:line[:col]`), a session id, or a session handle
+ * (`<host>:<name>`, TLINK-AREQ9). They never decide
  * that something IS a link — a token becomes one only after it resolves
  * against the hub's session list or the session's workspace (TLINK-AREQ2,
  * `webui/app/src/lib/terminal-smart-links.ts`). Session *names* are not
@@ -22,7 +23,7 @@
  */
 
 /** What a recognized token may turn out to be. */
-export type TerminalTokenKind = 'url' | 'path' | 'session-id';
+export type TerminalTokenKind = 'url' | 'path' | 'session-id' | 'session-handle';
 
 /** One recognized token in a line of terminal text. */
 export interface TerminalToken {
@@ -264,6 +265,51 @@ function findSessionIds(text: string): TerminalToken[] {
   return tokens;
 }
 
+// Session handles (TLINK-AREQ9): `<host>:<name>`, the tmux `host:window`
+// slug. The regex finds maximal `run:run` candidates; `matchSessionHandles`
+// applies the bounds, because a regex lookahead would backtrack into a
+// shorter name (`host:a.b/c` must not yield `host:a`).
+const HANDLE_CANDIDATE_RE = /[A-Za-z0-9_.-]+:[A-Za-z0-9_.@-]+/g;
+const HANDLE_HOST_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,252}$/;
+// A name under specs/Session-Handles.md SH-AREQ2: lowercase, at most one inner
+// `@` (`<base>@<manager>`), and for a child session its parent's name and
+// `.<suffix>` (SH-AREQ1), so longer than SH-AREQ2's 64 characters.
+const HANDLE_NAME_RE = /^[a-z0-9][a-z0-9._-]*(?:@[a-z0-9._-]+)?$/;
+const HANDLE_NAME_MAX = 128;
+// Before a handle: these make it the tail of an address, a path or `a:b:c`.
+const HANDLE_CONTINUES_BEFORE = /[@/~:\p{L}\p{N}]/u;
+// After the candidate: a path (`host:dir/file`), a further `:` or a call.
+const HANDLE_CONTINUES_AFTER = /[/:(\\\p{L}\p{N}]/u;
+const ALL_DIGITS_RE = /^\d+$/;
+
+function matchSessionHandles(text: string): TerminalToken[] {
+  const tokens: TerminalToken[] = [];
+  for (const match of text.matchAll(HANDLE_CANDIDATE_RE)) {
+    const start = match.index;
+    const rawEnd = start + match[0].length;
+    const before = text[start - 1];
+    if (before !== undefined && HANDLE_CONTINUES_BEFORE.test(before)) continue;
+    const after = text[rawEnd];
+    if (after !== undefined && HANDLE_CONTINUES_AFTER.test(after)) continue;
+    // A `.` or `@` ending the name is punctuation (`… to host:name.`).
+    const handle = match[0].replace(/[.@]+$/, '');
+    const colon = handle.indexOf(':');
+    const host = handle.slice(0, colon);
+    const name = handle.slice(colon + 1);
+    if (!HANDLE_HOST_RE.test(host) || host.endsWith('.')) continue;
+    // An all-digit name is a port or a line number (`localhost:3000`).
+    if (name.length > HANDLE_NAME_MAX || !HANDLE_NAME_RE.test(name) || ALL_DIGITS_RE.test(name))
+      continue;
+    tokens.push({
+      kind: 'session-handle',
+      start,
+      end: start + handle.length,
+      text: handle,
+      value: handle,
+    });
+  }
+  return tokens;
+}
 /** Whether `[a.start, a.end)` and `[b.start, b.end)` share a character. */
 function overlaps(a: TerminalToken, b: TerminalToken): boolean {
   return a.start < b.end && b.start < a.end;
@@ -305,4 +351,18 @@ export function findTerminalTokens(text: string): TerminalToken[] {
     chosen.push(candidate);
   }
   return chosen.sort((a, b) => a.start - b.start);
+}
+
+/**
+ * The session handles (`<host>:<name>`, TLINK-AREQ9) in one line, left to
+ * right. Unlike {@link findTerminalTokens} they are not weighed against the
+ * other tokens here: a handle's host may also read as a file name
+ * (`Cargo.toml:dependencies`, `mac-mini.local:x`) or a short id
+ * (`0f5c77d1:running`), and which one wins depends on whether the hub knows
+ * the handle, which only the resolver can tell. A handle inside a URL is part
+ * of the URL.
+ */
+export function findSessionHandles(text: string): TerminalToken[] {
+  const urls = findUrls(text);
+  return matchSessionHandles(text).filter(handle => !urls.some(url => overlaps(url, handle)));
 }

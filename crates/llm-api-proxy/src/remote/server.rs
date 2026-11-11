@@ -101,13 +101,15 @@
 //! closed, so a request inside a tunnel opened earlier is refused before
 //! anything goes upstream. The tokens of open connections are also verified
 //! again every [`RemoteProxyConfig::token_revalidate_interval`], so a revoked
-//! token stops even when its device opens no new connection. Revalidation
-//! fails closed like admission: when the verifier cannot decide (the server
-//! is unreachable and no positive answer younger than the cache TTL is held),
-//! the token's capture sessions are closed too, so an outage never lets a
-//! tunnel outlive the bound a new connection is held to. A device revocation
-//! on the server revokes all of the device's tokens, so it closes every
-//! session the device holds.
+//! token stops even when its device opens no new connection. A verifier that
+//! cannot decide never closes a session (decision Q117,
+//! `specs/LLM-Request-Capture.md` § Remote proxy service, "Hub outages"):
+//! while the server does not answer, the server verifier answers a token it
+//! accepted before from that last good answer, and refuses only a token it
+//! never accepted (`503` `remote_proxy_token_verifier_unavailable`); only
+//! the server's answer of revoked, expired or unknown ends a token. A device
+//! revocation on the server revokes all of the device's tokens, so it closes
+//! every session the device holds.
 //!
 //! # CA rotation
 //!
@@ -464,6 +466,7 @@ impl Generation {
             event_tx: None,
             request_shield_runtime: None,
             response_rehydrator: None,
+            telemetry: None,
             shield_event_tx: None,
             pattern_event_tx: None,
             allowlist: None,
@@ -524,9 +527,9 @@ struct Shared {
     second_ca: Option<ProxyCa>,
     settings: Settings,
     verifier: Arc<dyn DeviceTokenVerifier>,
-    credentials: Arc<dyn UpstreamCredentialSource>,
     capture_sessions: Arc<CaptureSessions>,
-    /// Account selection and runtime switching (`super::selection`).
+    /// Account selection and runtime switching (`super::selection`), and
+    /// the credential source they resolve accounts with.
     accounts: Arc<RemoteAccounts>,
     current: RwLock<Arc<Generation>>,
     /// Told the CA the listener serves (see
@@ -542,10 +545,11 @@ struct Shared {
 /// The device tokens of open connections, by SHA-256, with how many
 /// connections hold each. Kept in memory only, so the revalidation task can
 /// ask the verifier about them again; a token leaves when its last
-/// connection ends.
-#[derive(Default)]
+/// connection ends. The verifier is told which tokens are held, so it never
+/// forgets their last good answers (decision Q117, "Bounds").
 struct LiveTokens {
     tokens: std::sync::Mutex<HashMap<String, (DeviceToken, usize)>>,
+    verifier: Arc<dyn DeviceTokenVerifier>,
 }
 
 impl LiveTokens {
@@ -553,9 +557,17 @@ impl LiveTokens {
         self.tokens.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn new(verifier: Arc<dyn DeviceTokenVerifier>) -> Self {
+        Self {
+            tokens: std::sync::Mutex::default(),
+            verifier,
+        }
+    }
+
     fn register(self: &Arc<Self>, token: DeviceToken) -> LiveTokenGuard {
         let digest = token.sha256_hex();
         self.lock().entry(digest.clone()).or_insert((token, 0)).1 += 1;
+        self.verifier.hold(&digest);
         LiveTokenGuard {
             live: self.clone(),
             digest,
@@ -587,6 +599,7 @@ struct LiveTokenGuard {
 
 impl Drop for LiveTokenGuard {
     fn drop(&mut self) {
+        self.live.verifier.release(&self.digest);
         let mut tokens = self.live.lock();
         if let Some(entry) = tokens.get_mut(&self.digest) {
             entry.1 = entry.1.saturating_sub(1);
@@ -606,6 +619,7 @@ impl Shared {
                 permitted_optional_hosts: &generation.permitted_optional_hosts,
                 accounts: &self.accounts,
                 live_tokens: self.live_tokens.counts(),
+                verifier: self.verifier.status(),
             },
             chrono::Utc::now(),
         )
@@ -767,6 +781,7 @@ impl RemoteProxyServer {
             selection_turn: tokio::sync::Mutex::new(()),
             coordinator: super::switch_coordinator::SwitchCoordinator::default(),
             traffic: Default::default(),
+            usage: std::sync::OnceLock::new(),
         });
         // Account health (decision Q95) is kept in the store's health file,
         // restored here so an unhealthy mark survives a restart, and read by
@@ -803,13 +818,12 @@ impl RemoteProxyServer {
                 state,
                 second_ca,
                 settings,
+                live_tokens: Arc::new(LiveTokens::new(config.verifier.clone())),
                 verifier: config.verifier,
-                credentials: config.credentials,
                 capture_sessions,
                 accounts,
                 current: RwLock::new(Arc::new(generation)),
                 ca_change_sink: std::sync::OnceLock::new(),
-                live_tokens: Arc::default(),
                 admin: config.admin,
             }),
             generated_ca,
@@ -849,6 +863,14 @@ impl RemoteProxyServer {
         reporter: Arc<dyn crate::account_limits::AccountLimitSink>,
     ) -> bool {
         self.shared.accounts.book.set_reporter(reporter)
+    }
+
+    /// Emit the usage record of every inference request of a capture session,
+    /// and a notice for every capture session opened, to `sink`
+    /// (`super::usage_feed`, `specs/LLM-Request-Capture.md` LRC-AREQ1). Set
+    /// once; a second call is ignored and returns `false`.
+    pub fn set_usage_sink(&self, sink: Arc<dyn super::usage_feed::UsageSink>) -> bool {
+        self.shared.accounts.usage.set(sink).is_ok()
     }
 
     /// Check accounts that answered a `401` through `check`
@@ -1079,6 +1101,8 @@ async fn handle_connection(
     let request = request_read_step(&mut tls, read).await?;
     if request.target == WELL_KNOWN_CAPTURE_SESSIONS {
         serve_capture_session_request(&shared, &generation, tls, &request, &device).await
+    } else if let Some((id, after)) = capture_requests_route(&request.target) {
+        serve_capture_requests(&shared, tls, &request, &device, id, after).await
     } else if request.target == super::shim_link::CREDENTIAL_SHIM_PATH {
         serve_credential_shim(&shared, tls, &request, &device).await
     } else if request.method.eq_ignore_ascii_case("CONNECT") {
@@ -1226,15 +1250,14 @@ fn close_sessions_of_token(shared: &Shared, token_sha256: &str, reason: &'static
     }
 }
 
-/// Ask the verifier about every token an open connection holds. Anything but
-/// an acceptance closes the token's capture sessions, which refuses the next
-/// request in any tunnel opened under it. That includes a verifier that
-/// cannot decide (decision Q1: an unreachable server fails closed): the
-/// verifier already answers from its positive cache while an answer younger
-/// than the TTL is held, so an error here means no fresh acceptance exists,
-/// exactly when a new connection with the same token would be refused. An
-/// open tunnel is never held to a weaker standard than a new connection; the
-/// device opens a new capture session once the server answers again.
+/// Ask the verifier about every token an open connection holds. A rejection
+/// (revoked, expired, unknown) closes the token's capture sessions, which
+/// refuses the next request in any tunnel opened under it. A verifier that
+/// cannot decide closes nothing (decision Q117: only the server's answer
+/// ends a token). The server verifier already answers from a token's last
+/// good answer while the server does not answer, so an error here means it
+/// never accepted the token, which an open connection's token always was;
+/// it is logged and the token is asked about again at the next tick.
 async fn revalidate_live_tokens(shared: &Shared) {
     let live = shared.live_tokens.snapshot();
     tracing::trace!(
@@ -1242,20 +1265,29 @@ async fn revalidate_live_tokens(shared: &Shared) {
         "revalidating the device tokens of open connections"
     );
     for (digest, token) in live {
-        match shared.verifier.verify(&token).await {
-            Ok(TokenVerdict::Accepted(_)) => {}
-            Ok(TokenVerdict::Rejected(rejection)) => {
-                close_sessions_of_token(shared, &digest, rejection_reason(rejection));
-            }
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    "cannot revalidate an open connection's device token; closing its capture \
-                     sessions (fail closed)"
-                );
-                close_sessions_of_token(shared, &digest, "device token could not be verified");
-            }
+        let verdict = shared.verifier.verify(&token).await;
+        if let Err(error) = &verdict {
+            tracing::warn!(
+                %error,
+                "cannot revalidate an open connection's device token; its capture sessions stay \
+                 open until the server answers (decision Q117)"
+            );
         }
+        if let Some(reason) = revalidation_close_reason(&verdict) {
+            close_sessions_of_token(shared, &digest, reason);
+        }
+    }
+}
+
+/// Why revalidation closes a token's capture sessions: only a rejection
+/// (decision Q117); an acceptance and a verifier that cannot decide close
+/// nothing.
+fn revalidation_close_reason(
+    verdict: &Result<TokenVerdict, super::auth::VerifierError>,
+) -> Option<&'static str> {
+    match verdict {
+        Ok(TokenVerdict::Rejected(rejection)) => Some(rejection_reason(*rejection)),
+        Ok(TokenVerdict::Accepted(_)) | Err(_) => None,
     }
 }
 
@@ -1346,8 +1378,14 @@ fn bound_session(
         });
     };
     shared.capture_sessions.bind(session_id, device).map_err(|error| {
+        // The id, so the refusal can be matched to the session's close; only
+        // in canonical form, since the device chose these bytes.
+        let capture_session_id = uuid::Uuid::parse_str(session_id)
+            .map(|id| id.hyphenated().to_string())
+            .unwrap_or_else(|_| "<not a capture session id>".to_string());
         tracing::info!(
             device_id = %device.identity.device_id,
+            %capture_session_id,
             code = error.code(),
             "refused a request naming an unusable capture session"
         );
@@ -1388,7 +1426,7 @@ async fn connection_hooks(
         let session = bound_session(shared, device)?;
         return Ok(Arc::new(AuthHostHooks::new(
             session,
-            shared.credentials.clone(),
+            shared.accounts.clone(),
             device.identity.device_id.clone(),
             shared.settings.issuers.clone(),
         )));
@@ -1410,6 +1448,7 @@ async fn connection_injection(
     let refuse = |error: InjectionError| {
         tracing::info!(
             device_id = %device.identity.device_id,
+            ah_session_id = %session.ah_session_id(),
             capture_session_id = %session.id(),
             code = error.code(),
             error = %error,
@@ -1471,7 +1510,17 @@ where
         .and_then(|body| CaptureSessions::selection_of(&body).map(|selection| (body, selection)));
     let (body, selection) = match parsed {
         Ok(parsed) => parsed,
-        Err(error) => return Refusal::capture_session(&error).send(&mut stream).await,
+        Err(error) => {
+            // No AH session id is taken from a body refused as invalid; the
+            // device is authenticated (spec § Affinity, the operator's log).
+            tracing::info!(
+                device_id = %device.identity.device_id,
+                code = error.code(),
+                error = %error,
+                "refused a capture session: invalid request"
+            );
+            return Refusal::capture_session(&error).send(&mut stream).await;
+        }
     };
     // The account: named, the session's affinity, or the proxy host's
     // selection (`specs/Remote-LLM-Proxy-Account-Selection.md`). An unnamed
@@ -1488,6 +1537,7 @@ where
         Err(error) => {
             tracing::info!(
                 device_id = %device.identity.device_id,
+                ah_session_id = %body.ah_session_id,
                 agent = %selection.agent.cli_arg(),
                 code = error.code(),
                 error = %error,
@@ -1506,6 +1556,7 @@ where
     }) {
         tracing::warn!(
             device_id = %device.identity.device_id,
+            ah_session_id = %body.ah_session_id,
             agent = %selection.agent.cli_arg(),
             account = %credential.account_name(),
             host = missing,
@@ -1518,7 +1569,13 @@ where
     let session = match shared.capture_sessions.issue(device, &body, &account, selected.reason) {
         Ok(session) => session,
         Err(error) => {
-            tracing::warn!(%error, "cannot issue a capture session");
+            tracing::warn!(
+                device_id = %device.identity.device_id,
+                ah_session_id = %body.ah_session_id,
+                code = error.code(),
+                %error,
+                "cannot issue a capture session"
+            );
             return Refusal::capture_session(&error).send(&mut stream).await;
         }
     };
@@ -1540,13 +1597,19 @@ where
     let record = session.record();
     tracing::info!(
         device_id = %record.device_id,
+        ah_session_id = %record.ah_session_id,
         capture_session_id = %record.capture_session_id,
         agent = %record.agent,
         account = %account,
-        selection_reason = selected.reason.as_str(),
+        selection_reason = %selected.reason.as_str(),
         placeholder = placeholder.as_ref().map(|placeholder| placeholder.shape()).unwrap_or("none"),
         "issued capture session"
     );
+    // LRC-AREQ1: the hub serves the session's usage stream from now on, so
+    // the device can subscribe before the first request completes.
+    if let Some(usage) = shared.accounts.usage.get() {
+        usage.emit(super::usage_feed::usage_item(&record, None));
+    }
     let issued = CaptureSessionIssued {
         capture_session_id: record.capture_session_id.clone(),
         ah_session_id: record.ah_session_id.clone(),
@@ -1561,6 +1624,95 @@ where
         &mut stream,
         201,
         "Created",
+        &[("content-type", "application/json")],
+        &body,
+    )
+    .await
+}
+
+/// The capture session id and `after` of a
+/// `/.well-known/agent-harbor/capture-sessions/{id}/requests[?after=N]`
+/// target (`specs/LLM-Traffic-Sources.md` § "Proxy capture records"), or
+/// `None` for any other target. An `after` that is not a number is `0`
+/// rather than a refusal: the answer then starts at the first record, which
+/// a reader that deduplicates by `seq` handles.
+fn capture_requests_route(target: &str) -> Option<(&str, u64)> {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let id = path
+        .strip_prefix(WELL_KNOWN_CAPTURE_SESSIONS)?
+        .strip_prefix('/')?
+        .strip_suffix("/requests")?;
+    if id.is_empty() || id.contains('/') {
+        return None;
+    }
+    let after = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("after="))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    Some((id, after))
+}
+
+/// Answer `GET /.well-known/agent-harbor/capture-sessions/{id}/requests`: the
+/// session's request records after `after`, to the device and token it was
+/// issued under only ([`CaptureSessions::read_requests`]). The device
+/// delivers them into the session's events, which is how a hub that cannot
+/// read this host's files shows them.
+async fn serve_capture_requests<S>(
+    shared: &Shared,
+    mut stream: S,
+    request: &RawHttpRequest,
+    device: &AuthenticatedDevice,
+    id: &str,
+    after: u64,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + AsyncWrite + Unpin,
+{
+    if !request.method.eq_ignore_ascii_case("GET") {
+        return respond(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            &[("allow", "GET")],
+            b"capture-session request records are read with GET",
+        )
+        .await;
+    }
+    // The log is read from disk: off the async workers, so a long log does
+    // not stall the connections sharing them.
+    let sessions = Arc::clone(&shared.capture_sessions);
+    let (read_id, read_device) = (id.to_string(), device.clone());
+    let read = tokio::task::spawn_blocking(move || {
+        sessions.read_requests(
+            &read_id,
+            &read_device,
+            after,
+            super::capture::MAX_REQUEST_RECORDS_PER_PAGE,
+        )
+    })
+    .await
+    .unwrap_or_else(|join| {
+        Err(super::capture::CaptureSessionError::Storage(
+            std::io::Error::other(join.to_string()),
+        ))
+    });
+    let page = match read {
+        Ok(page) => page,
+        Err(error) => {
+            tracing::info!(
+                device_id = %device.identity.device_id,
+                code = error.code(),
+                "refused a capture-session records read"
+            );
+            return Refusal::capture_session(&error).send(&mut stream).await;
+        }
+    };
+    let body = serde_json::to_vec(&page).context("serialise capture-session records")?;
+    respond(
+        &mut stream,
+        200,
+        "OK",
         &[("content-type", "application/json")],
         &body,
     )
@@ -1966,6 +2118,10 @@ pub(crate) fn split_provider_prefix(target: &str) -> Option<(String, String)> {
     Some((host, path))
 }
 
+/// The refusal code of a token the verifier cannot decide on and never
+/// accepted (decision Q117).
+pub const TOKEN_VERIFIER_UNAVAILABLE: &str = "remote_proxy_token_verifier_unavailable";
+
 async fn respond_auth_failure<W>(writer: &mut W, failure: &AuthFailure) -> anyhow::Result<()>
 where
     W: AsyncWrite + Unpin,
@@ -1994,7 +2150,23 @@ where
             )
             .await
         }
-        AuthFailure::Unavailable => respond(writer, 503, "Service Unavailable", &[], body).await,
+        AuthFailure::Unavailable => {
+            // A named cause the device relay passes on (decision Q117).
+            let body = serde_json::json!({
+                "error": TOKEN_VERIFIER_UNAVAILABLE,
+                "message": "the Agent Harbor server that verifies device tokens does not answer, \
+                            and this token was never accepted before; try again later",
+            })
+            .to_string();
+            respond(
+                writer,
+                503,
+                "Service Unavailable",
+                &[("content-type", "application/json")],
+                body.as_bytes(),
+            )
+            .await
+        }
     }
 }
 
@@ -2029,6 +2201,63 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Decision Q117: revalidation closes a token's sessions only on the
+    /// server's answer of revoked, expired or unknown, never because the
+    /// verifier cannot decide. (The server verifier answers an accepted
+    /// token from its last good answer, so the scenario tests in
+    /// `tests/device_token_hub_outage.rs` cannot reach the error arm; this
+    /// pins it for any verifier.)
+    #[test]
+    fn revalidation_closes_sessions_only_on_a_rejection() {
+        use super::super::auth::{DeviceIdentity, VerifierError};
+        assert_eq!(
+            revalidation_close_reason(&Err(VerifierError::Unavailable("timed out".into()))),
+            None,
+            "a verifier that cannot decide closes nothing"
+        );
+        assert_eq!(
+            revalidation_close_reason(&Ok(TokenVerdict::Accepted(DeviceIdentity {
+                device_id: "device".into()
+            }))),
+            None
+        );
+        for (rejection, reason) in [
+            (TokenRejection::Revoked, "device token revoked"),
+            (TokenRejection::Expired, "device token expired"),
+            (TokenRejection::Unknown, "device token unknown"),
+        ] {
+            assert_eq!(
+                revalidation_close_reason(&Ok(TokenVerdict::Rejected(rejection))),
+                Some(reason)
+            );
+        }
+    }
+
+    #[test]
+    fn capture_requests_route_parses_only_its_own_targets() {
+        let base = WELL_KNOWN_CAPTURE_SESSIONS;
+        assert_eq!(
+            capture_requests_route(&format!("{base}/abc/requests")),
+            Some(("abc", 0))
+        );
+        assert_eq!(
+            capture_requests_route(&format!("{base}/abc/requests?after=41")),
+            Some(("abc", 41))
+        );
+        assert_eq!(
+            capture_requests_route(&format!("{base}/abc/requests?after=x")),
+            Some(("abc", 0))
+        );
+        assert_eq!(capture_requests_route(base), None);
+        assert_eq!(capture_requests_route(&format!("{base}//requests")), None);
+        assert_eq!(
+            capture_requests_route(&format!("{base}/a/b/requests")),
+            None
+        );
+        assert_eq!(capture_requests_route(&format!("{base}/abc/events")), None);
+        assert_eq!(capture_requests_route("/v1/messages"), None);
+    }
 
     #[test]
     fn split_provider_prefix_strips_prefix_and_keeps_query() {

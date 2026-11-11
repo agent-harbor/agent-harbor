@@ -106,4 +106,50 @@ describe('terminal link REST lookups', () => {
     ]);
     expect(requests).toEqual([['s', { token: 'src/lib.rs', line: 3, at_snapshot: 'snap-1' }]]);
   });
+
+  it('tlink_areq9_handle_lookup_answers', async () => {
+    const asked: string[] = [];
+    const identity = '2e2e2e2e-0000-4000-8000-00000000000a';
+    const lookups = terminalLinkLookups(
+      api({
+        getSession: async id => {
+          asked.push(id);
+          if (id === 'nixos-ci-bare-002%3Ahub-session-identity%40agent-upgrades') {
+            return {
+              id: identity,
+              description: 'Hub session identity',
+              handle: {
+                scope: 'host',
+                qualifier: 'nixos-ci-bare-002',
+                name: 'hub-session-identity@agent-upgrades',
+                display: 'nixos-ci-bare-002:hub-session-identity@agent-upgrades',
+              },
+            } as unknown as Session;
+          }
+          if (id === 'nixos-ci-bare-004%3Atwin') {
+            throw new ApiClientError('ambiguous_session_reference', 409);
+          }
+          throw new ApiClientError('executor unavailable', 503);
+        },
+      }),
+    );
+    expect(
+      await lookups.lookupSession('nixos-ci-bare-002:hub-session-identity@agent-upgrades'),
+    ).toEqual({
+      id: identity,
+      label: 'Hub session identity',
+      handle: 'nixos-ci-bare-002:hub-session-identity@agent-upgrades',
+    });
+    // Two live sessions claim the handle: an answer naming neither.
+    expect(await lookups.lookupSession('nixos-ci-bare-004:twin')).toBeNull();
+    // Anything else is still a failure, asked again later.
+    await expect(lookups.lookupSession('nixos-ci-bare-004:down')).rejects.toBeInstanceOf(
+      ApiClientError,
+    );
+    expect(asked).toEqual([
+      'nixos-ci-bare-002%3Ahub-session-identity%40agent-upgrades',
+      'nixos-ci-bare-004%3Atwin',
+      'nixos-ci-bare-004%3Adown',
+    ]);
+  });
 });

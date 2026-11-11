@@ -878,13 +878,20 @@ fn native_preload_var() -> &'static str {
 /// self-contained so `ah-agents` need not depend on `ah-cli`:
 /// 1. `AH_CMDTRACE_SHIM_PATH` (explicit override — the same var the integration
 ///    tests set).
-/// 2. Sibling / `lib` / `deps` directories of the current executable.
+/// 2. The shim already loaded into this process
+///    ([`ah_command_trace_proto::shim_artifact::loaded_in_process`]), so an
+///    agent started under a session's shim loads that one copy
+///    (`specs/Command-Execution-Tracing.md`, "Several copies of the shim").
+/// 3. Sibling / `lib` / `deps` directories of the current executable.
 fn find_command_trace_shim() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("AH_CMDTRACE_SHIM_PATH") {
         let candidate = PathBuf::from(path);
         if candidate.is_file() {
             return Some(candidate);
         }
+    }
+    if let Some(loaded) = ah_command_trace_proto::shim_artifact::loaded_in_process() {
+        return Some(loaded);
     }
 
     let mut search_dirs = Vec::new();

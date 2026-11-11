@@ -30,7 +30,7 @@
 //! that the session ran on the chosen machine, not merely that a row says so.
 //! Each placed session must also end `completed` on the hub. The executors
 //! hold no REST credential for the hub, exactly as a daemon enrolled through
-//! `ah enroll install` does. This hub is API-key authenticated with no
+//! `ah login --bootstrap-token-file` does. This hub is API-key authenticated with no
 //! `AH_JWT_SECRET` and no `--server-token-key`, so it provisions its default
 //! token-signing key (Self-Hosted-Fleet.md §3.3) and its in-process gateway
 //! signs the executor's recording-upload token with the session secret derived

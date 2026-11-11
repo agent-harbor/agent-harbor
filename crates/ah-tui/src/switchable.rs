@@ -38,7 +38,8 @@ use crate::click_to_open::{self, EditorPlacement, OpenAction, OpenContext};
 use crate::compositor::{ViewCompositor, ViewRef, ViewSwitcher};
 pub use crate::live_keys::{CommandPalette, InboxSource, InboxStep, PaletteEntry};
 use crate::live_keys::{
-    INBOX_STEPS, LIVE_RECORDER_COMMANDS, leader_caption, leader_caption_short, leader_followers,
+    INBOX_STEPS, LIVE_RECORDER_COMMANDS, leader_caption, leader_caption_key, leader_caption_short,
+    leader_followers,
 };
 use crate::live_mouse::AgentMouseTracking;
 use crate::settings::{KeyboardOperation, Settings};
@@ -46,6 +47,7 @@ use crate::terminal::TerminalConfig;
 use crate::theme::Theme;
 use crate::view::HitTestRegistry;
 use crate::view::agent_session_view::render_agent_session;
+use crate::view::context_breakdown::render_context_popup;
 use crate::view::session_viewer::{apply_frame_cursor, render_session_viewer_frame};
 use crate::view_model::agent_session_model::{
     ACTIVITY_NAV_MODE, AgentSessionMouseAction, AgentSessionMsg, AgentSessionViewModel,
@@ -59,19 +61,20 @@ use ah_mux_ah::cursor::{CursorShapeSync, FrameCursor, OverlayCursor};
 /// clicking it (or pressing the bound key) flips to the Agent Activity UI. The
 /// copy names the destination UI (the Agent Harbor Activity UI, "AH TUI") and is
 /// prefixed with the dynamically-resolved key hint (e.g. `F4`) when a binding
-/// exists. One space of padding on each side keeps the clickable segment legible.
+/// exists. The status row sets it off from its neighbours
+/// (`specs/Session-Viewer-Status-Bar.md` § Layout).
 pub fn switch_label_to_activity(key: Option<&str>) -> String {
     match key {
-        Some(k) => format!(" {k} Switch to AH TUI "),
-        None => " Switch to AH TUI ".to_string(),
+        Some(k) => format!("{k} Switch to AH TUI"),
+        None => "Switch to AH TUI".to_string(),
     }
 }
 
-/// The short form of the native view's switch affordance, ` AH TUI `, which
-/// the live recorder's status row falls back to when it is too narrow for
-/// " Switch to AH TUI " (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ5).
+/// The short form of the native view's switch affordance, `AH TUI`, which the
+/// status row falls back to when it is too narrow for the full label
+/// (`specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow").
 pub fn switch_label_to_activity_short() -> String {
-    " AH TUI ".to_string()
+    "AH TUI".to_string()
 }
 
 /// Encode a crossterm [`KeyEvent`] into the terminal byte sequence a PTY-based
@@ -141,18 +144,26 @@ pub fn activity_title(agent: &str) -> String {
 pub fn switch_label_to_native(key: Option<&str>, agent: Option<&str>) -> String {
     let agent = agent.unwrap_or("Native");
     match key {
-        Some(k) => format!(" {k} Switch to {agent} TUI "),
-        None => format!(" Switch to {agent} TUI "),
+        Some(k) => format!("{k} Switch to {agent} TUI"),
+        None => format!("Switch to {agent} TUI"),
     }
+}
+
+/// The short form of the Agent Activity view's switch affordance,
+/// `<agent> TUI` (`Native TUI` when the agent is unknown), which the status
+/// row falls back to when it is too narrow for the full label
+/// (`specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow").
+pub fn switch_label_to_native_short(agent: Option<&str>) -> String {
+    format!("{} TUI", agent.unwrap_or("Native"))
 }
 
 /// Build the **passive**, non-interactive footer label shown by the Agent
 /// Activity UI in structured-only ACP sessions (no native view, so no switch
-/// affordance). It identifies the bridged ACP agent — formatted ` <Agent> (ACP) `
-/// with one space of padding on each side, mirroring the switch labels — and is
-/// informational only: it registers no hit zone and clicking it does nothing.
+/// affordance). It identifies the bridged ACP agent — formatted `<Agent> (ACP)`,
+/// like the switch labels without padding of its own — and is informational
+/// only: it registers no hit zone and clicking it does nothing.
 pub fn acp_info_label(name: &str) -> String {
-    format!(" {name} (ACP) ")
+    format!("{name} (ACP)")
 }
 
 /// Which of the two co-owned UIs is currently rendered.
@@ -528,6 +539,12 @@ pub struct SwitchableSession {
     palette: Option<CommandPalette>,
     /// Where the palette was drawn by the last render, for click-outside.
     palette_rect: Option<Rect>,
+    /// Whether the context breakdown popup is open
+    /// (`specs/Session-Viewer-Status-Bar.md` § Context breakdown).
+    context_popup: bool,
+    /// Where the context breakdown popup was drawn by the last render, for
+    /// click-outside.
+    context_popup_rect: Option<Rect>,
     /// The attached inbox order (LRK-AREQ7); `None` until `ah inbox` ships.
     inbox: Option<Box<dyn InboxSource>>,
 
@@ -691,6 +708,8 @@ impl SwitchableSession {
             leader_pending: false,
             palette: None,
             palette_rect: None,
+            context_popup: false,
+            context_popup_rect: None,
             inbox: None,
             frame_cursor: FrameCursor::default(),
             cursor_shape: CursorShapeSync::default(),
@@ -699,7 +718,7 @@ impl SwitchableSession {
         // and push them onto both view models, so the render sites draw the copy
         // without re-resolving the keymap on every frame.
         session.refresh_switch_labels();
-        // Seed the native footer's `Context: N%` from the co-owned Agent Activity
+        // Seed the native footer's `N% ctx` from the co-owned Agent Activity
         // model so both views render the identical spine from the first frame.
         session.sync_native_context_percent();
         session
@@ -717,8 +736,9 @@ impl SwitchableSession {
     ///
     /// Its native view routes keys through [`Self::handle_live_key`]: every
     /// key is the agent's unless it follows the leader (§6.0.5), so the native
-    /// footer offers the switch as a click target without a key and names the
-    /// leader instead.
+    /// status row names the leader and shows no switch affordance: the leader
+    /// and the palette reach the switch (`specs/Session-Viewer-Status-Bar.md`
+    /// SVSB-AREQ4).
     pub fn for_live_recording(
         native: SessionViewerViewModel,
         activity: AgentSessionViewModel,
@@ -738,6 +758,10 @@ impl SwitchableSession {
             true,
         );
         session.live = true;
+        // The live recorder runs the usage feed (LRC-AREQ1), so `N% ctx` is
+        // shown from the first frame (SVSB-AREQ3).
+        session.activity.attach_usage_source();
+        session.sync_native_context_percent();
         session.set_agent_display_name(agent_display_name);
         session
     }
@@ -749,14 +773,40 @@ impl SwitchableSession {
         &mut self,
         event: ah_rest_api_contract::SessionEvent,
     ) -> bool {
+        // A usage record (LRC-AREQ1) takes the same conversion and the same
+        // path as every other event: the Activity model's usage ledger.
         let event = ah_core::rest_task_manager::session_event_from_contract(event);
         self.feed_session_event(&event)
     }
 
-    /// Propagate the Agent Activity model's live context-window usage percentage
-    /// onto the native SessionViewer footer, so both views render the identical
-    /// `Context: N%` spine regardless of which is active. The Activity model is
-    /// the only one with a token source (it ingests every `SessionEvent`).
+    /// The session's usage records as the live view received them, each
+    /// provider request once (LRC-AREQ1).
+    pub fn usage_ledger(&self) -> &ah_llm_usage::UsageLedger {
+        self.activity.usage_ledger()
+    }
+
+    /// Whether the context breakdown popup is open
+    /// (`specs/Session-Viewer-Status-Bar.md` § Context breakdown).
+    pub fn context_popup_open(&self) -> bool {
+        self.context_popup
+    }
+
+    /// Open the context breakdown popup over either view (SVSB-AREQ3): a
+    /// click on `N% ctx`, the leader followed by
+    /// `keys:toggle-context-sidebar` in the native view, or the palette.
+    pub fn open_context_popup(&mut self) {
+        self.context_popup = true;
+    }
+
+    fn close_context_popup(&mut self) {
+        self.context_popup = false;
+        self.context_popup_rect = None;
+    }
+
+    /// Propagate the Agent Activity model's `N% ctx` onto the native
+    /// SessionViewer footer, so both views render the identical figure
+    /// regardless of which is active. The Activity model owns the usage
+    /// ledger the figure is built from (LRC-AREQ3).
     fn sync_native_context_percent(&mut self) {
         self.native.set_footer_context_percent(self.activity.context_percent_opt());
     }
@@ -778,15 +828,15 @@ impl SwitchableSession {
     /// same propagation path as `show_switch_affordance`).
     fn refresh_switch_labels(&mut self) {
         let key = self.toggle_key_hint();
-        // In the live recorder the toggle is a follower of the leader, so the
-        // native affordance names no key (LRK-AREQ5); the Activity view's keys
-        // are bare and its affordance keeps the key.
-        let native_key = if self.live { None } else { key.as_deref() };
-        let native_label = switch_label_to_activity(native_key);
-        let activity_label =
-            switch_label_to_native(key.as_deref(), self.agent_display_name.as_deref());
-        self.native.switch_affordance_label = native_label;
-        self.activity.set_switch_affordance_label(activity_label);
+        // The live recorder's native view draws no affordance (SVSB-AREQ4):
+        // there the toggle is a follower of the leader. The post-record
+        // viewer's and the Activity view's affordances name the bare key.
+        let agent = self.agent_display_name.as_deref();
+        self.native.switch_affordance_label = switch_label_to_activity(key.as_deref());
+        self.native.switch_affordance_short = switch_label_to_activity_short();
+        self.activity
+            .set_switch_affordance_label(switch_label_to_native(key.as_deref(), agent));
+        self.activity.set_switch_affordance_short(switch_label_to_native_short(agent));
     }
 
     /// Set the recorded agent's display name (e.g. "Codex", "Claude Code") used
@@ -825,8 +875,30 @@ impl SwitchableSession {
         self.keystroke_tx.is_some()
     }
 
+    /// Set whether the session takes filesystem snapshots, on both views:
+    /// without them neither shows the changes segment and the
+    /// recorded-changes command is not offered — not in the palette, not as
+    /// a follower of the leader, not by its key in the native view
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1).
+    pub fn set_fs_snapshot_mode(
+        &mut self,
+        mode: crate::view_model::session_indicators::FsSnapshotMode,
+    ) {
+        self.native.set_fs_snapshot_mode(mode);
+        self.activity.set_fs_snapshot_mode(mode);
+    }
+
+    /// Set the session's third-party agent, whose row inset the native views'
+    /// status row matches at both ends (`specs/Session-Viewer-Status-Bar.md`
+    /// SVSB-AREQ5, § Gutters). The Agent Activity view keeps the default
+    /// gutter. `None` (unknown) gives the default too.
+    pub fn set_status_row_agent(&mut self, agent: Option<ah_domain_types::AgentSoftware>) {
+        self.native
+            .set_status_row_inset(crate::view::status_bar::status_row_inset(agent));
+    }
+
     /// Set the bridged ACP agent's display name for structured-only sessions and
-    /// push the derived passive footer label ` <Agent> (ACP) ` onto the Activity
+    /// push the derived passive footer label `<Agent> (ACP)` onto the Activity
     /// view model (the native view is never shown in ACP mode). `None`/empty
     /// clears the label. This label is informational: the render site draws it
     /// without registering any hit zone, so clicking it does nothing and the
@@ -1231,8 +1303,8 @@ impl SwitchableSession {
     /// keeps catching up while the native viewer is shown.
     pub fn feed_session_event(&mut self, event: &ah_core::SessionEvent) -> bool {
         let changed = self.activity.handle_session_event(event);
-        // Keep the native footer's Context% in lockstep with the Activity model's
-        // live token usage (updated by `TurnComplete` events).
+        // Keep the native footer's `N% ctx` in lockstep with the Activity
+        // model's.
         self.sync_native_context_percent();
         changed
     }
@@ -1242,6 +1314,17 @@ impl SwitchableSession {
     /// following the recording while the Activity UI is shown.
     pub fn feed_pty_bytes(&mut self, bytes: &[u8]) {
         self.native.recording_terminal_state.borrow_mut().process_data(bytes);
+    }
+
+    /// Size the native view's terminal grid to the followed agent's
+    /// terminal (`cols`×`rows`), as its PTY was resized. Its output is drawn
+    /// for that grid; fed into one of another width, every line wraps where
+    /// the agent's did not.
+    pub fn resize_native_grid(&mut self, cols: u16, rows: u16) {
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        self.native.recording_terminal_state.borrow_mut().resize(cols, rows);
     }
 
     /// Number of terminal rows the native model currently holds (for tests).
@@ -1377,16 +1460,7 @@ impl SwitchableSession {
     /// stream that recreates the same visible grid when replayed into the
     /// follower pane's fresh parser (the sandbox's live TTY content).
     fn native_terminal_snapshot_bytes(&self) -> Vec<u8> {
-        let ts = self.native.recording_terminal_state.borrow();
-        let total = ts.total_output_lines_in_memory();
-        let mut out: Vec<u8> = Vec::new();
-        for i in 0..total {
-            if i > 0 {
-                out.extend_from_slice(b"\r\n");
-            }
-            out.extend_from_slice(&ts.line_content_formatted(ah_recorder::InMemoryLineIndex(i)));
-        }
-        out
+        self.native.recording_terminal_state.borrow().snapshot_formatted()
     }
 
     /// Render the active UI, repopulating its hit-test registry (which now
@@ -1417,6 +1491,13 @@ impl SwitchableSession {
         let palette = self.palette.as_ref();
         let palette_rect = &mut self.palette_rect;
         *palette_rect = None;
+        // The context breakdown popup (SVSB-AREQ3), drawn from the Activity
+        // model's breakdown in either view: the one view model the `F2`
+        // sidebar reads too.
+        let context_popup = self.context_popup;
+        let breakdown = self.activity.context_breakdown();
+        let context_popup_rect = &mut self.context_popup_rect;
+        *context_popup_rect = None;
         // The frame's hardware cursor (`specs/ah-agent-record.md` §6.0.6):
         // the topmost thing that takes the keys owns it. Above the primary
         // view come the compositor's layer (a focused live pane shows its
@@ -1452,6 +1533,17 @@ impl SwitchableSession {
                         cursor = layer_cursor(compositor, area, cursor);
                         apply_frame_cursor(f, cursor);
                     }
+                    if context_popup {
+                        let anchor = reg
+                            .zones()
+                            .iter()
+                            .find(|z| z.action == AgentSessionMouseAction::OpenContextBreakdown)
+                            .map(|z| z.rect);
+                        *context_popup_rect =
+                            Some(render_context_popup(f, area, anchor, breakdown, theme));
+                        cursor = FrameCursor::resolve(Some(OverlayCursor::hidden()), None);
+                        apply_frame_cursor(f, cursor);
+                    }
                     if let Some(palette) = palette {
                         let (rect, palette_cursor) =
                             render_command_palette(f, area, palette, theme);
@@ -1477,6 +1569,18 @@ impl SwitchableSession {
                     if compositor.needs_layer() {
                         compositor.render_layer(area, f.buffer_mut(), true);
                         cursor = layer_cursor(compositor, area, cursor);
+                    }
+                    if context_popup {
+                        let anchor = reg
+                            .zones()
+                            .iter()
+                            .find(|z| {
+                                matches!(z.action, SessionViewerMouseAction::OpenContextBreakdown)
+                            })
+                            .map(|z| z.rect);
+                        *context_popup_rect =
+                            Some(render_context_popup(f, area, anchor, breakdown, theme));
+                        cursor = FrameCursor::resolve(Some(OverlayCursor::hidden()), None);
                     }
                     if let Some(palette) = palette {
                         let (rect, palette_cursor) =
@@ -1730,6 +1834,12 @@ impl SwitchableSession {
         key: KeyEvent,
         switch: &mut S,
     ) -> io::Result<SwitchKeyOutcome> {
+        // The context breakdown popup takes every key while open; `Esc`
+        // closes it (§ Popups).
+        if self.context_popup {
+            self.handle_context_popup_key(key);
+            return Ok(SwitchKeyOutcome::Composited);
+        }
         // M5: a click-to-open disambiguation popup captures keys first (arrow
         // navigation, activate, dismiss) before they reach the primary view.
         if self.disambig.is_some() {
@@ -1915,6 +2025,17 @@ impl SwitchableSession {
                 return Ok(SwitchMouseOutcome::Composited);
             }
         }
+        // The context breakdown popup (§ Popups): a click outside it closes
+        // it; a click inside does nothing else.
+        if self.context_popup {
+            let inside = self.context_popup_rect.is_some_and(|r| {
+                col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height
+            });
+            if !inside {
+                self.close_context_popup();
+            }
+            return Ok(SwitchMouseOutcome::Composited);
+        }
         // The command palette (§6.0.5 LRK-AREQ4): a click outside it closes
         // it; a click inside does nothing else.
         if self.palette.is_some() {
@@ -1944,6 +2065,10 @@ impl SwitchableSession {
                     if hit.action == AgentSessionMouseAction::SwitchUi {
                         self.toggle(switch)?;
                         return Ok(SwitchMouseOutcome::Toggled);
+                    }
+                    if hit.action == AgentSessionMouseAction::OpenContextBreakdown {
+                        self.open_context_popup();
+                        return Ok(SwitchMouseOutcome::Composited);
                     }
                     let msg = self.activity.handle_mouse_action(hit.action);
                     return Ok(SwitchMouseOutcome::Activity(msg));
@@ -1975,6 +2100,11 @@ impl SwitchableSession {
                         }
                         SessionViewerMouseAction::InboxNext => {
                             self.step_inbox(InboxStep::Next);
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        // `N% ctx` opens the context breakdown (SVSB-AREQ3).
+                        SessionViewerMouseAction::OpenContextBreakdown => {
+                            self.open_context_popup();
                             return Ok(SwitchMouseOutcome::Composited);
                         }
                         _ => {}
@@ -2016,7 +2146,7 @@ impl SwitchableSession {
         self.native.live_status = Some(crate::view_model::session_viewer_model::LiveStatusRow {
             leader_caption: leader_caption(&keymap),
             leader_caption_short: leader_caption_short(&keymap),
-            switch_affordance_short: Some(switch_label_to_activity_short()),
+            leader_key: leader_caption_key(&keymap),
             leader_followers: self.leader_pending.then(|| leader_followers(&keymap)),
             inbox_count: self.inbox.as_ref().map(|inbox| inbox.count()),
         });
@@ -2052,11 +2182,27 @@ impl SwitchableSession {
         keymap: &crate::settings::KeymapConfig,
         key: &KeyEvent,
     ) -> Option<KeyboardOperation> {
+        // The first command bound to the key decides, offered or not: the key
+        // of a command the session does not offer (the recorded changes
+        // without snapshots) does nothing rather than run the next command
+        // whose binding it also matches (`Ctrl+Shift+S` would match the
+        // search's `Ctrl+S`).
         LIVE_RECORDER_COMMANDS
             .iter()
             .map(|cmd| cmd.operation)
             .find(|op| keymap.matches(*op, key))
+            .filter(|op| self.live_command_availability().offers(*op))
             .or_else(|| self.inbox_step_for(keymap, key).map(InboxStep::operation))
+    }
+
+    /// Which of the live recorder's conditional commands this session
+    /// offers: the inbox steps while an inbox source is attached (LRK-AREQ7),
+    /// the recorded changes while the session takes snapshots (SVSB-AREQ1).
+    fn live_command_availability(&self) -> crate::live_keys::LiveCommandAvailability {
+        crate::live_keys::LiveCommandAvailability {
+            inbox: self.inbox.is_some(),
+            recorded_changes: self.native.fs_snapshot_mode().records_changes(),
+        }
     }
 
     /// Run a live-recorder command, from its follower key or the palette:
@@ -2081,6 +2227,17 @@ impl SwitchableSession {
                 self.toggle_follower_pane();
                 LiveKeyOutcome::Consumed
             }
+            // The context breakdown (SVSB-AREQ3): the popup over the native
+            // view; over the Agent Activity view, its `F2` sidebar, which
+            // shows the same content.
+            KeyboardOperation::ToggleContextSidebar => {
+                if self.active.is_activity() {
+                    self.activity.toggle_context_sidebar();
+                } else {
+                    self.open_context_popup();
+                }
+                LiveKeyOutcome::Consumed
+            }
             KeyboardOperation::InboxNext => self.step_inbox(InboxStep::Next),
             KeyboardOperation::InboxPrev => self.step_inbox(InboxStep::Prev),
             // Closing the session and focusing the dashboard act from either
@@ -2102,8 +2259,10 @@ impl SwitchableSession {
     }
 
     fn open_palette(&mut self) {
-        let entries =
-            crate::live_keys::palette_entries(&self.settings.keymap(), self.inbox.is_some());
+        let entries = crate::live_keys::palette_entries(
+            &self.settings.keymap(),
+            self.live_command_availability(),
+        );
         self.palette = Some(CommandPalette::new(entries));
     }
 
@@ -2138,6 +2297,9 @@ impl SwitchableSession {
         // must not run a command twice, and a release never reaches the agent.
         if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
             return Ok(LiveKeyOutcome::Consumed);
+        }
+        if self.context_popup {
+            return Ok(self.handle_context_popup_key(key));
         }
         if self.palette.is_some() {
             return self.handle_palette_key(key, switch);
@@ -2244,6 +2406,15 @@ impl SwitchableSession {
         std::mem::take(&mut self.leader_pending)
     }
 
+    /// Keys while the context breakdown popup is open (§ Popups): it takes
+    /// every key, none reaches the agent, and `Esc` closes it.
+    fn handle_context_popup_key(&mut self, key: KeyEvent) -> LiveKeyOutcome {
+        if key.code == ratatui::crossterm::event::KeyCode::Esc {
+            self.close_context_popup();
+        }
+        LiveKeyOutcome::Consumed
+    }
+
     /// Keys while the command palette is open (LRK-AREQ4): none reaches the
     /// agent.
     fn handle_palette_key<S: TerminalModeSwitch>(
@@ -2297,7 +2468,7 @@ impl SwitchableSession {
     ) -> io::Result<LiveMouseOutcome> {
         use ratatui::crossterm::event::{MouseButton, MouseEventKind};
         let left_click = matches!(event.kind, MouseEventKind::Down(MouseButton::Left));
-        if self.palette.is_some() || self.active.is_activity() {
+        if self.context_popup || self.palette.is_some() || self.active.is_activity() {
             if left_click {
                 if let SwitchMouseOutcome::Activity(Some(msg)) =
                     self.handle_mouse_click(event.column, event.row, switch)?

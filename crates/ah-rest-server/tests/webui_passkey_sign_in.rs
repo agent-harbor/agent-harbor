@@ -365,6 +365,7 @@ async fn passkey_mode_signs_in_with_a_passkey_alone_and_refuses_the_password_for
     let cookie = server
         .ui_auth
         .open_password_session()
+        .await
         .expect("an owner session for the enrolment");
 
     let mut passkey = server.enrol(&cookie).await;
@@ -393,7 +394,7 @@ async fn password_and_passkey_mode_requires_both_factors_in_one_flow() {
     server.set_password();
     // Enrolment needs a session, and in this mode a session needs both factors.
     // The owner session is minted by the control-socket path here.
-    let cookie = server.ui_auth.open_password_session().expect("enrolment session");
+    let cookie = server.ui_auth.open_password_session().await.expect("enrolment session");
     let mut passkey = server.enrol(&cookie).await;
 
     // The password alone does not sign in: it returns a ticket and no cookie.
@@ -447,7 +448,7 @@ async fn password_and_passkey_mode_requires_both_factors_in_one_flow() {
 async fn password_and_passkey_mode_refuses_a_wrong_passkey_and_a_replayed_ticket() {
     let server = start_server(WebuiSignInMode::PasswordAndPasskey, true).await;
     server.set_password();
-    let cookie = server.ui_auth.open_password_session().expect("enrolment session");
+    let cookie = server.ui_auth.open_password_session().await.expect("enrolment session");
     let mut passkey = server.enrol(&cookie).await;
     // A second authenticator that was never enrolled.
     let mut stranger = unenrolled(vec![0xEE; 16]);
@@ -504,7 +505,7 @@ async fn a_passkey_offered_without_a_home_name_is_not_offered_at_all() {
 async fn a_passkey_attempt_inside_the_backoff_is_throttled_with_retry_after() {
     let server = start_server(WebuiSignInMode::Passkey, true).await;
     server.set_password();
-    let cookie = server.ui_auth.open_password_session().expect("enrolment session");
+    let cookie = server.ui_auth.open_password_session().await.expect("enrolment session");
     let mut passkey = server.enrol(&cookie).await;
     let mut stranger = unenrolled(vec![0xEE; 16]);
 
@@ -545,7 +546,7 @@ async fn a_passkey_attempt_inside_the_backoff_is_throttled_with_retry_after() {
 async fn a_passkey_assertion_cannot_be_replayed() {
     let server = start_server(WebuiSignInMode::Passkey, true).await;
     server.set_password();
-    let cookie = server.ui_auth.open_password_session().expect("enrolment session");
+    let cookie = server.ui_auth.open_password_session().await.expect("enrolment session");
     let mut passkey = server.enrol(&cookie).await;
 
     let options = server.sign_in_options().await;
@@ -575,7 +576,7 @@ async fn a_passkey_assertion_cannot_be_replayed() {
 async fn an_assertion_for_another_origin_is_refused() {
     let server = start_server(WebuiSignInMode::Passkey, true).await;
     server.set_password();
-    let cookie = server.ui_auth.open_password_session().expect("enrolment session");
+    let cookie = server.ui_auth.open_password_session().await.expect("enrolment session");
     let mut passkey = server.enrol(&cookie).await;
 
     // The same key, asked to sign for a plain-HTTP origin of the same host:
@@ -632,7 +633,7 @@ async fn an_assertion_for_another_origin_is_refused() {
 async fn an_assertion_for_another_rp_id_is_refused() {
     let server = start_server(WebuiSignInMode::Passkey, true).await;
     server.set_password();
-    let cookie = server.ui_auth.open_password_session().expect("enrolment session");
+    let cookie = server.ui_auth.open_password_session().await.expect("enrolment session");
     let passkey = server.enrol(&cookie).await;
 
     let options = server.sign_in_options().await;
@@ -669,7 +670,7 @@ async fn an_assertion_for_another_rp_id_is_refused() {
 async fn the_hub_refuses_passkey_sign_in_from_a_plain_http_origin() {
     let server = start_server(WebuiSignInMode::Passkey, true).await;
     server.set_password();
-    let cookie = server.ui_auth.open_password_session().expect("enrolment session");
+    let cookie = server.ui_auth.open_password_session().await.expect("enrolment session");
     let passkey = server.enrol(&cookie).await;
 
     // A page on http://<name>.home.arpa is not a secure context, so a browser
@@ -704,8 +705,13 @@ async fn the_hub_refuses_passkey_sign_in_from_a_plain_http_origin() {
 async fn the_api_key_and_the_login_code_still_work_in_passkey_mode() {
     let server = start_server(WebuiSignInMode::Passkey, true).await;
     let code = server.ui_auth.mint(UiCredentialKind::LoginCode).expect("a login code");
-    let exchanged =
-        server.ui_auth.exchange_login_code(&code).expect("exchange").expect("a session");
+    let exchanged = server
+        .ui_auth
+        .exchange_login_code(&code)
+        .await
+        .expect("exchange")
+        .expect("a session")
+        .0;
     assert!(server.ui_auth.authenticate_web_session(&exchanged).is_some());
 
     let response = reqwest::Client::new()
@@ -729,7 +735,7 @@ async fn the_api_key_and_the_login_code_still_work_in_passkey_mode() {
 async fn the_passkey_file_holds_public_material_only_and_is_owner_only() {
     let server = start_server(WebuiSignInMode::Passkey, true).await;
     server.set_password();
-    let cookie = server.ui_auth.open_password_session().expect("enrolment session");
+    let cookie = server.ui_auth.open_password_session().await.expect("enrolment session");
     let passkey = server.enrol(&cookie).await;
 
     let bytes = std::fs::read(&server.passkey_file).expect("the passkey file");
@@ -785,7 +791,7 @@ async fn an_api_key_cannot_enrol_a_passkey() {
 async fn the_first_passkey_is_enrolled_in_password_mode() {
     let server = start_server(WebuiSignInMode::Password, true).await;
     server.set_password();
-    let cookie = server.ui_auth.open_password_session().expect("an owner session");
+    let cookie = server.ui_auth.open_password_session().await.expect("an owner session");
     let _passkey = server.enrol(&cookie).await;
 
     let methods =
@@ -825,4 +831,91 @@ fn unenrolled(credential_id: Vec<u8>) -> Enrolled {
         credential_id: B64.encode(&credential_id),
         signer: SoftTokenAssertionSigner::new(RP_NAME, credential_id).with_origin(RP_ORIGIN),
     }
+}
+
+/// The `Set-Cookie` of `response`, whole.
+fn set_cookie_header(response: &reqwest::Response) -> String {
+    response
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .expect("a Set-Cookie")
+        .to_string()
+}
+
+/// WSIGN-AREQ4: in `password+passkey` mode "Keep me signed in" is chosen once,
+/// on the password step; the ticket carries it, and a value sent to the
+/// passkey step with a ticket is ignored either way.
+#[tokio::test]
+async fn webui_keep_signed_in_rides_the_ticket() {
+    let server = start_server(WebuiSignInMode::PasswordAndPasskey, true).await;
+    server.set_password();
+    let cookie = server.ui_auth.open_password_session().await.expect("enrolment session");
+    let mut passkey = server.enrol(&cookie).await;
+
+    // Kept on the password step, "not kept" claimed on the passkey step: kept.
+    let step_one = server
+        .post(
+            PASSWORD_ROUTE,
+            &json!({"password": PASSWORD, "keepSignedIn": true}),
+            None,
+        )
+        .await;
+    assert_eq!(step_one.status(), StatusCode::OK);
+    let ticket = body_json(step_one).await["ticket"].as_str().expect("a ticket").to_string();
+    let options = server.sign_in_options().await;
+    let mut body = sign_in_body(Some(&ticket), passkey.assertion(&options));
+    body["keepSignedIn"] = json!(false);
+    let kept = server.post(PASSKEY_SIGN_IN_ROUTE, &body, None).await;
+    assert_eq!(kept.status(), StatusCode::NO_CONTENT);
+    let cookie = set_cookie_header(&kept);
+    assert!(
+        cookie.contains("Max-Age="),
+        "the ticket's choice wins: {cookie}"
+    );
+
+    // Not kept on the password step, "kept" claimed on the passkey step: not kept.
+    let step_one = server.password_sign_in(PASSWORD).await;
+    assert_eq!(step_one.status(), StatusCode::OK);
+    let ticket = body_json(step_one).await["ticket"].as_str().expect("a ticket").to_string();
+    let options = server.sign_in_options().await;
+    let mut body = sign_in_body(Some(&ticket), passkey.assertion(&options));
+    body["keepSignedIn"] = json!(true);
+    let browser = server.post(PASSKEY_SIGN_IN_ROUTE, &body, None).await;
+    assert_eq!(browser.status(), StatusCode::NO_CONTENT);
+    let cookie = set_cookie_header(&browser);
+    assert!(
+        !cookie.contains("Max-Age"),
+        "a browser-length session: {cookie}"
+    );
+}
+
+/// A password change through the admin path (every session revoked) refuses a
+/// sign-in that read the revocation generation before it, so a sign-in that
+/// proved the old password cannot mint a session after the change.
+#[tokio::test]
+async fn a_sign_in_that_spans_a_password_change_mints_nothing() {
+    let server = start_server(WebuiSignInMode::Password, false).await;
+    let sessions = server.ui_auth.web_sessions();
+    let before = sessions.generation();
+    sessions.revoke_all().await.expect("revoke all");
+    let refused = sessions
+        .open_if_current(
+            ah_rest_server::webui_session::WebSessionMethod::Password,
+            false,
+            Some(before),
+        )
+        .await;
+    assert!(refused.is_err(), "the old generation mints nothing");
+    let current = sessions.generation();
+    assert!(
+        sessions
+            .open_if_current(
+                ah_rest_server::webui_session::WebSessionMethod::Password,
+                false,
+                Some(current)
+            )
+            .await
+            .is_ok()
+    );
 }

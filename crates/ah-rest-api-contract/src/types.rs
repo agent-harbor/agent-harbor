@@ -257,6 +257,22 @@ pub enum SessionStatus {
     /// *does* have a verdict records it as `Completed` / `Failed` /
     /// `Cancelled`, which already imply nothing of theirs is still held.
     Reclaimed,
+    /// **The session's execution was lost and nobody decided it.**
+    ///
+    /// Its agent process crashed or was killed by a signal its recorder did
+    /// not send, its recorder vanished, or the daemon (or the whole host)
+    /// restarted and found the row still `running`, or the launch lost its
+    /// terminal. A dormant status like [`SessionStatus::Stopped`], which keeps
+    /// the deliberate stops (an operator, a manager or policy): neither ends
+    /// the session, neither claims an outcome, and every reader that treats
+    /// `Stopped` treats this the same unless the spec says otherwise
+    /// (`specs/Session-Activity-States.md` § A stop or a lost execution does
+    /// not end a session, operator decision NI-OD5).
+    ///
+    /// Appended after [`SessionStatus::Reclaimed`] on purpose: this enum is an
+    /// SSZ tag enum, so a variant's position is its wire tag and the existing
+    /// variants must keep theirs.
+    Interrupted,
 }
 
 impl std::fmt::Display for SessionStatus {
@@ -275,6 +291,7 @@ impl std::fmt::Display for SessionStatus {
             SessionStatus::Cancelled => "cancelled",
             SessionStatus::Finished => "finished",
             SessionStatus::Reclaimed => "reclaimed",
+            SessionStatus::Interrupted => "interrupted",
         };
         write!(f, "{}", status_str)
     }
@@ -306,7 +323,8 @@ impl SessionStatus {
             | SessionStatus::Failed
             | SessionStatus::Cancelled
             | SessionStatus::Finished
-            | SessionStatus::Reclaimed => SessionLiveness::Dormant,
+            | SessionStatus::Reclaimed
+            | SessionStatus::Interrupted => SessionLiveness::Dormant,
         }
     }
 
@@ -341,6 +359,7 @@ impl SessionStatus {
                 | SessionStatus::Cancelled
                 | SessionStatus::Finished
                 | SessionStatus::Reclaimed
+                | SessionStatus::Interrupted
         )
     }
 
@@ -382,6 +401,7 @@ impl SessionStatus {
             "cancelled" => SessionStatus::Cancelled,
             "finished" => SessionStatus::Finished,
             "reclaimed" => SessionStatus::Reclaimed,
+            "interrupted" => SessionStatus::Interrupted,
             _ => return None,
         })
     }
@@ -405,6 +425,7 @@ impl SessionStatus {
             SessionStatus::Cancelled,
             SessionStatus::Finished,
             SessionStatus::Reclaimed,
+            SessionStatus::Interrupted,
         ]
     }
 }
@@ -469,6 +490,10 @@ impl From<SessionStatus> for ah_domain_types::TaskState {
             SessionStatus::Failed => TaskState::Failed,
             SessionStatus::Cancelled => TaskState::Cancelled,
             SessionStatus::Finished | SessionStatus::Reclaimed => TaskState::Stopped,
+            // A lost execution reads as a stopped task, exactly as it did
+            // while it was written as `stopped`; giving the parent task a
+            // meaning of its own is not part of NI-OD5.
+            SessionStatus::Interrupted => TaskState::Stopped,
         }
     }
 }
@@ -1057,6 +1082,31 @@ pub fn render_attributed_message(from: &Participant, body: &str) -> String {
             format!("{open}\n{escaped}\n</participant_message>")
         }
     }
+}
+
+/// The body a **trusted** sender wrote, recovered from a message framed by
+/// [`render_attributed_message`] (and possibly preceded by the host's
+/// preamble or a join announcement): the text after the last line that is a
+/// `[from: …]` header. [`escape_participant_framing`] neutralizes every
+/// `[from:` token in a body, so the last header line is always the host's.
+/// A message with no trusted header (an unframed delivery, or an untrusted
+/// sender's envelope) is returned whole.
+///
+/// A consumer that must read what the sender *said*, not the framed prompt,
+/// uses this: the release of a held permission gate maps the answer's words
+/// onto the gate's options (`specs/Agent-Question-Automation.md`
+/// § "Answering a permission gate"). The body is still escaped.
+pub fn attributed_message_body(framed: &str) -> &str {
+    let mut body = framed;
+    let mut rest = framed;
+    while let Some(line_end) = rest.find('\n') {
+        let line = &rest[..line_end];
+        rest = &rest[line_end + 1..];
+        if line.starts_with("[from: ") && line.ends_with(']') {
+            body = rest;
+        }
+    }
+    body
 }
 
 /// The host-generated framing marker recorded on the [`ContextInjectionTag::Attribution`]
@@ -3201,6 +3251,13 @@ pub struct Session {
     /// (`specs/Auto-Daemonization.md` AD-AREQ6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// The session's handle, the name it is quoted by
+    /// (`specs/Session-Handles.md` SH-AREQ1, SH-AREQ6): `<qualifier>:<name>`
+    /// in `display`. A child session shows its parent's handle followed by
+    /// `.<suffix>`. Absent for a session written before handles existed, and
+    /// from a server that predates them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<crate::SessionHandleView>,
     /// The fields this server does not know because the machine running the
     /// session withholds them ([`SESSION_WITHHELD_WORKSPACE`],
     /// [`SESSION_WITHHELD_PROMPT`], [`SESSION_WITHHELD_VCS`]). A withheld
@@ -3287,13 +3344,81 @@ pub struct SessionActivity {
     pub cache_warmth: Option<SessionCacheWarmth>,
     /// The session is `running`, but the daemon that answered restarted and
     /// has not heard from the session's recorder since: the recorder still
-    /// runs and is expected to reconnect (`specs/Live-Upgrades.md` § Display,
-    /// OD-5). Clients show it as `reconnecting`, never as `stopped`. It is a
-    /// field beside the status rather than a `SessionStatus`, because older
-    /// clients and servers reject a status they do not know. Absent (false)
-    /// otherwise, and from servers that predate it.
+    /// runs and is expected to reconnect. Clients show it as `reconnecting`,
+    /// never as `stopped`. It is a field beside the status rather than a
+    /// `SessionStatus`, because older clients and servers reject a status they
+    /// do not know. Absent (false) otherwise, and from servers that predate
+    /// it.
+    // specs/Live-Upgrades.md § Display, OD-5.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reconnecting: bool,
+    /// The session's activity state (`specs/Session-Activity-States.md`
+    /// § States): `idle`, `working`, `waiting_on_background`,
+    /// `waiting_on_operator`, `stopped`, `interrupted` or `ended`. A session
+    /// whose status is `stopped` or `interrupted` keeps an open wait as
+    /// `waiting_on_operator`, and reads as the status only without one; it is
+    /// never `ended` (§ A stop or a lost execution does not end a session).
+    /// Absent when nothing the session
+    /// recorded decides it; a consumer then falls back to `awaiting_input`,
+    /// which stays the needs-input predicate (`state = waiting_on_operator`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// What decided `state`: `claude-task-ledger`, `turn-end-hook`,
+    /// `native-question`, `session-status` (the session's status: `stopped`,
+    /// `interrupted` or `ended`) or
+    /// `legacy-park` (a recorder that predates the state, read from its park).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_source: Option<String>,
+    /// When the session entered `state`, in epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_since: Option<u64>,
+    /// How many items each observable class holds: `sub_agents`,
+    /// `tool_executions`, `background`, `watchers`, `schedules` and
+    /// `queued_input`. A class the agent cannot observe is absent here and
+    /// named in `state_unobservable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_counts: Option<std::collections::BTreeMap<String, u64>>,
+    /// The classes the agent's signals cannot observe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_unobservable: Option<Vec<String>>,
+    /// Why the session is not at a safe checkpoint (`turn_running`,
+    /// `tool_execution`, `sub_agent`, `menu`, `dialog`, `question`,
+    /// `unobservable:<class>`); empty when it is one. Published by every
+    /// runner as `session.activity.checkpoint`
+    /// (`specs/Live-Upgrades.md` § Safe checkpoint). Absent from a runner that
+    /// predates it: the checkpoint is then unknown, never reached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_blockers: Option<Vec<String>>,
+    /// When the checkpoint condition began to hold, in epoch milliseconds of
+    /// the runner's clock. The 5 s quiet period counts from here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_since: Option<u64>,
+    /// When the runner published that report (epoch milliseconds, the event's
+    /// time). A report older than the staleness bound is unknown: the runner
+    /// may have died or been replaced by one that publishes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_reported_at: Option<u64>,
+    /// The session is `running`, and its runner (the process that owns the
+    /// agent's terminal) is on an older Agent Harbor build than the one
+    /// installed on its host. This is information, not a pending upgrade:
+    /// an Agent Harbor update alone never restarts an agent, so the runner
+    /// moves to the installed build the next time its agent restarts anyway.
+    /// Clients show it as `runner behind`. Absent (false) otherwise, when the
+    /// host has no installed version to compare with, and from servers that
+    /// predate it.
+    // specs/Live-Upgrades.md § Display, § Detecting a pending upgrade (OD-14).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub runner_behind: bool,
+    /// The session is `running`, and a new launch of its agent would run
+    /// another executable than the one it runs (usually a newer build): an
+    /// agent upgrade is pending.
+    /// The new version is not carried (the daemon judges this without
+    /// running anything the session recorded); clients show it as `pending
+    /// agent <reported version>→?`. Absent (false) otherwise, when nothing
+    /// tells what the session's agent runs, and from servers that predate it.
+    // specs/Live-Upgrades.md § Detecting a pending upgrade, § Display.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_upgrade_pending: bool,
 }
 
 /// The state of a session's prompt-cache warmth estimate.
@@ -3462,6 +3587,9 @@ pub struct InboxSessionSummary {
     /// The agent software (`agent.agent.software`).
     pub agent: ah_domain_types::AgentSoftware,
     pub status: SessionStatus,
+    /// The session's handle ([`Session::handle`], SH-AREQ6), when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<crate::SessionHandleView>,
     /// How clients name the session, filled by the server from the fields
     /// above ([`InboxSessionSummary::label`]), so every client shows the same
     /// words. Absent from a server that predates it.
@@ -3470,12 +3598,22 @@ pub struct InboxSessionSummary {
 }
 
 impl InboxSessionSummary {
-    /// How every client names the item's session: its title (with the host,
-    /// when known), else the agent, the host and the short id, so a session
-    /// the server knows no title for still says whose and where it is
+    /// How every client names the item's session. A session with a handle is
+    /// named by it, in full, with its title (else its agent) beside it
+    /// (`nixos-ci-bare-002:fix-parser · Fix the parser`): the handle is what
+    /// people quote (`specs/Session-Handles.md` SH-AREQ6), and its qualifier
+    /// already says where the session runs. Otherwise the title (with the
+    /// host, when known), else the agent, the host and the short id, so a
+    /// session the server knows no title for still says whose and where it is
     /// (`Claude Code on gpu-server-001 · 420a67fa`). How long it has waited is
     /// the item's `explanation`, shown beside the label.
     pub fn label(&self) -> String {
+        if let Some(handle) = &self.handle {
+            return match &self.title {
+                Some(title) => format!("{} · {title}", handle.display),
+                None => format!("{} · {}", handle.display, self.agent.display_name()),
+            };
+        }
         let short = self.short_id();
         match (&self.title, &self.host) {
             (Some(title), Some(host)) => format!("{title} ({host})"),
@@ -4914,6 +5052,203 @@ pub struct SessionLlmRequestCapture {
     pub exchange_id: Option<Vec<u8>>,
 }
 
+/// The `role` of a [`SessionLlmUsageEvent`] for a request of the session's
+/// main conversation (`specs/LLM-Request-Capture.md` LRC-AREQ1).
+pub const LLM_USAGE_ROLE_MAIN: &str = "main";
+/// The `role` of a request a sub-agent of the session made.
+pub const LLM_USAGE_ROLE_SUBAGENT: &str = "subagent";
+/// The `role` of a request that compacts the session's context.
+pub const LLM_USAGE_ROLE_COMPACTION: &str = "compaction";
+/// The `role` of a one-off side request (titles, summaries, quota probes).
+pub const LLM_USAGE_ROLE_AUXILIARY: &str = "auxiliary";
+
+/// The `source` of a [`SessionLlmUsageEvent`] read by the device's own
+/// capture (local MITM or explicit proxy) from the provider's response.
+pub const LLM_USAGE_SOURCE_LOCAL_PROXY: &str = "local-proxy";
+/// The `source` of a record the remote LLM proxy emitted and the hub
+/// forwarded on the session's event stream.
+pub const LLM_USAGE_SOURCE_REMOTE_PROXY: &str = "remote-proxy";
+/// The `source` of a record read from the agent's own transcript (the
+/// fallback): its counts are the provider's, but the transcript omits
+/// requests (the compaction call), so figures built on it are partial.
+pub const LLM_USAGE_SOURCE_TRANSCRIPT: &str = "transcript";
+/// The `source` of a marker, not a record: records of the session may have
+/// been lost on the way (the hub's stream fell behind, or its backlog of the
+/// session was cut). It carries no request id and no usage; figures built on
+/// the stream it came on are partial.
+pub const LLM_USAGE_SOURCE_GAP: &str = "gap";
+
+/// One usage record: the provider's usage of exactly one LLM request a
+/// session made (`specs/LLM-Request-Capture.md` LRC-AREQ1, § "Live Usage,
+/// Session Cost and Context Occupancy").
+///
+/// It carries no request or response body, so the remote proxy can emit it
+/// to the hub for a session whose plaintext it alone holds. Consumers (the
+/// session viewer's cost and context figures, the account-limits
+/// calibration) read it through `ah_llm_cost::live_usage`, which
+/// de-duplicates records by [`Self::request_id`].
+///
+/// Appended to [`SessionEvent`] as its own variant rather than as fields of
+/// [`SessionLlmRequestEvent`]: a field added to a shipped variant would
+/// break the SSZ wire compatibility with the previous fleet pin
+/// (`specs/Live-Upgrades.md` LU-AREQ7), while a new last variant is dropped
+/// by an older reader.
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLlmUsageEvent {
+    /// The provider's id of the request (Anthropic's `request-id` response
+    /// header, which Claude Code's transcript records as `requestId`;
+    /// OpenAI's `x-request-id`), else the response's message id. The
+    /// de-duplication key: a held, replayed or retried request, and a
+    /// request seen by two feeds, is counted once. Empty when neither is
+    /// known; such a record is never de-duplicated. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub request_id: Vec<u8>,
+    /// Who made the request: [`LLM_USAGE_ROLE_MAIN`],
+    /// [`LLM_USAGE_ROLE_SUBAGENT`], [`LLM_USAGE_ROLE_COMPACTION`] or
+    /// [`LLM_USAGE_ROLE_AUXILIARY`]. UTF-8; a reader treats any other value
+    /// as auxiliary.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub role: Vec<u8>,
+    /// The model the request named (the response's when the request named
+    /// none). UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub model: Vec<u8>,
+    /// The provider's usage, every category typed (EP14's normaliser);
+    /// `None` when the response reported none and nothing could be
+    /// estimated. Behind an `Arc`, like [`SessionLlmRequestEvent::usage`],
+    /// so this variant does not size every `SessionEvent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<TokenUsage>))]
+    pub usage: Option<std::sync::Arc<TokenUsage>>,
+    /// Whether [`Self::usage`] is partly estimated: a stream cut before its
+    /// final usage event, counted from its first one (Anthropic
+    /// `message_start`) plus output estimated from the streamed text.
+    pub estimated: bool,
+    /// Where the record came from: [`LLM_USAGE_SOURCE_LOCAL_PROXY`],
+    /// [`LLM_USAGE_SOURCE_REMOTE_PROXY`] or [`LLM_USAGE_SOURCE_TRANSCRIPT`].
+    /// UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub source: Vec<u8>,
+    /// The credentials account that served the request, when known. UTF-8.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
+    pub account: Option<Vec<u8>>,
+    /// The provider's usage-window headers of the response
+    /// (`anthropic-ratelimit-unified-*`, `x-codex-*`), as a JSON object of
+    /// lower-case name to value; `None` when the response had none.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_json_bytes",
+        deserialize_with = "session_event_json::deserialize_option_json_bytes"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<Object>))]
+    pub window_headers: Option<Vec<u8>>,
+    /// The Agent Harbor session that made the request. UTF-8.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
+    pub session_id: Option<Vec<u8>>,
+    /// The provider host that served it (`api.anthropic.com`). UTF-8.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
+    pub provider_host: Option<Vec<u8>>,
+    /// When the request was sent, Unix milliseconds; 0 when unknown.
+    pub started_at_ms: u64,
+    /// When its response completed (or was cut), Unix milliseconds.
+    pub completed_at_ms: u64,
+    /// Unix timestamp (seconds) of [`Self::completed_at_ms`].
+    pub timestamp: u64,
+}
+
+impl SessionLlmUsageEvent {
+    /// [`Self::request_id`] as text; empty when unknown.
+    pub fn request_id_str(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.request_id)
+    }
+}
+
+/// The wire form of an in-process usage record (the reverse of the
+/// conversion below), for producers that hold the in-process event.
+impl From<&ah_domain_types::LlmUsageRecord> for SessionLlmUsageEvent {
+    fn from(record: &ah_domain_types::LlmUsageRecord) -> Self {
+        let bytes = |text: &str| text.as_bytes().to_vec();
+        Self {
+            request_id: bytes(&record.request_id),
+            role: bytes(&record.role),
+            model: bytes(&record.model),
+            usage: record.usage.as_ref().map(|usage| std::sync::Arc::new(TokenUsage::from(usage))),
+            estimated: record.estimated,
+            source: bytes(&record.source),
+            account: record.account.as_deref().map(bytes),
+            window_headers: record.window_headers_json.as_deref().map(bytes),
+            session_id: record.session_id.as_deref().map(bytes),
+            provider_host: record.provider_host.as_deref().map(bytes),
+            started_at_ms: record.started_at_ms,
+            completed_at_ms: record.completed_at_ms,
+            timestamp: record.completed_at_ms / 1000,
+        }
+    }
+}
+
+/// The in-process form of a usage record: what `ah_core`'s session events
+/// carry, and the one form every consumer's usage ledger reads
+/// (`ah_llm_cost::live_usage::UsageRecord` is built from it).
+impl From<&SessionLlmUsageEvent> for ah_domain_types::LlmUsageRecord {
+    fn from(event: &SessionLlmUsageEvent) -> Self {
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        Self {
+            request_id: text(&event.request_id),
+            role: text(&event.role),
+            model: text(&event.model),
+            usage: event.usage.as_deref().map(ah_domain_types::TokenUsage::from),
+            estimated: event.estimated,
+            source: text(&event.source),
+            account: event.account.as_deref().map(text),
+            window_headers_json: event.window_headers.as_deref().map(text),
+            session_id: event.session_id.as_deref().map(text),
+            provider_host: event.provider_host.as_deref().map(text),
+            started_at_ms: event.started_at_ms,
+            completed_at_ms: event.completed_at_ms,
+        }
+    }
+}
+
 /// The `part` of a [`SessionLlmTrafficEvent`] that carries a request.
 pub const LLM_TRAFFIC_PART_REQUEST: &str = "request";
 /// The `part` of a [`SessionLlmTrafficEvent`] that carries a response.
@@ -6166,7 +6501,9 @@ pub struct SessionAccountSwitchedEvent {
 /// See `specs/Agent-Question-Automation.md` §"Synchronous Blocking
 /// Questions vs. Async Feedback Requests".
 // Re-exported canonically from `ah-domain-types`
-pub use ah_domain_types::session_event::{SessionAgentQuestionKind, SessionAgentQuestionOption};
+pub use ah_domain_types::session_event::{
+    PermissionOptionKind, SessionAgentQuestionKind, SessionAgentQuestionOption,
+};
 
 /// Session-lifecycle event: the native/third-party agent is **blocked on a
 /// question** and the session has parked awaiting an answer.
@@ -6498,6 +6835,55 @@ pub struct SessionGitCommitAttributedEvent {
     pub timestamp: u64,
 }
 
+/// Badge attribution: the blinded patch id of a commit that a
+/// [`SessionGitCommitAttributedEvent`] attributed, carried by
+/// [`SessionEvent::SessionGitCommitPatchId`].
+///
+/// Emitted right after the commit event it refines, and only for a commit
+/// that has a patch of its own. A reader that does not know this event still
+/// counts the commit, without the rebase/cherry-pick deduplication the patch
+/// id adds.
+//
+// A variant of its own, not a field of the commit event: runners send events
+// to the daemon as raw SSZ, and a build must decode what the previous fleet
+// pin's build writes and the reverse (specs/Live-Upgrades.md LU-AREQ7), so the
+// commit event keeps the layout it had before patch ids existed.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionGitCommitPatchIdEvent {
+    /// The session of the commit event this refines. UTF-8 encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub session_id: Vec<u8>,
+    /// The commit event's `repo_fingerprint`.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub repo_fingerprint: Vec<u8>,
+    /// The commit event's `commit_sha`.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub commit_sha: Vec<u8>,
+    /// The commit's blinded patch id, 64 lowercase hex chars:
+    /// `SHA256("ah-badge-patch-v1:" || git patch-id --stable)`. Stable across
+    /// a rebase or cherry-pick that leaves the change itself unchanged, so
+    /// the per-user ledger counts such a commit once.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub patch_id_sha256: Vec<u8>,
+    /// The commit event's `timestamp`.
+    pub timestamp: u64,
+}
+
 /// Badge attribution: a pull/merge request a session created, updated or
 /// merged through the forge CLI (`gh pr …`, `glab mr …`).
 #[derive(
@@ -6587,6 +6973,33 @@ impl SessionRepoInventorySampleEvent {
             None => "tests unknown".to_string(),
         }
     }
+}
+
+/// The agent's own report of its main conversation's prompt cache: Claude
+/// Code's status-line `prompt_cache` object (2.1.251 and later,
+/// <https://code.claude.com/docs/en/statusline#prompt-cache-fields>), as Agent
+/// Harbor's status-line command forwards it. The session's warmth estimate
+/// takes it over every other source while no later main-conversation request
+/// was made.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionAgentCacheReportEvent {
+    /// `prompt_cache.warm`: the cached prefix is within its lifetime.
+    pub warm: bool,
+    /// `prompt_cache.ttl` in seconds (`"5m"` is 300, `"1h"` 3600).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+    /// `prompt_cache.expires_at`, Unix seconds; absent when the agent's last
+    /// response reported no cache tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    /// `prompt_cache.recache_tokens_if_cold`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recache_tokens_if_cold: Option<u64>,
+    /// When the agent reported it, Unix milliseconds.
+    pub timestamp: u64,
 }
 
 /// Badge attribution: a deep-research run of the session produced a brief.
@@ -6768,6 +7181,20 @@ pub enum SessionEvent {
     SessionRepoInventorySample(SessionRepoInventorySampleEvent),
     /// Badge attribution: a deep-research brief the session produced.
     SessionDeepResearchCompleted(SessionDeepResearchCompletedEvent),
+    /// Badge attribution: the patch id of the commit the preceding
+    /// `SessionGitCommitAttributed` named. Appended last so every earlier SSZ
+    /// union index is unchanged; a reader that does not know it drops it and
+    /// keeps the commit.
+    SessionGitCommitPatchId(SessionGitCommitPatchIdEvent),
+    /// The agent reported its main conversation's prompt cache (Claude
+    /// Code's status line). Appended last so every earlier SSZ union index
+    /// is unchanged; a reader that does not know it drops it.
+    AgentCacheReport(SessionAgentCacheReportEvent),
+    /// One usage record: the provider's usage of one LLM request, in every
+    /// proxy mode (`specs/LLM-Request-Capture.md` LRC-AREQ1). Appended last
+    /// so every earlier SSZ union index is unchanged; a reader that does not
+    /// know it drops it.
+    LlmUsage(SessionLlmUsageEvent),
 }
 
 /// Reconstruct a session's `associated_account`, account lineage and any
@@ -6890,6 +7317,9 @@ impl SessionEvent {
             SessionEvent::SessionPullRequestAttributed(event) => event.timestamp,
             SessionEvent::SessionRepoInventorySample(event) => event.timestamp,
             SessionEvent::SessionDeepResearchCompleted(event) => event.timestamp,
+            SessionEvent::SessionGitCommitPatchId(event) => event.timestamp,
+            SessionEvent::AgentCacheReport(event) => event.timestamp,
+            SessionEvent::LlmUsage(event) => event.timestamp,
         }
     }
 
@@ -7967,7 +8397,7 @@ pub struct Executor {
     pub org_id: Option<String>,
 
     /// Provenance of the enrollment that put this executor in the fleet:
-    /// `"operator"` for a row a human installed with `ah enroll install`
+    /// `"operator"` for a row a human installed with the unattended `ah login`
     /// (Executor-Enrollment.md §2.3), `"auto"` for one the signed-in user's
     /// per-user daemon enrolled on their behalf (§2.4).
     ///
@@ -8594,6 +9024,22 @@ pub struct SessionControlRequest {
     pub reason: Option<String>,
 }
 
+/// The optional body of `DELETE /api/v1/sessions/{id}`, which cancels a
+/// session and deletes it. Deleting is the only way to abandon a session; a
+/// request with no body, an empty body or no `reason` deletes it without one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DeleteSessionRequest {
+    /// Why the session is deleted. When the session is a sub-session, the
+    /// agent that launched it is told this text, quoted and labelled as
+    /// unverified (the server does not check who sent it), in the
+    /// sub-session's `session.finished` notification (one line of at most 300
+    /// characters). A blank reason is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Pagination query parameters
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -8849,8 +9295,8 @@ impl TaskExecutorRequest {
 /// Mirrors the `[manager]` config section / the `--auto-answer` CLI flag: it
 /// carries the resolved set of categories Agent Harbor may answer automatically
 /// (via the Manager) instead of asking a human. Compiled server-side into the
-/// Manager's `ConsentBoundary` (`questions`/`permissions` →
-/// `allow_answer_blocking`; `feedback` → `allow_async_feedback`;
+/// Manager's `ConsentBoundary` (`questions` → `allow_answer_blocking`;
+/// `permissions` → `allow_answer_permission`; `feedback` → `allow_async_feedback`;
 /// `product-decisions` → `allow_product_decision`; `allow_continue` always
 /// true). Omitting `autoAnswer` (serde default → empty) means "no explicit set
 /// on this surface", so the engine-derived default applies.
@@ -10265,6 +10711,19 @@ pub struct CreateSessionRequest {
         default
     )]
     pub continues_from: Option<String>,
+
+    /// The session's name (`--name`, `specs/Session-Handles.md` SH-AREQ2):
+    /// a slug unique among the live sessions of its scope. Without one the
+    /// session is given a generated name (SH-AREQ3). A name a live session
+    /// holds is refused with `409` naming that session, unless `replace`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+
+    /// Take the name over from the live session holding it (`--replace`,
+    /// SH-AREQ5). That session keeps running and keeps the name in its
+    /// record, marked superseded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace: bool,
 }
 
 /// Response body for session creation.
@@ -12796,10 +13255,37 @@ pub struct ExecutorSummaryResponse {
     pub available: usize,
     /// Per-OS breakdown of executor counts.
     pub by_os: HashMap<String, OsExecutorCount>,
+    /// On a daemon connected to other servers (`[servers.<name>]`,
+    /// Self-Hosted-Fleet §3.8), each one's own summary, by catalog name.
+    /// The counts above include every entry that has no `error`
+    /// (DAPP-AREQ3, `specs/Agent-Harbor-GUI.md`). Absent on a server
+    /// connected to no other.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub servers: Vec<FleetServerExecutorSummary>,
+}
+
+/// One connected server's executor summary, as the daemon relays it in
+/// [`ExecutorSummaryResponse::servers`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct FleetServerExecutorSummary {
+    /// The `[servers.<name>]` catalog name.
+    pub server: String,
+    /// Its executors (0 when it could not be asked).
+    pub total: usize,
+    /// Its executors available for tasks (0 when it could not be asked).
+    pub available: usize,
+    /// Its per-OS breakdown (empty when it could not be asked).
+    #[serde(default)]
+    pub by_os: HashMap<String, OsExecutorCount>,
+    /// Why the server could not be asked; its counts are then not included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Per-OS executor count for the summary badge.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct OsExecutorCount {
     /// Total executors registered for this OS.
@@ -15716,6 +16202,7 @@ mod tests {
                 "cancelled".to_string(),
                 "finished".to_string(),
                 "reclaimed".to_string(),
+                "interrupted".to_string(),
             ],
             "the terminal set is this and nothing else; a variant missing from \
              it is a variant some waiter will never leave"
@@ -15737,6 +16224,55 @@ mod tests {
              held; if `reclaimed` or an outcome joined it, teardown would \
              never release anything"
         );
+    }
+
+    /// `interrupted` (NI-OD5) is a dormant, terminal status that reads like
+    /// `stopped` everywhere, and it was appended so that no existing SSZ tag
+    /// moved: a peer built before it decodes every older status unchanged.
+    ///
+    /// @tag session-lifecycle
+    /// @spec specs/Session-Activity-States.md
+    #[test]
+    fn test_ni_od5_interrupted_is_appended_dormant_and_terminal() {
+        use ssz::{Decode, Encode};
+        let status = SessionStatus::Interrupted;
+        assert_eq!(
+            serde_json::to_value(&status).expect("serialize"),
+            json!("interrupted")
+        );
+        assert_eq!(status.to_string(), "interrupted");
+        assert_eq!(
+            SessionStatus::from_wire_str("interrupted"),
+            Some(status.clone())
+        );
+        assert!(status.is_terminal(), "no event of a lost execution follows");
+        assert_eq!(status.liveness(), SessionLiveness::Dormant);
+        assert_eq!(
+            status.resources_released(),
+            SessionStatus::Stopped.resources_released(),
+            "`interrupted` reads like `stopped` on the resource axis"
+        );
+        assert_eq!(
+            ah_domain_types::TaskState::from(status.clone()),
+            ah_domain_types::TaskState::Stopped
+        );
+
+        // The tag is the variant's position: every older variant keeps its
+        // own, and `interrupted` takes the next one after `reclaimed`.
+        for (tag, status) in SessionStatus::all().iter().enumerate() {
+            let bytes = status.as_ssz_bytes();
+            assert_eq!(
+                bytes,
+                vec![u8::try_from(tag).expect("tag fits")],
+                "{status}"
+            );
+            assert_eq!(
+                &SessionStatus::from_ssz_bytes(&bytes).expect("decode"),
+                status
+            );
+        }
+        assert_eq!(SessionStatus::Reclaimed.as_ssz_bytes(), vec![12]);
+        assert_eq!(SessionStatus::Interrupted.as_ssz_bytes(), vec![13]);
     }
 
     fn repo_free_draft() -> DraftCreate {
@@ -16819,6 +17355,7 @@ mod tests {
             host: host.map(str::to_string),
             agent: ah_domain_types::AgentSoftware::Claude,
             status: SessionStatus::Running,
+            handle: None,
             label: String::new(),
         };
         assert_eq!(
@@ -16842,6 +17379,44 @@ mod tests {
             odd.short_id(),
             "abc",
             "an id that is not UUID-shaped is kept whole"
+        );
+    }
+
+    /// SH-AREQ6: a session with a handle is named by it in full, with its
+    /// title, else its agent, beside it.
+    #[test]
+    fn sh_areq6_inbox_label_names_the_session_by_its_handle() {
+        let handle =
+            crate::SessionHandleView::of(&ah_domain_types::session_handle::SessionHandle {
+                scope: ah_domain_types::session_handle::HandleScopeKind::Host,
+                qualifier: "gpu-server-001".to_string(),
+                name: ah_domain_types::session_handle::SessionName::parse("fix-parser").unwrap(),
+            });
+        let summary = |title: Option<&str>| InboxSessionSummary {
+            id: "420a67fa-1c2d-4e5f-8a9b-0c1d2e3f4a5b".to_string(),
+            title: title.map(str::to_string),
+            host: Some("gpu-server-001".to_string()),
+            agent: ah_domain_types::AgentSoftware::Claude,
+            status: SessionStatus::Running,
+            handle: Some(handle.clone()),
+            label: String::new(),
+        };
+        let labels = [
+            summary(Some("Fix the parser")).label(),
+            summary(None).label(),
+        ];
+        let dir = std::path::PathBuf::from("target/test-logs/ah-rest-api-contract");
+        std::fs::create_dir_all(&dir).expect("create test log directory");
+        let log = dir.join(format!("sh-areq6-inbox-label-{}.log", std::process::id()));
+        std::fs::write(&log, format!("{labels:?}\n")).expect("write test log");
+        assert_eq!(
+            labels,
+            [
+                "gpu-server-001:fix-parser · Fix the parser".to_string(),
+                "gpu-server-001:fix-parser · Claude Code".to_string(),
+            ],
+            "test log: {}",
+            log.display()
         );
     }
 }

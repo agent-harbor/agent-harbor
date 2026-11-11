@@ -1,0 +1,44 @@
+#+TITLE: The device log loses the launch's account line once the relay logs into ah's AH_LOG_FILE
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-09
+  :observed_in: agents 1f44e8061 (and its merge into status-bar), crates/ah-cli/tests/remote_llm_proxy_e2e.rs
+  :area: crates/llm-api-proxy/src/main.rs (the log destination of a command ah starts), crates/ah-cli/src/agent/remote_llm_proxy.rs (log_capture_session_opened)
+  :END:
+
+  =e2e_remote_proxy_account_resolved_on_proxy_host= fails on =agents= at
+  1f44e8061 ("log flags for every command; AH_LOG_FILE for ah's"), every
+  run: "the device's log has one launch line with [ah_session_id=...,
+  capture_session_id=..., agent=claude, account=host-claude-team,
+  selection_reason=named]". The check was added by 603e7c480; whether it
+  still passed at 1f44e8061's parent was not run.
+
+* Observed
+
+  - The device's =agent-harbor.log= (the only =agent-harbor*.log= under
+    the device's home) held 12 lines after three launches, all of them the
+    relay's (=llm_api_proxy::notification_socket=: "Notification socket
+    server bound to ...", "... starting accept loop"), one pair per launch.
+    It held no line of =ah= itself: neither "the remote LLM proxy bound the
+    launch to an account" (=log_capture_session_opened=, which
+    =open_capture_session= calls before the relay starts) nor any other
+    line naming the launch's AH session id.
+  - 1f44e8061 makes the relay that =ah= starts
+    (=raw-tls-mitm-launch --inherit-child-stdio=) log into the file
+    =AH_LOG_FILE= names, which is =ah='s own log file.
+
+* Expected
+
+  Remote-LLM-Proxy-Account-Selection.md § Affinity, "The operator's log":
+  one line per launch in the launching process's =agent-harbor.log=,
+  joining the AH session id, the capture session, the agent, the account
+  and the selection reason. A helper =ah= starts may share that file, but
+  must not drop the lines =ah= wrote to it.
+
+* Not yet known
+
+  Whether the relay opens the file truncating it, or =ah='s own file sink
+  is not the one the test reads after the change. The relay's lines being
+  the only ones left points at the first; it is not confirmed.

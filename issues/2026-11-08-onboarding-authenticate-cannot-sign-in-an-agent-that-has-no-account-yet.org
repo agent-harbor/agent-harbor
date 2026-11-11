@@ -1,0 +1,80 @@
+#+TITLE: Onboarding's "authenticate" action cannot sign in an agent that has no Agent Harbor account yet
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-08
+  :observed_in: agent-harbor @ 905e5ab98c2 plus the Login-First Onboarding M4 change (code reading), found while reviewing M4
+  :area: crates/ah-cli/src/onboard/backend.rs (=reauth_agent_provider=), crates/ah-cli/src/onboard/wizard.rs (=request_agent_action=), crates/ah-cli/src/credentials/commands.rs (=reauth_account=), crates/ah-rest-server/src/handlers/onboard.rs (=POST /api/onboard/reauth-provider=)
+  :END:
+
+* Observed
+
+  The TUI wizard's agent step offers =a= ("authenticate through the
+  provider's web login") on an installed agent Agent Harbor holds no
+  credential for, and =POST /api/onboard/reauth-provider= offers the same to
+  the GUI. Both run =backend::reauth_agent_provider=, which calls
+  =reauth_for_onboarding= → =reauth_account= with the selector
+  =<agent>:default=.
+
+  =reauth_account= starts with =account_for_credential_command(.., "reauth")=,
+  which looks the account up in the registry and fails when it is not there.
+  Re-authentication replaces the credential of an account that exists; it
+  never creates one.
+
+  The wizard offers =a= only where it can never succeed:
+
+  - =request_agent_action= refuses both actions for an agent with
+    =already_synced == true=, and =detect_agents_in= sets =already_synced=
+    for every agent that has *any* registry account
+    (=CredentialSource::LocalRegistry= or =VaultSynced=,
+    =crates/ah-core/src/onboard/detection.rs=, =StoredCredentials::source_for=).
+  - Every other agent has no registry account, so the reauth it starts fails
+    with the account-not-found error, which the step shows under the list.
+
+  The REST endpoint has the same limit for an agent with no account; a
+  caller that names an existing account (=account_name=) can re-authenticate
+  it there.
+
+  Inferred from the code; the action was not run against a real provider.
+  The M4 tests cover the request (=the_agent_step_offers_import_and_authentication_only_where_the_vault_did_not_provide=)
+  and the outcome handling (=an_agent_action_outcome_refreshes_the_agents_and_selects_the_one_it_set_up=),
+  not a successful web login.
+
+* Expected
+
+  [[file:../specs/User-Onboarding.md][User-Onboarding.md]] § Step 4,
+  Smart-Skip Behavior item 4: "If no local system credentials exist
+  (=CredentialSource::None=), the user can authenticate via the provider web
+  flow (=a=) or skip that agent". § Onboarding Workflow, Option 2, and
+  § GUI Onboarding, Authenticate flow, name the command as
+  =ah credentials reauth <account> --method web --browser-profile <profile>=,
+  for an agent that is "not yet synced". The spec assumes that command can
+  make the account's first credential, while [[file:../specs/CLI/credentials.md][CLI/credentials.md]]
+  § "ah credentials reauth / refresh" specifies =reauth= as "Re-run
+  acquisition for an existing account", and § "ah credentials add / import"
+  is how an account is created.
+
+  The spec does not decide which way to reconcile them. Proposed: the
+  onboarding authenticate action creates the account when it does not exist,
+  either through a =reauth --method web= that may create its target, or
+  through =ah credentials add <agent> default= followed by the web login,
+  and the spec names whichever is chosen.
+
+* Suggested direction
+
+  Decide the command (a spec change to CLI/credentials.md or to
+  User-Onboarding.md), then make =reauth_agent_provider= the one place that
+  handles a missing account, so the TUI and the REST endpoint keep sharing
+  it. Add a test that authenticates an agent with no registry account
+  against a stand-in provider login and asserts the account, its key file
+  and its sealed vault object.
+
+* Related
+
+  - [[file:2026-11-07-onboarding-rest-seal-can-prompt-for-the-vault-passphrase-on-the-servers-terminal.org]]
+    and [[file:2026-11-07-onboarding-rest-import-prints-json-to-the-daemons-stdout.org]]:
+    the same =import_for_onboarding= / =reauth_for_onboarding= wrappers.
+  - Archive search: =git log -i -S'reauth-provider' -- issues/= finds only the
+    M3 review's REST issues; =git log -i -S'account_for_credential_command' -- issues/=
+    finds nothing.

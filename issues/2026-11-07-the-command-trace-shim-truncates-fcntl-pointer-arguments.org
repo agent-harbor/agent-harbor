@@ -1,0 +1,67 @@
+#+TITLE: The command-trace shim truncates fcntl's pointer argument, so every record lock under it fails with EFAULT
+
+* Issue
+  :PROPERTIES:
+  :status: fixed
+  :recorded: 2026-11-07
+  :observed_in: a recorded agent session (=LD_PRELOAD=…-agent-harbor-cli-0.6.16/lib/libah_command_trace_shim.so=); the hook is unchanged at agents @ efe2c0ec9
+  :area: =crates/ah-command-trace-shim/src/posix.rs= (the Linux =fcntl= hook, =my_fcntl=)
+  :END:
+
+* Observed
+
+  Every cargo command in a recorded session failed before it built
+  anything:
+
+  #+begin_example
+  warning: failed to save last-use data
+  disk I/O error
+
+  Caused by:
+    Error code 3850: disk I/O error
+  #+end_example
+
+  3850 is SQLite's =SQLITE_IOERR_LOCK=. =strace= shows the cause: the lock
+  on cargo's cache database (=$CARGO_HOME/.global-cache=) gets a pointer
+  with its upper half cut off.
+
+  #+begin_example
+  openat(AT_FDCWD, ".../cargo-home/.global-cache", O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC, 0644) = 6
+  fcntl(6, F_SETLK, 0xfffb95b8)     = -1 EFAULT (Bad address)
+  #+end_example
+
+  The same command with =LD_PRELOAD= unset succeeds. Every program that
+  takes a record lock through =fcntl= under the shim is affected: SQLite
+  (cargo, =rusqlite=, =sqlx=), and anything using =F_SETLK=, =F_GETLK=,
+  =F_OFD_SETLK= or =F_GETOWN_EX=.
+
+* Expected
+
+  An interposed call behaves as the call it wraps
+  (=specs/Command-Execution-Tracing.md=: the shim observes, it does not
+  change what a traced program's calls do).
+
+* Cause
+
+  =fcntl= is variadic. Its third argument is an =int= for some commands and
+  a pointer for others, and glibc reads it as =void *=
+  (=sysdeps/unix/sysv/linux/fcntl64.c=). The hook declared it
+  =libc::c_int= and forwarded it as one, so a pointer reached the next
+  =fcntl= as its low 32 bits. The other shims in the repository
+  (=stackable-hooks='s stub, =agentharborfs-interpose-shim=) already declare
+  it =libc::c_ulong=.
+
+* Fix
+
+  The hook takes and forwards the argument as =libc::c_ulong=, pointer-sized
+  on every Linux target. Test:
+  =crates/ah-command-trace-shim/tests/fcntl_pointer_argument.rs=, which takes
+  =F_SETLK= and =F_GETLK= with a =struct flock= on the stack under the built
+  shim. Whether the old hook truncates is up to the compiler (an =int=
+  parameter leaves the upper half of its register unspecified): the test
+  failed with =EFAULT= against the 0.6.16 release shim and against a release
+  build of the old hook, and passed against a debug build of it. It catches
+  the defect when =AH_CMDTRACE_SHIM= names a release shim.
+
+  A session keeps the shim of the =ah= release that launched it, so the fix
+  reaches running sessions only with the next release.

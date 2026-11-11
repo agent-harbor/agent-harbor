@@ -16,6 +16,7 @@ pub mod export;
 pub mod filter;
 pub mod model;
 pub mod parse;
+pub mod sources;
 pub mod threads;
 pub mod view;
 

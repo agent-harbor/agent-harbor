@@ -16,13 +16,15 @@
 mod support;
 
 use ah_reproos_protocol::cbor::{self, Value};
-#[cfg(unix)]
+#[cfg(windows)]
+use ah_reproos_protocol::client::ClientError;
+#[cfg(any(unix, windows))]
 use ah_reproos_protocol::client::{ProviderClient, ResponseBody, read_frame};
 use ah_reproos_protocol::client::{ProviderRequest, decode_response};
 use ah_reproos_protocol::{
     Family, Grant, OpStatus, Operation, OperationKind, Plan, RefusalReason, hex, result_id,
 };
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use ah_reproos_protocol::{frame, plan_id};
 use support::TestLog;
 
@@ -433,4 +435,124 @@ fn test_reproos_client_requires_result_ids() {
             log.hint()
         );
     }
+}
+
+/// Windows (spec §"The Windows transport"): `ProviderClient::connect` opens
+/// the host's named pipe at identification level, so the host can read the
+/// client's user SID from its impersonation token and can never act as
+/// it. The other end is a real pipe server in this process that, like the
+/// reference host, reads the first frame before it impersonates the
+/// client (a pipe server can impersonate only after reading from it).
+/// What it checks is the level the client granted; that the reference host
+/// refuses other levels and other users is reprobuild's Windows gate.
+#[cfg(windows)]
+#[test]
+fn test_reproos_client_opens_the_host_pipe_at_identification_level() {
+    use std::io::Write;
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, RevertToSelf, SecurityIdentification, TOKEN_QUERY,
+        TokenImpersonationLevel,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+    };
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+    let log = TestLog::new("test_reproos_client_opens_the_host_pipe_at_identification_level");
+    let name = format!(
+        r"\\.\pipe\ah-reproos-client-test-{}-{}",
+        std::process::id(),
+        hex::encode(&plan_id(&sample_plan())[..4])
+    );
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: `wide` is a NUL-terminated UTF-16 name that outlives the call;
+    // the remaining arguments are scalars and a null security descriptor.
+    let pipe: HANDLE = unsafe {
+        CreateNamedPipeW(
+            wide.as_ptr(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            64 * 1024,
+            64 * 1024,
+            0,
+            std::ptr::null(),
+        )
+    };
+    assert_ne!(
+        pipe,
+        INVALID_HANDLE_VALUE,
+        "CreateNamedPipeW; {}",
+        log.hint()
+    );
+    let path = name.clone();
+    let client = std::thread::spawn(move || {
+        let mut c = ProviderClient::connect(&path).map_err(ClientError::Io)?;
+        c.call(&ProviderRequest::Hello {
+            families: vec![Family::Checkout],
+        })
+    });
+    // SAFETY: `pipe` is the instance created above; a client that connected
+    // before this call makes it fail with ERROR_PIPE_CONNECTED, which is
+    // success.
+    let connected = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) } != 0
+        || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+    assert!(connected, "ConnectNamedPipe; {}", log.hint());
+    // SAFETY: `pipe` is a valid handle this test owns from here on; the
+    // File closes it once.
+    let mut host_end = unsafe { std::fs::File::from_raw_handle(pipe as _) };
+    let hello = read_frame(&mut host_end).unwrap().expect("hello frame");
+    assert_eq!(
+        cbor::decode(&hello).unwrap().get("kind"),
+        Some(&Value::text("hello"))
+    );
+    // SAFETY: impersonation is reverted before anything else runs on this
+    // thread; the token handle is closed once and the out-parameters are
+    // sized for what each call writes.
+    let level = unsafe {
+        assert_ne!(ImpersonateNamedPipeClient(pipe), 0, "{}", log.hint());
+        let mut token: HANDLE = std::ptr::null_mut();
+        let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token);
+        let mut level: i32 = -1;
+        let mut len = 0u32;
+        if opened != 0 {
+            GetTokenInformation(
+                token,
+                TokenImpersonationLevel,
+                (&mut level as *mut i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+                &mut len,
+            );
+            CloseHandle(token);
+        }
+        assert_ne!(RevertToSelf(), 0, "RevertToSelf");
+        level
+    };
+    assert_eq!(level, SecurityIdentification, "{}", log.hint());
+    host_end
+        .write_all(
+            &frame(&ok(
+                vec![("families", Value::Array(vec![Value::text("checkout.v1")]))],
+                0,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    let response = client.join().unwrap().expect("hello answered");
+    assert_eq!(
+        response.body,
+        ResponseBody::Hello {
+            families: vec![Family::Checkout]
+        },
+        "{}",
+        log.hint()
+    );
 }

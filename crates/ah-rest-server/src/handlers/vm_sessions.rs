@@ -1737,6 +1737,7 @@ async fn record_vm_session_state(
             );
             let session = InternalSession {
                 extras_request: None,
+                manager_request: None,
                 provisioned_workspace_cleanup: None,
                 session: Session {
                     id: session_id.to_string(),
@@ -1775,6 +1776,7 @@ async fn record_vm_session_state(
                     head_snapshot: None,
                     activity: Default::default(),
                     description: None,
+                    handle: None,
                     withheld: Vec::new(),
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{session_id}"),
@@ -5699,9 +5701,19 @@ mod tests {
             "active provider resource must still be reaped; log={}",
             log.display()
         );
+        // Nothing else in this path has a timeout (`await_lifecycle_task` just awaits
+        // the join handle), and `HangingInspectionClient` is `std::future::pending()`,
+        // so the alternative this rules out is the capture running under
+        // TERMINAL_INSPECTION_CAPTURE_TIMEOUT instead of the 25 ms argument. Compare
+        // against that bound rather than a flat second: the surrounding teardown work
+        // is unbounded by the capture deadline and took longer than a second on a
+        // contended runner.
+        let elapsed = started.elapsed();
+        let bound = TERMINAL_INSPECTION_CAPTURE_TIMEOUT / 4;
         assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "capture deadline did not bound the real teardown path; log={}",
+            elapsed < bound,
+            "capture deadline did not bound the real teardown path; elapsed={elapsed:?}, \
+             bound={bound:?}, log={}",
             log.display()
         );
         assert_eq!(

@@ -70,6 +70,18 @@ impl BinaryLookup {
 }
 
 fn resolve_preferred_binary_in(binary_name: &str, lookup: &BinaryLookup) -> ResolvedBinary {
+    resolve_preferred_binary_ranked(binary_name, lookup, true)
+}
+
+/// [`resolve_preferred_binary_in`], ranking Codex candidates by running each
+/// with `--version` only when `run_candidates` is set. A caller that must not
+/// execute what `lookup` names (a daemon rechecking a record an agent could
+/// write) takes the first `codex` on `PATH` instead.
+fn resolve_preferred_binary_ranked(
+    binary_name: &str,
+    lookup: &BinaryLookup,
+    run_candidates: bool,
+) -> ResolvedBinary {
     // 1. Explicit environment variable override takes highest priority.
     if let Some(value) = &lookup.override_value {
         let value = value.to_string_lossy();
@@ -112,7 +124,7 @@ fn resolve_preferred_binary_in(binary_name: &str, lookup: &BinaryLookup) -> Reso
 
     // 3. For Codex specifically, do version-aware PATH resolution to pick the
     //    highest version available (preferring non-Nix binaries when available).
-    if binary_name.eq_ignore_ascii_case("codex") {
+    if run_candidates && binary_name.eq_ignore_ascii_case("codex") {
         if let Some(path) = resolve_latest_codex_on_path(binary_name, lookup) {
             return ResolvedBinary {
                 path,
@@ -216,6 +228,12 @@ impl NodeLaunch {
 /// working one.
 pub fn node_launch_for_command(command: &str, path: Option<&OsStr>) -> Option<NodeLaunch> {
     node_wrap_target(&resolve_command_path(command, path)?)
+}
+
+/// [`resolve_command_path`], public for the recorder, which asks whether the
+/// command it was handed is the agent or `ah` itself.
+pub fn resolve_command_path_in(command: &str, path: Option<&OsStr>) -> Option<PathBuf> {
+    resolve_command_path(command, path)
 }
 
 /// Resolve a command word to a filesystem path the way the spawning OS would.
@@ -570,6 +588,203 @@ fn is_executable_candidate(path: &Path) -> bool {
     }
 }
 
+/// How a launch of one agent finds its executable: the name it looks for, the
+/// override variable it honours and how, and whether it searches the
+/// user-preferred directories before `PATH` (`specs/Live-Upgrades.md`
+/// § Detecting a pending upgrade). Every executor resolves through
+/// [`resolve_agent_binary`], so this table is what a launch does, and a
+/// daemon can ask what a new launch would resolve now
+/// ([`resolve_launch_executable`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaunchResolution {
+    pub binary: &'static str,
+    pub override_env_var: &'static str,
+    /// The override is taken as written: not trimmed, not tilde-expanded, and
+    /// set even when empty (Antigravity's launch).
+    pub override_verbatim: bool,
+    pub user_preferred_dirs: bool,
+    /// Other names looked up on `PATH` when nothing else resolves (OpenCode's
+    /// dev-shell alias `opencode-local`).
+    pub fallback_names: &'static [&'static str],
+}
+
+/// The [`LaunchResolution`] of `agent`, or `None` for an agent that is not
+/// launched from a local executable (the cloud agents, ACP, the GUI apps).
+pub fn launch_resolution(agent: ah_domain_types::AgentSoftware) -> Option<LaunchResolution> {
+    use ah_domain_types::AgentSoftware;
+
+    let preferred = |binary, override_env_var| LaunchResolution {
+        binary,
+        override_env_var,
+        override_verbatim: false,
+        user_preferred_dirs: true,
+        fallback_names: &[],
+    };
+    Some(match agent {
+        AgentSoftware::Claude => preferred("claude", "AH_CLAUDE_BINARY"),
+        AgentSoftware::Codex => preferred("codex", "AH_CODEX_BINARY"),
+        AgentSoftware::Gemini => preferred("gemini", "AH_GEMINI_BINARY"),
+        AgentSoftware::Copilot => preferred("copilot", "AH_COPILOT_BINARY"),
+        AgentSoftware::CursorCli => preferred("cursor-agent", "AH_CURSOR_BINARY"),
+        AgentSoftware::Goose => preferred("goose", "AH_GOOSE_BINARY"),
+        AgentSoftware::Qwen => preferred("qwen", "AH_QWEN_BINARY"),
+        AgentSoftware::Grok => preferred("grok", "AH_GROK_BINARY"),
+        AgentSoftware::Amp => preferred("amp", "AH_AMP_BINARY"),
+        AgentSoftware::Opencode => LaunchResolution {
+            fallback_names: &["opencode-local"],
+            ..preferred("opencode", "AH_OPENCODE_BINARY")
+        },
+        AgentSoftware::Muse => preferred(
+            crate::muse::MUSE_BINARY,
+            crate::muse::MUSE_BINARY_OVERRIDE_ENV,
+        ),
+        // `AH_AGY_BINARY` names agy for its OAuth client only
+        // (`antigravity::agy_binary_for_oauth`), not for the launch.
+        AgentSoftware::AntiGravity => LaunchResolution {
+            binary: "agy",
+            override_env_var: "AH_ANTIGRAVITY_BINARY",
+            override_verbatim: true,
+            user_preferred_dirs: false,
+            fallback_names: &[],
+        },
+        AgentSoftware::Acp
+        | AgentSoftware::CloudCodex
+        | AgentSoftware::CloudCopilot
+        | AgentSoftware::CloudCursor
+        | AgentSoftware::CloudJules
+        | AgentSoftware::Antigravity
+        | AgentSoftware::Cursor => return None,
+    })
+}
+
+/// What `resolution` resolves from `lookup`.
+fn resolve_with(
+    resolution: &LaunchResolution,
+    lookup: BinaryLookup,
+    run_candidates: bool,
+) -> ResolvedBinary {
+    if resolution.override_verbatim {
+        if let Some(value) = &lookup.override_value {
+            return ResolvedBinary {
+                path: value.to_string_lossy().into_owned(),
+                source: ResolvedBinarySource::EnvOverride,
+            };
+        }
+    }
+    let lookup = BinaryLookup {
+        override_value: lookup.override_value.filter(|_| !resolution.override_verbatim),
+        home: lookup.home.filter(|_| resolution.user_preferred_dirs),
+        path: lookup.path,
+    };
+    let resolved = resolve_preferred_binary_ranked(resolution.binary, &lookup, run_candidates);
+    if resolved.source != ResolvedBinarySource::Fallback {
+        return resolved;
+    }
+    resolution
+        .fallback_names
+        .iter()
+        .find_map(|name| lookup.which_all(name).into_iter().next())
+        .and_then(|path| path.to_str().map(str::to_string))
+        .map_or(resolved, |path| ResolvedBinary {
+            path,
+            source: ResolvedBinarySource::Path,
+        })
+}
+
+/// The executable a launch of `agent` resolves from this process's
+/// environment. Every executor resolves through this, so its result is what
+/// [`resolve_launch_executable`] recomputes later. An agent without a
+/// [`LaunchResolution`] falls back to its command name.
+pub(crate) fn resolve_agent_binary(agent: ah_domain_types::AgentSoftware) -> ResolvedBinary {
+    match launch_resolution(agent) {
+        Some(resolution) => resolve_with(
+            &resolution,
+            BinaryLookup::of_process(resolution.override_env_var),
+            true,
+        ),
+        None => ResolvedBinary {
+            path: agent.cli_arg().to_string(),
+            source: ResolvedBinarySource::Fallback,
+        },
+    }
+}
+
+/// What a launch with `resolution` resolves from the given inputs instead of
+/// this process's environment: the override variable's value, the real user
+/// home and the `PATH`, as a session's launch had them. `None` when nothing
+/// is found: the bare name a launch would fall back to is not an executable
+/// anyone installed, and neither is the empty path an empty verbatim
+/// override names (the launch then fails to start).
+pub fn resolve_launch_executable(
+    resolution: &LaunchResolution,
+    override_value: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+    path: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    resolved_executable(resolve_with(
+        resolution,
+        BinaryLookup {
+            override_value,
+            home,
+            path,
+        },
+        true,
+    ))
+}
+
+/// [`resolve_launch_executable`] without executing anything it finds: Codex's
+/// newest-of-several choice, which runs each candidate, becomes the first
+/// `codex` on `PATH` (`specs/Live-Upgrades.md` § Detecting a pending upgrade,
+/// the security requirement: a daemon's recheck runs nothing a record names).
+pub fn resolve_launch_executable_without_running(
+    resolution: &LaunchResolution,
+    override_value: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+    path: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    resolved_executable(resolve_with(
+        resolution,
+        BinaryLookup {
+            override_value,
+            home,
+            path,
+        },
+        false,
+    ))
+}
+
+/// Every executable named `resolution`'s binary on `path`, in `PATH` order,
+/// found without running any: the candidates a launch that ranks them
+/// (Codex) chooses among.
+pub fn path_candidates_without_running(
+    resolution: &LaunchResolution,
+    path: Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    BinaryLookup {
+        override_value: None,
+        home: None,
+        path,
+    }
+    .which_all(resolution.binary)
+}
+
+/// Whether a launch with `resolution` chooses among several `PATH` candidates
+/// by running them (Codex's newest-of-several), so that a check that runs
+/// nothing cannot tell which one it would choose.
+pub fn ranks_path_candidates_by_running(resolution: &LaunchResolution) -> bool {
+    resolution.binary.eq_ignore_ascii_case("codex")
+}
+
+/// The executable a resolution found, or `None` when it fell back to a bare
+/// name or names the empty path.
+fn resolved_executable(resolved: ResolvedBinary) -> Option<PathBuf> {
+    match resolved.source {
+        ResolvedBinarySource::Fallback => None,
+        _ if resolved.path.is_empty() => None,
+        _ => Some(PathBuf::from(resolved.path)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,6 +840,79 @@ mod tests {
             read_semver_triplet(Path::new("/nonexistent/ah-no-such-binary")),
             None
         );
+    }
+
+    /// What a new launch resolves, from given inputs: the user-preferred
+    /// directory before `PATH`, the override before both, and nothing when no
+    /// executable exists; Antigravity skips the preferred directories.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn launch_resolution_from_given_inputs() {
+        use ah_domain_types::AgentSoftware;
+
+        let home = TempDir::new().expect("home");
+        let on_path = TempDir::new().expect("path dir");
+        let preferred = home.path().join(".local/bin");
+        std::fs::create_dir_all(&preferred).unwrap();
+        let path_claude = write_probe_script(on_path.path(), "claude", "#!/bin/sh\n");
+        let path = || Some(on_path.path().as_os_str().to_os_string());
+        let claude = launch_resolution(AgentSoftware::Claude).unwrap();
+        assert_eq!(claude.override_env_var, "AH_CLAUDE_BINARY");
+
+        assert_eq!(
+            resolve_launch_executable(&claude, None, Some(home.path().to_path_buf()), path()),
+            Some(path_claude.clone())
+        );
+        let preferred_claude = write_probe_script(&preferred, "claude", "#!/bin/sh\n");
+        assert_eq!(
+            resolve_launch_executable(&claude, None, Some(home.path().to_path_buf()), path()),
+            Some(preferred_claude)
+        );
+        assert_eq!(
+            resolve_launch_executable(
+                &claude,
+                Some("/opt/pinned/claude".into()),
+                Some(home.path().to_path_buf()),
+                path()
+            ),
+            Some(PathBuf::from("/opt/pinned/claude"))
+        );
+        let gemini = launch_resolution(AgentSoftware::Gemini).unwrap();
+        assert_eq!(
+            resolve_launch_executable(&gemini, None, Some(home.path().to_path_buf()), path()),
+            None,
+            "nothing installed resolves to nothing, not the bare name"
+        );
+
+        let agy = launch_resolution(AgentSoftware::AntiGravity).unwrap();
+        write_probe_script(&preferred, "agy", "#!/bin/sh\n");
+        let path_agy = write_probe_script(on_path.path(), "agy", "#!/bin/sh\n");
+        assert_eq!(
+            resolve_launch_executable(&agy, None, Some(home.path().to_path_buf()), path()),
+            Some(path_agy)
+        );
+        // Its launch reads `AH_ANTIGRAVITY_BINARY` as written: untrimmed, and
+        // set even when empty.
+        assert_eq!(agy.override_env_var, "AH_ANTIGRAVITY_BINARY");
+        assert_eq!(
+            resolve_launch_executable(&agy, Some(" ~/agy ".into()), None, path()),
+            Some(PathBuf::from(" ~/agy "))
+        );
+        assert_eq!(
+            resolve_launch_executable(&agy, Some("".into()), None, path()),
+            None,
+            "an empty override names nothing a launch could run"
+        );
+
+        // OpenCode falls back to its dev-shell alias.
+        let opencode = launch_resolution(AgentSoftware::Opencode).unwrap();
+        let alias = write_probe_script(on_path.path(), "opencode-local", "#!/bin/sh\n");
+        assert_eq!(
+            resolve_launch_executable(&opencode, None, None, path()),
+            Some(alias)
+        );
+        assert_eq!(launch_resolution(AgentSoftware::CloudCodex), None);
     }
 
     fn create_test_log(test_name: &str) -> (std::fs::File, PathBuf) {
