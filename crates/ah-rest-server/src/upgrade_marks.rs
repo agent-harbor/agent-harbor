@@ -22,7 +22,7 @@
 //! [`Session::withheld`]) is not this host's to judge: it keeps the marks
 //! its daemon reported with its registration, while it is `running`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
@@ -37,6 +37,9 @@ pub const SOURCE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(
 pub struct UpgradeMarkSets {
     pub runner_behind: HashSet<String>,
     pub agent_upgrade_pending: HashSet<String>,
+    /// The sessions whose runner aborted the preparation of an agent
+    /// upgrade, with the reason (`SessionActivity::agent_upgrade_failed`).
+    pub agent_upgrade_failed: HashMap<String, String>,
 }
 
 /// Given the ids of the running sessions being returned, returns the ones it
@@ -109,6 +112,7 @@ impl UpgradeMarks {
                 for session in sessions.iter().filter(|s| s.status != SessionStatus::Running) {
                     last.runner_behind.remove(&session.id);
                     last.agent_upgrade_pending.remove(&session.id);
+                    last.agent_upgrade_failed.remove(&session.id);
                 }
                 match answer {
                     Ok(Ok(marks)) => marks,
@@ -124,6 +128,8 @@ impl UpgradeMarks {
                     running && marks.runner_behind.contains(&session.id);
                 session.activity.agent_upgrade_pending =
                     running && marks.agent_upgrade_pending.contains(&session.id);
+                session.activity.agent_upgrade_failed =
+                    marks.agent_upgrade_failed.get(&session.id).filter(|_| running).cloned();
             } else {
                 session.activity.runner_behind &= running;
                 session.activity.agent_upgrade_pending &= running;
@@ -134,6 +140,16 @@ impl UpgradeMarks {
 
 /// Replace what `last` holds for the sessions `asked` about with `marks`.
 fn remember(last: &mut UpgradeMarkSets, asked: &[String], marks: &UpgradeMarkSets) {
+    for id in asked {
+        match marks.agent_upgrade_failed.get(id) {
+            Some(reason) => {
+                last.agent_upgrade_failed.insert(id.clone(), reason.clone());
+            }
+            None => {
+                last.agent_upgrade_failed.remove(id);
+            }
+        }
+    }
     for (kept, answered) in [
         (&mut last.runner_behind, &marks.runner_behind),
         (
@@ -195,6 +211,7 @@ mod tests {
             UpgradeMarkSets {
                 runner_behind: HashSet::from(["behind".to_string(), "ended".to_string()]),
                 agent_upgrade_pending: HashSet::from(["pending".to_string(), "ended".to_string()]),
+                agent_upgrade_failed: HashMap::new(),
             }
         });
         let mut sessions = vec![
@@ -250,6 +267,7 @@ mod tests {
             UpgradeMarkSets {
                 runner_behind: HashSet::from(["s".to_string()]),
                 agent_upgrade_pending: HashSet::new(),
+                agent_upgrade_failed: HashMap::new(),
             }
         });
         let mut sessions = vec![session("s", SessionStatus::Running)];
@@ -317,6 +335,7 @@ mod tests {
             UpgradeMarkSets {
                 runner_behind: ids.iter().filter(|id| marked(id)).cloned().collect(),
                 agent_upgrade_pending: ids.iter().filter(|id| marked(id)).cloned().collect(),
+                agent_upgrade_failed: HashMap::new(),
             }
         });
         let read = |id: &str| vec![session(id, SessionStatus::Running)];
@@ -377,5 +396,51 @@ mod tests {
         let wire = serde_json::to_value(&sessions[0].activity).unwrap();
         assert!(wire.get("runner_behind").is_none(), "{wire}");
         assert!(wire.get("agent_upgrade_pending").is_none(), "{wire}");
+    }
+
+    /// A session whose runner aborted the preparation of an upgrade carries the
+    /// reason while it runs, and the last one is kept for a read the source
+    /// does not answer; an ended session or one the source does not name carries
+    /// none.
+    #[tokio::test]
+    async fn the_reason_an_upgrade_aborted_is_carried_while_the_session_runs() {
+        let marks = UpgradeMarks::default();
+        let answer = Arc::new(Mutex::new(Some("quit-unknown".to_string())));
+        let source = Arc::clone(&answer);
+        marks.install(move |ids| {
+            if ids.iter().any(|id| id == "slow") {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+            UpgradeMarkSets {
+                agent_upgrade_failed: source
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .map(|reason| HashMap::from([("failed".to_string(), reason)]))
+                    .unwrap_or_default(),
+                ..UpgradeMarkSets::default()
+            }
+        });
+        let mut sessions = vec![
+            session("failed", SessionStatus::Running),
+            session("other", SessionStatus::Running),
+        ];
+        marks.attach(&mut sessions).await;
+        assert_eq!(
+            sessions[0].activity.agent_upgrade_failed.as_deref(),
+            Some("quit-unknown")
+        );
+        assert_eq!(sessions[1].activity.agent_upgrade_failed, None);
+
+        // The runner was asked again and the failure cleared.
+        *answer.lock().unwrap() = None;
+        marks.attach(&mut sessions).await;
+        assert_eq!(sessions[0].activity.agent_upgrade_failed, None);
+
+        // A session that ended carries none, whatever the source says.
+        *answer.lock().unwrap() = Some("copy-failed".to_string());
+        let mut ended = vec![session("failed", SessionStatus::Completed)];
+        marks.attach(&mut ended).await;
+        assert_eq!(ended[0].activity.agent_upgrade_failed, None);
     }
 }

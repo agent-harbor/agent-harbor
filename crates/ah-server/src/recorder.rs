@@ -24,7 +24,7 @@ use std::time::Duration;
 use ah_core::EventStoragePolicy;
 use ah_core::task_manager_wire::{
     RUNNER_PROTOCOL_VERSION_CURRENT, RUNNER_PROTOCOL_VERSION_MIN_SUPPORTED, RegisterRunnerPayload,
-    RegisterSessionPayload, SessionEventSeqPayload, TaskManagerMessage,
+    RegisterSessionPayload, SessionEventSeqPayload, TaskManagerMessage, UpgradePrepareOutcome,
     runner_protocol_version_supported,
 };
 use ah_local_db::{AnyPool, RecordingsIndexStore};
@@ -166,6 +166,10 @@ struct RecordingAggregatorInner {
     /// What the runners last said about an agent upgrade
     /// ([`RecordingAggregator::upgrade_frames`]).
     upgrade_frames: crate::upgrade_frames::UpgradeFrames,
+    /// The epoch the daemon advances at a runner's fence and the profile
+    /// changes it appends at the adoption
+    /// ([`RecordingAggregator::version_transitions`]).
+    version_transitions: crate::version_transitions::VersionTransitions,
     /// The same for its event producers (`event_producer`, `runner`). Kept
     /// apart from the connection bookkeeping, which a control link also
     /// registers in.
@@ -280,6 +284,11 @@ impl RecordingAggregator {
             capture_startup_reconciliation_candidates(&recordings_dir);
         let registry =
             AhrEventWriterRegistry::new(recordings_dir.clone(), EventStoragePolicy::AhrOnly);
+        let upgrade_frames = crate::upgrade_frames::UpgradeFrames::default();
+        let version_transitions = crate::version_transitions::VersionTransitions::new(
+            recordings_index_pool.clone(),
+            upgrade_frames.clone(),
+        );
         let recordings_index = recordings_index_pool.map(|pool| RecordingIndexUpdater {
             pool,
             recordings_dir: recordings_dir.clone(),
@@ -302,7 +311,8 @@ impl RecordingAggregator {
                 adoption: tokio::sync::Mutex::new(()),
                 startup_reconciliation_candidates,
                 control_links_seen: Mutex::new(HashSet::new()),
-                upgrade_frames: crate::upgrade_frames::UpgradeFrames::default(),
+                upgrade_frames,
+                version_transitions,
                 event_producers_seen: Mutex::new(HashSet::new()),
             }),
             prompt_controller: None,
@@ -417,6 +427,16 @@ impl RecordingAggregator {
     /// (`specs/Live-Upgrades.md` § Stop and resume). Shared by clone.
     pub fn upgrade_frames(&self) -> crate::upgrade_frames::UpgradeFrames {
         self.inner.upgrade_frames.clone()
+    }
+
+    /// The daemon's decisions about version transitions: the session epoch
+    /// advanced at a runner's fence, and the `SessionExecutionProfileChanged`
+    /// records appended at the adoption (`specs/Live-Upgrades.md` § Stop and
+    /// resume). The sender of `PrepareUpgrade` tells it what it asked for
+    /// ([`crate::version_transitions::VersionTransitions::note_requested`]).
+    /// Shared by clone.
+    pub fn version_transitions(&self) -> crate::version_transitions::VersionTransitions {
+        self.inner.version_transitions.clone()
     }
 
     #[doc(hidden)]
@@ -1062,6 +1082,7 @@ impl RecordingAggregator {
         // and what its runner said about an upgrade is dropped.
         self.inner.registry.finalize_session(session_id);
         self.inner.upgrade_frames.forget(session_id);
+        self.inner.version_transitions.forget(session_id);
         self.sync_recordings_index(session_id).await;
     }
 
@@ -1416,6 +1437,7 @@ impl RecordingAggregator {
             // The session has ended: what its runner said about an upgrade
             // is of no use any more.
             self.inner.upgrade_frames.forget(session_id);
+            self.inner.version_transitions.forget(session_id);
         }
         // A recorder resends its status after a reconnect; only a change is
         // logged (specs/Fleet-Observability.md § 3.2).
@@ -1640,7 +1662,7 @@ impl RecordingAggregator {
         let terminal = source == FrameSource::RecorderControl;
         match msg {
             TaskManagerMessage::SessionEvent(event) => {
-                self.write_event(session_id, &event);
+                self.write_event_observed(session_id, &event).await;
                 self.persist_selected_model(session_id, &event).await;
             }
             TaskManagerMessage::SessionEventSeq(payload) if payload.is_usage_timing_carrier() => {
@@ -1674,7 +1696,7 @@ impl RecordingAggregator {
                             let Some(event) = usage_timing.fold(event) else {
                                 continue;
                             };
-                            self.write_event(session_id, &event);
+                            self.write_event_observed(session_id, &event).await;
                             self.persist_selected_model(session_id, &event).await;
                             if index == 0 {
                                 self.enqueue_upstream(session_id, seq, &event);
@@ -1823,7 +1845,10 @@ impl RecordingAggregator {
                     to = %payload.to_text(),
                     "runner is replacing the agent"
                 );
+                self.seed_version_transitions(session_id).await;
+                let records = self.inner.version_transitions.on_replacing(session_id, &payload).await;
                 self.inner.upgrade_frames.note_replacing(session_id, payload);
+                self.write_events(session_id, &records);
             }
             TaskManagerMessage::UpgradePrepared(payload) => {
                 info!(
@@ -1832,7 +1857,14 @@ impl RecordingAggregator {
                     detail = %payload.detail_text(),
                     "runner answered the upgrade preparation"
                 );
+                let aborted = payload.outcome() == UpgradePrepareOutcome::Aborted;
                 self.inner.upgrade_frames.note_prepared(session_id, payload);
+                if aborted {
+                    // A fence the runner announced is withdrawn: it stays the
+                    // session's runner, under the epoch the fence granted.
+                    self.seed_version_transitions(session_id).await;
+                    self.inner.version_transitions.on_prepare_aborted(session_id).await;
+                }
             }
             TaskManagerMessage::RegisterSession(_) => {
                 // Two RegisterSessions in a row is illegal; the aggregator
@@ -1860,6 +1892,61 @@ impl RecordingAggregator {
                     "Discarding RecorderControlVerdict; it only travels to the recorder"
                 );
             }
+        }
+    }
+
+    /// Write the records the daemon decided on ([`crate::version_transitions`]).
+    fn write_events(&self, session_id: &str, events: &[SessionEvent]) {
+        for event in events {
+            self.write_event(session_id, event);
+        }
+    }
+
+    /// Read a session's open-fence state from its recording when this daemon
+    /// holds none: a daemon that restarted between a fence and the resume.
+    async fn seed_version_transitions(&self, session_id: &str) {
+        let transitions = &self.inner.version_transitions;
+        if transitions.knows_phase(session_id) {
+            return;
+        }
+        let path = events_ahr_path(&self.inner.recordings_dir, session_id);
+        let recorded = tokio::task::spawn_blocking(move || {
+            if path.exists() {
+                ah_rest_server::ahr_events::reconstruct_session_events(&path).unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        })
+        .await
+        .unwrap_or_default();
+        transitions.seed(session_id, &recorded);
+    }
+
+    /// [`Self::write_event`], then what the daemon decides on a runner's
+    /// `session.upgrade.*` observation (the adoption's profile change, a
+    /// rollback's epoch). The phase is read from the recording before the
+    /// event is written into it, so the event does not close the fence it is
+    /// about.
+    async fn write_event_observed(&self, session_id: &str, event: &SessionEvent) {
+        let upgrade = match event {
+            SessionEvent::SessionActivityObservation(observation)
+                if observation.name.starts_with(b"session.upgrade.") =>
+            {
+                Some(observation)
+            }
+            _ => None,
+        };
+        if upgrade.is_some() {
+            self.seed_version_transitions(session_id).await;
+        }
+        self.write_event(session_id, event);
+        if let Some(observation) = upgrade {
+            let records = self
+                .inner
+                .version_transitions
+                .on_observation(session_id, &observation.name, &observation.payload)
+                .await;
+            self.write_events(session_id, &records);
         }
     }
 
@@ -2429,9 +2516,21 @@ impl DaemonSessionClient {
     /// Append an event. Assigns the next monotonic seq, queues it, and
     /// attempts to flush. Reconnects on transport failure.
     pub async fn send(&mut self, event: SessionEvent) -> Result<()> {
+        self.enqueue(event);
+        self.flush_pending().await
+    }
+
+    /// Number `event` and queue it for [`Self::flush_pending`], sending
+    /// nothing. The number is assigned here, before any attempt to send, so a
+    /// caller that must know which numbers are spent (a runner writing its
+    /// final manifest's `last_emitted_frame_seq`, `specs/Live-Upgrades.md`
+    /// § Stop and resume, step 5) can read [`Self::last_assigned_seq`] while
+    /// the flush of an event is still stalled on a slow daemon. Returns the
+    /// number.
+    pub fn enqueue(&mut self, event: SessionEvent) -> u64 {
         let seq = self.next_sequence();
         self.pending.push_back((seq, event));
-        self.flush_pending().await
+        seq
     }
 
     /// Drain `pending` over the current connection. Reconnects on
@@ -4573,6 +4672,31 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(statuses, expected, "{id}");
         }
+    }
+
+    /// A client numbers an event when it queues it, before any send, so a
+    /// runner can read which numbers are spent while a flush is stalled; the
+    /// number continues from the runner this one replaces.
+    #[tokio::test]
+    async fn a_client_numbers_an_event_when_it_queues_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut client = DaemonSessionClient::open_for_tests(
+            "sess-numbering".to_string(),
+            tmp.path().join("daemon.pid"),
+            tmp.path().join("daemon.sock"),
+            |_opts| Box::pin(async { Ok(()) }),
+        );
+        let event = |n: u64| SessionEvent::status(SessionStatus::Running, n);
+        assert_eq!(client.last_assigned_seq(), 0);
+        assert_eq!(client.enqueue(event(1)), 1);
+        assert_eq!(client.enqueue(event(2)), 2);
+        assert_eq!(client.last_assigned_seq(), 2, "numbered with nothing sent");
+        client.continue_from(10);
+        assert_eq!(
+            client.enqueue(event(3)),
+            11,
+            "the successor continues after 10"
+        );
     }
 
     /// What a runner told the daemon about an upgrade is kept while the session

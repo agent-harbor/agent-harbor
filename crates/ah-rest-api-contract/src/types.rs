@@ -3419,6 +3419,17 @@ pub struct SessionActivity {
     // specs/Live-Upgrades.md § Detecting a pending upgrade, § Display.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub agent_upgrade_pending: bool,
+    /// The session is `running` and its runner aborted the preparation of an
+    /// agent upgrade for this reason (a code such as `quit-unknown` or
+    /// `composer-not-cleared`; never `input`, which the runner retries by
+    /// itself). Clients show it as `failed (<reason>)`. The daemon clears it
+    /// when it asks the runner again, which it does only when the pending
+    /// change changed or someone ran `ah upgrade`. Absent otherwise and from
+    /// servers that predate it.
+    // specs/Live-Upgrades.md § Stop and resume ("What the daemon does with the
+    // runner's frames"), § Display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_upgrade_failed: Option<String>,
 }
 
 /// The state of a session's prompt-cache warmth estimate.

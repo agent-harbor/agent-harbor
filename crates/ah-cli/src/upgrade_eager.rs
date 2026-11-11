@@ -241,6 +241,11 @@ pub(crate) struct DaemonEagerHost {
     pub store: Arc<dyn ah_rest_server::models::SessionStore>,
     pub controller: Arc<dyn ah_rest_server::dependencies::TaskController>,
     pub pid_file: PathBuf,
+    /// The daemon's bookkeeping of version transitions: told what each request
+    /// asks for, so that the adoption can record it
+    /// (`specs/Live-Upgrades.md` § Stop and resume, "What the daemon does with
+    /// the runner's frames").
+    pub transitions: ah_server::version_transitions::VersionTransitions,
 }
 
 #[async_trait]
@@ -289,6 +294,31 @@ impl EagerHost for DaemonEagerHost {
         target_agent: &str,
         target_runner: &str,
     ) -> anyhow::Result<()> {
+        // Noted before the request goes: the runner may answer (and abort) at
+        // once, and a note that came after the answer would clear it. A
+        // request that cannot be delivered leaves a note no frame refers to,
+        // which the next one replaces.
+        let session = session_id.to_string();
+        let (agent, runner) = (target_agent.to_string(), target_runner.to_string());
+        let request = tokio::task::spawn_blocking(move || {
+            let from_agent = ah_agents::agent_record::AgentRecord::read(
+                &ah_core::task_manager_wire::runner_agent_file(&session),
+            )
+            .ok()
+            .map(|record| record.canonical_executable);
+            let (runners, _unreadable) = crate::upgrade_cmd::runner_references();
+            let from_runner = crate::upgrade_cmd::runner_of(&runners, &session)
+                .map(|reference| reference.runtime_root.root.clone());
+            crate::upgrade_cmd::transition_request(
+                &agent,
+                &runner,
+                from_agent.as_deref(),
+                from_runner.as_deref(),
+            )
+        })
+        .await
+        .unwrap_or_default();
+        self.transitions.note_requested(session_id, request);
         self.controller.prepare_upgrade(session_id, target_agent, target_runner).await
     }
 }

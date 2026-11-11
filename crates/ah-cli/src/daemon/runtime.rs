@@ -3094,6 +3094,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             state.upgrade_marks.install(crate::upgrade_cmd::upgrade_marks_source(
                 pid_file_path.clone(),
                 Arc::clone(&recheck),
+                aggregator.upgrade_frames(),
             ));
             // The `eager` agent policy (`specs/Live-Upgrades.md` § Policy): the
             // runner of a session with an upgrade pending is asked to prepare
@@ -3105,6 +3106,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                         store: Arc::clone(&state.session_store),
                         controller,
                         pid_file: pid_file_path.clone(),
+                        transitions: aggregator.version_transitions(),
                     }),
                     crate::upgrade_cmd::UpgradePolicies::load,
                 ));
