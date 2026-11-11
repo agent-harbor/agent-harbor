@@ -308,7 +308,7 @@ belong to the fleet manager.
 
 | Role             | How many                                              | Goal it can be checked against                               | Started by                                                                                                             |
 | ---------------- | ----------------------------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
-| Fleet manager    | One per operator of a server                          | Every initiative has an owner; the fleet is used and healthy | Any session the operator asks to take the role (`ah manager assign`); the server can start one under `[fleet_manager]` |
+| Fleet manager    | One per workspace (operator decision, 2026-11-11)     | Every initiative has an owner; the fleet is used and healthy | Any session the operator asks to take the role (`ah manager assign`); the server can start one under `[fleet_manager]` |
 | Campaign manager | One per milestones campaign (or set of sibling plans) | Every selected milestone reaches a terminal status           | `ah implement`, another manager, or `ah manager assign`                                                                |
 
 There is no third tier. `ah implement` already starts the Manager that drives a
@@ -1530,6 +1530,13 @@ was given, and so it does not schedule evaluations.
       that is live or can be resumed, that session is the canonical one;
       otherwise the scheduler starts a new canonical session and gives it the
       handle.
+  - **One Manager per workspace** (operator decision, 2026-11-11). Each
+    workspace has its own Manager session, and an organization with several
+    workspaces has one per workspace. A server evaluates each waiting item
+    with the Manager of the workspace the item's session belongs to; on a
+    hub, each workspace's items go to that workspace's Manager and to no
+    other. "The global Manager" in the table above is that workspace's
+    Manager.
 - **What holds an item: viewer heartbeats** (operator decision, 2026-11-10).
   Every surface that shows an item to the operator sends the server a short-lived
   "viewing" heartbeat for the item's session while it shows it: the WebUI task
