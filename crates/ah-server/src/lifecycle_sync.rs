@@ -27,29 +27,48 @@
 //! - **Older servers.** A server without the feed (404/405/501) is resynced
 //!   from its session list while it is online, once at first and then every
 //!   [`LifecycleSyncConfig::unsupported_refresh`].
+//! - **A resync is resumable, backs off, and runs alone** (#674). Its pages
+//!   are kept as each one is read ([`ResyncProgress`]): a resync dropped by
+//!   an outage (a slow server failing the pool's health probe, a connection
+//!   cut under a page) resumes at the page it stopped at, then reopens the
+//!   feed from the resync's own cursor, so the server replays what changed
+//!   while the pages were read. A failed attempt is retried after a jittered
+//!   exponential backoff ([`LifecycleSyncConfig::resync_backoff`]), not on
+//!   the next reconnect, and so is a resync the server asks for again right
+//!   after one finished (its epoch changed or the resync outlasted its
+//!   replay window). A daemon reads one session list at a time, however many
+//!   of its servers ask for one, and gives up a page that takes longer than
+//!   [`LifecycleSyncConfig::list_page_timeout`], so one stuck server cannot
+//!   hold up the others. Without these, every daemon
+//!   re-listed a slow server from page 1 each time its probe failed, which
+//!   kept that server too busy to answer the probes.
 //!
 //! A server leaving the catalog drops its sessions from the index. Every
 //! background task holds the pool weakly, so the sync never keeps the pool
 //! (or its connections) alive.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use ah_rest_api_contract::{
     FilterQuery, SESSION_LIFECYCLE_CAUGHT_UP_SSE_EVENT, SESSION_LIFECYCLE_EVENTS_PATH,
     SESSION_LIFECYCLE_RESYNC_SSE_EVENT, SESSION_LIFECYCLE_SSE_EVENT, SessionLifecycleCaughtUp,
-    SessionLifecycleCursor, SessionLifecycleEvent, SessionLifecycleResync,
+    SessionLifecycleCursor, SessionLifecycleEvent, SessionLifecycleResync, SessionListResponse,
 };
 use ah_rest_client::event_stream::SseItem;
 use ah_rest_client::{RestClient, RestClientError};
 use futures_util::StreamExt;
+use tokio::sync::Semaphore;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::server_pool::{
-    PoolEvent, ServerConnectionPool, WeakServerConnectionPool, describe_error,
+    BackoffPolicy, Jitter, PoolEvent, ServerConnectionPool, WeakServerConnectionPool,
+    describe_error,
 };
 use crate::session_index::{RemoteSessionEntry, RemoteSessionIndex};
 
@@ -60,6 +79,12 @@ pub struct LifecycleSyncConfig {
     pub feed_path: String,
     /// Sessions per page when a resync lists a server's sessions.
     pub list_page_size: u32,
+    /// The bound on one page of a resync. A page that misses it fails the
+    /// attempt, which resumes there after the backoff, and lets another
+    /// server's resync run meanwhile. Each consecutive miss of the same page
+    /// doubles the bound, up to eight times, so a page a server is merely
+    /// slow to answer is still read.
+    pub list_page_timeout: Duration,
     /// The feed is reopened when it delivers nothing (not even a keep-alive,
     /// which servers send every 15 s) for this long.
     pub idle_timeout: Duration,
@@ -74,6 +99,12 @@ pub struct LifecycleSyncConfig {
     /// The bound on one such lookup; a lookup that misses it leaves the
     /// session's executor unknown until the feed names it.
     pub origin_lookup_timeout: Duration,
+    /// The wait before retrying a resync that failed or was dropped, or
+    /// before a resync the server asks for again right after one finished.
+    /// It grows with each attempt that read no page and with each such
+    /// repeat, and falls back to its initial delay after an attempt that
+    /// read a page; the feed delivering a change or catching up resets it.
+    pub resync_backoff: BackoffPolicy,
 }
 
 impl Default for LifecycleSyncConfig {
@@ -81,11 +112,17 @@ impl Default for LifecycleSyncConfig {
         Self {
             feed_path: SESSION_LIFECYCLE_EVENTS_PATH.to_string(),
             list_page_size: 200,
+            list_page_timeout: Duration::from_secs(60),
             idle_timeout: Duration::from_secs(45),
             retry_delay: Duration::from_secs(2),
             unsupported_refresh: Duration::from_secs(60),
             origin_lookups: 8,
             origin_lookup_timeout: Duration::from_secs(5),
+            resync_backoff: BackoffPolicy {
+                initial: Duration::from_secs(5),
+                max: Duration::from_secs(5 * 60),
+                jitter: 0.5,
+            },
         }
     }
 }
@@ -101,6 +138,8 @@ struct SyncInner {
     index: RemoteSessionIndex,
     config: LifecycleSyncConfig,
     pool: WeakServerConnectionPool,
+    /// Held while a resync reads a session list: one at a time per daemon.
+    resync_gate: Arc<Semaphore>,
     /// One follower task per server.
     servers: Mutex<HashMap<String, JoinHandle<()>>>,
     supervisor: Mutex<Option<JoinHandle<()>>>,
@@ -133,6 +172,7 @@ impl LifecycleSync {
                 index,
                 config,
                 pool: pool.downgrade(),
+                resync_gate: Arc::new(Semaphore::new(1)),
                 servers: Mutex::new(HashMap::new()),
                 supervisor: Mutex::new(None),
             }),
@@ -173,6 +213,7 @@ impl SyncInner {
             server.to_string(),
             self.index.clone(),
             self.config.clone(),
+            self.resync_gate.clone(),
         ));
         servers.insert(server.to_string(), task);
     }
@@ -238,6 +279,7 @@ async fn follow_server(
     server: String,
     index: RemoteSessionIndex,
     config: LifecycleSyncConfig,
+    gate: Arc<Semaphore>,
 ) {
     let Some(mut presence) = pool.upgrade().map(|pool| pool.subscribe()) else {
         return;
@@ -245,7 +287,18 @@ async fn follow_server(
     // The cursor of the last change applied: kept across reconnects, which
     // is what makes them diff recoveries.
     let mut cursor: Option<String> = None;
+    // A resync that has not finished, kept across reconnects like the
+    // cursor: it is finished before the feed is reopened.
+    let mut pending: Option<ResyncProgress> = None;
+    let mut retry = ResyncRetry::new(&server, config.resync_backoff.clone());
+    // Whether the next attempt at `pending` has waited out its backoff; a
+    // wait for the server to come back online does not wait it again.
+    let mut backed_off = false;
     loop {
+        if pending.is_some() && !backed_off {
+            retry.wait(&server).await;
+            backed_off = true;
+        }
         // Re-subscribe before looking at the client, so an online transition
         // between the two is not missed (and stale ones are not replayed).
         presence = presence.resubscribe();
@@ -255,13 +308,45 @@ async fn follow_server(
             }
             continue;
         };
-        match follow_feed(&client, &server, &index, &config, &mut cursor).await {
+        if let Some(progress) = pending.as_mut() {
+            backed_off = false;
+            let from = progress.pages_read;
+            if let Err(error) = resync(&client, &server, &index, &config, &gate, progress).await {
+                retry.failed(progress.pages_read > from);
+                index.update_sync(&server, |status| status.last_error = Some(error));
+                continue;
+            }
+            retry.finished();
+            match pending.take().and_then(|finished| finished.cursor) {
+                // The feed resumes where the resync started, replaying what
+                // changed while its pages were read.
+                Some(start) => {
+                    cursor = Some(start.clone());
+                    index.update_sync(&server, |status| status.cursor = Some(start));
+                }
+                // A server without the feed, which has nothing to settle
+                // on: its next resync is a refresh away.
+                None => {
+                    retry.settled();
+                    tokio::time::sleep(config.unsupported_refresh).await;
+                }
+            }
+        }
+        match follow_feed(
+            &client,
+            &server,
+            &index,
+            &config,
+            &gate,
+            &mut cursor,
+            &mut retry,
+            &mut pending,
+        )
+        .await
+        {
             FeedEnd::Unsupported => {
                 index.update_sync(&server, |status| status.feed_unsupported = true);
-                if let Err(error) = resync(&client, &server, &index, &config).await {
-                    index.update_sync(&server, |status| status.last_error = Some(error));
-                }
-                tokio::time::sleep(config.unsupported_refresh).await;
+                pending = Some(ResyncProgress::new(None));
             }
             FeedEnd::Ended(error) => {
                 debug!(server = %server, error = %error, "lifecycle feed ended; resuming from its cursor");
@@ -291,13 +376,19 @@ async fn wait_online(presence: &mut broadcast::Receiver<PoolEvent>, server: &str
     }
 }
 
-/// Open the feed from `cursor` and apply it until it ends.
+/// Open the feed from `cursor` and apply it until it ends. A resync the feed
+/// asks for that fails is left in `pending`, to be resumed before the feed
+/// is reopened.
+#[allow(clippy::too_many_arguments)]
 async fn follow_feed(
     client: &RestClient,
     server: &str,
     index: &RemoteSessionIndex,
     config: &LifecycleSyncConfig,
+    gate: &Semaphore,
     cursor: &mut Option<String>,
+    retry: &mut ResyncRetry,
+    pending: &mut Option<ResyncProgress>,
 ) -> FeedEnd {
     // Only a cursor this sync wrote is sent, and only in its own syntax.
     let resume = cursor
@@ -341,6 +432,7 @@ async fn follow_feed(
             Some(SESSION_LIFECYCLE_SSE_EVENT) => {
                 match serde_json::from_str::<SessionLifecycleEvent>(&item.data) {
                     Ok(change) => {
+                        retry.settled();
                         index.apply(server, &change);
                         index.update_sync(server, |status| {
                             status.events_applied += 1;
@@ -365,15 +457,36 @@ async fn follow_feed(
                     return FeedEnd::Ended("unreadable resync frame".to_string());
                 };
                 info!(server = %server, reason = ?frame.reason, "lifecycle feed asks for a resync");
-                if let Err(error) = resync(client, server, index, config).await {
+                let mut progress = ResyncProgress::new(Some(frame.cursor.clone()));
+                // A resync that must wait (a repeat, or another server's
+                // resync is reading) waits with the feed closed rather than
+                // open and unread, which would only make the server drop
+                // changes and ask for yet another resync.
+                let wait = if retry.asked() {
+                    Some("the server asks for a resync again right after one")
+                } else if gate.available_permits() == 0 {
+                    Some("another server's resync is reading its session list")
+                } else {
+                    None
+                };
+                if let Some(reason) = wait {
+                    *pending = Some(progress);
+                    return FeedEnd::Ended(format!("resync deferred: {reason}"));
+                }
+                if let Err(error) = resync(client, server, index, config, gate, &mut progress).await
+                {
+                    retry.failed(progress.pages_read > 0);
+                    *pending = Some(progress);
                     return FeedEnd::Ended(error);
                 }
+                retry.finished();
                 replaying = false;
                 *cursor = Some(frame.cursor.clone());
                 index.update_sync(server, |status| status.cursor = Some(frame.cursor));
             }
             Some(SESSION_LIFECYCLE_CAUGHT_UP_SSE_EVENT) => {
                 if let Ok(frame) = serde_json::from_str::<SessionLifecycleCaughtUp>(&item.data) {
+                    retry.settled();
                     debug!(server = %server, replayed = frame.replayed, "lifecycle feed caught up");
                     *cursor = Some(frame.cursor.clone());
                     index.update_sync(server, |status| status.cursor = Some(frame.cursor));
@@ -448,42 +561,357 @@ async fn fill_executors(
     }
 }
 
-/// Rebuild `server`'s part of the index from its session list.
+/// A resync in progress: the pages of the session list read so far. Kept
+/// across the feed's reconnects, so a dropped resync resumes at the page it
+/// stopped at instead of listing the server again from page 1 (#674).
+///
+/// The list is newest first and paged by offset, so it shifts while a
+/// resync waits. Sessions created meanwhile push older ones onto later
+/// pages, where they are read again and kept once. Sessions deleted from
+/// pages already read pull later ones onto those pages, where they would be
+/// missed, so a resumed resync first reads its last page again (see
+/// [`read_pages`]). Whatever changed meanwhile, the feed replays from
+/// [`Self::cursor`] once the resync finishes.
+struct ResyncProgress {
+    /// Where the feed was when it asked for this resync (its `resync`
+    /// frame's cursor), and where it resumes once the list is read; `None`
+    /// for a server without the feed.
+    cursor: Option<String>,
+    /// The next page to read, from 1.
+    next_page: u32,
+    /// The sessions read so far, in list order.
+    entries: Vec<RemoteSessionEntry>,
+    /// Each read session's position in `entries`.
+    positions: HashMap<String, usize>,
+    /// The pages read, counting those read again: whether an attempt read
+    /// any is what its backoff depends on.
+    pages_read: u64,
+    /// How many attempts in a row the page being read timed out.
+    page_timeouts: u32,
+}
+
+impl ResyncProgress {
+    fn new(cursor: Option<String>) -> Self {
+        Self {
+            cursor,
+            next_page: 1,
+            entries: Vec::new(),
+            positions: HashMap::new(),
+            pages_read: 0,
+            page_timeouts: 0,
+        }
+    }
+
+    /// Forget the pages read, to read the list again from page 1.
+    fn restart(&mut self) {
+        self.next_page = 1;
+        self.entries.clear();
+        self.positions.clear();
+    }
+
+    /// Whether `session_id` is among the sessions read.
+    fn has_read(&self, session_id: &str) -> bool {
+        self.positions.contains_key(session_id)
+    }
+
+    /// Keep one page's sessions; a session read before is replaced by its
+    /// newer copy.
+    fn absorb(&mut self, server: &str, response: &SessionListResponse) {
+        for session in &response.items {
+            let entry = RemoteSessionEntry::from_session(server, session);
+            match self.positions.get(&entry.session_id) {
+                Some(&position) => self.entries[position] = entry,
+                None => {
+                    self.positions.insert(entry.session_id.clone(), self.entries.len());
+                    self.entries.push(entry);
+                }
+            }
+        }
+    }
+}
+
+/// The backoff between one server's resync attempts.
+struct ResyncRetry {
+    policy: BackoffPolicy,
+    /// The failed attempts and repeated resyncs since the feed last
+    /// delivered a change or caught up, counted as [`Self::failed`] and
+    /// [`Self::asked`] describe.
+    failures: u32,
+    /// When the last resync finished, until the feed delivers a change or
+    /// catches up after it.
+    unsettled_since: Option<tokio::time::Instant>,
+    jitter: Jitter,
+}
+
+impl ResyncRetry {
+    fn new(server: &str, policy: BackoffPolicy) -> Self {
+        Self {
+            policy,
+            failures: 0,
+            unsettled_since: None,
+            jitter: Jitter::seeded(server, 0),
+        }
+    }
+
+    /// Wait before the next attempt: not at all before the first one.
+    async fn wait(&mut self, server: &str) {
+        if self.failures == 0 {
+            return;
+        }
+        let delay = self.policy.delay(self.failures, self.jitter.next_unit());
+        debug!(server = %server, failures = self.failures, delay_ms = delay.as_millis() as u64, "waiting before resuming the resync");
+        tokio::time::sleep(delay).await;
+    }
+
+    /// An attempt failed. One that read a page waits only the initial delay
+    /// again, so a server answering slowly still sees the resync finish; one
+    /// that read nothing waits twice as long as the last.
+    fn failed(&mut self, progressed: bool) {
+        self.failures = if progressed {
+            1
+        } else {
+            self.failures.saturating_add(1)
+        };
+    }
+
+    /// A resync finished. The backoff stays until the feed shows it took.
+    fn finished(&mut self) {
+        self.unsettled_since = Some(tokio::time::Instant::now());
+    }
+
+    /// The feed delivered a change or caught up: the last resync took.
+    fn settled(&mut self) {
+        self.failures = 0;
+        self.unsettled_since = None;
+    }
+
+    /// The feed asks for a resync: whether it must wait first. One asked for
+    /// before the last resync settled (within the backoff's cap of it) is a
+    /// repeat, and counts as a failure.
+    fn asked(&mut self) -> bool {
+        if let Some(since) = self.unsettled_since.take() {
+            if since.elapsed() < self.policy.max {
+                self.failures = self.failures.saturating_add(1);
+            } else {
+                self.failures = 0;
+            }
+        }
+        self.failures > 0
+    }
+}
+
+/// Read `progress`'s remaining pages through `list`, keeping each in
+/// `progress` as it arrives. A failed page is left to read next time.
+///
+/// A resumed resync first reads the last page it read again. The pages read
+/// were a prefix of the list; when that page still starts with a session
+/// already read, every session before it in the list now was read too or is
+/// newer than the resync (which the feed replays), so reading on from there
+/// misses nothing. When it does not, deletions moved more than a page of
+/// sessions up past the pages read, and the resync starts over.
+async fn read_pages<F, Fut>(
+    server: &str,
+    progress: &mut ResyncProgress,
+    per_page: u32,
+    mut list: F,
+) -> Result<(), String>
+where
+    F: FnMut(FilterQuery) -> Fut,
+    Fut: Future<Output = Result<SessionListResponse, String>>,
+{
+    /// A bound on the pages one resync reads, against a server whose
+    /// `nextPage` never ends.
+    const MAX_PAGES: u32 = 10_000;
+    let mut overlap = progress.next_page > 1;
+    while progress.next_page <= MAX_PAGES {
+        let page = if overlap {
+            progress.next_page - 1
+        } else {
+            progress.next_page
+        };
+        let filters = FilterQuery {
+            page: Some(page),
+            per_page: Some(per_page.max(1)),
+            ..FilterQuery::default()
+        };
+        let response = list(filters).await?;
+        progress.pages_read += 1;
+        progress.page_timeouts = 0;
+        if std::mem::take(&mut overlap) {
+            if !response.items.first().is_some_and(|session| progress.has_read(&session.id)) {
+                info!(server = %server, page, "the session list moved past the pages read; restarting the resync");
+                progress.restart();
+                continue;
+            }
+            progress.absorb(server, &response);
+            if response.next_page.is_none() {
+                break;
+            }
+            continue;
+        }
+        progress.absorb(server, &response);
+        progress.next_page += 1;
+        if response.next_page.is_none() || response.items.is_empty() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Read the rest of `server`'s session list into `progress` and, once the
+/// last page is read, rebuild `server`'s part of the index from it. A
+/// failure leaves the pages read so far in `progress`. Holds `gate` while it
+/// reads, so a daemon reads one session list at a time.
 async fn resync(
     client: &RestClient,
     server: &str,
     index: &RemoteSessionIndex,
     config: &LifecycleSyncConfig,
+    gate: &Semaphore,
+    progress: &mut ResyncProgress,
 ) -> Result<(), String> {
-    /// A bound on the pages one resync reads, against a server whose
-    /// `nextPage` never ends.
-    const MAX_PAGES: u32 = 10_000;
-    let mut entries = Vec::new();
-    for page in 1..=MAX_PAGES {
-        let filters = FilterQuery {
-            page: Some(page),
-            per_page: Some(config.list_page_size.max(1)),
-            ..FilterQuery::default()
-        };
-        let response = client
-            .list_sessions(Some(&filters))
-            .await
-            .map_err(|error| format!("listing sessions failed: {}", describe_error(&error)))?;
-        let count = response.items.len();
-        entries.extend(
-            response
-                .items
-                .iter()
-                .map(|session| RemoteSessionEntry::from_session(server, session)),
+    let _reading = gate.acquire().await.map_err(|_| "the lifecycle sync stopped".to_string())?;
+    if progress.next_page > 1 {
+        info!(
+            server = %server,
+            page = progress.next_page,
+            sessions = progress.entries.len(),
+            "resuming the session-list resync where it stopped"
         );
-        if response.next_page.is_none() || count == 0 {
-            break;
-        }
     }
+    let timeout = config.list_page_timeout * (1 << progress.page_timeouts.min(3));
+    let timed_out = AtomicBool::new(false);
+    let read = read_pages(server, progress, config.list_page_size, |filters| {
+        let timed_out = &timed_out;
+        async move {
+            match tokio::time::timeout(timeout, client.list_sessions(Some(&filters))).await {
+                Ok(listed) => listed.map_err(|error| {
+                    format!("listing sessions failed: {}", describe_error(&error))
+                }),
+                Err(_) => {
+                    timed_out.store(true, Ordering::Relaxed);
+                    Err(format!(
+                        "listing sessions timed out after {} ms",
+                        timeout.as_millis()
+                    ))
+                }
+            }
+        }
+    })
+    .await;
+    if timed_out.load(Ordering::Relaxed) {
+        progress.page_timeouts = progress.page_timeouts.saturating_add(1);
+    }
+    read?;
+    let mut entries = std::mem::take(&mut progress.entries);
+    progress.positions.clear();
     fill_executors(client, server, index, config, &mut entries).await;
     let sessions = entries.len();
     index.replace_server(server, entries);
     index.update_sync(server, |status| status.full_resyncs += 1);
     info!(server = %server, sessions, "session index resynced from the session list");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How long `retry` waits before the next attempt, on the test clock.
+    async fn waits(retry: &mut ResyncRetry) -> Duration {
+        let started = tokio::time::Instant::now();
+        retry.wait("hub").await;
+        started.elapsed()
+    }
+
+    /// Resync attempts that keep failing wait longer each time, within the
+    /// policy's jitter bounds, on the test clock; one that read a page waits
+    /// the initial delay again, and the feed settling resets the backoff.
+    #[tokio::test(start_paused = true)]
+    async fn repeated_resync_failures_back_off() {
+        let policy = BackoffPolicy {
+            initial: Duration::from_secs(2),
+            max: Duration::from_secs(60),
+            jitter: 0.5,
+        };
+        let mut retry = ResyncRetry::new("hub", policy.clone());
+        assert!(!retry.asked(), "a first resync does not wait");
+        assert_eq!(
+            waits(&mut retry).await,
+            Duration::ZERO,
+            "a first attempt does not wait"
+        );
+
+        let mut delays = Vec::new();
+        for attempt in 1..=6u32 {
+            retry.failed(false);
+            let delay = waits(&mut retry).await;
+            let (low, high) = policy.bounds(attempt);
+            assert!(
+                low <= delay && delay <= high,
+                "failure {attempt} waited {delay:?}, outside {low:?}..={high:?}"
+            );
+            delays.push(delay);
+        }
+        // Un-jittered 2, 4, 8, 16, 32 and 60 s: even with ±50 % jitter, every
+        // wait from the third on is longer than the first can be.
+        assert!(
+            delays[2..].iter().all(|delay| *delay > policy.bounds(1).1),
+            "{delays:?}"
+        );
+        assert!(
+            delays[5] >= Duration::from_secs(30),
+            "near the cap: {delays:?}"
+        );
+
+        retry.failed(true);
+        let after_progress = waits(&mut retry).await;
+        let (low, high) = policy.bounds(1);
+        assert!(
+            low <= after_progress && after_progress <= high,
+            "an attempt that read a page waits the initial delay: {after_progress:?}"
+        );
+
+        retry.settled();
+        assert_eq!(
+            waits(&mut retry).await,
+            Duration::ZERO,
+            "a settled feed resets the backoff"
+        );
+    }
+
+    /// A resync the server asks for again before the last one settled waits,
+    /// longer each time; one asked for long after, or after the feed
+    /// settled, does not.
+    #[tokio::test(start_paused = true)]
+    async fn a_resync_asked_for_again_at_once_backs_off() {
+        let policy = BackoffPolicy {
+            initial: Duration::from_secs(2),
+            max: Duration::from_secs(60),
+            jitter: 0.5,
+        };
+        let mut retry = ResyncRetry::new("hub", policy.clone());
+        assert!(!retry.asked());
+        for repeat in 1..=4u32 {
+            retry.finished();
+            assert!(retry.asked(), "repeat {repeat} waits");
+            let delay = waits(&mut retry).await;
+            let (low, high) = policy.bounds(repeat);
+            assert!(
+                low <= delay && delay <= high,
+                "repeat {repeat} waited {delay:?}"
+            );
+        }
+
+        retry.finished();
+        retry.settled();
+        assert!(
+            !retry.asked(),
+            "a resync after the feed settled does not wait"
+        );
+
+        retry.finished();
+        tokio::time::sleep(policy.max).await;
+        assert!(!retry.asked(), "nor does one long after the last");
+    }
 }
