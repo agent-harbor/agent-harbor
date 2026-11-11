@@ -1078,17 +1078,25 @@ fn live_record_session_honours_toggle_key_override() {
 }
 
 /// `specs/ah-agent-record.md` §6.0.5 LRK-AREQ5: the live native status row
-/// ends with `<leader> to execute AH commands` (default `Ctrl+^`) at 100
-/// columns and wider, and shows no bare-key hint of before and no switch
-/// affordance (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ4). The exact
-/// rows and the narrowing are pinned by `status_row_layout.rs`.
+/// ends with `<leader> to execute AH commands` (default `Ctrl+^`) at 120
+/// columns and wider, and with its short form `<leader> AH commands` at 100,
+/// where the cost and spending-rate segments (SVSB-AREQ6, SVSB-AREQ10) take
+/// the room (step 1 of § "When the row is too narrow"; at 120 every segment
+/// is shown). It shows no bare-key hint of before and no switch affordance
+/// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ4). The exact rows and the
+/// narrowing are pinned by `status_row_layout.rs`.
 #[test]
 fn live_record_session_status_row_names_the_leader() {
     for width in [100_u16, 120, 160] {
         let mut session = live_record_session(Settings::default());
         let row = render_footer_row(&mut session, width, 30);
+        let caption = if width < 120 {
+            "Ctrl+^ AH commands"
+        } else {
+            "Ctrl+^ to execute AH commands"
+        };
         assert!(
-            row.ends_with("Ctrl+^ to execute AH commands") && row.contains("% ctx"),
+            row.ends_with(caption) && row.contains("% ctx") && row.contains("$0.00/h"),
             "width {width}: the status row ends with the leader caption: {row:?}"
         );
         for gone in ["Switch to AH TUI", "AH TUI ", "F10 Close session"] {

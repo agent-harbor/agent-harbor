@@ -517,6 +517,12 @@ pub struct RequestTiming {
     pub credential_wait_ms: u64,
     /// Proxy-attributable rate-limit-absorb wait absorbed inside the request, ms.
     pub rate_limit_wait_ms: u64,
+    /// Wall-clock (ns since the Unix epoch) at which the response's first
+    /// piece of usage streamed through (Anthropic `message_start`, the first
+    /// chunk carrying a `usage` object); `0` if none was seen. The spending
+    /// rate spreads the request's cost from here
+    /// (`specs/LLM-Request-Capture.md` LRC-AREQ2 "Spending rate").
+    pub first_usage_at_ns: u64,
 }
 
 /// Metadata captured for a completed MITM exchange.
@@ -3135,22 +3141,23 @@ where
     };
     traffic_response_head(&mut traffic, status, &headers);
     let note_stage = note_stage_for(&context, note_wire, status, &headers);
-    let (response_body_bytes, response_summary) = write_http11_upstream_response_stream(
-        stream,
-        status,
-        &headers,
-        response,
-        plaintext_response_body.as_mut(),
-        traffic.as_mut(),
-        note_stage,
-        inference_endpoint && response_is_event_stream(&headers),
-        rehydrator_for(&context, inference_endpoint),
-        context.allowlist.as_ref().filter(|_| inference_endpoint),
-        &context,
-        &origin_host,
-        content_tap.as_mut(),
-    )
-    .await?;
+    let (response_body_bytes, response_summary, first_usage_at_ns) =
+        write_http11_upstream_response_stream(
+            stream,
+            status,
+            &headers,
+            response,
+            plaintext_response_body.as_mut(),
+            traffic.as_mut(),
+            note_stage,
+            inference_endpoint && response_is_event_stream(&headers),
+            rehydrator_for(&context, inference_endpoint),
+            context.allowlist.as_ref().filter(|_| inference_endpoint),
+            &context,
+            &origin_host,
+            content_tap.as_mut(),
+        )
+        .await?;
     let latency_ms = request_started.elapsed().as_millis() as u64;
 
     let capture = MitmCapture {
@@ -3168,6 +3175,7 @@ where
             // proxy-attributable wait is overload absorption's.
             credential_wait_ms: 0,
             rate_limit_wait_ms: overload.waited.as_millis() as u64,
+            first_usage_at_ns,
         },
         usage_headers: UsageHeaders::keep(&request.headers, &owned_header_pairs(&headers)),
     };
@@ -3536,20 +3544,21 @@ async fn handle_h2_request(
     };
     traffic_response_head(&mut traffic, status, &headers);
     let note_stage = note_stage_for(&context, note_wire, status, &headers);
-    let (response_body_bytes, response_summary) = send_h2_upstream_response_stream(
-        &mut send_stream,
-        response,
-        plaintext_response_body.as_mut(),
-        traffic.as_mut(),
-        note_stage,
-        inference_endpoint && response_is_event_stream(&headers),
-        rehydrator_for(&context, inference_endpoint),
-        context.allowlist.as_ref().filter(|_| inference_endpoint),
-        &context,
-        &origin_host,
-        content_tap.as_mut(),
-    )
-    .await?;
+    let (response_body_bytes, response_summary, first_usage_at_ns) =
+        send_h2_upstream_response_stream(
+            &mut send_stream,
+            response,
+            plaintext_response_body.as_mut(),
+            traffic.as_mut(),
+            note_stage,
+            inference_endpoint && response_is_event_stream(&headers),
+            rehydrator_for(&context, inference_endpoint),
+            context.allowlist.as_ref().filter(|_| inference_endpoint),
+            &context,
+            &origin_host,
+            content_tap.as_mut(),
+        )
+        .await?;
     let latency_ms = request_started.elapsed().as_millis() as u64;
 
     let capture = MitmCapture {
@@ -3565,6 +3574,7 @@ async fn handle_h2_request(
             latency_ms,
             credential_wait_ms: 0,
             rate_limit_wait_ms: overload.waited.as_millis() as u64,
+            first_usage_at_ns,
         },
         usage_headers: UsageHeaders::keep(&request_headers, &owned_header_pairs(&headers)),
     };
@@ -5066,7 +5076,7 @@ async fn write_http11_upstream_response_stream<W>(
     context: &MitmProxyContext,
     session_id: &str,
     content_tap: Option<&mut crate::secret_shielding::ResponseContentTap>,
-) -> Result<(usize, Vec<u8>)>
+) -> Result<(usize, Vec<u8>, u64)>
 where
     W: AsyncWrite + Unpin,
 {
@@ -5140,7 +5150,12 @@ where
     }
     writer.write_all(b"0\r\n\r\n").await?;
     writer.shutdown().await?;
-    Ok((response_body_bytes, response_summary.finish()))
+    let first_usage_at_ns = response_summary.first_usage_at_ns();
+    Ok((
+        response_body_bytes,
+        response_summary.finish(),
+        first_usage_at_ns,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5156,7 +5171,7 @@ async fn send_h2_upstream_response_stream(
     context: &MitmProxyContext,
     session_id: &str,
     content_tap: Option<&mut crate::secret_shielding::ResponseContentTap>,
-) -> Result<(usize, Vec<u8>)> {
+) -> Result<(usize, Vec<u8>, u64)> {
     let mut response_body_bytes = 0_usize;
     let mut response_summary = ResponseSummary::default();
     let mut upstream_stream = response.bytes_stream();
@@ -5268,7 +5283,12 @@ async fn send_h2_upstream_response_stream(
             "downstream reset HTTP/2 stream before redundant terminal END_STREAM"
         );
     }
-    Ok((response_body_bytes, response_summary.finish()))
+    let first_usage_at_ns = response_summary.first_usage_at_ns();
+    Ok((
+        response_body_bytes,
+        response_summary.finish(),
+        first_usage_at_ns,
+    ))
 }
 
 /// OpenTelemetry (M1): start the LLM span of one inference exchange, and the
@@ -5712,10 +5732,49 @@ struct ResponseSummary {
     head: Vec<u8>,
     tail: std::collections::VecDeque<u8>,
     overflowed: bool,
+    /// When the first chunk carrying a usage object passed
+    /// ([`usage_object_starts`]), ns since the Unix epoch; 0 before.
+    first_usage_at_ns: u64,
+    /// The last bytes of the previous chunk, so a usage key split across two
+    /// chunks is still seen.
+    carry: Vec<u8>,
+}
+
+/// The keys that open a usage object in a streamed response: Anthropic's
+/// `message_start` and `message_delta` (`"usage":{`), OpenAI's final chunk
+/// and `response.completed`, Gemini's `"usageMetadata":{`. A `"usage":null`
+/// (OpenAI's `response.created`) is no usage.
+const USAGE_OBJECT_KEYS: [&[u8]; 4] = [
+    b"\"usage\":{",
+    b"\"usage\": {",
+    b"\"usageMetadata\":{",
+    b"\"usageMetadata\": {",
+];
+
+/// Whether `bytes` contains the start of a usage object.
+fn usage_object_starts(bytes: &[u8]) -> bool {
+    USAGE_OBJECT_KEYS
+        .iter()
+        .any(|key| bytes.windows(key.len()).any(|window| window == *key))
 }
 
 impl ResponseSummary {
+    /// When the first piece of usage streamed through; 0 when none did.
+    fn first_usage_at_ns(&self) -> u64 {
+        self.first_usage_at_ns
+    }
+
     fn append(&mut self, chunk: &[u8]) {
+        if self.first_usage_at_ns == 0 {
+            let mut window = std::mem::take(&mut self.carry);
+            window.extend_from_slice(chunk);
+            if usage_object_starts(&window) {
+                self.first_usage_at_ns = now_unix_nanos();
+            } else {
+                let keep = USAGE_OBJECT_KEYS.iter().map(|key| key.len()).max().unwrap_or(0);
+                self.carry = window[window.len().saturating_sub(keep)..].to_vec();
+            }
+        }
         let room = RESPONSE_SUMMARY_BYTES.saturating_sub(self.head.len());
         let (into_head, rest) = chunk.split_at(chunk.len().min(room));
         self.head.extend_from_slice(into_head);
@@ -6712,6 +6771,7 @@ pub(crate) fn llm_api_call_data_with(
             .and_then(|windows| serde_json::to_vec(&windows).ok())
             .unwrap_or_default(),
             estimated: usage_estimated,
+            first_usage_at_ns: capture.timing.first_usage_at_ns,
         }),
     }
 }
@@ -8462,6 +8522,32 @@ mod tests {
     /// overflowed summary whose length happens to equal the body's (the tail
     /// window's first line ends at its second byte, so `finish` drops two
     /// bytes and adds the two-byte marker) is not the body.
+    /// LRC-AREQ2 "Spending rate": the summary stamps when the first chunk
+    /// carrying a usage object streamed through (Anthropic `message_start`),
+    /// even with the key split across two chunks, and not before: OpenAI's
+    /// `response.created` (`"usage":null`) is no usage.
+    #[test]
+    fn the_response_summary_stamps_the_first_usage_event() {
+        let mut summary = ResponseSummary::default();
+        summary.append(b"event: response.created\ndata: {\"response\":{\"usage\":null}}\n\n");
+        assert_eq!(summary.first_usage_at_ns(), 0, "a null usage is no usage");
+        summary.append(b"event: message_start\ndata: {\"message\":{\"usa");
+        assert_eq!(summary.first_usage_at_ns(), 0);
+        let before = now_unix_nanos();
+        summary.append(b"ge\":{\"input_tokens\":3}}}\n\n");
+        let stamped = summary.first_usage_at_ns();
+        assert!(
+            stamped >= before && stamped <= now_unix_nanos(),
+            "{stamped}"
+        );
+        // Later usage (the `message_delta`) keeps the first time.
+        summary.append(b"data: {\"usage\":{\"output_tokens\":9}}\n\n");
+        assert_eq!(summary.first_usage_at_ns(), stamped);
+        let mut gemini = ResponseSummary::default();
+        gemini.append(b"data: {\"usageMetadata\": {\"promptTokenCount\": 4}}\n");
+        assert!(gemini.first_usage_at_ns() > 0);
+    }
+
     #[test]
     fn an_overflowed_response_summary_is_never_a_whole_usage_body() {
         let mut body = vec![b' '; RESPONSE_SUMMARY_BYTES];
@@ -10332,6 +10418,7 @@ mod tests {
             latency_ms: 2_000,
             credential_wait_ms: 300,
             rate_limit_wait_ms: 700,
+            first_usage_at_ns: 1_700_000_000_400_000_000,
         };
         let request = br#"{"model":"test-model","messages":[{"role":"user","content":"hi"}]}"#;
         let response = br#"{"usage":{"prompt_tokens":1,"completion_tokens":1},"choices":[]}"#;
@@ -10342,6 +10429,11 @@ mod tests {
         assert_eq!(data.latency_ms, 2_000);
         assert_eq!(data.credential_wait_ms, 300);
         assert_eq!(data.rate_limit_wait_ms, 700);
+        // The first usage event's time reaches the usage record's facts.
+        assert_eq!(
+            data.usage_facts.first_usage_at_ns,
+            1_700_000_000_400_000_000
+        );
         // The derivations Session-Analytics consumes.
         assert_eq!(data.proxy_wait_ms(), 1_000);
         assert_eq!(data.model_wait_ms(), 1_000);

@@ -923,18 +923,19 @@ fn render_status_bar(
 /// The native views' status row in its default template
 /// (`specs/Session-Viewer-Status-Bar.md` § Layout):
 ///
-/// - the native live recorder: `{inbox} {halts} {changes} {spacer} {context}
-///   {leader}`. It has no switch affordance (SVSB-AREQ4): the leader followed
+/// - the native live recorder: `{inbox} {halts} {changes} {cost} {cost-rate}
+///   {spacer} {context} {leader}`. It has no switch affordance (SVSB-AREQ4): the leader followed
 ///   by `keys:toggle-agent-activity-ui` and the command palette reach the
 ///   switch. The inbox segment `‹ N ›` is shown while an inbox source is
 ///   attached (LRK-AREQ7), the leader caption names the leader and a click on
 ///   it enters leader mode (LRK-AREQ5);
-/// - the native post-record viewer: `{halts} {changes} {spacer} {context}
-///   {switch}`.
+/// - the native post-record viewer: `{halts} {changes} {cost} {cost-rate}
+///   {spacer} {context} {switch}`.
 ///
-/// The changes segment is shown only when the session takes snapshots
-/// (SVSB-AREQ1). The cost, spending-rate, runway and shared widgets of the
-/// templates are not built yet.
+/// The cost and spending-rate segments follow the changes segment while a
+/// usage source is attached (SVSB-AREQ6, SVSB-AREQ10). The changes segment
+/// is shown only when the session takes snapshots (SVSB-AREQ1). The runway
+/// and shared widgets of the templates are not built yet.
 fn native_status_row(
     view_model: &SessionViewerViewModel,
     indicators: &crate::view_model::session_indicators::SessionIndicatorsViewModel,
@@ -945,6 +946,12 @@ fn native_status_row(
     let inset = view_model.status_row_inset();
     let halts = Some(StatusWidget::halts(indicators, theme));
     let changes = StatusWidget::changes(indicators, theme);
+    let cost = view_model
+        .footer_cost()
+        .map(|segment| StatusWidget::cost(segment, theme, SessionViewerMouseAction::OpenCostPopup));
+    let cost_rate = view_model.footer_cost().map(|segment| {
+        StatusWidget::cost_rate(segment, theme, SessionViewerMouseAction::OpenCostPopup)
+    });
     let context = view_model.footer_context_percent().map(|percent| {
         StatusWidget::context(
             percent,
@@ -972,7 +979,11 @@ fn native_status_row(
             .collect();
             let leader =
                 StatusWidget::leader(&captions, theme, SessionViewerMouseAction::EnterLeader);
-            StatusRow::new(inset, [inbox, halts, changes], [context, leader])
+            StatusRow::new(
+                inset,
+                [inbox, halts, changes, cost, cost_rate],
+                [context, leader],
+            )
         }
         None => {
             // Runtime UI-switch affordance (Session-Viewer-UI-Extensions M2): a
@@ -989,7 +1000,7 @@ fn native_status_row(
                     )
                 })
                 .flatten();
-            StatusRow::new(inset, [halts, changes], [context, switch])
+            StatusRow::new(inset, [halts, changes, cost, cost_rate], [context, switch])
         }
     }
 }

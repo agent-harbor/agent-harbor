@@ -48,10 +48,12 @@ use crate::theme::Theme;
 use crate::view::HitTestRegistry;
 use crate::view::agent_session_view::render_agent_session;
 use crate::view::context_breakdown::render_context_popup;
+use crate::view::cost_popup::{CostPopupRects, render_cost_popup};
 use crate::view::session_viewer::{apply_frame_cursor, render_session_viewer_frame};
 use crate::view_model::agent_session_model::{
     ACTIVITY_NAV_MODE, AgentSessionMouseAction, AgentSessionMsg, AgentSessionViewModel,
 };
+use crate::view_model::cost_popup::CostPopupViewModel;
 use crate::view_model::session_viewer_model::{
     SESSION_VIEWER_MODE, SessionViewerMouseAction, SessionViewerViewModel,
 };
@@ -545,6 +547,12 @@ pub struct SwitchableSession {
     /// Where the context breakdown popup was drawn by the last render, for
     /// click-outside.
     context_popup_rect: Option<Rect>,
+    /// Whether the cost popup is open (`specs/Session-Viewer-Status-Bar.md`
+    /// § Cost popup).
+    cost_popup: bool,
+    /// Where the cost popup and its checkbox were drawn by the last render,
+    /// for the checkbox's click and click-outside.
+    cost_popup_rects: Option<CostPopupRects>,
     /// The attached inbox order (LRK-AREQ7); `None` until `ah inbox` ships.
     inbox: Option<Box<dyn InboxSource>>,
 
@@ -670,6 +678,12 @@ impl SwitchableSession {
         } else {
             ViewSwitcher::activity_only()
         };
+        // The cost segments show the configured figure over the configured
+        // rate window (`tui.status-bar.cost`, `tui.status-bar.cost-rate-window`).
+        activity.session_usage_mut().set_cost_choice(settings.status_bar_cost());
+        activity
+            .session_usage_mut()
+            .set_cost_rate_window(settings.status_bar_cost_rate_window_minutes());
         let mut session = Self {
             active,
             native,
@@ -710,6 +724,8 @@ impl SwitchableSession {
             palette_rect: None,
             context_popup: false,
             context_popup_rect: None,
+            cost_popup: false,
+            cost_popup_rects: None,
             inbox: None,
             frame_cursor: FrameCursor::default(),
             cursor_shape: CursorShapeSync::default(),
@@ -803,12 +819,78 @@ impl SwitchableSession {
         self.context_popup_rect = None;
     }
 
+    /// Whether the cost popup is open (`specs/Session-Viewer-Status-Bar.md`
+    /// § Cost popup).
+    pub fn cost_popup_open(&self) -> bool {
+        self.cost_popup
+    }
+
+    /// Open the cost popup over either view (SVSB-AREQ6, SVSB-AREQ10): a
+    /// click on the cost or the spending-rate segment, or the palette's
+    /// "Show the session cost".
+    pub fn open_cost_popup(&mut self) {
+        self.cost_popup = true;
+    }
+
+    fn close_cost_popup(&mut self) {
+        self.cost_popup = false;
+        self.cost_popup_rects = None;
+    }
+
+    /// The **Show real cost** checkbox (SVSB-AREQ6): switch the figure the
+    /// row's cost and spending rate show, and persist the choice as
+    /// `tui.status-bar.cost` in the user configuration when the settings came
+    /// from it, so it survives a restart of the viewer.
+    pub fn toggle_real_cost(&mut self) {
+        let choice = self.activity.session_usage().cost_view().choice.other();
+        self.activity.session_usage_mut().set_cost_choice(choice);
+        self.settings.status_bar_cost = Some(choice);
+        if let Some(path) = self.settings.status_bar_config_path.clone() {
+            if let Err(error) = crate::settings::persist_status_bar_cost(&path, choice) {
+                tracing::warn!(%error, path = %path.display(), "could not persist tui.status-bar.cost");
+            }
+        }
+        self.sync_native_usage();
+    }
+
+    /// Keys while the cost popup is open (§ Popups): it takes every key;
+    /// `Esc` closes it, `Space` or `Enter` toggles **Show real cost**.
+    fn handle_cost_popup_key(&mut self, key: KeyEvent) -> LiveKeyOutcome {
+        use ratatui::crossterm::event::KeyCode;
+        match key.code {
+            KeyCode::Esc => self.close_cost_popup(),
+            KeyCode::Char(' ') | KeyCode::Enter => self.toggle_real_cost(),
+            _ => {}
+        }
+        LiveKeyOutcome::Consumed
+    }
+
+    /// A click while the cost popup is open: on its checkbox it toggles it,
+    /// outside the popup it closes it, elsewhere inside it does nothing.
+    fn handle_cost_popup_click(&mut self, col: u16, row: u16) {
+        let contains =
+            |r: Rect| col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height;
+        match self.cost_popup_rects {
+            Some(rects) if rects.checkbox.is_some_and(contains) => self.toggle_real_cost(),
+            Some(rects) if contains(rects.popup) => {}
+            _ => self.close_cost_popup(),
+        }
+    }
+
     /// Propagate the Agent Activity model's `N% ctx` onto the native
     /// SessionViewer footer, so both views render the identical figure
     /// regardless of which is active. The Activity model owns the usage
     /// ledger the figure is built from (LRC-AREQ3).
     fn sync_native_context_percent(&mut self) {
         self.native.set_footer_context_percent(self.activity.context_percent_opt());
+    }
+
+    /// [`Self::sync_native_context_percent`] and the cost segments, which
+    /// move with the clock (the spending rate) and need the whole cost
+    /// ledger: done once per frame, never per record.
+    fn sync_native_usage(&mut self) {
+        self.sync_native_context_percent();
+        self.native.set_footer_cost(self.activity.cost_segment());
     }
 
     /// Resolve the display string of the **primary** key currently bound to
@@ -1476,6 +1558,14 @@ impl SwitchableSession {
     /// carries the footer switch zone).
     pub fn render<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> io::Result<()> {
         self.refresh_live_status();
+        self.sync_native_usage();
+        // The cost popup's content (SVSB-AREQ6), from the Activity model's
+        // usage source in either view.
+        let cost_popup = self
+            .cost_popup
+            .then(|| CostPopupViewModel::from_usage(self.activity.session_usage()));
+        let cost_popup_rects = &mut self.cost_popup_rects;
+        *cost_popup_rects = None;
         // Split the field borrows so the primary view model, its hit registry,
         // the compositor, and `last_area` can all be used inside the single
         // `draw` closure (they are disjoint fields of `self`).
@@ -1553,6 +1643,16 @@ impl SwitchableSession {
                         cursor = FrameCursor::resolve(Some(OverlayCursor::hidden()), None);
                         apply_frame_cursor(f, cursor);
                     }
+                    if let Some(model) = &cost_popup {
+                        let anchor = reg
+                            .zones()
+                            .iter()
+                            .find(|z| z.action == AgentSessionMouseAction::OpenCostPopup)
+                            .map(|z| z.rect);
+                        *cost_popup_rects = Some(render_cost_popup(f, area, anchor, model, theme));
+                        cursor = FrameCursor::resolve(Some(OverlayCursor::hidden()), None);
+                        apply_frame_cursor(f, cursor);
+                    }
                     if let Some(palette) = palette {
                         let (rect, palette_cursor) =
                             render_command_palette(f, area, palette, theme);
@@ -1589,6 +1689,15 @@ impl SwitchableSession {
                             .map(|z| z.rect);
                         *context_popup_rect =
                             Some(render_context_popup(f, area, anchor, breakdown, theme));
+                        cursor = FrameCursor::resolve(Some(OverlayCursor::hidden()), None);
+                    }
+                    if let Some(model) = &cost_popup {
+                        let anchor = reg
+                            .zones()
+                            .iter()
+                            .find(|z| matches!(z.action, SessionViewerMouseAction::OpenCostPopup))
+                            .map(|z| z.rect);
+                        *cost_popup_rects = Some(render_cost_popup(f, area, anchor, model, theme));
                         cursor = FrameCursor::resolve(Some(OverlayCursor::hidden()), None);
                     }
                     if let Some(palette) = palette {
@@ -1849,6 +1958,10 @@ impl SwitchableSession {
             self.handle_context_popup_key(key);
             return Ok(SwitchKeyOutcome::Composited);
         }
+        if self.cost_popup {
+            self.handle_cost_popup_key(key);
+            return Ok(SwitchKeyOutcome::Composited);
+        }
         // M5: a click-to-open disambiguation popup captures keys first (arrow
         // navigation, activate, dismiss) before they reach the primary view.
         if self.disambig.is_some() {
@@ -2045,6 +2158,12 @@ impl SwitchableSession {
             }
             return Ok(SwitchMouseOutcome::Composited);
         }
+        // The cost popup (§ Cost popup): its checkbox toggles, a click
+        // outside closes it.
+        if self.cost_popup {
+            self.handle_cost_popup_click(col, row);
+            return Ok(SwitchMouseOutcome::Composited);
+        }
         // The command palette (§6.0.5 LRK-AREQ4): a click outside it closes
         // it; a click inside does nothing else.
         if self.palette.is_some() {
@@ -2077,6 +2196,10 @@ impl SwitchableSession {
                     }
                     if hit.action == AgentSessionMouseAction::OpenContextBreakdown {
                         self.open_context_popup();
+                        return Ok(SwitchMouseOutcome::Composited);
+                    }
+                    if hit.action == AgentSessionMouseAction::OpenCostPopup {
+                        self.open_cost_popup();
                         return Ok(SwitchMouseOutcome::Composited);
                     }
                     let msg = self.activity.handle_mouse_action(hit.action);
@@ -2114,6 +2237,12 @@ impl SwitchableSession {
                         // `N% ctx` opens the context breakdown (SVSB-AREQ3).
                         SessionViewerMouseAction::OpenContextBreakdown => {
                             self.open_context_popup();
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        // The cost and spending-rate segments open the cost
+                        // popup (SVSB-AREQ6, SVSB-AREQ10).
+                        SessionViewerMouseAction::OpenCostPopup => {
+                            self.open_cost_popup();
                             return Ok(SwitchMouseOutcome::Composited);
                         }
                         _ => {}
@@ -2247,6 +2376,15 @@ impl SwitchableSession {
                 }
                 LiveKeyOutcome::Consumed
             }
+            // The cost popup and its checkbox (SVSB-AREQ6), over either view.
+            KeyboardOperation::ShowCostBreakdown => {
+                self.open_cost_popup();
+                LiveKeyOutcome::Consumed
+            }
+            KeyboardOperation::ToggleRealCost => {
+                self.toggle_real_cost();
+                LiveKeyOutcome::Consumed
+            }
             KeyboardOperation::InboxNext => self.step_inbox(InboxStep::Next),
             KeyboardOperation::InboxPrev => self.step_inbox(InboxStep::Prev),
             // Closing the session and focusing the dashboard act from either
@@ -2309,6 +2447,9 @@ impl SwitchableSession {
         }
         if self.context_popup {
             return Ok(self.handle_context_popup_key(key));
+        }
+        if self.cost_popup {
+            return Ok(self.handle_cost_popup_key(key));
         }
         if self.palette.is_some() {
             return self.handle_palette_key(key, switch);
@@ -2477,7 +2618,11 @@ impl SwitchableSession {
     ) -> io::Result<LiveMouseOutcome> {
         use ratatui::crossterm::event::{MouseButton, MouseEventKind};
         let left_click = matches!(event.kind, MouseEventKind::Down(MouseButton::Left));
-        if self.context_popup || self.palette.is_some() || self.active.is_activity() {
+        if self.context_popup
+            || self.cost_popup
+            || self.palette.is_some()
+            || self.active.is_activity()
+        {
             if left_click {
                 if let SwitchMouseOutcome::Activity(Some(msg)) =
                     self.handle_mouse_click(event.column, event.row, switch)?

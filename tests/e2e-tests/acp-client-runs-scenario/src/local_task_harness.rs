@@ -912,7 +912,9 @@ impl LocalTaskHarness {
             // A user-set priority change is not agent activity.
             SessionEvent::PriorityChanged { .. } => None,
             // A usage record (LRC-AREQ1) is not a scenario event.
-            SessionEvent::LlmUsage { .. } => None,
+            SessionEvent::LlmUsage { .. }
+            | SessionEvent::AgentSessionReport { .. }
+            | SessionEvent::CostLineage { .. } => None,
         }
     }
 

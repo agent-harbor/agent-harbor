@@ -1114,7 +1114,8 @@ own sections below: [`[task]`](#task-section), [Logging keys](#logging-keys),
 [`[rendezvous]`](#rendezvous-section), [`[experimental]`](#experimental-section),
 [`[breakage-reports]`](#breakage-reports-section),
 [`[sharing]`](#sharing-section), [`[general]` / `[keymap]`](#general--tui-keys-and-keymap),
-and [`[session-viewer]`](#session-viewer-section).
+[`[session-viewer]`](#session-viewer-section) and
+[`[tui.status-bar]`](#tuistatus-bar-section).
 
 ### `[ask]` Section
 
@@ -2968,6 +2969,14 @@ Session-viewer and built-in-multiplexer behavior (`SessionViewer`,
 `crates/ah-config-types/src/ui.rs`): `session-viewer.click-to-open` (bool, on),
 `session-viewer.file-open-split-mode` (SplitMode; inherits `default-split-mode`),
 `session-viewer.view-switcher` (bool). See the [Example TOML](#example-toml-partial).
+
+### `[tui.status-bar]` Section
+
+The session viewer's status row (`TuiSection`, `crates/ah-config-types/src/ui.rs`),
+specified in [Session-Viewer-Status-Bar.md § Configuration](Session-Viewer-Status-Bar.md#configuration):
+`tui.status-bar.cost` (`"real"` | `"api-equivalent"`, default `"real"`; the cost
+popup's **Show real cost** checkbox writes it) and `tui.status-bar.cost-rate-window`
+(`"1m"` to `"5m"`, default `"5m"`). The viewer reads them from the user file only.
 
 ### Behavior
 

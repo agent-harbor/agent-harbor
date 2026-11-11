@@ -689,9 +689,20 @@ impl RecordingAggregator {
             "RecordingAggregator: session registered (M9 resume)"
         );
 
+        // This connection's usage-timing carriers, folded into the records
+        // they precede (`UsageTimingFold`).
+        let mut usage_timing = ah_rest_api_contract::UsageTimingFold::default();
         let disconnected_status = loop {
             match TaskManagerMessage::read_from(&mut stream).await {
-                Ok(msg) => self.dispatch(&session_id, msg, FrameSource::EventProducer).await,
+                Ok(msg) => {
+                    self.dispatch(
+                        &session_id,
+                        msg,
+                        FrameSource::EventProducer,
+                        &mut usage_timing,
+                    )
+                    .await
+                }
                 Err(err) if is_eof(&err) => {
                     debug!(session_id = %session_id, "recorder closed task_manager_sock connection");
                     break SessionStatus::Stopped;
@@ -863,10 +874,19 @@ impl RecordingAggregator {
         let connection_generation = self.register_session_connection(&session_id);
         self.adopt_reconnected_session(&session_id).await;
         debug!(session_id = %session_id, attached, "RecordingAggregator: recorder control registered");
+        let mut usage_timing = ah_rest_api_contract::UsageTimingFold::default();
         let writer_finished_first = loop {
             tokio::select! {
                 read = TaskManagerMessage::read_from(&mut reader) => match read {
-                    Ok(msg) => self.dispatch(&session_id, msg, FrameSource::RecorderControl).await,
+                    Ok(msg) => {
+                        self.dispatch(
+                            &session_id,
+                            msg,
+                            FrameSource::RecorderControl,
+                            &mut usage_timing,
+                        )
+                        .await
+                    }
                     Err(err) if is_eof(&err) => {
                         debug!(session_id = %session_id, "recorder closed its control connection");
                         break false;
@@ -1555,7 +1575,20 @@ impl RecordingAggregator {
         }
     }
 
-    async fn dispatch(&self, session_id: &str, msg: TaskManagerMessage, source: FrameSource) {
+    /// Handle one frame of a session's producer. `usage_timing` folds the
+    /// stream's usage-timing carriers (`SessionEventSeq` frames numbered
+    /// `USAGE_TIMING_CARRIER_SEQ`) into the records they precede
+    /// ([`ah_rest_api_contract::UsageTimingFold`]): a carrier is neither
+    /// written nor sent upstream nor counted, and the record is stored and
+    /// uploaded under its own number with its first-usage time
+    /// (`specs/LLM-Request-Capture.md` LRC-AREQ2 "Spending rate").
+    async fn dispatch(
+        &self,
+        session_id: &str,
+        msg: TaskManagerMessage,
+        source: FrameSource,
+        usage_timing: &mut ah_rest_api_contract::UsageTimingFold,
+    ) {
         // Terminal frames feed what `/pty` and `/terminal` serve as the
         // session's screen, so only the session's authorised recorder may
         // publish them. An event producer's connection names its session
@@ -1566,6 +1599,14 @@ impl RecordingAggregator {
             TaskManagerMessage::SessionEvent(event) => {
                 self.write_event(session_id, &event);
                 self.persist_selected_model(session_id, &event).await;
+            }
+            TaskManagerMessage::SessionEventSeq(payload) if payload.is_usage_timing_carrier() => {
+                // A usage-timing carrier (`USAGE_TIMING_CARRIER_SEQ`): kept for
+                // the record that follows, never written, uploaded or counted
+                // against the session's sequence numbers.
+                if let Ok(carrier @ SessionEvent::LlmUsageTiming(_)) = payload.decode_event() {
+                    let _ = usage_timing.fold(carrier);
+                }
             }
             TaskManagerMessage::SessionEventSeq(payload) => {
                 if !self.try_accept_seq(session_id, payload.seq) {
@@ -1583,11 +1624,17 @@ impl RecordingAggregator {
                         // takes the park only: the kind would reuse the seq, and the uploader
                         // rejects a batch whose seqs do not run on (the session upload would
                         // then abort). The kind is still written locally.
-                        for (index, event) in events.iter().enumerate() {
-                            self.write_event(session_id, event);
-                            self.persist_selected_model(session_id, event).await;
+                        for (index, event) in events.into_iter().enumerate() {
+                            // A usage record takes the time of the carrier
+                            // that came before it; a carrier never comes
+                            // under a number of its own.
+                            let Some(event) = usage_timing.fold(event) else {
+                                continue;
+                            };
+                            self.write_event(session_id, &event);
+                            self.persist_selected_model(session_id, &event).await;
                             if index == 0 {
-                                self.enqueue_upstream(session_id, seq, event);
+                                self.enqueue_upstream(session_id, seq, &event);
                             }
                         }
                     }
@@ -2299,9 +2346,21 @@ impl DaemonSessionClient {
                 Some(s) => s,
                 None => return Ok(()),
             };
+            // A usage record's first-usage time, which its shipped SSZ layout
+            // drops, goes just before it in a carrier frame numbered
+            // `USAGE_TIMING_CARRIER_SEQ` (0), never a number of its own: a
+            // daemon that predates the carrier drops that frame unread as a
+            // duplicate, and the record's number stays the next in the
+            // upload. Written with the record in one write, and re-sent
+            // with it on a replay.
+            let mut bytes = SessionEventSeqPayload::usage_timing_carrier(&event)
+                .map(|carrier| {
+                    TaskManagerMessage::SessionEventSeq(carrier).to_length_prefixed_bytes()
+                })
+                .unwrap_or_default();
             let frame =
                 TaskManagerMessage::SessionEventSeq(SessionEventSeqPayload::new(seq, &event));
-            let bytes = frame.to_length_prefixed_bytes();
+            bytes.extend(frame.to_length_prefixed_bytes());
             if let Err(err) = stream.write_all(&bytes).await {
                 warn!(
                     session_id = %self.session_id,
@@ -4847,6 +4906,103 @@ mod tests {
             2,
             "only seq=4,5 should pass de-dup; got {}",
             events.len()
+        );
+    }
+
+    /// `specs/LLM-Request-Capture.md` LRC-AREQ2 "Spending rate": a usage
+    /// record's first-usage time, which the record's shipped SSZ layout
+    /// drops, reaches the daemon in a carrier frame numbered 0 sent just
+    /// before the record (`SessionEventSeqPayload::usage_timing_carrier`,
+    /// what `DaemonSessionClient` writes). The aggregator folds it into the
+    /// record, which is stored with the time, and never stores the carrier.
+    /// A record without a carrier (a runner that predates it) is stored with
+    /// the time unknown. An inner event the aggregator cannot decode (what a
+    /// daemon that predates the carrier sees of it) is dropped and the
+    /// stream goes on.
+    #[tokio::test]
+    async fn a_usage_timing_carrier_is_folded_into_its_record_and_never_stored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agg = RecordingAggregator::new(tmp.path().to_path_buf());
+        let sock_path = tmp.path().join("agg.sock");
+        let mut listener = IpcListener::bind(&sock_path).unwrap();
+        let agg_clone = agg.clone();
+        let server = tokio::spawn(async move {
+            let (stream, peer) = listener.accept_with_peer().await.unwrap();
+            agg_clone.handle_connection_from(stream, peer).await
+        });
+        let record = |request_id: &str, first_usage_at_ms: u64| {
+            SessionEvent::LlmUsage(ah_rest_api_contract::SessionLlmUsageEvent {
+                request_id: request_id.as_bytes().to_vec(),
+                role: b"main".to_vec(),
+                model: b"claude-opus-5-5".to_vec(),
+                source: b"local-proxy".to_vec(),
+                started_at_ms: 1_000,
+                completed_at_ms: 9_000,
+                timestamp: 9,
+                first_usage_at_ms,
+                ..Default::default()
+            })
+        };
+        let mut client = ah_ipc::connect(&sock_path).await.unwrap();
+        TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+            session_id: b"sess-timing".to_vec(),
+            last_event_seq: 0,
+        })
+        .write_to(&mut client)
+        .await
+        .unwrap();
+        let timed = record("req-timed", 4_500);
+        let frames = vec![
+            SessionEventSeqPayload::usage_timing_carrier(&timed).expect("a carrier"),
+            SessionEventSeqPayload::new(1, &timed),
+            SessionEventSeqPayload::new(2, &record("req-older-runner", 0)),
+            SessionEventSeqPayload {
+                seq: 3,
+                event_bytes: vec![0xff, 0, 0, 0],
+            },
+            SessionEventSeqPayload::new(4, &SessionEvent::status(SessionStatus::Running, 4)),
+        ];
+        assert_eq!(
+            frames[0].seq, 0,
+            "a carrier is numbered 0, never with a number of its own"
+        );
+        for frame in frames {
+            TaskManagerMessage::SessionEventSeq(frame).write_to(&mut client).await.unwrap();
+        }
+        client.shutdown().await.ok();
+        drop(client);
+        server.await.unwrap().unwrap();
+        drop(agg);
+
+        let events =
+            reconstruct_session_events(&events_ahr_path(tmp.path(), "sess-timing")).unwrap();
+        let usage: Vec<(String, u64)> = events
+            .iter()
+            .filter_map(|event| match event {
+                SessionEvent::LlmUsage(record) => Some((
+                    record.request_id_str().into_owned(),
+                    record.first_usage_at_ms,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            usage,
+            vec![
+                ("req-timed".to_string(), 4_500),
+                ("req-older-runner".to_string(), 0)
+            ]
+        );
+        assert!(
+            !events.iter().any(|event| matches!(event, SessionEvent::LlmUsageTiming(_))),
+            "the carrier is never stored: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                SessionEvent::Status(status) if status.status == SessionStatus::Running
+            )),
+            "the stream went on after an undecodable inner event: {events:?}"
         );
     }
 }

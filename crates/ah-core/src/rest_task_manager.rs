@@ -848,6 +848,24 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             record: Box::new(ah_domain_types::LlmUsageRecord::from(&event)),
             ts: datetime_ts,
         },
+        // The agent's report of its own session (LRC-AREQ2: the lineage and
+        // the cost popup's cross-check), bridged 1:1 for the views' usage
+        // source. Not a timeline item.
+        ah_rest_api_contract::SessionEvent::AgentSessionReport(event) => {
+            SessionEvent::AgentSessionReport {
+                report: ah_domain_types::AgentSessionReport::from(&event),
+                ts: datetime_ts,
+            }
+        }
+        // A task-manager connection's carrier (`usage_timing_carrier`),
+        // folded into its usage record by the connection's reader; one that
+        // reaches a client is only noted.
+        ah_rest_api_contract::SessionEvent::LlmUsageTiming(_) => SessionEvent::Log {
+            level: LogLevel::Debug,
+            message: "a usage record's first-usage time".to_string(),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
     }
 }
 

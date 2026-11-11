@@ -343,6 +343,11 @@ pub struct LlmUsageRecord {
     pub started_at_ms: u64,
     /// See [`Self::started_at_ms`].
     pub completed_at_ms: u64,
+    /// When the response's first usage event arrived, Unix milliseconds
+    /// (0 when unknown): where the spending rate starts spreading the
+    /// request's cost.
+    #[serde(default)]
+    pub first_usage_at_ms: u64,
 }
 
 /// Session event types corresponding to SSE events and in-process activity
@@ -704,4 +709,66 @@ pub enum SessionEvent {
         record: Box<LlmUsageRecord>,
         ts: DateTime<Utc>,
     },
+    /// The agent's own report of its session (Claude Code's status line):
+    /// its native session id, which links the sessions of a resumed
+    /// conversation, and its running total, the cost popup's cross-check
+    /// (`specs/LLM-Request-Capture.md` LRC-AREQ2). The in-process form of
+    /// `ah_rest_api_contract::SessionEvent::AgentSessionReport`. Not a
+    /// timeline item.
+    AgentSessionReport {
+        report: AgentSessionReport,
+        ts: DateTime<Utc>,
+    },
+    /// The cost of the earlier sessions the viewed session's conversation
+    /// continues (LRC-AREQ2's lineage total), resolved by the viewer's
+    /// process from the sessions it can reach. In-process only.
+    CostLineage {
+        lineage: CostLineage,
+        ts: DateTime<Utc>,
+    },
+}
+
+/// See [`SessionEvent::AgentSessionReport`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct AgentSessionReport {
+    /// The agent (`claude`).
+    pub agent: String,
+    /// The agent's own session id.
+    pub native_session_id: String,
+    /// The agent's running total for its session, USD; `None` when it
+    /// reported none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_cost_usd: Option<f64>,
+    /// Whether the agent was launched to resume an earlier conversation.
+    #[serde(default)]
+    pub resumed: bool,
+    /// When the agent reported it, Unix milliseconds.
+    pub reported_at_ms: u64,
+    /// Where the native session id came from (`status-line`,
+    /// `session-file`, `launch-arguments`; the contract's
+    /// `SessionAgentSessionReportEvent::source`); empty when unknown.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+}
+
+/// The cost of the earlier sessions a resumed conversation continues
+/// (`specs/LLM-Request-Capture.md` LRC-AREQ2, the lineage total), found by
+/// whoever can reach them (the local daemon's event store) and handed to the
+/// view in its event stream. In-process only: never on the wire.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct CostLineage {
+    /// How many earlier sessions it covers.
+    pub sessions: u32,
+    /// Their API-equivalent cost, USD.
+    pub api_equivalent_usd: f64,
+    /// Their real cost, USD (API-equivalent where a request had none).
+    pub real_usd: f64,
+    /// Their requests without a real cost.
+    pub without_real: u32,
+    /// Their requests.
+    pub requests: u32,
+    /// Whether some earlier session's records could not be read (another
+    /// machine's, a recording made before usage records existed) or none
+    /// was found although the agent was resumed.
+    pub partial: bool,
 }

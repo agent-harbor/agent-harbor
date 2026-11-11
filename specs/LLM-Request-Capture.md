@@ -2261,6 +2261,131 @@ younger than the window divides by its age, with a floor of one minute. The
 rate history is kept in 1-minute buckets over the session's life, for the
 [cost popup](Session-Viewer-Status-Bar.md#cost-popup).
 
+**As implemented (M5 of the status-row campaign, 2026-11-10).**
+`ah_llm_cost::session_cost` builds the ledger from the session's
+`UsageLedger` (each provider request once, LRC-AREQ1):
+
+- **API-equivalent cost** of a request: the provider's own dollars when its
+  usage reports them (OpenRouter's `usage.cost`), verbatim; otherwise the
+  price table times the usage with every multiplier of
+  [Pricing parity](#pricing-parity). A request without usage, or of a model
+  the table does not price, is unpriced: counted apart, in no figure.
+- **Real cost** before the plan-cost estimate exists (M6): a request served
+  on an API key costs its API-equivalent cost
+  ([Plan cost](Credentials-Management.md#mas-plan-cost)). The record says
+  which it was by its window headers: a response served on a subscription
+  plan carries the plan's windows (`anthropic-ratelimit-unified-*`,
+  `x-codex-*`), one served on an API key does not, so a proxy's record
+  without them is an API key's. A transcript record carries no headers and
+  cannot tell. A plan request and a transcript request have no real cost; the
+  real figure then uses their API-equivalent cost and is marked
+  approximate (`~$`, [Segments](Session-Viewer-Status-Bar.md#segments)).
+- **Never decreasing**: the total is the sum over the de-duplicated records,
+  so a `/clear`, a crash, a restart or a `--resume` inside the session,
+  a replayed feed and a retried request change nothing. One correction can
+  lower it: a record that replaces an estimated one (a cut stream's,
+  LRC-AREQ1) by the exact one.
+- **Lineage total**: the chain is found by the agent's own session id.
+  Claude Code keeps its session id on `--resume <id>` and `--continue`
+  (a new one only with `--fork-session`) and reports it, with its running
+  total, to its status line on every update; `ah agent status-line` forwards
+  both to the recorder. Codex names its thread in its rollout's
+  `session_meta` (`payload.id`, which `codex resume <id>` keeps), OpenCode
+  its session in its session file or store row (`ses_…`, which
+  `opencode --session <id>` keeps); the recorder reports the id of every
+  session header its watcher reads (Claude Code, Codex, OpenCode, Goose,
+  Gemini, Copilot, AntiGravity; a sub-agent's or forked thread's header,
+  and an OpenCode session with a `parentID`, is not the session's) and Qwen
+  Code's `sessionId`. Each
+  becomes the session's `agent_session_report` event
+  (`SessionAgentSessionReportEvent`, appended to the `SessionEvent` union),
+  stamped with whether the launch resumed a conversation (`--resume`, `-r`,
+  `--continue`, `-c`, `codex resume`, OpenCode's `--continue`, `-c`,
+  `--session` and `-s`). The viewer
+  (`ah_tui::lineage`) searches the local daemon's durable session events for
+  the earlier sessions that reported one of the session's native ids,
+  follows the native ids those reported in turn (a `/clear` starts a new
+  one), at most 16 sessions, each once, and sums their own `llm_usage`
+  records. Every view resolves it: the live recorder and `ah session view`
+  when the agent reports a new native id, the post-record viewer and the
+  `.ahr` replay viewer from the recording's reports (its own session named by
+  its usage records). An earlier session found without records (recorded
+  before usage records existed), or a resumed launch for which no earlier
+  session is found (another machine's, or a bare `.ahr` away from its
+  daemon), makes the lineage partial; a session that was not resumed and
+  continues nothing has none. Grok and the agents the recorder runs without
+  a session watcher report no native id yet
+  (issues/2026-11-10-grok-and-unwatched-agents-report-no-native-session-id-for-the-lineage-total.org).
+  A continued Codex rollout or OpenCode session predates the launch, so the
+  recorder's watcher never reads it
+  ([AHR-Event-Fusion.md § Native Session Ownership Invariant](AHR-Event-Fusion.md#native-session-ownership-invariant),
+  rule 4). When the launch's own arguments name it (`codex resume <uuid>`,
+  `codex exec resume <uuid>`, `opencode --session <id>` / `-s <id>` /
+  `--session=<id>`), the recorder reports that id when the launch starts,
+  with `source: launch-arguments` (`SessionAgentSessionReportEvent::source`;
+  the others are `status-line` and `session-file`), stamped resumed. No
+  native session file is read for it: the lineage only matches the id
+  against the earlier Agent Harbor sessions that reported it, so nothing of
+  another process's session enters the recording. A launch that continues
+  "the most recent session" (`codex resume --last`, `opencode --continue` /
+  `-c`) names no id, and which session it continues is decided by the
+  agent's native home, which rule 4 keeps the recorder from reading for it;
+  such a launch reports no native id
+  (issues/2026-11-10-the-recorder-cannot-name-the-session-a-codex-last-or-opencode-continue-launch-continues.org,
+  blocked on the operator).
+- **The agent's own total** (Claude Code's `cost.total_cost_usd`, from the same
+  report) is shown in the cost popup as the cross-check, never as a figure.
+- **Spending rate**: a request's span is from its response's first usage
+  event to its completion. The proxy that streams the response stamps the
+  first chunk that opens a usage object (Anthropic `message_start`; OpenAI's
+  `"usage":null` in `response.created` is none). The record already sent
+  cannot say when that was: it carries only the send (`startedAtMs`) and the
+  completion, and a viewer receives it once, at completion. A record
+  without the time (a transcript's, a Codex WebSocket turn, a producer or a
+  path that does not carry it) spreads from its send; one without a send
+  time is a point at its completion. The session's start is when the live
+  view attached its usage feed, else its first request. The window is
+  clamped to 1 to 5 minutes. Neither wire that carries the time may change
+  a shipped layout:
+  - `SessionLlmUsageEvent` shipped in fleet pin 48a07b0ca (its 13-field SSZ
+    layout is the `LlmUsage` line of the SSZ golden), so its layout is frozen
+    ([Session-Events.md § Wire compatibility of the SSZ union](Session-Events.md#wire-compatibility-of-the-ssz-union),
+    rule 2). The time is `firstUsageAtMs`, a key of the record's JSON form
+    only, left out of its SSZ encoding: a reader of an older build ignores
+    the key, and SSZ bytes are the pinned build's. It reaches the viewer
+    wherever the record travels as JSON (the remote proxy's post, the hub's
+    stream, a recording's events) or in process. It is not served as an
+    event of its own: an older REST client ends its event stream at an event
+    type it does not know
+    (issues/2026-11-08-an-older-rest-client-ends-its-session-event-stream-on-the-new-agent-cache-report-event.org),
+    and one would come with every request.
+  - A runner's task-manager connection (its events to its daemon, and a
+    REST-owned runner's to the REST executor's direct socket; SSZ): the
+    runner sends a carrier, `SessionEvent::LlmUsageTiming` (request id,
+    time; appended to the union), in a `SessionEventSeq` frame numbered 0
+    just before the record. A reader of this build folds it into the record,
+    which it stores and serves with `firstUsageAtMs`, and never stores,
+    uploads or numbers the carrier itself. A reader that predates it drops a
+    frame numbered 0 unread (the daemon's de-duplication), so it consumes no
+    number and leaves no gap in the hub upload; a runner that predates it
+    sends none, and its records spread from their send
+    ([Daemon-Hot-Upgrades.md § Daemon Recording Aggregator](Daemon-Hot-Upgrades.md#daemon-recording-aggregator),
+    "As implemented (M5)").
+  - The local capture's notification socket: the recorder resolves
+    `llm-api-proxy` apart from itself (`AH_LLM_API_PROXY_BIN`,
+    `LLM_API_PROXY`, `PATH`), so the two may be different builds, and the
+    shipped `LlmApiCall` layout is kept. The capture sends the time in a
+    frame of its own (`LlmUsageTiming`, appended to the socket's union)
+    before the call, and only to a recorder that declared it reads it
+    (`AH_NOTIFICATION_USAGE_TIMING`, the notification endpoints it reads),
+    because a recorder that predates the frame ends its connection on it. An
+    older recorder nested in a newer one and reading its socket is not
+    guarded
+    (issues/2026-11-11-an-older-nested-recorder-loses-its-captured-llm-requests-to-a-newer-enclosing-recorders-usage-timing-frames.org).
+- **Reading a recording**: a viewer counts each record in O(1) and builds
+  the context breakdown and this ledger once per frame that reads them after
+  a change, never once per record.
+
 <a id="lrc-areq3"></a>
 
 #### LRC-AREQ3: Context occupancy is the last main request
@@ -2333,6 +2458,33 @@ agent's cross-check agree: 1-hour versus 5-minute cache-write rates, the
 long-prompt tier above a prompt-size threshold, `inference_geo = "us"` at 1.1×,
 fast-mode rates, and web-search requests per request. A row that cannot price a
 request leaves it unpriced (absent, never 0), as above.
+
+**As implemented (M5 of the status-row campaign, 2026-11-10).** Claude Code
+2.1.312's pricer was read from its bundle (the cost function, its model
+catalog's pricing tiers and its fast-mode table). `PriceTable::cost_with`
+applies the same rules, the inputs read from the response's usage as the
+record keeps it verbatim (`raw_provider_usage_json`):
+
+- **Cache writes**: 1-hour writes (`cache_creation.ephemeral_1h_input_tokens`)
+  at the 1-hour rate, the rest of `cache_creation_input_tokens` at the
+  5-minute rate.
+- **Long-prompt tier**: the row's `long_context` rates replace the base rates
+  for the whole request when its prompt (uncached input, cache reads and
+  writes) is more than `threshold_tokens` (Haiku 5.5: above 100,000).
+- **`inference_geo = "us"`**: the provider block's
+  `inference_geo_multipliers` (`us` 1.1) multiply every token rate, the
+  long-context and fast ones included, not the web searches.
+- **Fast mode** (`speed = "fast"`): the row's `fast` rates replace its base
+  rates for the whole prompt, the cache multipliers on top. Opus 5.5, Opus 5
+  and Opus 4.8 from the provider's "Fast mode pricing"; Opus 4.6 and 4.7
+  ($30 / $150), which that page no longer lists, from Claude Code's own table.
+  A fast request of a model without fast rates is priced at its standard
+  rates, as Claude Code does.
+- **Web search**: `server_tool_use.web_search_requests` times the provider
+  block's `web_search_usd_per_request` ($0.01, "$10 per 1,000 searches").
+- A stream's usage is merged with a later `null` keeping the earlier value
+  (a `message_delta` does not erase `message_start`'s `inference_geo`), as
+  Claude Code merges it. A `[1m]` model id is priced as its model.
 
 ## References
 

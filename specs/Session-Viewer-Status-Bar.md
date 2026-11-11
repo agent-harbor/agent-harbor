@@ -106,7 +106,7 @@ row; its `Ctrl+^ F4` opens the AH TUI.
 The follower is `keys:toggle-context-sidebar` (`F2`), the binding that
 Agent-Activity-TUI-PRD.md § Context Sidebar gives the same content, pending
 the operator's confirmation
-(issues/2026-11-09-svsb-areq3-does-not-name-the-key-that-follows-the-leader-to-open-the-context-breakdown.org).
+(issues/2026-11-09-the-status-bar-spec-does-not-name-the-keys-that-follow-the-leader-to-open-its-popups.org).
 The command palette lists it as "Show the context breakdown". A click on the
 segment opens the popup in either view of the live recorder.
 
@@ -385,6 +385,35 @@ Serves: SVSB-AREQ6.
   `tui.status-bar.cost = "real" | "api-equivalent"` (default `"real"`,
   [Configuration](#configuration)), and is also a command-palette entry.
 
+**As implemented (M5, 2026-11-10).**
+
+- The checkbox is the popup's first row (`[x] Show real cost`), so it stays
+  reachable on a short screen; `Space` or `Enter` toggles it, and so does a
+  click on it. Below it come the two figures, the shown one first, each with
+  its basis (the real figure: how many requests were served on an API key,
+  whose real cost is the API-equivalent, and how many on a plan without a
+  plan-cost estimate yet or by an unknown account, which make it `~`; the
+  API-equivalent figure: the price table's version), the lineage total and
+  the agent's own total when known, the spending rate in both figures over
+  the configured window, the sparkline, then the breakdowns by model, role,
+  token kind (API-equivalent) and account in the shown figure, and notes for
+  unpriced, partial or estimated figures.
+- The choice is written to the user configuration file through the
+  configuration writer, keeping the file's other keys and comments; a viewer
+  whose settings did not come from configuration keeps it for its life.
+- The command palette offers "Show the session cost" (opens the popup) and
+  "Show real cost" (toggles the checkbox). The popup's reach as a leader
+  follower ([Click targets and mouse](#click-targets-and-mouse)) is not
+  delivered yet: this section names no follower key for it, and the leader
+  itself is outside this campaign until LRK-AREQ2 is decided
+  (issues/2026-11-09-the-status-bar-spec-does-not-name-the-keys-that-follow-the-leader-to-open-its-popups.org).
+- The lineage total is shown in every view when the conversation continues
+  earlier sessions this machine recorded (LLM-Request-Capture.md LRC-AREQ2,
+  as implemented), with a note when some earlier session's cost could not be
+  read (a resumed recording viewed away from its daemon reads partial); Claude Code's own total, from its status line, is shown below it as
+  the cross-check, with a note that it is one. The plan-cost basis (`prior`,
+  `blended`, `measured`) arrives with the plan-cost estimate.
+
 ### Context breakdown
 
 Serves: SVSB-AREQ3.
@@ -443,7 +472,11 @@ cost-rate-window = "5m"
 
 The keys live in the user configuration and follow the
 [layering of Configuration.md](Configuration.md); a repo or a session cannot
-set them. A template is the widgets' names in braces, in order, separated by
+set them. As implemented (M5): the viewer reads `cost` and
+`cost-rate-window` from the user file alone, and `ah config` validates them
+through the configuration schema (`[tui.status-bar]`, `cost` one of `real`,
+`api-equivalent`, `cost-rate-window` one of `1m` to `5m`); the template and
+drop-order keys arrive with SVSB-AREQ8. A template is the widgets' names in braces, in order, separated by
 spaces:
 
 | Widget                    | Segment                                                      |
@@ -522,6 +555,11 @@ sanitized as the host sanitizes all plugin text (no control sequences).
   `view/context_breakdown.rs`: the context breakdown's rows, the popup and the
   sidebar's copy of them; `crates/ah-llm-cost/src/occupancy.rs`: the
   occupancy and the windows.
+- `crates/ah-tui/src/view_model/cost_popup.rs` and `view/cost_popup.rs`: the
+  cost popup's rows and drawing; `crates/ah-llm-cost/src/session_cost.rs`: the
+  cost ledger, both figures and the spending rate; the cost and spending-rate
+  segments come from `SessionUsage::cost_segment`
+  (`view_model/context_breakdown.rs`).
 - `crates/ah-tui/src/view_model/session_indicators.rs`: indicator labels.
 - `crates/ah-tui/src/view/session_viewer.rs` (`live_status_dock`) and
   `view/agent_session_view.rs`: hit-zone registration.

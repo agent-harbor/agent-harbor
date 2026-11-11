@@ -465,6 +465,78 @@ fn traffic_source_event_from_wire(
     event
 }
 
+/// The declaration that this recorder reads the capture's
+/// `LlmUsageTiming` frames on its notification endpoints
+/// ([`ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV`]), for
+/// the environment of the command it records; `None` without an endpoint,
+/// and for a recorder nested in an enclosing capture. The capture may be
+/// another build than the recorder, so it sends the frame only where a
+/// reader declared it: here (`ExpectedEventsClient` folds the time into the
+/// call it precedes, for the spending rate of LRC-AREQ2). A nested
+/// recorder's command runs no capture of its own (the enclosing one records
+/// its traffic), and the enclosing recorder declared what it reads; a nested
+/// recorder that reads the enclosing one's socket declares nothing for it.
+/// An older nested recorder reading a newer enclosing recorder's socket would
+/// still be sent the frame, which it cannot decode; that pairing is not
+/// guarded (issues/2026-11-11-an-older-nested-recorder-loses-its-captured-llm-requests-to-a-newer-enclosing-recorders-usage-timing-frames.org).
+fn usage_timing_declaration(
+    socket: Option<&str>,
+    sink: Option<&Path>,
+    nested: bool,
+) -> Option<(String, String)> {
+    if nested {
+        return None;
+    }
+    let endpoints: Vec<PathBuf> = socket
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(sink.map(Path::to_path_buf))
+        .collect();
+    if endpoints.is_empty() {
+        return None;
+    }
+    let declared = env::join_paths(&endpoints).ok()?;
+    Some((
+        ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV.to_string(),
+        declared.to_string_lossy().into_owned(),
+    ))
+}
+
+/// What the recorder declares to the capture it records
+/// ([`usage_timing_declaration`]); no mocks, the function alone.
+#[cfg(test)]
+mod usage_timing_declaration_tests {
+    use super::*;
+
+    #[test]
+    fn the_recorder_declares_the_endpoints_it_reads_and_a_nested_one_none() {
+        let name = ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV.to_string();
+        let both = env::join_paths(["/run/notify/events.sock", "/run/notify/sink.sock"])
+            .expect("a path list")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            usage_timing_declaration(
+                Some("/run/notify/events.sock"),
+                Some(Path::new("/run/notify/sink.sock")),
+                false,
+            ),
+            Some((name.clone(), both))
+        );
+        assert_eq!(
+            usage_timing_declaration(None, Some(Path::new("/run/notify/sink.sock")), false),
+            Some((name, "/run/notify/sink.sock".to_string()))
+        );
+        assert_eq!(usage_timing_declaration(None, None, false), None);
+        // A recorder nested in an enclosing capture reads that capture's
+        // socket, which the enclosing recorder declared or not.
+        assert_eq!(
+            usage_timing_declaration(Some("/run/notify/events.sock"), None, true),
+            None
+        );
+    }
+}
+
 /// The recorder's notification sink (`specs/LLM-Request-Capture.md` § "The
 /// notification sink"): a listener the recorder binds in an endpoint
 /// directory of its own session and exports as
@@ -2632,6 +2704,23 @@ pub fn recorded_usage_event_feed(
     Some(rx)
 }
 
+/// [`recorded_usage_event_feed`] followed by the recording's lineage
+/// (`crate::lineage::recorded_lineage_event`): the cost of the earlier
+/// sessions its conversation continues, from the local daemon's store, or a
+/// partial one when the store is out of reach and the launch resumed.
+pub async fn recorded_usage_event_feed_with_lineage(
+    path: &std::path::Path,
+) -> Option<crossbeam_channel::Receiver<ah_core::SessionEvent>> {
+    let events: Vec<ah_core::SessionEvent> = recorded_usage_event_feed(path)?.try_iter().collect();
+    let lineage = crate::lineage::recorded_lineage_event(&events).await;
+    let (tx, rx) = crossbeam_channel::unbounded();
+    for event in events.into_iter().chain(lineage) {
+        // The receiver is held right here; a send cannot fail.
+        let _ = tx.send(event);
+    }
+    Some(rx)
+}
+
 fn write_session_event_record(
     session: &RecordingSession,
     event: &SessionEvent,
@@ -4010,6 +4099,7 @@ fn usage_event_from_llm_api_call(
             provider_host: &data.provider_host,
             started_at_ns: data.request_started_at_ns,
             completed_at_ns: data.received_at_ns,
+            first_usage_at_ns: data.usage_facts.first_usage_at_ns,
         },
         ah_llm_usage::UsageSource::LocalProxy,
     ))
@@ -5128,6 +5218,7 @@ mod request_capture_record_tests {
             window_headers_json: br#"{"anthropic-ratelimit-unified-5h-utilization":"0.3"}"#
                 .to_vec(),
             estimated: true,
+            first_usage_at_ns: 1_250_000_000,
         });
         data.session_id = Vec::new();
         let SessionEvent::LlmUsage(record) = usage_event_from_llm_api_call(&data, Some("rec-1"))
@@ -5144,6 +5235,9 @@ mod request_capture_record_tests {
             (record.started_at_ms, record.completed_at_ms),
             (1_000, 2_000)
         );
+        // When the response's first usage event streamed through the proxy
+        // (LRC-AREQ2 "Spending rate").
+        assert_eq!(record.first_usage_at_ms, 1_250);
         assert_eq!(
             record.usage.as_deref().and_then(|usage| usage.input_tokens),
             Some(7)
@@ -7723,12 +7817,24 @@ impl PassthroughSessionEventForwarder {
             .context("register direct passthrough event runner")?;
             let session_id = session_id.to_owned();
             tokio::spawn(async move {
-                while let Some(event) = receiver.recv().await {
-                    if let Err(error) =
-                        TaskManagerMessage::SessionEvent(event).write_to(&mut writer).await
+                'events: while let Some(event) = receiver.recv().await {
+                    // A usage record's first-usage time, which its shipped SSZ
+                    // layout drops, goes just before it in a carrier frame
+                    // numbered `USAGE_TIMING_CARRIER_SEQ`, which a reader that
+                    // predates it drops unread (the daemon as a duplicate, the
+                    // REST executor as an event it cannot decode).
+                    let carrier =
+                        ah_core::task_manager_wire::SessionEventSeqPayload::usage_timing_carrier(
+                            &event,
+                        )
+                        .map(TaskManagerMessage::SessionEventSeq);
+                    for frame in
+                        carrier.into_iter().chain([TaskManagerMessage::SessionEvent(event)])
                     {
-                        warn!(%error, %session_id, "Direct passthrough event forwarding stopped");
-                        break;
+                        if let Err(error) = frame.write_to(&mut writer).await {
+                            warn!(%error, %session_id, "Direct passthrough event forwarding stopped");
+                            break 'events;
+                        }
                     }
                 }
             })
@@ -10734,6 +10840,11 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             capture_sink.path.to_string_lossy().into_owned(),
         ));
     }
+    env_vars.extend(usage_timing_declaration(
+        passthrough_notification_socket.as_deref(),
+        passthrough_capture_sink.as_ref().map(|sink| sink.path.as_path()),
+        passthrough_nested,
+    ));
     let llm_request_session_id = args.session_id.clone();
 
     // REST-owned sessions request direct delivery to the REST task-manager
@@ -10873,6 +10984,16 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         .find(|(key, _)| key == "PATH")
         .map(|(_, value)| std::ffi::OsString::from(value))
         .or_else(|| std::env::var_os("PATH"));
+    // Whether the agent was launched to resume an earlier conversation: the
+    // agent's session reports say so (the lineage total, LRC-AREQ2).
+    let launch_resumes = crate::lineage::launch_resumes_a_session(&args.command, &args.args);
+    // The session the launch's own arguments name as the one it continues,
+    // reported by the hook task when it starts (LRC-AREQ2).
+    let hook_launch_report = crate::lineage::agent_session_report_from_launch(
+        &args.command,
+        &args.args,
+        u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
+    );
     let env_script = ah_agents::env_script_launch(&args.command, &args.args, child_path.as_deref());
     let env_script_spawn = env_script.clone().filter(|launch| {
         let cwd = std::env::current_dir().unwrap_or_default();
@@ -11201,7 +11322,26 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         // The last cache report recorded; a repeat of it is not recorded again.
         let mut last_cache_report: Option<ah_rest_api_contract::SessionAgentCacheReportEvent> =
             None;
+        // The last agent session report recorded, likewise.
+        let mut last_session_report: Option<ah_rest_api_contract::SessionAgentSessionReportEvent> =
+            None;
         let activity = hook_activity;
+        // LRC-AREQ2: a launch whose own arguments name the session it
+        // continues (`codex resume <uuid>`, `opencode --session <id>`)
+        // reports that id now, marked as coming from the launch arguments;
+        // no native session file is read for it.
+        if let Some(report) = hook_launch_report {
+            if let Err(error) = forward_passthrough_session_event(
+                &hook_feed,
+                hook_events.as_ref(),
+                SessionEvent::AgentSessionReport(report),
+                EVENT_TAG_SESSION_INFO,
+            )
+            .await
+            {
+                warn!(%error, "Failed to record the session the launch continues");
+            }
+        }
         loop {
             tokio::select! {
                 _ = tick.tick() => {
@@ -11315,6 +11455,25 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                         };
                         let _ = response_tx.send(response);
                     }
+                    Some(ah_recorder::ipc::IpcCommand::AgentSessionReport { mut report, response_tx }) => {
+                        // The agent's report of its own session (Claude
+                        // Code's status line): recorded when it changed.
+                        report.resumed = launch_resumes;
+                        if !ah_recorder::ipc::agent_session_report_changed(last_session_report.as_ref(), &report) {
+                            let _ = response_tx.send(ah_recorder::ipc::Response::success(0, 0, ah_recorder::now_ns()));
+                            continue;
+                        }
+                        let recorded = report.clone();
+                        let event = SessionEvent::AgentSessionReport(report);
+                        let response = match forward_passthrough_session_event(&hook_feed, hook_events.as_ref(), event, EVENT_TAG_SESSION_INFO).await {
+                            Ok(()) => {
+                                last_session_report = Some(recorded);
+                                ah_recorder::ipc::Response::success(0, 0, ah_recorder::now_ns())
+                            }
+                            Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                        };
+                        let _ = response_tx.send(response);
+                    }
                     Some(ah_recorder::ipc::IpcCommand::Shutdown) | None => break,
                 }
             }
@@ -11342,6 +11501,10 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                 let transcript_session_id = args.session_id.clone();
                 let watcher_state_feed = state_feed.clone();
                 watcher_forward_handle = Some(tokio::spawn(async move {
+                    // The native session ids the agent's session-file headers
+                    // named, reported once each (LRC-AREQ2).
+                    let mut header_native_ids: std::collections::BTreeSet<Vec<u8>> =
+                        std::collections::BTreeSet::new();
                     let mut agent_file_writes = ah_agents::AgentFileWrites::default();
                     // M12: the agent's own tool calls, file reads and the
                     // human's turns — the session's loop and thinking-stall
@@ -11381,6 +11544,27 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                                 continue;
                             }
                         };
+                        // LRC-AREQ2: the agent's own session id, from its
+                        // session file's header (Codex's rollout
+                        // `session_meta`), once per id, for the lineage.
+                        if let Some(report) = crate::lineage::agent_session_report_from_header(
+                            &ev,
+                            launch_resumes,
+                            u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
+                        ) {
+                            if header_native_ids.insert(report.native_session_id.clone()) {
+                                if let Err(error) = forward_passthrough_session_event(
+                                    &feed_tx,
+                                    structured_event_tx.as_ref(),
+                                    SessionEvent::AgentSessionReport(report),
+                                    EVENT_TAG_SESSION_INFO,
+                                )
+                                .await
+                                {
+                                    warn!(%error, "Failed to record the agent's session id");
+                                }
+                            }
+                        }
                         // LRC-AREQ1's fallback: the transcript's usage of
                         // each request, held by the feed for a proxy's record.
                         if let Some(tx) = &transcript_usage_tx {
@@ -12461,6 +12645,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     if let Some(socket_path) = notification_socket_path.as_ref() {
         pty_config.env_vars.push(("AH_NOTIFICATION_SOCKET".into(), socket_path.clone()));
     }
+    pty_config.env_vars.extend(usage_timing_declaration(
+        notification_socket_path.as_deref(),
+        capture_notification_sink.as_ref().map(|sink| sink.path.as_path()),
+        notification_nested,
+    ));
     let tool_result_snapshot_delay_ms = env::var("AH_TOOL_RESULT_SNAPSHOT_DELAY_MS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -14157,6 +14346,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // terminal that stops draining never blocks this loop, and the footer
     // says when the agent or the terminal holds the relay up.
     let mut live_relay: Option<crate::live_relay::LiveRelay> = None;
+    // The native session ids the live view's lineage total was last resolved
+    // for (LRC-AREQ2); resolved again when the agent reports another.
+    let mut lineage_resolved_for: Option<std::collections::BTreeSet<String>> = None;
     let mut viewer_setup = if !args.headless {
         info!("Setting up live viewer");
 
@@ -14430,6 +14622,36 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     let mut agent_event_idx: u32 = 1;
     // The last cache report recorded; a repeat of it is not recorded again.
     let mut last_cache_report: Option<ah_rest_api_contract::SessionAgentCacheReportEvent> = None;
+    let mut last_session_report: Option<ah_rest_api_contract::SessionAgentSessionReportEvent> =
+        None;
+    // Whether the agent was launched to resume an earlier conversation
+    // (stamped on its session reports, LRC-AREQ2's lineage).
+    let launch_resumes = crate::lineage::launch_resumes_a_session(&args.command, &args.args);
+    // The native session ids the agent's session-file headers named,
+    // reported once each.
+    let mut header_native_ids: std::collections::BTreeSet<Vec<u8>> =
+        std::collections::BTreeSet::new();
+    // LRC-AREQ2: a launch whose own arguments name the session it continues
+    // (`codex resume <uuid>`, `opencode --session <id>`) reports that id now,
+    // marked as coming from the launch arguments; no native session file is
+    // read for it.
+    if let Some(report) = crate::lineage::agent_session_report_from_launch(
+        &args.command,
+        &args.args,
+        u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
+    ) {
+        header_native_ids.insert(report.native_session_id.clone());
+        let event = SessionEvent::AgentSessionReport(report);
+        if let Err(error) =
+            write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_SESSION_INFO)
+        {
+            warn!(%error, "Failed to record the session the launch continues");
+        }
+        agent_event_idx = agent_event_idx.saturating_add(1);
+        if let Err(error) = send_sse_event(&mut daemon_client, event).await {
+            warn!(%error, "Failed to send the session the launch continues");
+        }
+    }
     let mut agent_file_writes = ah_agents::AgentFileWrites::default();
     // M12: the agent's own tool calls, file reads and the human's turns —
     // the session's loop and thinking-stall detectors' input.
@@ -15242,8 +15464,44 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 )),
                                 _ => None,
                             };
+                            let agent_report = matches!(event, SessionEvent::AgentSessionReport(_));
                             // Also redraws the native footer's `N% ctx`.
                             if switchable.feed_contract_session_event(event) {
+                                // LRC-AREQ2: the agent named its session (or a
+                                // new one, after a `/clear`): find the earlier
+                                // sessions its conversation continues in the
+                                // local daemon's store, for the lineage total.
+                                if agent_report {
+                                    let query = switchable.activity().session_usage().lineage_query();
+                                    if let (Some((native_ids, resumed)), Some(session_id)) =
+                                        (query, args.session_id.as_deref())
+                                    {
+                                        if lineage_resolved_for.as_ref() != Some(&native_ids) {
+                                            let lineage = crate::lineage::resolve_lineage_locally(
+                                                session_id,
+                                                &native_ids,
+                                                resumed,
+                                            )
+                                            .await;
+                                            lineage_resolved_for = Some(native_ids);
+                                            if let Some(lineage) = lineage {
+                                                info!(
+                                                    target: LIVE_USAGE_LOG_TARGET,
+                                                    sessions = lineage.sessions,
+                                                    api_equivalent_usd = lineage.api_equivalent_usd,
+                                                    partial = lineage.partial,
+                                                    "live view resolved a lineage"
+                                                );
+                                                switchable.feed_session_event(
+                                                    &ah_core::SessionEvent::CostLineage {
+                                                        lineage,
+                                                        ts: chrono::Utc::now(),
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
                                 needs_redraw = true;
                                 // LRC-AREQ1: what the live view's usage ledger
                                 // counted, the record the status row's figures
@@ -15337,6 +15595,26 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 }
             } => {
                 if let Some(ev) = session_file_event {
+                    // LRC-AREQ2: the agent's own session id, from its session
+                    // file's header (Codex's rollout `session_meta`), once
+                    // per id, recorded and sent to the daemon and the live
+                    // view for the lineage.
+                    if let Some(report) = crate::lineage::agent_session_report_from_header(
+                        &ev,
+                        launch_resumes,
+                        u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
+                    ) {
+                        if header_native_ids.insert(report.native_session_id.clone()) {
+                            let event = SessionEvent::AgentSessionReport(report);
+                            if let Err(error) = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_SESSION_INFO) {
+                                warn!(%error, "Failed to record the agent's session id");
+                            }
+                            agent_event_idx = agent_event_idx.saturating_add(1);
+                            if let Err(error) = send_sse_event(&mut daemon_client, event).await {
+                                warn!(%error, "Failed to send the agent's session id");
+                            }
+                        }
+                    }
                     // LRC-AREQ1's fallback: the transcript's usage of each
                     // request, held for a proxy's record of it.
                     if transcript_usage_agent {
@@ -16307,6 +16585,32 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         };
                         let _ = response_tx.send(response);
                     }
+                    Some(ah_recorder::ipc::IpcCommand::AgentSessionReport { mut report, response_tx }) => {
+                        report.resumed = launch_resumes;
+                        // The agent's report of its own session (Claude
+                        // Code's status line), recorded when it changed and
+                        // sent to the daemon and the live view: the lineage
+                        // and the cross-check of the cost popup.
+                        if !ah_recorder::ipc::agent_session_report_changed(last_session_report.as_ref(), &report) {
+                            let _ = response_tx.send(ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns()));
+                            continue;
+                        }
+                        let recorded = report.clone();
+                        let event = SessionEvent::AgentSessionReport(report);
+                        let written = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_SESSION_INFO);
+                        agent_event_idx = agent_event_idx.saturating_add(1);
+                        let response = match written {
+                            Ok(()) => match send_sse_event(&mut daemon_client, event).await {
+                                Ok(()) => {
+                                    last_session_report = Some(recorded);
+                                    ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns())
+                                }
+                                Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                            },
+                            Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                        };
+                        let _ = response_tx.send(response);
+                    }
                     Some(ah_recorder::ipc::IpcCommand::Shutdown) => {
                         info!("Received IPC shutdown command");
                         break;
@@ -16837,7 +17141,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             // Agent Activity model the way every view's events do, so the
             // status row shows `N% ctx` (`specs/Session-Viewer-Status-Bar.md`
             // SVSB-AREQ3). Post-record playback is not a joined shared session.
-            live_session_event_rx: out_file.as_deref().and_then(recorded_usage_event_feed),
+            // Its agent's session reports name the conversation, whose
+            // earlier sessions the local daemon's store holds (the lineage
+            // total, LRC-AREQ2).
+            live_session_event_rx: match out_file.as_deref() {
+                Some(path) => recorded_usage_event_feed_with_lineage(path).await,
+                None => None,
+            },
             shared_view_banner: None,
             has_native_view: true,
         };
