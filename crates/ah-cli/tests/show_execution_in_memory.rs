@@ -216,6 +216,7 @@ async fn predictive_echo_renders_before_delayed_server_echo_and_reconciles() {
                 control_rx: None,
                 resize_sink: None,
                 request_screen_backlog: false,
+                ..FollowerOptions::default()
             },
         )
         .await

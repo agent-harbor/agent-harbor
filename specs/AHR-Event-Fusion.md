@@ -333,7 +333,18 @@ For a local launch, native discovery is fail-closed and requires all of:
    process owns it (`ah session resume --native`; Fleet-Session-Archive.md
    §5), which the launcher marks with `--follow-native-session-in-place`
    so that the recorder leaves it out of its ledger of recorded native
-   sessions (Fleet-Session-Archive.md §3 "Exclusions"). It is followed from its length when the
+   sessions (Fleet-Session-Archive.md §3 "Exclusions"). A direct launch
+   whose agent arguments resume a Claude Code session in place by its id
+   (`ah claude -- --resume <id>`, without `--fork-session`) names the id
+   instead (`ah agent record --resume-native-session <id>`): the recorder
+   takes that session's one main transcript (`<id>.jsonl`) from the
+   baseline of the launch's own native roots and follows it, as an
+   in-place resume, under the rules below, provided it declares that id
+   and no live process owns it (a Claude Code session registry entry or an
+   open descriptor). When it may not (no such transcript, several, a rule
+   below fails, a live owner), the launch is not refused, since the agent's
+   own resume is not the recorder's to stop: it records as a launch that
+   resumes nothing, with the transcript ignored, and logs why. It is followed from its length when the
    launch was prepared, so only what the child appends is forwarded and the
    history it was installed with is not. Naming it reaches that one file and
    no other: it must be a regular file with one link (never a symlink or a hard

@@ -3103,7 +3103,8 @@ impl DaemonState {
                                             | TaskManagerMessage::ScreenBacklogRequest(..)
                                             | TaskManagerMessage::PrepareUpgrade(..)
                                             | TaskManagerMessage::RunnerReplacing(..)
-                                            | TaskManagerMessage::UpgradePrepared(..),
+                                            | TaskManagerMessage::UpgradePrepared(..)
+                                            | TaskManagerMessage::RunnerReplacingAborted(..),
                                         ) => {
                                             // These recorder-originated or ACP-only messages are
                                             // not controls for this child process. BacklogFloor is

@@ -1,0 +1,30 @@
+#+TITLE: A viewer that attaches between the fence and the release of the socket sees the session end
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-11
+  :observed_in: agent-harbor lu-m6 (found by the review of the viewer-gap slice)
+  :area: crates/ah-cli (attach viewer), crates/ah-recorder (follower backlog), specs/Live-Upgrades.md § Stop and resume step 2
+  :END:
+
+* Observed
+
+  Step 2 says =RunnerReplacing= goes to the followers connected at the fence
+  and is not kept in the backlog replayed to later attachers. A viewer that
+  attaches after the fence and before the old runner closes its connections
+  (up to the 30 s stop budget) is therefore never told the runner is being
+  replaced: it draws the agent's screen as for any session, and when the old
+  runner releases the socket its stream ends with no exit frame and no
+  =RunnerReplacing=. The viewer reads that as the session's end, and a
+  =--launched= viewer exits with status 1.
+
+* Expected
+
+  A viewer that attaches in that window lives through the hand-over like one
+  that was attached at the fence. The recorder could tell a follower that
+  connects while a fence stands (a frame sent at connect, still not kept in
+  the backlog of the recording), or the viewer could treat an end with no exit
+  frame of a session whose runner manifest says =replacing= as the hand-over.
+  Not chosen here: the slice that built the viewer's side
+  (specs/Live-Upgrades.md amendments "LU-M6 viewer gap") records it as a known
+  gap and does not widen its scope.

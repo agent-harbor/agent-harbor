@@ -680,7 +680,9 @@ mod tests {
     /// The format the suite records is the one `ps` prints: this process's
     /// `LC_ALL=C TZ=UTC0 ps -o lstart=` plus the marker parses to its start
     /// second as the kernel records it, and `parse_owner` accepts it off
-    /// Linux. procps on Linux prints `lstart` as BSD `ps` does.
+    /// Linux. procps on Linux prints `lstart` as BSD `ps` does. Unix only:
+    /// `process_start_secs` and `ps` exist there alone.
+    #[cfg(unix)]
     #[test]
     fn the_recorded_ps_lstart_of_this_process_is_its_start_second() {
         let Some(actual) = process_start_secs(std::process::id()) else {

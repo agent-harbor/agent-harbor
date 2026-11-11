@@ -1446,7 +1446,10 @@ AD-AREQ5):
    `model_selected` event: an ACP agent's acknowledged selection, or, for a
    native Claude Code session that names no model at launch, the
    `message.model` of its transcript's first main-thread assistant record,
-   and again whenever that model changes; a sub-agent's model and Claude
+   and again whenever that model changes (for a launch that resumes a
+   session in place, `-- --resume <id>`, the first such record it appends
+   to that session's transcript: [AHR-Event-Fusion.md](AHR-Event-Fusion.md)
+   § "Native Session Ownership Invariant"); a sub-agent's model and Claude
    Code's `<synthetic>` stand-in are never reported.
 1. As `TaskManagerMessage::SessionEvent` / `PtyData` / `PtyResize`
    records arrive on `task_manager_sock`, the daemon writes them
