@@ -1495,6 +1495,16 @@ was given, and so it does not schedule evaluations.
     scheduled; the server logs why. The proposed `[fleet_manager] agent` and
     `model` keys are these two keys: the fleet manager is the Manager session
     the scheduler uses when one runs.
+  - **Where it runs, and what it may touch** (operator decision,
+    2026-11-11). The Manager session runs in the **workspace root**, the
+    directory that holds the workspace's `.ah/`, and it is **read-mostly**:
+    - it runs sandboxed, like any session Agent Harbor launches;
+    - the only files it writes are its own, under `.ah/`: the Manager
+      Journal, the Workspace Index and the Manager Behavior Files (§ The
+      Manager's Three-Part Context);
+    - it acts on other sessions only by the decisions it returns, which the
+      server delivers (§ How a decision is delivered);
+    - it edits no code.
 - **What holds an item: viewer heartbeats** (operator decision, 2026-11-10).
   Every surface that shows an item to the operator sends the server a short-lived
   "viewing" heartbeat for the item's session while it shows it: the WebUI task
