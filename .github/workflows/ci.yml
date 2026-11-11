@@ -2541,10 +2541,15 @@ jobs:
       # the checkout's), so two checkout paths derive different keys.
       # v0.2.11 and v0.2.12 cannot run the build at all: they check `uses`
       # ranges (b5eda6c0c) against stdlib npm records that declared no
-      # version, so `npm >=10` is refused before any action runs. Move this
-      # to the first published release containing reprobuild a49608e63
-      # (which also contains 11e79544), and expect one failing, publishing
-      # run after the move.
+      # version, so `npm >=10` is refused before any action runs (fixed in
+      # a49608e63, first released in v0.2.14). v0.2.20 runs the build, but
+      # every release so far runs Git's launcher as the Windows `sh`, which
+      # puts %USERPROFILE%in on every action's PATH, so node-build probes
+      # the runner's home and is never shareable (measured with v0.2.20 on
+      # 2026-11-11; fixed in 53ddb5bcc). Move this
+      # to the first published release containing reprobuild 53ddb5bcc
+      # (which contains both earlier fixes), and expect one failing,
+      # publishing run after the move.
       CACHE_CHECK_REPRO_VERSION: v0.2.10
       # The package built from the empty store, and the catalog revision it is
       # built at. gemini-cli is the proven case (Cache-Scope P3.4c served all six
@@ -2703,12 +2708,10 @@ jobs:
           # REPROBUILD_SRC; point it at the release's own copy (no `../reprobuild`
           # sits beside this checkout).
           $env:REPROBUILD_SRC = $env:CACHE_CHECK_REPRO_SOURCE
-          # --no-runquota: the release archive ships no runquotad and the runner
-          # has none on PATH, and under tarball provisioning the engine refuses
-          # to run unleased without being told to (reprobuild-pm issue
-          # 2026-10-20-windows-release-archive-cannot-build-a-from-source-recipe-
-          # without-runquotad). One build on a dedicated runner has nothing to
-          # share leases with.
+          # --no-runquota: one build on a dedicated runner has nothing to share
+          # leases with. Archives before v0.2.14 also shipped no runquotad, and
+          # under tarball provisioning the engine refuses to run unleased
+          # without being told to.
           Push-Location $packages
           repro build $env:CACHE_CHECK_TARGET --daemon=off --no-runquota --tool-provisioning=tarball --measure=trace "--write-report=$report"
           $code = $LASTEXITCODE
