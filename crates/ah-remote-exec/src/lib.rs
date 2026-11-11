@@ -195,6 +195,7 @@ pub mod error;
 pub mod events;
 pub mod executor;
 pub mod mock;
+pub mod pinned;
 pub mod ssh;
 pub mod streamlocal;
 
@@ -210,6 +211,7 @@ pub use error::{RemoteExecError, Result};
 pub use events::RemoteExecEvent;
 pub use executor::{ExecOptions, ExecOutput, RemoteExecutor};
 pub use mock::{MockRemoteExecutor, ScriptedResponse};
+pub use pinned::{PinnedSshTarget, StdioOutput};
 pub use ssh::SshRemoteExecutor;
 pub use streamlocal::{StreamLocalForward, build_streamlocal_forward_argv};
 

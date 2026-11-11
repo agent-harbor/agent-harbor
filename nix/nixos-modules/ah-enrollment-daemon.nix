@@ -196,6 +196,28 @@ in
       '';
     };
 
+    sessionRuntime = lib.mkOption {
+      type = lib.types.nullOr (
+        lib.types.enum [
+          "host"
+          "guest"
+        ]
+      );
+      default = null;
+      example = "guest";
+      description = ''
+        Where this executor runs the sessions placed on it
+        (Executor-Enrollment.md §3.1.1, Batch K2c): `"host"` runs them on
+        the host itself, as before; `"guest"` runs each in a guest VM of its
+        own and forwards every session-scoped request into it. A guest-mode
+        host whose guest runtime is not usable refuses every session and
+        never runs one on the host (the QEMU/KVM runtime arrives with Batch
+        K2c-2). `null` (the default) leaves the `enrollment.session-runtime`
+        configuration key, unset meaning `"host"`. When set, it is passed to
+        the daemon as `AH_EXECUTOR_SESSION_RUNTIME`.
+      '';
+    };
+
     runtimeDir = lib.mkOption {
       type = lib.types.path;
       default = "/run/agent-harbor";
@@ -601,6 +623,10 @@ in
         # sessions as itself, even when `user` is not `ah-enroll`
         # (Executor-Enrollment.md §2.3.3).
         AH_ENROLLMENT_SERVICE_USER = cfg.user;
+      }
+      // lib.optionalAttrs (cfg.sessionRuntime != null) {
+        # Where sessions run (`sessionRuntime`, Batch K2c).
+        AH_EXECUTOR_SESSION_RUNTIME = cfg.sessionRuntime;
       }
       // lib.optionalAttrs (workspaceRoots != [ ]) {
         # The served workspace directories (`workspaceRoots`).

@@ -1580,3 +1580,135 @@ async fn a_session_instance_ends_at_its_deadline_and_its_svids_are_revoked() {
         );
     }
 }
+
+/// Batch K2c-1 (Executor-Enrollment §3.1.1, decision D8): a session instance
+/// past its deadline is also ended on the executor its session was placed
+/// on, so a guest-mode host destroys its guest: the reaper enqueues the
+/// session's `EndSession`, once however many passes see it. A session ahead
+/// of its deadline is not ended.
+#[tokio::test]
+async fn a_session_past_its_deadline_is_ended_on_its_executor() {
+    let db = Database::open_in_memory().await.expect("db");
+    let pool = db.pool().clone();
+    let store = LeaseStore::new(&pool);
+    let cloud = MockCloud::new("aws-ec2");
+    let now = chrono::Utc::now().timestamp();
+    let tenant = ah_local_db::TenantContext::default();
+    for (lease_id, deadline) in [("lease-over", now - 5), ("lease-young", now + 3_600)] {
+        let session_id = format!("session-{lease_id}");
+        store
+            .intend(&IntendParams {
+                lease_id: lease_id.to_string(),
+                org_id: tenant.org_id().as_ref().to_string(),
+                team_id: None,
+                orchestrator: "aws-ec2".to_string(),
+                lease_kind: LeaseKind::SessionInstance,
+                session_id: Some(session_id.clone()),
+                session_group_id: None,
+                shard_id: None,
+                region: None,
+                attributes: None,
+                expires_at: Some(ah_local_db::unix_to_lease_timestamp(deadline)),
+            })
+            .await
+            .expect("intend");
+        store
+            .record_substrate_id(lease_id, Some(&format!("vm-{lease_id}")), None)
+            .await
+            .unwrap();
+        store.mark_running(lease_id, Some(&format!("exec-{lease_id}"))).await.unwrap();
+        cloud.seed_tagged(&format!("vm-{lease_id}"), lease_id, VmState::Running);
+        let mut record: ah_local_db::SessionRecord = placed_session_record(&session_id);
+        record.status = "running".to_string();
+        ah_local_db::SessionStore::new(&pool, &tenant)
+            .insert(&record)
+            .await
+            .expect("session");
+        ah_local_db::HostedExecutorAssignmentStore::new(&pool)
+            .assign(ah_local_db::NewHostedExecutorAssignment {
+                session_id: &session_id,
+                org_id: tenant.org_id().as_ref(),
+                team_id: None,
+                executor_id: "managed-host",
+                executor_session_id: &session_id,
+                command_id: &format!("launch-{session_id}"),
+                request_payload: r#"{"method":"heartbeat","executor_id":"x"}"#,
+            })
+            .await
+            .expect("assign");
+    }
+    let live = ["exec-lease-over", "exec-lease-young"];
+    for _ in 0..2 {
+        let r = reconciler(
+            pool.clone(),
+            cloud.clone(),
+            StubLiveness::new(&live),
+            config(),
+        );
+        r.reconcile_once().await;
+    }
+    let commands = ah_local_db::CommandStore::new(&pool);
+    let mut ends = Vec::new();
+    while let Some(command) = commands
+        .claim_next_for(
+            "gw",
+            &[ah_local_db::OwnedExecutor::untenanted("managed-host")],
+            60,
+        )
+        .await
+        .expect("claim")
+    {
+        ends.push(command);
+    }
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(
+        ends[0].command_id,
+        ah_local_db::end_session_command_id("session-lease-over")
+    );
+    assert_eq!(ends[0].verb, "end_session");
+}
+
+fn placed_session_record(id: &str) -> ah_local_db::SessionRecord {
+    ah_local_db::SessionRecord {
+        id: id.to_string(),
+        task_id: None,
+        role: None,
+        project_id: None,
+        repo_id: None,
+        workspace_id: None,
+        agent_id: None,
+        runtime_id: None,
+        multiplexer_kind: None,
+        mux_session: None,
+        mux_window: None,
+        pane_left: None,
+        pane_right: None,
+        pid_agent: None,
+        status: "queued".to_string(),
+        log_path: None,
+        workspace_path: None,
+        started_at: "2026-11-05T00:00:00Z".to_string(),
+        ended_at: None,
+        agent_config: None,
+        runtime_config: None,
+        parent_session_ids: None,
+        continues_from: None,
+        forked_from_session_id: None,
+        forked_from_moment_id: None,
+        forked_from_snapshot_id: None,
+        agentharborfs_branch_id: None,
+        base_snapshot_id: None,
+        head_snapshot_id: None,
+        starting_point_selection_kind: None,
+        starting_point_artifact_identity: None,
+        starting_point_fallback_reason: None,
+        associated_account: None,
+        associated_provider: None,
+        account_lineage: Vec::new(),
+        effective_allowed_providers: None,
+        effective_allowed_accounts: None,
+        history_exposed_repositories: Vec::new(),
+        priority: Default::default(),
+        governing_data_sources: Vec::new(),
+    }
+}
