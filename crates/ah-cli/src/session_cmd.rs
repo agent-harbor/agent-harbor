@@ -5560,6 +5560,7 @@ async fn fetch_all_sessions(target: &RestTarget) -> Result<Vec<Session>> {
         task_id: None,
         page: None,
         per_page: Some(0),
+        offset: None,
     };
     Ok(target.rest_client().list_sessions(Some(&filters)).await?.items)
 }
@@ -5845,6 +5846,7 @@ fn session_list_filters(args: &SessionListArgs) -> FilterQuery {
         task_id: args.task_id.clone(),
         page,
         per_page,
+        offset: None,
     }
 }
 
@@ -7517,6 +7519,7 @@ pub(crate) mod tests {
             items: sessions,
             next_page: None,
             total: None,
+            offset: None,
         };
         let json = serde_json::to_value(&response).unwrap();
         let json_ids: Vec<&str> = json["items"]
@@ -7711,6 +7714,7 @@ pub(crate) mod tests {
             items: vec![pending.clone(), unreported.clone(), behind.clone()],
             next_page: None,
             total: Some(3),
+            offset: None,
         };
         keep_listed_sessions(&mut response, &args);
         let ids: Vec<&str> = response.items.iter().map(|session| session.id.as_str()).collect();
@@ -7728,6 +7732,7 @@ pub(crate) mod tests {
             items: vec![pending, unreported, behind],
             next_page: None,
             total: Some(3),
+            offset: None,
         };
         keep_listed_sessions(&mut response, &args);
         let ids: Vec<&str> = response.items.iter().map(|session| session.id.as_str()).collect();
@@ -7768,6 +7773,7 @@ pub(crate) mod tests {
             items: vec![behind, current],
             next_page: None,
             total: Some(2),
+            offset: None,
         };
         keep_listed_sessions(&mut response, &args);
         let ids: Vec<&str> = response.items.iter().map(|session| session.id.as_str()).collect();
