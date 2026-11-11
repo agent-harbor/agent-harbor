@@ -2002,6 +2002,15 @@ impl RestClient {
         self.patch(&url, &request).await
     }
 
+    /// Tell the server the operator is looking at the session now
+    /// (`PUT /api/v1/sessions/{id}/viewing`, no body, `204`): the Manager's
+    /// evaluation scheduler holds the session's waiting item until 60 s after
+    /// the last one. See `ah_cli::viewing_heartbeat` for the cadence.
+    pub async fn put_session_viewing(&self, session_id: &str) -> RestClientResult<()> {
+        let url = format!("/api/v1/sessions/{}/viewing", session_id);
+        self.request(Method::PUT, &url, None::<&()>).await
+    }
+
     /// Stop a session
     pub async fn stop_session(
         &self,

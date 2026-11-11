@@ -180,6 +180,7 @@ pub(crate) mod upgrade_eager;
 pub mod use_cmd;
 pub mod viewer_respawn;
 pub mod viewer_upgrade;
+pub mod viewing_heartbeat;
 pub mod vm;
 pub mod voice;
 pub mod webui;
