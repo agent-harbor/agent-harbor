@@ -115,6 +115,32 @@ pub fn register_m3_producers(allowlist: &mut AdmissionAllowlist) {
     allowlist.register(session_slow_kind(), AdmissionClass::SpawnedSessionProgress);
 }
 
+/// `source` of the `session.finished` Agent Harbor's server publishes when an
+/// operator deletes a sub-session: composed by its own request handling from
+/// the session record it holds, not observed on an executor.
+pub const OPERATOR_DELETION_SOURCE: &str = "agent_harbor:session_deletion";
+
+/// A publisher of `session.finished`, and of nothing else, over `store`'s
+/// database — the queue the parent's `ah agent monitor` reads — for the
+/// server's deletion of a sub-session (`specs/Session-Activity-States.md` §
+/// "Abandoning a session is deleting it"). Only that kind is armed: the
+/// deletion is this publisher's one detector, and `session.slow` has none
+/// here.
+#[must_use]
+pub fn operator_deletion_publisher(
+    store: &crate::store::NotificationStore,
+) -> AgentSessionProgress {
+    let mut allowlist = AdmissionAllowlist::new();
+    allowlist.register(
+        session_finished_kind(),
+        AdmissionClass::SpawnedSessionProgress,
+    );
+    AgentSessionProgress::new(
+        AgentEventQueue::new(store.pool().clone(), allowlist),
+        OPERATOR_DELETION_SOURCE,
+    )
+}
+
 /// `issue.confirmed` — a durable issue artifact appeared, attributable to a
 /// session (`specs/Agent-Notification-Channel.md` § "An issue was confirmed").
 pub const ISSUE_CONFIRMED: &str = "issue.confirmed";
@@ -434,6 +460,21 @@ pub struct FinishedRun {
     /// as short substrate-authored labels ("3 uncommitted files in /repo").
     /// Never the agent's words.
     pub annotations: Vec<String>,
+    /// Set when the operator deleted the session
+    /// ([`FinishedRun::with_operator_deletion`]), with the reason they gave.
+    pub operator_deletion: Option<OperatorDeletion>,
+}
+
+/// An operator deleted the session (`DELETE /api/v1/sessions/{id}`,
+/// `ah session cancel`): `specs/Session-Activity-States.md` § "Abandoning a
+/// session is deleting it".
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OperatorDeletion {
+    /// The operator's reason, bounded to one line of [`CAUSE_MAX_CHARS`]
+    /// characters, or `None` when they gave none. **Operator-authored**: it is
+    /// quoted and labelled as such wherever it is shown, never stated as
+    /// Agent Harbor's own account.
+    pub reason: Option<String>,
 }
 
 /// The triage word a session's report opens with —
@@ -562,6 +603,7 @@ impl FinishedRun {
             agent_harbor_cause: false,
             reported_outcome: None,
             annotations: Vec::new(),
+            operator_deletion: None,
         }
     }
 
@@ -586,6 +628,7 @@ impl FinishedRun {
             agent_harbor_cause: false,
             reported_outcome: None,
             annotations: Vec::new(),
+            operator_deletion: None,
         }
     }
 
@@ -615,6 +658,22 @@ impl FinishedRun {
         self.cause = cause
             .map(|cause| one_bounded_line(cause, CAUSE_MAX_CHARS))
             .filter(|cause| !cause.is_empty());
+        self
+    }
+
+    /// The operator deleted the session, giving `reason` (bounded to one line
+    /// of [`CAUSE_MAX_CHARS`] characters, as a failure cause is; an empty
+    /// reason is none). A deleted session is `cancelled` whatever outcome it
+    /// had reached, and [`finished_summary`] says who ended it and quotes the
+    /// reason as operator-authored text.
+    #[must_use]
+    pub fn with_operator_deletion(mut self, reason: Option<&str>) -> Self {
+        self.outcome = TerminalOutcome::Cancelled;
+        self.operator_deletion = Some(OperatorDeletion {
+            reason: reason
+                .map(|reason| one_bounded_line(reason, CAUSE_MAX_CHARS))
+                .filter(|reason| !reason.is_empty()),
+        });
         self
     }
 
@@ -704,6 +763,19 @@ pub fn finished_summary(run: &FinishedRun) -> String {
                 } else {
                     "observed failure text (agent-supplied, unverified)"
                 }
+            ));
+        }
+    }
+    // Who ended it, when an operator deleted it, and why in their words:
+    // quoted, and labelled as theirs, like the agent's failure text above, so
+    // a reader never takes it for Agent Harbor's account
+    // (`specs/Session-Activity-States.md` § "Abandoning a session is deleting
+    // it").
+    if let Some(deletion) = &run.operator_deletion {
+        summary.push_str("; deleted by the operator");
+        if let Some(reason) = &deletion.reason {
+            summary.push_str(&format!(
+                "; reason (operator-authored, unverified): {reason:?}"
             ));
         }
     }
@@ -2145,6 +2217,63 @@ mod tests {
         assert!(!summary.chars().any(char::is_control), "{summary:?}");
         assert!(summary.contains("first second [2J x"), "{summary}");
         assert!(summary.ends_with("…\"") && summary.len() < 500, "{summary}");
+    }
+
+    /// NI-OD6 (`specs/Session-Activity-States.md` § Abandoning a session is
+    /// deleting it): a sub-session the operator deleted is `cancelled`,
+    /// "deleted by the operator", and carries the operator's reason quoted and
+    /// labelled as operator-authored text, bounded like a failure cause. A
+    /// deletion without a reason states none. Whatever outcome the run had
+    /// reached, a deletion reports `cancelled`.
+    #[test]
+    fn a_deleted_session_s_summary_names_the_operator_and_quotes_the_reason() {
+        let run = FinishedRun::session(
+            "ses_child",
+            "session",
+            TerminalOutcome::Succeeded,
+            Duration::from_secs(185),
+        )
+        .with_operator_deletion(Some("the \"other\" attempt won"));
+        assert_eq!(run.outcome, TerminalOutcome::Cancelled);
+        assert_eq!(
+            finished_summary(&run),
+            "session ses_child cancelled after 3m5s; deleted by the operator; \
+             reason (operator-authored, unverified): \"the \\\"other\\\" attempt won\""
+        );
+
+        for none in [None, Some(""), Some(" \n\t ")] {
+            let run = FinishedRun::session(
+                "ses_child",
+                "session",
+                TerminalOutcome::Cancelled,
+                Duration::from_secs(5),
+            )
+            .with_operator_deletion(none);
+            assert_eq!(
+                finished_summary(&run),
+                "session ses_child cancelled after 5s; deleted by the operator",
+                "{none:?}"
+            );
+        }
+
+        // One bounded line, whatever the reason held.
+        let long = format!("first\nsecond\u{1b}[2J\u{7} {}", "x".repeat(1000));
+        let run = FinishedRun::session("s", "session", TerminalOutcome::Failed, Duration::ZERO)
+            .with_cause(Some("the agent's own failure text"))
+            .with_operator_deletion(Some(&long));
+        let summary = finished_summary(&run);
+        assert!(!summary.chars().any(char::is_control), "{summary:?}");
+        assert!(
+            !summary.contains("agent's own failure text"),
+            "a deleted session's cause is not stated: {summary}"
+        );
+        let (_, quoted) = summary
+            .split_once("reason (operator-authored, unverified): \"")
+            .expect("labelled reason");
+        let quoted = quoted.strip_suffix('"').expect("closing quote");
+        assert!(quoted.starts_with("first second [2J x"), "{summary}");
+        assert_eq!(quoted.chars().count(), CAUSE_MAX_CHARS, "{summary}");
+        assert!(quoted.ends_with('…'), "{summary}");
     }
 
     /// Triage without opening the report: the agent's `outcome:` word and

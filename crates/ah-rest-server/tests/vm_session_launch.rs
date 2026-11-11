@@ -2487,6 +2487,7 @@ async fn concurrent_delete_session_during_launch_does_not_resurrect_deleted_sess
         Extension(admission_tenant_ctx()),
         State(state.clone()),
         Path(session_id.clone()),
+        axum::body::Bytes::new(),
     )
     .await
     .expect("delete_session must succeed against the in-flight Provisioning row");
@@ -2790,6 +2791,7 @@ async fn concurrent_delete_session_between_row_insert_and_spec_register_does_not
         Extension(admission_tenant_ctx()),
         State(state.clone()),
         Path(session_id.clone()),
+        axum::body::Bytes::new(),
     )
     .await
     .expect("delete_session must succeed during the insert window");

@@ -295,7 +295,15 @@ that publishes no state at all.
   status does not reach because the session was already in a final
   status). A session the server holds only as a recording (a recorded or
   uploaded direct session with no store row) is deleted the same way, and
-  the recording it leaves on disk does not bring it back to any listing.
+  the recording it leaves on disk does not bring it back to any listing,
+  also after the server restarts: the deletion leaves a marker
+  (`deleted.json`, with the time and the reason) in the session's recording
+  directory, and a recording that carries one is not a session unless the
+  store holds a row with its id again (a session registered again under the
+  same id is served from that row). A body that is neither empty nor
+  `{ "reason": ... }` (not JSON, another field, a reason that is not a
+  string) is refused with `400` before anything is deleted; no body, an
+  empty body, `{}` and a blank reason are a deletion without a reason.
 - **A sub-session's reason reaches its parent.** When the deleted session
   is a sub-session (its row records a parent in `parent_session_ids`), the
   server publishes the sub-session's `session.finished` to the parent
@@ -309,7 +317,14 @@ that publishes no state at all.
   sub-session's `cancelled`). A deletion with no reason still tells the
   parent, without one. The parent agent receives it as every
   `session.finished`, through the notification channel
-  ([Agent-Notification-Channel.md](Agent-Notification-Channel.md)).
+  ([Agent-Notification-Channel.md](Agent-Notification-Channel.md)): the
+  server publishes it into the parent's queue in its notification store
+  (the queue the parent's `ah agent monitor` reads) with source
+  `agent_harbor:session_deletion`, under an allowlist that arms
+  `session.finished` alone, and mirrors it into the parent's workspace feed.
+  It is published once the session is deleted, and a failure to publish is
+  logged rather than undoing the deletion; a server with no notification
+  store tells no parent.
 
 ### Why "idle" is separate
 

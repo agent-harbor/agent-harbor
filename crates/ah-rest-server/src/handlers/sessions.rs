@@ -2260,6 +2260,16 @@ pub(crate) async fn legacy_session_material_exists(
         return Ok(false);
     }
 
+    // A deleted session leaves its recording (and whatever else it wrote)
+    // behind; none of it is a session again (NI-OD6,
+    // `crate::session_deletion`). Only reached when the store holds no row
+    // for the id.
+    if state.config.recordings_dir.as_deref().is_some_and(|recordings_dir| {
+        crate::session_deletion::recording_marked_deleted(recordings_dir, session_id)
+    }) {
+        return Ok(false);
+    }
+
     if let Ok(events) = state.session_store.get_session_events(session_id).await {
         if !events.is_empty() {
             return Ok(true);
@@ -4948,6 +4958,10 @@ impl RecordingSummaries {
                 ))
                 .is_some()
             })
+            // A deleted session's recording is not a session (NI-OD6).
+            .filter(|session_id| {
+                !crate::session_deletion::recording_marked_deleted(recordings_dir, session_id)
+            })
             .collect()
     }
 
@@ -5138,6 +5152,10 @@ fn legacy_recording_candidates(recordings_dir: &FsPath, filters: &FilterQuery) -
         let Some(session_id) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
+        // A deleted session's recording is not a session (NI-OD6).
+        if crate::session_deletion::recording_marked_deleted(recordings_dir, session_id) {
+            continue;
+        }
         let events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
         let Some(metadata) = legacy_recording_events_metadata(&events_path) else {
             continue;
@@ -9911,13 +9929,41 @@ pub async fn update_session(
     Ok(Json(SessionView::new(updated.session)))
 }
 
-/// Delete/cancel a session
+/// Cancel a session and delete it: the only way to abandon a session
+/// (operator decision NI-OD6, `specs/Session-Activity-States.md` §
+/// "Abandoning a session is deleting it").
+///
+/// Once it answers, the session is in no channel — the session list and
+/// detail and the inbox — whatever its status was, a session the server
+/// holds only as a recording included. A sub-session's parent is told, with
+/// the reason the optional body gives.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/sessions/{id}",
+    params(("id" = String, Path, description = "Session to delete")),
+    request_body(
+        content = Option<DeleteSessionRequest>,
+        description = "Optional. Why the session is deleted; a sub-session's parent agent is told",
+        content_type = "application/json"
+    ),
+    responses(
+        (status = 200, description = "The session is cancelled and deleted"),
+        (status = 400, description = "The body is neither empty nor a DeleteSessionRequest"),
+        (status = 404, description = "No such session for this tenant"),
+        (status = 500, description = "The cancellation failed; the session is not deleted")
+    ),
+    tag = "sessions"
+)]
 pub async fn delete_session(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
+    body: axum::body::Bytes,
 ) -> ServerResult<()> {
     let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    // Read before anything changes, so a body the server cannot read deletes
+    // nothing.
+    let reason = crate::session_deletion::parse_delete_body(&body)?;
     let was_terminal = internal_session.session.status.is_terminal();
 
     // The executor is the only authoritative source for remote workspace
@@ -9971,6 +10017,21 @@ pub async fn delete_session(
                     "failed to reclaim durable terminal inspection for session '{session_id}': {error}"
                 ))
             })?;
+        // The recording stays on disk; the marker keeps it from listing the
+        // session again, now and after a restart. Written before the row is
+        // removed, so a failure leaves the session in place for a retry.
+        crate::session_deletion::mark_recording_deleted(
+            recordings_dir,
+            &session_id,
+            reason.as_deref(),
+        )
+        .await
+        .map_err(|error| {
+            ServerError::Internal(format!(
+                "failed to mark the recording of session '{session_id}' deleted; it was not \
+                 deleted: {error}"
+            ))
+        })?;
     }
 
     // Delete from database. The session-store write IS the OLTP control write;
@@ -9978,6 +10039,14 @@ pub async fn delete_session(
     if let Err(e) = state.session_store.delete_session(&session_id).await {
         maybe_safety_fallback_stop(&state, &session_id, &e, "cancel session").await?;
     }
+
+    crate::session_deletion::tell_the_parent(
+        &state,
+        tenant_ctx.org_id().as_str(),
+        &internal_session.session,
+        reason.as_deref(),
+    )
+    .await;
     Ok(())
 }
 
@@ -18673,7 +18742,11 @@ mod tests {
         const T: u64 = 1_800_000_000_000;
 
         async fn new() -> Self {
-            let dir = tempfile::tempdir().expect("tempdir");
+            Self::open(tempfile::tempdir().expect("tempdir")).await
+        }
+
+        /// A server over `dir`'s database and recordings directory.
+        async fn open(dir: tempfile::TempDir) -> Self {
             let config = crate::ServerConfig {
                 database_path: dir.path().join("rest.sqlite").to_string_lossy().to_string(),
                 recordings_dir: Some(dir.path().join("recordings")),
@@ -18690,6 +18763,90 @@ mod tests {
                 _dir: dir,
                 _abort: abort,
             }
+        }
+
+        /// The hub's server restarted: a new process over the same database
+        /// and recordings, holding nothing the old one kept in memory.
+        async fn restart(self) -> Self {
+            let Self {
+                state,
+                _dir,
+                _abort,
+                ..
+            } = self;
+            for handle in &_abort {
+                handle.abort();
+            }
+            drop(state);
+            Self::open(_dir).await
+        }
+
+        /// `DELETE /api/v1/sessions/{id}` through the server's own routing,
+        /// with `body` as its JSON body when there is one (`Some("")` sends an
+        /// empty body labelled JSON).
+        async fn delete(&self, id: &str, body: Option<&str>) -> (StatusCode, String) {
+            let router = Router::new()
+                .route(
+                    "/api/v1/sessions/:id",
+                    axum::routing::delete(delete_session),
+                )
+                .layer(Extension(self.tenant.clone()))
+                .with_state(self.state.clone());
+            let request = Request::builder().method("DELETE").uri(format!("/api/v1/sessions/{id}"));
+            let request = match body {
+                Some(body) => request
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string())),
+                None => request.body(Body::empty()),
+            }
+            .expect("delete request");
+            let response = router.oneshot(request).await.expect("delete response");
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 64 * 1024).await.expect("delete body");
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+
+        /// Where `id` still shows after it should be gone: the session list,
+        /// the session detail and the inbox, each named, or empty.
+        async fn showing(&self, id: &str) -> Vec<String> {
+            let mut shown = Vec::new();
+            let Json(listed) = list_sessions(
+                Extension(self.tenant.clone()),
+                Extension(ah_local_db::TeamContext::new(self.tenant.clone(), None)),
+                State(self.state.clone()),
+                Query(FilterQuery::default()),
+            )
+            .await
+            .expect("session list");
+            if let Some(session) = listed.items.iter().find(|session| session.id == id) {
+                shown.push(format!("list (status {})", session.status));
+            }
+            match get_session(
+                Extension(self.tenant.clone()),
+                State(self.state.clone()),
+                Path(id.to_string()),
+            )
+            .await
+            {
+                Ok(Json(detail)) => {
+                    shown.push(format!("detail (status {})", detail.session.status))
+                }
+                Err(ServerError::SessionNotFound(_)) => {}
+                Err(error) => shown.push(format!("detail error {error:?}")),
+            }
+            let inbox = crate::inbox::inbox_for(
+                &self.state,
+                &FilterQuery::default(),
+                self.tenant.org_id().as_str(),
+                None,
+                true,
+            )
+            .await
+            .expect("inbox");
+            if let Some(item) = inbox.items.iter().find(|item| item.session.id == id) {
+                shown.push(format!("inbox ({:?})", item.kind));
+            }
+            shown
         }
 
         /// The origin registers (or re-registers) `id` in `status`.
@@ -19126,6 +19283,347 @@ mod tests {
             "resuming",
             "a delivery to an interrupted session reserves its resume: {report}"
         );
+    }
+
+    /// NI-OD6 (operator decision, 2026-11-10;
+    /// `specs/Session-Activity-States.md` § Abandoning a session is deleting
+    /// it): deleting a session is the only release of its wait without an
+    /// answer, and once `DELETE /api/v1/sessions/{id}` answers the session is
+    /// in no channel — not in the session list, not in the session detail and
+    /// not an inbox item — whatever its status was. On a hub ([`ChannelHub`]):
+    ///
+    /// 1. Direct sessions the origin registered (store rows) that wait on a
+    ///    question or a turn end and are already `stopped`, `interrupted` or
+    ///    exited (`completed`), which the deletion's own `cancelled` does not
+    ///    reach because their status is already final.
+    /// 2. A session the hub holds only as an uploaded recording (no store
+    ///    row), stopped on a question.
+    /// 3. Each stays gone after the server restarts: the recording left on
+    ///    disk does not bring it back to any listing or the inbox.
+    ///
+    /// The `DELETE` is driven through the server's routing with each body it
+    /// accepts — none, an empty one, `{}` and `{"reason": ...}` — and a body
+    /// that is not the documented JSON is refused without deleting anything.
+    ///
+    /// No mocks: the server runs on its SQLite store with a real recordings
+    /// directory.
+    ///
+    /// @tag inbox-prioritization
+    /// @tag session-lifecycle
+    /// @spec specs/Session-Activity-States.md#abandoning-a-session-is-deleting-it
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_ni_od6_a_deleted_session_is_in_no_channel_whatever_its_status() {
+        use ah_rest_api_contract::SessionAgentQuestionKind;
+
+        const T: u64 = ChannelHub::T;
+        let log = create_test_log("ni_od6_deleted_in_no_channel");
+        let _failure_log = FailureLog(log.clone());
+        let mut report = String::new();
+        let mut note = |line: String| {
+            report.push_str(&line);
+            report.push('\n');
+            std::fs::write(&log, &report).expect("test log");
+            report.clone()
+        };
+        let hub = ChannelHub::new().await;
+        let asked = || {
+            vec![
+                SessionEvent::status(SessionStatus::Running, T + 1_000),
+                SessionEvent::agent_question(
+                    "q-1",
+                    SessionAgentQuestionKind::FreeForm,
+                    "Which branch?",
+                    &[],
+                    T + 10_000,
+                ),
+                SessionEvent::session_awaiting_input("question-pipe", T + 10_000),
+                ChannelHub::published("waiting_on_operator", "native-question", T + 10_000),
+            ]
+        };
+        let turn_ended = || {
+            vec![
+                SessionEvent::status(SessionStatus::Running, T + 1_000),
+                ChannelHub::published("working", "turn-end-hook", T + 2_000),
+                ChannelHub::published("waiting_on_operator", "turn-end-hook", T + 5_000),
+                SessionEvent::session_awaiting_input("claude-stop-hook", T + 10_000),
+            ]
+        };
+        // (session, events uploaded, status the origin registers last or
+        // `None` for a recording the origin never registered, DELETE body)
+        type Case = (
+            &'static str,
+            Vec<SessionEvent>,
+            Option<SessionStatus>,
+            Option<&'static str>,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "asked-then-stopped",
+                asked(),
+                Some(SessionStatus::Stopped),
+                None,
+            ),
+            (
+                "asked-then-interrupted",
+                asked(),
+                Some(SessionStatus::Interrupted),
+                Some(r#"{"reason": "nobody will answer this"}"#),
+            ),
+            (
+                "asked-then-exited",
+                [
+                    asked(),
+                    vec![SessionEvent::status(SessionStatus::Completed, T + 20_001)],
+                ]
+                .concat(),
+                Some(SessionStatus::Completed),
+                Some(""),
+            ),
+            (
+                "turn-ended-then-stopped",
+                turn_ended(),
+                Some(SessionStatus::Stopped),
+                Some("{}"),
+            ),
+            (
+                "turn-ended-then-interrupted",
+                turn_ended(),
+                Some(SessionStatus::Interrupted),
+                Some(r#"{"reason": null}"#),
+            ),
+            (
+                "recording-only-asked-then-stopped",
+                [
+                    asked(),
+                    vec![SessionEvent::status(SessionStatus::Stopped, T + 20_000)],
+                ]
+                .concat(),
+                None,
+                Some(r#"{"reason": "abandoned"}"#),
+            ),
+        ];
+        for (id, events, last_status, _) in &cases {
+            if last_status.is_some() {
+                hub.register(id, SessionStatus::Running).await;
+            }
+            hub.upload(id, events.clone()).await;
+            if let Some(status) = last_status {
+                hub.register(id, status.clone()).await;
+            }
+        }
+
+        // The premise: each one waits, so it is listed, has a detail and is
+        // an inbox item.
+        for (id, ..) in &cases {
+            let shown = hub.showing(id).await;
+            let report = note(format!("{id} before: {shown:?}"));
+            assert_eq!(
+                shown.len(),
+                3,
+                "{id} must be in every channel first: {report}"
+            );
+        }
+
+        // Every case is checked before anything is asserted, so one run
+        // shows each failure.
+        let mut failures = Vec::new();
+        for (id, _, _, body) in &cases {
+            let (status, answer) = hub.delete(id, *body).await;
+            note(format!("DELETE {id} body={body:?}: {status} {answer}"));
+            if !status.is_success() {
+                failures.push(format!("DELETE {id}: {status}"));
+            }
+            let shown = hub.showing(id).await;
+            note(format!("{id} after: {shown:?}"));
+            if !shown.is_empty() {
+                failures.push(format!("{id} still shown after its deletion: {shown:?}"));
+            }
+        }
+
+        // A body that is not the documented JSON is refused, and nothing is
+        // deleted.
+        hub.register("kept-on-a-bad-body", SessionStatus::Running).await;
+        hub.upload("kept-on-a-bad-body", asked()).await;
+        hub.register("kept-on-a-bad-body", SessionStatus::Stopped).await;
+        let (status, body) = hub.delete("kept-on-a-bad-body", Some("{\"reason\": 7}")).await;
+        let shown = hub.showing("kept-on-a-bad-body").await;
+        note(format!(
+            "malformed body: {status} {body}; then shown in {shown:?}"
+        ));
+        if status != StatusCode::BAD_REQUEST || shown.len() != 3 {
+            failures.push(format!(
+                "a malformed body must be refused (400) and delete nothing: {status}, {shown:?}"
+            ));
+        }
+
+        // A new server process over the same database and recordings: no
+        // memory of the deletions, only what they left on disk.
+        let hub = hub.restart().await;
+        for (id, ..) in &cases {
+            let shown = hub.showing(id).await;
+            note(format!("{id} after a restart: {shown:?}"));
+            if !shown.is_empty() {
+                failures.push(format!("{id} shown again after a restart: {shown:?}"));
+            }
+        }
+        let report = note(format!("failures: {failures:#?}"));
+        assert!(failures.is_empty(), "{report}");
+    }
+
+    /// NI-OD6 (`specs/Session-Activity-States.md` § Abandoning a session is
+    /// deleting it; `specs/Sub-Session-Reporting.md` § What the parent is
+    /// told): deleting a sub-session publishes its `session.finished` to the
+    /// parent — the first of its `parent_session_ids` — through the agent
+    /// notification channel, into the queue the parent's `ah agent monitor`
+    /// reads:
+    ///
+    /// 1. outcome `cancelled`, "deleted by the operator" and the reason,
+    ///    quoted and labelled as operator-authored, bounded like a failure
+    ///    cause (one line, at most 300 characters, control characters gone);
+    /// 2. `correlation_id` the sub-session's, so it replaces the
+    ///    `session.finished` the parent was already told for it;
+    /// 3. a deletion with no reason still tells the parent, without one;
+    /// 4. a second parent, and a session with no parent, are told nothing.
+    ///
+    /// No mocks: the server's own notification store over its SQLite file.
+    ///
+    /// @tag agent-notification-channel
+    /// @tag session-lifecycle
+    /// @spec specs/Session-Activity-States.md#abandoning-a-session-is-deleting-it
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_ni_od6_deleting_a_sub_session_tells_its_parent_why() {
+        use ah_notification_routing::{
+            AdmissionAllowlist, AgentEventQueue, AgentSessionProgress, FinishedRun,
+            TerminalOutcome, register_m3_producers,
+        };
+
+        let log = create_test_log("ni_od6_sub_session_reason");
+        let _failure_log = FailureLog(log.clone());
+        let mut report = String::new();
+        let mut note = |line: String| {
+            report.push_str(&line);
+            report.push('\n');
+            std::fs::write(&log, &report).expect("test log");
+            report.clone()
+        };
+        let hub = ChannelHub::new().await;
+        let org = hub.tenant.org_id().as_str().to_string();
+        let pool = hub.state.db.pool();
+        for id in ["parent", "second-parent", "child", "quiet-child", "orphan"] {
+            ah_local_db::test_insert_minimal_session_row(pool, id, &org).await.expect("row");
+        }
+        for child in ["child", "quiet-child"] {
+            let parents = ah_local_db::SpawnParentage::from_ids(&["parent", "second-parent"]);
+            sqlx::query("UPDATE sessions SET parent_session_ids = ? WHERE id = ?")
+                .bind(parents.encode())
+                .bind(child)
+                .execute(pool)
+                .await
+                .expect("record the parents");
+        }
+
+        let store = hub.state.notification_routes.clone().expect("the server's notification store");
+        let mut allowlist = AdmissionAllowlist::new();
+        register_m3_producers(&mut allowlist);
+        let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
+        // What the parent was told when the child's execution stopped: its
+        // settlement's `cancelled`.
+        AgentSessionProgress::new(queue.clone(), "executor:test")
+            .publish_finished(
+                &org,
+                "parent",
+                &FinishedRun::session(
+                    "child",
+                    "session",
+                    TerminalOutcome::Cancelled,
+                    Duration::from_secs(5),
+                ),
+            )
+            .await
+            .expect("the earlier session.finished");
+
+        let reason = format!(
+            "wrong branch\n\u{1b}[31mrm -rf\u{7}\tplease {}",
+            "x".repeat(400)
+        );
+        let body = serde_json::json!({ "reason": reason }).to_string();
+        let (status, answer) = hub.delete("child", Some(&body)).await;
+        let report = note(format!("DELETE child: {status} {answer}"));
+        assert!(status.is_success(), "{report}");
+        let (status, answer) = hub.delete("quiet-child", None).await;
+        let report = note(format!("DELETE quiet-child: {status} {answer}"));
+        assert!(status.is_success(), "{report}");
+        let (status, answer) = hub.delete("orphan", None).await;
+        let report = note(format!("DELETE orphan: {status} {answer}"));
+        assert!(status.is_success(), "{report}");
+
+        let told = queue.read_from(&org, "parent", 0).await.expect("parent queue");
+        let report = note(format!("parent's queue: {told:#?}"));
+        let finished: Vec<_> =
+            told.iter().filter(|event| event.kind.as_str() == "session.finished").collect();
+        assert_eq!(
+            finished.len(),
+            2,
+            "one session.finished per deleted sub-session, the earlier one replaced: {report}"
+        );
+        let about = |child: &str| {
+            finished
+                .iter()
+                .find(|event| event.correlation_id.as_deref() == Some(child))
+                .unwrap_or_else(|| panic!("no session.finished for {child}: {report}"))
+        };
+        let child = about("child");
+        assert!(
+            child.summary.starts_with("session child cancelled"),
+            "{report}"
+        );
+        assert!(
+            child.summary.contains("deleted by the operator"),
+            "{report}"
+        );
+        let label = "reason (operator-authored, unverified): \"";
+        let quoted = child
+            .summary
+            .split_once(label)
+            .map(|(_, rest)| rest)
+            .unwrap_or_else(|| panic!("the reason is labelled and quoted: {report}"));
+        let quoted = quoted.strip_suffix('"').unwrap_or_else(|| panic!("closing quote: {report}"));
+        assert!(
+            quoted.starts_with("wrong branch [31mrm -rf please xxx"),
+            "{report}"
+        );
+        assert_eq!(
+            quoted.chars().count(),
+            300,
+            "bounded like a failure cause: {report}"
+        );
+        assert!(
+            !child.summary.chars().any(char::is_control),
+            "one line: {report}"
+        );
+        assert_eq!(
+            child.follow_up.as_deref(),
+            Some("ah session report child"),
+            "{report}"
+        );
+
+        let quiet = about("quiet-child");
+        assert!(
+            quiet.summary.contains("deleted by the operator"),
+            "{report}"
+        );
+        assert!(
+            !quiet.summary.contains("reason"),
+            "no reason, none stated: {report}"
+        );
+
+        for other in ["second-parent", "orphan", "child"] {
+            let told = queue.read_from(&org, other, 0).await.expect("queue");
+            let report = note(format!("{other}'s queue: {told:?}"));
+            assert!(told.is_empty(), "{other} is told nothing: {report}");
+        }
     }
 
     #[test]

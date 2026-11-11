@@ -313,6 +313,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FollowerInfo,
             SessionEndpoints,
             SessionControlRequest,
+            DeleteSessionRequest,
             PaginationQuery,
             FilterQuery,
             LogQuery,

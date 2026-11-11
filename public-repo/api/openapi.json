@@ -7375,6 +7375,20 @@
           }
         }
       },
+      "DeleteSessionRequest": {
+        "type": "object",
+        "description": "The optional body of `DELETE /api/v1/sessions/{id}`, which cancels a\nsession and deletes it. Deleting is the only way to abandon a session; a\nrequest with no body, an empty body or no `reason` deletes it without one.",
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the operator deleted the session. When the session is a\nsub-session, the agent that launched it is told this text, quoted and\nlabelled as the operator's, in the sub-session's `session.finished`\nnotification (one line of at most 300 characters)."
+          }
+        },
+        "additionalProperties": false
+      },
       "DeleteSnapshotResponse": {
         "type": "object",
         "description": "Response for `DELETE /api/v1/snapshots/{id}`.",

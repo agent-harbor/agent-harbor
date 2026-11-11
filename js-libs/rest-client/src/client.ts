@@ -240,6 +240,7 @@ import type {
   PlatformAnalyticsPayload,
   PromptFeedPayload,
   SessionPromptResponse,
+  DeleteSessionRequest,
   SessionRecordingQuery,
   SessionRecordingResponse,
   SessionSeekRequest,
@@ -1456,15 +1457,21 @@ export class ApiClient {
   }
 
   /**
-   * Cancels a session immediately.
+   * Cancels a session immediately and deletes it.
    *
-   * Terminates the session without waiting for graceful shutdown.
+   * Terminates the session without waiting for graceful shutdown. Deleting is
+   * the only way to abandon a session; for a sub-session, `reason` is
+   * delivered to the agent that launched it.
    *
    * @param id - Session ID
+   * @param reason - Optional reason, sent as the request's JSON body
    */
-  async cancelSession(id: string): Promise<void> {
+  async cancelSession(id: string, reason?: string): Promise<void> {
+    // `request` labels a body JSON; no reason sends no body at all.
+    const body: DeleteSessionRequest | undefined = reason === undefined ? undefined : { reason };
     await this.request(`/sessions/${id}`, {
       method: 'DELETE',
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
   }
 

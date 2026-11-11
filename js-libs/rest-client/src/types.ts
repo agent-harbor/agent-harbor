@@ -1287,6 +1287,18 @@ export interface SessionPromptRequest {
 }
 
 /**
+ * Optional request body for deleting a session.
+ *
+ * Sent to `DELETE /api/v1/sessions/{id}`, which cancels the session and
+ * deletes it: the only way to abandon a session. For a sub-session, the agent
+ * that launched it is told the reason, quoted as the operator's.
+ */
+export interface DeleteSessionRequest {
+  /** Why the operator deleted the session */
+  reason?: string;
+}
+
+/**
  * Response from prompting an existing session.
  *
  * The server may reject prompts that would exceed the context limit while still

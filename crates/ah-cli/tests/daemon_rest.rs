@@ -1164,6 +1164,124 @@ async fn session_commands_on_an_unknown_id_report_the_problem_not_a_debug_dump()
     Ok(())
 }
 
+/// NI-OD6 (`specs/CLI/session.md` § ah session cancel;
+/// `specs/Session-Activity-States.md` § Abandoning a session is deleting it):
+/// `ah session cancel --reason <TEXT>` sends the reason with its
+/// `DELETE /api/v1/sessions/{id}`, and the daemon delivers it to the agent
+/// that launched the sub-session: the parent's notification queue, the one
+/// its `ah agent monitor` reads, holds the sub-session's `session.finished`
+/// with outcome `cancelled`, "deleted by the operator" and the reason quoted
+/// as operator-authored text. The sub-session is gone from `ah session list`.
+///
+/// No mocks: the real daemon and the real `ah` binary over the daemon's own
+/// database.
+///
+/// @tag agent-notification-channel
+/// @spec specs/Session-Activity-States.md#abandoning-a-session-is-deleting-it
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
+async fn session_cancel_reason_reaches_the_parent_of_a_deleted_sub_session() -> Result<()> {
+    use ah_notification_routing::{AdmissionAllowlist, AgentEventQueue, register_m3_producers};
+
+    let _env = env_snapshot::EnvSnapshot::take();
+    let env = TestEnv::new();
+    let ah_home = env._tmp.path().join("ah-home-cancel-reason");
+    std::fs::create_dir_all(&ah_home)?;
+    let log_path = env._tmp.path().join("session-cancel-reason.log");
+    let mut log = String::new();
+
+    let parent = "od6-parent-session";
+    let child = "od6-sub-session";
+    seed_running_session_row(&env, parent).await?;
+    seed_running_session_row(&env, child).await?;
+    {
+        let db_url = format!("sqlite:{}", env._db.path().display());
+        let db = Database::open(&db_url, &Default::default()).await?;
+        sqlx::query("UPDATE sessions SET parent_session_ids = ? WHERE id = ?")
+            .bind(ah_local_db::SpawnParentage::of_spawner(parent).encode())
+            .bind(child)
+            .execute(db.pool())
+            .await?;
+        db.close().await;
+    }
+
+    let handle = tokio::spawn(env.serve_args_with_rest(60).run());
+    let pid = wait_for_pid_file_with_rest(&env.pid_file, DAEMON_READY_TIMEOUT)
+        .await
+        .context("daemon should advertise REST endpoint")?;
+    let rest = pid.rest.clone().context("REST endpoint")?;
+    wait_for_rest_health(&rest, DAEMON_READY_TIMEOUT).await?;
+
+    let output = session_command(
+        &ah_home,
+        &env.pid_file,
+        &[
+            "session",
+            "cancel",
+            child,
+            "--reason",
+            "superseded by the\nother attempt",
+        ],
+    )
+    .output()
+    .context("run ah session cancel")?;
+    log.push_str(&format!(
+        "ah session cancel: {:?}\nstdout: {}\nstderr: {}\n",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    ));
+    std::fs::write(&log_path, &log)?;
+    let result: Result<()> = async {
+        anyhow::ensure!(output.status.success(), "ah session cancel failed");
+
+        let listed = session_list_command(&ah_home, &env.pid_file).output()?;
+        let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+        log.push_str(&format!("ah session list: {listed}\n"));
+        anyhow::ensure!(
+            !listed.contains(child),
+            "the deleted sub-session is still listed"
+        );
+
+        let store = ah_notification_routing::NotificationStore::open_at_url(&format!(
+            "sqlite:{}",
+            env._db.path().display()
+        ))
+        .await?;
+        let mut allowlist = AdmissionAllowlist::new();
+        register_m3_producers(&mut allowlist);
+        let told = AgentEventQueue::new(store.pool().clone(), allowlist)
+            .read_from(DEFAULT_TENANT_ID, parent, 0)
+            .await?;
+        log.push_str(&format!("parent's queue: {told:#?}\n"));
+        let finished = told
+            .iter()
+            .find(|event| {
+                event.kind.as_str() == "session.finished"
+                    && event.correlation_id.as_deref() == Some(child)
+            })
+            .context("the parent was not told the sub-session's session.finished")?;
+        anyhow::ensure!(
+            finished.summary.contains(&format!("session {child} cancelled"))
+                && finished.summary.contains("deleted by the operator")
+                && finished.summary.contains(
+                    "reason (operator-authored, unverified): \"superseded by the other attempt\""
+                ),
+            "the session.finished does not carry the deletion and its reason: {}",
+            finished.summary
+        );
+        Ok(())
+    }
+    .await;
+    std::fs::write(&log_path, &log)?;
+
+    handle.abort();
+    let _ = handle.await;
+    // The temporary directory goes with the test, so a failure carries the
+    // log itself.
+    result.with_context(|| format!("test log ({}):\n{log}", log_path.display()))
+}
+
 /// `ah session list` must not keep using a live but stale local daemon whose
 /// session REST surface is broken. It should restart that local daemon once,
 /// then list sessions through the current binary.

@@ -8997,6 +8997,21 @@ pub struct SessionControlRequest {
     pub reason: Option<String>,
 }
 
+/// The optional body of `DELETE /api/v1/sessions/{id}`, which cancels a
+/// session and deletes it. Deleting is the only way to abandon a session; a
+/// request with no body, an empty body or no `reason` deletes it without one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DeleteSessionRequest {
+    /// Why the operator deleted the session. When the session is a
+    /// sub-session, the agent that launched it is told this text, quoted and
+    /// labelled as the operator's, in the sub-session's `session.finished`
+    /// notification (one line of at most 300 characters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Pagination query parameters
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
