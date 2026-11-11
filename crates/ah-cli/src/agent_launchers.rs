@@ -3516,6 +3516,15 @@ impl AgentLaunch {
             agent_version,
             follow_native_session: None,
             follow_native_session_in_place: false,
+            // A Claude Code launch that resumes a session in place
+            // (`-- --resume <id>`) goes on writing that session's transcript,
+            // which the recorder follows only when it is told the id
+            // (`specs/AHR-Event-Fusion.md`, "Native Session Ownership
+            // Invariant"): without it the session's model and its new turns
+            // are never read from it.
+            resume_native_session: matches!(agent, AgentSoftware::Claude)
+                .then(|| ah_agents::passthrough_args::claude_in_place_resume_id(&self.extra_args))
+                .flatten(),
             process_timeouts_mode: None,
             rows: None,
             headless,

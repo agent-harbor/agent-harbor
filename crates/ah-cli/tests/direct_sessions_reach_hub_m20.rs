@@ -65,12 +65,14 @@ fn git(dir: &Path, args: &[&str]) -> Result<()> {
 /// `--fixture-transcript-model <model>` (after `--`), it writes a user record
 /// and one assistant record of that model where Claude Code keeps the session
 /// (`$CLAUDE_CONFIG_DIR`, else `$HOME/.claude`, `projects/<cwd slug>/<id>.jsonl`),
-/// under the `--session-id` it was given, else an id of its own, stamped now
-/// (a recorder takes only a transcript begun after its launch). It writes
+/// under the `--session-id` it was given, or the `--resume` id it continues
+/// (appending to that session's transcript, as Claude Code does), else an id
+/// of its own, stamped now (a recorder takes only a transcript begun after its
+/// launch, or the one the launch resumes). It writes
 /// them a moment after it starts, as Claude Code does once its first turn
 /// has been answered.
 const FIXTURE_TRANSCRIPT: &str = r#"sid=; tmodel=; prev=
-for a in "$@"; do case "$prev" in --session-id) sid=$a ;; --fixture-transcript-model) tmodel=$a ;; esac; prev=$a; done
+for a in "$@"; do case "$prev" in --session-id|--resume) sid=$a ;; --fixture-transcript-model) tmodel=$a ;; esac; prev=$a; done
 if [ -n "$tmodel" ]; then (
 sleep 3
 [ -n "$sid" ] || sid=$(cat /proc/sys/kernel/random/uuid)
@@ -1844,5 +1846,128 @@ async fn direct_launch_reaches_the_hub_with_the_model_its_agent_runs() -> Result
     }
     hub_process.stop();
     ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+/// A launch that resumes a Claude Code session in place (`-- --resume <id>`,
+/// how the fleet restores its sessions after a restart) reaches the hub with
+/// the model the resumed agent runs. Claude Code goes on writing the
+/// session's existing transcript, which the recorder ignores unless it knows
+/// the launch resumes that session (`specs/AHR-Event-Fusion.md`, "Native
+/// Session Ownership Invariant"); the launch tells it, so the transcript is
+/// followed from its length and its next assistant record names the model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resumed_launch_reaches_the_hub_with_the_model_its_agent_runs() -> Result<()> {
+    let mut log = TestLog::create(SUITE, "resumed_model")?;
+    let tmp = tempfile::Builder::new().prefix("ah-m20-").tempdir_in("/tmp")?;
+    let hub = Hub::new(tmp.path().join("hub"), "m20r")?;
+    let mut hub_process = hub.start(&[], &mut log, "hub").await?;
+    let mut host = Machine::new(tmp.path(), "host", &mut log)?;
+    // `--home-isolation host` runs the agent in the user's real home, which
+    // `ah` reads from the password database: this machine's root stands in
+    // for it, its daemon included.
+    let real_home = host.root.to_string_lossy().to_string();
+    host.env.push(("_AH_TEST_HOME".to_string(), real_home));
+    host.add_server("hub", &hub, &mut log)?;
+
+    // The session being resumed: its transcript exists before the launch, in
+    // the store of the host's own home (`--home-isolation host`), and ends
+    // with an earlier answer.
+    const NATIVE_ID: &str = "3f0b6c2e-8d4a-4e7b-9c1d-2a5e6f7a8b9c";
+    const EARLIER_MODEL: &str = "claude-m20-earlier-model";
+    const RESUMED_MODEL: &str = "claude-m20-resumed-model";
+    let cwd = host.work.canonicalize()?;
+    let cwd_text = cwd.to_string_lossy().to_string();
+    let slug: String = cwd_text
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let store = host.root.join(".claude").join("projects").join(slug);
+    std::fs::create_dir_all(&store)?;
+    let record = |kind: &str, uuid: &str, parent: Option<&str>, message: serde_json::Value| {
+        serde_json::json!({
+            "parentUuid": parent,
+            "isSidechain": false,
+            "userType": "external",
+            "cwd": cwd_text,
+            "sessionId": NATIVE_ID,
+            "version": "1.2.3",
+            "type": kind,
+            "message": message,
+            "uuid": uuid,
+            "timestamp": "2026-11-01T09:00:00.000Z",
+        })
+        .to_string()
+    };
+    std::fs::write(
+        store.join(format!("{NATIVE_ID}.jsonl")),
+        format!(
+            "{}\n{}\n",
+            record(
+                "user",
+                "00000000-0000-4000-8000-0000000000b1",
+                None,
+                serde_json::json!({"role": "user", "content": "earlier"}),
+            ),
+            record(
+                "assistant",
+                "00000000-0000-4000-8000-0000000000b2",
+                Some("00000000-0000-4000-8000-0000000000b1"),
+                serde_json::json!({
+                    "role": "assistant",
+                    "model": EARLIER_MODEL,
+                    "content": [{"type": "text", "text": "earlier answer"}],
+                    "id": "msg_0",
+                    "type": "message",
+                }),
+            ),
+        ),
+    )?;
+
+    let (id, _) = host.launch_detached_with(
+        &[
+            "--home-isolation",
+            "host",
+            "--",
+            "--resume",
+            NATIVE_ID,
+            "--fixture-transcript-model",
+            RESUMED_MODEL,
+        ],
+        &mut log,
+    )?;
+    let path = format!("/api/v1/sessions/{id}");
+    wait_for_hub(
+        &hub,
+        &path,
+        "the hub records the launch with its version",
+        DEADLINE,
+        &mut log,
+        |body| body["agent"]["agent"]["version"].as_str() == Some(AGENT_VERSION),
+    )
+    .await?;
+    let named = wait_for_hub(
+        &hub,
+        &path,
+        "the hub names the model the resumed agent runs",
+        Duration::from_secs(60),
+        &mut log,
+        |body| body["agent"]["model"].as_str() == Some(RESUMED_MODEL),
+    )
+    .await;
+
+    let _ = host.run(&["session", "prompt", &id, "QUIT"], &mut log)?;
+    let ended = wait_for_hub(
+        &hub,
+        &path,
+        "the session ends",
+        DEADLINE,
+        &mut log,
+        |body| body["status"].as_str().is_some_and(is_terminal),
+    )
+    .await;
+    hub_process.stop();
+    named?;
+    ended?;
     Ok(())
 }
