@@ -1217,13 +1217,43 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                         // lower disk usage.  Spec:
                         // `specs/CLI.md` § "Global options"
                         // (`--fs-snapshots`).
+                        //
+                        // But the lazy spawn only succeeds if the
+                        // `agentharborfs-winfsp-host.exe` helper is actually
+                        // discoverable for THIS `ah` (beside the installed
+                        // `ah.exe`, or in a dev build-output root).  For an
+                        // installed `ah` whose bundle did not ship the helper,
+                        // branch-create fails at first use — so probe
+                        // discoverability here rather than advertise an
+                        // unconditional "available", which was a false positive
+                        // that contradicted the branch-create failure (issue
+                        // 2026-11-08).  Keep it a non-fatal / degraded signal:
+                        // AgentHarborFS stays an option, just not the preferred
+                        // one, when the host is missing.
                         let _ = repo;
-                        notes.push(
-                            "WinFsp-backed AgentHarborFS available on Windows \
-                             (host lazy-spawned on first use)"
-                                .into(),
-                        );
-                        score = 80;
+                        match crate::winfsp_host::locate_host_binary() {
+                            Ok(host) => {
+                                notes.push(format!(
+                                    "WinFsp-backed AgentHarborFS available on Windows \
+                                     (host binary {}, lazy-spawned on first use)",
+                                    host.display()
+                                ));
+                                score = 80;
+                            }
+                            Err(err) => {
+                                notes.push(format!(
+                                    "WinFsp-backed AgentHarborFS degraded: the host helper \
+                                     agentharborfs-winfsp-host.exe is not discoverable for this \
+                                     ah, so branch-create would fail ({err}). Install an ah \
+                                     bundle that ships the host binary beside ah.exe, or build \
+                                     it with: cargo build --release -p agentharborfs-winfsp-host"
+                                ));
+                                // Baseline experimental score, below Git (10),
+                                // so `--fs-snapshots auto` does not pick a
+                                // provider that cannot start its host.
+                                score = 5;
+                            }
+                        }
                     }
 
                     #[cfg(not(any(target_os = "linux", target_os = "windows")))]

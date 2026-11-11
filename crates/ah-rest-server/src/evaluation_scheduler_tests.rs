@@ -109,8 +109,9 @@ fn test_first_evaluation_per_timing_mode() {
 /// The acting point (operator decisions of 2026-11-10 and 2026-11-11): the
 /// session's cache lifetime minus the fire margin, from the entry. Without an
 /// estimate it is `manager.acting-lifetime`'s (1 h): 54 minutes, about 50
-/// with a 4-minute decision p90; with one it is the estimate's lifetime; and
-/// it does not wait for the autonomy curve.
+/// with a 4-minute decision p90; with one it is the estimate's lifetime,
+/// capped at `manager.acting-lifetime`; and it does not wait for the autonomy
+/// curve.
 ///
 /// @tag inbox-prioritization
 /// @spec specs/Manager-Agent.md#the-evaluation-scheduler
@@ -152,6 +153,55 @@ fn test_the_first_evaluation_is_the_acting_point() {
         first(&configured, None),
         Some((2 * HOUR - 12 * MIN, EvaluationReason::Elapsed))
     );
+}
+
+/// The acting point's lifetime is capped at `manager.acting-lifetime`
+/// (operator decision, 2026-11-11): an estimate longer than it acts as the
+/// cap would, a shorter one keeps its own lifetime. The cap is the acting
+/// point's only: a cache deadline evaluation keeps the estimate's own fire
+/// margin.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[test]
+fn test_the_acting_point_caps_the_estimate_at_the_acting_lifetime() {
+    let first = |deadline: Option<CacheDeadline>| {
+        let mut timer = ItemTimer::new(ENTERED, AutoAnswerTiming::Elapsed);
+        timer.plan(&schedule(), deadline);
+        at(&timer)
+    };
+    let long = |hours: u64| CacheDeadline {
+        lifetime: Duration::from_secs(hours * 60 * 60),
+        deadline_ms: ENTERED + hours * HOUR,
+        ..deadline(5 * MIN, DeadlineConfidence::Exact)
+    };
+    // A 2-hour estimate acts at the 1-hour cap's 54 minutes, not at 108.
+    assert_eq!(
+        first(Some(long(2))),
+        Some((ACTING, EvaluationReason::Elapsed))
+    );
+    // An estimate equal to the cap is unchanged.
+    assert_eq!(
+        first(Some(long(1))),
+        Some((ACTING, EvaluationReason::Elapsed))
+    );
+    // A shorter estimate is not raised to the cap.
+    assert_eq!(
+        first(Some(deadline(5 * MIN, DeadlineConfidence::Exact))),
+        Some((4 * MIN, EvaluationReason::Elapsed))
+    );
+    // The deadline evaluation of a 2-hour cache is planned on its own
+    // lifetime: 2 h minus max(60 s, 12 min), not minus the cap's 6 min.
+    let mut timer = ItemTimer::new(ENTERED, AutoAnswerTiming::CacheDeadline);
+    timer.plan(&schedule(), Some(long(2)));
+    assert_eq!(
+        at(&timer),
+        Some((2 * HOUR - 12 * MIN, EvaluationReason::CacheDeadline))
+    );
+    // Under earliest the capped acting point comes first.
+    let mut timer = ItemTimer::new(ENTERED, AutoAnswerTiming::Earliest);
+    timer.plan(&schedule(), Some(long(2)));
+    assert_eq!(at(&timer), Some((ACTING, EvaluationReason::Elapsed)));
 }
 
 #[test]
