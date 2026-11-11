@@ -1850,7 +1850,7 @@ loop's decision point and an agentic campaign manager all claim here.
   item is not waiting (it was answered, or never existed).
 - `DELETE` releases the caller's claim (`204`); a Manager releases it when its
   decision is delivered or it defers. A claim lapses on its own after
-  ☐ 10 minutes (proposed).
+  10 minutes (operator decision, 2026-11-11).
 - A claim never refuses the operator: their answer ends the item and the
   claim with it.
 
@@ -1873,8 +1873,8 @@ about 60 seconds after the last heartbeat.
   cannot see (the session list's scoping). It is idempotent and records
   nothing on the session's timeline: it is not an answer and moves no
   timeline.
-- ☐ Proposed for the operator to confirm: the hold lasts 60 s after the last
-  heartbeat, and a surface sends one every 20 s while the item is visible.
+- The hold lasts 60 s after the last heartbeat, and a surface sends one every
+  20 s while the item is visible (operator decision, 2026-11-11).
 
 #### Send Prompt to Existing Session
 

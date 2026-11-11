@@ -1565,14 +1565,18 @@ model = "opus"     # default: that default-agents entry's model, else the agent'
 The Manager acts in time to use the warm cache (operator decision, 2026-11-10;
 [Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler)): an
 item's first elapsed evaluation fires at its cache lifetime minus the fire margin after it entered
-the inbox, about 50 minutes for a Claude Code subscription's 1-hour cache. ☐ Proposed for the
-operator to confirm, the two keys of that schedule:
+the inbox, about 50 minutes for a Claude Code subscription's 1-hour cache, and about 4 minutes
+for a 5-minute API cache. The two keys of that schedule (operator decision, 2026-11-11):
 
 ```toml
 [manager]
 acting-lifetime = "1h"   # the cache lifetime acted within when the server has no estimate
 acting-bias = 0.5        # 0.0..=1.0; after an evaluation that defers, the bias it waits for next
 ```
+
+`acting-lifetime` is the fallback `L` used only when the server has no warmth estimate for the
+session. `acting-bias` applies only to re-planning an item after an evaluation that deferred; the
+first evaluation is always at the acting point.
 
 ☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in
 [Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):
