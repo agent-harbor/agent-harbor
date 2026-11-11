@@ -124,7 +124,7 @@ pub struct ContextOccupancy {
 
 impl ContextOccupancy {
     /// The occupancy of `record` against its model's window.
-    fn of(record: &UsageRecord, table: &PriceTable) -> Self {
+    pub fn of(record: &UsageRecord, table: &PriceTable) -> Self {
         let breakdown = record.breakdown();
         let tokens = occupied_tokens(&breakdown);
         let window = table.context_window(&record.model);
@@ -152,7 +152,7 @@ fn by_completion(ledger: &UsageLedger) -> Vec<&UsageRecord> {
 /// Whether `record` can be measured: a main request that reported usage. A
 /// main request that reported none (an error answer) says nothing about the
 /// context and does not replace the last measured one.
-fn measurable_main(record: &UsageRecord) -> bool {
+pub fn measurable_main(record: &UsageRecord) -> bool {
     record.role == RequestRole::Main && record.usage.is_some()
 }
 

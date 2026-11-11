@@ -14,10 +14,17 @@
 //! given (nothing in it reads a clock):
 //!
 //! - **The first evaluation** is [`evaluation_at`] under the item's timing
-//!   mode (`--auto-answer-timing`). The elapsed schedule fires when the
-//!   item's autonomy curve reaches the **acting bias**
+//!   mode (`--auto-answer-timing`). The elapsed schedule first fires at the
+//!   **acting point**: the session's cache lifetime minus the fire margin
+//!   ([`fire_margin`]), measured from the entry, so the Manager acts while the
+//!   cache is warm. The lifetime is the warmth estimate's, capped at
+//!   `manager.acting-lifetime` (1 h), and the cap without an estimate: 54
+//!   minutes with no decision history, about 4 minutes for a 5-minute API
+//!   cache.
+//! - **After an evaluation that defers**, the elapsed schedule waits for the
+//!   item's autonomy curve to reach the **acting bias**
 //!   ([`AutonomyCurve::time_to_reach`]); a curve that never reaches it plans
-//!   no elapsed evaluation.
+//!   nothing more on the elapsed schedule.
 //! - **Warmth is judged when an evaluation is planned or re-planned**, not
 //!   when it fires (operator decision, 2026-11-10). An evaluation fires at
 //!   its planned time even if the estimate has since moved from `warm` to
@@ -64,8 +71,8 @@ use ah_llm_cost::{CacheWarmth, WarmthConfidence, WarmthState};
 use ah_manager_agent::decision::{
     AutonomyCurve, CacheDeadline, ConsentDecision, DeadlineConfidence, DeadlineEvaluation,
     DeadlineStep, DecisionContext, DecisionFramework, DecisionPoint, DecisionTimes, Evaluation,
-    EvaluationReason, ManagerLlm, OutstandingRequest, PromptAssembler,
-    consent_boundary_from_categories, deadline_step, evaluation_at,
+    EvaluationReason, ManagerLlm, OutstandingRequest, PromptAssembler, QuestionGate,
+    consent_boundary_from_categories, deadline_step, evaluation_at, fire_margin,
 };
 use ah_rest_api_contract::SessionEvent;
 
@@ -73,11 +80,25 @@ use crate::inbox::WaitingItem;
 use crate::session_delivery::deliver_manager_decision;
 use crate::state::AppState;
 
-/// The proposed default of `manager.acting-bias`: the autonomy bias at which
-/// the Manager acts (`specs/Manager-Agent.md` § The evaluation scheduler; the
-/// threshold is an operator decision of 2026-11-10, its value a proposal for
-/// the operator to confirm). Two hours on the default curve.
+/// The default of `manager.acting-bias`: the autonomy bias at which the
+/// Manager decides an item again after an evaluation that deferred
+/// (`specs/Manager-Agent.md` § The evaluation scheduler; operator decisions
+/// of 2026-11-10 and 2026-11-11). Two hours on the default curve. It does not
+/// place the first evaluation: that is the acting point.
 pub const DEFAULT_ACTING_BIAS: f64 = 0.5;
+
+/// The default of `manager.acting-lifetime`: the cache lifetime the acting
+/// point is computed from when the server has no warmth estimate for the
+/// session, and the cap on an estimate's lifetime when it has one (operator
+/// decisions, 2026-11-11). A Claude Code subscription's
+/// cache lifetime, so the Manager acts at 54 minutes with no decision
+/// history.
+pub const DEFAULT_ACTING_LIFETIME: Duration = Duration::from_secs(60 * 60);
+
+/// The claimant the scheduler claims items as (`specs/Manager-Agent.md`
+/// § The evaluation scheduler, "No double decisions") while its Manager is
+/// not a session with an id of its own.
+pub const EVALUATION_SCHEDULER_CLAIMANT: &str = "evaluation-scheduler";
 
 /// How many of the agent's latest messages an evaluation shows the Manager.
 const RECENT_MESSAGES: usize = 5;
@@ -100,13 +121,22 @@ pub const EVALUATION_RETRY: Duration = Duration::from_secs(60);
 pub struct ManagerEvaluationSetup {
     /// The Manager LLM boundary.
     pub llm: Arc<dyn ManagerLlm>,
-    /// The bias at which the Manager acts (`manager.acting-bias`).
+    /// The bias at which the Manager decides again after a deferral
+    /// (`manager.acting-bias`).
     pub acting_bias: f64,
+    /// The cache lifetime the acting point uses when the server has no
+    /// estimate for the session, and the cap on an estimate's lifetime
+    /// (`manager.acting-lifetime`).
+    pub acting_lifetime: Duration,
     /// The autonomy curve that governs every item: `time-to-answer` is not
     /// built, and no configuration sets another curve yet.
     pub curve: AutonomyCurve,
     /// The items the operator has open.
     pub holds: EvaluationHolds,
+    /// Whom the scheduler claims an item as before it evaluates it: the
+    /// deciding Manager's session id, [`EVALUATION_SCHEDULER_CLAIMANT`] by
+    /// default.
+    pub claimant: String,
 }
 
 impl ManagerEvaluationSetup {
@@ -115,8 +145,10 @@ impl ManagerEvaluationSetup {
         Self {
             llm,
             acting_bias: DEFAULT_ACTING_BIAS,
+            acting_lifetime: DEFAULT_ACTING_LIFETIME,
             curve: AutonomyCurve::default_curve(),
             holds: EvaluationHolds::default(),
+            claimant: EVALUATION_SCHEDULER_CLAIMANT.to_string(),
         }
     }
 }
@@ -125,6 +157,7 @@ impl std::fmt::Debug for ManagerEvaluationSetup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ManagerEvaluationSetup")
             .field("acting_bias", &self.acting_bias)
+            .field("acting_lifetime", &self.acting_lifetime)
             .field("curve", &self.curve)
             .finish_non_exhaustive()
     }
@@ -232,6 +265,9 @@ impl Drop for EvaluationHold {
 pub struct Schedule {
     pub curve: AutonomyCurve,
     pub acting_bias: f64,
+    /// The lifetime of the acting point when there is no estimate, and the
+    /// cap on an estimate's lifetime when there is one.
+    pub acting_lifetime: Duration,
     /// The observed 90th percentile of the Manager's decision time.
     pub decision_p90: Duration,
 }
@@ -359,7 +395,22 @@ impl ItemTimer {
                 deadline: Some(deadline),
             });
         let Some(evaluated) = self.evaluated_position else {
-            let elapsed = reach.map(on_schedule);
+            // The first evaluation on the elapsed schedule is the acting
+            // point: the session's cache lifetime minus the fire margin, so
+            // the Manager acts while the cache is warm (operator decision,
+            // 2026-11-10, values confirmed 2026-11-11). The lifetime is the
+            // estimate's, whether or not its deadline applies, capped at
+            // `manager.acting-lifetime` (operator decision, 2026-11-11: a
+            // longer estimate does not delay the Manager past the point the
+            // cap gives), and the cap itself when there is no estimate. It
+            // does not wait for the curve: the bias shown there is the
+            // curve's.
+            let lifetime = deadline.map_or(schedule.acting_lifetime, |deadline| {
+                deadline.lifetime.min(schedule.acting_lifetime)
+            });
+            let elapsed = Some(on_schedule(
+                lifetime.saturating_sub(fire_margin(lifetime, schedule.decision_p90)),
+            ));
             return match self.mode {
                 AutoAnswerTiming::Elapsed => elapsed,
                 AutoAnswerTiming::CacheDeadline => at_deadline.or(elapsed),
@@ -369,7 +420,8 @@ impl ItemTimer {
         // After an evaluation that delivered nothing: the next point on the
         // elapsed schedule past the one it fired at, or a deadline not
         // evaluated yet, whichever comes first. On the schedule that is the
-        // acting-bias point, and past it the curve's next change. A change
+        // acting-bias point, and past it the curve's next change; a curve
+        // that never reaches the acting bias plans nothing more there. A change
         // before the acting-bias point plans nothing: the bias there is below
         // the one the Manager acts at (the end of the default curve's defer
         // window at 1 h, after a deadline evaluation deferred).
@@ -537,6 +589,8 @@ pub(crate) struct ManagerItemEvaluator {
     /// delivery, since the operator may open an item while the Manager
     /// decides it.
     holds: EvaluationHolds,
+    /// Whom it claims items as.
+    claimant: String,
 }
 
 /// What an evaluation made, and how long the Manager's decision took when it
@@ -561,6 +615,7 @@ impl ManagerItemEvaluator {
             ),
             curve: setup.curve,
             holds: setup.holds.clone(),
+            claimant: setup.claimant.clone(),
         }
     }
 
@@ -574,11 +629,24 @@ impl ManagerItemEvaluator {
         elapsed: Duration,
     ) -> Evaluated {
         let mut decision_time = None;
+        // No double decisions: the item is claimed before it is decided, and
+        // an item another Manager holds is passed over, to be retried like
+        // any evaluation that did not decide (`specs/Manager-Agent.md` § The
+        // evaluation scheduler). The claim is released when the evaluation
+        // ends, delivered, deferred or not.
+        let claims = &self.state.config.inbox_claims;
+        if let Err(held) = claims.claim(&item.id, &self.claimant, now_ms) {
+            return Evaluated {
+                outcome: EvaluationOutcome::NotEvaluated(format!("claimed by {}", held.claimant)),
+                decision_time,
+            };
+        }
         let outcome =
             match self.try_evaluate(item, planned, now_ms, elapsed, &mut decision_time).await {
                 Ok(outcome) => outcome,
                 Err(error) => EvaluationOutcome::NotEvaluated(format!("failed: {error}")),
             };
+        claims.release(&item.id, &self.claimant);
         Evaluated {
             outcome,
             decision_time,
@@ -621,7 +689,8 @@ impl ManagerItemEvaluator {
                         "the park names no request to answer".into(),
                     ));
                 };
-                DecisionPoint::parked(
+                DecisionPoint::parked_on(
+                    question_gate(item),
                     request_id,
                     item.question.clone().unwrap_or_default(),
                     recent,
@@ -689,6 +758,22 @@ impl ManagerItemEvaluator {
                 "the operator opened the item".into(),
             ));
         }
+        // The claim may have lapsed while the Manager decided (it lasts
+        // 10 minutes) and another Manager taken the item: then it is theirs
+        // to decide, and delivering too would decide the wait twice.
+        let decided_at = u64::try_from(self.state.cache_warmth.clock().now().timestamp_millis())
+            .unwrap_or_default();
+        if self
+            .state
+            .config
+            .inbox_claims
+            .holder(&item.id, decided_at)
+            .is_none_or(|claim| claim.claimant != self.claimant)
+        {
+            return Ok(EvaluationOutcome::NotEvaluated(
+                "the claim lapsed while the Manager decided".into(),
+            ));
+        }
         // The operator may have answered while the Manager decided: their
         // answer ends the timeline, so deliver only to the same wait.
         if !self.still_waiting(item).await {
@@ -712,11 +797,24 @@ impl ManagerItemEvaluator {
     }
 }
 
+/// What a session held on `item` waits on. A permission gate is one, and so
+/// is a pending question no question event explains (a native agent's own
+/// permission prompt reaches the server that way): it may be a gate, so
+/// answering it needs the `permissions` category
+/// (`specs/Agent-Question-Automation.md` § "Answering a permission gate").
+fn question_gate(item: &WaitingItem) -> QuestionGate {
+    match item.kind {
+        InboxItemKind::BlockedQuestion if item.question.is_some() => QuestionGate::Question,
+        _ => QuestionGate::Permission,
+    }
+}
+
 impl ManagerItemEvaluator {
     /// Whether `item` is still the wait its session is in: the same wait
     /// (its id), still of the kind the decision was made for (a wait refines
     /// in place, so an ended turn that turned out to be a question keeps its
-    /// id, and a turn-end steer must not reach the question), and not ended by
+    /// id, and a turn-end steer must not reach the question), parked on the
+    /// same request, and not ended by
     /// the session's status, as the inbox's own listing reads it
     /// ([`crate::inbox::status_ends_wait`]).
     async fn still_waiting(&self, item: &WaitingItem) -> bool {
@@ -733,7 +831,12 @@ impl ManagerItemEvaluator {
             })
             .await;
         let Some(waiting) = waiting.filter(|waiting| {
-            waiting.item_id(&item.session_id) == item.id && waiting.kind == item.kind
+            waiting.item_id(&item.session_id) == item.id
+                && waiting.kind == item.kind
+                // A second question inside the same wait (a new request the
+                // agent parked on) keeps the item's id and kind; an answer
+                // decided for the first must not release the second.
+                && waiting.request_id == item.request_id
         }) else {
             return false;
         };
@@ -882,6 +985,7 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
         let schedule = Schedule {
             curve: setup.curve,
             acting_bias: setup.acting_bias,
+            acting_lifetime: setup.acting_lifetime,
             decision_p90: times.p90(),
         };
         let selector = state.inbox.settings().selector.clone();
@@ -894,6 +998,14 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
         // list items already answered, and the read is retried.
         let read = match crate::inbox::default_inbox_items(&state).await {
             Ok((items, read_at)) => {
+                // An item that left the inbox ends its claim: the operator's
+                // answer ends the item and the claim with it. Only the items
+                // this read covers are judged; claims on items outside its
+                // scope are left to lapse.
+                for left in tracked.keys().filter(|id| !items.iter().any(|item| &item.id == *id)) {
+                    state.config.inbox_claims.end(left);
+                }
+                state.config.inbox_claims.prune_lapsed(unix_ms(read_at));
                 sync(&mut tracked, items, &state, &schedule, &selector).await;
                 Some(unix_ms(read_at))
             }

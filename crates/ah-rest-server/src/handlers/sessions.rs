@@ -74,6 +74,7 @@ use std::path::{Path as FsPath, PathBuf};
 #[cfg(not(target_os = "linux"))]
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 #[cfg(test)]
 use std::time::UNIX_EPOCH;
 use std::time::{Duration, SystemTime};
@@ -1438,6 +1439,8 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionGitCommitPatchId(_) => "session_git_commit_patch_id",
         SessionEvent::AgentCacheReport(_) => "agent_cache_report",
         SessionEvent::LlmUsage(_) => "llm_usage",
+        SessionEvent::AgentSessionReport(_) => "agent_session_report",
+        SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
     }
 }
 
@@ -1635,6 +1638,15 @@ fn event_label(event: &SessionEvent) -> String {
             (true, Some(expires_at)) => format!("Agent cache report: warm until {expires_at}"),
             _ => "Agent cache report: cold".to_string(),
         },
+        SessionEvent::AgentSessionReport(event) => format!(
+            "Agent session report: {} {}",
+            String::from_utf8_lossy(&event.agent),
+            String::from_utf8_lossy(&event.native_session_id)
+        ),
+        SessionEvent::LlmUsageTiming(event) => format!(
+            "Usage timing: {}",
+            String::from_utf8_lossy(&event.request_id)
+        ),
         SessionEvent::LlmUsage(event) => format!(
             "LLM usage: {} {} ({})",
             String::from_utf8_lossy(&event.model),
@@ -4550,7 +4562,8 @@ pub async fn list_sessions(
         status_requires_recording_reconciliation || agent_requires_recording_reconciliation;
     let prefix_limit =
         session_list_prefix_limit(&filters, filtered_list_requires_recording_reconciliation)?;
-    let legacy_candidates = legacy_recording_candidates_for_list(&state, &tenant_ctx, &filters);
+    let legacy_candidates =
+        legacy_recording_candidates_for_list(&state, &tenant_ctx, &filters).await;
     let mut store_filters = filters.clone();
     if status_requires_recording_reconciliation {
         // A recording can move a persisted row both into and out of the
@@ -4588,7 +4601,8 @@ pub async fn list_sessions(
             &persisted_agent_config_states,
             &live_recorder_session_ids,
             &mut filtered_sessions,
-        );
+        )
+        .await;
     } else {
         reconcile_listed_sessions_with_live_recorder_processes(
             &mut filtered_sessions,
@@ -4605,7 +4619,8 @@ pub async fn list_sessions(
         &persisted_legacy_ids,
         &live_recorder_session_ids,
         &mut filtered_sessions,
-    );
+    )
+    .await;
     // Self-Hosted-Fleet M15: on the workstation's daemon, the sessions of its
     // connected servers, from its lifecycle index, with their origin. Added
     // before sorting and paging like the legacy recordings above: the page is
@@ -4640,6 +4655,7 @@ pub async fn list_sessions(
             .saturating_add(appended_fleet)
     };
     let (start, end, next_page) = session_list_page_window(&filters, total)?;
+    let listed_from = filters.offset.map(|_| start);
     filtered_sessions = filtered_sessions[start..end].to_vec();
     if !full_reconciliation {
         reconcile_listed_sessions_with_legacy_recordings(
@@ -4647,7 +4663,8 @@ pub async fn list_sessions(
             &persisted_agent_config_states,
             &live_recorder_session_ids,
             &mut filtered_sessions,
-        );
+        )
+        .await;
         apply_recording_reconciled_filters(&mut filtered_sessions, &filters);
     }
 
@@ -4683,6 +4700,7 @@ pub async fn list_sessions(
         items: filtered_sessions,
         next_page,
         total: Some(response_total),
+        offset: listed_from.map(session_list_response_total).transpose()?,
     }))
 }
 
@@ -4739,7 +4757,17 @@ fn session_list_prefix_limit(
     if per_page == 0 || status_requires_recording_reconciliation {
         return Ok(None);
     }
-    Ok(Some((page as usize).saturating_mul(per_page as usize)))
+    Ok(Some(session_list_window_end(filters, page, per_page)))
+}
+
+/// Where the requested page ends in the list: the prefix of the list it
+/// needs.
+fn session_list_window_end(filters: &FilterQuery, page: u32, per_page: u32) -> usize {
+    let start = match filters.offset {
+        Some(offset) => offset as usize,
+        None => (page.saturating_sub(1) as usize).saturating_mul(per_page as usize),
+    };
+    start.saturating_add(per_page as usize)
 }
 
 fn session_list_page_window(
@@ -4764,15 +4792,19 @@ fn session_list_page_window(
     }
 
     let per_page_usize = per_page as usize;
-    let start = (page.saturating_sub(1) as usize).saturating_mul(per_page_usize).min(total);
-    let end = start.saturating_add(per_page_usize).min(total);
-    let next_start = (page as usize).saturating_mul(per_page_usize);
-    if next_start >= total {
+    let unclamped_end = session_list_window_end(filters, page, per_page);
+    let start = unclamped_end.saturating_sub(per_page_usize).min(total);
+    let end = unclamped_end.min(total);
+    if unclamped_end >= total {
         return Ok((start, end, None));
     }
-    let next_page = page
-        .checked_add(1)
-        .ok_or_else(|| ServerError::BadRequest("page is too large".to_string()))?;
+    let next_page = match filters.offset {
+        Some(_) => None,
+        None => Some(
+            page.checked_add(1)
+                .ok_or_else(|| ServerError::BadRequest("page is too large".to_string()))?,
+        ),
+    };
 
     let mut serializer = url::form_urlencoded::Serializer::new(String::new());
     if let Some(status) = &filters.status {
@@ -4790,7 +4822,11 @@ fn session_list_page_window(
     if let Some(task_id) = &filters.task_id {
         serializer.append_pair("task_id", task_id);
     }
-    serializer.append_pair("page", &next_page.to_string());
+    match next_page {
+        Some(next_page) => serializer.append_pair("page", &next_page.to_string()),
+        // `end` is at most an offset plus a `perPage`, both `u32`s.
+        None => serializer.append_pair("offset", &end.to_string()),
+    };
     serializer.append_pair("perPage", &per_page.to_string());
 
     Ok((
@@ -4817,7 +4853,7 @@ fn reconcile_listed_sessions_with_live_recorder_processes(
 /// snapshot the request took: asking the process table per session ran `ps`
 /// once per listed session on macOS (about 40 ms each), which made a
 /// 200-session list take 9 s.
-fn reconcile_listed_sessions_with_legacy_recordings(
+async fn reconcile_listed_sessions_with_legacy_recordings(
     state: &AppState,
     persisted_agent_config_states: &HashMap<String, PersistedAgentConfigState>,
     live_recorder_session_ids: &HashSet<String>,
@@ -4829,14 +4865,19 @@ fn reconcile_listed_sessions_with_legacy_recordings(
     let Some(recordings_dir) = state.config.recordings_dir.as_ref() else {
         return;
     };
+    let summaries = ListedRecordingSummaries::read(
+        recordings_dir,
+        sessions.iter().map(|session| session.id.clone()).collect(),
+    )
+    .await;
 
     for session in sessions {
         let agent_config_authority =
             listed_agent_config_authority(persisted_agent_config_states.get(&session.id).copied());
-        if let Some(summary) = legacy_recording_summary(recordings_dir, &session.id) {
+        if let Some(summary) = summaries.get(&session.id) {
             reconcile_session_with_event_summary_and_recorders(
                 session,
-                &summary,
+                summary,
                 agent_config_authority,
                 |id| live_recorder_session_ids.contains(id),
             );
@@ -4855,7 +4896,7 @@ fn listed_agent_config_authority(state: Option<PersistedAgentConfigState>) -> Ag
     }
 }
 
-fn append_legacy_recording_sessions(
+async fn append_legacy_recording_sessions(
     state: &AppState,
     tenant_ctx: &TenantContext,
     filters: &FilterQuery,
@@ -4876,12 +4917,21 @@ fn append_legacy_recording_sessions(
         sessions.iter().map(|session| session.id.clone()).collect::<HashSet<_>>();
     existing_ids.extend(persisted_ids.iter().cloned());
     let initial_len = sessions.len();
+    let mut summaries = ListedRecordingSummaries::read(
+        recordings_dir,
+        candidates
+            .iter()
+            .filter(|session_id| !existing_ids.contains(*session_id))
+            .cloned()
+            .collect(),
+    )
+    .await;
 
     for session_id in candidates {
         if existing_ids.contains(session_id) {
             continue;
         }
-        let Some(summary) = legacy_recording_summary(recordings_dir, session_id) else {
+        let Some(summary) = summaries.remove(session_id) else {
             continue;
         };
         let Some(legacy) = recording_only_session(tenant_ctx, session_id, summary, filters, |id| {
@@ -5132,7 +5182,9 @@ pub(crate) async fn recording_only_inbox_sessions(
         .collect())
 }
 
-fn legacy_recording_candidates_for_list(
+/// Blocking IO (a listing and a `stat` per recording), done on the blocking
+/// pool.
+async fn legacy_recording_candidates_for_list(
     state: &AppState,
     tenant_ctx: &TenantContext,
     filters: &FilterQuery,
@@ -5142,12 +5194,16 @@ fn legacy_recording_candidates_for_list(
     {
         return Vec::new();
     }
-    state
-        .config
-        .recordings_dir
-        .as_ref()
-        .map(|recordings_dir| legacy_recording_candidates(recordings_dir, filters))
-        .unwrap_or_default()
+    let Some(recordings_dir) = state.config.recordings_dir.clone() else {
+        return Vec::new();
+    };
+    let filters = filters.clone();
+    tokio::task::spawn_blocking(move || legacy_recording_candidates(&recordings_dir, &filters))
+        .await
+        .unwrap_or_else(|error| {
+            warn!(error = %error, "listing the recordings failed");
+            Vec::new()
+        })
 }
 
 #[derive(Debug)]
@@ -5204,9 +5260,14 @@ fn legacy_recording_scan_limit(filters: &FilterQuery) -> Option<usize> {
     if per_page == 0 {
         return None;
     }
-    let page = filters.page.unwrap_or(DEFAULT_SESSION_LIST_PAGE).max(1) as usize;
-    let desired = page
-        .saturating_mul(per_page as usize)
+    // A reader paging by offset compares pages with one another, and steps
+    // back up the list: the same recordings for every page keep the list
+    // from moving under it as the window does.
+    if filters.offset.is_some() {
+        return Some(LEGACY_RECORDING_SCAN_MAX);
+    }
+    let page = filters.page.unwrap_or(DEFAULT_SESSION_LIST_PAGE).max(1);
+    let desired = session_list_window_end(filters, page, per_page)
         .saturating_mul(LEGACY_RECORDING_SCAN_MULTIPLIER);
     Some(desired.clamp(LEGACY_RECORDING_SCAN_MIN, LEGACY_RECORDING_SCAN_MAX))
 }
@@ -5258,6 +5319,200 @@ fn legacy_recording_summary(
             );
             None
         }
+    }
+}
+
+/// The recording summaries `GET /api/v1/sessions` reconciles its sessions
+/// with and lists recording-only sessions from, each kept up to date by
+/// decoding only the blocks appended since it was last read
+/// ([`ahr_events::SessionEventsTail`]). Each list read up to a thousand whole
+/// recordings on an async worker, which kept every worker of a fleet hub
+/// busy (agent-harbor#673); now an unchanged recording costs a `stat` and an
+/// open, and a grown one its new blocks.
+///
+/// One per process, keyed by the recording's path, like the recordings it
+/// follows. The files are closed between reads, so the descriptors it holds
+/// do not grow with the recordings listed.
+struct ListedRecordingSummaries {
+    entries: std::sync::Mutex<HashMap<PathBuf, Arc<ListedRecordingEntry>>>,
+    /// Counts reads, for [`ListedRecordingEntry::last_used`].
+    reads: AtomicU64,
+}
+
+struct ListedRecordingEntry {
+    /// [`ListedRecordingSummaries::reads`] when it was last read.
+    last_used: AtomicU64,
+    state: std::sync::Mutex<ListedRecordingState>,
+}
+
+struct ListedRecordingState {
+    tail: ahr_events::SessionEventsTail,
+    summary: LegacySessionEventSummary,
+    /// The agent events of every kind in the blocks read.
+    agent_events: usize,
+}
+
+impl ListedRecordingState {
+    /// The state of a recording nothing has been read of.
+    fn new(events_path: &FsPath) -> Self {
+        Self {
+            tail: ahr_events::SessionEventsTail::new(events_path.to_path_buf()),
+            summary: LegacySessionEventSummary::default(),
+            agent_events: 0,
+        }
+    }
+}
+
+/// How many recordings [`ListedRecordingSummaries`] keeps a summary of; the
+/// least recently listed are dropped beyond it (and read again in full if
+/// they are listed again).
+const LISTED_RECORDING_SUMMARIES_MAX: usize = 8_192;
+
+/// How many list requests read recordings at once. A burst of lists waits
+/// here instead of occupying the blocking pool, where the session event
+/// streams and the history loads decode too.
+const LISTED_RECORDING_READERS_MAX: usize = 2;
+
+static LISTED_RECORDING_READERS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(LISTED_RECORDING_READERS_MAX);
+
+static LISTED_RECORDING_SUMMARIES: std::sync::LazyLock<ListedRecordingSummaries> =
+    std::sync::LazyLock::new(|| ListedRecordingSummaries {
+        entries: std::sync::Mutex::new(HashMap::new()),
+        reads: AtomicU64::new(0),
+    });
+
+impl ListedRecordingSummaries {
+    /// The summary of the recording of each of `session_ids` that has one,
+    /// read on the blocking pool.
+    async fn read(
+        recordings_dir: &FsPath,
+        session_ids: Vec<String>,
+    ) -> HashMap<String, LegacySessionEventSummary> {
+        if session_ids.is_empty() {
+            return HashMap::new();
+        }
+        let Ok(permit) = LISTED_RECORDING_READERS.acquire().await else {
+            return HashMap::new();
+        };
+        let recordings_dir = recordings_dir.to_path_buf();
+        let read = tokio::task::spawn_blocking(move || {
+            // Held by the read, not the request: a request dropped while
+            // its recordings are read does not let another read start.
+            let _permit = permit;
+            session_ids
+                .into_iter()
+                .filter_map(|session_id| {
+                    let summary =
+                        LISTED_RECORDING_SUMMARIES.summary(&recordings_dir, &session_id)?;
+                    Some((session_id, summary))
+                })
+                .collect()
+        })
+        .await;
+        read.unwrap_or_else(|error| {
+            warn!(error = %error, "reading the listed sessions' recordings failed");
+            HashMap::new()
+        })
+    }
+
+    /// [`legacy_recording_summary`], from what was read of the recording
+    /// before and the blocks appended since. Blocking IO.
+    fn summary(
+        &self,
+        recordings_dir: &FsPath,
+        session_id: &str,
+    ) -> Option<LegacySessionEventSummary> {
+        let events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
+        if legacy_recording_events_metadata(&events_path).is_none() {
+            // Gone (or not a recording): what was read of it is forgotten,
+            // so a recording written there later is read from its start.
+            self.entries
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .remove(&events_path);
+            return None;
+        }
+        let entry = self.entry(&events_path);
+        let mut state = entry.state.lock().unwrap_or_else(|poison| {
+            // A read that panicked may have folded part of a block: start
+            // over.
+            let mut state = poison.into_inner();
+            *state = ListedRecordingState::new(&events_path);
+            state
+        });
+        let ListedRecordingState {
+            tail,
+            summary,
+            agent_events,
+        } = &mut *state;
+        let read = tail.read_new_blocks(|block| match block {
+            ahr_events::TailBlock::Restart => {
+                *summary = LegacySessionEventSummary::default();
+                *agent_events = 0;
+            }
+            ahr_events::TailBlock::Block(block_events) => {
+                *agent_events += ahr_events::visit_block_session_info_events(
+                    &events_path,
+                    block_events,
+                    |event| summary.observe(&event),
+                );
+            }
+        });
+        tail.release_file();
+        if let Err(err) = read {
+            warn!(
+                session_id = %session_id,
+                path = %events_path.display(),
+                error = %err,
+                "failed to read legacy recording session-info events while listing sessions"
+            );
+            return None;
+        }
+        if tail.is_stalled() {
+            // A block that cannot be decoded: the recording has no summary,
+            // as when it is decoded whole.
+            tracing::debug!(
+                session_id = %session_id,
+                path = %events_path.display(),
+                "legacy recording has an undecodable block; not listing its summary"
+            );
+            return None;
+        }
+        if *agent_events == 0 {
+            return None;
+        }
+        let mut listed = summary.clone();
+        listed.event_count = *agent_events;
+        Some(listed)
+    }
+
+    /// The entry of the recording at `events_path`, made if there is none.
+    fn entry(&self, events_path: &FsPath) -> Arc<ListedRecordingEntry> {
+        let now = self.reads.fetch_add(1, AtomicOrdering::Relaxed);
+        let mut entries = self.entries.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(entry) = entries.get(events_path) {
+            entry.last_used.store(now, AtomicOrdering::Relaxed);
+            return Arc::clone(entry);
+        }
+        if entries.len() >= LISTED_RECORDING_SUMMARIES_MAX {
+            // Drop the least recently listed eighth at once, so that a list
+            // over more recordings than are kept does not sort on each read.
+            let mut by_use = entries
+                .iter()
+                .map(|(path, entry)| (entry.last_used.load(AtomicOrdering::Relaxed), path.clone()))
+                .collect::<Vec<_>>();
+            by_use.sort_unstable();
+            for (_, path) in by_use.into_iter().take(LISTED_RECORDING_SUMMARIES_MAX / 8) {
+                entries.remove(&path);
+            }
+        }
+        let entry = Arc::new(ListedRecordingEntry {
+            last_used: AtomicU64::new(now),
+            state: std::sync::Mutex::new(ListedRecordingState::new(events_path)),
+        });
+        entries.insert(events_path.to_path_buf(), Arc::clone(&entry));
+        entry
     }
 }
 
@@ -17280,7 +17535,8 @@ mod tests {
             &HashSet::new(),
             &live,
             &mut sessions,
-        );
+        )
+        .await;
         let reads = PROCESS_TABLE_READS.with(std::cell::Cell::get) - reads_before;
         std::fs::write(
             &log_path,
@@ -17353,7 +17609,8 @@ mod tests {
             &HashMap::new(),
             &live,
             &mut sessions,
-        );
+        )
+        .await;
         let reads = PROCESS_TABLE_READS.with(std::cell::Cell::get) - reads_before;
         std::fs::write(&log_path, format!("process table reads: {reads}\n"))
             .expect("write test log");
@@ -17373,6 +17630,329 @@ mod tests {
                 .enumerate()
                 .all(|(index, session)| index == 7 || session.status == SessionStatus::Completed)
         );
+    }
+
+    /// Record `status` as event `idx` of `session_id`, in a block of its own.
+    fn record_status(
+        registry: &crate::ahr_events::AhrEventWriterRegistry,
+        session_id: &str,
+        status: SessionStatus,
+        idx: u32,
+    ) {
+        registry
+            .write_event(
+                session_id,
+                &SessionEvent::status(status, 1_786_000_000_000 + u64::from(idx) * 1_000),
+                idx,
+            )
+            .expect("write recording event");
+        registry.flush_session(session_id);
+    }
+
+    /// The single-user state of a server whose recordings are in
+    /// `recordings_dir`.
+    async fn recordings_state(recordings_dir: &FsPath) -> AppState {
+        let config = crate::ServerConfig {
+            recordings_dir: Some(recordings_dir.to_path_buf()),
+            deployment_mode: DeploymentMode::SingleUser,
+            ..Default::default()
+        };
+        crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state()
+    }
+
+    /// The recording-only sessions one list finds among `candidates`.
+    async fn list_recording_only(state: &AppState, candidates: &[String]) -> Vec<Session> {
+        let mut sessions = Vec::new();
+        append_legacy_recording_sessions(
+            state,
+            &TenantContext::default(),
+            &FilterQuery::default(),
+            candidates,
+            &HashSet::new(),
+            &HashSet::new(),
+            &mut sessions,
+        )
+        .await;
+        sessions
+    }
+
+    /// A list does not decode a recording again while it is unchanged, and
+    /// decodes only the block appended to one that grew, whose session it
+    /// shows as that block left it (agent-harbor#673: each list decoded every
+    /// listed recording in full).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn listed_recordings_are_decoded_only_where_they_grew() {
+        let temp = tempfile::TempDir::new().expect("recordings tempdir");
+        let recordings_dir = temp.path().join("recordings");
+        let registry = crate::ahr_events::AhrEventWriterRegistry::new(
+            recordings_dir.clone(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        let ids: Vec<String> = (0..5).map(|index| format!("listed-unchanged-{index}")).collect();
+        for id in &ids {
+            record_status(&registry, id, SessionStatus::Completed, 0);
+        }
+        let paths: Vec<PathBuf> = ids
+            .iter()
+            .map(|id| crate::ahr_events::events_ahr_path(&recordings_dir, id))
+            .collect();
+        let decodes = || {
+            paths
+                .iter()
+                .map(|path| crate::ahr_events::session_info_decodes::count(path))
+                .collect::<Vec<_>>()
+        };
+        let state = recordings_state(&recordings_dir).await;
+
+        assert_eq!(list_recording_only(&state, &ids).await.len(), 5);
+        let first = decodes();
+        assert!(first.iter().all(|count| *count >= 1), "{first:?}");
+
+        for _ in 0..3 {
+            assert_eq!(list_recording_only(&state, &ids).await.len(), 5);
+        }
+        assert_eq!(
+            decodes(),
+            first,
+            "a list must not decode recordings that have not changed"
+        );
+
+        record_status(&registry, &ids[2], SessionStatus::Failed, 1);
+        let listed = list_recording_only(&state, &ids).await;
+        let mut expected = first.clone();
+        expected[2] += 1;
+        assert_eq!(
+            decodes(),
+            expected,
+            "a grown recording has only its appended block decoded"
+        );
+        let grown = listed.iter().find(|session| session.id == ids[2]).expect("listed");
+        assert_eq!(grown.status, SessionStatus::Failed);
+    }
+
+    /// A list decodes recordings on the blocking pool: on a current-thread
+    /// runtime, another task runs while one is being decoded.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::parallel(env)]
+    async fn listing_recordings_decodes_off_the_async_runtime() {
+        let temp = tempfile::TempDir::new().expect("recordings tempdir");
+        let recordings_dir = temp.path().join("recordings");
+        let registry = crate::ahr_events::AhrEventWriterRegistry::new(
+            recordings_dir.clone(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        let id = "listed-off-runtime".to_string();
+        record_status(&registry, &id, SessionStatus::Completed, 0);
+        let state = recordings_state(&recordings_dir).await;
+
+        let (decode_started_tx, decode_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (runtime_ran_tx, runtime_ran_rx) = std::sync::mpsc::channel::<()>();
+        let runtime_ran_during_decode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let decode_started_tx = std::sync::Mutex::new(Some(decode_started_tx));
+        let runtime_ran_rx = std::sync::Mutex::new(runtime_ran_rx);
+        let ran = Arc::clone(&runtime_ran_during_decode);
+        crate::ahr_events::session_info_decodes::on_decode(
+            &crate::ahr_events::events_ahr_path(&recordings_dir, &id),
+            move || {
+                if let Some(started) = decode_started_tx.lock().expect("hook lock").take() {
+                    let _ = started.send(());
+                }
+                // Holds the decode until a task of the runtime has run.
+                let runtime_ran = runtime_ran_rx
+                    .lock()
+                    .expect("hook lock")
+                    .recv_timeout(Duration::from_secs(5))
+                    .is_ok();
+                ran.fetch_or(runtime_ran, std::sync::atomic::Ordering::SeqCst);
+            },
+        );
+        let runtime_task = tokio::spawn(async move {
+            if decode_started_rx.await.is_ok() {
+                let _ = runtime_ran_tx.send(());
+            }
+        });
+
+        let listed = list_recording_only(&state, std::slice::from_ref(&id)).await;
+        runtime_task.await.expect("runtime task");
+        assert_eq!(listed.len(), 1);
+        assert!(
+            runtime_ran_during_decode.load(std::sync::atomic::Ordering::SeqCst),
+            "a task of the runtime must run while a list decodes a recording"
+        );
+    }
+
+    /// A burst of lists decodes at most [`LISTED_RECORDING_READERS_MAX`]
+    /// recordings at once, so it cannot occupy every blocking
+    /// thread either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[serial_test::parallel(env)]
+    async fn concurrent_lists_decode_a_bounded_number_of_recordings_at_once() {
+        let temp = tempfile::TempDir::new().expect("recordings tempdir");
+        let recordings_dir = temp.path().join("recordings");
+        let registry = crate::ahr_events::AhrEventWriterRegistry::new(
+            recordings_dir.clone(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ids: Vec<String> = (0..8).map(|index| format!("listed-burst-{index}")).collect();
+        for id in &ids {
+            record_status(&registry, id, SessionStatus::Completed, 0);
+            let in_flight = Arc::clone(&in_flight);
+            let most = Arc::clone(&most);
+            crate::ahr_events::session_info_decodes::on_decode(
+                &crate::ahr_events::events_ahr_path(&recordings_dir, id),
+                move || {
+                    let now = in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    most.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(100));
+                    in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                },
+            );
+        }
+        let state = recordings_state(&recordings_dir).await;
+
+        let lists = ids.into_iter().map(|id| {
+            let state = state.clone();
+            tokio::spawn(async move { list_recording_only(&state, &[id]).await.len() })
+        });
+        for listed in futures::future::join_all(lists).await {
+            assert_eq!(listed.expect("list task"), 1);
+        }
+        let most = most.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            (1..=LISTED_RECORDING_READERS_MAX).contains(&most),
+            "at most {LISTED_RECORDING_READERS_MAX} recordings decoded at once, saw {most}"
+        );
+    }
+
+    /// `recording` with the middle of its second block's payload changed,
+    /// so that the block cannot be decoded.
+    fn with_corrupt_second_block(recording: &[u8]) -> Vec<u8> {
+        let mut cursor = std::io::Cursor::new(recording);
+        let first = ah_recorder::format::AhrBlockHeader::read_from(&mut cursor)
+            .expect("first block header");
+        cursor.set_position(cursor.position() + u64::from(first.compressed_len));
+        let second = ah_recorder::format::AhrBlockHeader::read_from(&mut cursor)
+            .expect("second block header");
+        let payload = cursor.position() as usize;
+        let len = second.compressed_len as usize;
+        assert!(len >= 8, "a payload to corrupt");
+        let mut corrupt = recording.to_vec();
+        for byte in &mut corrupt[payload + len / 2 - 4..payload + len / 2 + 4] {
+            *byte ^= 0xA5;
+        }
+        corrupt
+    }
+
+    /// What a list makes of each state a recording goes through is what
+    /// decoding it whole makes of it ([`legacy_recording_summary`]): grown,
+    /// replaced by a re-import, rewritten in place at the same length, and
+    /// with a block that cannot be decoded (no summary).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn listed_recording_summaries_match_whole_recording_summaries() {
+        let temp = tempfile::TempDir::new().expect("recordings tempdir");
+        let recordings_dir = temp.path().join("recordings");
+        let registry = crate::ahr_events::AhrEventWriterRegistry::new(
+            recordings_dir.clone(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        let id = "listed-equivalent".to_string();
+        let path = crate::ahr_events::events_ahr_path(&recordings_dir, &id);
+        let check = |stage: &str| {
+            let recordings_dir = recordings_dir.clone();
+            let id = id.clone();
+            let stage = stage.to_string();
+            async move {
+                let listed = ListedRecordingSummaries::read(&recordings_dir, vec![id.clone()])
+                    .await
+                    .remove(&id);
+                let whole = legacy_recording_summary(&recordings_dir, &id);
+                assert_eq!(
+                    format!("{listed:?}"),
+                    format!("{whole:?}"),
+                    "the listed summary after {stage}"
+                );
+                listed
+            }
+        };
+
+        record_status(&registry, &id, SessionStatus::Running, 0);
+        assert!(check("the first block").await.is_some());
+        record_status(&registry, &id, SessionStatus::Paused, 1);
+        record_status(&registry, &id, SessionStatus::Running, 2);
+        check("two appended blocks").await;
+
+        registry.truncate_session(&id).expect("truncate for a re-import");
+        record_status(&registry, &id, SessionStatus::Completed, 0);
+        let reimported = check("a re-import").await.expect("a summary");
+
+        // Rewritten in place with another recording of the same length: the
+        // same status, recorded at another time.
+        let len = std::fs::metadata(&path).expect("stat").len();
+        let rewritten = (1..500)
+            .find_map(|idx| {
+                let other = tempfile::TempDir::new().expect("other recordings");
+                let other_registry = crate::ahr_events::AhrEventWriterRegistry::new(
+                    other.path().to_path_buf(),
+                    ah_core::EventStoragePolicy::AhrOnly,
+                );
+                record_status(&other_registry, &id, SessionStatus::Completed, idx);
+                let bytes = std::fs::read(crate::ahr_events::events_ahr_path(other.path(), &id))
+                    .expect("read");
+                (bytes.len() as u64 == len).then_some(bytes)
+            })
+            .expect("a recording of the same length");
+        std::fs::write(&path, &rewritten).expect("rewrite in place");
+        let listed = check("a same-length rewrite").await.expect("a summary");
+        assert_ne!(
+            listed.status_at, reimported.status_at,
+            "the rewritten recording's summary, not the one before"
+        );
+
+        record_status(&registry, &id, SessionStatus::Running, 1);
+        record_status(&registry, &id, SessionStatus::Completed, 2);
+        let corrupt = with_corrupt_second_block(&std::fs::read(&path).expect("read"));
+        std::fs::write(&path, &corrupt).expect("corrupt a block");
+        assert!(check("a corrupt block").await.is_none());
+    }
+
+    /// A recording with a block that cannot be decoded is not decoded again
+    /// until it changes: the tail stops at that block and keeps what it read.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_events_tail_stops_at_an_undecodable_block_until_the_file_changes() {
+        let tmp = tempfile::tempdir().expect("temp recordings dir");
+        let recording = recorded_log_events(tmp.path(), "source", 3);
+        let corrupt = with_corrupt_second_block(&recording);
+
+        let path = tmp.path().join("corrupt.ahr");
+        std::fs::write(&path, &corrupt).expect("write");
+        let mut tail = crate::ahr_events::SessionEventsTail::new(path.clone());
+        let decodes = Arc::clone(&tail.test_hooks.decodes);
+        let read = tail.read_new().expect("the blocks before the corrupt one");
+        assert_eq!((read.first_index, read.events.len()), (0, 1));
+        for _ in 0..3 {
+            let read = tail.read_new().expect("read again");
+            assert!(read.events.is_empty());
+        }
+        assert_eq!(
+            decodes.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "an unchanged recording stopped at a corrupt block is not decoded again"
+        );
+
+        // Replaced by a whole recording (a re-import): read from its start.
+        let replacement = tmp.path().join("replacement.ahr");
+        std::fs::write(&replacement, &recording).expect("write the replacement");
+        std::fs::rename(&replacement, &path).expect("replace");
+        let read = tail.read_new().expect("read after the replacement");
+        assert_eq!((read.first_index, read.events.len()), (0, 3));
     }
 
     #[test]
@@ -18334,6 +18914,7 @@ mod tests {
             task_id: Some("task-1".to_string()),
             page: Some(2),
             per_page: Some(2),
+            offset: None,
         };
         let (start, end, next_page) = session_list_page_window(&filters, 5).unwrap();
 
@@ -18344,6 +18925,31 @@ mod tests {
                 "/api/v1/sessions?status=running&agent=codex&project_id=project-1&org_id=tenant-1&task_id=task-1&page=3&perPage=2"
             )
         );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_list_page_window_starts_at_an_offset() {
+        let filters = FilterQuery {
+            page: Some(7),
+            per_page: Some(3),
+            offset: Some(2),
+            ..FilterQuery::default()
+        };
+        let (start, end, next_page) = session_list_page_window(&filters, 6).unwrap();
+        assert_eq!((start, end), (2, 5), "the offset, not the page");
+        assert_eq!(
+            next_page.as_deref(),
+            Some("/api/v1/sessions?offset=5&perPage=3")
+        );
+        assert_eq!(session_list_prefix_limit(&filters, false).unwrap(), Some(5));
+
+        let past_the_end = FilterQuery {
+            offset: Some(9),
+            ..filters
+        };
+        let (start, end, next_page) = session_list_page_window(&past_the_end, 6).unwrap();
+        assert_eq!((start, end, next_page), (6, 6, None));
     }
 
     #[test]

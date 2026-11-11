@@ -55,6 +55,63 @@ fn status(offset: u64, status: SessionStatus) -> SessionEvent {
     SessionEvent::status(status, at(offset))
 }
 
+/// A permission gate's question: its options carry ACP permission kinds, as
+/// the REST ACP client reports a `session/request_permission`.
+fn gate(offset: u64) -> SessionEvent {
+    let option = |id: &str, kind| ah_rest_api_contract::SessionAgentQuestionOption {
+        id: Some(id.into()),
+        label: id.into(),
+        permission: Some(kind),
+        ..Default::default()
+    };
+    SessionEvent::agent_question(
+        "acp-question-s1-0",
+        SessionAgentQuestionKind::Confirmation,
+        "Permission requested for tool call rm-1",
+        &[
+            option(
+                "allow_once",
+                ah_rest_api_contract::PermissionOptionKind::AllowOnce,
+            ),
+            option(
+                "reject_once",
+                ah_rest_api_contract::PermissionOptionKind::RejectOnce,
+            ),
+        ],
+        at(offset),
+    )
+}
+
+/// A question whose options carry permission kinds is a permission gate,
+/// whichever of the park's reports comes first; a question with plain options
+/// is not (`specs/Agent-Question-Automation.md` § "Answering a permission
+/// gate").
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Agent-Question-Automation.md#answering-a-permission-gate
+#[test]
+fn test_a_question_with_permission_options_is_a_permission_gate() {
+    let pending =
+        SessionEvent::session_awaiting_input_kind("r", AwaitingInputKind::QuestionPending, at(11));
+    for events in [
+        vec![gate(10), parked(11)],
+        vec![parked(10), gate(11)],
+        vec![pending.clone(), gate(12)],
+        vec![gate(10), pending],
+    ] {
+        assert_eq!(
+            WaitFold::of(&events).waiting().map(|w| w.kind),
+            Some(Kind::PermissionGate),
+            "{events:?}"
+        );
+    }
+    assert_eq!(
+        WaitFold::of(&[question(10, "Rebase?"), parked(11)]).waiting().map(|w| w.kind),
+        Some(Kind::BlockedQuestion)
+    );
+}
+
 /// NI-M3: a `session.activity.state` other than `waiting_on_operator`
 /// releases a park; `waiting_on_operator` and an unreadable payload do not,
 /// and a later park opens a new wait

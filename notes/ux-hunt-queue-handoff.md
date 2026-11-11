@@ -217,10 +217,14 @@ Sixth session (ux-hunt7, 2026-11-10):
 - **The queue's state.** The llm-api-proxy stdout-logging issue in the
   list above was already closed (b50a38729). g37 stays parked: its last
   step needs the fleet host's tmux settings and attach history, and the
-  host is not named in the issue; the question went to the manager.
+  host is not named in the issue. On 2026-11-11 the manager answered that
+  g37 stays parked until the incident recurs, as the operator decided.
 - **Goose (issue 2026-11-10, the recorder does not find the agent's
-  commands)** is a real recorder bug, and its fix needs a human decision
-  first (the issue's "Design decision needed"). A name-based classifier
+  commands)** is a real recorder bug, and is now decided (the issue's
+  "Decision (2026-11-11)"): snapshots follow the anti-halting monitor's
+  definition of a command (a command-string shell the agent starts).
+  Next: amend `specs/AHR-Event-Fusion.md` in its own commit, then the fix
+  with its failing test and a review. This is the next item. A name-based classifier
   (`AgentProcessTree`) was written, made the cell pass, and was rejected
   by its reviewer: it misreads the command supervisor as the launcher, and
   it misses the stdin-prompt wrapper, `.ah-wrapped` and the capture
@@ -229,8 +233,7 @@ Sixth session (ux-hunt7, 2026-11-10):
 - **Cursor TUI** is still open in the 2026-11-09 issue: the scenario
   proxy's Cursor mock cannot parse cursor-agent 2026.09.28's BidiAppend
   (`unsupported protobuf wire type 7`) and decodes every shell result as
-  `Failed { reason: "tool_result failure field 2" }`. This is the next
-  item that needs no decision.
+  `Failed { reason: "tool_result failure field 2" }`. It follows Goose.
 - **Codex TUI is not a defect:** it fails only without
   `__NIXOS_SET_ENVIRONMENT_DONE` in the environment.
 - **Run tests in a systemd unit with

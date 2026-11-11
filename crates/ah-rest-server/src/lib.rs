@@ -85,6 +85,7 @@ pub mod hosted_workspace;
 pub mod inbound_email;
 pub mod inbound_messages;
 pub mod inbox;
+pub mod inbox_claims;
 pub mod irc_inbound;
 /// Stops and cancels that reach a session while its launch is in progress.
 pub mod launch_fence;

@@ -209,6 +209,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionAccountSwitchedEvent,
             SessionAgentQuestionKind,
             SessionAgentQuestionOption,
+            PermissionOptionKind,
             SessionAgentQuestionEvent,
             SessionLoginRequiredEvent,
             SessionPriorityChangedEvent,

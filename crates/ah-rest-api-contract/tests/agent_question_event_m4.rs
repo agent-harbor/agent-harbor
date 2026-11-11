@@ -40,6 +40,7 @@ fn test_session_event_agent_question_contract_roundtrip() {
             description: Some("Relational store".to_string()),
             preview: None,
             recommended: Some(true),
+            permission: None,
         },
         SessionAgentQuestionOption {
             id: Some("opt-b".to_string()),
@@ -47,6 +48,7 @@ fn test_session_event_agent_question_contract_roundtrip() {
             description: None,
             preview: None,
             recommended: None,
+            permission: None,
         },
     ];
 

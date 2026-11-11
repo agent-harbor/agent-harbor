@@ -2211,6 +2211,67 @@
         "null"
       ]
     },
+    "tui": {
+      "additionalProperties": false,
+      "description": "`[tui]` configuration: the terminal UI's own sections (`specs/Session-Viewer-Status-Bar.md` § Configuration).",
+      "properties": {
+        "status-bar": {
+          "additionalProperties": false,
+          "description": "`[tui.status-bar]`: the session viewer's status row.",
+          "properties": {
+            "cost": {
+              "anyOf": [
+                {
+                  "description": "`tui.status-bar.cost`.",
+                  "oneOf": [
+                    {
+                      "description": "The real cost (an API-key account's API-equivalent cost, a plan account's plan cost).",
+                      "enum": [
+                        "real"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "The API-equivalent cost at list prices.",
+                      "enum": [
+                        "api-equivalent"
+                      ],
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Which figure the `cost` and `cost-rate` widgets show; the cost popup's **Show real cost** checkbox writes it (default `real`)."
+            },
+            "cost-rate-window": {
+              "description": "The spending rate's trailing window, 1 to 5 minutes (default `5m`; `specs/LLM-Request-Capture.md` LRC-AREQ2 \"Spending rate\").",
+              "enum": [
+                "1m",
+                "2m",
+                "3m",
+                "4m",
+                "5m"
+              ],
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "tui-font": {
       "type": [
         "string",

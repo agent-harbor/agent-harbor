@@ -227,22 +227,29 @@ being veto-live and sandboxed. The recognizers, the gate, and the logging are sp
 
 The resolved set is compiled into a `ConsentBoundary` and fed into `DecisionFramework::decide`:
 
-| Category                           | `ConsentBoundary` flag   |
-| ---------------------------------- | ------------------------ |
-| `questions` **or** `permissions`   | `allow_answer_blocking`  |
-| `feedback`                         | `allow_async_feedback`   |
-| `product-decisions`                | `allow_product_decision` |
-| `safety-prompts`                   | _(none — see below)_     |
-| _(always, independent of the set)_ | `allow_continue = true`  |
+| Category                           | `ConsentBoundary` flag    |
+| ---------------------------------- | ------------------------- |
+| `questions`                        | `allow_answer_blocking`   |
+| `permissions`                      | `allow_answer_permission` |
+| `feedback`                         | `allow_async_feedback`    |
+| `product-decisions`                | `allow_product_decision`  |
+| `safety-prompts`                   | _(none — see below)_      |
+| _(always, independent of the set)_ | `allow_continue = true`   |
 
-`all` sets every flag; `none` sets all three gated flags `false` while leaving
+`all` sets every flag; `none` sets all four gated flags `false` while leaving
 `allow_continue = true` — i.e. even with `--auto-answer none` the Manager may still urge the
 implementer to continue / steer it (the safest action), but it will **not** answer questions,
-approve gates, resolve feedback, or make product decisions on the user's behalf. `questions` and
-`permissions` both map to `allow_answer_blocking` because both are synchronous, blocking gates
-released the same way (`Session::deliver`); they are kept as **separate knob values** so a user
-can reason about them independently even though today they share one boundary flag (a future
-`ConsentBoundary` split can separate them without changing the knob's surface).
+approve gates, resolve feedback, or make product decisions on the user's behalf.
+
+`questions` and `permissions` are separate flags (operator decision, 2026-11-11). Both are
+synchronous, blocking waits released the same way (`Session::deliver`), and both are the
+Manager's `answer_blocking_question` action, but answering a permission gate decides whether a
+gated operation runs. So answering a **permission gate** needs `permissions` in the set
+(`allow_answer_permission`), and `questions` alone never permits it; answering a **question**
+needs `questions` (`allow_answer_blocking`), and `permissions` alone does not permit that either.
+`DecisionFramework::decide` clamps an answer against the flag of the wait it answers, and the
+boundary the Manager's prompt shows is the one for that wait. Which waits are permission gates
+is in [Answering a permission gate](#answering-a-permission-gate).
 
 `safety-prompts` maps to **no** `ConsentBoundary` flag. The boundary's four flags mirror the
 Manager's four actions, and accepting an agent's own safety confirmation is none of them — it is
@@ -270,6 +277,51 @@ question stays open for the operator. The
 rule before it delivers, so it records such an evaluation as deferred. This is the
 rule [Inbox-Prioritization.md → Deadline-anchored timing](Inbox-Prioritization.md#deadline-anchored-timing)
 states for the deadline evaluation, applied to every Manager delivery.
+
+<a id="answering-a-permission-gate"></a>
+
+### Answering a permission gate
+
+Operator decision, 2026-11-11.
+
+**What is a permission gate.** An approval the agent waits on before it runs an operation: an
+ACP `session/request_permission`, and any other wait the server cannot tell apart from one.
+
+- A gate reaches the timeline as an `agentQuestion` whose options each carry the ACP
+  `PermissionOptionKind` they were offered as (`permission`: `allow_once`, `allow_always`,
+  `reject_once` or `reject_always`). An `agentQuestion` with such options is a permission gate,
+  and the inbox lists it as `permission_gate`.
+- A wait known only as a pending question (`SessionAwaitingInputKind::QuestionPending` with no
+  `agentQuestion` saying what it asks) may be a gate, so the Manager treats it as one: answering
+  it needs `permissions`.
+- A native agent's tool-approval dialog that the recorder's screen recognizers turn into an
+  `agentQuestion` (OpenCode's "Allow once / Allow always / Reject", Cursor's "Run (once)", and the
+  like) is a gate too, and its options must carry their permission kinds as an ACP gate's do. ☐
+  Not built: the recognizers do not mark them yet. Until they do, the Manager does not deliver to
+  native-TUI questions at all (their request ids are not feedback requests), so no such dialog is
+  answered under `questions`; marking them is a precondition of that delivery.
+
+**How an answer releases it.** The Manager's answer to a gate is text, and a gate takes an
+option. The release maps one onto the other, and never approves what it cannot read as an
+approval:
+
+1. An answer that names an offered option, by its id or its label (case and surrounding
+   whitespace ignored), selects that option.
+2. Otherwise an answer whose first word is a refusal (`no`, `deny`, `reject`, `don't`,
+   `do not`, `never`, `stop`, `cancel`) **denies the gate**: it selects the `reject_once` option,
+   else another reject option, and cancels the request when none is offered.
+3. Otherwise an answer whose first word is an approval (`yes`, `allow`, `approve`, `proceed`,
+   `ok`, `okay`, `go`, `sure`, `confirm`) approves it once: it selects the `allow_once` option.
+   An approval never selects `allow_always`, which grants more than this gate, unless the answer
+   names it (rule 1), so at a gate that offers no `allow_once` it falls to rule 4.
+4. Any other answer releases nothing. The delivery fails, the gate stays open for the operator,
+   and the scheduler retries the evaluation later as one that did not decide.
+
+The answer mapped is what the answerer wrote: a Manager answer arrives framed for the agent
+(`[from: Manager]`, perhaps after the multi-participant preamble), and the framing is removed
+before the mapping, while an untrusted sender's envelope is never read as an answer. The same
+mapping applies to the operator's answer delivered as text, so a "No" typed into the inline card
+denies the gate too.
 
 ### Surfaces (standard precedence chain)
 

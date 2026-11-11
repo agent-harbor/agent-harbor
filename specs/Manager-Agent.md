@@ -308,7 +308,7 @@ belong to the fleet manager.
 
 | Role             | How many                                              | Goal it can be checked against                               | Started by                                                                                                             |
 | ---------------- | ----------------------------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
-| Fleet manager    | One per operator of a server                          | Every initiative has an owner; the fleet is used and healthy | Any session the operator asks to take the role (`ah manager assign`); the server can start one under `[fleet_manager]` |
+| Fleet manager    | One per workspace (operator decision, 2026-11-11)     | Every initiative has an owner; the fleet is used and healthy | Any session the operator asks to take the role (`ah manager assign`); the server can start one under `[fleet_manager]` |
 | Campaign manager | One per milestones campaign (or set of sibling plans) | Every selected milestone reaches a terminal status           | `ah implement`, another manager, or `ah manager assign`                                                                |
 
 There is no third tier. `ah implement` already starts the Manager that drives a
@@ -1250,9 +1250,12 @@ time by writing a short Markdown document in their workspace at **`.ah/autonomy.
 
 Which of the four actions above the Manager is **permitted** to take at all is governed by the
 internal `ConsentBoundary` (`crates/ah-manager-agent/src/decision/boundary.rs`), enforced by
-`DecisionFramework::decide` after the LLM chooses. Its four flags —
+`DecisionFramework::decide` after the LLM chooses. Its flags —
 `allow_continue` / `allow_async_feedback` / `allow_answer_blocking` / `allow_product_decision`
-— map one-to-one onto the four decision cases.
+— map onto the four decision cases, and case 3 has a second flag, `allow_answer_permission`:
+answering a permission gate needs that one, answering a question the first
+([Agent-Question-Automation.md → Answering a permission gate](Agent-Question-Automation.md#answering-a-permission-gate);
+operator decision, 2026-11-11).
 
 The **user-facing surface** for this boundary is the single `--auto-answer` knob (a set of
 category values: `questions`, `permissions`, `feedback`, `product-decisions`, plus `all` /
@@ -1395,8 +1398,13 @@ was given, and so it does not schedule evaluations.
   ```
 
   where `L` is the session's cache lifetime as the server's warmth estimate
-  reads it (`ttl`), and the default below when the server has no estimate for
-  the session. The bias the Manager is shown there is the autonomy curve's at
+  reads it (`ttl`), capped at `manager.acting-lifetime` (operator decision,
+  2026-11-11: an estimate longer than the default does not delay the acting
+  point past it), and that default when the server has no estimate for
+  the session. An estimate with no deadline (a cache reported cold, with no
+  expiry) counts as no estimate, so `L` is the default then too; the acting
+  point is planned on the estimate as it reads when the item is planned, and
+  until the item is first evaluated a new estimate plans it again. The bias the Manager is shown there is the autonomy curve's at
   that time, so on the default curve it acts at low autonomy: it keeps the
   session moving without deciding what depends on the operator
   (§ Autonomy bias), within the item's `--auto-answer` boundary.
@@ -1406,13 +1414,18 @@ was given, and so it does not schedule evaluations.
   the Manager's decision p90. With no decision history (p90 = 0) the Manager
   acts at **54 min**; with a decision p90 of about 4 minutes, at about
   **50 min**. Both are inside the warm hour.
-  - ☐ Proposed for the operator to confirm: `manager.acting-lifetime`
-    (default **`1h`**), the `L` used when the server has no estimate for the
-    session; and the rule itself for short caches, where it acts early: a
-    5-minute API cache gives an acting point about 4 minutes after entry.
+  - `manager.acting-lifetime` (default **`1h`**) is the `L` used when the
+    server has no estimate for the session (operator decision, 2026-11-11),
+    and the most `L` can be when it has one: a 2-hour estimate acts as a
+    1-hour one would (operator decision, 2026-11-11).
+    The rule holds for short caches too, where it acts early: a 5-minute API
+    cache gives an acting point about 4 minutes after entry (operator
+    decision, 2026-11-11).
   - After an evaluation that defers, the item is planned again where the
-    curve reaches the **deciding bias**, `manager.acting-bias` (☐ proposed,
-    default **`0.5`**, 2 hours on the default curve), and then at the curve's
+    curve reaches the **deciding bias**, `manager.acting-bias` (default
+    **`0.5`**, 2 hours on the default curve; operator decision, 2026-11-11:
+    it applies only to this re-planning, never to the first evaluation), and
+    then at the curve's
     later changes (3 hours, where the ramp ends). A change of the curve before
     the deciding bias (the end of the defer window at 1 hour) plans nothing:
     the bias there is the one the Manager just deferred at.
@@ -1444,7 +1457,8 @@ was given, and so it does not schedule evaluations.
     claiming session) and releases the claim when its decision is delivered or
     it defers. While an item is claimed no other Manager evaluates it: the
     scheduler claims before it evaluates and passes over a claimed item. A
-    claim lapses on its own after ☐ **10 minutes** (proposed), so a Manager
+    claim lapses on its own after **10 minutes** (operator decision,
+    2026-11-11), so a Manager
     that died while deciding does not hold the item for good. The loop
     driver's decision point (`smart`) and an agentic campaign manager claim
     through the same endpoint.
@@ -1485,6 +1499,48 @@ was given, and so it does not schedule evaluations.
     scheduled; the server logs why. The proposed `[fleet_manager] agent` and
     `model` keys are these two keys: the fleet manager is the Manager session
     the scheduler uses when one runs.
+  - **Where it runs, and what it may touch** (operator decision,
+    2026-11-11). The Manager session runs in the **workspace root**, the
+    directory that holds the workspace's `.ah/`, and it is **read-mostly**:
+    - it runs sandboxed, like any session Agent Harbor launches;
+    - the only files it writes are its own, under `.ah/`: the Manager
+      Journal, the Workspace Index and the Manager Behavior Files (§ The
+      Manager's Three-Part Context);
+    - it acts on other sessions only by the decisions it returns, which the
+      server delivers (§ How a decision is delivered);
+    - it edits no code.
+  - **Its lifetime: one canonical session, a fork per evaluation**
+    (operator decision, 2026-11-11). The scheduler follows the execution
+    model this spec already gives the Manager, and adds no lifecycle of its
+    own. There is one long-lived **canonical** Manager session (§ Visible,
+    attachable sessions; § Fork-From-Main-Manager Execution). Each
+    evaluation runs in a **short-lived fork** of it, as each conversation
+    with the operator does (FM-AREQ25): the scheduler forks the canonical
+    session at its latest state, gives the fork the evaluation's prompt,
+    reads the decision from the fork's reply and discards the fork, so
+    nothing the evaluation does enters the canonical session's history.
+    The fork is made by the agent's own mechanism
+    ([Persistent-Agents.md → How a fork is made](Persistent-Agents.md#how-a-fork-is-made)).
+    When no canonical session is running, the scheduler starts it first.
+    The canonical session is bounded by the zero-compaction rolling restart
+    (FM-AREQ24), not by the scheduler.
+    - ☐ Proposed, for the operator: **how the canonical session is found
+      after a restart**. The spec does not say. The smallest rule consistent
+      with it: the canonical session is the one that holds the Manager's
+      handle (`@fleet-manager`, in the workspace's scope;
+      [CLI/session.md → Session aliases](CLI/session.md#planned-changes-session-names-descriptions-and-questions)),
+      the handle the rolling restart already re-points. After the server
+      restarts, the scheduler looks the handle up. When it names a session
+      that is live or can be resumed, that session is the canonical one;
+      otherwise the scheduler starts a new canonical session and gives it the
+      handle.
+  - **One Manager per workspace** (operator decision, 2026-11-11). Each
+    workspace has its own Manager session, and an organization with several
+    workspaces has one per workspace. A server evaluates each waiting item
+    with the Manager of the workspace the item's session belongs to; on a
+    hub, each workspace's items go to that workspace's Manager and to no
+    other. "The global Manager" in the table above is that workspace's
+    Manager.
 - **What holds an item: viewer heartbeats** (operator decision, 2026-11-10).
   Every surface that shows an item to the operator sends the server a short-lived
   "viewing" heartbeat for the item's session while it shows it: the WebUI task
@@ -1498,11 +1554,11 @@ was given, and so it does not schedule evaluations.
     `204 No Content`, `404` for a session the caller cannot see. It names the
     session, not the item: a surface shows a session, and the hold applies to
     whichever item the session is waiting on.
-  - ☐ Proposed for the operator to confirm: the hold lasts **60 s** after the
-    last heartbeat, and a surface sends one every **20 s** while the item is
+  - The hold lasts **60 s** after the last heartbeat, and a surface sends
+    one every **20 s** while the item is
     visible (a hidden browser tab, a TUI view that is not on screen and a
     detached terminal send none), so two lost heartbeats in a row do not
-    release it.
+    release it (operator decision, 2026-11-11).
   - A heartbeat is not an answer: it moves no timeline and records nothing on
     the session. The elapsed schedule does not advance while the item is held
     (§ The hold), and a cache deadline does not move.
@@ -1540,6 +1596,12 @@ These points the decisions above leave to the implementation:
   schedule is not used up: it is retried a minute later (or when the item is
   released), unlike an evaluation that defers. An ended turn is shown to the
   Manager with no outstanding request: only a question is one.
+- **Its claim.** The scheduler claims an item just before it evaluates it,
+  as `evaluation-scheduler` while its Manager is not a session with an id of
+  its own, and releases the claim when the evaluation ends, whatever its
+  outcome. An item another Manager holds is passed over as an evaluation
+  that did not decide: it is retried a minute later. When the scheduler sees
+  an item leave the inbox it ends the item's claim, whoever holds it.
 - **The hold.** The scheduler holds an item for as long as anything holds it
   open (`EvaluationHolds`): a viewing heartbeat for its session that has not
   lapsed ("What holds an item" above), or a hold taken in-process.

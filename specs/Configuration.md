@@ -1114,7 +1114,8 @@ own sections below: [`[task]`](#task-section), [Logging keys](#logging-keys),
 [`[rendezvous]`](#rendezvous-section), [`[experimental]`](#experimental-section),
 [`[breakage-reports]`](#breakage-reports-section),
 [`[sharing]`](#sharing-section), [`[general]` / `[keymap]`](#general--tui-keys-and-keymap),
-and [`[session-viewer]`](#session-viewer-section).
+[`[session-viewer]`](#session-viewer-section) and
+[`[tui.status-bar]`](#tuistatus-bar-section).
 
 ### `[ask]` Section
 
@@ -1468,7 +1469,10 @@ auto-answer = ["questions", "permissions"]   # set of categories AH may answer a
   Allowed values:
   - `questions` — synchronous `agentQuestion`s the agent asks (free-form / choice).
   - `permissions` — tool/approval gates (ACP `request_permission`, policy gates, sudo-style
-    approvals).
+    approvals). Answering a gate needs this category; `questions` alone never permits it
+    ([Agent-Question-Automation.md → Answering a permission gate](Agent-Question-Automation.md#answering-a-permission-gate)).
+  - (`questions` likewise needs its own category: `permissions` alone does not answer a
+    question.)
   - `feedback` — async feedback requests.
   - `product-decisions` — the Manager decides an open product question itself.
   - `safety-prompts` — a third-party agent's **own** confirmation for a destructive command
@@ -1565,14 +1569,19 @@ model = "opus"     # default: that default-agents entry's model, else the agent'
 The Manager acts in time to use the warm cache (operator decision, 2026-11-10;
 [Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler)): an
 item's first elapsed evaluation fires at its cache lifetime minus the fire margin after it entered
-the inbox, about 50 minutes for a Claude Code subscription's 1-hour cache. ☐ Proposed for the
-operator to confirm, the two keys of that schedule:
+the inbox, about 50 minutes for a Claude Code subscription's 1-hour cache, and about 4 minutes
+for a 5-minute API cache. The two keys of that schedule (operator decision, 2026-11-11):
 
 ```toml
 [manager]
-acting-lifetime = "1h"   # the cache lifetime acted within when the server has no estimate
+acting-lifetime = "1h"   # the cache lifetime acted within: the fallback, and the cap on an estimate's
 acting-bias = 0.5        # 0.0..=1.0; after an evaluation that defers, the bias it waits for next
 ```
+
+`acting-lifetime` is the `L` used when the server has no warmth estimate for the session, and the
+cap on an estimate's lifetime when it has one: a longer estimate acts at `acting-lifetime`
+(operator decision, 2026-11-11). `acting-bias` applies only to re-planning an item after an evaluation that deferred; the
+first evaluation is always at the acting point.
 
 ☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in
 [Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):
@@ -3034,6 +3043,14 @@ Session-viewer and built-in-multiplexer behavior (`SessionViewer`,
 `crates/ah-config-types/src/ui.rs`): `session-viewer.click-to-open` (bool, on),
 `session-viewer.file-open-split-mode` (SplitMode; inherits `default-split-mode`),
 `session-viewer.view-switcher` (bool). See the [Example TOML](#example-toml-partial).
+
+### `[tui.status-bar]` Section
+
+The session viewer's status row (`TuiSection`, `crates/ah-config-types/src/ui.rs`),
+specified in [Session-Viewer-Status-Bar.md § Configuration](Session-Viewer-Status-Bar.md#configuration):
+`tui.status-bar.cost` (`"real"` | `"api-equivalent"`, default `"real"`; the cost
+popup's **Show real cost** checkbox writes it) and `tui.status-bar.cost-rate-window`
+(`"1m"` to `"5m"`, default `"5m"`). The viewer reads them from the user file only.
 
 ### Behavior
 

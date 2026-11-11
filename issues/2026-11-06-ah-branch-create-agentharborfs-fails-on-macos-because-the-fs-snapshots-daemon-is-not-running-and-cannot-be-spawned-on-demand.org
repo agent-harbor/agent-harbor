@@ -77,10 +77,18 @@
 
 * Suggested direction
 
-  1. Ensure the launchd =ah-fs-snapshots-daemon= is **defined and loaded** on
-     macOS hosts (investigate why it is absent on =m4=; the =infra/flake.nix=
-     check at :2378 flags a host missing it). If =m4='s darwin config omits it,
-     add it; if it is defined but not loaded/crashing, fix the load.
+  1. **The real gap is the nix-darwin module in the infra repo**: nothing
+     actually **defines** =launchd.daemons.ah-fs-snapshots-daemon= for darwin
+     hosts — only =infra/flake.nix:2369,2378= *asserts* each darwin host has one,
+     and the single real daemon definition is the **Linux** systemd unit
+     (=infra/modules/default-server-config/agent-harbor.nix=). So agent-harbor's
+     nix-darwin module (the darwin counterpart of =services.agent-harbor.snapshotDaemon=)
+     must be implemented to install the privileged launchd daemon serving
+     =/var/run/agent-harbor/= on our macs, and the darwin hosts (=m4=, …) must
+     enable it. Investigated 2026-11-08: =m4= is not even an infra
+     =darwinConfiguration= (only =m3= is an infra auto-deploy darwin target), so
+     bringing the macs that run fleet sessions under the nix-darwin module is part
+     of the fix.
   2. Make =ah='s daemon-client give an actionable "daemon not running — enable
      the launchd service" error on macOS instead of attempting (and failing) an
      on-demand privileged spawn.

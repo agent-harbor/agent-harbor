@@ -1,7 +1,7 @@
 ---
 title: Session Viewer Status Bar
 status: Approved (operator, 2026-11-05)
-last_updated: 2026-11-04
+last_updated: 2026-11-11
 ---
 
 # Session Viewer Status Bar
@@ -106,7 +106,7 @@ row; its `Ctrl+^ F4` opens the AH TUI.
 The follower is `keys:toggle-context-sidebar` (`F2`), the binding that
 Agent-Activity-TUI-PRD.md § Context Sidebar gives the same content, pending
 the operator's confirmation
-(issues/2026-11-09-svsb-areq3-does-not-name-the-key-that-follows-the-leader-to-open-the-context-breakdown.org).
+(issues/2026-11-09-the-status-bar-spec-does-not-name-the-keys-that-follow-the-leader-to-open-its-popups.org).
 The command palette lists it as "Show the context breakdown". A click on the
 segment opens the popup in either view of the live recorder.
 
@@ -385,28 +385,93 @@ Serves: SVSB-AREQ6.
   `tui.status-bar.cost = "real" | "api-equivalent"` (default `"real"`,
   [Configuration](#configuration)), and is also a command-palette entry.
 
+**As implemented (M5, 2026-11-10).**
+
+- The checkbox is the popup's first row (`[x] Show real cost`), so it stays
+  reachable on a short screen; `Space` or `Enter` toggles it, and so does a
+  click on it. Below it come the two figures, the shown one first, each with
+  its basis (the real figure: how many requests were served on an API key,
+  whose real cost is the API-equivalent, and how many on a plan without a
+  plan-cost estimate yet or by an unknown account, which make it `~`; the
+  API-equivalent figure: the price table's version), the lineage total and
+  the agent's own total when known, the spending rate in both figures over
+  the configured window, the sparkline, then the breakdowns by model, role,
+  token kind (API-equivalent) and account in the shown figure, and notes for
+  unpriced, partial or estimated figures.
+- The choice is written to the user configuration file through the
+  configuration writer, keeping the file's other keys and comments; a viewer
+  whose settings did not come from configuration keeps it for its life.
+- The command palette offers "Show the session cost" (opens the popup) and
+  "Show real cost" (toggles the checkbox). The popup's reach as a leader
+  follower ([Click targets and mouse](#click-targets-and-mouse)) is not
+  delivered yet: this section names no follower key for it, and the leader
+  itself is outside this campaign until LRK-AREQ2 is decided
+  (issues/2026-11-09-the-status-bar-spec-does-not-name-the-keys-that-follow-the-leader-to-open-its-popups.org).
+- The lineage total is shown in every view when the conversation continues
+  earlier sessions this machine recorded (LLM-Request-Capture.md LRC-AREQ2,
+  as implemented), with a note when some earlier session's cost could not be
+  read (a resumed recording viewed away from its daemon reads partial); Claude Code's own total, from its status line, is shown below it as
+  the cross-check, with a note that it is one. The plan-cost basis (`prior`,
+  `blended`, `measured`) arrives with the plan-cost estimate.
+
 ### Context breakdown
 
 Serves: SVSB-AREQ3.
 
-Shows, for the last main-conversation request, what
+Approved by the operator on 2026-11-11. Shows, for the last main-conversation
+request, what
 [LLM-Request-Capture.md § The context breakdown](LLM-Request-Capture.md#lrc-areq4)
-provides: occupancy against the window; the cached, written and uncached
-shares; the size of each part (system prompt, tool definitions per source,
-memory files, conversation messages, largest tool results and attachments),
-labelled as estimates; the cache lifetime, expiry and cost if cold; and the
-session's compactions with occupancy before and after. The Agent Activity
-view's `F2` context sidebar shows the same content.
+provides. The breakdown is **asked for, not pushed**: it is not carried on the
+event stream and the viewer never requests it per record. Two kinds of rows
+therefore appear:
 
-Until the proxy reports the breakdown (LRC-AREQ4), the popup shows the
-occupancy against the window, the cached, written and uncached shares and
-the output from the request's usage, and the compactions; the prompt parts
-and the cache lifetime, expiry and cost if cold read "not reported" rather
-than a figure (LRC-AREQ4 names their contents but not their shape, carrier
-or tokenizer: issues/2026-11-09-lrc-areq4-names-the-breakdown-s-contents-but-not-its-shape-carrier-or-tokenizer.org,
-on `agents` at 2d6b1810e). A partial or estimated ledger (LLM-Request-Capture.md
-LRC-AREQ1) says so at the bottom. The sidebar puts the same rows above its
-list of context files.
+- **From the usage records the viewer already holds, at once:** occupancy
+  against the window (the record's `contextWindowTokens` when it has one), the
+  cached, written and uncached shares and the output, and the session's
+  compactions with occupancy before and after (the viewer derives them from
+  the records whose role is `compaction`).
+- **From the breakdown endpoint, when the operator opens the popup (a click on
+  `N% ctx`, the leader followed by its key) or the Agent Activity view's `F2`
+  sidebar:** the files still in the context with their line ranges and tokens
+  (the primary list: `src/foo.rs 1-200, 410-460  3.1K`), the parts (system
+  prompt, tool definitions per set, memory files, conversation messages), the
+  largest tool results and attachments (named by tool and turn, never by
+  content), the cache lifetime, the time left before it expires and the cost if
+  cold. The cost if cold also prices an account switch (see the account popup).
+
+The viewer asks `GET /api/v1/sessions/{id}/context-breakdown`
+([REST API § Context Breakdown](REST-Service/API.md#context-breakdown)) for the
+request whose figure it shows, naming it by `requestId`. The answer may take
+seconds (the holder counts tokens), so:
+
+- the endpoint's rows show a **loading state** (`counting…`) while the
+  usage rows are already drawn;
+- an answer is kept per `(session, requestId)`, so reopening the popup for the
+  same request asks nothing; a main request that completes while the popup is
+  open marks the endpoint's rows `stale` (one request old, two, …) and offers
+  `r` to ask again. It does not ask by itself;
+- the time left before the cache expires is a duration at the moment of the
+  answer: the viewer counts it down against its own clock, corrected by the
+  answer's age, and shows `expired` at zero;
+- a count marked `estimated` is shown with a `~` and a footnote. A Claude
+  model's per-part and per-file counts are always estimates (Anthropic
+  publishes no tokenizer for current models, so each is the share of the
+  provider's exact prompt total that an offline tokenizer gives it); the parts
+  still sum to the provider's prompt tokens;
+- an error is shown in place of the endpoint's rows, in words, and never blocks
+  the usage rows: `the session has ended, so its request is no longer held` (a
+  recording or the replay viewer shows this at once and asks nothing for a
+  recording), `the request is no longer held` (evicted), `a newer request
+finished; press r` (the `409`), `the proxy did not answer`, `too many
+requests, try again in Ns`, and for a missing session or a user who may not
+  see it, the same `not available`.
+
+A partial or estimated ledger (LLM-Request-Capture.md LRC-AREQ1) says so at the
+bottom. The Agent Activity view's `F2` context sidebar puts the same rows above
+its list of context files; the files list of the breakdown replaces the
+sidebar's guessed grouping where an answer exists and the grouping
+(`agents_md`, `referenced_guide`, `requested`) stays as the fallback while it
+loads or when it is unavailable.
 
 ### Account popup
 
@@ -443,7 +508,11 @@ cost-rate-window = "5m"
 
 The keys live in the user configuration and follow the
 [layering of Configuration.md](Configuration.md); a repo or a session cannot
-set them. A template is the widgets' names in braces, in order, separated by
+set them. As implemented (M5): the viewer reads `cost` and
+`cost-rate-window` from the user file alone, and `ah config` validates them
+through the configuration schema (`[tui.status-bar]`, `cost` one of `real`,
+`api-equivalent`, `cost-rate-window` one of `1m` to `5m`); the template and
+drop-order keys arrive with SVSB-AREQ8. A template is the widgets' names in braces, in order, separated by
 spaces:
 
 | Widget                    | Segment                                                      |
@@ -522,6 +591,11 @@ sanitized as the host sanitizes all plugin text (no control sequences).
   `view/context_breakdown.rs`: the context breakdown's rows, the popup and the
   sidebar's copy of them; `crates/ah-llm-cost/src/occupancy.rs`: the
   occupancy and the windows.
+- `crates/ah-tui/src/view_model/cost_popup.rs` and `view/cost_popup.rs`: the
+  cost popup's rows and drawing; `crates/ah-llm-cost/src/session_cost.rs`: the
+  cost ledger, both figures and the spending rate; the cost and spending-rate
+  segments come from `SessionUsage::cost_segment`
+  (`view_model/context_breakdown.rs`).
 - `crates/ah-tui/src/view_model/session_indicators.rs`: indicator labels.
 - `crates/ah-tui/src/view/session_viewer.rs` (`live_status_dock`) and
   `view/agent_session_view.rs`: hit-zone registration.
