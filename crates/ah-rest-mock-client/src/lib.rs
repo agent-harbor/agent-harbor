@@ -1159,6 +1159,7 @@ impl ah_core::RestApiClient for MockRestClient {
             items: sessions,
             next_page: None,
             total: None,
+            offset: None,
         })
     }
 

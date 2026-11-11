@@ -36,7 +36,12 @@ async fn a_daemon_reads_one_session_list_at_a_time() {
         resynced(&sync, "hub-a", &hub) && resynced(&sync, "hub-b", &hub)
     })
     .await;
-    assert_eq!(hub.pages().len(), 6, "three pages each: {:?}", hub.pages());
+    assert_eq!(
+        hub.starts().len(),
+        6,
+        "three pages each: {:?}",
+        hub.starts()
+    );
     assert_eq!(
         hub.most_listing.load(Ordering::SeqCst),
         1,
@@ -53,7 +58,7 @@ async fn a_stuck_page_does_not_hold_up_another_server() {
     let sessions = real_sessions().await;
     let stuck = Arc::new(Hub {
         sessions: Mutex::new(sessions.clone()),
-        hang_page: Mutex::new(Some(1)),
+        hang_start: Mutex::new(Some(0)),
         ..Hub::default()
     });
     let healthy = Arc::new(Hub {
@@ -70,7 +75,7 @@ async fn a_stuck_page_does_not_hold_up_another_server() {
 
     // `hub-b` joins while `hub-a`'s resync waits on its stuck page.
     eventually(Duration::from_secs(10), "hub-a's page 1 stuck", || {
-        stuck.pages() == [1] && stuck.listing.load(Ordering::SeqCst) == 1
+        stuck.starts() == [0] && stuck.listing.load(Ordering::SeqCst) == 1
     })
     .await;
     pool.reconcile(&BTreeMap::from([
@@ -117,8 +122,8 @@ async fn a_page_slower_than_the_timeout_is_read_on_a_later_attempt() {
     })
     .await;
     assert_eq!(
-        hub.pages(),
-        vec![1, 1],
+        hub.starts(),
+        vec![0, 0],
         "one timeout, then the page is read"
     );
 }

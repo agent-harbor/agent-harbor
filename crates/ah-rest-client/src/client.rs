@@ -3646,6 +3646,7 @@ mod tests {
             task_id: None,
             page: Some(2),
             per_page: Some(25),
+            offset: None,
         };
 
         let params = client.build_query_params(&filters);

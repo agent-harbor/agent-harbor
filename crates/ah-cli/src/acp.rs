@@ -884,6 +884,7 @@ mod tests {
                 items,
                 next_page: None,
                 total: Some(2),
+                offset: None,
             })
         }
 
