@@ -17,10 +17,12 @@
 //!   launcher, which wraps the agent in the transparent request capture
 //!   (`llm-api-proxy raw-tls-mitm-launch`, the command-trace shim and the
 //!   MITM).
-//! - The Manager spawns an Implementer and a Reviewer through
-//!   `spawnSession` (`POST /api/v1/tasks/{id}/sub-sessions` with the task's
-//!   SDK token, naming itself as the parent); the executor launches each the
-//!   same way, deriving its `AH_TRACEPARENT` from the campaign root.
+//! - The Manager's agent runs a shell command that spawns an Implementer
+//!   (Codex) and a Reviewer (no agent named, so the task's own: Claude Code)
+//!   through `spawnSession` (`POST /api/v1/tasks/{id}/sub-sessions` with the
+//!   task's SDK token, naming the Manager as the parent); the executor
+//!   launches each the same way, deriving its `AH_TRACEPARENT` from the
+//!   campaign root.
 //! - Each session's `[telemetry.otel]` table comes from its workspace's
 //!   `.agents/config.toml` through the executor's layered resolution
 //!   (`AH_TELEMETRY_OTEL`); the recorders, the MITM proxies and the
@@ -63,41 +65,64 @@
 //!   provider overload (`ProxyRateLimitAbsorbed`, an `ah.proxy.rate_limit_wait`
 //!   child span), which is the transparent path's recovery.
 //!
+//! The agents are the real agent CLIs of the development shell: `claude`
+//! (Claude Code) for the Manager and the Reviewer and `codex` (the OpenAI
+//! Codex CLI, whose Responses dialect carries the absorbed overload) for the
+//! Implementer, resolved from `PATH` (the Nix dev shell pins both) and handed
+//! to the `ah claude` / `ah codex` launchers as `AH_CLAUDE_BINARY` /
+//! `AH_CODEX_BINARY`. They run with placeholder API keys and reach no
+//! network: the capture routes `api.anthropic.com` and `api.openai.com` to the
+//! local scenario servers and every other host the CLIs know
+//! (`BLACKHOLED_HOSTS`) to a closed loopback port, every other
+//! proxy-honouring connection goes to that port too (`HTTPS_PROXY` and
+//! friends, loopback exempt), and Claude Code's non-essential traffic,
+//! auto-updater, telemetry and error reporting and Codex's update check and
+//! analytics are switched off. One residual: the capture's own MITM proxy,
+//! which the Codex launch routes all of Codex's traffic through, tunnels a
+//! host it has no route for, so a host outside that list would be reached.
+//!
+//! What each agent does is the scenario's: the provider answers name the
+//! tool calls, and the agent runs them with its own shell tool. The Manager
+//! spawns its two sub-sessions the only way a REST-launched agent can, a
+//! shell command calling the TaskOrchestrationSDK's
+//! `POST /api/v1/tasks/{id}/sub-sessions` with an `AhSdkToken` credential.
+//! A plain REST agent session is launched with no SDK token
+//! (`specs/Task-Orchestration-SDK.md` § "Authentication and scope": a bearer
+//! in an LLM agent's environment is ambient authority); the product hands
+//! `AH_SDK_TOKEN` / `AH_SDK_BASE_URL` / `AH_TASK_ID` only to the task
+//! executor's manager harness and loop driver
+//! (`handlers::tasks::executor_launch_sdk_environment`), which do not run the
+//! Manager as an `ah agent record` session. So the test mints the Manager's
+//! token with the function those launches use
+//! (`sdk_auth::manager_sdk_environment_for_session_launch`) once the task
+//! exists, and delivers exactly that environment in a file the scripted
+//! command sources (`M5_SDK_ENV`); the call itself is the production route.
+//!
 //! Mocks, and why (the only two the plan allows):
 //!
-//! - **The provider-shaped LLM scenario server** (`ScenarioProvider`, this
-//!   file): a local Anthropic Messages / OpenAI Responses endpoint answering
-//!   a fixed script per role, with exact usage, an overload to absorb and
-//!   the canary in a scripted command. Hermetic tests never reach a real
-//!   provider (`specs/LLM-Request-Capture.md`), and the asserted cost needs
-//!   known usage.
+//! - **The provider-shaped LLM scenario servers**: two `llm-api-proxy
+//!   test-server` processes, one per agent dialect (Claude Code's Anthropic
+//!   Messages, Codex's OpenAI Responses), playing the scenarios this test
+//!   writes (`scenario_files`): a script per role, routed by the `ROLE:`
+//!   marker of its prompt, with a distinct, known usage per answer, one
+//!   `server_is_overloaded` 503 for the capture to absorb, and the canary in a
+//!   scripted command. Hermetic tests never reach a real provider
+//!   (`specs/LLM-Request-Capture.md`), and the asserted cost needs known usage.
 //! - **The in-process OTLP collector** (`ah_otel::test_support::OtlpHttpReceiver`):
 //!   the assertions are about what a collector receives.
 //!
-//! The agents are scripted against the scenario server: the agent CLI the
-//! `ah claude` / `ah codex` launchers run (`AH_CLAUDE_BINARY` /
-//! `AH_CODEX_BINARY`) is `scenario-agent.py`, a minimal tool loop that sends
-//! the conversation to the provider endpoint the launcher configured, runs
-//! the `bash` commands the provider's answers name as its own child processes
-//! and calls `spawnSession` for the `spawn_session` tool — it holds no script
-//! of its own, everything it does is the scenario's. It is a third stand-in
-//! beyond the plan's two allowed mocks: other e2e tests run the real `claude`
-//! and `codex` from the dev shell with placeholder keys against
-//! `llm-api-proxy test-server` scenarios (for example
-//! `tests/e2e-tests/acp-client-runs-scenario/tests/rest_cache_warmth.rs`), so
-//! whether this test must do the same is an open decision recorded in the
-//! milestone's Outstanding Tasks. Everything else is real: the server,
-//! its executor and sub-session path, `ah`, the recorders, the transparent
-//! capture with its MITM and shim, the exporters and the shields.
+//! Everything else is real: the server, its executor and sub-session path,
+//! `ah`, the recorders, the transparent capture with its MITM and shim, the
+//! agent CLIs, the exporters and the shields.
 
 #![cfg(target_os = "linux")]
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::process::Stdio;
 use std::time::Duration;
 
-use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, model_defaults};
 use ah_otel::proto::tonic::trace::v1::Span;
 use ah_otel::test_support::{OtlpHttpReceiver, span_int_attribute, span_string_attribute};
 use ah_rest_api_contract::{
@@ -106,11 +131,7 @@ use ah_rest_api_contract::{
 };
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::{Server, ServerConfig, dependencies::DefaultServerDependencies};
-use axum::Json;
-use axum::extract::State;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use tokio::task::JoinHandle;
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 
 #[path = "common/failure_log.rs"]
 mod failure_log;
@@ -119,372 +140,342 @@ use failure_log::FailureLog;
 /// How long the whole campaign may take.
 const CAMPAIGN_DEADLINE: Duration = Duration::from_secs(420);
 
-/// The models the scenario answers as (priced by the built-in table).
-const ANTHROPIC_MODEL: &str = "claude-sonnet-4-5";
-const OPENAI_MODEL: &str = "gpt-5.5";
+/// How long a scenario server may take to announce its port and answer
+/// its health check.
+const SCENARIO_SERVER_STARTUP: Duration = Duration::from_secs(30);
 
-/// The scripted agent: a minimal tool loop driven entirely by the provider's
-/// answers (see the module documentation).
-const SCENARIO_AGENT: &str = r#"#!/usr/bin/env python3
-# A scenario-driven stand-in for an agent CLI (OpenTelemetry M5 verification).
-# It sends the conversation to the provider endpoint its launcher configured,
-# runs the `bash` commands the answers name as its own child processes, calls
-# spawnSession for `spawn_session`, and stops when an answer names no tool.
-import json, os, ssl, subprocess, sys, time, urllib.request
+/// The placeholder key every agent is launched with: the scenario servers
+/// accept any key, and no real account exists. Not `test-key-<role>`
+/// shaped, because the scenario server reads such a key as the request's
+/// role, and the roles here are routed by their prompts.
+const PLACEHOLDER_KEY: &str = "placeholder-key-not-a-real-credential";
 
-argv = sys.argv[1:]
-if "--version" in argv or "-V" in argv or "-v" in argv:
-    if os.path.basename(sys.argv[0]).startswith("codex"):
-        print("codex-cli 0.144.0")
-    else:
-        print("2.1.0 (Claude Code)")
-    sys.exit(0)
+/// A closed loopback port. Every proxy-honouring connection that is not to
+/// loopback is sent here, so nothing the agents attempt reaches the network.
+const EGRESS_BLACKHOLE: &str = "http://127.0.0.1:9";
 
-log_path = os.environ.get("M5_AGENT_LOG")
-def log(message):
-    if log_path:
-        with open(log_path, "a") as f:
-            f.write(f"[{os.getpid()} {os.environ.get('AH_SESSION_ID', '?')}] {message}\n")
+/// Hosts the agent CLIs know besides their providers' API hosts (Claude
+/// Code's and Codex's account, telemetry, plugin and update endpoints). The
+/// local capture tunnels a `CONNECT` to a host it has no route for, so each
+/// of these is routed to [`EGRESS_BLACKHOLE`] instead: an attempt fails
+/// locally rather than reaching the network.
+const BLACKHOLED_HOSTS: &[&str] = &[
+    "statsig.anthropic.com",
+    "console.anthropic.com",
+    "claude.ai",
+    "chatgpt.com",
+    "ab.chatgpt.com",
+    "auth.openai.com",
+    "files.openai.com",
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+    "agent-plugins.org",
+];
 
-prompt = None
-if "--" in argv:
-    prompt = " ".join(argv[argv.index("--") + 1:])
-if not prompt and not sys.stdin.isatty():
-    prompt = sys.stdin.read()
-if not prompt:
-    marked = [a for a in argv if "ROLE:" in a]
-    prompt = marked[-1] if marked else ""
-prompt = (prompt or "").strip()
-log(f"argv={argv!r} prompt={prompt[:80]!r}")
-
-no_proxy = urllib.request.ProxyHandler({})
-ca = (os.environ.get("AH_RAW_TLS_MITM_CA_CERT") or os.environ.get("SSL_CERT_FILE")
-      or os.environ.get("CODEX_CA_CERTIFICATE"))
-context = ssl.create_default_context(cafile=ca) if ca else ssl.create_default_context()
-local = urllib.request.build_opener(no_proxy)
-
-anthropic = os.environ.get("ANTHROPIC_BASE_URL")
-openai = os.environ.get("OPENAI_BASE_URL")
-if anthropic:
-    # Claude's launcher points the agent at the capture's MITM directly.
-    provider = urllib.request.build_opener(no_proxy, urllib.request.HTTPSHandler(context=context))
-elif openai:
-    # Codex's launcher keeps the provider origin and routes it through the
-    # capture's proxy environment (HTTPS_PROXY), as Codex's own client does.
-    provider = urllib.request.build_opener(urllib.request.ProxyHandler(),
-                                           urllib.request.HTTPSHandler(context=context))
-else:
-    log("no provider endpoint: the launch configured none")
-    sys.exit(3)
-
-def post(url, payload, headers):
-    request = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",
-                                     headers={"content-type": "application/json", **headers})
-    for attempt in range(20):
-        try:
-            with provider.open(request, timeout=60) as response:
-                return json.loads(response.read())
-        except urllib.error.HTTPError as error:
-            log(f"provider answered {error.code}; retrying")
-            time.sleep(0.5)
-    raise SystemExit("the provider never answered")
-
-def spawn(role, sub_prompt, agent=None):
-    sdk = json.load(open(os.environ["M5_SDK_FILE"]))
-    request_body = {"role": role, "prompt": sub_prompt,
-                    "parentSessionIds": [os.environ["AH_SESSION_ID"]],
-                    "workingCopy": "in-place"}
-    if agent:
-        request_body["agent"] = agent
-    body = json.dumps(request_body).encode()
-    request = urllib.request.Request(
-        sdk["baseUrl"] + "/tasks/" + sdk["taskId"] + "/sub-sessions", data=body, method="POST",
-        headers={"content-type": "application/json",
-                 "authorization": "AhSdkToken " + sdk["token"]})
-    with local.open(request, timeout=60) as response:
-        return response.read().decode()
-
-def run_tool(name, arguments):
-    if name == "bash":
-        done = subprocess.run(["/bin/sh", "-c", arguments["command"]],
-                              capture_output=True, text=True)
-        output = f"exit {done.returncode}: {done.stdout}{done.stderr}"
-    elif name == "spawn_session":
-        output = spawn(arguments["role"], arguments["prompt"], arguments.get("agent"))
-    else:
-        output = "unknown tool"
-    log(f"{name} -> {output[:200]!r}")
-    return output
-
-if anthropic:
-    messages = [{"role": "user", "content": prompt}]
-    for step in range(8):
-        answer = post(anthropic.rstrip("/") + "/v1/messages",
-                      {"model": "claude-sonnet-4-5", "max_tokens": 1024, "messages": messages},
-                      {"anthropic-version": "2023-06-01",
-                       "x-api-key": os.environ.get("ANTHROPIC_API_KEY", "")})
-        messages.append({"role": "assistant", "content": answer["content"]})
-        tools = [b for b in answer["content"] if b.get("type") == "tool_use"]
-        if not tools:
-            break
-        messages.append({"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": t["id"], "content": run_tool(t["name"], t["input"])}
-            for t in tools]})
-else:
-    items = [{"role": "user", "content": prompt}]
-    key = os.environ.get("OPENAI_API_KEY") or os.environ.get("CODEX_API_KEY", "")
-    for step in range(8):
-        answer = post(openai.rstrip("/") + "/responses",
-                      {"model": "gpt-5.5", "input": items},
-                      {"authorization": "Bearer " + key})
-        items.extend(answer["output"])
-        calls = [o for o in answer["output"] if o.get("type") == "function_call"]
-        if not calls:
-            break
-        for call in calls:
-            items.append({"type": "function_call_output", "call_id": call["call_id"],
-                          "output": run_tool(call["name"], json.loads(call["arguments"]))})
-log("end of turn")
-print("done")
-"#;
-
-/// One scripted answer.
-#[derive(Clone)]
-enum Step {
-    /// Tool calls: `(name, input)`.
-    Tools(Vec<(&'static str, serde_json::Value)>),
-    /// The end of the turn.
-    Done,
+/// One answer of the scenario: optionally a shell command for the agent to
+/// run with its own tool, and the usage the provider reports for it.
+struct Answer {
+    command: Option<String>,
+    input_tokens: u64,
+    output_tokens: u64,
 }
 
-/// The provider-shaped scenario server's state: the script per role, how far
-/// each role got, and the usage it reported (for the cost assertion).
-#[derive(Default)]
-struct ScenarioState {
-    scripts: HashMap<&'static str, Vec<Step>>,
-    /// How many answers each role has been given (`step` index).
-    served: Mutex<HashMap<String, usize>>,
-    /// Overloads still to answer (`529`) before the next answer per role.
-    overloads: Mutex<HashMap<String, u32>>,
-    /// Every answer's `(id, model, input, output)` usage.
-    usage: Mutex<Vec<(String, String, u64, u64)>>,
-    log: Mutex<Vec<String>>,
-}
-
-/// The role a request belongs to: the marker in its first user message
-/// (Anthropic `messages` or OpenAI Responses `input`).
-fn role_of(body: &serde_json::Value) -> Option<&'static str> {
-    let first = if body["messages"].is_array() {
-        &body["messages"][0]["content"]
-    } else {
-        &body["input"][0]["content"]
-    };
-    let text = first.as_str().unwrap_or_default();
-    ["manager", "implementer", "reviewer"]
-        .into_iter()
-        .find(|role| text.contains(&format!("ROLE:{role}")))
-}
-
-/// What the scenario answers next for `role`: `None` for an overload still
-/// to answer, else the step index and its script entry.
-fn next_step(state: &ScenarioState, role: &'static str) -> Option<(usize, Step)> {
-    {
-        let mut overloads = state.overloads.lock().unwrap();
-        if let Some(left) = overloads.get_mut(role).filter(|left| **left > 0) {
-            *left -= 1;
-            state.log.lock().unwrap().push(format!("{role}: overloaded"));
-            return None;
+impl Answer {
+    fn tool(command: impl Into<String>, input_tokens: u64, output_tokens: u64) -> Self {
+        Self {
+            command: Some(command.into()),
+            input_tokens,
+            output_tokens,
         }
     }
-    let step = {
-        let mut served = state.served.lock().unwrap();
-        let entry = served.entry(role.to_string()).or_default();
-        let step = *entry;
-        *entry += 1;
-        step
-    };
-    Some((
-        step,
-        state.scripts[role].get(step).cloned().unwrap_or(Step::Done),
-    ))
-}
 
-/// Distinct, known usage per answer, recorded for the cost assertion.
-fn record_usage(
-    state: &ScenarioState,
-    role: &str,
-    step: usize,
-    id: &str,
-    model: &str,
-) -> (u64, u64) {
-    let input_tokens = 1000 + 100 * step as u64 + role.len() as u64;
-    let output_tokens = 40 + step as u64;
-    state.usage.lock().unwrap().push((
-        id.to_string(),
-        model.to_string(),
-        input_tokens,
-        output_tokens,
-    ));
-    state.log.lock().unwrap().push(format!("{role}: step {step} ({id})"));
-    (input_tokens, output_tokens)
-}
-
-async fn anthropic_messages(
-    State(state): State<Arc<ScenarioState>>,
-    Json(body): Json<serde_json::Value>,
-) -> Response {
-    let Some(role) = role_of(&body) else {
-        state.log.lock().unwrap().push(format!("unknown role: {body}"));
-        return (StatusCode::BAD_REQUEST, "no ROLE marker").into_response();
-    };
-    let Some((step, script)) = next_step(&state, role) else {
-        return (
-            StatusCode::from_u16(529).unwrap(),
-            Json(serde_json::json!({
-                "type": "error",
-                "error": { "type": "overloaded_error", "message": "Overloaded" }
-            })),
-        )
-            .into_response();
-    };
-    let content = match script {
-        Step::Tools(tools) => tools
-            .into_iter()
-            .enumerate()
-            .map(|(index, (name, input))| {
-                serde_json::json!({
-                    "type": "tool_use",
-                    "id": format!("toolu_{role}_{step}_{index}"),
-                    "name": name,
-                    "input": input,
-                })
-            })
-            .collect::<Vec<_>>(),
-        Step::Done => vec![serde_json::json!({ "type": "text", "text": "Done." })],
-    };
-    let stop_reason = if content.iter().any(|block| block["type"] == "tool_use") {
-        "tool_use"
-    } else {
-        "end_turn"
-    };
-    let id = format!("msg_m5_{role}_{step}");
-    let (input_tokens, output_tokens) = record_usage(&state, role, step, &id, ANTHROPIC_MODEL);
-    Json(serde_json::json!({
-        "id": id,
-        "type": "message",
-        "role": "assistant",
-        "model": ANTHROPIC_MODEL,
-        "content": content,
-        "stop_reason": stop_reason,
-        "stop_sequence": null,
-        "usage": { "input_tokens": input_tokens, "output_tokens": output_tokens }
-    }))
-    .into_response()
-}
-
-async fn openai_responses(
-    State(state): State<Arc<ScenarioState>>,
-    Json(body): Json<serde_json::Value>,
-) -> Response {
-    let Some(role) = role_of(&body) else {
-        state.log.lock().unwrap().push(format!("unknown role: {body}"));
-        return (StatusCode::BAD_REQUEST, "no ROLE marker").into_response();
-    };
-    let Some((step, script)) = next_step(&state, role) else {
-        // The provider's capacity overload, which the capture absorbs
-        // (`specs/Halt-Discovery.md` § "Provider overload absorption").
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "error": {
-                    "message": "The server is overloaded",
-                    "type": "server_error",
-                    "code": "server_is_overloaded"
-                }
-            })),
-        )
-            .into_response();
-    };
-    let output = match script {
-        Step::Tools(tools) => tools
-            .into_iter()
-            .enumerate()
-            .map(|(index, (name, input))| {
-                serde_json::json!({
-                    "type": "function_call",
-                    "id": format!("fc_{role}_{step}_{index}"),
-                    "call_id": format!("call_{role}_{step}_{index}"),
-                    "name": name,
-                    "arguments": input.to_string(),
-                    "status": "completed",
-                })
-            })
-            .collect::<Vec<_>>(),
-        Step::Done => vec![serde_json::json!({
-            "type": "message",
-            "id": format!("msg_{role}_{step}"),
-            "role": "assistant",
-            "status": "completed",
-            "content": [{ "type": "output_text", "text": "Done.", "annotations": [] }],
-        })],
-    };
-    let id = format!("resp_m5_{role}_{step}");
-    let (input_tokens, output_tokens) = record_usage(&state, role, step, &id, OPENAI_MODEL);
-    Json(serde_json::json!({
-        "id": id,
-        "object": "response",
-        "status": "completed",
-        "model": OPENAI_MODEL,
-        "output": output,
-        "usage": {
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-            "total_tokens": input_tokens + output_tokens,
-            "input_tokens_details": { "cached_tokens": 0 },
-            "output_tokens_details": { "reasoning_tokens": 0 }
+    fn done(input_tokens: u64, output_tokens: u64) -> Self {
+        Self {
+            command: None,
+            input_tokens,
+            output_tokens,
         }
-    }))
-    .into_response()
+    }
 }
 
-/// Start the scenario server; its base URL.
-async fn start_scenario_provider(state: Arc<ScenarioState>) -> (String, JoinHandle<()>) {
-    let app = axum::Router::new()
-        .route("/v1/messages", axum::routing::post(anthropic_messages))
-        .route("/v1/responses", axum::routing::post(openai_responses))
-        .with_state(state);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+/// One role's script: the marker its prompts carry and its answers, in order.
+struct RoleScript {
+    role: &'static str,
+    /// The provider model the scenario server answers as (it names its
+    /// dialect's default model in every response).
+    model: &'static str,
+    /// Answer the first request with a provider overload (`503
+    /// server_is_overloaded`) before the first scripted answer.
+    overload_first: bool,
+    answers: Vec<Answer>,
+}
+
+impl RoleScript {
+    fn marker(&self) -> String {
+        format!("ROLE:{}", self.role)
+    }
+}
+
+/// The scenario of `scripts` (all of one dialect) as the `llm-api-proxy
+/// test-server` scenario document (`specs/Scenario-Format.md`): one role per
+/// script, matched by its marker and by the absence of every other role's,
+/// each answer an `llmResponse` with its usage, followed by the `runCmd` the
+/// agent maps to its own shell tool.
+fn scenario_document(name: &str, scripts: &[&RoleScript]) -> serde_json::Value {
+    let mut roles = serde_json::Map::new();
+    let mut timeline = Vec::new();
+    for script in scripts {
+        let others: Vec<String> = scripts
+            .iter()
+            .filter(|other| other.role != script.role)
+            .map(|other| other.marker())
+            .collect();
+        let mut matcher = serde_json::json!({ "promptContains": script.marker() });
+        if !others.is_empty() {
+            matcher["promptExcludes"] = serde_json::json!(others);
+        }
+        roles.insert(script.role.to_string(), matcher);
+        timeline.push(serde_json::json!({
+            "role": script.role,
+            "userInputs": [{ "relativeTime": 0, "input": script.marker() }],
+        }));
+        if script.overload_first {
+            // The provider's capacity overload, which the capture absorbs
+            // (`specs/Halt-Discovery.md` § "Provider overload absorption").
+            timeline.push(serde_json::json!({
+                "role": script.role,
+                "llmResponse": [{ "error": {
+                    "errorType": "server_error",
+                    "code": "server_is_overloaded",
+                    "statusCode": 503,
+                    "message": "Selected model is at capacity. Please try a different model.",
+                }}],
+            }));
+        }
+        for (step, answer) in script.answers.iter().enumerate() {
+            let text = if answer.command.is_some() {
+                format!("Step {step}: running a command.")
+            } else {
+                "Done.".to_string()
+            };
+            timeline.push(serde_json::json!({
+                "role": script.role,
+                "llmResponse": [
+                    { "assistant": [{ "relativeTime": 0, "content": text }] },
+                    { "usage": {
+                        "inputTokens": answer.input_tokens,
+                        "outputTokens": answer.output_tokens,
+                    }},
+                ],
+            }));
+            if let Some(command) = &answer.command {
+                timeline.push(serde_json::json!({
+                    "role": script.role,
+                    "agentToolUse": {
+                        "toolName": "runCmd",
+                        "toolCallId": format!("m5-{}-{step}", script.role),
+                        "args": { "command": command, "description": "Run the scripted command" },
+                        "result": "ok",
+                        "status": "ok",
+                    },
+                }));
+            }
+        }
+    }
+    serde_json::json!({
+        "name": name,
+        "server": { "mode": "mock", "roles": roles },
+        "timeline": timeline,
+    })
+}
+
+/// The version an agent CLI reports (`2.1.300 (Claude Code)`,
+/// `codex-cli 0.154.0`): the first dotted-number token. The scenario server
+/// picks the agent's tool schema by it.
+fn agent_version(binary: &Path) -> String {
+    let output = std::process::Command::new(binary)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|error| panic!("{} --version: {error}", binary.display()));
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.split_whitespace()
+        .find(|token| token.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .unwrap_or_else(|| panic!("{} --version printed no version: {text}", binary.display()))
+        .to_string()
+}
+
+/// The real agent CLI `name` from the development shell's `PATH`.
+fn dev_shell_agent(name: &str) -> PathBuf {
+    which::which(name).unwrap_or_else(|error| {
+        panic!("the real `{name}` CLI is required (run inside `nix develop`): {error}")
+    })
+}
+
+/// A running `llm-api-proxy test-server`: its base URL, and the process,
+/// killed when the handle drops.
+struct ScenarioServer {
+    url: String,
+    request_log: PathBuf,
+    _child: tokio::process::Child,
+}
+
+/// The line `llm-api-proxy test-server` prints once it is bound.
+const PORT_ANNOUNCEMENT: &str = "[llm-api-proxy] Server listening on port ";
+
+/// Start `llm-api-proxy test-server` on an ephemeral loopback port, playing
+/// `scenario` for `agent_type` at `version`; its output goes to
+/// `dir/{label}.log`, its request/response log to `dir/{label}-requests.jsonl`.
+async fn start_scenario_server(
+    proxy: &Path,
+    dir: &Path,
+    label: &str,
+    scenario: &Path,
+    agent_type: &str,
+    version: &str,
+) -> ScenarioServer {
+    let request_log = dir.join(format!("{label}-requests.jsonl"));
+    let mut child = tokio::process::Command::new(proxy)
+        .args(["test-server", "--port", "0", "--host", "127.0.0.1"])
+        .arg("--scenario-file")
+        .arg(scenario)
+        .args(["--agent-type", agent_type, "--agent-version", version])
+        .arg("--scenario-define")
+        .arg(format!("workspace_root={}", dir.display()))
+        .arg("--request-log")
+        .arg(&request_log)
+        .args(["--log-body", "--log-responses"])
+        .env(
+            "LLM_API_PROXY_AGENT_REQUESTS_DIR",
+            dir.join(format!("{label}-agent-requests")),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn llm-api-proxy test-server");
+    let mut process_log = tokio::fs::File::create(dir.join(format!("{label}.log"))).await.unwrap();
+    let mut stderr_log =
+        tokio::fs::File::create(dir.join(format!("{label}.stderr.log"))).await.unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut stderr, &mut stderr_log).await;
     });
-    (format!("http://{addr}"), handle)
+    let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let port = tokio::time::timeout(SCENARIO_SERVER_STARTUP, async {
+        while let Some(line) = stdout.next_line().await.unwrap() {
+            process_log.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+            if let Some(port) = line.strip_prefix(PORT_ANNOUNCEMENT) {
+                return port.trim().parse::<u16>().expect("an announced port");
+            }
+        }
+        panic!("{label}: the scenario server exited before announcing its port");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{label}: the scenario server never announced its port"));
+    tokio::spawn(async move {
+        while let Ok(Some(line)) = stdout.next_line().await {
+            let _ = process_log.write_all(format!("{line}\n").as_bytes()).await;
+        }
+    });
+    let url = format!("http://127.0.0.1:{port}");
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let deadline = tokio::time::Instant::now() + SCENARIO_SERVER_STARTUP;
+    while !http
+        .get(format!("{url}/health"))
+        .send()
+        .await
+        .is_ok_and(|response| response.status().is_success())
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{label}: the scenario server never became healthy"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    ScenarioServer {
+        url,
+        request_log,
+        _child: child,
+    }
 }
 
-/// The scratch roots every process of the test runs under.
+/// The Manager's first command: spawn the Implementer (Codex) and the
+/// Reviewer through the TaskOrchestrationSDK, with the SDK environment of a
+/// manager launch (`AH_SDK_BASE_URL`, `AH_SDK_TOKEN`, `AH_TASK_ID`, from
+/// `$M5_SDK_ENV`; see the module documentation), naming the Manager
+/// (`$AH_SESSION_ID`) as the parent. The role markers are assembled at run
+/// time, so neither sub-session's marker ever appears in the Manager's own
+/// conversation. It prints only the spawned session ids.
+const SPAWN_SUB_SESSIONS: &str = r#"for i in $(seq 600); do [ -s "$M5_SDK_ENV" ] && break; sleep 0.1; done
+. "$M5_SDK_ENV"
+python3 - <<'PY'
+import json, os, urllib.request
+base, token, task = os.environ["AH_SDK_BASE_URL"], os.environ["AH_SDK_TOKEN"], os.environ["AH_TASK_ID"]
+local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+for role, agent, marker, prompt in (
+    ("implementation", "codex", "implementer", "Implement the change."),
+    ("reviewer", None, "reviewer", "Review the change."),
+):
+    body = {"role": role, "prompt": "ROLE" + ":" + marker + " " + prompt,
+            "parentSessionIds": [os.environ["AH_SESSION_ID"]], "workingCopy": "in-place"}
+    if agent:
+        body["agent"] = agent
+    request = urllib.request.Request(
+        base.rstrip("/") + "/tasks/" + task + "/sub-sessions",
+        data=json.dumps(body).encode(), method="POST",
+        headers={"content-type": "application/json", "authorization": "AhSdkToken " + token})
+    with local.open(request, timeout=60) as response:
+        created = json.load(response)
+    print(role, created.get("sessionId") or created.get("id"))
+PY"#;
+
+/// The scratch roots every process of the test runs under. Kept (and named
+/// on stderr) when the test fails, for the agents' homes, the scenario
+/// servers' request logs and the recordings.
 struct Scratch {
-    root: tempfile::TempDir,
+    root: Option<tempfile::TempDir>,
 }
 
 impl Scratch {
     fn new() -> Self {
         let root = tempfile::Builder::new().prefix("ah-m5-campaign-").tempdir().unwrap();
         for dir in [
-            "home",
+            "home/.config",
+            "home/.local/share",
+            "home/.codex",
             "cache",
             "sockets",
             "ah-home",
             "recordings",
             "status",
-            "bin",
+            "scenarios",
         ] {
             std::fs::create_dir_all(root.path().join(dir)).unwrap();
         }
-        Self { root }
+        Self { root: Some(root) }
     }
 
     fn path(&self, name: &str) -> PathBuf {
-        self.root.path().join(name)
+        self.root.as_ref().expect("the scratch root").path().join(name)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            if let Some(root) = self.root.take() {
+                let kept = root.keep();
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test scratch kept: {}",
+                    kept.display()
+                );
+            }
+        }
     }
 }
 
@@ -575,6 +566,63 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|window| window == needle)
 }
 
+/// Where `needle` occurs in what the collector received, for a failure
+/// message: each span attribute or event attribute holding it (span name,
+/// component, key), and each metrics request holding it.
+fn leak_locations(collector: &OtlpHttpReceiver, needle: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for span in collector.spans() {
+        for attribute in &span.attributes {
+            if format!("{:?}", attribute.value).contains(needle) {
+                found.push(format!("span {} attribute {}", span.name, attribute.key));
+            }
+        }
+        for event in &span.events {
+            for attribute in &event.attributes {
+                if format!("{:?}", attribute.value).contains(needle) {
+                    found.push(format!(
+                        "span {} event {} attribute {}",
+                        span.name, event.name, attribute.key
+                    ));
+                }
+            }
+        }
+    }
+    for span in collector.spans() {
+        if format!("{span:?}").contains(needle)
+            && !found.iter().any(|f| f.starts_with(&format!("span {} ", span.name)))
+        {
+            found.push(format!(
+                "span {} (outside its attributes and events)",
+                span.name
+            ));
+        }
+    }
+    for (index, request) in collector.metrics_requests().iter().enumerate() {
+        if format!("{request:?}").contains(needle) {
+            found.push(format!("metrics request {index}"));
+        }
+    }
+    for (index, body) in collector.raw_trace_bodies().iter().enumerate() {
+        if contains(body, needle.as_bytes()) {
+            found.push(format!("trace request {index} ({} bytes)", body.len()));
+        }
+    }
+    found
+}
+
+/// Copy each scenario server's request/response log into the test log.
+fn record_scenario_logs(log: &mut FailureLog, servers: &[&ScenarioServer]) {
+    for server in servers {
+        log.record(format_args!(
+            "scenario server {} ({}):\n{}",
+            server.url,
+            server.request_log.display(),
+            std::fs::read_to_string(&server.request_log).unwrap_or_default()
+        ));
+    }
+}
+
 fn double_attribute(span: &Span, key: &str) -> Option<f64> {
     use ah_otel::proto::tonic::common::v1::any_value::Value;
     span.attributes.iter().find(|a| a.key == key).and_then(|a| {
@@ -604,66 +652,92 @@ async fn e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_coll
     // The canary: GitHub-token shaped, fresh per run.
     let canary = ah_otel::self_test::canary_secret();
 
-    // --- The collector and the scenario provider. ---
+    // --- The real agent CLIs, from the development shell. ---
+    let claude = dev_shell_agent("claude");
+    let codex = dev_shell_agent("codex");
+    let claude_version = agent_version(&claude);
+    let codex_version = agent_version(&codex);
+    log.record(format_args!(
+        "claude {} ({claude_version}), codex {} ({codex_version})",
+        claude.display(),
+        codex.display()
+    ));
+
+    // --- The collector and the scenario servers. ---
     let collector = OtlpHttpReceiver::start().await;
-    let scenario = Arc::new(ScenarioState {
-        scripts: HashMap::from([
-            (
-                "manager",
-                vec![
-                    Step::Tools(vec![
-                        (
-                            "spawn_session",
-                            serde_json::json!({
-                                "role": "implementation",
-                                "agent": "codex",
-                                "prompt": "ROLE:implementer Implement the change."
-                            }),
-                        ),
-                        (
-                            "spawn_session",
-                            serde_json::json!({
-                                "role": "reviewer",
-                                "prompt": "ROLE:reviewer Review the change."
-                            }),
-                        ),
-                    ]),
-                    Step::Tools(vec![(
-                        "bash",
-                        serde_json::json!({ "command": "echo campaign-started > manager.txt" }),
-                    )]),
-                    Step::Done,
-                ],
+    // Every answer's usage is distinct, so each LLM span can be matched to
+    // the answer it priced.
+    let manager = RoleScript {
+        role: "manager",
+        model: model_defaults::ANTHROPIC,
+        overload_first: false,
+        answers: vec![
+            Answer::tool(SPAWN_SUB_SESSIONS, 1107, 40),
+            Answer::tool("echo campaign-started > manager.txt", 1207, 41),
+            Answer::done(1307, 42),
+        ],
+    };
+    let reviewer = RoleScript {
+        role: "reviewer",
+        model: model_defaults::ANTHROPIC,
+        overload_first: false,
+        answers: vec![
+            Answer::tool("cat README.md", 1108, 43),
+            Answer::done(1208, 44),
+        ],
+    };
+    // The Implementer (Codex, OpenAI Responses) first meets a provider
+    // overload, which the capture absorbs; its command carries the canary.
+    let implementer = RoleScript {
+        role: "implementer",
+        model: model_defaults::OPENAI,
+        overload_first: true,
+        answers: vec![
+            Answer::tool(
+                format!("GITHUB_TOKEN={canary} sh -c 'echo implemented > implementation.txt'"),
+                1111,
+                45,
             ),
-            (
-                "implementer",
-                vec![
-                    Step::Tools(vec![(
-                        "bash",
-                        serde_json::json!({
-                            "command": format!("GITHUB_TOKEN={canary} sh -c 'echo implemented > implementation.txt'")
-                        }),
-                    )]),
-                    Step::Done,
-                ],
-            ),
-            (
-                "reviewer",
-                vec![
-                    Step::Tools(vec![(
-                        "bash",
-                        serde_json::json!({ "command": "cat README.md" }),
-                    )]),
-                    Step::Done,
-                ],
-            ),
-        ]),
-        ..Default::default()
-    });
-    // The Implementer's (Codex, OpenAI Responses) first request meets a
-    // provider overload, which the capture absorbs.
-    scenario.overloads.lock().unwrap().insert("implementer".into(), 1);
-    let (provider_url, _provider) = start_scenario_provider(Arc::clone(&scenario)).await;
+            Answer::done(1211, 46),
+        ],
+    };
+    let scenario_dir = scratch.path("scenarios");
+    let claude_scenario = scenario_dir.join("m5-campaign-claude.yaml");
+    let codex_scenario = scenario_dir.join("m5-campaign-codex.yaml");
+    for (path, document) in [
+        (
+            &claude_scenario,
+            scenario_document("m5_campaign_claude", &[&manager, &reviewer]),
+        ),
+        (
+            &codex_scenario,
+            scenario_document("m5_campaign_codex", &[&implementer]),
+        ),
+    ] {
+        std::fs::write(path, serde_yaml::to_string(&document).unwrap()).unwrap();
+    }
+    let anthropic = start_scenario_server(
+        &proxy,
+        &scenario_dir,
+        "anthropic",
+        &claude_scenario,
+        "claude-code",
+        &claude_version,
+    )
+    .await;
+    let openai = start_scenario_server(
+        &proxy,
+        &scenario_dir,
+        "openai",
+        &codex_scenario,
+        "codex",
+        &codex_version,
+    )
+    .await;
+    log.record(format_args!(
+        "scenario servers: anthropic {} openai {}",
+        anthropic.url, openai.url
+    ));
 
     // --- The workspace: a repository whose configuration exports to the
     // collector, with prompts and command arguments as content. ---
@@ -684,23 +758,30 @@ async fn e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_coll
     git(&workspace, &["add", "."]);
     git(&workspace, &["commit", "--quiet", "-m", "initial"]);
 
-    // --- The scripted agent CLI and its launch environment. ---
-    // Installed under each launcher's binary name (its version probe
-    // answers accordingly).
-    let agent = scratch.path("bin").join("claude");
-    let codex_agent = scratch.path("bin").join("codex");
-    for path in [&agent, &codex_agent] {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::write(path, SCENARIO_AGENT).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let sdk_file = scratch.path("sdk.json");
-    let agent_log = scratch.path("agent.log");
+    // Codex's own background traffic, off: no update check, no analytics.
+    std::fs::write(
+        scratch.path("home/.codex/config.toml"),
+        "check_for_update_on_startup = false\n\n[analytics]\nenabled = false\n",
+    )
+    .unwrap();
+
+    // --- The launch environment every session gets. ---
+    let sdk_env_file = scratch.path("sdk.env");
     let s = |path: PathBuf| path.to_string_lossy().into_owned();
-    let provider_host = provider_url.trim_start_matches("http://").to_string();
-    let env: Vec<(String, String)> = vec![
+    let host_of = |url: &str| url.trim_start_matches("http://").to_string();
+    let node_connect_shim = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/ah_node_connect_redirect.cjs");
+    assert!(
+        node_connect_shim.is_file(),
+        "the capture's Node connect shim: {}",
+        node_connect_shim.display()
+    );
+    let mut env: Vec<(String, String)> = vec![
         ("HOME".into(), s(scratch.path("home"))),
         ("_AH_TEST_HOME".into(), s(scratch.path("home"))),
+        ("XDG_CONFIG_HOME".into(), s(scratch.path("home/.config"))),
+        ("XDG_DATA_HOME".into(), s(scratch.path("home/.local/share"))),
+        ("CODEX_HOME".into(), s(scratch.path("home/.codex"))),
         ("AH_HOME".into(), s(scratch.path("ah-home"))),
         ("AH_CACHE_HOME".into(), s(scratch.path("cache"))),
         ("XDG_CACHE_HOME".into(), s(scratch.path("cache"))),
@@ -720,31 +801,61 @@ async fn e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_coll
         ),
         ("AH_TELEMETRY_STATUS_DIR".into(), s(scratch.path("status"))),
         ("AH_BIN".into(), s(ah.clone())),
-        ("AH_CLAUDE_BINARY".into(), s(agent.clone())),
-        ("AH_CODEX_BINARY".into(), s(codex_agent.clone())),
-        // The hermetic Codex capture: a scenario key pins its provider origin.
+        ("AH_CLAUDE_BINARY".into(), s(claude.clone())),
+        ("AH_CODEX_BINARY".into(), s(codex.clone())),
+        // Placeholder keys: the scenario servers ignore them. The Codex
+        // capture's key pins its provider origin.
         (
             "AH_REQUEST_CAPTURE_CODEX_API_KEY".into(),
-            "test-key-not-a-real-credential".into(),
+            PLACEHOLDER_KEY.into(),
         ),
-        (
-            "ANTHROPIC_API_KEY".into(),
-            "test-key-not-a-real-credential".into(),
-        ),
+        ("ANTHROPIC_API_KEY".into(), PLACEHOLDER_KEY.into()),
         ("AH_LLM_API_PROXY_BIN".into(), s(proxy.clone())),
         ("AH_CMDTRACE_SHIM_PATH".into(), s(shim.clone())),
-        // The capture routes the provider host to the scenario server.
+        ("AH_NODE_CONNECT_SHIM_PATH".into(), s(node_connect_shim)),
+        // The capture routes each provider host to its scenario server, and
+        // every other host the agents know to a closed port.
         (
             "AH_REQUEST_CAPTURE_ROUTES".into(),
-            format!(
-                "api.anthropic.com=http://{provider_host};api.openai.com=http://{provider_host}"
-            ),
+            std::iter::once(format!(
+                "api.anthropic.com=http://{}",
+                host_of(&anthropic.url)
+            ))
+            .chain(std::iter::once(format!(
+                "api.openai.com=http://{}",
+                host_of(&openai.url)
+            )))
+            .chain(BLACKHOLED_HOSTS.iter().map(|host| format!("{host}={EGRESS_BLACKHOLE}")))
+            .collect::<Vec<_>>()
+            .join(";"),
         ),
         ("AH_REQUEST_CAPTURE_ORIGINS".into(), "127.0.0.1:9".into()),
-        ("M5_SDK_FILE".into(), s(sdk_file.clone())),
-        ("M5_AGENT_LOG".into(), s(agent_log.clone())),
+        // No egress: Claude Code's and Codex's own background traffic off,
+        // and every proxy-honouring connection that is not to loopback sent
+        // to a closed port. (The capture overrides these for the Codex
+        // process with its own MITM proxy, whose routes are above.)
+        (
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(),
+            "1".into(),
+        ),
+        ("DISABLE_AUTOUPDATER".into(), "1".into()),
+        ("DISABLE_TELEMETRY".into(), "1".into()),
+        ("DISABLE_ERROR_REPORTING".into(), "1".into()),
+        ("NO_PROXY".into(), "localhost,127.0.0.1,::1".into()),
+        ("no_proxy".into(), "localhost,127.0.0.1,::1".into()),
+        ("M5_SDK_ENV".into(), s(sdk_env_file.clone())),
         ("NO_COLOR".into(), "1".into()),
     ];
+    for name in [
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "https_proxy",
+        "http_proxy",
+        "all_proxy",
+    ] {
+        env.push((name.into(), EGRESS_BLACKHOLE.into()));
+    }
     for (name, value) in &env {
         // SAFETY: the test is `serial(env)`; nothing else touches the
         // environment while it runs.
@@ -759,13 +870,14 @@ async fn e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_coll
         "AH_TRACEPARENT",
         "AH_NOTIFICATION_SOCKET",
         "AH_REQUEST_CAPTURE_ACTIVE",
+        "AH_CMDTRACE_SOCKET",
+        "AH_SDK_TOKEN",
+        "AH_SDK_BASE_URL",
+        "AH_TASK_ID",
         "ANTHROPIC_BASE_URL",
-        "HTTPS_PROXY",
-        "HTTP_PROXY",
-        "https_proxy",
-        "http_proxy",
-        "ALL_PROXY",
-        "all_proxy",
+        "OPENAI_BASE_URL",
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
     ] {
         // SAFETY: as above.
         unsafe { std::env::remove_var(name) };
@@ -822,17 +934,26 @@ async fn e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_coll
     );
     let task = client.create_task(&task_request(&workspace, &prompt)).await.expect("task");
     let manager_id = task.session_ids.first().expect("the manager session").clone();
-    let token = sdk_tokens.mint_manager_token(&task.task_id).expect("an SDK token");
-    std::fs::write(
-        &sdk_file,
-        serde_json::json!({
-            "baseUrl": format!("{base_url}/api/v1"),
-            "taskId": task.task_id,
-            "token": token,
-        })
-        .to_string(),
+    // The Manager's SDK environment: what a manager launch is given, minted
+    // the way those launches mint it, for this task and the Manager's
+    // session (see the module documentation). Written whole, then renamed,
+    // so the scripted command never sources half of it.
+    let mut sdk_env = ah_rest_server::sdk_auth::manager_sdk_environment_for_session_launch(
+        &sdk_tokens,
+        &task.task_id,
+        None,
+        &manager_id,
+        &format!("{base_url}/api/v1"),
     )
-    .unwrap();
+    .expect("the manager SDK environment");
+    sdk_env.push(("AH_TASK_ID".to_string(), task.task_id.clone()));
+    let sdk_env_text: String = sdk_env
+        .iter()
+        .map(|(name, value)| format!("export {name}='{value}'\n"))
+        .collect();
+    let partial = sdk_env_file.with_extension("partial");
+    std::fs::write(&partial, sdk_env_text).unwrap();
+    std::fs::rename(&partial, &sdk_env_file).unwrap();
     log.record(format_args!("task {} manager {manager_id}", task.task_id));
 
     // Every session of the task ends: the Manager and its two sub-sessions.
@@ -861,27 +982,20 @@ async fn e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_coll
         }
         let failed = statuses.values().any(|status| *status == SessionStatus::Failed);
         if failed || tokio::time::Instant::now() > deadline {
-            log.record(format_args!(
-                "agent log:\n{}",
-                std::fs::read_to_string(&agent_log).unwrap_or_default()
-            ));
-            log.record(format_args!("scenario: {:?}", scenario.log.lock().unwrap()));
+            record_scenario_logs(&mut log, &[&anthropic, &openai]);
             panic!("the campaign did not finish: {statuses:?} ({listed})");
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
     log.record(format_args!("sessions {sessions:?}"));
-    log.record(format_args!(
-        "agent log:\n{}",
-        std::fs::read_to_string(&agent_log).unwrap_or_default()
-    ));
-    log.record(format_args!("scenario: {:?}", scenario.log.lock().unwrap()));
+    record_scenario_logs(&mut log, &[&anthropic, &openai]);
     for (id, status) in &sessions {
         assert_eq!(*status, SessionStatus::Completed, "session {id} completed");
     }
 
     // --- The trace, once every exporter has delivered. ---
-    let expected_llm_spans = scenario.usage.lock().unwrap().len();
+    let scripts = [&manager, &reviewer, &implementer];
+    let expected_llm_spans: usize = scripts.iter().map(|script| script.answers.len()).sum();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let spans = loop {
         let spans = collector.spans();
@@ -972,7 +1086,19 @@ async fn e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_coll
             Some(manager_id.as_str()),
             "a sub-session names the Manager as its parent"
         );
-        roles.push(span_string_attribute(span, "ah.role").unwrap_or_default().to_string());
+        let role = span_string_attribute(span, "ah.role").unwrap_or_default().to_string();
+        // The Implementer runs the agent it was spawned with; the Reviewer,
+        // which named none, the task's own.
+        let expected_agent = match role.as_str() {
+            "implementation" => AgentSoftware::Codex,
+            _ => AgentSoftware::Claude,
+        };
+        assert_eq!(
+            client.get_session(id).await.unwrap().agent.agent.software,
+            expected_agent,
+            "the {role} sub-session's agent"
+        );
+        roles.push(role);
     }
     roles.sort();
     assert_eq!(roles, ["implementation", "reviewer"]);
@@ -1024,36 +1150,78 @@ async fn e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_coll
         );
     }
 
-    // Accurate cost: each LLM span's price is the built-in table's price of
-    // the usage the provider reported for that answer.
+    // Accurate cost: each scripted answer's LLM span is priced at the
+    // built-in table's price of the usage the scenario reported for it, on
+    // the model the provider answered as.
     let prices = ah_llm_cost::PriceTable::builtin().unwrap();
-    let usage = scenario.usage.lock().unwrap().clone();
-    for (id, model, input, output) in &usage {
-        let span = llm_spans
-            .iter()
-            .find(|s| span_string_attribute(s, "gen_ai.response.id") == Some(id.as_str()))
-            .unwrap_or_else(|| panic!("no LLM span for {id}"));
-        let tokens = ah_llm_cost::UsageBreakdown {
-            uncached_input: *input,
-            output: *output,
-            ..Default::default()
+    let today = Some(chrono::Utc::now().date_naive());
+    for script in &scripts {
+        for answer in &script.answers {
+            let matching: Vec<&&Span> = llm_spans
+                .iter()
+                .filter(|s| {
+                    span_int_attribute(s, "gen_ai.usage.input_tokens")
+                        == Some(answer.input_tokens as i64)
+                        && span_int_attribute(s, "gen_ai.usage.output_tokens")
+                            == Some(answer.output_tokens as i64)
+                })
+                .collect();
+            let label = format!(
+                "{} answer {}/{}",
+                script.role, answer.input_tokens, answer.output_tokens
+            );
+            assert_eq!(matching.len(), 1, "{label}: one LLM span");
+            let span = matching[0];
+            assert_eq!(
+                span_string_attribute(span, "gen_ai.response.model"),
+                Some(script.model),
+                "{label}"
+            );
+            let tokens = ah_llm_cost::UsageBreakdown {
+                uncached_input: answer.input_tokens,
+                output: answer.output_tokens,
+                ..Default::default()
+            };
+            let (_, cost) =
+                prices.cost(script.model, &tokens, today).expect("the scenario model is priced");
+            let reported = double_attribute(span, "ah.cost.usd").expect("ah.cost.usd");
+            assert!(
+                (reported - cost.total()).abs() < 1e-9,
+                "{label}: ah.cost.usd {reported} != {}",
+                cost.total()
+            );
+        }
+    }
+    // Every other LLM span (a request the agent CLI makes on its own, which
+    // the scenario server answers itself) is priced exactly too: the table's
+    // price of the usage it reports, on the model it was answered as.
+    for span in &llm_spans {
+        let tokens = |key: &str| {
+            span_int_attribute(span, key)
+                .and_then(|value| u64::try_from(value).ok())
+                .unwrap_or_else(|| panic!("{}: no {key}", span.name))
         };
-        let (_, cost) = prices
-            .cost(model, &tokens, Some(chrono::Utc::now().date_naive()))
-            .expect("the scenario model is priced");
-        let reported = double_attribute(span, "ah.cost.usd").expect("ah.cost.usd");
+        let model = span_string_attribute(span, "gen_ai.response.model")
+            .unwrap_or_else(|| panic!("{}: no gen_ai.response.model", span.name));
+        let usage = ah_llm_cost::UsageBreakdown {
+            uncached_input: tokens("ah.llm.usage.uncached_input_tokens"),
+            cache_read: tokens("gen_ai.usage.cache_read.input_tokens"),
+            cache_write_5m: tokens("ah.llm.usage.cache_write_5m_tokens"),
+            cache_write_1h: tokens("ah.llm.usage.cache_write_1h_tokens"),
+            cache_write_default: tokens("gen_ai.usage.cache_creation.input_tokens")
+                .saturating_sub(tokens("ah.llm.usage.cache_write_5m_tokens"))
+                .saturating_sub(tokens("ah.llm.usage.cache_write_1h_tokens")),
+            output: tokens("gen_ai.usage.output_tokens"),
+        };
+        let (_, cost) =
+            prices.cost(model, &usage, today).unwrap_or_else(|| panic!("{model} is priced"));
+        let reported = double_attribute(span, "ah.cost.usd")
+            .unwrap_or_else(|| panic!("{}: no ah.cost.usd", span.name));
         assert!(
             (reported - cost.total()).abs() < 1e-9,
-            "{id}: ah.cost.usd {reported} != {}",
+            "{}: ah.cost.usd {reported} != {}",
+            span.name,
             cost.total()
-        );
-        assert_eq!(
-            span_int_attribute(span, "gen_ai.usage.input_tokens"),
-            Some(*input as i64)
-        );
-        assert_eq!(
-            span_int_attribute(span, "gen_ai.usage.output_tokens"),
-            Some(*output as i64)
         );
     }
 
@@ -1089,11 +1257,13 @@ async fn e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_coll
     assert!(!raw.is_empty());
     assert!(
         !contains(&raw, canary.as_bytes()),
-        "the canary leaked to the collector"
+        "the canary leaked to the collector: {:?}",
+        leak_locations(&collector, ah_otel::self_test::CANARY_PREFIX)
     );
     assert!(
         !contains(&raw, ah_otel::self_test::CANARY_PREFIX.as_bytes()),
-        "a canary prefix leaked to the collector"
+        "a canary prefix leaked to the collector: {:?}",
+        leak_locations(&collector, ah_otel::self_test::CANARY_PREFIX)
     );
 
     for handle in executor {

@@ -836,7 +836,10 @@ credential variable), `processes` (each status file plus `active` / `stale`), an
 `totals` over the active ones.
 
 `ah telemetry test-export` starts a dedicated exporter (component `ah-cli`) for the
-effective table, forced enabled; generates a fresh canary in GitHub-token form;
+effective table, forced enabled; generates a fresh canary in GitHub-token form
+(`ghp_` and exactly 36 alphanumerics, so the shared GitHub-token signature of the
+pattern backstop matches every canary, not only those whose random part clears
+the entropy floor);
 shields the trace with a scanner that knows the canary as a session secret
 (replacement `[REDACTED]`); exports the prompt event for this trace only, so the
 replacement is visible at the collector; records the token and cost metrics inside
