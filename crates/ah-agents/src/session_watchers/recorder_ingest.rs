@@ -1651,6 +1651,116 @@ pub fn prepare_recorder_session_watcher_resuming(
     })
 }
 
+/// [`prepare_recorder_session_watcher`] for a launch whose agent resumes the
+/// native session `session_id` in place by its id (Claude Code's
+/// `--resume <id>` among the agent's own arguments), when the launcher does
+/// not name the transcript itself.
+///
+/// The transcript is the one main transcript of that session the baseline of
+/// this launch's own native roots holds (`<id>.jsonl`), so an account's or an
+/// isolated home's store is searched as the recorder watches it. It is
+/// followed from its length, as a transcript named with
+/// [`prepare_recorder_session_watcher_resuming`] is, when it passes the same
+/// checks, declares `session_id`, and no live process owns it (a Claude Code
+/// session registry entry or an open descriptor;
+/// [`crate::native_session_owner::live_owner`]): the launch is the operator's
+/// own resume, and another live agent's transcript is never recorded as this
+/// session's. Otherwise the launch records as one that resumes nothing (the
+/// transcript stays ignored) and says why: never refused, since the agent's
+/// own resume is not this recorder's to stop.
+pub fn prepare_recorder_session_watcher_resuming_id(
+    agent: &AgentType,
+    env: &[(String, String)],
+    expected_cwd: &Path,
+    session_id: &str,
+) -> io::Result<NativeSessionWatchPlan> {
+    let mut plan = prepare_recorder_session_watcher_resuming(agent, env, expected_cwd, None)?;
+    match resumed_native_source_by_id(agent, &plan.baseline, &plan.expected_cwd, session_id) {
+        Ok(source) => {
+            info!(
+                session_id,
+                transcript = %source.path.display(),
+                offset = source.start_offset,
+                "following the native session the launch resumes in place"
+            );
+            plan.resumed = Some(source);
+        }
+        Err(why) => warn!(
+            session_id,
+            "not following the native session the launch resumes: {why}"
+        ),
+    }
+    Ok(plan)
+}
+
+/// The transcript [`prepare_recorder_session_watcher_resuming_id`] follows,
+/// or why there is none.
+fn resumed_native_source_by_id(
+    agent: &AgentType,
+    baseline: &NativeSessionWatchBaseline,
+    expected_cwd: &Path,
+    session_id: &str,
+) -> Result<ResumedNativeSource, String> {
+    if *agent != AgentType::ClaudeCode {
+        return Err(format!(
+            "a launch resumes by id only a Claude Code session, not {agent:?}"
+        ));
+    }
+    let name = format!("{session_id}.jsonl");
+    let mut candidates = baseline
+        .files
+        .iter()
+        .filter(|path| path.file_name().is_some_and(|file| file == name.as_str()))
+        .collect::<Vec<_>>();
+    candidates.sort();
+    let path = match candidates.as_slice() {
+        [path] => *path,
+        [] => {
+            return Err(format!(
+                "no transcript {name} exists in the native homes this launch records"
+            ));
+        }
+        several => {
+            return Err(format!(
+                "{} transcripts are named {name}, so which one resumes is ambiguous",
+                several.len()
+            ));
+        }
+    };
+    // `<config dir>/projects/<project>/<id>.jsonl`: the registry the owner
+    // check reads is `<config dir>/sessions/`. Checked before the transcript
+    // is taken, which opens it: this process's own descriptor would
+    // otherwise read as a live owner.
+    let store_root = path
+        .ancestors()
+        .nth(3)
+        .ok_or_else(|| format!("{} is not inside a Claude Code store", path.display()))?;
+    if let Some(owner) =
+        crate::native_session_owner::live_owner(&crate::native_session_owner::NativeSessionProbe {
+            store: crate::native_session_owner::NativeSessionStore::ClaudeCode,
+            store_root,
+            session_id,
+            transcript: path,
+            // A recent write is no owner here: the launch itself resumes the
+            // session, typically right after its previous run ended.
+            quiet_period: Duration::ZERO,
+            now: SystemTime::now(),
+        })
+    {
+        return Err(format!("a live process owns it: {owner}"));
+    }
+    let source = resumed_native_source(path, agent, baseline, expected_cwd)
+        .map_err(|error| error.to_string())?;
+    if source.session_id != session_id {
+        return Err(format!(
+            "{} declares the session {}, not {session_id}",
+            source.path.display(),
+            source.session_id
+        ));
+    }
+    Ok(source)
+}
+
 /// Whether the recorder can follow a resumed transcript of `agent` from a byte
 /// offset ([`crate::session_watchers::WatchStart::Offset`]).
 fn agent_follows_resumed_transcripts(agent: &AgentType) -> bool {
@@ -8383,6 +8493,88 @@ mod tests {
         );
         stop.store(true, Ordering::Relaxed);
         drop(events);
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// A launch that resumes a Claude Code session by its id
+    /// ([`prepare_recorder_session_watcher_resuming_id`]) follows that
+    /// session's one transcript from its length, and only when it may: a
+    /// session with no transcript here, one whose transcript declares another
+    /// session, and one a live process owns are not followed, and the launch
+    /// is prepared all the same.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_session_resumed_by_id_is_followed_only_when_it_may_be() -> Result<()> {
+        let log = RecorderIngestTestLog::new("session-resumed-by-id")?;
+        let temp = tempfile::TempDir::new().context("create Claude fixture")?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).context("create workspace")?;
+        let config = temp.path().join("claude-config");
+        let project = config.join("projects/project");
+        std::fs::create_dir_all(&project).context("create Claude project")?;
+        let watcher_env = env(&[(
+            "CLAUDE_CONFIG_DIR",
+            config.to_str().context("UTF-8 Claude config path")?,
+        )]);
+        let resumed = "11111111-2222-4333-8444-555555555555";
+        let mislabeled = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+        let owned = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff";
+        let absent = "00000000-1111-4222-8333-444444444444";
+        let transcript = |id: &str, declared: &str, content: &str| -> Result<PathBuf> {
+            let path = project.join(format!("{id}.jsonl"));
+            std::fs::write(
+                &path,
+                claude_user_message_with_lineage(&workspace, declared, false, None, content),
+            )
+            .with_context(|| format!("write {}", path.display()))?;
+            Ok(path)
+        };
+        let resumed_path = transcript(resumed, resumed, "EARLIER")?;
+        transcript(mislabeled, resumed, "COPY")?;
+        transcript(owned, owned, "LIVE")?;
+        // This test's own process is the live one Claude Code registered.
+        let registry = config.join("sessions");
+        std::fs::create_dir_all(&registry).context("create the session registry")?;
+        std::fs::write(
+            registry.join(format!("{}.json", std::process::id())),
+            serde_json::json!({ "pid": std::process::id(), "sessionId": owned }).to_string(),
+        )
+        .context("register the live owner")?;
+
+        let prepare = |id: &str| {
+            prepare_recorder_session_watcher_resuming_id(
+                &AgentType::ClaudeCode,
+                &watcher_env,
+                &workspace,
+                id,
+            )
+        };
+        let expected = (
+            resumed_path.canonicalize().context("canonical transcript")?,
+            std::fs::metadata(&resumed_path).context("transcript length")?.len(),
+        );
+        // Each plan holds the lease on this home and workspace: one at a time.
+        let followed = prepare(resumed)?.resumed.map(|source| (source.path, source.start_offset));
+        log.append(format!("followed={followed:?} expected={expected:?}"))?;
+        anyhow::ensure!(
+            followed.as_ref() == Some(&expected),
+            "the resumed session's transcript must be followed from its length; {}",
+            log.failure_hint()
+        );
+        for (id, what) in [
+            (absent, "has no transcript"),
+            (mislabeled, "has a transcript declaring another session"),
+            (owned, "a live process owns"),
+        ] {
+            let plan = prepare(id)?;
+            log.append(format!("id={id} resumed={}", plan.resumed.is_some()))?;
+            anyhow::ensure!(
+                plan.resumed.is_none(),
+                "a session that {what} must not be followed; {}",
+                log.failure_hint()
+            );
+        }
         log.append("result=ok")?;
         Ok(())
     }

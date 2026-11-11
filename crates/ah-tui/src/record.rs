@@ -1304,6 +1304,10 @@ fn expected_native_session_workspace(repo: Option<&str>) -> Result<PathBuf> {
 /// inheritance, so without the launcher's resolved home it fell back to the
 /// AH-managed home, where such an agent writes nothing, and the session's
 /// transcript content never reached the event store.
+use crate::record_native_sessions::{
+    listing_recorded_native_sessions, prepare_native_session_lease,
+};
+
 fn watcher_env_with_agent_home(
     env: &[(String, String)],
     agent_home: Option<&str>,
@@ -1316,81 +1320,6 @@ fn watcher_env_with_agent_home(
         env.push(("HOME".to_owned(), home.to_owned()));
     }
     env
-}
-
-/// Take the native-session ownership lease, or run the session WITHOUT native
-/// ingestion when another recorder already holds it.
-///
-/// The lease exists to stop MISATTRIBUTION: an agent's native session files live
-/// in a per-agent home, and two recorders watching the same `(home, workspace)`
-/// pair cannot tell which new transcript belongs to which of them
-/// (`prepare_recorder_session_watcher`). Declining to ingest is the whole remedy
-/// the lease needs — a recorder that does not watch cannot mis-attribute
-/// anything — but this call site read the contention as fatal and failed the
-/// agent launch outright.
-///
-/// That made a documented mode impossible to run. `ah implement --loop rigid`
-/// fans its reviewers out CONCURRENTLY, by design ("N independent reviewers in
-/// parallel"), and every sub-session of one campaign gets the same agent and the
-/// same in-place workspace — so the second reviewer to start died with
-/// "native session home … is already being recorded for workspace …" before it
-/// ever launched, and took the campaign with it. The session that loses the race
-/// now records through the PTY like any other and simply carries no native
-/// session-file ingestion.
-///
-/// Only CONTENTION degrades. Every other failure — a root that cannot be
-/// created, a home that changed while the lease was being taken — is still
-/// fatal, because those are states in which the recording would be wrong rather
-/// than merely thinner.
-fn prepare_native_session_lease(
-    agent_type: &ah_core::observed_events::AgentType,
-    env: &[(String, String)],
-    workspace: &std::path::Path,
-    resumed: Option<&std::path::Path>,
-) -> Result<Option<ah_agents::NativeSessionWatchPlan>> {
-    match ah_agents::prepare_recorder_session_watcher_resuming(agent_type, env, workspace, resumed)
-    {
-        Ok(plan) => Ok(Some(plan)),
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-            tracing::warn!(
-                workspace = %workspace.display(),
-                error = %error,
-                "another recorder holds this agent home's lease for this workspace; \
-                 running without native session-file ingestion"
-            );
-            Ok(None)
-        }
-        Err(error) => Err(error).context("prepare isolated native session-file watcher"),
-    }
-}
-
-/// Have the watcher of `plan` list each native session file it pins in the
-/// ledger `ah session import --upload` skips
-/// (`$AH_HOME/recorded-native-sessions.jsonl`,
-/// `specs/Fleet-Session-Archive.md` §3 "Exclusions"), under this recording's
-/// session id; a transcript followed for an in-place resume is not listed
-/// (`--follow-native-session-in-place`). Without a home directory, or in a
-/// test run whose `AH_HOME` is not isolated
-/// (`recorded_native_sessions::ledger_is_isolated_for_tests`), there is no
-/// ledger, and the recording goes on without one (a later import may upload
-/// the session a second time: a duplicate, never a loss).
-fn listing_recorded_native_sessions(
-    plan: ah_agents::NativeSessionWatchPlan,
-    args: &RecordArgs,
-) -> ah_agents::NativeSessionWatchPlan {
-    match ah_agents::recorded_native_sessions::RecordedNativeSessionsLedger::for_session(
-        args.session_id.clone().unwrap_or_default(),
-    ) {
-        Some(ledger) => plan.listing_sessions_in(ledger, args.follow_native_session_in_place),
-        None => {
-            tracing::warn!(
-                "no ledger of recorded native sessions (no home directory, or a test run \
-                 without an isolated AH_HOME); a later `ah session import --upload` may upload \
-                 this session a second time"
-            );
-            plan
-        }
-    }
 }
 
 /// Lower one watcher-parsed [`SessionFileEvent`] into the durable contract
@@ -2018,6 +1947,7 @@ mod session_metadata_tests {
             agent_version: None,
             follow_native_session: None,
             follow_native_session_in_place: false,
+            resume_native_session: None,
             process_timeouts_mode: None,
             task_prompt: None,
             workspace_provider: None,
@@ -4892,6 +4822,24 @@ pub struct RecordArgs {
         requires = "follow_native_session"
     )]
     pub follow_native_session_in_place: bool,
+
+    /// The native session the recorded agent resumes in place by its id
+    /// (Claude Code's `--resume <id>` among the agent's own arguments, which
+    /// the launcher read), when the launcher names no transcript
+    /// (`--follow-native-session`). The recorder finds that session's
+    /// transcript in the native homes it records and follows it from its
+    /// length, as an in-place resume, when it may
+    /// (`ah_agents::prepare_recorder_session_watcher_resuming_id`); otherwise
+    /// it records as before, the transcript ignored. Hidden: plumbing between
+    /// a launcher and the recorder.
+    #[arg(
+        long = "resume-native-session",
+        value_name = "ID",
+        hide = true,
+        requires = "agent_software",
+        conflicts_with = "follow_native_session"
+    )]
+    pub resume_native_session: Option<String>,
 
     /// How a stalled command is delivered to the agent: `auto` (the agent's
     /// capability record decides), `monitor` (on the session's notification
@@ -8929,6 +8877,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             &watcher_env,
             &expected_native_session_workspace(args.repo.as_deref())?,
             args.follow_native_session.as_deref(),
+            args.resume_native_session.as_deref(),
         )?
         .map(|plan| listing_recorded_native_sessions(plan, &args)),
         None => None,
@@ -11718,6 +11667,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 &session_watcher_env,
                 &expected_native_session_workspace(args.repo.as_deref())?,
                 args.follow_native_session.as_deref(),
+                args.resume_native_session.as_deref(),
             )?
             .map(|plan| listing_recorded_native_sessions(plan, &args)),
             None => None,
@@ -20565,12 +20515,14 @@ mod native_session_lease_tests {
         std::fs::create_dir_all(&home).expect("create home");
         let env = claude_env(&home);
 
-        let first = prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace, None)
-            .expect("the first recorder takes the lease");
+        let first =
+            prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace, None, None)
+                .expect("the first recorder takes the lease");
         assert!(first.is_some(), "the first recorder must ingest natively");
 
-        let second = prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace, None)
-            .expect("a contended lease must not fail the launch");
+        let second =
+            prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace, None, None)
+                .expect("a contended lease must not fail the launch");
         assert!(
             second.is_none(),
             "the second recorder must decline to ingest rather than mis-attribute"
@@ -20579,8 +20531,9 @@ mod native_session_lease_tests {
         // Releasing the first lease lets the next recorder ingest again, so the
         // degradation is per-launch and not sticky.
         drop(first);
-        let third = prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace, None)
-            .expect("an uncontended lease is still taken");
+        let third =
+            prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace, None, None)
+                .expect("an uncontended lease is still taken");
         assert!(third.is_some());
     }
 
@@ -20597,8 +20550,9 @@ mod native_session_lease_tests {
         for name in ["one", "two"] {
             let workspace = temp.path().join(name);
             std::fs::create_dir_all(&workspace).expect("create workspace");
-            let plan = prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace, None)
-                .expect("independent workspaces do not contend");
+            let plan =
+                prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace, None, None)
+                    .expect("independent workspaces do not contend");
             assert!(plan.is_some(), "{name} must ingest natively");
             plans.push(plan);
         }

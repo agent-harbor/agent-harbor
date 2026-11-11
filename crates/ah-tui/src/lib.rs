@@ -32,6 +32,7 @@ pub mod notification_inject;
 /// manager, fed from its own session socket.
 pub mod passthrough_control_bridge;
 pub mod record;
+mod record_native_sessions;
 pub mod recorder_control_link;
 pub mod replay;
 pub mod runner_adopt;

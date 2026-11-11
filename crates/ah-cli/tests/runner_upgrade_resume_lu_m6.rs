@@ -50,6 +50,8 @@ use std::time::{Duration, Instant};
 use ah_core::task_manager_wire::{TaskManagerMessage, UPGRADE_PREPARED_FENCED};
 use tokio::sync::mpsc;
 
+#[path = "common/attached_viewer.rs"]
+mod attached_viewer;
 #[path = "common/failure_log.rs"]
 mod failure_log;
 #[path = "common/private_daemon.rs"]
@@ -57,6 +59,7 @@ mod private_daemon;
 #[path = "common/scratch_home.rs"]
 mod scratch_home;
 
+use attached_viewer::Viewer;
 use failure_log::FailureLog;
 use scratch_home::ScratchWorld;
 
@@ -581,6 +584,14 @@ impl Follower {
             .any(|frame| matches!(frame, TaskManagerMessage::RunnerReplacing(_)))
     }
 
+    fn was_told_the_fence_is_lifted(&self) -> bool {
+        self.frames
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|frame| matches!(frame, TaskManagerMessage::RunnerReplacingAborted(_)))
+    }
+
     fn saw_exit(&self) -> bool {
         self.frames
             .lock()
@@ -741,6 +752,88 @@ fn launcher_of_a_build(world: &Path) -> String {
         .expect("the build has a launcher")
         .display()
         .to_string()
+}
+
+/// A viewer on a terminal, `ah session attach --launched`, lives through a real
+/// hand-over: the old runner fences it, stops its agent and releases the
+/// session socket, the new runner binds it and resumes the conversation. The
+/// viewer draws the placeholder, buffers a line typed meanwhile, takes the new
+/// runner's screen, and the new agent gets the line once. The viewer does not
+/// exit (`specs/Live-Upgrades.md` § Stop and resume, steps 2, 3 and 6).
+async fn a_viewer_lives_through_a_real_handover(passthrough: bool, name: &str) {
+    // The viewer finds its runner's socket the way a launch's viewer does: in
+    // the user's session-socket directory, named by the session's short id.
+    let Started {
+        mut fixture,
+        _running,
+        old_pid,
+        ..
+    } = start_session_with(passthrough, name, |fixture| {
+        let dir = fixture.world.path().join("x/ah-sess").join("sess-res");
+        std::fs::create_dir_all(&dir).unwrap();
+        for path in [fixture.world.path().join("x/ah-sess"), dir.clone()] {
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .unwrap();
+        }
+        fixture.session_socket = dir.join("ses.sock");
+    })
+    .await;
+    let hooks = Hooks::of(&fixture);
+    let runtime_dir = fixture.world.path().join("x");
+    let mut viewer = Viewer::start(&fixture.world, &runtime_dir, SESSION, 150_000);
+    wait_for("the viewer to paint the agent's screen", PATIENCE, || {
+        viewer.screen_text().contains("for shortcuts")
+    });
+
+    ask(&fixture, &hooks, &launcher_of_a_build(fixture.world.path())).await;
+    wait_for("the viewer's placeholder", PATIENCE, || {
+        viewer.screen_text().contains("the conversation resumes")
+    });
+    // Typed under the placeholder: held back, not sent to the runner that is
+    // going away, whose agent is being quit.
+    viewer.type_bytes(b"typed-in-the-gap\r");
+
+    wait_for("the new runner to confirm the resume", PATIENCE, || {
+        manifest_json(&fixture.manifest(Some(2))).is_some_and(|m| m["state"] == "resumed")
+    });
+    wait_for("the old runner to exit", PATIENCE, || {
+        process_ended(old_pid)
+    });
+    wait_for("the new runner's screen in the viewer", PATIENCE, || {
+        viewer.screen_text().contains("RESUMED-CONVERSATION")
+    });
+    wait_for("the held line to reach the resumed agent", PATIENCE, || {
+        fixture.agent_log().contains("got:typed-in-the-gap")
+    });
+    let log = fixture.agent_log();
+    fixture.log.note(&format!("agent log:\n{log}"));
+    assert_eq!(
+        log.matches("got:typed-in-the-gap").count(),
+        1,
+        "the held line is sent once"
+    );
+    let second_start = log.match_indices("START").nth(1).map(|(at, _)| at).expect("a resume");
+    assert!(
+        log.find("got:typed-in-the-gap").unwrap() > second_start,
+        "it reaches the new agent, not the one that was quit: {log}"
+    );
+    assert!(
+        viewer.still_running(),
+        "the viewer outlives the hand-over: {}",
+        viewer.screen_text()
+    );
+    assert!(!viewer.screen_text().contains("ended."));
+    let _ = &mut fixture;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_viewer_lives_through_a_real_handover_of_the_headless_runner() {
+    a_viewer_lives_through_a_real_handover(true, "viewer-passthrough").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_viewer_lives_through_a_real_handover_of_the_native_runner() {
+    a_viewer_lives_through_a_real_handover(false, "viewer-native").await;
 }
 
 async fn stops_and_resumes(passthrough: bool, name: &str) {
@@ -1158,6 +1251,23 @@ async fn a_handoff_that_cannot_be_written_aborts_and_releases_the_fence(
         "fenced, then told the transition aborted"
     );
     assert!(follower.was_told_replacing());
+    // The followers hold the placeholder from the fence: the abort lifts it.
+    wait_for(
+        "the follower to be told the fence is lifted",
+        PATIENCE,
+        || follower.was_told_the_fence_is_lifted(),
+    );
+    // Neither frame is kept in the backlog: a viewer that attaches after the
+    // abort is painted from the screen and is told of no fence.
+    let late = Follower::attach(&fixture.session_socket).await;
+    wait_for("the late follower's screen", PATIENCE, || {
+        !late.output().is_empty()
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !late.was_told_replacing() && !late.was_told_the_fence_is_lifted(),
+        "a fence and its abort are not replayed to a later attacher"
+    );
     assert!(
         !fixture.agent_log().contains("got:/exit"),
         "the agent is not quit when the hand-over cannot be set up"
