@@ -159,6 +159,87 @@ pub fn live_owner(probe: &NativeSessionProbe<'_>) -> Option<NativeSessionOwner> 
         .map(|age| NativeSessionOwner::RecentWrite { age })
 }
 
+/// A running Claude Code process as its live-session registry names it (rule 1:
+/// `<config dir>/sessions/<pid>.json`, its pid and process start time), to ask
+/// which session it runs now. After `/clear` the same process runs a new
+/// session, in a new transcript, and its entry names that one (observed in
+/// Claude Code 2.1.312); nothing in either transcript links the two.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeRegistration {
+    entry: PathBuf,
+    pid: u32,
+    proc_start: Option<String>,
+}
+
+impl ClaudeRegistration {
+    /// The registration of the one live process `accept`ed by its pid whose
+    /// entry in `config_dir` names `session_id`: `None` when no such entry
+    /// does, or more than one does.
+    #[must_use]
+    pub fn of_session(
+        config_dir: &Path,
+        session_id: &str,
+        accept: impl Fn(u32) -> bool,
+    ) -> Option<Self> {
+        let entries = std::fs::read_dir(config_dir.join("sessions")).ok()?;
+        let mut found = None;
+        for entry in entries.map_while(Result::ok) {
+            let Some((registration, named)) = Self::read(&entry.path()) else {
+                continue;
+            };
+            if named == session_id
+                && accept(registration.pid)
+                && found.replace(registration).is_some()
+            {
+                return None;
+            }
+        }
+        found
+    }
+
+    /// The session the registered process runs now: `None` once its entry is
+    /// gone, names another process, or its process is no longer live.
+    #[must_use]
+    pub fn current_session_id(&self) -> Option<String> {
+        let (now, session_id) = Self::read(&self.entry)?;
+        (now == *self).then_some(session_id)
+    }
+
+    /// The entry at `path` and the session it names, when it is an entry of a
+    /// live process this host can check (an entry of another PID domain is
+    /// not proof of anything here).
+    fn read(path: &Path) -> Option<(Self, String)> {
+        let file_pid = path.file_name()?.to_str()?.strip_suffix(".json")?.parse::<u32>().ok()?;
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        if !metadata.is_file() || metadata.len() > MAX_REGISTRY_ENTRY_BYTES {
+            return None;
+        }
+        let entry: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        let pid = entry["pid"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .unwrap_or(file_pid);
+        if let (Some(domain), Some(ours)) = (entry["pidDomain"].as_str(), this_pid_domain()) {
+            if domain != ours {
+                return None;
+            }
+        }
+        let proc_start = entry["procStart"].as_str().map(str::to_string);
+        if !process_is_live(pid, proc_start.as_deref()) {
+            return None;
+        }
+        let session_id = entry["sessionId"].as_str()?.to_string();
+        Some((
+            Self {
+                entry: path.to_path_buf(),
+                pid,
+                proc_start,
+            },
+            session_id,
+        ))
+    }
+}
+
 /// Rule 1: a `<config dir>/sessions/<pid>.json` entry that names `session_id`
 /// for a live process.
 fn claude_registry_owner(config_dir: &Path, session_id: &str) -> Option<NativeSessionOwner> {

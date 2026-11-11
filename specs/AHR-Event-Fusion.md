@@ -366,7 +366,22 @@ For a local launch, native discovery is fail-closed and requires all of:
    poll's candidates as a set: more than one launch-valid session ID is
    ambiguous and emits nothing. One discovered session ID is pinned for the
    lifetime of the watcher; if another launch-valid ID appears later, all
-   forwarding stops. The lease remains held until all per-file forwarders stop.
+   forwarding stops. One exception: the session a Claude Code agent goes on
+   in after `/clear`, which it writes to a new top-level transcript linked
+   to nothing (#682). The watcher reads the live-session registry entry
+   (`<config dir>/sessions/<pid>.json`, in the store of the pinned main
+   transcript) that names the pinned session, when exactly one entry of a
+   live process does and that process is the recorded agent (the PTY child)
+   or one it started. When that same entry, its process still live and
+   still the same process (the same pid, and the same start time where the
+   entry records one), names a new launch-valid session, the watcher follows
+   that one as the pinned session from then on. While such an entry is
+   known, a new session it does not name is never forwarded and stops all
+   forwarding once it has gone unnamed for 5 s; without one (another agent,
+   an older Claude Code, an agent in its own PID namespace, whose entry this
+   host cannot check), and once the agent has exited, it stops all
+   forwarding at once, as before. The lease remains held until all per-file
+   forwarders stop.
 5. Discovery canonicalizes roots, pins each root's filesystem identity while
    acquiring its lease, and rejects session-file symlinks. A replaced root
    terminates discovery. The recorder never creates a root: one that does not
