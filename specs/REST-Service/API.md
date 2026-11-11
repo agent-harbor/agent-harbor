@@ -1592,6 +1592,190 @@ Approved 2026-11-05 (operator).
   Semantics in
   [Remote-LLM-Proxy-Account-Selection.md § Operator-initiated switch](../Remote-LLM-Proxy-Account-Selection.md#operator-initiated-switch).
 
+#### Context Breakdown
+
+Approved by the operator on 2026-11-11
+([LLM-Request-Capture.md LRC-AREQ4](../LLM-Request-Capture.md#lrc-areq4)). A
+normal request and response, computed **on demand** by the component that holds
+the request's plaintext; it is not an event and never travels on a session's
+event stream.
+
+- `GET /api/v1/sessions/{id}/context-breakdown[?requestId=<id>][&refresh=true]`
+  → `200` `ContextBreakdown`. `requestId` names the request the caller wants (the
+  viewer sends the id of its latest `main` usage record); without it the holder
+  answers for the last `main` request that completed with usage. A request
+  other than the one the holder keeps is `409`. `refresh=true` recomputes
+  instead of answering from the per-`(session, requestId)` cache, at most once
+  a minute per session. Content type `application/json; charset=utf-8`;
+  field names are camelCase and token counts are unsigned integers.
+- **Authorization.** The caller needs what reading the session's usage records
+  needs ([Usage records](#logs-and-events)): for a session the hub holds a
+  row for, the session's launcher on record, under the row's ordinary rules;
+  for a session with no row, the user its records are bound to. Every other
+  caller, and a session that does not exist, gets `404`. No credential is `401`.
+- **Where it runs.** On the hub, for a session a remote proxy serves: the hub
+  queues the ask for that proxy (below) and waits for its answer for at most
+  60 seconds. On the daemon, for a local-MITM session: the daemon asks the
+  recorder that holds the capture, over a channel only the session's own user
+  can open. A session in local-MITM mode is answered only by its own device's
+  daemon; the hub has no route to it (`503` `holder_unreachable`). The hub
+  and the daemon hold no answer: not in a store, a cache or a log.
+- **Latency.** It may take seconds (a large request is tokenized locally, and
+  the holder stops at 30 seconds); a client shows a loading state. Counting
+  makes no network call. At
+  most one computation per session runs at once (a second ask joins it), at most
+  4 per user at a time.
+
+```json
+{
+  "sessionId": "ses-...",
+  "requestId": "req_011CV...",
+  "model": "claude-sonnet-4-5-20250929",
+  "answeredAtMs": 1762500123456,
+  "computedAtMs": 1762500101000,
+  "window": { "tokens": 1000000, "source": "record" },
+  "prompt": { "tokens": 21057 },
+  "output": { "tokens": 287 },
+  "counting": {
+    "method": "claude-legacy-bpe",
+    "estimated": true,
+    "reason": "proportional",
+    "scale": 0.97
+  },
+  "parts": [
+    { "kind": "system", "tokens": 3120, "estimated": true },
+    { "kind": "tools", "tokens": 9410, "estimated": true },
+    { "kind": "memory", "tokens": 1850, "estimated": true },
+    { "kind": "messages", "tokens": 6677, "estimated": true }
+  ],
+  "toolSets": [
+    { "label": "built-in", "tokens": 7010, "tools": 17 },
+    { "label": "mcp__playwright", "tokens": 2400, "tools": 21 }
+  ],
+  "files": [
+    {
+      "path": "src/foo.rs",
+      "tokens": 3100,
+      "ranges": [
+        { "start": 1, "end": 200 },
+        { "start": 410, "end": 460 }
+      ],
+      "rangesTruncated": false,
+      "access": ["read", "edit"],
+      "calls": 3,
+      "estimated": true
+    },
+    {
+      "path": "CLAUDE.md",
+      "tokens": 1850,
+      "ranges": null,
+      "access": ["memory"],
+      "calls": 1,
+      "estimated": true
+    }
+  ],
+  "filesOmitted": { "count": 0, "tokens": 0 },
+  "otherToolResults": { "tokens": 840, "count": 6 },
+  "largestItems": [
+    { "kind": "toolResult", "tool": "Bash", "turn": 14, "tokens": 1900, "estimated": true },
+    { "kind": "attachment", "mediaType": "image/png", "turn": 3, "tokens": 1250, "estimated": true }
+  ],
+  "cache": {
+    "readTokens": 21054,
+    "write5mTokens": 0,
+    "write1hTokens": 0,
+    "writeDefaultTokens": 0,
+    "uncachedTokens": 3,
+    "lifetime": "5m",
+    "expiresInMs": 184000,
+    "expired": false
+  },
+  "costIfColdMicroUsd": 79240,
+  "priceBasis": { "tableVersion": "2026-11-05", "model": "claude-sonnet-4-5-20250929" }
+}
+```
+
+- `window`: `tokens` is the effective context window; `source` is `record` (the
+  usage record's `contextWindowTokens`), `catalog` (the price table) or
+  `default` (200,000).
+- `prompt.tokens` is the provider-reported prompt of that request (uncached,
+  cache-read and cache-write input); `output.tokens` its output. `parts` always
+  holds the four kinds in this order and their `tokens` sum to `prompt.tokens`
+  exactly; a request that offers no tools has a `tools` part of `0`. `estimated`
+  on a part, tool set, file or item is `false` only under `tiktoken` with the
+  fragment counted.
+- `counting.method` is `tiktoken` (OpenAI models), `sentencepiece-gemma`
+  (Gemini models, only once the license question of LRC-AREQ4 is settled),
+  `claude-legacy-bpe` (Claude models) or `estimated` (every fragment,
+  characters divided by 4 rounded up). Counting is offline: no provider
+  endpoint is called. `counting.estimated` is `true` for every method but
+  `tiktoken`, and `counting.reason` says why: `proportional` (the tokenizer is
+  not the model's own, so each part is a proportional share of the provider's
+  exact prompt total; always so for Claude), `no_tokenizer` (the family has no
+  tokenizer in the build, or its license is unsettled), `unsupported_model` (a
+  model newer than the pinned tiktoken table) or `budget` (the 30-second limit
+  ran out); `ok` only for an exact tokenizer. `scale` is the provider's prompt
+  tokens over the sum of the counts, before the parts were rescaled; a value far
+  from 1 says the count and the provider disagree.
+- `toolSets` partitions the `tools` part, built-in tools in one set (`built-in`)
+  and one set per MCP server (`mcp__<server>` for Claude Code's
+  `mcp__<server>__<tool>` names); `tools` is the number of definitions.
+- `files` is the primary content: at most 200 entries, by descending tokens.
+  `ranges` are one-based, inclusive, sorted and merged, at most 64 per file
+  (`rangesTruncated: true` when more existed); `null` means the lines are
+  unknown or the whole file with no range to give (a memory file, a patch, a
+  `Glob` listing, a `tail`). `access` is a non-empty, sorted set of `read`,
+  `edit`, `write`, `search`, `list`, `patch`, `mention`, `memory`. `calls`
+  counts the tool calls (or injections) that put the file in the context,
+  and `tokens` sums theirs, so a file read twice counts twice. A file's tokens
+  lie inside the `messages` or `memory` part, and `files` never total more than
+  the two together. `filesOmitted` sums the files cut by the 200-entry bound.
+- `otherToolResults` are the tool results no extractor attributes to a file.
+  `largestItems` has at most 10 entries by descending tokens, each a
+  `toolResult` (`tool`, `turn`) or an `attachment` (`mediaType`, `turn`),
+  named by tool and turn and never by content; `turn` is the one-based index of
+  the conversation turn (user message) the item belongs to.
+- `cache`: the token counts are the request's usage categories (`uncachedTokens`
+  is `UsageBreakdown::uncached_input`). `lifetime` is `5m`, `1h`, `default`
+  (OpenAI's one automatic lifetime) or `unknown`. `expiresInMs` is the time left
+  at `answeredAtMs` by the holder's own cache observation, a duration because
+  the holder does not see the viewer's clock, `0` with `expired: true` once it
+  has passed, and absent when the lifetime is unknown. A client counts it down
+  from receipt, adding the answer's age.
+- `costIfColdMicroUsd` is the API-equivalent cost in millionths of a dollar of
+  the next request of this size with the cache cold: the cacheable prefix
+  (cache-read plus cache-write tokens) at the write rate of the tier in use,
+  the uncached remainder at the input rate, output excluded. It and `priceBasis`
+  are absent, never 0, for an unpriced model.
+- `answeredAtMs` and `computedAtMs` are the holder's clock (Unix ms): when this
+  answer was made, and when the parts were counted (they differ when the answer
+  came from the cache). The cache-state and cost fields are always recomputed at
+  `answeredAtMs`.
+- Nothing in the body carries request or response text. A path is cut at 1024
+  bytes, the whole body is at most 256 KiB, and a holder that would exceed
+  that drops the smallest files into `filesOmitted` until it fits.
+
+**Errors** are Problem+JSON ([API Conventions](#api-conventions)) with an extra
+`code`:
+
+| Status | `code`               | When                                                                                                                                                                                                                                                                                         |
+| ------ | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `400`  | `invalid_request_id` | `requestId` is empty, over 256 bytes or has a control character; or `refresh` is not a boolean                                                                                                                                                                                               |
+| `401`  | `unauthorized`       | no credential                                                                                                                                                                                                                                                                                |
+| `404`  | `session_not_found`  | no such session, or the caller may not read its records (never told apart)                                                                                                                                                                                                                   |
+| `409`  | `request_superseded` | `requestId` is not the request the holder keeps; the body carries `latestRequestId`, and the client asks again without it                                                                                                                                                                    |
+| `410`  | `body_unavailable`   | the holder no longer has the body; `reason` is `session_ended`, `evicted` (the holder's bound or idle limit), `too_large` (over 16 MiB) or `not_captured` (no completed `main` request with usage was captured by this holder, as on a transcript-only session or after the proxy restarted) |
+| `422`  | `unparseable_body`   | the held body is not a JSON request of a known provider dialect (nothing can be counted)                                                                                                                                                                                                     |
+| `429`  | `too_many_requests`  | the per-user or per-session limit above, or `refresh` inside its minute; `Retry-After` names the seconds                                                                                                                                                                                     |
+| `502`  | `holder_error`       | the holder answered with an error of its own, or an answer the hub's validation refused (wrong session, over 256 KiB, not the schema)                                                                                                                                                        |
+| `503`  | `holder_unreachable` | no proxy is polling for this session, or the session is local-MITM and the caller reached the hub                                                                                                                                                                                            |
+| `504`  | `holder_timeout`     | no answer in 60 seconds                                                                                                                                                                                                                                                                      |
+
+A family with no tokenizer is not an error: the `200` answer is marked
+`counting.estimated: true` with its `reason`. A session that ended, or whose
+holder dropped the body, answers `410` for ever after; the breakdown is
+available only while the capture session lives.
+
 #### Update Session
 
 - `PATCH /api/v1/sessions/{id}` with `UpdateSessionRequest` → the updated session (`200`, the same shape as `GET /api/v1/sessions/{id}`). `PUT` on the same path is accepted as an alias.
@@ -2190,6 +2374,7 @@ session made, whichever proxy served it, with no request or response body
   "providerHost": "api.anthropic.com",
   "startedAtMs": 1762500000000,
   "completedAtMs": 1762500004200,
+  "contextWindowTokens": 1000000,
   "timestamp": 1762500004
 }
 ```
@@ -2202,6 +2387,11 @@ session made, whichever proxy served it, with no request or response body
   from the hub: records may have been lost on the way to this reader. It carries
   no `requestId` and no `usage`, counts no request, and marks the figures partial.
 - `estimated`: the response stream was cut before its final usage.
+- `contextWindowTokens` (optional; M4): the context window the request ran with, as
+  the holder of the request decided it (1,000,000 when the request asked for the
+  1M window, else the model's catalog window, absent when unknown). A reader
+  measures occupancy against it when present
+  ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)).
 - Readers count each `requestId` once.
 - On a session's owner stream (not `?view=shared`), the hub also sends the usage
   records its remote proxy posted (`POST /api/v1/llm-proxy/usage`) as they arrive,
@@ -6170,7 +6360,8 @@ SHA-256 of a token; its value appears once, in the issue response.
   limit observations to `POST /api/v1/account-limits/observations:batch`
   (Account Limits Dashboard AL15; used from AL17). `llm-usage:write` lets it post the
   usage records of the requests it serves to `POST /api/v1/llm-proxy/usage`
-  (LRC-AREQ1). Token listings carry the
+  (LRC-AREQ1), and poll for and answer the context-breakdown asks of the
+  sessions it serves (LRC-AREQ4, below). Token listings carry the
   `scopes`. The proxy reads it from a file only it can read
   (`--server-service-token-file`, mode `0600`).
 - `POST /api/v1/llm-proxy/tokens/introspect` (**proxy service token only**:
@@ -6260,6 +6451,32 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   proxy posts them when it verifies tokens with this server
   (`--token-verifier server:URL`)
   ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)).
+
+- `GET /api/v1/llm-proxy/context-requests[?wait=<seconds, 0..30>]` (**proxy
+  service token with the `llm-usage:write` scope**; tenant-exempt, the handler
+  authenticates) → `200` `{ "requests": [{ "id", "ah_session_id",
+"capture_session_id", "request_id"?, "refresh", "deadline_ms" }] }` (at most 8
+  entries; empty when `wait` elapses with none). This is how the hub reaches
+  the proxy that holds a session's request bodies for
+  `GET /api/v1/sessions/{id}/context-breakdown` ([Context
+  Breakdown](#context-breakdown)): the proxy keeps no inbound channel from the
+  hub and polls the hub, as it already posts usage to it. The hub lists only the
+  asks for sessions the proxy's organization owns, after the caller's
+  authorization has passed on the hub; each ask is handed to one poller and
+  expires at its `deadline_ms`. A token without the scope is `403`.
+- `POST /api/v1/llm-proxy/context-requests/{id}` (the same token) → `200`.
+  Body `{ "result": ContextBreakdown }` or `{ "error": { "code", "reason"?,
+"latest_request_id"? } }` (at most 256 KiB, unknown fields refused; `code` one
+  of `request_superseded`, `body_unavailable` (with its `reason`),
+  `unparseable_body` and `holder_error` of the Context Breakdown table, which
+  the hub relays with that table's status). The hub
+  validates the answer (it names the asked session, fits the schema and the
+  size) and hands it to the waiting caller without storing it. `404`: the ask is
+  unknown, expired, answered, or another organization's; `400`: a malformed
+  body. At most one ask is outstanding per session, 4 per owner and 256 per
+  organization; past those the caller's ask is `429`. The hub keeps nothing of an
+  ask or an answer past its delivery, and writes neither to a log
+  ([LLM-Request-Capture.md LRC-AREQ4](../LLM-Request-Capture.md#lrc-areq4)).
 
 #### Account Limits
 
