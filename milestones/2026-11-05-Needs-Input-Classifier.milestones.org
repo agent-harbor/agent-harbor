@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: NI-M4 (the safe checkpoint reads the same state). Operator questions from NI-M3 (§ Hand-off 2026-11-11): reboot SIGTERM as stopped, a non-signal crash exit as failed, session.finished cancelled for a dormant sub-session, remote signal deaths, IDE plugin labels, the origin daemon's copy of a deleted direct session. NI-M2 follow-up: attribute the 75 late continuations and the 42 unattributed task notifications of § Evidence.
-  :last_updated: 2026-11-10
-  :current_milestone: NI-M3
+  :next_steps: NI-M6 (the live hub, read-only) or NI-M5 (real Claude Code lab), at the manager's choice. Operator questions from NI-M3 (§ Hand-off 2026-11-11): reboot SIGTERM as stopped, a non-signal crash exit as failed, session.finished cancelled for a dormant sub-session, remote signal deaths, IDE plugin labels, the origin daemon's copy of a deleted direct session. NI-M2 follow-up: attribute the 75 late continuations and the 42 unattributed task notifications of § Evidence.
+  :last_updated: 2026-11-11
+  :current_milestone: NI-M4
   :executive_summary: Planned: "needs input" becomes the operator-waiting state only; a session whose sub-agents, background commands or monitors still run is waiting on background work and stays out of the inbox, proven step by step by scenario files.
   :END:
 
@@ -184,14 +184,11 @@
       description: On a hub (SQLite store, registered direct sessions, uploaded recordings), a session that stopped or exited on an open question is waiting in the session list, the session detail and the inbox; its turn-end twin is waiting in none; an answer or a cancellation ends the question's wait in all three.
       status: passing (2026-11-10; failed before the fix: the list and the detail read ended for a session stopped or exited on a question, and the inbox dropped the one that exited)
     - test_name: test_ni_m3_an_open_question_outlives_the_agent_and_a_turn_end_does_not
-      description: The inbox fold keeps a question, permission or login wait through a published ended and the stopped, completed, failed and finished statuses, and releases it on a resume, cancelled or reclaimed; a turn end is released by ended and every final status but stopped (NI-OD5).
-      status: passing (2026-11-10; failed before the fix)
+      description: The inbox fold keeps a question, permission or login wait through a published ended and the stopped, completed, failed and finished statuses, and releases it on a resume, cancelled or reclaimed; a turn end is released by every final status but stopped and interrupted, and not by a published ended (NI-OD5 update, 2026-11-11).
+      status: passing (2026-11-10, updated 2026-11-11; failed before the fix)
     - test_name: test_ni_m3_an_open_question_outlives_the_agents_exit
       description: The recorder's state stays waiting_on_operator when the agent exits with a question or permission prompt open.
       status: passing (2026-11-10; failed before the fix with ended)
-    - test_name: test_ni_m3_an_open_question_outlives_the_agent_and_a_turn_end_does_not
-      description: (NI-OD5 update) a turn end is released by every final status but stopped and interrupted, and not by a published ended.
-      status: passing (2026-11-11)
     - test_name: test_ni_od5_a_turn_end_outlives_a_stop_and_a_lost_execution
       description: The inbox fold keeps a turn end and a question through stopped and interrupted, shows them as such once nothing waits, and takes a wait's source and counts from its own execution.
       status: passing (2026-11-11; failed before the fix)
@@ -222,19 +219,32 @@
 
 ** NI-M4: The safe checkpoint reads the same state
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: NI-M3
+   :completed: 2026-11-11
    :END:
 
    Coordinated with the ah-live-upgrades work.
 
+*** Spec Changes
+    - spec: specs/Session-Activity-States.md
+      sections: Where the state is computed and how it travels (Live Upgrades)
+      summary: Where the ledger does not run (no session watcher, or another recording holds the native session lease), the recorder builds no state feed; =sub_agents= is then fed by Claude Code's sub-agent hooks where the recorder takes them (passthrough, LU-M5) and is otherwise unobservable, never read as empty. It said "observable only through the ledger; until the ledger runs, unobservable", which the passthrough recorder's hooks (LU-M5) already contradicted.
+      approval: pending
+
 *** Deliverables
-    - [ ] The runner's checkpoint reads the tracker the ledger feeds (=is_safe_checkpoint= over the same record as =session_state=), so a background sub-agent postpones an eager upgrade.
+    - [X] The runner's checkpoint reads the tracker the ledger feeds (=is_safe_checkpoint= over the same record as =session_state=), so a background sub-agent postpones an eager upgrade. NI-M3 had wired it where the session watcher runs: both recorders build one =ActivityTracker= with the ledger's observability, the state feed applies the ledger's signals to it, and the upgrade runner reads that same tracker (the passthrough driver's =activity= clone, the native loop's =runner.tick(&activity, ...)=). It did not hold where the watcher does not run because another recording holds the native session lease for the same agent home and workspace: the feed was still built, so the tracker took the ledger's classes as known and empty and the passthrough recorder dropped its =SubagentStart= hooks, and the runner fenced under a running sub-agent. The feed is now built only when the watcher runs (=SessionStateFeed::for_launch=, crates/ah-tui/src/record.rs); without it the sub-agent hooks feed the class (passthrough) or the class is unobservable (native), as Session-Activity-States.md § Where the state is computed and how it travels requires.
 
 *** Verification
     - test_name: test_ni_m4_checkpoint_waits_for_background_subagent
-      description: An eager upgrade pending on a session whose background sub-agent runs does not act at the Stop, and acts at the Stop after the sub-agent's notification.
-      status: pending
+      description: An eager upgrade pending on a session whose background sub-agent runs does not act at the Stop, and acts at the Stop after the sub-agent's notification. In =crates/ah-cli/tests/runner_prepare_upgrade_lu_m6.rs=, with =test_ni_m4_checkpoint_waits_for_background_subagent_native= for the native recorder: the real =ah agent record= (headless passthrough and native) and =ah claude= launcher, a stand-in agent, Claude Code's transcript lines (=ClaudeTranscript=) written where the launcher's config directory puts them, and the turn boundaries sent as the =Stop= / =UserPromptSubmit= hooks send them. The sub-agent is known only from the transcript. With the ledger's signals cut off (=SessionStateFeed::transcript_signals= returning none) both cases fail at the first =Stop= (the runner fences).
+      status: passed
+    - test_name: test_ni_m4_without_the_ledger_a_subagent_still_blocks_the_checkpoint
+      description: A recording that loses the native session lease to another recording of the same agent and repository runs no ledger; a background sub-agent still blocks its checkpoint (through the =SubagentStart= hook in the passthrough recorder, as an unobservable class in the native one, =..._native=), and it publishes no ledger state. Red before the fix (the runner fenced at the =Stop=), green after.
+      status: passed
+
+*** Hand-off (2026-11-11)
+    State: NI-M4 completed (see § NI-M4). Where the session watcher runs, the checkpoint already read the ledger-fed tracker after NI-M3; NI-M4 adds =test_ni_m4_checkpoint_waits_for_background_subagent= (both recorders). The adversarial review found the case where it did not: a recording that loses the native session lease still built the state feed, so a running sub-agent did not block its checkpoint; fixed (the feed needs a running watcher) with =test_ni_m4_without_the_ledger_a_subagent_still_blocks_the_checkpoint=, red before and green after. Its first versions were red for a test reason, not a product one: the transcript was written outside the directory the session watcher watches, so the ledger saw nothing and the runner fenced at the first =Stop=; written where the agent's launcher puts Claude Code's config, both pass, and with the ledger cut off both fail again. The test fixture's recorder is now given =--repo=, as the launcher gives it. Not published on the wire by the passthrough recorder: =session.activity.checkpoint= (the native recorder publishes it between turns); not part of NI-M4.
 
 ** NI-M5: Real Claude Code confirms the shapes
    :PROPERTIES:
