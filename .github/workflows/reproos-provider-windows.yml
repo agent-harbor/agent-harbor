@@ -96,13 +96,18 @@ jobs:
           ARTIFACT_ID: ${{ inputs.harness-artifact-id }}
         run: |
           $q = 'repos/metacraft-labs/reprobuild/actions/artifacts?name=repro-agent-conformance-windows-x64&per_page=100'
-          $all = (gh api $q | ConvertFrom-Json).artifacts | Where-Object { -not $_.expired }
+          # The Windows guests carry no `gh`; the REST API is enough.
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json'; 'X-GitHub-Api-Version' = '2022-11-28' }
+          $all = (Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/$q").artifacts | Where-Object { -not $_.expired }
           $a = if ($env:ARTIFACT_ID) { $all | Where-Object { "$($_.id)" -eq $env:ARTIFACT_ID } | Select-Object -First 1 } else { $all | Select-Object -First 1 }
           if (-not $a) { throw 'no unexpired repro-agent-conformance-windows-x64 artifact in metacraft-labs/reprobuild' }
           Write-Host "harness artifact $($a.id) from run $($a.workflow_run.id) at reprobuild $($a.workflow_run.head_sha) ($($a.workflow_run.head_branch))"
           $dir = Join-Path $env:RUNNER_TEMP 'harness'
-          gh run download $a.workflow_run.id -R metacraft-labs/reprobuild -n repro-agent-conformance-windows-x64 -D $dir
-          if ($LASTEXITCODE -ne 0) { throw "artifact $($a.id) could not be downloaded" }
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $zip = Join-Path $env:RUNNER_TEMP 'harness.zip'
+          Invoke-WebRequest -Headers $headers -Uri $a.archive_download_url -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          if (-not (Test-Path (Join-Path $dir 'repro-agent-conformance.exe'))) { throw "artifact $($a.id) holds no repro-agent-conformance.exe" }
           "AH_REPROOS_CONFORMANCE_HARNESS=$(Join-Path $dir 'repro-agent-conformance.exe')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: ah-reproos-protocol tests, with the conformance harness

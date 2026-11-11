@@ -1573,12 +1573,13 @@ for a 5-minute API cache. The two keys of that schedule (operator decision, 2026
 
 ```toml
 [manager]
-acting-lifetime = "1h"   # the cache lifetime acted within when the server has no estimate
+acting-lifetime = "1h"   # the cache lifetime acted within: the fallback, and the cap on an estimate's
 acting-bias = 0.5        # 0.0..=1.0; after an evaluation that defers, the bias it waits for next
 ```
 
-`acting-lifetime` is the fallback `L` used only when the server has no warmth estimate for the
-session. `acting-bias` applies only to re-planning an item after an evaluation that deferred; the
+`acting-lifetime` is the `L` used when the server has no warmth estimate for the session, and the
+cap on an estimate's lifetime when it has one: a longer estimate acts at `acting-lifetime`
+(operator decision, 2026-11-11). `acting-bias` applies only to re-planning an item after an evaluation that deferred; the
 first evaluation is always at the acting point.
 
 ☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in
