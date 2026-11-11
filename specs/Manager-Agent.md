@@ -1398,7 +1398,9 @@ was given, and so it does not schedule evaluations.
   ```
 
   where `L` is the session's cache lifetime as the server's warmth estimate
-  reads it (`ttl`), and the default below when the server has no estimate for
+  reads it (`ttl`), capped at `manager.acting-lifetime` (operator decision,
+  2026-11-11: an estimate longer than the default does not delay the acting
+  point past it), and that default when the server has no estimate for
   the session. An estimate with no deadline (a cache reported cold, with no
   expiry) counts as no estimate, so `L` is the default then too; the acting
   point is planned on the estimate as it reads when the item is planned, and
@@ -1413,7 +1415,9 @@ was given, and so it does not schedule evaluations.
   acts at **54 min**; with a decision p90 of about 4 minutes, at about
   **50 min**. Both are inside the warm hour.
   - `manager.acting-lifetime` (default **`1h`**) is the `L` used when the
-    server has no estimate for the session (operator decision, 2026-11-11).
+    server has no estimate for the session (operator decision, 2026-11-11),
+    and the most `L` can be when it has one: a 2-hour estimate acts as a
+    1-hour one would (operator decision, 2026-11-11).
     The rule holds for short caches too, where it acts early: a 5-minute API
     cache gives an acting point about 4 minutes after entry (operator
     decision, 2026-11-11).
