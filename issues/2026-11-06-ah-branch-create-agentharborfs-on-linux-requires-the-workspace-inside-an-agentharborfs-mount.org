@@ -1,4 +1,4 @@
-#+TITLE: ah branch create --fs-snapshots agentharborfs on Linux requires the workspace to already reside inside an AgentHarborFS mount (control file not found), unlike ZFS/Btrfs
+#+TITLE: ah branch create --fs-snapshots agentharborfs on Linux bails with "control file not found" instead of launching the FUSE host on demand and overlaying the requested path (contradicts AgentHarborFS.md:23)
 
 * Issue
   :PROPERTIES:
@@ -37,28 +37,38 @@
   presents (=prepare_writable_workspace(repo, mode)= takes an arbitrary =repo=
   path, :64-68).
 
-  AgentHarborFS on Linux instead requires the path to **already** be inside an
-  AgentHarborFS FUSE mount (a control-file probe), with no on-demand mount of an
-  arbitrary path — so it is not a drop-in alternative to ZFS/Btrfs for an
-  ordinary home-dir workspace. Either:
-  - AgentHarborFS should mount the backing FUSE filesystem for an arbitrary
-    requested path itself (parity with the ZFS/Btrfs clone-in-place behaviour), or
-  - the requirement and its one-time setup (stage the base inside an
-    AgentHarborFS mount) must be documented, and the error must say how to create
-    the mount rather than only "ensure the path resides inside the mounted
-    filesystem".
+  AgentHarborFS on Linux instead probes for a **pre-existing** AgentHarborFS FUSE
+  mount and bails when the cwd is not already inside one — it does **not** launch
+  the host on demand and overlay the requested path. That contradicts the spec,
+  which says the opposite is the design:
+  - =specs/AgentHarborFS/AgentHarborFS.md:23= — "the source repository being
+    launched into AgentHarborFS **does not need to 'live inside' any platform's
+    mount**. The launcher applies the worldview-swap so the process sees the same
+    path it would on the host, served by the branch overlay. See …
+    Auto-Daemonization.md for how the user-mode filesystem host (FUSE/FSKit/WinFsp)
+    is **launched on demand**."
+  - =AgentHarborFS.md:11= — "a copy-on-write overlay covering the entire
+    filesystem"; =:39–40= — copy-up initialises upper entries from the **lower**
+    layer; =Branch-Directory-Architecture.md:77= — "the lower layer content (host
+    filesystem in overlay mode)".
 
-  Note: ZFS stays the proven Linux default for real work; this is a
-  parity/usability gap that matters for dogfooding AgentHarborFS on Linux and
-  for any future Linux host without ZFS/Btrfs.
+  So the correct behavior is: =ah branch create --fs-snapshots agentharborfs= over
+  an arbitrary existing path launches the FUSE host on demand (Auto-Daemonization),
+  overlays that path as the lower layer, and presents the branch at the same path
+  via the worldview-swap. The "control file not found … Ensure the path resides
+  inside the mounted filesystem" error is therefore a **defect**, not a
+  prerequisite the user must satisfy. (ZFS stays the proven Linux default for real
+  work; this gap still matters for AgentHarborFS on Linux and for any host without
+  ZFS/Btrfs.)
 
 * Suggested direction
 
-  Trace the control-file probe in the AgentHarborFS Linux provider: decide
-  whether an arbitrary path can be served by mounting the FUSE overlay on
-  demand (as the macOS/Windows path-preserving mounts do for
-  =--home-isolation=), or formalise the "stage inside an AgentHarborFS mount"
-  prerequisite with a setup command and an actionable error.
+  Fix the AgentHarborFS Linux provider so it honours AgentHarborFS.md:23: on a
+  branch-create over an arbitrary path, auto-launch the user-mode FUSE host
+  (per =specs/Auto-Daemonization.md=) and overlay the requested path as the lower
+  layer, rather than probing for a pre-existing mount and bailing. Trace the
+  control-file probe in =crates/ah-fs-snapshots/src/agentharborfs.rs= and route the
+  no-mount case into the on-demand host launch instead of the error.
 
 * Cross-references
   - =issues/2026-11-06-ah-branch-create-agentharborfs-fails-on-macos-because-the-fs-snapshots-daemon-is-not-running-and-cannot-be-spawned-on-demand.org= (the macOS sibling: a daemon-lifecycle blocker).

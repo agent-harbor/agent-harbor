@@ -5,7 +5,7 @@
   :next_steps: M1: actionable daemon-not-running error landed, dev-mode-correct, and VERIFIED on m4 (pin 17, 2026-11-08). Remaining is an operator decision: there is no nix-darwin daemon impl and m4 is not infra-managed, so install the launchd service on m4 by manual `sudo ah-fs-snapshots-daemon install` or by implementing the nix-darwin daemon + bringing m4 under infra; FSKit needs the system extension approved on m4 (0 registered).
   :last_updated: 2026-11-08
   :current_milestone: M4
-  :executive_summary: Trial to harden the AgentHarborFS core so AgentHarborFS branches can become a cross-platform default (ZFS/Btrfs are the proven Linux default). Three manager sessions dogfood the shared core on Linux (FUSE), macOS (FSKit/interpose) and Windows (WinFSP). M0 (plan + issues filed) is complete. M1 (macOS daemon lifecycle — the blocking defect) is partially completed: the actionable error landed and is dev-mode-correct; the launchd apply, FSKit selection and full macOS scenario remain for an m4 session. M2 (Linux mount-precondition parity) is planned (scope with operator). M3 (Windows WinFSP) is in progress: driven from the m4 bastion on eli-pc (eli-gpu-laptop is down), its blocker found and filed — the WinFSP host binary is undiscoverable for an installed ah. That blocker is now the active interim milestone M4 (scenario-first, implementer + adversarial reviewer): make the host binary discoverable beside the installed ah.exe, bundle it, and have ah health reflect its availability.
+  :executive_summary: Trial to harden the AgentHarborFS core so AgentHarborFS branches can become a cross-platform default (ZFS/Btrfs are the proven Linux default). Three manager sessions dogfood the shared core on Linux (FUSE), macOS (FSKit/interpose) and Windows (WinFSP). M0 (plan + issues filed) is complete. M1 (macOS daemon lifecycle — the blocking defect) is partially completed: the actionable error landed and is dev-mode-correct; the remaining launchd daemon is a nix-darwin gap in infra (the module must install it on the fleet macs), plus FSKit selection and the full macOS scenario. M2 (Linux) is a defect, not a scope question: per AgentHarborFS.md:23 the FUSE host must launch on demand and overlay the requested path, so the "control file not found" bail is a bug to fix. M3 (Windows WinFSP) is in progress: driven from the m4 bastion on eli-pc (eli-gpu-laptop is down), its blocker found and filed — the WinFSP host binary is undiscoverable for an installed ah. That blocker is now the active interim milestone M4 (scenario-first, implementer + adversarial reviewer): make the host binary discoverable beside the installed ah.exe, bundle it, and have ah health reflect its availability.
   :status: active
   :END:
 
@@ -155,10 +155,12 @@
       =darwinConfiguration= in =infra/flake.nix= / =machines/=; only =m3= is an
       infra auto-deploy darwin target). So the CLI installer path (=install.rs=
       copies =com.agentharbor.daemon.plist= → =/Library/LaunchDaemons=, root:wheel,
-      launchctl bootstrap) is the only route on m4 today, and it needs sudo on a
-      FULL production host. OPERATOR DECISION: (a) manual
-      =sudo ah-fs-snapshots-daemon install= on m4, or (b) implement the nix-darwin
-      daemon module + bring m4 under infra. Not done unilaterally.
+      launchctl bootstrap) is the only route on m4 today. DECIDED (operator,
+      2026-11-08): the fix is the **nix-darwin module in the infra repo** — the
+      darwin counterpart of =services.agent-harbor.snapshotDaemon= that installs
+      the privileged launchd daemon serving =/var/run/agent-harbor/= — plus
+      bringing the fleet macs under that module; not a manual per-host
+      =sudo install=. This is infra work (lands on =live=), tracked separately.
     - [X] **Deliverable 4 (FSKit not selected) — root cause CONFIRMED on m4
       (2026-11-08).** =systemextensionsctl list= on m4 shows **0** AgentHarborFS
       system extensions registered, so the FSKit backend has nothing to select and
@@ -166,30 +168,33 @@
       extension installed and user-approved on m4 (a sibling concern to the
       daemon; same operator-provisioning decision).
 
-** M2: Linux — AgentHarborFS branch-create parity for an arbitrary path (mount-on-demand or documented staging)
+** M2: Linux — AgentHarborFS branch-create must launch the FUSE host on demand and overlay the requested path
    :PROPERTIES:
    :status: planned
    :depends_on: M0
    :complexity: medium
    :END:
-   Per the Linux issue: =ah branch create --fs-snapshots agentharborfs= requires
-   the workspace already inside an AgentHarborFS FUSE mount. Decide (with the
-   operator — scope) whether to mount on demand for an arbitrary path (ZFS/Btrfs
-   parity) or formalise the staging step with an actionable error. ZFS stays the
-   proven Linux default meanwhile.
+   NOT a scope decision — the spec decides it. =specs/AgentHarborFS/AgentHarborFS.md:23=
+   says the source repo "does not need to 'live inside' any platform's mount" and
+   the FUSE host is "launched on demand" (Auto-Daemonization), overlaying the path
+   as the lower layer (=:11=, =:39–40=, =Branch-Directory-Architecture.md:77=). So
+   the observed "control file not found … Ensure the path resides inside the
+   mounted filesystem" is a **defect**: the Linux provider probes for a
+   pre-existing mount and bails instead of mounting on demand. ZFS stays the proven
+   Linux default meanwhile.
 
 *** Deliverables
-    - [ ] Scope decision (operator): mount-on-demand for an arbitrary path vs a
-      documented staging step with an actionable error.
-    - [ ] Implement the chosen path in the AgentHarborFS Linux provider
+    - [ ] On a branch-create over an arbitrary path, auto-launch the user-mode FUSE
+      host (=specs/Auto-Daemonization.md=) and overlay the requested path as the
+      lower layer, rather than probing for a pre-existing mount and bailing
       (=crates/ah-fs-snapshots/src/agentharborfs.rs= control-file probe).
-    - [ ] Actionable error / docs when the path is not inside an AgentHarborFS
-      mount (parity with the ZFS/Btrfs clone-in-place semantics or the staging
-      instruction).
+    - [ ] A clear, actionable error only for genuine failures (host cannot launch,
+      FUSE unavailable), never "stage your path inside a mount first".
 
 *** Verification
-    - [ ] A Linux branch-create of an arbitrary home path either succeeds
-      (mount-on-demand) or fails with the actionable staging guidance.
+    - [ ] =ah branch create --fs-snapshots agentharborfs --cwd <arbitrary path>= on
+      a Linux host with no pre-existing AgentHarborFS mount succeeds (provider
+      =agentharborfs=, path preserved), launching the host on demand.
     - [ ] ZFS remains the default and is unaffected.
 
 ** M3: Windows — reachability from the campaign host, then WinFSP branch-create
