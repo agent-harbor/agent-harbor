@@ -103,10 +103,10 @@ pub use session_account::{
     SessionAccountEvent, SessionLlmPolicySummary, account_label,
 };
 pub use session_event::{
-    DelegationKind, LlmUsageRecord, ModalityTokenUsage, OrchestrationKind, OutputStats,
-    PermissionOptionKind, PipelineSegmentStatus, PlanEntry, PlanEntryStatus,
-    SessionAgentQuestionKind, SessionAgentQuestionOption, SessionEvent, TokenUsage,
-    TokenUsagePhase, TokenUsageSource,
+    AgentSessionReport, CostLineage, DelegationKind, LlmUsageRecord, ModalityTokenUsage,
+    OrchestrationKind, OutputStats, PermissionOptionKind, PipelineSegmentStatus, PlanEntry,
+    PlanEntryStatus, SessionAgentQuestionKind, SessionAgentQuestionOption, SessionEvent,
+    TokenUsage, TokenUsagePhase, TokenUsageSource,
 };
 pub use session_priority::{ParseSessionPriorityError, SessionPriority};
 pub use session_spec::SessionSpec;

@@ -94,6 +94,7 @@ pub mod branch_selector; // Branch selector widget for branch management
 pub mod card_rendering; // Specialized card rendering (markdown, code blocks, diff)
 pub mod colors; // Color manipulation utilities
 pub mod context_breakdown; // The context breakdown popup and sidebar content (SVSB-AREQ3)
+pub mod cost_popup; // The session cost popup (SVSB-AREQ6, SVSB-AREQ10)
 pub mod credentials_view; // Credentials screen rendering (Credential-Automation M14, TUI parity)
 pub mod dashboard_view; // Dashboard rendering components
 pub mod dialogs;

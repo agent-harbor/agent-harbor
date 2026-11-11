@@ -120,6 +120,10 @@ pub struct SchemaRoot {
     /// See `specs/Session-Sharing.md` §"Custom Domains and Permalink Base URL".
     pub sharing: Option<ah_config_types::sharing::SharingConfig>,
 
+    /// The terminal UI's sections: `[tui.status-bar]`, the session viewer's
+    /// status row (`specs/Session-Viewer-Status-Bar.md` § Configuration).
+    pub tui: Option<ah_config_types::ui::TuiSection>,
+
     /// Inbound-email (agent mailbox) address model: `inbound-email.mail-domain`
     /// or `inbound-email.address-template`. See `specs/Communication-Channels.md`
     /// §"Inbound email: agent mailboxes" and `specs/Configuration.md`

@@ -27,6 +27,16 @@
 #     (`specs/LLM-Request-Capture.md` LRC-AREQ3); not a price, so a change
 #     to it needs no new `version`. A model without one is measured against
 #     200K tokens;
+#   * `fast`: the model's fast-mode `input`/`output` rates, used for a
+#     response whose usage reports `speed = "fast"`; they replace the base
+#     rates for the whole prompt (no long-context tier) and the cache
+#     multipliers apply on top. A fast request of a row without them is
+#     priced at its standard rates;
+#   * provider `inference_geo_multipliers`: a multiplier on every token rate
+#     (long-context and fast included) by the response's `inference_geo`;
+#   * provider `web_search_usd_per_request`: USD per server-side web search
+#     (`server_tool_use.web_search_requests`), on top of the tokens and not
+#     multiplied by the geography;
 #   * `valid_until`: a price announced to change on a date is NOT applied to
 #     traffic after it — the model is then unpriced, which refuses USD budgets
 #     rather than guessing.
@@ -44,7 +54,7 @@
 # guessed.
 
 schema_version = 1
-version = "2026-10-12.1"
+version = "2026-11-10.1"
 currency = "USD"
 unit = "per_million_tokens"
 
@@ -59,6 +69,28 @@ verified = "table"
 # refreshes" = 0.1x ("All other models use the standard 0.1x multiplier").
 cache_read_multiplier = 0.1
 cache_write_multipliers = { "5m" = 1.25, "1h" = 2.0 }
+# "Web search tool": "$10 USD per 1,000 searches, plus standard token costs";
+# "Each web search counts as one use, regardless of the number of results
+# returned" (retrieved 2026-11-10).
+web_search_usd_per_request = 0.01
+# "Data residency pricing": "For Claude 4.6 and later models, specifying
+# US-only inference through the `inference_geo` parameter incurs a 1.1x
+# multiplier on all token pricing categories, including input tokens, output
+# tokens, cache writes, and cache reads. On Claude Haiku 5.5, the multiplier
+# also applies to the higher prices for prompts over 100,000 tokens"; earlier
+# models refuse the parameter, so no request of theirs reports it
+# (retrieved 2026-11-10).
+inference_geo_multipliers = { "us" = 1.1 }
+# `fast`: "Fast mode pricing" (retrieved 2026-11-10) lists Opus 5.5 at
+# $8/$40 and Opus 5 / Opus 4.8 at $10/$50; "Prompt caching multipliers apply
+# on top of fast mode pricing", "Data residency multipliers apply on top of
+# fast mode pricing", and "Fast mode pricing applies across the full context
+# window". The page no longer lists Opus 4.6 and 4.7; their $30/$150 are
+# the fast rates of Claude Code 2.1.312's own pricer, the parity reference
+# of `specs/LLM-Request-Capture.md` § Pricing parity (its baked fast-mode
+# table: Opus 5.5 8/40, Opus 4.8 and Opus 5 10/50, Opus 4.6 and 4.7 30/150).
+fast_source = "https://platform.claude.com/docs/en/about-claude/pricing#fast-mode-pricing"
+fast_retrieved = "2026-11-10"
 # `context_window` (tokens) is each model's context window, from "Context
 # window sizes by model": the listed models have a 1M-token window, the
 # default with no beta header; "Other Claude models ... have a 200k-token
@@ -85,6 +117,7 @@ output = 50.0
 
 [[provider.model]]
 id = "claude-opus-5-5"
+fast = { input = 8.0, output = 40.0 }
 context_window = 1000000
 input = 4.0
 output = 20.0
@@ -93,24 +126,28 @@ cache_read_multiplier = 0.05
 
 [[provider.model]]
 id = "claude-opus-5"
+fast = { input = 10.0, output = 50.0 }
 context_window = 1000000
 input = 5.0
 output = 25.0
 
 [[provider.model]]
 id = "claude-opus-4-8"
+fast = { input = 10.0, output = 50.0 }
 context_window = 1000000
 input = 5.0
 output = 25.0
 
 [[provider.model]]
 id = "claude-opus-4-7"
+fast = { input = 30.0, output = 150.0 }
 context_window = 1000000
 input = 5.0
 output = 25.0
 
 [[provider.model]]
 id = "claude-opus-4-6"
+fast = { input = 30.0, output = 150.0 }
 context_window = 1000000
 input = 5.0
 output = 25.0

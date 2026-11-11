@@ -563,7 +563,7 @@ terminal. See [Agent-Session-Supervision.md § 2.1](../Agent-Session-Supervision
 - **Base URL**: `/api/v1`
 - **Content type**: `application/json; charset=utf-8`
 - **Idempotency**: Supported via `Idempotency-Key` header on POSTs.
-- **Pagination**: `page`, `perPage` query params; responses include `nextPage` and `total`.
+- **Pagination**: `page`, `perPage` query params; responses include `nextPage` and `total`. `GET /api/v1/sessions` also takes `offset`, where the page starts in the list (from 0, in place of `page`), and then echoes it as the response's `offset`; a reader that starts each page one session inside the one before can tell whether sessions were deleted from the pages it has read (the daemon's lifecycle resync does).
 - **Filtering**: Standard filters via query params (e.g., `status`, `agent`, `projectId`).
 - **Errors**: Problem+JSON style:
 
@@ -2032,9 +2032,16 @@ loop's decision point and an agentic campaign manager all claim here.
   already claimed by the same claimant (which renews it); `409 Conflict` with
   the current claim when another Manager holds it; `404 Not Found` when the
   item is not waiting (it was answered, or never existed).
-- `DELETE` releases the caller's claim (`204`); a Manager releases it when its
-  decision is delivered or it defers. A claim lapses on its own after
+- `400 Bad Request` when the body names no claimant.
+- `DELETE /api/v1/inbox/items/{itemId}/claim?claimant=<session id>` releases
+  the named claimant's claim and answers `204`; a Manager releases it when its
+  decision is delivered or it defers. It is idempotent: releasing a claim the
+  claimant does not hold (it lapsed, was released, or another Manager holds
+  it) changes nothing and still answers `204`. A claim lapses on its own after
   10 minutes (operator decision, 2026-11-11).
+- The item ids are the ones `GET /api/v1/inbox` lists for this server's own
+  items; claims are kept in memory, so a server restart, which ends every
+  evaluation in flight, ends every claim too.
 - A claim never refuses the operator: their answer ends the item and the
   claim with it.
 
