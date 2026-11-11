@@ -564,7 +564,8 @@ pub use executor_credential_grants::{
     NewCredentialGrant, SealedCredentialGrant, reference_sha256, seal_credential_grant,
 };
 pub use hosted_executor_assignments::{
-    HostedExecutorAssignment, HostedExecutorAssignmentStore, NewHostedExecutorAssignment,
+    END_SESSION_COMMAND_TTL_SECS, HostedExecutorAssignment, HostedExecutorAssignmentStore,
+    NewHostedExecutorAssignment, end_session_command_id,
 };
 
 /// Durable startup image-GC reconciliation status, and the read side of the

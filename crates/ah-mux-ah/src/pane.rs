@@ -712,7 +712,7 @@ impl AhPane {
         match self.respawn(Some(&respawn.command), respawn.cwd.as_deref(), Some(&env)) {
             Ok(()) => true,
             Err(error) => {
-                warn!(pane_id = %self.id, %error, "could not respawn the pane after its process ended");
+                tracing::warn!(pane_id = %self.id, %error, "could not respawn the pane after its process ended");
                 false
             }
         }
@@ -789,8 +789,16 @@ impl AhPane {
     /// The pid of the process the pane runs, while it has one: the identity a
     /// caller compares to tell an in-place `execve` (same pid) from a respawn
     /// (a new one).
+    /// Non-Unix panes never spawn a process, so this is always `None` there.
     pub fn process_id(&self) -> Option<u32> {
-        self.child.as_ref().map(std::process::Child::id)
+        #[cfg(unix)]
+        {
+            self.child.as_ref().map(std::process::Child::id)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
     }
 
     /// Check if the pane process is running

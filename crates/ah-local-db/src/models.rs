@@ -3127,6 +3127,15 @@ impl SessionStore {
     /// Delete a session by its ID.
     ///
     /// Only deletes the session if it belongs to the current tenant.
+    ///
+    /// Deleting a session is what **ends** it (`specs/Executor-Enrollment.md`
+    /// §3.1.1, D8; §6.3): its placement on an organization's executor
+    /// (`hosted_executor_assignments`, which routes every post-run surface to
+    /// that executor) goes with it. So the session's `EndSession` command is
+    /// enqueued in this same transaction, before the row and its placement
+    /// are deleted: a guest-mode host then destroys the session's guest. A
+    /// session that was never placed enqueues nothing, and a delete that
+    /// removes no row enqueues nothing either.
     pub async fn delete(&self, session_id: &str) -> crate::Result<()> {
         use crate::session_git_state::Store;
         let removed = self.get(session_id).await?;
@@ -3135,16 +3144,28 @@ impl SessionStore {
             .await
             .map_err(|e| crate::Error::generic(e.to_string()))?;
         let mut tx = self.begin_operation().await?;
+        crate::hosted_executor_assignments::end_session_in_tx(
+            &mut tx,
+            session_id,
+            Some(self.tenant.org_id().as_str()),
+        )
+        .await?;
         let sql = portable_conn(
             tx.as_mut(),
             "DELETE FROM sessions WHERE id = ? AND CAST(org_id AS TEXT) = ?",
         );
-        sqlx::query(&sql)
+        let deleted = sqlx::query(&sql)
             .bind(session_id)
             .bind(self.tenant.org_id().as_str())
             .execute(tx.as_mut())
-            .await?;
-        tx.commit().await?;
+            .await?
+            .rows_affected();
+        if deleted == 0 {
+            // Nothing of this tenant's was deleted: nothing ended either.
+            tx.rollback().await?;
+        } else {
+            tx.commit().await?;
+        }
         if let Some(workspace) = removed.and_then(|row| row.workspace_path) {
             let id = session_id.to_owned();
             tokio::task::spawn_blocking(move || {
