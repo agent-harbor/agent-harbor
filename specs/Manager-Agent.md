@@ -1505,6 +1505,31 @@ was given, and so it does not schedule evaluations.
     - it acts on other sessions only by the decisions it returns, which the
       server delivers (§ How a decision is delivered);
     - it edits no code.
+  - **Its lifetime: one canonical session, a fork per evaluation**
+    (operator decision, 2026-11-11). The scheduler follows the execution
+    model this spec already gives the Manager, and adds no lifecycle of its
+    own. There is one long-lived **canonical** Manager session (§ Visible,
+    attachable sessions; § Fork-From-Main-Manager Execution). Each
+    evaluation runs in a **short-lived fork** of it, as each conversation
+    with the operator does (FM-AREQ25): the scheduler forks the canonical
+    session at its latest state, gives the fork the evaluation's prompt,
+    reads the decision from the fork's reply and discards the fork, so
+    nothing the evaluation does enters the canonical session's history.
+    The fork is made by the agent's own mechanism
+    ([Persistent-Agents.md → How a fork is made](Persistent-Agents.md#how-a-fork-is-made)).
+    When no canonical session is running, the scheduler starts it first.
+    The canonical session is bounded by the zero-compaction rolling restart
+    (FM-AREQ24), not by the scheduler.
+    - ☐ Proposed, for the operator: **how the canonical session is found
+      after a restart**. The spec does not say. The smallest rule consistent
+      with it: the canonical session is the one that holds the Manager's
+      handle (`@fleet-manager`, in the workspace's scope;
+      [CLI/session.md → Session aliases](CLI/session.md#planned-changes-session-names-descriptions-and-questions)),
+      the handle the rolling restart already re-points. After the server
+      restarts, the scheduler looks the handle up. When it names a session
+      that is live or can be resumed, that session is the canonical one;
+      otherwise the scheduler starts a new canonical session and gives it the
+      handle.
 - **What holds an item: viewer heartbeats** (operator decision, 2026-11-10).
   Every surface that shows an item to the operator sends the server a short-lived
   "viewing" heartbeat for the item's session while it shows it: the WebUI task
