@@ -1,0 +1,59 @@
+#+TITLE: Ledger-sourced sessions report no background work that their screens show
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-11
+  :observed_in: the fleet hub (macbook-2012, pin 19 plus the hotfix), sessions whose recorders already publish =session.activity.state= from the transcript task ledger (=state_source: claude-task-ledger=), on nixos-ci-bare-004, high-mem-server, xps-nixos and m4
+  :area: crates/ah-tui/src/record.rs (=SessionStateFeed=), crates/ah-agent-activity/src/claude_ledger.rs, the Claude Code session watcher
+  :related: [[file:../milestones/2026-11-05-Needs-Input-Classifier.milestones.org][NI-M6 Before sample (2026-11-11)]]
+  :END:
+
+* Observed
+
+  In NI-M6's BEFORE sample, 12 sessions reported their state from the task
+  ledger, and all 12 were =waiting_on_operator=. Read by hand from their
+  screens through the hub's read-only terminal relay, only 5 of them needed
+  the operator.
+
+  Six of them were spot-checked on 2026-11-11 at about 21:01Z. Each showed
+  =state_counts= all zero (=sub_agents=, =tool_executions=, =background=,
+  =watchers=, =schedules=, =queued_input=) and =state_unobservable= empty,
+  while its screen showed one of these:
+  - "1 monitor still running" (03978cac, bb0c1555);
+  - "2 monitors" and a sub-agent (580ce082);
+  - "1 shell, 3 monitors" and a sub-agent (764034ea);
+  - a =/loop= wakeup pending (3c70b8d8);
+  - a running turn, spinner on screen (800126e3).
+
+  By the time of the check, two of them (03978cac, 764034ea) read
+  =working=.
+
+* Expected
+
+  Session-Activity-States.md § The task ledger (T1 to T9): a Monitor, a
+  background shell, a running sub-agent or a pending wakeup holds the
+  session in =waiting_on_background=, and the counts name the work. The
+  scenario files prove this against the stand-in, under both recorders, in
+  =session_state_scenarios_e2e=.
+
+* Not verified
+
+  - Whether those recorders run the NI-M3 code that is on =agents= now, or
+    an earlier build of it.
+  - Whether the session watcher pinned the transcript the agent is writing.
+    These are long-running sessions. A resumed (=--resume=) or adopted
+    session, or one whose transcript changed after launch, could leave the
+    ledger reading a different file or none.
+  - Whether the lines the ledger needs reach it. For example: Monitor results
+    in the shape the ledger reads, =/loop= wakeups (=ScheduleWakeup= results),
+    and sub-agents started before the watcher pinned the file.
+
+* Possible directions
+
+  - For one affected session on its host, read-only: compare the
+    transcript the watcher pinned (the recorded-native-sessions ledger) with
+    the one the agent writes. Then replay that transcript with
+    =crates/ah-agent-activity/examples/replay_transcripts.rs= and compare
+    the counts with the hub's.
+  - Check the recorder build on those hosts against the NI-M3 commits.
