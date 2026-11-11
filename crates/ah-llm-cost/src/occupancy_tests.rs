@@ -36,6 +36,7 @@ fn record(
         provider_host: None,
         started_at_ms: completed_at_ms.saturating_sub(1),
         completed_at_ms,
+        first_usage_at_ms: 0,
     }
 }
 

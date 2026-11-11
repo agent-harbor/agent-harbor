@@ -295,9 +295,17 @@ async fn run_viewer_mode(ahr_path: &PathBuf) -> Result<()> {
     // The recording's usage records are the view's usage source
     // (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3): `N% ctx` is the last
     // main request of the recording (LLM-Request-Capture.md LRC-AREQ3), and
-    // it opens the breakdown popup. A recording without usage records shows
-    // no segment.
-    event_loop.set_session_usage(recording_usage(&replay_result.events));
+    // it opens the breakdown popup; the cost and spending rate are the
+    // recording's requests' (LRC-AREQ2) and open the cost popup. A recording
+    // without usage records shows none of them.
+    // The cost segments follow the user's `tui.status-bar` settings.
+    // The lineage of a resumed conversation: its earlier sessions from the
+    // local daemon's store, partial when that is out of reach (LRC-AREQ2).
+    let usage = recording_usage_with_lineage(&replay_result.events).await;
+    event_loop.set_session_usage_with_settings(
+        usage,
+        &crate::settings::Settings::from_config().unwrap_or_default(),
+    );
 
     // Run the viewer event loop
     event_loop.run().await?;
@@ -314,6 +322,21 @@ pub fn recording_usage(
     let mut usage = crate::view_model::context_breakdown::SessionUsage::default();
     for event in crate::view_model::recorded_usage_events(events) {
         usage.ingest_event(&event);
+    }
+    usage
+}
+
+/// The replay viewer's usage source: [`recording_usage`] and the lineage of
+/// the conversation the recording continues (LRC-AREQ2), resolved from the
+/// local daemon's store, or partial when that is out of reach and the launch
+/// resumed (`crate::lineage::recorded_lineage_event`).
+pub async fn recording_usage_with_lineage(
+    events: &[ah_recorder::AhrEvent],
+) -> crate::view_model::context_breakdown::SessionUsage {
+    let mut usage = recording_usage(events);
+    let recorded = crate::view_model::recorded_usage_events(events);
+    if let Some(lineage) = crate::lineage::recorded_lineage_event(&recorded).await {
+        usage.ingest_event(&lineage);
     }
     usage
 }

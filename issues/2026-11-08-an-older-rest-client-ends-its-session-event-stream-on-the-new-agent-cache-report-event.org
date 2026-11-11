@@ -57,3 +57,16 @@
     that did not ask for it (an opt-in query parameter or an =Accept= list),
     or carry the cache report as an additive field of an event older clients
     already decode.
+
+* Further instances
+
+  - 2026-11-10, Status-Row-And-Cost-Meter M5 (status-bar, uncommitted at
+    the time): =AgentSessionReport= (serde tag =agent_session_report=) is
+    another appended =SessionEvent= variant served on the same JSON paths.
+    The recorder records it once per native session id the agent reports
+    (Claude Code's status line, the watchers' session headers), so it too
+    appears in nearly every Claude session. The same M5 work carries the
+    spending rate's first-usage time on the runner's SSZ hops in a carrier
+    variant (=llm_usage_timing=) that the hop's reader folds into the usage
+    record and never stores or serves, so no REST client sees it
+    (Session-Events.md rule 6).

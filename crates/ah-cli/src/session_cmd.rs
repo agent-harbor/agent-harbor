@@ -3662,20 +3662,66 @@ pub async fn feed_session_view_events(
     session_id: String,
     events: crossbeam_channel::Sender<ah_core::SessionEvent>,
 ) {
-    use futures_util::StreamExt;
-
-    let mut stream = match client.stream_session_events_after(&session_id, Some(0)).await {
+    let stream = match client.stream_session_events_after(&session_id, Some(0)).await {
         Ok(stream) => stream,
         Err(error) => {
             tracing::warn!(%error, "session view: cannot stream the session's events");
             return;
         }
     };
+    feed_session_view_event_stream(stream, &session_id, &events).await;
+}
+
+/// [`feed_session_view_events`] over an opened stream of `session_id`'s
+/// contract events: each converted to the viewer's `ah_core` event and sent
+/// on `events`, and after each agent session report that names a new native
+/// session id, the lineage of the conversation (LRC-AREQ2) resolved against
+/// the local daemon's store and sent as a `CostLineage` event. Ends when the
+/// stream does, errs, or the viewer is gone.
+pub async fn feed_session_view_event_stream<S, E>(
+    mut stream: S,
+    session_id: &str,
+    events: &crossbeam_channel::Sender<ah_core::SessionEvent>,
+) where
+    S: futures_util::Stream<Item = Result<ah_rest_api_contract::SessionEvent, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    use futures_util::StreamExt;
+
+    // LRC-AREQ2: the native session ids the agent reported, and whether its
+    // launch resumed; the lineage total is resolved (again) when they change.
+    let mut native_ids = std::collections::BTreeSet::new();
+    let mut resumed = false;
+    let mut resolved_for: Option<std::collections::BTreeSet<String>> = None;
     while let Some(item) = stream.next().await {
         match item {
             Ok(event) => {
+                if let ah_rest_api_contract::SessionEvent::AgentSessionReport(report) = &event {
+                    let id = String::from_utf8_lossy(&report.native_session_id).into_owned();
+                    if !id.is_empty() {
+                        native_ids.insert(id);
+                    }
+                    resumed |= report.resumed;
+                }
                 if events.send(ah_core::session_event_from_contract(event)).is_err() {
                     return;
+                }
+                if !native_ids.is_empty() && resolved_for.as_ref() != Some(&native_ids) {
+                    resolved_for = Some(native_ids.clone());
+                    // The earlier sessions are the local daemon's: a session
+                    // the view reads from the hub finds the ones recorded here.
+                    if let Some(lineage) =
+                        ah_tui::lineage::resolve_lineage_locally(session_id, &native_ids, resumed)
+                            .await
+                    {
+                        let event = ah_core::SessionEvent::CostLineage {
+                            lineage,
+                            ts: chrono::Utc::now(),
+                        };
+                        if events.send(event).is_err() {
+                            return;
+                        }
+                    }
                 }
             }
             Err(error) => {

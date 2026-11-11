@@ -262,6 +262,9 @@ pub enum SessionViewerMouseAction {
     /// Click on `N% ctx`: open the context breakdown popup
     /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3).
     OpenContextBreakdown,
+    /// Click on the cost or the spending-rate segment: open the cost popup
+    /// (SVSB-AREQ6, SVSB-AREQ10).
+    OpenCostPopup,
 }
 
 /// What the live recorder's native status row shows besides the session
@@ -624,6 +627,12 @@ pub struct SessionViewerViewModel {
     /// is attached (standalone native renders), which hides `N% ctx`.
     pub footer_context_percent: Option<u8>,
 
+    /// The cost and spending-rate segments (SVSB-AREQ6, SVSB-AREQ10), set like
+    /// [`Self::footer_context_percent`] from the co-owned Agent Activity
+    /// model's usage source, each frame (the rate moves with the clock).
+    /// `None` hides both.
+    pub footer_cost: Option<crate::view_model::context_breakdown::CostSegment>,
+
     /// Whether the `?` keyboard-shortcut help modal is open. Mirrors the Agent
     /// Activity view so both views expose the same `?` help affordance.
     pub show_shortcut_help: bool,
@@ -757,6 +766,7 @@ impl SessionViewerViewModel {
             pending_seek: None,
             scrub_grid: None,
             footer_context_percent: None,
+            footer_cost: None,
             show_shortcut_help: false,
             moment_fs_correlation: Vec::new(),
         }
@@ -1789,6 +1799,19 @@ impl SessionViewerViewModel {
     /// Set (or clear) the unified footer's context percentage.
     pub fn set_footer_context_percent(&mut self, pct: Option<u8>) {
         self.footer_context_percent = pct;
+    }
+
+    /// The cost and spending-rate segments, or `None` to hide them.
+    pub fn footer_cost(&self) -> Option<&crate::view_model::context_breakdown::CostSegment> {
+        self.footer_cost.as_ref()
+    }
+
+    /// Set (or clear) the cost and spending-rate segments.
+    pub fn set_footer_cost(
+        &mut self,
+        cost: Option<crate::view_model::context_breakdown::CostSegment>,
+    ) {
+        self.footer_cost = cost;
     }
 
     /// Whether the `?` shortcut-help modal is open.

@@ -122,6 +122,8 @@ pub const LIVE_RECORDER_COMMANDS: &[LiveCommand] = &[
     command(KeyboardOperation::DraftNewTask),
     command(KeyboardOperation::ShowExecutionFollower),
     command(KeyboardOperation::ToggleContextSidebar),
+    command(KeyboardOperation::ShowCostBreakdown),
+    command(KeyboardOperation::ToggleRealCost),
 ];
 
 /// The inbox commands, offered without the leader while an inbox source is
@@ -458,8 +460,16 @@ mod tests {
         let keymap = KeymapConfig::default();
         let without = palette_entries(&keymap, NO_INBOX);
         assert_eq!(without.len(), LIVE_RECORDER_COMMANDS.len());
+        // Every bound command is the leader and its key; the cost popup's
+        // two commands have no default key (SVSB-AREQ6 names none) and are
+        // listed with none.
         assert!(
-            without.iter().all(|e| e.keys.starts_with("Ctrl+^ ")),
+            without.iter().all(|e| e.keys.starts_with("Ctrl+^ ")
+                || (e.keys.is_empty()
+                    && matches!(
+                        e.operation,
+                        KeyboardOperation::ShowCostBreakdown | KeyboardOperation::ToggleRealCost
+                    ))),
             "{without:#?}"
         );
         let with = palette_entries(&keymap, ALL);

@@ -78,6 +78,14 @@ pub enum Request {
     /// variant keeps its union index and an older sender's `Snapshot` still
     /// parses.
     SnapshotTaken(SnapshotTakenPayload),
+    /// The agent reported its own session (Claude Code's status line,
+    /// forwarded by `ah agent status-line`): its native session id and its
+    /// running total. The recorder records it as its own session's
+    /// `AgentSessionReport` event (`specs/LLM-Request-Capture.md` LRC-AREQ2:
+    /// the lineage of a resumed conversation, the cost popup's
+    /// cross-check). Appended last, so every earlier variant keeps its
+    /// union index.
+    AgentSessionReport(ah_rest_api_contract::SessionAgentSessionReportEvent),
 }
 
 /// Payload of [`Request::SnapshotTaken`].
@@ -175,6 +183,27 @@ pub fn cache_report_changed(
             report.ttl_secs,
             report.expires_at,
             report.recache_tokens_if_cold,
+        )
+    })
+}
+
+/// Whether `report` says something the last recorded agent session report
+/// did not, its time aside: another native session (a `/clear` starts one) or
+/// another running total. The status line runs on every update, so most
+/// reports repeat the last.
+pub fn agent_session_report_changed(
+    last: Option<&ah_rest_api_contract::SessionAgentSessionReportEvent>,
+    report: &ah_rest_api_contract::SessionAgentSessionReportEvent,
+) -> bool {
+    last.is_none_or(|last| {
+        (
+            &last.agent,
+            &last.native_session_id,
+            last.total_cost_micro_usd,
+        ) != (
+            &report.agent,
+            &report.native_session_id,
+            report.total_cost_micro_usd,
         )
     })
 }
@@ -289,6 +318,11 @@ pub enum IpcCommand {
     /// Record the agent's cache report ([`Request::CacheReport`]).
     CacheReport {
         report: ah_rest_api_contract::SessionAgentCacheReportEvent,
+        response_tx: tokio::sync::oneshot::Sender<Response>,
+    },
+    /// Record the agent's session report ([`Request::AgentSessionReport`]).
+    AgentSessionReport {
+        report: ah_rest_api_contract::SessionAgentSessionReportEvent,
         response_tx: tokio::sync::oneshot::Sender<Response>,
     },
     /// Shutdown the IPC server
@@ -559,6 +593,10 @@ async fn handle_connection(
             report,
             response_tx,
         },
+        Request::AgentSessionReport(report) => IpcCommand::AgentSessionReport {
+            report,
+            response_tx,
+        },
         Request::EnsureDaemon(_) => unreachable!("answered above"),
     };
     command_tx
@@ -700,6 +738,15 @@ impl IpcClient {
         report: ah_rest_api_contract::SessionAgentCacheReportEvent,
     ) -> io::Result<Response> {
         self.send_request(Request::CacheReport(report)).await
+    }
+
+    /// Tell the recorder what the agent reported about its own session
+    /// ([`Request::AgentSessionReport`]).
+    pub async fn notify_agent_session_report(
+        &self,
+        report: ah_rest_api_contract::SessionAgentSessionReportEvent,
+    ) -> io::Result<Response> {
+        self.send_request(Request::AgentSessionReport(report)).await
     }
 
     async fn send_request(&self, request: Request) -> io::Result<Response> {

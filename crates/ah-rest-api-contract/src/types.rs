@@ -5218,6 +5218,36 @@ pub struct SessionLlmUsageEvent {
     pub completed_at_ms: u64,
     /// Unix timestamp (seconds) of [`Self::completed_at_ms`].
     pub timestamp: u64,
+    /// When the response's first usage event arrived (Anthropic
+    /// `message_start`; the first streamed piece of usage), Unix
+    /// milliseconds; 0 when unknown (a transcript record, a response the
+    /// proxy did not see streaming, a producer that predates the field).
+    /// The spending rate spreads the request's cost from here to
+    /// [`Self::completed_at_ms`] (`specs/LLM-Request-Capture.md` LRC-AREQ2
+    /// "Spending rate").
+    ///
+    /// **JSON only.** This variant shipped (fleet pin 48a07b0ca carries its
+    /// 13-field layout, the `LlmUsage` line of
+    /// `tests/fixtures/session_event_ssz_golden.txt`), and a shipped
+    /// variant's SSZ layout is frozen (`specs/Session-Events.md` § Wire
+    /// compatibility of the SSZ union, rule 2), so the field is left out of
+    /// the SSZ encoding and decodes as 0 there. Its JSON form is an optional
+    /// key, which a reader of an older build ignores (this struct does not
+    /// deny unknown keys): it reaches the viewer on every path that carries
+    /// the record as JSON — the remote proxy's post and the hub's stream, a
+    /// recording's `AgentEvent` payloads — and in process. On a runner's
+    /// task-manager connection (SSZ) it travels in a
+    /// [`SessionEvent::LlmUsageTiming`] carrier just before the record, which
+    /// the daemon's or the REST executor's reader folds back in
+    /// ([`UsageTimingFold`]).
+    #[serde(default, skip_serializing_if = "is_zero_ms")]
+    #[ssz(skip_serializing, skip_deserializing)]
+    pub first_usage_at_ms: u64,
+}
+
+/// Whether a millisecond time is unknown (0), for `skip_serializing_if`.
+fn is_zero_ms(value: &u64) -> bool {
+    *value == 0
 }
 
 impl SessionLlmUsageEvent {
@@ -5246,6 +5276,7 @@ impl From<&ah_domain_types::LlmUsageRecord> for SessionLlmUsageEvent {
             started_at_ms: record.started_at_ms,
             completed_at_ms: record.completed_at_ms,
             timestamp: record.completed_at_ms / 1000,
+            first_usage_at_ms: record.first_usage_at_ms,
         }
     }
 }
@@ -5269,6 +5300,112 @@ impl From<&SessionLlmUsageEvent> for ah_domain_types::LlmUsageRecord {
             provider_host: event.provider_host.as_deref().map(text),
             started_at_ms: event.started_at_ms,
             completed_at_ms: event.completed_at_ms,
+            first_usage_at_ms: event.first_usage_at_ms,
+        }
+    }
+}
+
+/// What a coding agent reported about its own session (Claude Code's status
+/// line, forwarded by `ah agent status-line`): its native session id, which
+/// a `--resume` keeps, so the sessions of one resumed conversation can be
+/// found (`specs/LLM-Request-Capture.md` LRC-AREQ2, lineage total), and the
+/// agent's own running total, the cost popup's cross-check (§ What can be
+/// trusted: "A cross-check only"). Never a figure the ledger counts.
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAgentSessionReportEvent {
+    /// The agent (`claude`). UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub agent: Vec<u8>,
+    /// The agent's own session id (Claude Code's `session_id`). UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub native_session_id: Vec<u8>,
+    /// The agent's running total for its session, in millionths of a US
+    /// dollar (Claude Code's `cost.total_cost_usd`); `None` when it reported
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_cost_micro_usd: Option<u64>,
+    /// Whether the session's agent was launched to resume an earlier
+    /// conversation (Claude Code's `--resume` or `--continue`), as the
+    /// recorder that records the report knows from the launch; a lineage that
+    /// finds no earlier session is then partial, not empty.
+    #[serde(default)]
+    pub resumed: bool,
+    /// When the agent reported it, Unix milliseconds.
+    pub timestamp: u64,
+    /// Where the native session id came from:
+    /// [`AGENT_SESSION_REPORT_SOURCE_STATUS_LINE`] (the agent's status-line
+    /// input), [`AGENT_SESSION_REPORT_SOURCE_SESSION_FILE`] (the header of a
+    /// session file the recorder's watcher read) or
+    /// [`AGENT_SESSION_REPORT_SOURCE_LAUNCH_ARGUMENTS`] (the recorded launch's
+    /// own arguments, which name the session they continue). UTF-8; empty
+    /// when unknown. Appended last; this variant is in no fleet pin's golden.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub source: Vec<u8>,
+}
+
+/// [`SessionAgentSessionReportEvent::source`] of a report from the agent's
+/// status-line input (Claude Code's `session_id`).
+pub const AGENT_SESSION_REPORT_SOURCE_STATUS_LINE: &str = "status-line";
+/// [`SessionAgentSessionReportEvent::source`] of a report from a session
+/// file's header that the recorder's watcher read.
+pub const AGENT_SESSION_REPORT_SOURCE_SESSION_FILE: &str = "session-file";
+/// [`SessionAgentSessionReportEvent::source`] of a report from the recorded
+/// launch's own arguments (`codex resume <uuid>`, `opencode --session <id>`):
+/// no native session file is read for it.
+pub const AGENT_SESSION_REPORT_SOURCE_LAUNCH_ARGUMENTS: &str = "launch-arguments";
+
+/// The wire form of an in-process agent session report (the reverse of the
+/// conversion below).
+impl From<&ah_domain_types::AgentSessionReport> for SessionAgentSessionReportEvent {
+    fn from(report: &ah_domain_types::AgentSessionReport) -> Self {
+        Self {
+            agent: report.agent.as_bytes().to_vec(),
+            native_session_id: report.native_session_id.as_bytes().to_vec(),
+            total_cost_micro_usd: report
+                .total_cost_usd
+                .filter(|usd| usd.is_finite() && *usd >= 0.0)
+                .map(|usd| (usd * 1_000_000.0).round() as u64),
+            resumed: report.resumed,
+            timestamp: report.reported_at_ms,
+            source: report.source.as_bytes().to_vec(),
+        }
+    }
+}
+
+/// The in-process form of an agent's session report.
+impl From<&SessionAgentSessionReportEvent> for ah_domain_types::AgentSessionReport {
+    fn from(event: &SessionAgentSessionReportEvent) -> Self {
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        Self {
+            agent: text(&event.agent),
+            native_session_id: text(&event.native_session_id),
+            total_cost_usd: event.total_cost_micro_usd.map(|micro| micro as f64 / 1_000_000.0),
+            resumed: event.resumed,
+            reported_at_ms: event.timestamp,
+            source: text(&event.source),
         }
     }
 }
@@ -7219,6 +7356,109 @@ pub enum SessionEvent {
     /// so every earlier SSZ union index is unchanged; a reader that does not
     /// know it drops it.
     LlmUsage(SessionLlmUsageEvent),
+    /// The agent's own report of its session: its native session id and its
+    /// running total (LRC-AREQ2 lineage, the cost popup's cross-check).
+    /// Appended last so every earlier SSZ union index is unchanged.
+    AgentSessionReport(SessionAgentSessionReportEvent),
+    /// The first-usage time of the `LlmUsage` record that follows it on the
+    /// runner's task-manager connection, which the record's shipped layout
+    /// cannot carry ([`SessionLlmUsageEvent::first_usage_at_ms`] is
+    /// JSON-only). A carrier of that connection's protocol, never a stored or
+    /// served event: the runner sends it in a `SessionEventSeq` frame of
+    /// sequence number 0, which every reader that predates it drops
+    /// unread as a duplicate (`ah_core::task_manager_wire::USAGE_TIMING_CARRIER_SEQ`;
+    /// `specs/Daemon-Hot-Upgrades.md` § Daemon Recording Aggregator), and a
+    /// reader of this build folds into the record that follows
+    /// ([`UsageTimingFold`]). Appended last so every earlier SSZ union index
+    /// is unchanged.
+    LlmUsageTiming(SessionLlmUsageTimingEvent),
+}
+
+/// See [`SessionEvent::LlmUsageTiming`].
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLlmUsageTimingEvent {
+    /// The record's [`SessionLlmUsageEvent::request_id`]. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub request_id: Vec<u8>,
+    /// [`SessionLlmUsageEvent::first_usage_at_ms`].
+    pub first_usage_at_ms: u64,
+    /// Unix timestamp (seconds) of the record's completion.
+    pub timestamp: u64,
+}
+
+impl SessionEvent {
+    /// The [`SessionEvent::LlmUsageTiming`] that carries `self`'s first-usage
+    /// time over SSZ, which the record's shipped layout drops: `None` unless
+    /// `self` is a usage record that knows its time and its request id.
+    pub fn usage_timing_carrier(&self) -> Option<SessionEvent> {
+        let SessionEvent::LlmUsage(record) = self else {
+            return None;
+        };
+        (record.first_usage_at_ms > 0 && !record.request_id.is_empty()).then(|| {
+            SessionEvent::LlmUsageTiming(SessionLlmUsageTimingEvent {
+                request_id: record.request_id.clone(),
+                first_usage_at_ms: record.first_usage_at_ms,
+                timestamp: record.timestamp,
+            })
+        })
+    }
+}
+
+/// The reader's side of [`SessionEvent::usage_timing_carrier`], for one
+/// producer's stream: a [`SessionEvent::LlmUsageTiming`] is kept and not
+/// passed on; the `LlmUsage` record of the same request that follows takes
+/// its time. A record whose carrier never came (an older runner) passes on
+/// with its time unknown.
+#[derive(Debug, Default)]
+pub struct UsageTimingFold {
+    /// The carriers waiting for their record, oldest first; bounded, since a
+    /// carrier's record always follows it at once on the same stream.
+    pending: std::collections::VecDeque<SessionLlmUsageTimingEvent>,
+}
+
+impl UsageTimingFold {
+    /// The most carriers kept waiting for their records.
+    const PENDING_MAX: usize = 64;
+
+    /// The event to store and serve in place of `event`, if any.
+    pub fn fold(&mut self, event: SessionEvent) -> Option<SessionEvent> {
+        match event {
+            SessionEvent::LlmUsageTiming(timing) => {
+                if self.pending.len() == Self::PENDING_MAX {
+                    self.pending.pop_front();
+                }
+                self.pending.push_back(timing);
+                None
+            }
+            SessionEvent::LlmUsage(mut record) => {
+                if let Some(at) =
+                    self.pending.iter().position(|timing| timing.request_id == record.request_id)
+                {
+                    let timing = self.pending.remove(at).unwrap_or_default();
+                    if record.first_usage_at_ms == 0 {
+                        record.first_usage_at_ms = timing.first_usage_at_ms;
+                    }
+                }
+                Some(SessionEvent::LlmUsage(record))
+            }
+            other => Some(other),
+        }
+    }
 }
 
 /// Reconstruct a session's `associated_account`, account lineage and any
@@ -7344,6 +7584,8 @@ impl SessionEvent {
             SessionEvent::SessionGitCommitPatchId(event) => event.timestamp,
             SessionEvent::AgentCacheReport(event) => event.timestamp,
             SessionEvent::LlmUsage(event) => event.timestamp,
+            SessionEvent::AgentSessionReport(event) => event.timestamp / 1000,
+            SessionEvent::LlmUsageTiming(event) => event.timestamp,
         }
     }
 

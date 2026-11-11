@@ -3818,6 +3818,10 @@ const SANDBOX_RUNTIME_PARENT_ENV_VARS: &[&str] = &[
     "AH_MONITORING",
     "AH_MONITORING_CAPABILITIES",
     "AH_NOTIFICATION_SOCKET",
+    // The recorder's declaration that it reads the capture's usage-timing
+    // frames (`ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV`):
+    // the capture inside the sandbox sends them only where it is declared.
+    "AH_NOTIFICATION_USAGE_TIMING",
     // The organization the session was bootstrapped for. Not a control-plane
     // secret — it names the session's own tenant — and the in-session readers
     // of the notification queue (`ah agent monitor`, the notification hook)
@@ -18732,6 +18736,12 @@ fn task_event_to_session_event(
         CoreSessionEvent::LlmUsage { record, .. } => Some(ApiSessionEvent::LlmUsage(
             ah_rest_api_contract::SessionLlmUsageEvent::from(&**record),
         )),
+        CoreSessionEvent::AgentSessionReport { report, .. } => {
+            Some(ApiSessionEvent::AgentSessionReport(
+                ah_rest_api_contract::SessionAgentSessionReportEvent::from(report),
+            ))
+        } // Resolved in the viewing process; it has no wire form.
+        CoreSessionEvent::CostLineage { .. } => None,
     }
 }
 

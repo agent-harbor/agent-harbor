@@ -1004,6 +1004,8 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionGitCommitPatchId(_) => "session_git_commit_patch_id",
         SessionEvent::AgentCacheReport(_) => "agent_cache_report",
         SessionEvent::LlmUsage(_) => "llm_usage",
+        SessionEvent::AgentSessionReport(_) => "agent_session_report",
+        SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
     }
 }
 
@@ -8657,6 +8659,7 @@ impl TaskExecutor {
                             | Ok(ExpectedEventRequest::LlmTraffic(_))
                             | Ok(ExpectedEventRequest::ProxySilence(_))
                             | Ok(ExpectedEventRequest::TrafficSourceRecords(_))
+                            | Ok(ExpectedEventRequest::LlmUsageTiming(_))
                             | Ok(ExpectedEventRequest::Shielding(_)) => {
                                 // Sub-agent boundary, LLM API call, tool-result,
                                 // agent-question, and secret-shielding notifications are
@@ -9888,6 +9891,11 @@ async fn handle_recorder_connection(
     let mut last_reported_status = None;
     let mut event_persistence_failed = false;
     let mut producer_drained = false;
+    // The runner's usage-timing carriers (`SessionEventSeq` frames numbered
+    // `USAGE_TIMING_CARRIER_SEQ`), folded into the records they precede and
+    // never stored or numbered (`ah_rest_api_contract::UsageTimingFold`;
+    // `specs/LLM-Request-Capture.md` LRC-AREQ2 "Spending rate").
+    let mut usage_timing = ah_rest_api_contract::UsageTimingFold::default();
 
     loop {
         let mut len_buf = [0u8; 4];
@@ -9938,6 +9946,12 @@ async fn handle_recorder_connection(
         // Decode either the new envelope or legacy session event for logging
         match <TaskManagerMessage as ssz::Decode>::from_ssz_bytes(&buf) {
             Ok(TaskManagerMessage::SessionEvent(event)) => {
+                // A usage record takes the time of the carrier that came
+                // before it (a `SessionEventSeq` frame numbered
+                // `USAGE_TIMING_CARRIER_SEQ`, below).
+                let Some(event) = usage_timing.fold(event) else {
+                    continue;
+                };
                 let reported_status = match &event {
                     SessionEvent::Status(status) => Some(status.status.clone()),
                     _ => None,
@@ -10113,12 +10127,21 @@ async fn handle_recorder_connection(
                 // legacy RegisterSession frame.
                 debug!(session = %session_id, "Received unexpected RegisterRunner on REST executor socket; ignoring");
             }
+            Ok(TaskManagerMessage::SessionEventSeq(payload))
+                if payload.is_usage_timing_carrier() =>
+            {
+                if let Ok(carrier @ SessionEvent::LlmUsageTiming(_)) = payload.decode_event() {
+                    let _ = usage_timing.fold(carrier);
+                }
+            }
             Ok(TaskManagerMessage::SessionEventSeq(payload)) => {
                 // M9 sequence-numbered events arrive on the daemon's
                 // task_manager_sock, not this REST executor socket. If one
                 // shows up here, fall back to persisting the inner event
                 // without de-dup so we don't drop data.
-                if let Ok(event) = payload.decode_event() {
+                if let Some(event) =
+                    payload.decode_event().ok().and_then(|event| usage_timing.fold(event))
+                {
                     // M8c: durably append + cumulative-ack before the in-memory
                     // store, reusing the hot-upgrade sequenced-frame number as
                     // the append-store sequence so a replayed SessionEventSeq is

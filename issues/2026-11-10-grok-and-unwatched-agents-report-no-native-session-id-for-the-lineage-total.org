@@ -1,0 +1,68 @@
+#+TITLE: Grok and the agents without a recorder session watcher report no native session id, so their resumed sessions have no lineage total
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-10
+  :observed_in: agent-harbor @ 21210bc43 + Status-Row-And-Cost-Meter M5 (status-bar)
+  :area: crates/ah-tui/src/lineage.rs (agent_session_report_from_header), crates/ah-agents/src/session_watchers (grok.rs, recorder_ingest.rs)
+  :END:
+
+* Observed
+
+  The lineage total of a resumed conversation is found through the agent's
+  own session id, recorded as the session's =agent_session_report= event.
+  The recorder reports it from Claude Code's status line and from every
+  session header its watcher reads (Claude Code, Codex's rollout
+  =session_meta=, OpenCode's session file or store row, Goose, Gemini,
+  Copilot, AntiGravity), and from Qwen Code's chat lines (=sessionId=). It
+  cannot for:
+
+  - *Grok*: the recorder's Grok watcher emits no session header, so no id
+    reaches the recorder. Its store path does name the session:
+    =~/.grok/sessions/<url-encoded-cwd>/<session-uuid>/chat_history.jsonl=
+    (=grok.rs= module docs). The open question is whether a Grok resume
+    keeps that =<session-uuid>= (continues the same directory) or starts a
+    new one; only if it keeps it does the path identify the conversation
+    across launches.
+  - *Agents the recorder runs without a session watcher*
+    (=agent_has_recorder_session_watcher= is false: Cursor, Copilot Chat,
+    Windsurf, Zed, Muse and the mock agent): nothing reads their session
+    files during a recording.
+
+  A resumed launch of these agents has no lineage total: without a report
+  the view has no native id to search by, and the launch's resume is
+  recorded only on a report.
+
+  (Narrowed 2026-11-10, M5 fix pass: OpenCode was listed here too. Its
+  watcher now emits a =SessionHeader= for the session it reads, in both its
+  JSON and SQLite stores, and =opencode --session= / =-s= / =--continue= /
+  =-c= are recognised as resumes. A continued session that the launch's
+  arguments name (=opencode --session <id>=, =codex resume <uuid>=) is
+  reported from the arguments; =opencode --continue= and =codex resume
+  --last= are a separate, blocked gap:
+  issues/2026-11-10-the-recorder-cannot-name-the-session-a-codex-last-or-opencode-continue-launch-continues.org.)
+
+* Expected
+
+  specs/LLM-Request-Capture.md LRC-AREQ2: "A conversation resumed from an
+  earlier session (=--resume=) also has a lineage total", for every agent;
+  the requirement does not name one. How each of these agents' ids is read
+  is not specified.
+
+* Evidence
+
+  - =crates/ah-agents/src/session_watchers/grok.rs= emits no
+    =SessionHeader=.
+  - =recorder_ingest.rs= =agent_has_recorder_session_watcher=.
+
+* Suggested direction
+
+  Grok: confirm from Grok's source or a recorded resume whether the session
+  directory survives a resume; if it does, the watcher can emit a header
+  named by it. The unwatched agents need a decision on which store names
+  their session.
+
+* Related
+
+  - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (M5)

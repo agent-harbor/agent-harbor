@@ -525,7 +525,33 @@ pub struct SessionEventSeqPayload {
     pub event_bytes: Vec<u8>,
 }
 
+/// The sequence number of a usage-timing carrier frame
+/// ([`SessionEventSeqPayload::usage_timing_carrier`]). No event is ever
+/// numbered 0 (a producer's numbering starts at 1), and every reader drops a
+/// `SessionEventSeq` frame whose number is at or below the last it accepted
+/// before decoding it, so a reader that predates the carrier drops it unread,
+/// consuming no sequence number (no gap in the upload numbering, which the
+/// hub requires to run on). A reader of this build folds it into the usage
+/// record that follows (`ah_rest_api_contract::UsageTimingFold`).
+pub const USAGE_TIMING_CARRIER_SEQ: u64 = 0;
+
 impl SessionEventSeqPayload {
+    /// The frame that carries `event`'s first-usage time just before it
+    /// (`specs/LLM-Request-Capture.md` LRC-AREQ2 "Spending rate"): `None`
+    /// unless `event` is a usage record that knows its time. It is numbered
+    /// [`USAGE_TIMING_CARRIER_SEQ`], never the record's own number.
+    pub fn usage_timing_carrier(event: &SessionEvent) -> Option<Self> {
+        event
+            .usage_timing_carrier()
+            .map(|carrier| Self::new(USAGE_TIMING_CARRIER_SEQ, &carrier))
+    }
+
+    /// Whether this frame is a usage-timing carrier
+    /// ([`USAGE_TIMING_CARRIER_SEQ`]).
+    pub fn is_usage_timing_carrier(&self) -> bool {
+        self.seq == USAGE_TIMING_CARRIER_SEQ
+    }
+
     /// Wrap a typed `SessionEvent` with a sequence number.
     pub fn new(seq: u64, event: &SessionEvent) -> Self {
         Self {
