@@ -506,8 +506,11 @@ fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
         CoreSessionEvent::PriorityChanged { from, to, by, .. } => {
             Some(format!("[priority] {from} -> {to} (by {by})"))
         }
-        // A usage record is ledger data, not output.
-        CoreSessionEvent::LlmUsage { .. } => None,
+        // A usage record and the agent's session report are ledger data,
+        // not output.
+        CoreSessionEvent::LlmUsage { .. }
+        | CoreSessionEvent::AgentSessionReport { .. }
+        | CoreSessionEvent::CostLineage { .. } => None,
     }
 }
 
@@ -1218,8 +1221,11 @@ pub(crate) fn task_event_to_activity_row(
         | CoreSessionEvent::LlmRequest { .. }
         | CoreSessionEvent::SessionAccount { .. }
         | CoreSessionEvent::PriorityChanged { .. }
-        // A usage record feeds the usage ledger, not the timeline.
-        | CoreSessionEvent::LlmUsage { .. } => None,
+        // A usage record feeds the usage ledger, not the timeline; so does
+        // the agent's session report.
+        | CoreSessionEvent::LlmUsage { .. }
+        | CoreSessionEvent::AgentSessionReport { .. }
+        | CoreSessionEvent::CostLineage { .. } => None,
     }
 }
 
@@ -1471,6 +1477,13 @@ fn task_event_to_session_event(session_id: &str, event: &CoreSessionEvent) -> Op
         CoreSessionEvent::LlmUsage { record, .. } => Some(SessionEvent::LlmUsage(
             ah_rest_api_contract::SessionLlmUsageEvent::from(&**record),
         )),
+        CoreSessionEvent::AgentSessionReport { report, .. } => {
+            Some(SessionEvent::AgentSessionReport(
+                ah_rest_api_contract::SessionAgentSessionReportEvent::from(report),
+            ))
+        }
+        // Resolved in the viewing process; it has no wire form.
+        CoreSessionEvent::CostLineage { .. } => None,
     }
 }
 

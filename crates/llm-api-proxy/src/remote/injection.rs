@@ -4040,6 +4040,7 @@ impl UpstreamRequestHooks for ConnectionInjection {
                 provider_host: &call.provider_host,
                 started_at_ns: call.request_started_at_ns,
                 completed_at_ns: call.received_at_ns,
+                first_usage_at_ns: call.usage_facts.first_usage_at_ns,
             },
             ah_llm_usage::UsageSource::RemoteProxy,
         );

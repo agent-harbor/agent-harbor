@@ -295,6 +295,10 @@ pub enum AgentSessionMouseAction {
     /// session opens its popup; a standalone Activity view shows the same
     /// content in its context sidebar.
     OpenContextBreakdown,
+    /// Click on the cost or the spending-rate segment: open the cost popup
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ6, SVSB-AREQ10), which
+    /// the switchable session draws over either view.
+    OpenCostPopup,
 }
 
 /// Minor-mode table for the Agent Activity timeline. Public so the runtime
@@ -634,6 +638,24 @@ impl AgentSessionViewModel {
         self.usage.breakdown()
     }
 
+    /// The view's usage source: the ledger, the breakdown and the session
+    /// cost (SVSB-AREQ3, SVSB-AREQ6).
+    pub fn session_usage(&self) -> &crate::view_model::context_breakdown::SessionUsage {
+        &self.usage
+    }
+
+    /// See [`Self::session_usage`]: for the cost view's settings (the shown
+    /// figure, the rate window, a pinned clock in tests).
+    pub fn session_usage_mut(&mut self) -> &mut crate::view_model::context_breakdown::SessionUsage {
+        &mut self.usage
+    }
+
+    /// The cost and spending-rate segments while a usage source is attached
+    /// (SVSB-AREQ6, SVSB-AREQ10); `None` hides both.
+    pub fn cost_segment(&self) -> Option<crate::view_model::context_breakdown::CostSegment> {
+        self.usage.cost_segment()
+    }
+
     pub fn scroll_up(&mut self, delta: usize) {
         self.scroll = self.scroll.saturating_sub(delta);
         // Dock the hero card when scrolling up and it goes out of view.
@@ -759,8 +781,7 @@ impl AgentSessionViewModel {
     /// ([`Self::set_context_percent`]), else the last main request's
     /// occupancy of its model's window (LRC-AREQ3), 0 before one.
     pub fn context_percent(&self) -> u8 {
-        self.context_percent_override
-            .unwrap_or_else(|| self.usage.breakdown().percent())
+        self.context_percent_override.unwrap_or_else(|| self.usage.percent())
     }
 
     /// `N% ctx` for the status row, or `None` when it is not shown: it is
@@ -1461,6 +1482,9 @@ impl AgentSessionViewModel {
                 self.context_sidebar_visible = true;
                 None
             }
+            // The cost popup belongs to the switchable session, which takes
+            // the click before the model sees it.
+            OpenCostPopup => None,
         }
     }
 

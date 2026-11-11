@@ -203,6 +203,39 @@ socket ownership, or the ACP prompt side channel. Hot upgrade needs a broader
 runner uplink that generalizes this reconnect model to every observable session
 frame.
 
+**As implemented (M5 of the status-row campaign, 2026-11-11): the
+usage-timing carrier.** A usage record's first-usage time
+(`SessionLlmUsageEvent::first_usage_at_ms`, LLM-Request-Capture.md LRC-AREQ2
+"Spending rate") is a JSON-only field: the record's SSZ layout shipped
+without it. On this connection the runner sends it in a carrier, the
+`SessionEvent::LlmUsageTiming` variant (request id, time), inside a
+`SessionEventSeq` frame numbered 0 (`USAGE_TIMING_CARRIER_SEQ`), written
+immediately before the record's own frame and re-sent with it on a replay
+(`DaemonSessionClient`, and the passthrough recorder's direct route).
+
+- No event is numbered 0 (a producer's numbering starts at 1), and the
+  aggregator drops a frame numbered at or below the last it accepted before
+  decoding it (the de-duplication above). A daemon that predates the carrier
+  therefore drops it unread: it is not written, not uploaded, and consumes no
+  number, so the session's upload numbering, which the hub requires to run
+  on within a batch, has no gap.
+- This daemon takes a frame numbered 0 as a carrier: it keeps it for the
+  record that follows (`UsageTimingFold`) and never writes, uploads or counts
+  it. The record is stored and uploaded under its own number with
+  `firstUsageAtMs` in its JSON.
+- A runner that predates the carrier sends none; its records are stored
+  without the time.
+- The REST executor's direct socket takes the carrier the same way; one that
+  predates it cannot decode the frame's event and skips it, numbering its own
+  appends as before. The local task manager's socket ignores
+  `SessionEventSeq` frames, so it never sees one.
+
+No capability is negotiated: the runner reads nothing on this connection,
+and a daemon frame sent to it would reach other `RegisterRunner` producers
+that do read (the ACP runner waiting for `TerminalStatusPublished`), whose
+older builds end their wait on a frame they cannot decode. The numbering
+rule above makes the carrier safe for every combination without one.
+
 ### Local Task-Manager Socket
 
 `GenericLocalTaskManager` in `crates/ah-core/src/local_task_manager.rs` also has

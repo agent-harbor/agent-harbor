@@ -1596,6 +1596,12 @@ These points the decisions above leave to the implementation:
   schedule is not used up: it is retried a minute later (or when the item is
   released), unlike an evaluation that defers. An ended turn is shown to the
   Manager with no outstanding request: only a question is one.
+- **Its claim.** The scheduler claims an item just before it evaluates it,
+  as `evaluation-scheduler` while its Manager is not a session with an id of
+  its own, and releases the claim when the evaluation ends, whatever its
+  outcome. An item another Manager holds is passed over as an evaluation
+  that did not decide: it is retried a minute later. When the scheduler sees
+  an item leave the inbox it ends the item's claim, whoever holds it.
 - **The hold.** The scheduler holds an item for as long as anything holds it
   open (`EvaluationHolds`): a viewing heartbeat for its session that has not
   lapsed ("What holds an item" above), or a hold taken in-process.

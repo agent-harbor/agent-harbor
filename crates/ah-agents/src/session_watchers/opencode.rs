@@ -140,6 +140,44 @@ pub struct OpenCode11xSession {
     /// Summary statistics
     #[serde(default)]
     pub summary: OpenCode11xSummary,
+    /// The session that spawned this one (a sub-agent's session); `None`
+    /// for a top-level session. OpenCode writes `parentID` in the session
+    /// file and `parent_id` in the SQLite store's `session` table (the
+    /// JSON-to-SQLite migration of OpenCode 1.14.31 maps one to the other:
+    /// `parent_id: B0.parentID ?? null`).
+    #[serde(rename = "parentID", default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+}
+
+/// The `SessionHeader` an OpenCode watcher emits once for the session it
+/// reads (each store's), before its first entry: the session id, which
+/// `opencode --session <id>` keeps when it continues the session (its CLI's
+/// `--session` / `-s`, "session id to continue"), the working directory, and
+/// as metadata the OpenCode version and the parent session (`parentID`,
+/// null for a top-level session). A reader that follows a conversation
+/// across launches (the cost lineage of `specs/LLM-Request-Capture.md`
+/// LRC-AREQ2) reads the id from it, as from the other agents' headers.
+fn session_header_event(
+    session_id: &str,
+    cwd: Option<&str>,
+    version: Option<&str>,
+    parent_id: Option<&str>,
+    index: u64,
+) -> SessionFileEvent {
+    let metadata = serde_json::json!({
+        "version": version,
+        "parentID": parent_id,
+    });
+    SessionFileEvent::new(
+        format!("opencode-session-{session_id}-{}", Uuid::new_v4()),
+        SessionEntryType::SessionHeader {
+            session_id: session_id.to_string(),
+            cwd: cwd.unwrap_or_default().to_string(),
+            metadata,
+        },
+        index,
+        AgentType::OpenCode,
+    )
 }
 
 /// OpenCode 1.1.x message metadata (stored in message files).
@@ -707,10 +745,9 @@ impl OpenCodeSessionWatcher {
     }
 
     /// Extract session ID from the session file.
-    async fn read_session_id(session_path: &Path) -> Option<String> {
+    async fn read_session(session_path: &Path) -> Option<OpenCode11xSession> {
         let content = fs::read(session_path).await.ok()?;
-        let session: OpenCode11xSession = serde_json::from_slice(&content).ok()?;
-        Some(session.id)
+        serde_json::from_slice(&content).ok()
     }
 
     fn is_known_non_event_part_type(part_type: &str) -> bool {
@@ -802,7 +839,7 @@ impl OpenCodeSessionWatcher {
         start_from_end: bool,
     ) {
         // Wait for session file to exist and read session ID
-        let session_id = loop {
+        let session = loop {
             if !running.load(Ordering::Relaxed) {
                 debug!("OpenCodeSessionWatcher: Shutdown requested before session file found");
                 return;
@@ -814,9 +851,9 @@ impl OpenCodeSessionWatcher {
                 return;
             }
 
-            if let Some(id) = Self::read_session_id(&session_path).await {
-                debug!("OpenCodeSessionWatcher: Found session ID: {}", id);
-                break id;
+            if let Some(session) = Self::read_session(&session_path).await {
+                debug!("OpenCodeSessionWatcher: Found session ID: {}", session.id);
+                break session;
             }
 
             trace!(
@@ -825,6 +862,24 @@ impl OpenCodeSessionWatcher {
             );
             tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
         };
+
+        // Who the session is, before any of its entries, whether or not the
+        // watcher starts from the end (a continued session's file exists
+        // before the launch that continues it).
+        let header = session_header_event(
+            &session.id,
+            Some(session.directory.as_str()).filter(|cwd| !cwd.is_empty()),
+            Some(session.version.as_str()).filter(|version| !version.is_empty()),
+            session.parent_id.as_deref(),
+            progress.events_seen(),
+        );
+        if event_tx.send(header).await.is_err() {
+            debug!("OpenCodeSessionWatcher: Event channel closed");
+            running.store(false, Ordering::Relaxed);
+            return;
+        }
+        progress.set_events_seen(progress.events_seen() + 1);
+        let session_id = session.id;
 
         let msg_dir = storage_base.join("message").join(&session_id);
         let part_base = storage_base.join("part");
@@ -1526,6 +1581,7 @@ impl OpenCodeSessionWatcher {
         seen_parts: &mut HashMap<SqlitePartIdentity, SeenSqlitePart>,
         start_from_end: bool,
         event_index: &mut u64,
+        header_for: &mut Option<String>,
     ) -> SessionWatcherResult<SqliteScan> {
         // Reopened on every poll: the untrusted-database hardening applies,
         // without the whole-file `quick_check` an every-poll reopen cannot
@@ -1556,6 +1612,49 @@ impl OpenCodeSessionWatcher {
             },
         };
 
+        let mut events = Vec::new();
+        // The session's header, once per session the scan follows (an
+        // unpinned watcher follows the most recent one), before its entries
+        // and whether or not the existing ones are skipped.
+        if header_for.as_deref() != Some(session_id.as_str()) {
+            let directory_column = Self::sqlite_directory_column(&conn)?;
+            let version_column = Self::sqlite_session_column_or_null(&conn, "version")?;
+            let parent_column = Self::sqlite_session_column_or_null(&conn, "parent_id")?;
+            let row = conn.query_row(
+                &format!(
+                    "SELECT {directory_column}, {version_column}, {parent_column} \
+                     FROM session WHERE id = ?1"
+                ),
+                [&session_id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            );
+            match row {
+                Ok((directory, version, parent_id)) => {
+                    let non_blank =
+                        |value: Option<String>| value.filter(|value| !value.trim().is_empty());
+                    events.push(session_header_event(
+                        &session_id,
+                        non_blank(directory).as_deref(),
+                        non_blank(version).as_deref(),
+                        non_blank(parent_id).as_deref(),
+                        *event_index,
+                    ));
+                    *event_index += 1;
+                    *header_for = Some(session_id.clone());
+                }
+                // A pinned session not written yet: its header comes with
+                // its row.
+                Err(rusqlite::Error::QueryReturnedNoRows) => {}
+                Err(e) => return Err(SessionWatcherError::Io(std::io::Error::other(e))),
+            }
+        }
+
         let mut message_stmt = conn
             .prepare(
                 "SELECT id, data FROM message \
@@ -1566,7 +1665,6 @@ impl OpenCodeSessionWatcher {
         let mut message_rows = message_stmt
             .query([&session_id])
             .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
-        let mut events = Vec::new();
         let mut deferred = 0_usize;
 
         while let Some(message_row) = message_rows
@@ -1742,6 +1840,8 @@ impl OpenCodeSessionWatcher {
         let mut event_index = progress.events_seen();
         let mut first_read = true;
         let mut consecutive_read_failures = 0_u32;
+        // The session whose header was emitted.
+        let mut header_for: Option<String> = None;
 
         loop {
             if !running.load(Ordering::Relaxed) {
@@ -1779,6 +1879,7 @@ impl OpenCodeSessionWatcher {
                 &mut seen_parts,
                 skip_existing,
                 &mut event_index,
+                &mut header_for,
             ) {
                 Ok(scan) => {
                     first_read = false;
@@ -2313,6 +2414,19 @@ mod tests {
         append_test_log(&log_path, content);
     }
 
+    /// Receive the watcher's first event, which must be the session's
+    /// header, and return the session id it names.
+    async fn expect_session_header(rx: &mut mpsc::Receiver<SessionFileEvent>) -> String {
+        let event = timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the session's header in time")
+            .expect("the channel is open");
+        let SessionEntryType::SessionHeader { session_id, .. } = event.entry_type else {
+            panic!("the first event is the session's header: {event:?}");
+        };
+        session_id
+    }
+
     async fn setup_11x_storage(temp_dir: &TempDir) -> (PathBuf, String) {
         let storage = temp_dir.path().join("storage");
         let session_dir = storage.join("session").join("global");
@@ -2337,6 +2451,7 @@ mod tests {
                 completed: 0,
             },
             summary: OpenCode11xSummary::default(),
+            parent_id: None,
         };
 
         let session_path = session_dir.join(format!("{}.json", session_id));
@@ -2705,6 +2820,8 @@ mod tests {
 
         let mut watcher = OpenCodeSessionWatcher::new(session_path);
         let mut rx = watcher.start(false).await.expect("Failed to start watcher");
+        // The session's header comes first (`session_header_event`).
+        expect_session_header(&mut rx).await;
 
         // Give watcher time to start
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2738,6 +2855,8 @@ mod tests {
 
         let mut watcher = OpenCodeSessionWatcher::new(session_path);
         let mut rx = watcher.start(false).await.expect("Failed to start watcher");
+        // The session's header comes first (`session_header_event`).
+        expect_session_header(&mut rx).await;
 
         tokio::time::sleep(Duration::from_millis(100)).await;
 
@@ -2779,6 +2898,8 @@ mod tests {
 
         let mut watcher = OpenCodeSessionWatcher::new(session_path);
         let mut rx = watcher.start(false).await.expect("Failed to start watcher");
+        // The session's header comes first (`session_header_event`).
+        expect_session_header(&mut rx).await;
 
         tokio::time::sleep(Duration::from_millis(100)).await;
 
@@ -2885,6 +3006,8 @@ mod tests {
 
         let mut watcher = OpenCodeSessionWatcher::new(session_path);
         let mut rx = watcher.start(false).await.expect("Failed to start watcher");
+        // The session's header comes first (`session_header_event`).
+        expect_session_header(&mut rx).await;
         write_tool_part(&temp_dir, &session_id, "msg_003", "bash", "running", None).await;
         let call = timeout(Duration::from_secs(5), rx.recv())
             .await
@@ -3020,6 +3143,8 @@ mod tests {
 
         let mut watcher = OpenCodeSessionWatcher::new(db_path);
         let mut rx = watcher.start(false).await.expect("Failed to start watcher");
+        // The session's header comes first (`session_header_event`).
+        expect_session_header(&mut rx).await;
 
         let mut events = Vec::new();
         while events.len() < 3 {
@@ -3269,6 +3394,9 @@ mod tests {
                 &mut self.seen_parts,
                 start_from_end,
                 &mut self.event_index,
+                // These scans follow tool parts; the session's header is
+                // covered by `the_sqlite_watcher_emits_the_session_header_once`.
+                &mut Some("ses_tools".to_string()),
             )
             .unwrap_or_else(|error| {
                 panic!(
@@ -3631,6 +3759,8 @@ mod tests {
 
         let mut watcher = OpenCodeSessionWatcher::new(db_path.clone());
         let mut rx = watcher.start(false).await.expect("Failed to start watcher");
+        // The session's header comes first (`session_header_event`).
+        expect_session_header(&mut rx).await;
 
         // Let the watcher scan the half-written row several times over. The old
         // code consumed it here, permanently.
@@ -3701,6 +3831,12 @@ mod tests {
         .await
         .expect("a complete read must not wait for a part that will never finish")
         .expect("read");
+        // The session's header comes first; the parts follow it.
+        assert!(
+            matches!(events[0].entry_type, SessionEntryType::SessionHeader { .. }),
+            "{events:#?}"
+        );
+        let events = &events[1..];
 
         assert_eq!(
             events.len(),
@@ -3737,6 +3873,8 @@ mod tests {
         );
 
         let mut rx = watcher.start(false).await.expect("Failed to start watcher");
+        // The session's header comes first (`session_header_event`).
+        expect_session_header(&mut rx).await;
         let mut events = Vec::new();
         while events.len() < 2 {
             let event = timeout(Duration::from_secs(2), rx.recv())
@@ -3932,6 +4070,7 @@ mod tests {
                     &mut HashMap::new(),
                     false,
                     &mut 0,
+                    &mut None,
                 )
                 .expect("poll the store");
                 assert!(!scan.events.is_empty(), "the poll read the session");
@@ -4000,7 +4139,7 @@ mod tests {
         let mut seen = HashMap::new();
         let mut index = 0;
         let Err(scan_error) = OpenCodeSessionWatcher::read_latest_sqlite_events(
-            &db_path, None, &mut seen, false, &mut index,
+            &db_path, None, &mut seen, false, &mut index, &mut None,
         ) else {
             panic!("the polling read must refuse the planted view");
         };
@@ -4051,6 +4190,8 @@ mod tests {
 
         let mut watcher = OpenCodeSessionWatcher::new_pinned(db_path, "ses_sqlite".to_string());
         let mut rx = watcher.start(false).await.expect("start pinned watcher");
+        // The session's header comes first (`session_header_event`).
+        expect_session_header(&mut rx).await;
         let mut events = Vec::new();
         while events.len() < 2 {
             events.push(
@@ -4135,6 +4276,8 @@ mod tests {
 
         let mut watcher = OpenCodeSessionWatcher::new(session_path);
         let mut rx = watcher.start(true).await.expect("Failed to start watcher");
+        // The session's header comes first (`session_header_event`).
+        expect_session_header(&mut rx).await;
 
         tokio::time::sleep(Duration::from_millis(100)).await;
 
@@ -4164,6 +4307,8 @@ mod tests {
 
         let mut watcher = OpenCodeSessionWatcher::new(session_path);
         let mut rx = watcher.start(false).await.expect("Failed to start watcher");
+        // The session's header comes first (`session_header_event`).
+        expect_session_header(&mut rx).await;
 
         tokio::time::sleep(Duration::from_millis(100)).await;
 
@@ -4343,5 +4488,217 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ========================================================================
+    // Session header (the native session id for the cost lineage,
+    // specs/LLM-Request-Capture.md LRC-AREQ2)
+    // ========================================================================
+
+    /// The session file of a 1.1.x JSON store, as OpenCode writes it
+    /// (`storage/session/<projectID>/<id>.json`; `parentID` only on a
+    /// sub-agent's session).
+    async fn write_json_session(storage: &Path, id: &str, parent: Option<&str>) -> PathBuf {
+        let dir = storage.join("session").join("global");
+        fs::create_dir_all(&dir).await.expect("session dir");
+        fs::create_dir_all(storage.join("message").join(id)).await.expect("message dir");
+        let mut session = serde_json::json!({
+            "id": id,
+            "slug": "quick-canyon",
+            "version": "1.1.23",
+            "projectID": "global",
+            "directory": "/work/project",
+            "title": "New session",
+            "time": {"created": 1_770_034_882_037_i64, "updated": 1_770_034_882_126_i64},
+        });
+        if let Some(parent) = parent {
+            session["parentID"] = serde_json::Value::from(parent);
+        }
+        let path = dir.join(format!("{id}.json"));
+        fs::write(&path, session.to_string()).await.expect("write the session");
+        path
+    }
+
+    /// LRC-AREQ2: the JSON store's watcher names its session before any of
+    /// its entries, from the start or from the end (a continued session's
+    /// file exists before the launch that continues it), with the working
+    /// directory, the version and the parent session; a sub-agent's session
+    /// names its parent.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_json_watcher_emits_the_session_header_first() {
+        for (start_from_end, parent) in [(false, None), (true, None), (false, Some("ses_parent"))] {
+            let temp_dir = TempDir::new().expect("temp dir");
+            let storage = temp_dir.path().join("storage");
+            let path = write_json_session(&storage, "ses_main", parent).await;
+            add_user_message(&temp_dir, "ses_main", "msg_001", "Hello").await;
+            let mut watcher = OpenCodeSessionWatcher::new(path);
+            let mut rx = watcher.start(start_from_end).await.expect("start");
+            let event = timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("an event in time")
+                .expect("the channel is open");
+            assert_eq!(event.agent_type, AgentType::OpenCode);
+            let SessionEntryType::SessionHeader {
+                session_id,
+                cwd,
+                metadata,
+            } = &event.entry_type
+            else {
+                panic!("start_from_end={start_from_end}: the header first: {event:?}");
+            };
+            assert_eq!(session_id, "ses_main");
+            assert_eq!(cwd, "/work/project");
+            assert_eq!(metadata["version"], "1.1.23");
+            assert_eq!(
+                metadata["parentID"],
+                parent.map_or(serde_json::Value::Null, serde_json::Value::from)
+            );
+            if !start_from_end {
+                let next = timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("the message in time")
+                    .expect("the channel is open");
+                assert!(
+                    matches!(next.entry_type, SessionEntryType::UserMessage { .. }),
+                    "{next:?}"
+                );
+            }
+            watcher.stop().await.expect("stop");
+        }
+    }
+
+    /// LRC-AREQ2: the SQLite store's watcher names the session it follows
+    /// before its entries, once, with the columns the store has (OpenCode
+    /// 1.14.31's `session` table: `directory`, `version`, `parent_id`); an
+    /// unpinned watcher that moves on to a newer session names that one too.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_sqlite_watcher_emits_the_session_header_once() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let db_path = setup_sqlite_storage(&temp_dir);
+        let conn = Connection::open(&db_path).expect("open the store");
+        conn.execute_batch(
+            "ALTER TABLE session ADD COLUMN directory TEXT; \
+             ALTER TABLE session ADD COLUMN version TEXT; \
+             ALTER TABLE session ADD COLUMN parent_id TEXT; \
+             UPDATE session SET directory = '/work/project', version = '1.14.31' \
+             WHERE id = 'ses_sqlite';",
+        )
+        .expect("the current schema");
+        let headers = |events: &[SessionFileEvent]| {
+            events
+                .iter()
+                .filter_map(|event| match &event.entry_type {
+                    SessionEntryType::SessionHeader {
+                        session_id,
+                        cwd,
+                        metadata,
+                    } => Some((session_id.clone(), cwd.clone(), metadata.clone())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut seen = HashMap::new();
+        let mut index = 0;
+        let mut header_for = None;
+        let first = OpenCodeSessionWatcher::read_latest_sqlite_events(
+            &db_path,
+            None,
+            &mut seen,
+            false,
+            &mut index,
+            &mut header_for,
+        )
+        .expect("first scan");
+        assert!(
+            matches!(
+                first.events[0].entry_type,
+                SessionEntryType::SessionHeader { .. }
+            ),
+            "the header first: {:?}",
+            first.events
+        );
+        assert_eq!(
+            headers(&first.events),
+            vec![(
+                "ses_sqlite".to_string(),
+                "/work/project".to_string(),
+                serde_json::json!({"version": "1.14.31", "parentID": null}),
+            )]
+        );
+        assert!(first.events.len() > 1, "and then its entries");
+        let again = OpenCodeSessionWatcher::read_latest_sqlite_events(
+            &db_path,
+            None,
+            &mut seen,
+            false,
+            &mut index,
+            &mut header_for,
+        )
+        .expect("second scan");
+        assert!(
+            headers(&again.events).is_empty(),
+            "once: {:?}",
+            again.events
+        );
+
+        // A sub-agent's session, newer, becomes the one an unpinned watcher
+        // follows; skipping its existing entries does not skip its header.
+        conn.execute(
+            "INSERT INTO session (id, time_created, time_updated, directory, version, parent_id) \
+             VALUES ('ses_child', 10, 10, '/work/project', '1.14.31', 'ses_sqlite')",
+            [],
+        )
+        .expect("a newer session");
+        let child = OpenCodeSessionWatcher::read_latest_sqlite_events(
+            &db_path,
+            None,
+            &mut seen,
+            true,
+            &mut index,
+            &mut header_for,
+        )
+        .expect("third scan");
+        assert_eq!(
+            headers(&child.events),
+            vec![(
+                "ses_child".to_string(),
+                "/work/project".to_string(),
+                serde_json::json!({"version": "1.14.31", "parentID": "ses_sqlite"}),
+            )]
+        );
+    }
+
+    /// A store without the newer columns (`directory`, `version`,
+    /// `parent_id`) still names the session.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_older_sqlite_store_still_names_its_session() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let db_path = setup_sqlite_storage(&temp_dir);
+        let scan = OpenCodeSessionWatcher::read_latest_sqlite_events(
+            &db_path,
+            Some("ses_sqlite"),
+            &mut HashMap::new(),
+            false,
+            &mut 0,
+            &mut None,
+        )
+        .expect("scan");
+        let SessionEntryType::SessionHeader {
+            session_id,
+            cwd,
+            metadata,
+        } = &scan.events[0].entry_type
+        else {
+            panic!("the header first: {:?}", scan.events);
+        };
+        assert_eq!(session_id, "ses_sqlite");
+        assert_eq!(cwd, "");
+        assert_eq!(
+            metadata,
+            &serde_json::json!({"version": null, "parentID": null})
+        );
     }
 }

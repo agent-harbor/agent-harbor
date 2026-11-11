@@ -19,6 +19,7 @@ pub mod event;
 pub mod follower_updates;
 pub mod golden;
 pub mod inline_prompt;
+pub mod lineage;
 pub mod live_keys;
 pub mod live_mouse;
 pub mod live_relay;

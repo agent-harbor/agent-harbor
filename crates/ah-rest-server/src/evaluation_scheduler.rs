@@ -95,6 +95,11 @@ pub const DEFAULT_ACTING_BIAS: f64 = 0.5;
 /// history.
 pub const DEFAULT_ACTING_LIFETIME: Duration = Duration::from_secs(60 * 60);
 
+/// The claimant the scheduler claims items as (`specs/Manager-Agent.md`
+/// § The evaluation scheduler, "No double decisions") while its Manager is
+/// not a session with an id of its own.
+pub const EVALUATION_SCHEDULER_CLAIMANT: &str = "evaluation-scheduler";
+
 /// How many of the agent's latest messages an evaluation shows the Manager.
 const RECENT_MESSAGES: usize = 5;
 
@@ -128,6 +133,10 @@ pub struct ManagerEvaluationSetup {
     pub curve: AutonomyCurve,
     /// The items the operator has open.
     pub holds: EvaluationHolds,
+    /// Whom the scheduler claims an item as before it evaluates it: the
+    /// deciding Manager's session id, [`EVALUATION_SCHEDULER_CLAIMANT`] by
+    /// default.
+    pub claimant: String,
 }
 
 impl ManagerEvaluationSetup {
@@ -139,6 +148,7 @@ impl ManagerEvaluationSetup {
             acting_lifetime: DEFAULT_ACTING_LIFETIME,
             curve: AutonomyCurve::default_curve(),
             holds: EvaluationHolds::default(),
+            claimant: EVALUATION_SCHEDULER_CLAIMANT.to_string(),
         }
     }
 }
@@ -579,6 +589,8 @@ pub(crate) struct ManagerItemEvaluator {
     /// delivery, since the operator may open an item while the Manager
     /// decides it.
     holds: EvaluationHolds,
+    /// Whom it claims items as.
+    claimant: String,
 }
 
 /// What an evaluation made, and how long the Manager's decision took when it
@@ -603,6 +615,7 @@ impl ManagerItemEvaluator {
             ),
             curve: setup.curve,
             holds: setup.holds.clone(),
+            claimant: setup.claimant.clone(),
         }
     }
 
@@ -616,11 +629,24 @@ impl ManagerItemEvaluator {
         elapsed: Duration,
     ) -> Evaluated {
         let mut decision_time = None;
+        // No double decisions: the item is claimed before it is decided, and
+        // an item another Manager holds is passed over, to be retried like
+        // any evaluation that did not decide (`specs/Manager-Agent.md` § The
+        // evaluation scheduler). The claim is released when the evaluation
+        // ends, delivered, deferred or not.
+        let claims = &self.state.config.inbox_claims;
+        if let Err(held) = claims.claim(&item.id, &self.claimant, now_ms) {
+            return Evaluated {
+                outcome: EvaluationOutcome::NotEvaluated(format!("claimed by {}", held.claimant)),
+                decision_time,
+            };
+        }
         let outcome =
             match self.try_evaluate(item, planned, now_ms, elapsed, &mut decision_time).await {
                 Ok(outcome) => outcome,
                 Err(error) => EvaluationOutcome::NotEvaluated(format!("failed: {error}")),
             };
+        claims.release(&item.id, &self.claimant);
         Evaluated {
             outcome,
             decision_time,
@@ -730,6 +756,22 @@ impl ManagerItemEvaluator {
         if self.holds.is_held(&item.id) {
             return Ok(EvaluationOutcome::NotEvaluated(
                 "the operator opened the item".into(),
+            ));
+        }
+        // The claim may have lapsed while the Manager decided (it lasts
+        // 10 minutes) and another Manager taken the item: then it is theirs
+        // to decide, and delivering too would decide the wait twice.
+        let decided_at = u64::try_from(self.state.cache_warmth.clock().now().timestamp_millis())
+            .unwrap_or_default();
+        if self
+            .state
+            .config
+            .inbox_claims
+            .holder(&item.id, decided_at)
+            .is_none_or(|claim| claim.claimant != self.claimant)
+        {
+            return Ok(EvaluationOutcome::NotEvaluated(
+                "the claim lapsed while the Manager decided".into(),
             ));
         }
         // The operator may have answered while the Manager decided: their
@@ -956,6 +998,14 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
         // list items already answered, and the read is retried.
         let read = match crate::inbox::default_inbox_items(&state).await {
             Ok((items, read_at)) => {
+                // An item that left the inbox ends its claim: the operator's
+                // answer ends the item and the claim with it. Only the items
+                // this read covers are judged; claims on items outside its
+                // scope are left to lapse.
+                for left in tracked.keys().filter(|id| !items.iter().any(|item| &item.id == *id)) {
+                    state.config.inbox_claims.end(left);
+                }
+                state.config.inbox_claims.prune_lapsed(unix_ms(read_at));
                 sync(&mut tracked, items, &state, &schedule, &selector).await;
                 Some(unix_ms(read_at))
             }

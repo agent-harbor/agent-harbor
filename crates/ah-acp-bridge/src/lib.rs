@@ -117,6 +117,16 @@ pub fn session_event_to_notification(
                 evt.is_session_tied,
             ))
         }
+        ApiSessionEvent::AgentSessionReport(evt) => agent_chunk(&format!(
+            "[agent_session_report] {} {}",
+            bytes_to_string(&evt.agent),
+            bytes_to_string(&evt.native_session_id),
+        )),
+        // A hop carrier, folded into its usage record before it is stored.
+        ApiSessionEvent::LlmUsageTiming(evt) => agent_chunk(&format!(
+            "[llm_usage_timing] {}",
+            bytes_to_string(&evt.request_id),
+        )),
         ApiSessionEvent::LlmUsage(evt) => agent_chunk(&format!(
             "[llm_usage] {} {} ({})",
             bytes_to_string(&evt.model),
@@ -818,6 +828,33 @@ pub fn task_event_to_notification(
         ),
         // The same projection as the wire `LlmUsage` arm of
         // `session_event_to_notification`.
+        CoreSessionEvent::AgentSessionReport { report, ts } => (
+            agent_chunk(&format!(
+                "[agent_session_report] {} {}",
+                report.agent, report.native_session_id
+            )),
+            json!({
+                "type": "agent_session_report",
+                "agent": report.agent,
+                "nativeSessionId": report.native_session_id,
+                "totalCostUsd": report.total_cost_usd,
+                "timestamp": ts.timestamp_millis(),
+            }),
+        ),
+        CoreSessionEvent::CostLineage { lineage, ts } => (
+            agent_chunk(&format!(
+                "[cost_lineage] {} earlier sessions",
+                lineage.sessions
+            )),
+            json!({
+                "type": "cost_lineage",
+                "sessions": lineage.sessions,
+                "apiEquivalentUsd": lineage.api_equivalent_usd,
+                "realUsd": lineage.real_usd,
+                "partial": lineage.partial,
+                "timestamp": ts.timestamp_millis(),
+            }),
+        ),
         CoreSessionEvent::LlmUsage { record, ts } => (
             agent_chunk(&format!("[llm_usage] {} {}", record.model, record.role)),
             json!({
@@ -1240,6 +1277,19 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "hasToolCalls": evt.has_tool_calls,
             "usage": evt.usage.as_ref(),
             "isSessionTied": evt.is_session_tied,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::AgentSessionReport(evt) => json!({
+            "type": "agent_session_report",
+            "agent": bytes_to_string(&evt.agent),
+            "nativeSessionId": bytes_to_string(&evt.native_session_id),
+            "totalCostMicroUsd": evt.total_cost_micro_usd,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::LlmUsageTiming(evt) => json!({
+            "type": "llm_usage_timing",
+            "requestId": bytes_to_string(&evt.request_id),
+            "firstUsageAtMs": evt.first_usage_at_ms,
             "timestamp": evt.timestamp,
         }),
         ApiSessionEvent::LlmUsage(evt) => json!({

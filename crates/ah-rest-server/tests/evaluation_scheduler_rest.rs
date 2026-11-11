@@ -735,3 +735,149 @@ impl Fixture {
         }
     }
 }
+
+impl Fixture {
+    /// `POST /api/v1/inbox/items/{item}/claim` as `claimant`: the status and
+    /// the claim the server answers with.
+    async fn claim(&self, item: &str, claimant: &str) -> (u16, serde_json::Value) {
+        let response = reqwest::Client::new()
+            .post(format!(
+                "{}/api/v1/inbox/items/{item}/claim",
+                self.harness.rest_url
+            ))
+            .json(&serde_json::json!({ "claimant": claimant }))
+            .send()
+            .await
+            .expect("POST claim");
+        let status = response.status().as_u16();
+        let body = response.json().await.unwrap_or(serde_json::Value::Null);
+        (status, body)
+    }
+
+    /// `DELETE /api/v1/inbox/items/{item}/claim` as `claimant`: the status.
+    async fn release(&self, item: &str, claimant: &str) -> u16 {
+        reqwest::Client::new()
+            .delete(format!(
+                "{}/api/v1/inbox/items/{item}/claim",
+                self.harness.rest_url
+            ))
+            .query(&[("claimant", claimant)])
+            .send()
+            .await
+            .expect("DELETE claim")
+            .status()
+            .as_u16()
+    }
+}
+
+/// A claim refuses a second Manager until its claimant releases it
+/// (`specs/REST-Service/API.md` § Claim an inbox item): `200` with the claim
+/// and its 10-minute lapse, a renewal by the same claimant, `409` with the
+/// holder for another, `404` for an item that is not waiting, and `204` on
+/// release, after which the other Manager may claim it.
+///
+/// @tag inbox-prioritization
+/// @spec specs/REST-Service/API.md#claim-an-inbox-item
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_inbox_claim_refuses_a_second_manager_until_released() {
+    let mut log = TestLog::new("claim");
+    let fixture = Fixture::start().await;
+    let (_, item) = fixture.ended_turn().await;
+
+    let (status, claim) = fixture.claim(&item, "campaign-manager").await;
+    log.record(format!("claim: {status} {claim}"));
+    assert_eq!(status, 200, "the first claim: {claim}");
+    assert_eq!(claim["claimant"], "campaign-manager");
+    let expires: DateTime<Utc> =
+        serde_json::from_value(claim["expiresAt"].clone()).expect("expiresAt");
+    assert_eq!(
+        expires,
+        fixture.now + ChronoDuration::minutes(10),
+        "lapses in 10 min"
+    );
+
+    let (status, renewed) = fixture.claim(&item, "campaign-manager").await;
+    assert_eq!(status, 200, "the same claimant renews: {renewed}");
+
+    let (status, held) = fixture.claim(&item, "another-manager").await;
+    log.record(format!("second claimant: {status} {held}"));
+    assert_eq!(status, 409, "another Manager is refused: {held}");
+    assert_eq!(
+        held["claimant"], "campaign-manager",
+        "with the holder named"
+    );
+
+    let (status, _) = fixture.claim("no-such-item", "another-manager").await;
+    assert_eq!(status, 404, "an item that is not waiting cannot be claimed");
+
+    assert_eq!(fixture.release(&item, "another-manager").await, 204);
+    let (status, _) = fixture.claim(&item, "another-manager").await;
+    assert_eq!(status, 409, "a release by a non-holder changes nothing");
+
+    assert_eq!(fixture.release(&item, "campaign-manager").await, 204);
+    let (status, claim) = fixture.claim(&item, "another-manager").await;
+    assert_eq!(status, 200, "released, it may be claimed again: {claim}");
+}
+
+/// The scheduler passes over an item another Manager has claimed: at the
+/// acting point it neither asks its Manager nor delivers, and once the claim
+/// is released it evaluates the item at its retry, a minute later
+/// (`specs/Manager-Agent.md` § The evaluation scheduler, "No double
+/// decisions").
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_scheduler_passes_over_an_item_another_manager_claimed() {
+    let mut log = TestLog::new("claimed");
+    let fixture = Fixture::start().await;
+    let (session_id, item) = fixture.ended_turn().await;
+    // Claimed shortly before the acting point, so the claim is live there.
+    fixture.at(ChronoDuration::minutes(50));
+    let (status, claim) = fixture.claim(&item, "campaign-manager").await;
+    assert_eq!(status, 200, "claimed: {claim}");
+
+    fixture.at(ChronoDuration::minutes(54));
+    let delivered = fixture.delivered_within(&session_id, QUIET, &mut log).await;
+    assert!(
+        delivered.is_empty(),
+        "a claimed item is not decided: {delivered:?}"
+    );
+    assert!(
+        fixture.llm.recorded_prompts().is_empty(),
+        "the scheduler's Manager is never asked while another holds the item"
+    );
+
+    assert_eq!(fixture.release(&item, "campaign-manager").await, 204);
+    fixture.at(ChronoDuration::minutes(55));
+    let delivered = fixture.delivered_within(&session_id, DUE, &mut log).await;
+    assert_eq!(delivered.len(), 1, "evaluated at the retry: {delivered:?}");
+    assert!(
+        delivered[0].contains(CONTINUE),
+        "the Manager's message: {delivered:?}"
+    );
+}
+
+/// The lapse twin: a claim taken at the item's entry has lapsed by the
+/// acting point 54 minutes later (claims last 10 minutes), so a Manager that
+/// died while deciding does not hold the item for good and the scheduler
+/// decides it on time.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_scheduler_decides_an_item_whose_claim_lapsed() {
+    let mut log = TestLog::new("claim-lapsed");
+    let fixture = Fixture::start().await;
+    let (session_id, item) = fixture.ended_turn().await;
+    let (status, claim) = fixture.claim(&item, "campaign-manager").await;
+    assert_eq!(status, 200, "claimed: {claim}");
+
+    fixture.at(ChronoDuration::minutes(54));
+    let delivered = fixture.delivered_within(&session_id, DUE, &mut log).await;
+    assert_eq!(
+        delivered.len(),
+        1,
+        "decided at the acting point: {delivered:?}"
+    );
+}

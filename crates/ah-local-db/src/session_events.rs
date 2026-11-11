@@ -399,6 +399,46 @@ impl<'a> SessionEventStore<'a> {
             .collect()
     }
 
+    /// The durable events of `kind` whose payload contains `needle`, every
+    /// session's, in session and sequence order: the session-event index the
+    /// session viewer's lineage total searches (an agent's native session id
+    /// in its `agent_session_report` events, `specs/LLM-Request-Capture.md`
+    /// LRC-AREQ2). `needle` is matched literally (`%`, `_` and `\` are
+    /// escaped), so callers verify the decoded payload themselves.
+    pub async fn find_with_text(
+        &self,
+        kind: &str,
+        needle: &str,
+    ) -> SessionEventResult<Vec<SessionEvent>> {
+        let escaped = needle.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        let sql = portable(
+            self.pool,
+            r#"
+            SELECT session_id, seq, kind, payload, created_at
+              FROM session_events
+             WHERE kind = ? AND payload LIKE ? ESCAPE '\'
+             ORDER BY session_id ASC, seq ASC
+            "#,
+        )
+        .await?;
+        let rows = sqlx::query(&sql)
+            .bind(kind)
+            .bind(format!("%{escaped}%"))
+            .fetch_all(self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(SessionEvent {
+                    session_id: row.try_get("session_id")?,
+                    seq: row.try_get("seq")?,
+                    kind: row.try_get("kind")?,
+                    payload: row.try_get("payload")?,
+                    created_at: row.try_get("created_at")?,
+                })
+            })
+            .collect()
+    }
+
     /// Read complete durable streams for many sessions without an N+1 query.
     ///
     /// IDs are chunked only to respect backend bind limits; every chunk is
