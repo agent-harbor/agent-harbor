@@ -17,9 +17,10 @@
 //!   mode (`--auto-answer-timing`). The elapsed schedule first fires at the
 //!   **acting point**: the session's cache lifetime minus the fire margin
 //!   ([`fire_margin`]), measured from the entry, so the Manager acts while the
-//!   cache is warm. The lifetime is the warmth estimate's, or
-//!   `manager.acting-lifetime` (1 h) without one: 54 minutes with no decision
-//!   history, about 4 minutes for a 5-minute API cache.
+//!   cache is warm. The lifetime is the warmth estimate's, capped at
+//!   `manager.acting-lifetime` (1 h), and the cap without an estimate: 54
+//!   minutes with no decision history, about 4 minutes for a 5-minute API
+//!   cache.
 //! - **After an evaluation that defers**, the elapsed schedule waits for the
 //!   item's autonomy curve to reach the **acting bias**
 //!   ([`AutonomyCurve::time_to_reach`]); a curve that never reaches it plans
@@ -88,7 +89,8 @@ pub const DEFAULT_ACTING_BIAS: f64 = 0.5;
 
 /// The default of `manager.acting-lifetime`: the cache lifetime the acting
 /// point is computed from when the server has no warmth estimate for the
-/// session (operator decision, 2026-11-11). A Claude Code subscription's
+/// session, and the cap on an estimate's lifetime when it has one (operator
+/// decisions, 2026-11-11). A Claude Code subscription's
 /// cache lifetime, so the Manager acts at 54 minutes with no decision
 /// history.
 pub const DEFAULT_ACTING_LIFETIME: Duration = Duration::from_secs(60 * 60);
@@ -118,7 +120,8 @@ pub struct ManagerEvaluationSetup {
     /// (`manager.acting-bias`).
     pub acting_bias: f64,
     /// The cache lifetime the acting point uses when the server has no
-    /// estimate for the session (`manager.acting-lifetime`).
+    /// estimate for the session, and the cap on an estimate's lifetime
+    /// (`manager.acting-lifetime`).
     pub acting_lifetime: Duration,
     /// The autonomy curve that governs every item: `time-to-answer` is not
     /// built, and no configuration sets another curve yet.
@@ -252,7 +255,8 @@ impl Drop for EvaluationHold {
 pub struct Schedule {
     pub curve: AutonomyCurve,
     pub acting_bias: f64,
-    /// The lifetime of the acting point when there is no estimate.
+    /// The lifetime of the acting point when there is no estimate, and the
+    /// cap on an estimate's lifetime when there is one.
     pub acting_lifetime: Duration,
     /// The observed 90th percentile of the Manager's decision time.
     pub decision_p90: Duration,
@@ -385,10 +389,15 @@ impl ItemTimer {
             // point: the session's cache lifetime minus the fire margin, so
             // the Manager acts while the cache is warm (operator decision,
             // 2026-11-10, values confirmed 2026-11-11). The lifetime is the
-            // estimate's, whether or not its deadline applies, and
-            // `manager.acting-lifetime` when there is no estimate. It does
-            // not wait for the curve: the bias shown there is the curve's.
-            let lifetime = deadline.map_or(schedule.acting_lifetime, |deadline| deadline.lifetime);
+            // estimate's, whether or not its deadline applies, capped at
+            // `manager.acting-lifetime` (operator decision, 2026-11-11: a
+            // longer estimate does not delay the Manager past the point the
+            // cap gives), and the cap itself when there is no estimate. It
+            // does not wait for the curve: the bias shown there is the
+            // curve's.
+            let lifetime = deadline.map_or(schedule.acting_lifetime, |deadline| {
+                deadline.lifetime.min(schedule.acting_lifetime)
+            });
             let elapsed = Some(on_schedule(
                 lifetime.saturating_sub(fire_margin(lifetime, schedule.decision_p90)),
             ));

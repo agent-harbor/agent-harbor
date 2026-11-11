@@ -308,7 +308,7 @@ belong to the fleet manager.
 
 | Role             | How many                                              | Goal it can be checked against                               | Started by                                                                                                             |
 | ---------------- | ----------------------------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
-| Fleet manager    | One per operator of a server                          | Every initiative has an owner; the fleet is used and healthy | Any session the operator asks to take the role (`ah manager assign`); the server can start one under `[fleet_manager]` |
+| Fleet manager    | One per workspace (operator decision, 2026-11-11)     | Every initiative has an owner; the fleet is used and healthy | Any session the operator asks to take the role (`ah manager assign`); the server can start one under `[fleet_manager]` |
 | Campaign manager | One per milestones campaign (or set of sibling plans) | Every selected milestone reaches a terminal status           | `ah implement`, another manager, or `ah manager assign`                                                                |
 
 There is no third tier. `ah implement` already starts the Manager that drives a
@@ -1398,7 +1398,9 @@ was given, and so it does not schedule evaluations.
   ```
 
   where `L` is the session's cache lifetime as the server's warmth estimate
-  reads it (`ttl`), and the default below when the server has no estimate for
+  reads it (`ttl`), capped at `manager.acting-lifetime` (operator decision,
+  2026-11-11: an estimate longer than the default does not delay the acting
+  point past it), and that default when the server has no estimate for
   the session. An estimate with no deadline (a cache reported cold, with no
   expiry) counts as no estimate, so `L` is the default then too; the acting
   point is planned on the estimate as it reads when the item is planned, and
@@ -1413,7 +1415,9 @@ was given, and so it does not schedule evaluations.
   acts at **54 min**; with a decision p90 of about 4 minutes, at about
   **50 min**. Both are inside the warm hour.
   - `manager.acting-lifetime` (default **`1h`**) is the `L` used when the
-    server has no estimate for the session (operator decision, 2026-11-11).
+    server has no estimate for the session (operator decision, 2026-11-11),
+    and the most `L` can be when it has one: a 2-hour estimate acts as a
+    1-hour one would (operator decision, 2026-11-11).
     The rule holds for short caches too, where it acts early: a 5-minute API
     cache gives an acting point about 4 minutes after entry (operator
     decision, 2026-11-11).
@@ -1495,6 +1499,48 @@ was given, and so it does not schedule evaluations.
     scheduled; the server logs why. The proposed `[fleet_manager] agent` and
     `model` keys are these two keys: the fleet manager is the Manager session
     the scheduler uses when one runs.
+  - **Where it runs, and what it may touch** (operator decision,
+    2026-11-11). The Manager session runs in the **workspace root**, the
+    directory that holds the workspace's `.ah/`, and it is **read-mostly**:
+    - it runs sandboxed, like any session Agent Harbor launches;
+    - the only files it writes are its own, under `.ah/`: the Manager
+      Journal, the Workspace Index and the Manager Behavior Files (§ The
+      Manager's Three-Part Context);
+    - it acts on other sessions only by the decisions it returns, which the
+      server delivers (§ How a decision is delivered);
+    - it edits no code.
+  - **Its lifetime: one canonical session, a fork per evaluation**
+    (operator decision, 2026-11-11). The scheduler follows the execution
+    model this spec already gives the Manager, and adds no lifecycle of its
+    own. There is one long-lived **canonical** Manager session (§ Visible,
+    attachable sessions; § Fork-From-Main-Manager Execution). Each
+    evaluation runs in a **short-lived fork** of it, as each conversation
+    with the operator does (FM-AREQ25): the scheduler forks the canonical
+    session at its latest state, gives the fork the evaluation's prompt,
+    reads the decision from the fork's reply and discards the fork, so
+    nothing the evaluation does enters the canonical session's history.
+    The fork is made by the agent's own mechanism
+    ([Persistent-Agents.md → How a fork is made](Persistent-Agents.md#how-a-fork-is-made)).
+    When no canonical session is running, the scheduler starts it first.
+    The canonical session is bounded by the zero-compaction rolling restart
+    (FM-AREQ24), not by the scheduler.
+    - ☐ Proposed, for the operator: **how the canonical session is found
+      after a restart**. The spec does not say. The smallest rule consistent
+      with it: the canonical session is the one that holds the Manager's
+      handle (`@fleet-manager`, in the workspace's scope;
+      [CLI/session.md → Session aliases](CLI/session.md#planned-changes-session-names-descriptions-and-questions)),
+      the handle the rolling restart already re-points. After the server
+      restarts, the scheduler looks the handle up. When it names a session
+      that is live or can be resumed, that session is the canonical one;
+      otherwise the scheduler starts a new canonical session and gives it the
+      handle.
+  - **One Manager per workspace** (operator decision, 2026-11-11). Each
+    workspace has its own Manager session, and an organization with several
+    workspaces has one per workspace. A server evaluates each waiting item
+    with the Manager of the workspace the item's session belongs to; on a
+    hub, each workspace's items go to that workspace's Manager and to no
+    other. "The global Manager" in the table above is that workspace's
+    Manager.
 - **What holds an item: viewer heartbeats** (operator decision, 2026-11-10).
   Every surface that shows an item to the operator sends the server a short-lived
   "viewing" heartbeat for the item's session while it shows it: the WebUI task
