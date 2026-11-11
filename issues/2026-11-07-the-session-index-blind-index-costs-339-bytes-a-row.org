@@ -1,0 +1,63 @@
+#+TITLE: The session index's blind index costs 339 bytes a row, so the fleet's history does not fit the hub
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-07
+  :observed_in: FSA13's load test (crates/ah-cli/tests/session_import_load.rs) and the fleet hub on macbook-2012 under the FSA8 backfill
+  :area: crates/ah-local-db (migration 20261028000100_chat_history_session_index, chat_history/session_index.rs)
+  :related: [[file:../milestones/2026-10-21-Fleet-Session-Archive.milestones.org][Fleet-Session-Archive FSA13, FSA8]], [[file:2026-11-07-a-session-import-backfill-starves-the-hubs-device-token-introspection.org][the introspection stall]]
+  :END:
+
+* Observed
+
+  - The hub's database reached 19.7 GB with =chat_blind_index= at about
+    56.5 million rows after about 1,900 sessions of one host (about 29,700
+    rows a session).
+  - FSA13's load test (8 synthetic sessions, 394,598 rows) measured the
+    blind index with SQLite's =dbstat=: 133.7 MB, 339 bytes a row, spread
+    over four B-trees: the rowid table 100 B, the primary key's automatic
+    index 71 B, =idx_chat_blind_index_session= 52 B and
+    =idx_chat_blind_index_org_token= 115 B. At 339 B a row the hub's 56.5
+    million rows are 19.2 GB, 97% of its database.
+  - The row count is what the design states: one row per distinct word and
+    character 3-gram of a session's entry, at most 65,536 words and 262,144
+    3-grams (Fleet-Session-Archive.md §4 "Bounds"). No event is indexed
+    twice, and no token twice per session (the primary key). It is the bytes
+    per row that grew.
+
+* Expected
+
+  Encrypted-Chat-History-Database.md §4.1 and its schema declare the table
+  =WITHOUT ROWID=, keyed by =(token_hmac, token_kind, session_id)=, with one
+  more index on =session_id=, and size the 3-gram cap "to keep index size
+  < 8% of compressed payload size". The migration created a rowid table,
+  then FSA5 added =org_id= (36 characters a row) and a second full index
+  =(org_id, token_kind, token_hmac, session_id)= beside the primary key, so
+  every row stores its session id (36 characters) four times. The index is
+  about 30 times the compressed entries it points to.
+
+* Capacity
+
+  The fleet holds about 34,000 importable sessions outside home-pc (FSA1 and
+  FSA2 final audits: about 26,500 on the eight Linux hosts, 2,300 on eli-pc,
+  3,600 on m4, an estimated 2,000 on m1 and m3), about 85 GB of native
+  stores. At the hub's 29,700 rows a session that is about 1.0 billion rows,
+  about 340 GB of blind index; scaling the hub's 19.7 GB for about 4.7 GB of
+  native Claude Code transcripts by bytes gives about 360 GB. Either way the
+  fleet's history does not fit the hub (macbook-2012), and a single session
+  can take up to 327,680 rows, 111 MB.
+
+* Next
+
+  A human decision; the options, none implemented:
+  - a compact layout: =WITHOUT ROWID=, an integer session key instead of the
+    text id, one covering index instead of two. About 40-60 B a row, about
+    50 GB for the fleet. It is a migration in both dialects that rewrites a
+    56-million-row table on the hub;
+  - lower per-session caps (for example 3-grams only of authored text, not
+    of tool output), which changes what a substring search finds;
+  - SDS3's page-encrypted =history.sqlite= with FTS5, which replaces the
+    blind index (Encrypted-Chat-History-Database.md "Planned Changes").
+
+  FSA8 enables no further host until one is chosen.

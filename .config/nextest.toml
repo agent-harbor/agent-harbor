@@ -2443,6 +2443,15 @@ filter = 'package(=ah-cli) & binary(=session_search_server) & test(=the_cli_read
 test-group = 'daemon-spawn-heavy'
 slow-timeout = { period = "90s", terminate-after = 5, grace-period = "10s" }
 
+# Fleet-Session-Archive FSA13: the import load test runs a real `ah session
+# import --upload` at the importer's default limits (about 28 MB at 4 MiB/s)
+# against an in-process server while it probes token introspection. It runs
+# alone, so other tests' CPU load does not stretch its latency bound.
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=session_import_load)'
+threads-required = "num-test-threads"
+slow-timeout = { period = "120s", terminate-after = 5, grace-period = "10s" }
+
 # Self-Hosted-Fleet M13: each case runs a real daemon in process against an OSS
 # hub — one a real `ah server start` process with a daemon-enrolled executor
 # (migrations, enrollment, QUIC lease, a placed session) — so it shares the
