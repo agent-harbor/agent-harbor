@@ -266,27 +266,32 @@ impl Fixture {
     }
 }
 
-/// An ended turn is continued when the autonomy curve reaches the acting
-/// bias (two hours on the default curve), and not a moment before.
+/// An ended turn of a session the server has no warmth estimate for is
+/// continued at the acting point: `manager.acting-lifetime` (1 h) minus its
+/// 6-minute fire margin, 54 minutes after it entered, and not a moment
+/// before (operator decisions of 2026-11-10 and 2026-11-11).
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_scheduler_continues_an_ended_turn_at_the_acting_bias() {
-    let mut log = TestLog::new("acting-bias");
+async fn e2e_scheduler_continues_an_ended_turn_at_the_acting_point() {
+    let mut log = TestLog::new("acting-point");
     let fixture = Fixture::start().await;
     let (session_id, _) = fixture.ended_turn().await;
 
-    fixture.at(ChronoDuration::hours(2) - ChronoDuration::seconds(1));
+    fixture.at(ChronoDuration::minutes(54) - ChronoDuration::seconds(1));
     let early = fixture.delivered_within(&session_id, QUIET, &mut log).await;
     assert!(
         early.is_empty(),
-        "nothing before the acting bias: {early:?}"
+        "nothing before the acting point: {early:?}"
     );
 
-    fixture.at(ChronoDuration::hours(2));
+    fixture.at(ChronoDuration::minutes(54));
     let delivered = fixture.delivered_within(&session_id, DUE, &mut log).await;
     assert_eq!(
         delivered.len(),
         1,
-        "one continuation at the acting bias: {delivered:?}"
+        "one continuation at the acting point: {delivered:?}"
     );
     assert!(
         delivered[0].contains(CONTINUE),
@@ -307,11 +312,11 @@ async fn e2e_scheduler_cancels_the_evaluation_when_the_operator_answers() {
     let fixture = Fixture::start().await;
     let (session_id, _) = fixture.ended_turn().await;
 
-    fixture.at(ChronoDuration::hours(1));
+    fixture.at(ChronoDuration::minutes(30));
     fixture
         .event(
             &session_id,
-            SessionEvent::session_resumed(SessionDeliverer::Human, millis(fixture.now) + 3_600_000),
+            SessionEvent::session_resumed(SessionDeliverer::Human, millis(fixture.now) + 1_800_000),
         )
         .await;
     fixture.at(ChronoDuration::hours(3));
@@ -337,24 +342,25 @@ async fn e2e_scheduler_holds_the_item_while_the_operator_has_it_open() {
     let fixture = Fixture::start().await;
     let (session_id, item) = fixture.ended_turn().await;
 
-    fixture.at(ChronoDuration::hours(1));
+    fixture.at(ChronoDuration::minutes(30));
     let hold = fixture.holds.hold(&item);
-    // Let the scheduler see the hold at 1 h before the clock moves on, and
-    // the release at 90 min before it moves again.
+    // Let the scheduler see the hold at 30 min before the clock moves on,
+    // and the release at 60 min before it moves again.
     tokio::time::sleep(QUIET).await;
-    fixture.at(ChronoDuration::minutes(90));
+    fixture.at(ChronoDuration::minutes(60));
     tokio::time::sleep(QUIET).await;
     drop(hold);
     tokio::time::sleep(QUIET).await;
 
-    fixture.at(ChronoDuration::hours(2));
+    // The acting point (54 min) moves on by the held half hour.
+    fixture.at(ChronoDuration::minutes(84) - ChronoDuration::seconds(1));
     let early = fixture.delivered_within(&session_id, QUIET, &mut log).await;
     assert!(
         early.is_empty(),
         "the held half hour does not count: {early:?}"
     );
 
-    fixture.at(ChronoDuration::minutes(150));
+    fixture.at(ChronoDuration::minutes(84));
     let delivered = fixture.delivered_within(&session_id, DUE, &mut log).await;
     assert_eq!(
         delivered.len(),
@@ -531,91 +537,201 @@ async fn e2e_scheduler_continues_before_a_warm_cache_expires() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_scheduler_answers_a_permitted_question_at_the_acting_bias() {
     use ah_domain_types::AutoAnswerCategory;
-    use ah_local_db::{
-        CreateFeedbackRequestParams, CreateTaskParams, FeedbackRequestId, FeedbackRequestStore,
-        FeedbackStatus, FeedbackType, TaskId, TaskStore, TenantContext,
-    };
     let mut log = TestLog::new("permitted-answer");
-    let fixture = Fixture::start_with(ScriptedManagerLlm::new().with(
-        ManagerSituation::AnswerImplementerQuestion,
-        r#"{"action":"answer_blocking_question","answer":"Yes, delete it."}"#,
-    ))
-    .await;
-    let mut request = RestHarness::sample_task_request();
-    request.manager = Some(ah_rest_api_contract::ManagerRequest {
-        auto_answer: vec![AutoAnswerCategory::Questions],
-        question_automation: None,
-        auto_answer_timing: None,
-    });
-    let session_id = fixture.running_session_with(request).await;
-    let tenant = TenantContext::default();
-    TaskStore::new(fixture.harness.db.pool(), &tenant)
-        .create(&CreateTaskParams {
-            id: Some(TaskId(session_id.clone())),
-            prompt: "do the work".into(),
-            workspace_path: None,
-            created_by_user_id: None,
-        })
+    let fixture = Fixture::answering("Yes, delete it.").await;
+    let (_, feedback) = fixture.parked_on_feedback(&[AutoAnswerCategory::Questions], &[]).await;
+
+    fixture.at(ChronoDuration::hours(2));
+    assert_eq!(
+        fixture.feedback_status_within(feedback, DUE, &mut log).await,
+        Some(ah_local_db::FeedbackStatus::Answered),
+        "the Manager answered it"
+    );
+}
+
+/// A permission gate's options, as the REST ACP client reports a
+/// `session/request_permission`.
+fn gate_options() -> Vec<ah_rest_api_contract::SessionAgentQuestionOption> {
+    use ah_rest_api_contract::PermissionOptionKind;
+    [
+        ("allow", "Allow", PermissionOptionKind::AllowOnce),
+        ("reject", "Reject", PermissionOptionKind::RejectOnce),
+    ]
+    .into_iter()
+    .map(
+        |(id, label, kind)| ah_rest_api_contract::SessionAgentQuestionOption {
+            id: Some(id.into()),
+            label: label.into(),
+            recommended: Some(kind.allows()),
+            permission: Some(kind),
+            ..Default::default()
+        },
+    )
+    .collect()
+}
+
+/// `questions` alone never answers a permission gate (operator decision,
+/// 2026-11-11): the scheduler asks the Manager at the acting bias, the
+/// Manager answers, and the answer is deferred to the operator, so the
+/// gate's request stays pending and nothing reaches the session.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Agent-Question-Automation.md#answering-a-permission-gate
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_scheduler_never_answers_a_permission_gate_under_questions_alone() {
+    use ah_domain_types::AutoAnswerCategory;
+    let mut log = TestLog::new("gate-under-questions");
+    let fixture = Fixture::answering("Yes, delete it.").await;
+    let (session_id, feedback) = fixture
+        .parked_on_feedback(&[AutoAnswerCategory::Questions], &gate_options())
+        .await;
+
+    fixture.at(ChronoDuration::hours(2));
+    let until = tokio::time::Instant::now() + DUE;
+    while fixture.llm.recorded_prompts().is_empty() && tokio::time::Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        fixture.llm.recorded_prompts().first().map(|(situation, _)| *situation),
+        Some(ManagerSituation::AnswerImplementerQuestion),
+        "the gate is evaluated at the acting bias"
+    );
+    assert_eq!(
+        fixture.feedback_status_within(feedback, QUIET, &mut log).await,
+        Some(ah_local_db::FeedbackStatus::Pending),
+        "questions alone must not answer a permission gate"
+    );
+    let delivered = fixture.delivered_within(&session_id, Duration::ZERO, &mut log).await;
+    assert!(
+        delivered.is_empty(),
+        "nothing reaches the gate: {delivered:?}"
+    );
+}
+
+/// The permitted twin: with `permissions` in the set, the Manager's answer
+/// to the permission gate is delivered and its request answered.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Agent-Question-Automation.md#answering-a-permission-gate
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_scheduler_answers_a_permission_gate_under_permissions() {
+    use ah_domain_types::AutoAnswerCategory;
+    let mut log = TestLog::new("gate-under-permissions");
+    let fixture = Fixture::answering("Yes, delete it.").await;
+    let (_, feedback) = fixture
+        .parked_on_feedback(&[AutoAnswerCategory::Permissions], &gate_options())
+        .await;
+
+    fixture.at(ChronoDuration::hours(2));
+    assert_eq!(
+        fixture.feedback_status_within(feedback, DUE, &mut log).await,
+        Some(ah_local_db::FeedbackStatus::Answered),
+        "permissions answers the gate"
+    );
+}
+
+impl Fixture {
+    /// A server whose Manager answers every question with `answer`.
+    async fn answering(answer: &str) -> Self {
+        Self::start_with(ScriptedManagerLlm::new().with(
+            ManagerSituation::AnswerImplementerQuestion,
+            format!(r#"{{"action":"answer_blocking_question","answer":"{answer}"}}"#),
+        ))
         .await
-        .expect("create task row");
-    let feedback = FeedbackRequestStore::new(fixture.harness.db.pool(), &tenant)
-        .create(&CreateFeedbackRequestParams {
-            task_id: session_id.clone(),
-            feedback_type: FeedbackType::Question,
-            question: "Delete the build cache?".into(),
-            options: None,
-            attachments: None,
-            context: None,
-            session_id: Some(session_id.clone()),
-            content_dir: None,
-            timeout: None,
-            expires_at: None,
-            origin: None,
-        })
-        .await
-        .expect("create feedback request")
-        .id
-        .0;
-    let at = millis(fixture.now);
-    fixture
-        .event(
+    }
+
+    /// A running session of a task whose `--auto-answer` set is
+    /// `categories`, held since the fixture's now on a question opened by a
+    /// feedback request and offering `options`. Returns the session and the
+    /// feedback request's id.
+    async fn parked_on_feedback(
+        &self,
+        categories: &[ah_domain_types::AutoAnswerCategory],
+        options: &[ah_rest_api_contract::SessionAgentQuestionOption],
+    ) -> (String, i64) {
+        use ah_local_db::{
+            CreateFeedbackRequestParams, CreateTaskParams, FeedbackRequestStore, FeedbackType,
+            TaskId, TaskStore, TenantContext,
+        };
+        let mut request = RestHarness::sample_task_request();
+        request.manager = Some(ah_rest_api_contract::ManagerRequest {
+            auto_answer: categories.to_vec(),
+            question_automation: None,
+            auto_answer_timing: None,
+        });
+        let session_id = self.running_session_with(request).await;
+        let tenant = TenantContext::default();
+        TaskStore::new(self.harness.db.pool(), &tenant)
+            .create(&CreateTaskParams {
+                id: Some(TaskId(session_id.clone())),
+                prompt: "do the work".into(),
+                workspace_path: None,
+                created_by_user_id: None,
+            })
+            .await
+            .expect("create task row");
+        let feedback = FeedbackRequestStore::new(self.harness.db.pool(), &tenant)
+            .create(&CreateFeedbackRequestParams {
+                task_id: session_id.clone(),
+                feedback_type: FeedbackType::Question,
+                question: "Delete the build cache?".into(),
+                options: None,
+                attachments: None,
+                context: None,
+                session_id: Some(session_id.clone()),
+                content_dir: None,
+                timeout: None,
+                expires_at: None,
+                origin: None,
+            })
+            .await
+            .expect("create feedback request")
+            .id
+            .0;
+        let at = millis(self.now);
+        self.event(
             &session_id,
             SessionEvent::agent_question(
                 feedback.to_string(),
                 SessionAgentQuestionKind::Confirmation,
                 "Delete the build cache?",
-                &[],
+                options,
                 at,
             ),
         )
         .await;
-    fixture
-        .event(
+        self.event(
             &session_id,
             SessionEvent::session_awaiting_input(feedback.to_string(), at),
         )
         .await;
-    let _ = fixture.item_of(&session_id).await;
-
-    fixture.at(ChronoDuration::hours(2));
-    let store = FeedbackRequestStore::new(fixture.harness.db.pool(), &tenant);
-    let until = tokio::time::Instant::now() + DUE;
-    let mut status = None;
-    while tokio::time::Instant::now() < until {
-        status = store
-            .get(FeedbackRequestId(feedback))
-            .await
-            .expect("read feedback")
-            .map(|record| record.status);
-        if status == Some(FeedbackStatus::Answered) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = self.item_of(&session_id).await;
+        (session_id, feedback)
     }
-    log.record(format!("feedback status: {status:?}"));
-    assert_eq!(
-        status,
-        Some(FeedbackStatus::Answered),
-        "the Manager answered it"
-    );
+
+    /// The status of feedback request `feedback` once it is answered, or as
+    /// it reads when `within` has passed.
+    async fn feedback_status_within(
+        &self,
+        feedback: i64,
+        within: Duration,
+        log: &mut TestLog,
+    ) -> Option<ah_local_db::FeedbackStatus> {
+        use ah_local_db::{FeedbackRequestId, FeedbackRequestStore, FeedbackStatus, TenantContext};
+        let tenant = TenantContext::default();
+        let store = FeedbackRequestStore::new(self.harness.db.pool(), &tenant);
+        let until = tokio::time::Instant::now() + within;
+        loop {
+            let status = store
+                .get(FeedbackRequestId(feedback))
+                .await
+                .expect("read feedback")
+                .map(|record| record.status);
+            if status == Some(FeedbackStatus::Answered) || tokio::time::Instant::now() >= until {
+                log.record(format!("feedback {feedback} status: {status:?}"));
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
 }

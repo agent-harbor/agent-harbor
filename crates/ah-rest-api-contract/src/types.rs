@@ -1084,6 +1084,31 @@ pub fn render_attributed_message(from: &Participant, body: &str) -> String {
     }
 }
 
+/// The body a **trusted** sender wrote, recovered from a message framed by
+/// [`render_attributed_message`] (and possibly preceded by the host's
+/// preamble or a join announcement): the text after the last line that is a
+/// `[from: …]` header. [`escape_participant_framing`] neutralizes every
+/// `[from:` token in a body, so the last header line is always the host's.
+/// A message with no trusted header (an unframed delivery, or an untrusted
+/// sender's envelope) is returned whole.
+///
+/// A consumer that must read what the sender *said*, not the framed prompt,
+/// uses this: the release of a held permission gate maps the answer's words
+/// onto the gate's options (`specs/Agent-Question-Automation.md`
+/// § "Answering a permission gate"). The body is still escaped.
+pub fn attributed_message_body(framed: &str) -> &str {
+    let mut body = framed;
+    let mut rest = framed;
+    while let Some(line_end) = rest.find('\n') {
+        let line = &rest[..line_end];
+        rest = &rest[line_end + 1..];
+        if line.starts_with("[from: ") && line.ends_with(']') {
+            body = rest;
+        }
+    }
+    body
+}
+
 /// The host-generated framing marker recorded on the [`ContextInjectionTag::Attribution`]
 /// audit event: the trusted header line, or the opening tag of the untrusted
 /// envelope. Records *what framing the host applied*, without duplicating the
@@ -6476,7 +6501,9 @@ pub struct SessionAccountSwitchedEvent {
 /// See `specs/Agent-Question-Automation.md` §"Synchronous Blocking
 /// Questions vs. Async Feedback Requests".
 // Re-exported canonically from `ah-domain-types`
-pub use ah_domain_types::session_event::{SessionAgentQuestionKind, SessionAgentQuestionOption};
+pub use ah_domain_types::session_event::{
+    PermissionOptionKind, SessionAgentQuestionKind, SessionAgentQuestionOption,
+};
 
 /// Session-lifecycle event: the native/third-party agent is **blocked on a
 /// question** and the session has parked awaiting an answer.
@@ -9268,8 +9295,8 @@ impl TaskExecutorRequest {
 /// Mirrors the `[manager]` config section / the `--auto-answer` CLI flag: it
 /// carries the resolved set of categories Agent Harbor may answer automatically
 /// (via the Manager) instead of asking a human. Compiled server-side into the
-/// Manager's `ConsentBoundary` (`questions`/`permissions` →
-/// `allow_answer_blocking`; `feedback` → `allow_async_feedback`;
+/// Manager's `ConsentBoundary` (`questions` → `allow_answer_blocking`;
+/// `permissions` → `allow_answer_permission`; `feedback` → `allow_async_feedback`;
 /// `product-decisions` → `allow_product_decision`; `allow_continue` always
 /// true). Omitting `autoAnswer` (serde default → empty) means "no explicit set
 /// on this surface", so the engine-derived default applies.

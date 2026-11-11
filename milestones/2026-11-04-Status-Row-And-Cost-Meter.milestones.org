@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1, M2 and M3 are reviewed and landed on agents. M2 still needs its deploy: the proxy host's llm-api-proxy and the hub's server go out together, and the proxy's service token is re-minted with scope llm-usage:write (and account-limits:write as before). Next on nixos-ci-bare-003: M5, M9; on nixos-ci-bare-004: M4 (blocked on the LRC-AREQ4 issue), M6, M7; m1 runs only M8. M10 (leader key) waits for the operator's decision.
-  :last_updated: 2026-11-09
-  :current_milestone: M5
+  :next_steps: M1, M2 and M3 are reviewed and landed on agents. M2 still needs its deploy: the proxy host's llm-api-proxy and the hub's server go out together, and the proxy's service token is re-minted with scope llm-usage:write (and account-limits:write as before). Operator decisions of 2026-11-11 are in the specs: M4 (context breakdown as an on-demand endpoint, files with line ranges, offline tokenizers) is planned and unblocked, and M11 (per-agent side-call catalogue) follows it. Next on nixos-ci-bare-003: M5, M9; on nixos-ci-bare-004: M4, M11, M6, M7; m1 runs only M8. M10 (leader key) waits for the operator's decision. The Gemma tokenizer ships only after the operator or counsel settles its terms (LRC-AREQ4, tokenizer sources).
+  :last_updated: 2026-11-11
+  :current_milestone: M4
   :executive_summary: Proposed: clean up the live recorder's status row (snapshot-aware changes segment, no scroll position, true and clickable N% ctx, no switch affordance, agent-matched gutter, a shift-free leader), feed per-request provider usage to the live view in every proxy mode, and add a session cost meter aggregated across resets, a subscription plan-cost oracle, a context breakdown, and an account runway with rotate-now.
   :END:
 
@@ -19,7 +19,7 @@
    | Host              | Queue, in order                    | Why                                                                         |
    |-------------------+------------------------------------+-----------------------------------------------------------------------------|
    | nixos-ci-bare-003 | M1, M2, M3, M5, M9                 | the status row, ledger and template work, in dependency order               |
-   | nixos-ci-bare-004 | M4, M6, M7                         | the proxy breakdown, plan cost and runway, run alongside M3 and M5          |
+   | nixos-ci-bare-004 | M4, M11, M6, M7                    | breakdown, side-call catalogue, plan cost and runway; alongside M5          |
    | m1                | M8                                 | the macOS terminal check, once m1's main workspace can cut a campaign again |
 
    Assigned 2026-11-05 by fleet load: xps-nixos, home-pc, arch, high-mem-server and
@@ -27,6 +27,8 @@
    workspace's `nixpkgs` and `third-party/*` clones reference a missing legacy object
    cache), so its proxy and daemon queue moved to nixos-ci-bare-003. M10 has no host
    until the operator decides.
+
+   2026-11-11 (operator decisions): M4 is unblocked and rewritten (the breakdown is an on-demand endpoint, not an event; files with line ranges first; real tokenizers), and M11 (the per-agent side-call catalogue) is added after it.
 
    Re-split 2026-11-09 after M2 landed: M4 depends only on M2, so a second queue on
    nixos-ci-bare-004 (idle by fleet load) runs it alongside M3; M6 and M7 follow once
@@ -178,21 +180,78 @@
       description: The windows (catalog, [1m], 200K default), every Anthropic row carrying a cited window, the last main request over the turn sum, completion-time order, compactions before and after, rounding and saturation.
       status: passing (2026-11-09: ah-llm-cost 56/56. Second pass, the crates the core-event bridge touches: ah-domain-types 318/318, ah-rest-api-contract 390/390, ah-llm-cost 56/56, ah-llm-usage 7/7, ah-acp-bridge 116/116, ah-rest-mock-client 8/8, ah-core 889/889; ah-agents 1885/1886, its test_sandboxed_terminal_with_network_enabled also failing on the base; ah-tui 2395/2414, the same 18 base failures by name and the filed forced_recorded_stop_signals_only_supervisor flake; the ah-cli library 3914/3916, its integration_test_agent_start_fs_snapshots and production_derived_layer4_dockerfile_obeys_starting_point_layer_budget also failing on the base. The full ah-cli package was not rerun: the change there is one match arm of =agent/start.rs= and the e2e above. lint-rust clean; prek clean. Goldens unchanged by the second pass, the script check again 642 files, 645 lines, 0 others. Review 2026-11-09: ah-llm-cost 56/56, ah-llm-usage 7/7, ah-domain-types 318/318, ah-rest-api-contract 390/390, ah-acp-bridge 116/116, ah-core 889/889, ah-agents 1885/1886 (test_sandboxed_terminal_with_network_enabled fails on the base too), the ah-cli library 3914/3916 (both failures also on the base); the ah-cli session view, replay, attach, recorder terminal input, record launch and remote_llm_proxy_e2e binaries 73/79, all 6 failures also failing on the base (real_claude_esc_interrupts_a_turn_and_double_esc_is_claudes, e2e_remote_proxy_account_resolved_on_proxy_host, e2e_remote_proxy_launch_rides_out_a_proxy_restart and three session_attach_placement_m6 zellij cases); the M3 e2e and the three M2 usage e2e pass. An independent golden check: 642 files, 645 lines, 48 renamed to `N% ctx`, 597 dropped, 0 others; lint-rust and prek clean)
 
-** M4: Context breakdown computed at the proxy (LRC-AREQ4)
+** M4: Context breakdown on demand, with files and line ranges (LRC-AREQ4)
    :PROPERTIES:
-   :status: blocked
-   :depends_on: M2
+   :status: planned
+   :depends_on: M2 M3
    :END:
 
+   Unblocked 2026-11-11 by the operator's decisions, written into the specs as "approved by the operator on 2026-11-11": the breakdown is not an event but a request/response endpoint, computed on demand where the plaintext is, with real offline tokenizers (no provider counting call), and its primary content is the files still in the context with their line ranges. Governing text: LLM-Request-Capture.md LRC-AREQ4 (and LRC-AREQ1 "The effective context window"), REST-Service/API.md § Context Breakdown and § Remote LLM Proxy (the two =context-requests= routes), Session-Viewer-Status-Bar.md § Context breakdown. The issue that asked for the shape (issues/2026-11-09-lrc-areq4-names-the-breakdown-s-contents-but-not-its-shape-carrier-or-tokenizer.org) is resolved by those sections and deleted.
+
 *** Deliverables
-    - [ ] The proxy holding the plaintext apportions the provider's total among the parts of the request (local tokenizer, scaled to the total) and computes cache state and cost-if-cold; only the summary leaves the proxy.
+    - [ ] The effective context window on the usage record: =SessionLlmUsageEvent::context_window_tokens= (=contextWindowTokens=, optional, appended last), set by the proxy that holds the request (1,000,000 for a =context-1m-*= =anthropic-beta= value or a =[1m]= model id, else the price table's window, else absent); =ah_llm_cost::occupancy= reads it before the price table; the golden for the SSZ union and the OpenAPI schema updated. Check first that no release already carries the =llm_usage= variant (M2's deploy): if one does, the field needs LU-AREQ7's compatibility step and this deliverable stops and reports.
+    - [ ] The in-memory latest-body store in the holder (=crates/llm-api-proxy=, remote and local capture): per capture session the body and counting headers of the latest completed =main= request and of the one in flight, at most 2 bodies of at most 16 MiB per session, 256 MiB per proxy with least-recently-used eviction, dropped when the capture session ends and after 2 hours idle; nothing body-derived written to disk, a log or a metric.
+    - [ ] The per-agent extractors (new module in =crates/ah-llm-cost=, wire-free, so the proxy and the tests share it): Claude Code (=Read= by the numbered lines of the result, falling back to =offset=/=limit=; =Edit=, =MultiEdit=, =NotebookEdit=, =Write=, =Grep=, =Glob=; =@=-mentions; memory files), Codex (shell reads =cat=, =sed -n=, =head=, =tail=, =nl -ba=, =rg -n=, parsed with shell word-splitting; =apply_patch=; =AGENTS.md=) and OpenCode (=read=, =edit=, =write=, =patch=, =grep=, =glob=); tool sets (=built-in= and =mcp__<server>=); the largest tool results and attachments by tool and turn; unknown tool shapes into =otherToolResults=. Each recognised shape is pinned by a captured fixture of the agent's current version, checked in under the crate's fixtures with the agent version in its name.
+    - [ ] The tokenizers, all offline (operator correction, 2026-11-11: no provider counting endpoint is ever called, no tokenizer data fetched at run time): tiktoken (=o200k_base=, =cl100k_base= by model, via =tiktoken-rs= 0.12.1, MIT) for OpenAI models; the legacy Claude BPE vocabulary (=@anthropic-ai/tokenizer=, MIT) for Claude models, whose per-part counts are proportional estimates and always marked =estimated= with reason =proportional=; the Gemma SentencePiece model for Gemini, only once the operator or counsel has settled the Gemma Terms of Use question recorded in LRC-AREQ4's source table (until then Gemini uses the scaled estimate, reason =no_tokenizer=); the scaled estimate (characters / 4) for any other family. The tokenizer data comes through the build (a Nix fixed-output fetch with a pinned hash, or a crate that embeds it); each tokenizer's source, version and license is recorded in the spec's table and in a =THIRD-PARTY= note next to the data, and the 30-second computation limit applies.
+    - [ ] The reconciliation: the four parts scaled to the provider's prompt tokens by the largest-remainder method (sum exact), overlays scaled by the same factor and clamped inside their parts, =scale= reported.
+    - [ ] The answer cache per =(session, requestId)=, with the cache-state, expiry and cost-if-cold fields recomputed at each answer from the cache observation (EP14) and the price table; =refresh= limited to once a minute per session.
+    - [ ] The endpoint =GET /api/v1/sessions/{id}/context-breakdown= with every error code of API.md § Context Breakdown: on the hub, the owner/launcher authorization of M2's usage records, the ask queue and the two proxy routes =GET /api/v1/llm-proxy/context-requests= and =POST /api/v1/llm-proxy/context-requests/{id}= (scope =llm-usage:write=; the proxy polls, no inbound channel); on the local daemon, the forward to the recorder that holds the capture over an owner-only channel; the hub and the daemon store and log no answer.
+    - [ ] The viewer side (=crates/ah-tui=): the popup and the F2 sidebar ask the endpoint when opened, show a loading state beside the usage rows, keep the answer per =(session, requestId)=, mark it stale when a later main request completes (=r= asks again), count the cache expiry down from the answer, show =~= for estimated counts, and show each error in words; a recording or the replay viewer shows "the session has ended" without asking; the usage rows (occupancy, shares, compactions) never wait for the endpoint.
 
 *** Verification
-    - test_name: just test-rust-package llm-api-proxy
-      description: Captured Claude Code and Codex requests produce breakdowns whose parts sum to the provider total.
+    - test_name: just test-rust-package ah-llm-cost context_files
+      file: crates/ah-llm-cost/src/context_files_tests.rs
+      description: The extractors over captured requests. A captured Claude Code request holding a =Read= with =offset= and =limit= yields exactly that file's printed line range, a second =Read= of another range of the same file merges into one sorted range list, a captured Codex =sed -n '10,40p' src/a.rs= yields 10-40, and a captured OpenCode =read= yields its numbered lines.
       status: pending
-      vacuity_guard: Per-part expectations for system, tools, memory files and messages.
-      negative_control: A request with no tools reports a zero tools part.
+      vacuity_guard: The fixtures are real captures of each agent's current version (named with it in the file name), the expected ranges are written into the test from the tool call's own arguments and not computed by the extractor, and each fixture holds at least two files and one tool result no extractor knows.
+      negative_control: A fixture in which the same file was read before a compaction and the read's result was dropped lists nothing for it; one whose result is a placeholder lists nothing; an unknown tool's result is counted in =otherToolResults= and appears in no file; a =tail -n 20 F= lists F with no range, not an invented one.
+    - test_name: just test-rust-package ah-llm-cost context_breakdown
+      file: crates/ah-llm-cost/src/context_breakdown_tests.rs
+      description: Reconciliation and tool sets on captured Claude Code and Codex requests. The four parts sum exactly to the provider's prompt tokens of that request, whatever the counts were, the MCP tools split into one set per server by the =mcp__<server>__= prefix, and the overlays never exceed their parts.
+      status: pending
+      vacuity_guard: Per-part expectations for system, tools, memory files and messages, taken from the capture's own sections; the counts are injected from a stub counter that disagrees with the provider's total by more than 20%, so the scaling is exercised.
+      negative_control: A request with no tools has a =tools= part of 0 and no tool sets; with no scaling the parts would not sum to the total (the test fails when the rescale is removed); a provider total of 0 is refused, not answered with zeros.
+    - test_name: just test-rust-package llm-api-proxy
+      file: crates/llm-api-proxy/tests/context_breakdown_counting.rs
+      description: The tokenizers, offline. OpenAI requests are counted with the encoding of their model (fixed strings have their published token counts), Claude requests with the legacy BPE (method =claude-legacy-bpe=, =estimated=, reason =proportional=), Gemini and any unknown family by the scaled estimate (reason =no_tokenizer=), and the parts always sum to the provider's prompt tokens.
+      status: pending
+      vacuity_guard: The OpenAI counts are checked against published token counts of fixed strings (not the code's own output), and the same request counted under the three families gives three different per-part proportions.
+      negative_control: A test that counts a captured request inside a sandbox with no network (the test process's network namespace has no route, and a listening decoy bound to every provider host name records any connection) completes with the decoy having seen 0 connections; making the counter try a provider endpoint makes the test fail; a model newer than the pinned tiktoken table is estimated with =unsupported_model=, not refused.
+    - test_name: just test-rust-package ah-llm-cost tokenizer_data
+      file: crates/ah-llm-cost/src/tokenizer_data_tests.rs
+      description: The tokenizer data is the data the spec records: each vendored file or crate matches its pinned hash and version, each has its license text beside it, no Gemma tokenizer file is in the build while the Gemma question of LRC-AREQ4 is open (Gemini is counted by the scaled estimate and M4's other deliverables do not wait for it), and the build contains no step that downloads one at run time.
+      status: pending
+      vacuity_guard: The test compares the versions the spec's table names with the =THIRD-PARTY= note's pinned versions and hashes and with the Nix fixed-output hashes, not with constants in the code.
+      negative_control: Altering one byte of a vendored encoding fails the hash check; a tokenizer with no license entry fails the license check; a Gemma =tokenizer.model= placed in the data directory fails the gating check.
+    - test_name: integration test with a real llm-api-proxy in remote mode, the real hub and a replay provider (justified in the test header: only the provider is a replay, as in M2's e2e)
+      file: crates/ah-cli/tests/remote_llm_proxy_e2e.rs
+      description: =e2e_remote_proxy_context_breakdown_reaches_the_viewer_through_the_hub=. A recorded two-turn Claude Code session through the remote proxy answers =GET /api/v1/sessions/{id}/context-breakdown= with the files of its latest request and their ranges, the hub having queued the ask for the proxy's poll, and the device never holding the request text.
+      status: pending
+      vacuity_guard: The expected files and ranges come from the replayed conversation's own tool calls; the test also asserts that the answer's JSON contains no substring of any message text in the replayed request, that the replay provider saw no counting request (only the session's own requests), and that the hub's database, logs and the recording hold no path or file name from the answer.
+      negative_control: An unauthorized viewer (another member of the organization, and an unauthenticated caller) gets 404 and 401 and the proxy is never asked (the replay server and the poll see nothing); after the capture session ends the answer is 410 =session_ended=; a main request that completed after the viewer's =requestId= gives 409 =request_superseded= with =latestRequestId=; with no proxy polling it is 503.
+    - test_name: integration test of the in-memory store and the body bound
+      file: crates/llm-api-proxy/tests/context_body_store.rs
+      description: The body store keeps the two bodies per session within its bounds, evicts the least recently used session first, drops a session's bodies when its capture session ends, and never writes a body, a summary or a path to disk, a log or a metric.
+      status: pending
+      vacuity_guard: The test lists the proxy's data directory, its log output and its metrics exposition before and after a breakdown and compares them, with a path and a unique string of the body as the needles it must not find.
+      negative_control: A body over 16 MiB is not held (410 =too_large=); the 257th MiB evicts the oldest session (410 =evicted= for it, the others still answer); with the needle written to a log line on purpose, the test fails.
+    - test_name: just test-rust-package ah-tui
+      file: crates/ah-tui/tests/context_breakdown_endpoint.rs
+      description: The popup asks the endpoint when it opens (and the F2 sidebar likewise), draws the usage rows at once and a loading state for the rest, then the files with their ranges; asks nothing a second time for the same request; marks the answer stale after a later main request and asks again on =r=; shows =~= for an estimated count; shows each error in words; shows "session has ended" for a recording without asking.
+      status: pending
+      vacuity_guard: Exact rendered rows at 80 and 120 columns for each state, against a stub endpoint that counts its asks (the stub is justified in the test header: the endpoint itself is covered by the e2e above).
+      negative_control: A completing main request never makes the popup ask by itself (the stub's ask count stays 1); the replay viewer's popup makes 0 asks.
+    - test_name: just test-rust-package ah-llm-cost effective_window
+      file: crates/ah-llm-cost/src/occupancy_tests.rs
+      description: The effective window: a record with =contextWindowTokens= of 1,000,000 on a 200K model is measured against 1M, a record without it against the price table and then 200K; the SSZ golden of the =llm_usage= variant and the OpenAPI schema carry the field.
+      status: pending
+      vacuity_guard: The same token counts give different percentages with and without the field.
+      negative_control: Ignoring the field fails the 1M case.
+    - test_name: just test-rust-package for every changed crate (ah-llm-cost, ah-llm-usage, ah-rest-api-contract, llm-api-proxy, ah-rest-server, ah-tui, ah-cli); just lint-rust; prek run --files on the changed files
+      description: The package suites of the changed crates, failures checked by name against the base commit.
+      status: pending
+      vacuity_guard: Every failure is named and compared with the base commit, not counted only.
+      negative_control: Reverting the hub's owner check makes the unauthorized-viewer assertion of the e2e fail.
 
 ** M5: Session cost ledger, cost segment and popup (LRC-AREQ2, SVSB-AREQ6, Pricing parity)
    :PROPERTIES:
@@ -310,3 +369,31 @@
       status: pending
       vacuity_guard: One test per spelling, including the recorder-decoded CSI 27 forms.
       negative_control: A release event of the leader does not enter leader mode.
+
+** M11: Per-agent side-call catalogue (LRC-AREQ1)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4
+   :END:
+
+   Operator decision of 2026-11-11, written into LLM-Request-Capture.md LRC-AREQ1 ("The side-call catalogue") as "operator decision, 2026-11-11": recognise each agent's unlabelled title, summary and other side calls by the signatures of their prompts and their =max_tokens=, like the compaction prompts the classifier already reads; a request that matches no signature stays =main=. It resolves issues/2026-11-08-lrc-areq1-gives-no-way-to-tell-an-unlabelled-auxiliary-call-from-a-tool-less-main-turn.org, which is deleted. It comes after M4 in the queue because M4's captured fixtures are the source of the first entries, and the viewer's occupancy and M4's breakdown both depend on the role being right. The code comments of =crates/ah-llm-cost/src/live_usage.rs= that cite that issue are updated to cite the spec.
+
+*** Deliverables
+    - [ ] The catalogue as data (a versioned file next to the classifier), each entry naming the agent, the range of its versions, the place its fixed text sits (the start of the system prompt, or a template-fixed instruction message), the text, the =max_tokens= or output limit, and whether the request offers tools; =classify_request_role= applies it after the agent's own labels, the compaction bodies and Claude Code's agent id, and before the default =main=.
+    - [ ] Entries for the side calls of Claude Code (replacing the tool-less rule 4 and its header test), Codex, and OpenCode (title and summary), each captured from the agent's current version; Gemini CLI, Goose and aider when a capture shows an unlabelled side call (an agent whose capture shows none gets no entry and stays =main=).
+    - [ ] The comment of =classify_request_role= in =crates/ah-llm-cost/src/live_usage.rs=, which cites the deleted 2026-11-08 issue, cites the spec's catalogue instead.
+    - [ ] Unknown unlabelled calls stay =main=, tool-less or not; the catalogue's header documents how to add an entry from a capture.
+
+*** Verification
+    - test_name: just test-rust-package ah-llm-cost
+      file: crates/ah-llm-cost/src/live_usage_tests.rs
+      description: Captured fixtures per agent. Each agent's captured title or summary request classifies =auxiliary= and its captured main turn =main=, for Claude Code without its =x-claude-code-request-class= header (the case the header-less rule 4 covered), Codex and OpenCode.
+      status: pending
+      vacuity_guard: Real captures of each agent's current version, one main and one side call per agent in the same session, so a classifier that answers one role for everything fails; the expected roles are written in the test.
+      negative_control: A tool-less request of an agent with no catalogue entry (the aider fixture) stays =main=, and so does a main turn whose user text quotes a catalogue signature outside the place the entry names.
+    - test_name: e2e_remote_proxy_unlabelled_side_call_is_auxiliary
+      file: crates/ah-cli/tests/remote_llm_proxy_e2e.rs
+      description: Through the real remote proxy and the hub, an unlabelled Claude Code title call yields an =auxiliary= usage record that does not move =N% ctx=, while the main turns around it do.
+      status: pending
+      vacuity_guard: The assertion is on the record's role at the live view's ledger and on the status row's figure, with a main request before and after the side call.
+      negative_control: With the catalogue emptied, the same call is =main= and the row's figure changes.

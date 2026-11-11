@@ -177,6 +177,7 @@ async fn test_production_blocking_question_parks_and_releases_on_deliver() {
             description: None,
             preview: None,
             recommended: Some(true),
+            permission: None,
         },
         SessionAgentQuestionOption {
             id: Some("sqlite".to_string()),
@@ -184,6 +185,7 @@ async fn test_production_blocking_question_parks_and_releases_on_deliver() {
             description: None,
             preview: None,
             recommended: None,
+            permission: None,
         },
     ];
     session.await_question(

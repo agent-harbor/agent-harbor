@@ -379,7 +379,7 @@ impl WaitFold {
             }
             SessionEvent::AgentQuestion(question) => self.park(
                 event,
-                Kind::BlockedQuestion,
+                question_kind(question),
                 Some(String::from_utf8_lossy(&question.prompt).into_owned()),
             ),
             SessionEvent::LoginRequired(_) => self.park(event, Kind::LoginRequest, None),
@@ -556,13 +556,31 @@ fn terminal_state(
     }
 }
 
+/// The kind of wait a question event opens: a permission gate when its
+/// options carry ACP permission kinds, otherwise a blocked question
+/// (`specs/Agent-Question-Automation.md` § "Answering a permission gate").
+fn question_kind(
+    question: &ah_rest_api_contract::SessionAgentQuestionEvent,
+) -> ah_inbox::InboxItemKind {
+    let options: Vec<ah_rest_api_contract::SessionAgentQuestionOption> =
+        serde_json::from_slice(&question.options_json).unwrap_or_default();
+    if ah_rest_api_contract::SessionAgentQuestionOption::is_permission_gate(&options) {
+        ah_inbox::InboxItemKind::PermissionGate
+    } else {
+        ah_inbox::InboxItemKind::BlockedQuestion
+    }
+}
+
 /// How much a kind says about a wait: an ended turn is the least specific.
+/// A permission gate says more than a pending question, which may be one, so
+/// a gate's question event refines a pending question that arrived first.
 fn specificity(kind: ah_inbox::InboxItemKind) -> u8 {
     match kind {
         ah_inbox::InboxItemKind::EndedTurn => 0,
         ah_inbox::InboxItemKind::AsyncFeedback => 0,
-        ah_inbox::InboxItemKind::BlockedQuestion | ah_inbox::InboxItemKind::PermissionGate => 1,
-        ah_inbox::InboxItemKind::LoginRequest => 2,
+        ah_inbox::InboxItemKind::BlockedQuestion => 1,
+        ah_inbox::InboxItemKind::PermissionGate => 2,
+        ah_inbox::InboxItemKind::LoginRequest => 3,
     }
 }
 

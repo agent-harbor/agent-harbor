@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: in_progress Status-Row-And-Cost-Meter M4 (spec decided 2026-11-11: LRC-AREQ1 contextWindowTokens)
   :recorded: 2026-11-09
   :observed_in: agent-harbor @ 990866adb (status-bar, Status-Row-And-Cost-Meter M3)
   :area: crates/ah-llm-cost/data/price-table.toml (context_window), crates/ah-llm-cost/src/occupancy.rs, crates/ah-llm-usage
@@ -48,5 +48,10 @@
   providers' windows need their own cited source in the price table.
 
 * Related
+
+  - Spec amended 2026-11-11 (operator-approved): specs/LLM-Request-Capture.md
+    LRC-AREQ1 "The effective context window" adds =contextWindowTokens= to the
+    usage record, and LRC-AREQ3 reads it first. M4 implements it; the other
+    providers' catalogue windows still need their own cited source.
 
   - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (M3; M4 computes the breakdown at the proxy, where the beta header is visible)

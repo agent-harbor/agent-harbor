@@ -1250,9 +1250,12 @@ time by writing a short Markdown document in their workspace at **`.ah/autonomy.
 
 Which of the four actions above the Manager is **permitted** to take at all is governed by the
 internal `ConsentBoundary` (`crates/ah-manager-agent/src/decision/boundary.rs`), enforced by
-`DecisionFramework::decide` after the LLM chooses. Its four flags —
+`DecisionFramework::decide` after the LLM chooses. Its flags —
 `allow_continue` / `allow_async_feedback` / `allow_answer_blocking` / `allow_product_decision`
-— map one-to-one onto the four decision cases.
+— map onto the four decision cases, and case 3 has a second flag, `allow_answer_permission`:
+answering a permission gate needs that one, answering a question the first
+([Agent-Question-Automation.md → Answering a permission gate](Agent-Question-Automation.md#answering-a-permission-gate);
+operator decision, 2026-11-11).
 
 The **user-facing surface** for this boundary is the single `--auto-answer` knob (a set of
 category values: `questions`, `permissions`, `feedback`, `product-decisions`, plus `all` /
@@ -1396,7 +1399,10 @@ was given, and so it does not schedule evaluations.
 
   where `L` is the session's cache lifetime as the server's warmth estimate
   reads it (`ttl`), and the default below when the server has no estimate for
-  the session. The bias the Manager is shown there is the autonomy curve's at
+  the session. An estimate with no deadline (a cache reported cold, with no
+  expiry) counts as no estimate, so `L` is the default then too; the acting
+  point is planned on the estimate as it reads when the item is planned, and
+  until the item is first evaluated a new estimate plans it again. The bias the Manager is shown there is the autonomy curve's at
   that time, so on the default curve it acts at low autonomy: it keeps the
   session moving without deciding what depends on the operator
   (§ Autonomy bias), within the item's `--auto-answer` boundary.
@@ -1406,13 +1412,16 @@ was given, and so it does not schedule evaluations.
   the Manager's decision p90. With no decision history (p90 = 0) the Manager
   acts at **54 min**; with a decision p90 of about 4 minutes, at about
   **50 min**. Both are inside the warm hour.
-  - ☐ Proposed for the operator to confirm: `manager.acting-lifetime`
-    (default **`1h`**), the `L` used when the server has no estimate for the
-    session; and the rule itself for short caches, where it acts early: a
-    5-minute API cache gives an acting point about 4 minutes after entry.
+  - `manager.acting-lifetime` (default **`1h`**) is the `L` used when the
+    server has no estimate for the session (operator decision, 2026-11-11).
+    The rule holds for short caches too, where it acts early: a 5-minute API
+    cache gives an acting point about 4 minutes after entry (operator
+    decision, 2026-11-11).
   - After an evaluation that defers, the item is planned again where the
-    curve reaches the **deciding bias**, `manager.acting-bias` (☐ proposed,
-    default **`0.5`**, 2 hours on the default curve), and then at the curve's
+    curve reaches the **deciding bias**, `manager.acting-bias` (default
+    **`0.5`**, 2 hours on the default curve; operator decision, 2026-11-11:
+    it applies only to this re-planning, never to the first evaluation), and
+    then at the curve's
     later changes (3 hours, where the ramp ends). A change of the curve before
     the deciding bias (the end of the defer window at 1 hour) plans nothing:
     the bias there is the one the Manager just deferred at.
@@ -1444,7 +1453,8 @@ was given, and so it does not schedule evaluations.
     claiming session) and releases the claim when its decision is delivered or
     it defers. While an item is claimed no other Manager evaluates it: the
     scheduler claims before it evaluates and passes over a claimed item. A
-    claim lapses on its own after ☐ **10 minutes** (proposed), so a Manager
+    claim lapses on its own after **10 minutes** (operator decision,
+    2026-11-11), so a Manager
     that died while deciding does not hold the item for good. The loop
     driver's decision point (`smart`) and an agentic campaign manager claim
     through the same endpoint.
@@ -1498,11 +1508,11 @@ was given, and so it does not schedule evaluations.
     `204 No Content`, `404` for a session the caller cannot see. It names the
     session, not the item: a surface shows a session, and the hold applies to
     whichever item the session is waiting on.
-  - ☐ Proposed for the operator to confirm: the hold lasts **60 s** after the
-    last heartbeat, and a surface sends one every **20 s** while the item is
+  - The hold lasts **60 s** after the last heartbeat, and a surface sends
+    one every **20 s** while the item is
     visible (a hidden browser tab, a TUI view that is not on screen and a
     detached terminal send none), so two lost heartbeats in a row do not
-    release it.
+    release it (operator decision, 2026-11-11).
   - A heartbeat is not an answer: it moves no timeline and records nothing on
     the session. The elapsed schedule does not advance while the item is held
     (§ The hold), and a cache deadline does not move.
