@@ -40,6 +40,10 @@ use tracing::debug;
 
 pub use crate::predictive_echo::{PredictionMode, PredictionTransport};
 
+/// How long the end of a stream waits for the writer to hand back the
+/// keystrokes it did not send ([`FollowerOptions::unsent_input_tx`]).
+const UNSENT_INPUT_WAIT: Duration = Duration::from_secs(1);
+
 static NEXT_PASSTHROUGH_PING_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Attach to a running recorder session socket and stream output.
@@ -171,6 +175,13 @@ pub struct FollowerOptions {
     /// the reader, in order with the output written to stdout. `None` for
     /// consumers that do not follow a runner across an agent upgrade.
     pub runner_events: Option<RunnerEventSink>,
+    /// Where the keystrokes go that the follower had taken from `stdin` but
+    /// could not send when the stream ended (and those still waiting in
+    /// `stdin`), in the order typed, so a viewer that goes on to another
+    /// connection loses none. With this set the follower lets its writer finish
+    /// instead of cutting it off at the end of the stream. `None` for
+    /// consumers whose input ends with the stream.
+    pub unsent_input_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
 }
 
 /// What a session stream tells its follower about the runner behind it
@@ -247,6 +258,7 @@ impl Default for FollowerOptions {
             resize_sink: None,
             request_screen_backlog: false,
             runner_events: None,
+            unsent_input_tx: None,
         }
     }
 }
@@ -429,15 +441,24 @@ where
         // runner serves it; the viewer of an upgrade learns of the new runner
         // from it.
         let mut announced_live = false;
-        let mut announce_live = |sinks: &ReaderSinks| {
-            if !std::mem::replace(&mut announced_live, true) {
+        // A first frame that is itself the fence shows a runner that serves the
+        // session and raises the fence in one step: announcing it live first
+        // would lift the fence for a moment, long enough for a viewer to send
+        // the keys it holds to a runner that has already fenced.
+        let mut announce_live = |sinks: &ReaderSinks, frame: &ServerToFollower| {
+            let is_fence = matches!(
+                frame,
+                ServerToFollower::Other(message)
+                    if matches!(**message, TaskManagerMessage::RunnerReplacing(_))
+            );
+            if !std::mem::replace(&mut announced_live, true) && !is_fence {
                 if let Some(events) = &sinks.runner_events {
                     (events.0)(RunnerEvent::Live);
                 }
             }
         };
         for frame in buffered_frames {
-            announce_live(&sinks);
+            announce_live(&sinks, &frame);
             if handle_server_frame(frame, &reader_echo, &reader_stdout, clock_origin, &sinks).await
             {
                 return;
@@ -445,7 +466,7 @@ where
         }
 
         while let Ok(frame) = ServerToFollower::read_from(&mut reader).await {
-            announce_live(&sinks);
+            announce_live(&sinks, &frame);
             if handle_server_frame(frame, &reader_echo, &reader_stdout, clock_origin, &sinks).await
             {
                 break;
@@ -457,17 +478,22 @@ where
     let writer_stdout = local_stdout.clone();
     let writer_echo = predictive_echo.clone();
     let mut control_rx = options.control_rx;
+    let keep_unsent = options.unsent_input_tx.is_some();
+    let (stop_writer, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
     let writer_task = tokio::spawn(async move {
         let mut buf = [0u8; 1024];
+        // Keystrokes taken from `stdin` that did not reach the stream.
+        let mut unsent: Vec<u8> = Vec::new();
         loop {
             // A control frame and a keystroke are both just frames to write;
             // the only rule is that one task writes them, one at a time.
             let outbound = tokio::select! {
+                biased;
+                _ = &mut stop_rx => break,
                 read = local_stdin.read(&mut buf) => {
                     let n = match read {
-                        Ok(0) => return,
+                        Ok(0) | Err(_) => break,
                         Ok(n) => n,
-                        Err(_) => return,
                     };
                     let predicted_output = {
                         let mut echo = writer_echo.lock().await;
@@ -498,18 +524,46 @@ where
             };
 
             if outbound.write_to(&mut writer).await.is_err() {
+                if let FollowerToServer::Keystrokes(bytes) = outbound {
+                    unsent = bytes;
+                }
                 break;
             }
         }
+        // The stream is over: what is still in `stdin` is unsent too.
+        if keep_unsent {
+            while let Ok(Ok(n)) = timeout(Duration::ZERO, local_stdin.read(&mut buf)).await {
+                if n == 0 {
+                    break;
+                }
+                unsent.extend_from_slice(&buf[..n]);
+            }
+        }
+        unsent
     });
 
     // Exit when the server closes the stream or on SIGINT/SIGTERM.
-    tokio::select! {
-        _ = signal::ctrl_c() => {},
-        _ = &mut reader_task => {},
-    }
+    let interrupted = tokio::select! {
+        _ = signal::ctrl_c() => true,
+        _ = &mut reader_task => false,
+    };
 
-    writer_task.abort();
+    match options.unsent_input_tx {
+        Some(unsent_tx) if !interrupted => {
+            // Let the writer stop where it is and hand back what it holds; a
+            // write stuck on a stream that is gone is not waited for long.
+            let _ = stop_writer.send(());
+            let mut writer_task = writer_task;
+            match timeout(UNSENT_INPUT_WAIT, &mut writer_task).await {
+                Ok(Ok(unsent)) if !unsent.is_empty() => {
+                    let _ = unsent_tx.send(unsent);
+                }
+                Ok(_) => {}
+                Err(_) => writer_task.abort(),
+            }
+        }
+        _ => writer_task.abort(),
+    }
     reader_task.abort();
     Ok(())
 }
@@ -670,5 +724,107 @@ mod tests {
             first.expect("the viewer wrote a frame").expect("the frame decodes"),
             FollowerToServer::RequestScreenBacklog
         );
+    }
+
+    /// What a follower reports of the runner behind a stream whose server end
+    /// sends `frames` and then closes.
+    async fn runner_events_of(frames: Vec<ServerToFollower>) -> Vec<RunnerEvent> {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&events);
+        let options = FollowerOptions {
+            runner_events: Some(RunnerEventSink::new(move |event| {
+                seen.lock().unwrap().push(event)
+            })),
+            ..Default::default()
+        };
+        let stdio = FollowerStdio {
+            stdin: tokio::io::empty(),
+            stdout: tokio::io::sink(),
+        };
+        for frame in frames {
+            frame.write_to(&mut server).await.unwrap();
+        }
+        drop(server);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_follower_with_options(client, stdio, options),
+        )
+        .await
+        .expect("the follower ends with its stream")
+        .unwrap();
+        let events = events.lock().unwrap().clone();
+        events
+    }
+
+    fn fence() -> RunnerReplacingPayload {
+        RunnerReplacingPayload::upgrade(4, "1", "2")
+    }
+
+    /// A connection's first frame announces a runner that serves it, once, before
+    /// the frame is handled; a first frame that is the fence is announced as the
+    /// fence alone, so a viewer never sees the fence lifted between the two.
+    #[tokio::test]
+    async fn the_first_frame_announces_a_serving_runner_but_a_fence_is_one_event() {
+        let screen = ServerToFollower::PtyData(b"x".to_vec());
+        let replacing =
+            ServerToFollower::Other(Box::new(TaskManagerMessage::RunnerReplacing(fence())));
+        let aborted =
+            ServerToFollower::Other(Box::new(TaskManagerMessage::RunnerReplacingAborted(
+                RunnerReplacingAbortedPayload::new(4, "why"),
+            )));
+        assert_eq!(
+            runner_events_of(vec![screen.clone(), replacing.clone(), screen.clone()]).await,
+            vec![RunnerEvent::Live, RunnerEvent::Replacing(fence())]
+        );
+        assert_eq!(
+            runner_events_of(vec![replacing, screen.clone()]).await,
+            vec![RunnerEvent::Replacing(fence())],
+            "a fence as the first frame is not preceded by Live"
+        );
+        assert_eq!(
+            runner_events_of(vec![aborted]).await,
+            vec![
+                RunnerEvent::Live,
+                RunnerEvent::ReplacingAborted(RunnerReplacingAbortedPayload::new(4, "why"))
+            ]
+        );
+        assert_eq!(runner_events_of(vec![]).await, vec![], "no frame, no event");
+    }
+
+    /// Keystrokes a follower had read, or that still waited in its input, when
+    /// the stream ended are handed back in the order typed, not dropped.
+    #[tokio::test]
+    async fn keystrokes_unsent_at_the_end_of_the_stream_are_handed_back() {
+        use tokio::io::AsyncWriteExt as _;
+        let (client, server) = tokio::io::duplex(4096);
+        // The server end is gone: no write can succeed and the reader ends.
+        drop(server);
+        let (mut keys, stdin) = tokio::io::duplex(4096);
+        // More than the writer's 1 KiB read: some is in its hands, the rest
+        // still in the pipe.
+        let typed: Vec<u8> = (0..3000u32).map(|n| b'a' + (n % 26) as u8).collect();
+        keys.write_all(&typed).await.unwrap();
+        let (unsent_tx, mut unsent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let options = FollowerOptions {
+            unsent_input_tx: Some(unsent_tx),
+            ..Default::default()
+        };
+        let stdio = FollowerStdio {
+            stdin,
+            stdout: tokio::io::sink(),
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_follower_with_options(client, stdio, options),
+        )
+        .await
+        .expect("the follower ends")
+        .unwrap();
+        let mut unsent = Vec::new();
+        while let Ok(bytes) = unsent_rx.try_recv() {
+            unsent.extend_from_slice(&bytes);
+        }
+        assert_eq!(unsent, typed);
     }
 }

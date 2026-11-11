@@ -98,6 +98,11 @@ struct Generation {
     socket: PathBuf,
     orders: broadcast::Sender<Order>,
     accept: tokio::task::JoinHandle<()>,
+    /// While set, a new connection is accepted and closed at once, as a
+    /// listener that is going away does.
+    refuse: Arc<std::sync::atomic::AtomicBool>,
+    /// How many connections were refused.
+    refused: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Generation {
@@ -106,8 +111,16 @@ impl Generation {
         let (orders, _) = broadcast::channel(16);
         let accepting = orders.clone();
         let received = Arc::clone(received);
+        let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (refusing, counted) = (Arc::clone(&refuse), Arc::clone(&refused));
         let accept = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                if refusing.load(std::sync::atomic::Ordering::SeqCst) {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    drop(stream);
+                    continue;
+                }
                 let mut orders = accepting.subscribe();
                 let received = Arc::clone(&received);
                 tokio::spawn(async move {
@@ -165,6 +178,8 @@ impl Generation {
             socket: socket.to_path_buf(),
             orders,
             accept,
+            refuse,
+            refused,
         }
     }
 
@@ -244,7 +259,8 @@ impl Fixture {
     fn generation(&self, number: u32) -> Generation {
         let screen: &'static str = match number {
             1 => "GEN1-SCREEN",
-            _ => "GEN2-SCREEN",
+            2 => "GEN2-SCREEN",
+            _ => "GEN3-SCREEN",
         };
         Generation::bind(&self.socket, number, screen, &self.received)
     }
@@ -496,4 +512,85 @@ async fn an_exit_after_the_fence_still_ends_the_viewer() {
     });
     first.order(Order::Exit(5));
     assert_eq!(viewer.exit_code(PATIENCE), Some(5));
+}
+
+/// Every replacement has a reconnect window of its own: the second hand-over of
+/// a viewer's life, whose new runner binds later than the first window's end,
+/// is lived through as well. (A deadline kept from the first gap made the
+/// viewer give up at once.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_replacement_has_a_reconnect_window_of_its_own() {
+    let fixture = Fixture::new("each-replacement-has-a-reconnect-window-of-its-own");
+    let first = fixture.generation(1);
+    // A window of 6 s, gaps of 1 s and 4.5 s: the second gap ends after the end
+    // of the first one's window (6 s after the first release), inside its own.
+    // The reconnection backs off (100 ms doubling to 2 s), so it connects a
+    // little after a runner binds, not at once.
+    let mut viewer = fixture.viewer(6_000);
+    wait_for("the viewer to ask for the screen", PATIENCE, || {
+        screen_requests(&fixture.received, 1) >= 1
+    });
+    first.order(Order::Replacing);
+    wait_for("the placeholder", PATIENCE, || {
+        viewer.screen_text().contains(PLACEHOLDER)
+    });
+    first.release().await;
+    std::thread::sleep(Duration::from_millis(1000));
+    let second = fixture.generation(2);
+    wait_for("the second runner's screen", PATIENCE, || {
+        viewer.screen_text().contains("GEN2-SCREEN")
+    });
+
+    let mark = viewer.mark();
+    second.order(Order::Replacing);
+    wait_for("the placeholder again", PATIENCE, || {
+        viewer.drew_since(mark, PLACEHOLDER)
+    });
+    second.release().await;
+    std::thread::sleep(Duration::from_millis(4500));
+    assert!(
+        viewer.still_running(),
+        "the second gap is inside its own window"
+    );
+    let third = fixture.generation(3);
+    wait_for("the third runner's screen", PATIENCE, || {
+        viewer.drew_since(mark, "GEN3-SCREEN")
+    });
+    third.order(Order::Exit(0));
+    assert_eq!(viewer.exit_code(PATIENCE), Some(0));
+}
+
+/// A listener that accepts and closes (the old runner not yet gone) is not
+/// connected to in a tight loop: the attempts are paced by the backoff, and the
+/// viewer connects to the runner that binds at last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connections_closed_without_a_frame_are_retried_with_a_pause() {
+    let fixture = Fixture::new("connections-closed-without-a-frame-are-retried-with-a-pause");
+    let first = fixture.generation(1);
+    let mut viewer = fixture.viewer(60_000);
+    wait_for("the viewer to ask for the screen", PATIENCE, || {
+        screen_requests(&fixture.received, 1) >= 1
+    });
+    first.order(Order::Replacing);
+    wait_for("the placeholder", PATIENCE, || {
+        viewer.screen_text().contains(PLACEHOLDER)
+    });
+    first.refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    first.order(Order::Close);
+    std::thread::sleep(Duration::from_millis(1500));
+    let refused = first.refused.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(refused >= 1, "the viewer tried again");
+    assert!(
+        refused <= 12,
+        "attempts are paced by a backoff, not made in a loop: {refused} in 1.5 s"
+    );
+    assert!(viewer.still_running());
+
+    first.release().await;
+    let second = fixture.generation(2);
+    wait_for("the new runner's screen", PATIENCE, || {
+        viewer.screen_text().contains("GEN2-SCREEN")
+    });
+    second.order(Order::Exit(0));
+    assert_eq!(viewer.exit_code(PATIENCE), Some(0));
 }

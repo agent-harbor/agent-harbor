@@ -1415,6 +1415,19 @@ from, to }`. From this frame on, viewers draw the placeholder
      `generation` lifts it, repaints the agent's screen from its model and
      sends the keys it held, to the runner that stayed. The daemon is not
      sent it: it is told by `UpgradePrepared { aborted }`.
+   - **Keystrokes in flight.** The viewer's own queue holds the keys until the
+     connection's writer has taken them, and a key that the writer read but could
+     not send, or that was still in its pipe when the stream ended, is returned
+     to the front of the queue, so none is lost across a gap. What can still be
+     lost is a key the runner being replaced had read before the fence and not
+     yet written to the agent, and bytes a socket accepted before the runner
+     closed it: a write to a socket does not show that its peer read it, and
+     nothing before the fence can be told apart from it.
+   - **Known gap.** A viewer that attaches after the fence and before the old
+     runner closes its connections is not told of the fence (it is not kept in
+     the backlog, above), so it takes the close for the session's end. Recorded
+     in `issues/2026-11-11-a-viewer-that-attaches-during-the-fence-sees-the-session-end.org`;
+     not fixed in LU-M6's viewer gap.
 3. **Stop the agent.** The runner asks the agent to exit by its own quit
    command (the declaration's `quit`, § Per-agent declarations), waits up to
    30 s, then lets the command-tree supervisor retire the tree. Everything in
@@ -1440,9 +1453,11 @@ from, to }`. From this frame on, viewers draw the placeholder
    after `RunnerReplacing` is the hand-over and not the session's end; with no
    `RunnerReplacing` it is a session that ended with no reported status, as
    before. A viewer that cannot reach a new runner within its reconnect window
-   (step 6) ends with status 75 and says that no new runner answered, rather
-   than reporting the unreported-status failure (1): the session may still
-   resume or be recovered, and the viewer cannot tell.
+   (step 6) says that no new runner answered, and ends with status 75 if it is
+   a `--launched` viewer, rather than reporting the unreported-status failure
+   (1): the session may still resume or be recovered, and the viewer cannot
+   tell. A viewer that is not `--launched` has no agent status to report, so,
+   as for any ended attach, it prints the message and exits 0.
    _Amendment (LU-M6 slice 2b part 2, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_
    - **Order.** At the fence the runner derives the resume argv (step 4) and
      writes the hand-off file, and only then types the quit, so a runner that
@@ -1624,8 +1639,8 @@ from, to }`. From this frame on, viewers draw the placeholder
    2026-11-10, under the operator's delegation):
    the spec named the message but not its channel._
    The resume summary is delivered as § The resume summary says.
-   Viewers drop the placeholder, take the screen snapshot and flush the
-   keystrokes they buffered.
+   Viewers drop the placeholder and flush the keystrokes they buffered on the
+   new runner's first frame, and draw its screen snapshot as it arrives.
    _Amendment (LU-M6 viewer gap, proposed by the LU-M6 session; awaiting
    approval):_ no frame announces the new runner to the followers (the old runner
    has released the socket, and `RunnerReplaced` reaches the old runner through
@@ -1638,8 +1653,18 @@ from, to }`. From this frame on, viewers draw the placeholder
    connections. On a new connection it sends its size and the screen request
    first, as at an attach; **the first frame of the connection** is what lifts
    the placeholder and releases the buffered keys, which then go to the new
-   runner in the order typed. A connection that reaches a listener that
-   closes without a frame does not lift it. Only the local route reconnects;
+   runner in the order typed. The viewer does not wait for the snapshot
+   itself: the runner may send retained frames first, and the first frame
+   already shows a runner that serves the session; the snapshot, which the
+   runner sends in answer to the request, is drawn as it arrives. A
+   connection that reaches a listener that closes without a frame does not lift
+   it, and the attempts after it are paced by the same backoff (the backoff
+   starts again only after a connection that delivered a frame). **The window
+   is per gap**: it starts when a connection that delivered a frame closes
+   after `RunnerReplacing`, so a second replacement of one session has a window
+   of its own. A connection whose first frame is itself `RunnerReplacing` (a
+   runner that fences at once) keeps the placeholder up without a moment of
+   lifting. Only the local route reconnects;
    a viewer that reaches its session through a daemon or a server (a brokered
    or fleet attach) ends with its stream, as before.
    _Amendment (LU-M6 slice 2b part 2, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_

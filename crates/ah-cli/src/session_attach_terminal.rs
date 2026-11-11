@@ -305,8 +305,15 @@ impl<S> Reconnect<S> {
 
     /// Connect, trying again with a capped backoff until `deadline`. Always
     /// makes one attempt, so a window of nothing still tries once.
-    async fn connect_before(&self, deadline: tokio::time::Instant) -> Option<S> {
-        let mut pause = RECONNECT_BACKOFF_START;
+    ///
+    /// `pause` is the backoff's current pause, kept by the caller across
+    /// connections so that a listener that accepts and closes is not retried
+    /// faster than one that refuses.
+    async fn connect_before(
+        &self,
+        deadline: tokio::time::Instant,
+        pause: &mut Duration,
+    ) -> Option<S> {
         loop {
             if let Ok(Ok(stream)) = tokio::time::timeout_at(deadline, (self.connect)()).await {
                 return Some(stream);
@@ -316,8 +323,8 @@ impl<S> Reconnect<S> {
             let remaining = deadline
                 .checked_duration_since(tokio::time::Instant::now())
                 .filter(|left| !left.is_zero())?;
-            tokio::time::sleep(pause.min(remaining)).await;
-            pause = (pause * 2).min(RECONNECT_BACKOFF_CAP);
+            tokio::time::sleep((*pause).min(remaining)).await;
+            *pause = (*pause * 2).min(RECONNECT_BACKOFF_CAP);
         }
     }
 }
@@ -1201,6 +1208,14 @@ struct Following {
     events: Option<RunnerEventSink>,
 }
 
+/// How one connection ended.
+struct Followed {
+    /// The runner's exit status, when its exit frame came.
+    status: Option<u32>,
+    /// Whether the connection delivered a frame.
+    frame_seen: bool,
+}
+
 impl Following {
     /// Follow the session over `stream` until it ends, and again over each
     /// connection `reconnect` makes after a `RunnerReplacing`.
@@ -1217,9 +1232,14 @@ impl Following {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let mut gave_up_at: Option<tokio::time::Instant> = None;
+        // The window of the current gap, and the backoff's pause; both start
+        // again after a connection that delivered a frame, which is a runner
+        // that served the session, so each replacement has a window of its own.
+        let mut gap_ends: Option<tokio::time::Instant> = None;
+        let mut pause = RECONNECT_BACKOFF_START;
         loop {
-            if let Some(status) = self.follow(stream).await {
+            let ended = self.follow(stream).await;
+            if let Some(status) = ended.status {
                 return AttachExit::SessionEnded {
                     status: Some(status)
                         .filter(|code| *code != ah_passthrough_protocol::UNKNOWN_EXIT_CODE),
@@ -1228,10 +1248,27 @@ impl Following {
             let Some(reconnect) = reconnect.as_ref().filter(|_| self.state.is_replacing()) else {
                 return AttachExit::SessionEnded { status: None };
             };
-            // One window for the whole gap, however many connections it takes.
+            if ended.frame_seen {
+                gap_ends = None;
+                pause = RECONNECT_BACKOFF_START;
+            }
             let deadline =
-                *gave_up_at.get_or_insert_with(|| tokio::time::Instant::now() + reconnect.window);
-            match reconnect.connect_before(deadline).await {
+                *gap_ends.get_or_insert_with(|| tokio::time::Instant::now() + reconnect.window);
+            if !ended.frame_seen {
+                // A listener that accepted and closed (the old runner, not yet
+                // gone): pause before the next attempt, as after a refusal.
+                let Some(left) = deadline
+                    .checked_duration_since(tokio::time::Instant::now())
+                    .filter(|left| !left.is_zero())
+                else {
+                    return AttachExit::ReplacementLost {
+                        waited: reconnect.window,
+                    };
+                };
+                tokio::time::sleep(pause.min(left)).await;
+                pause = (pause * 2).min(RECONNECT_BACKOFF_CAP);
+            }
+            match reconnect.connect_before(deadline, &mut pause).await {
                 Some(next) => stream = next,
                 None => {
                     return AttachExit::ReplacementLost {
@@ -1239,18 +1276,13 @@ impl Following {
                     };
                 }
             }
-            // A connection that reached a serving runner lifted the fence (its
-            // first frame does); the next gap has a window of its own.
-            if !self.state.is_replacing() {
-                gave_up_at = None;
-            }
         }
     }
 
     /// Follow one connection until it ends. The runner's exit status, when its
     /// exit frame came; the recorder sends it before it closes the stream, so
     /// it is already queued when the follower has finished.
-    async fn follow<S>(&self, stream: S) -> Option<u32>
+    async fn follow<S>(&self, stream: S) -> Followed
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -1273,6 +1305,17 @@ impl Following {
         ));
 
         let (exit_tx, exit_rx) = crossbeam_channel::bounded::<u32>(1);
+        let (unsent_tx, mut unsent_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        // Whether the connection delivered a frame: the runner's events carry
+        // the first one, whatever it is.
+        let frame_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let events = self.events.clone().map(|inner| {
+            let seen = std::sync::Arc::clone(&frame_seen);
+            RunnerEventSink::new(move |event| {
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                inner.emit(event);
+            })
+        });
         let _ = run_follower_with_options(
             stream,
             FollowerStdio {
@@ -1292,7 +1335,8 @@ impl Following {
                 // The viewer paints from the recorder's screen, so a late attach shows
                 // the agent's current screen, not the frames still retained.
                 request_screen_backlog: true,
-                runner_events: self.events.clone(),
+                runner_events: events,
+                unsent_input_tx: Some(unsent_tx),
                 ..FollowerOptions::default()
             },
         )
@@ -1301,7 +1345,20 @@ impl Following {
         // to let go of them.
         relay.abort();
         let _ = relay.await;
-        exit_rx.try_recv().ok()
+        // Keys the follower took and could not send go back to the front of the
+        // queue, after whatever the relay had put back itself (it was typed
+        // later), for the next connection.
+        let mut unsent = Vec::new();
+        while let Ok(keys) = unsent_rx.try_recv() {
+            unsent.extend_from_slice(&keys);
+        }
+        if !unsent.is_empty() {
+            self.keys.lock().await.put_back(unsent);
+        }
+        Followed {
+            status: exit_rx.try_recv().ok(),
+            frame_seen: frame_seen.load(std::sync::atomic::Ordering::SeqCst),
+        }
     }
 }
 
@@ -1696,9 +1753,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn reconnecting_retries_until_a_runner_answers() {
         let (reconnect, attempts) = reconnect_that_fails(4);
+        let mut pause = RECONNECT_BACKOFF_START;
         let deadline = tokio::time::Instant::now() + reconnect.window;
         let started = tokio::time::Instant::now();
-        assert!(reconnect.connect_before(deadline).await.is_some());
+        assert!(reconnect.connect_before(deadline, &mut pause).await.is_some());
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 5);
         // 100 + 200 + 400 + 800 ms of backoff before the fifth attempt.
         assert_eq!(started.elapsed(), Duration::from_millis(1500));
@@ -1709,14 +1767,21 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn reconnecting_gives_up_at_the_deadline() {
         let (reconnect, attempts) = reconnect_that_fails(usize::MAX);
+        let mut pause = RECONNECT_BACKOFF_START;
         let started = tokio::time::Instant::now();
         let deadline = started + Duration::from_secs(10);
-        assert!(reconnect.connect_before(deadline).await.is_none());
+        assert!(reconnect.connect_before(deadline, &mut pause).await.is_none());
         assert_eq!(started.elapsed(), Duration::from_secs(10));
         assert!(attempts.load(std::sync::atomic::Ordering::SeqCst) >= 5);
         // A deadline that has passed still gets one attempt.
         let (reconnect, attempts) = reconnect_that_fails(0);
-        assert!(reconnect.connect_before(tokio::time::Instant::now()).await.is_some());
+        let mut pause = RECONNECT_BACKOFF_START;
+        assert!(
+            reconnect
+                .connect_before(tokio::time::Instant::now(), &mut pause)
+                .await
+                .is_some()
+        );
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
