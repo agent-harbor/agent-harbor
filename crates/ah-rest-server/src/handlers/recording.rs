@@ -152,6 +152,10 @@ pub async fn append_recording(
     )
     .await
     .map_err(IntoResponse::into_response)?;
+    // A deleted session's recording is not taken again: `410`, which its
+    // origin daemon reads as "stop", rather than the `404` it answers by
+    // registering the session again.
+    crate::session_deletion::refuse_deleted(&state, &session_id).await?;
     require_recording_session(&state, &tenant_ctx, &session_id)
         .await
         .map_err(|e| refused_by_status(&session_id, e.into_response()))?;
@@ -659,6 +663,7 @@ pub async fn finalize_recording(
     )
     .await
     .map_err(IntoResponse::into_response)?;
+    crate::session_deletion::refuse_deleted(&state, &session_id).await?;
     require_recording_session(&state, &tenant_ctx, &session_id)
         .await
         .map_err(IntoResponse::into_response)?;

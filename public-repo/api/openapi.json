@@ -7384,7 +7384,7 @@
               "string",
               "null"
             ],
-            "description": "Why the operator deleted the session. When the session is a\nsub-session, the agent that launched it is told this text, quoted and\nlabelled as the operator's, in the sub-session's `session.finished`\nnotification (one line of at most 300 characters)."
+            "description": "Why the session is deleted. When the session is a sub-session, the\nagent that launched it is told this text, quoted and labelled as\nunverified (the server does not check who sent it), in the\nsub-session's `session.finished` notification (one line of at most 300\ncharacters). A blank reason is none."
           }
         },
         "additionalProperties": false

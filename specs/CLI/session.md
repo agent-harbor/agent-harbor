@@ -1219,7 +1219,8 @@ DESCRIPTION
 Deleting is the only way to abandon a session, a stopped or interrupted
 one waiting in the inbox included: the inbox has no dismiss action. The
 `--reason` travels in the request; for a sub-session it is delivered to the
-agent that launched it
+agent that launched it, quoted as unverified text (the server does not know
+who typed it)
 ([Session-Activity-States.md § Abandoning a session is deleting it](../Session-Activity-States.md#abandoning-a-session-is-deleting-it)).
 
 ### ah session files

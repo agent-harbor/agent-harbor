@@ -289,42 +289,83 @@ that publishes no state at all.
   stopped and its workspace released) and removes it. It takes an optional
   `reason` (`{ "reason": "..." }`; `ah session cancel --reason <TEXT>`).
   Once it answers, the session is in no channel: not in the session list
-  or detail, not in `ah session list` / `show`, and not an inbox item,
-  whatever its status was before (a session `stopped`, `interrupted` or
-  exited on a question included, which the cancellation's own `cancelled`
-  status does not reach because the session was already in a final
-  status). A session the server holds only as a recording (a recorded or
-  uploaded direct session with no store row) is deleted the same way, and
-  the recording it leaves on disk does not bring it back to any listing,
-  also after the server restarts: the deletion leaves a marker
-  (`deleted.json`, with the time and the reason) in the session's recording
-  directory, and a recording that carries one is not a session unless the
-  store holds a row with its id again (a session registered again under the
-  same id is served from that row). A body that is neither empty nor
-  `{ "reason": ... }` (not JSON, another field, a reason that is not a
-  string) is refused with `400` before anything is deleted; no body, an
-  empty body, `{}` and a blank reason are a deletion without a reason.
+  or detail, not in `ah session list` / `show`, not an inbox item, not a
+  session-search hit and not a chat-history transcript, whatever its status
+  was before (a session `stopped`, `interrupted` or exited on a question
+  included, which the cancellation's own `cancelled` status does not reach
+  because the session was already in a final status). A session the server
+  holds only as a recording (a recorded or uploaded direct session with no
+  store row) is deleted the same way, and the recording it leaves on disk
+  does not bring it back to any channel, also after the server restarts:
+  the deletion leaves a marker (`deleted.json`, with the time and the
+  reason) in the session's recording directory, a recording that carries
+  one is not a session, and the session index's catch-up, which indexes
+  recordings without a store row, does not index it again. The deletion
+  also removes the session's session-index entry. A body that is neither
+  empty nor `{ "reason": ... }` (not JSON, another field, a reason that is
+  not a string) is refused with `400` before anything is deleted; no body,
+  an empty body, `{}`, `{ "reason": null }` and a blank reason are a
+  deletion without a reason.
+- **A deleted session is not created again.** No writer creates a store
+  row under a deleted session's id. The one route that inserts a row under
+  an id its caller chose, a direct session's registration
+  (`PUT /api/v1/sessions/{id}/direct`), answers a marked id `410 Gone` with
+  the code `session_deleted` and creates nothing, and so do that session's
+  recording append and finalize; every other route that creates a session
+  mints a fresh id, which no deleted session has. So the marker is consulted
+  only where a session is found without a row, and there is no route that
+  brings a deleted session back. An origin daemon that reads the `410` to
+  a registration, an append or a finalize stops replicating that session to
+  that server for good: it settles the session's upload to that server as
+  given up and never registers it there again, across reconnections and
+  daemon restarts. It keeps its own copy of the session; the deletion on a
+  server does not delete it on the machine that ran it.
 - **A sub-session's reason reaches its parent.** When the deleted session
   is a sub-session (its row records a parent in `parent_session_ids`), the
   server publishes the sub-session's `session.finished` to the parent
   session (the first of `parent_session_ids`, the session a blocker
-  message names; [Sub-Session-Reporting.md](Sub-Session-Reporting.md#what-the-parent-is-told)),
-  with outcome `cancelled`, "deleted by the operator" and the reason,
-  quoted and labelled as operator-authored text, bounded like a failure
-  cause (one line of at most 300 characters, control characters removed).
-  Its `correlation_id` is the sub-session's, so it replaces a
-  `session.finished` the parent was already told for it (a stopped
-  sub-session's `cancelled`). A deletion with no reason still tells the
-  parent, without one. The parent agent receives it as every
-  `session.finished`, through the notification channel
-  ([Agent-Notification-Channel.md](Agent-Notification-Channel.md)): the
-  server publishes it into the parent's queue in its notification store
-  (the queue the parent's `ah agent monitor` reads) with source
-  `agent_harbor:session_deletion`, under an allowlist that arms
-  `session.finished` alone, and mirrors it into the parent's workspace feed.
-  It is published once the session is deleted, and a failure to publish is
-  logged rather than undoing the deletion; a server with no notification
-  store tells no parent.
+  message names; [Sub-Session-Reporting.md](Sub-Session-Reporting.md#what-the-parent-is-told)).
+  A session created with both `parentSessionIds` and `parentSessionId` keeps
+  the order of `parentSessionIds` and has `parentSessionId` added last when
+  it is not among them, so its first parent is the first of
+  `parentSessionIds`.
+  - _Outcome._ The sub-session's own final outcome when it had reached one
+    (`completed` → succeeded, `failed` → failed), else `cancelled`: the
+    deletion ended it (it was running, or `stopped`, `interrupted` or in
+    another status that is not an outcome). The duration runs to the
+    session's end when it had ended, else to the deletion.
+  - _Reason._ The summary says the session was "deleted" and quotes the
+    reason, labelled "reason given with the deletion (unverified)" and
+    bounded like a failure cause (one line of at most 300 characters,
+    control characters removed). The server does not check who sent the
+    deletion (any caller that may delete the session may give a reason, an
+    agent through `ah session cancel` or an SDK token included), so the
+    reason is attributed to nobody: neither to the operator nor to Agent
+    Harbor.
+  - _No follow-up._ The event carries no follow-up command: a deleted
+    session has no report to read (`ah session report` answers `404`).
+  - _Reaching the parent._ Its `correlation_id` is the sub-session's. When
+    the parent was already told a `session.finished` for it (a stopped
+    sub-session's `cancelled`), the deletion **replaces** that entry: it is
+    appended at a new id carrying `supersedes`, so it reaches a parent whose
+    cursor is already past the earlier entry, and a parent that had not read
+    that entry reads only this one. The deletion notice is final: a later
+    `session.finished` for the same sub-session from another source (its own
+    launch settling after the deletion cancelled it) leaves it as it is.
+  - _Scope._ The parent is told only when the deleting caller can see it by
+    the session list's scope rules (the caller's organization and active
+    team); a parent the caller cannot see is told nothing.
+  - _Delivery._ A deletion with no reason still tells the parent, without
+    one. The parent agent receives it as every `session.finished`, through
+    the notification channel
+    ([Agent-Notification-Channel.md](Agent-Notification-Channel.md)): the
+    server publishes it into the parent's queue in its notification store
+    (the queue the parent's `ah agent monitor` reads) with source
+    `agent_harbor:session_deletion`, under an allowlist that arms
+    `session.finished` alone, and mirrors it into the parent's workspace
+    feed. It is published once the session is deleted, and a failure to
+    publish is logged rather than undoing the deletion; a server with no
+    notification store tells no parent.
 
 ### Why "idle" is separate
 

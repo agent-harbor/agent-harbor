@@ -1291,10 +1291,11 @@ export interface SessionPromptRequest {
  *
  * Sent to `DELETE /api/v1/sessions/{id}`, which cancels the session and
  * deletes it: the only way to abandon a session. For a sub-session, the agent
- * that launched it is told the reason, quoted as the operator's.
+ * that launched it is told the reason, quoted as unverified text (the server
+ * does not check who sent it).
  */
 export interface DeleteSessionRequest {
-  /** Why the operator deleted the session */
+  /** Why the session is deleted */
   reason?: string;
 }
 

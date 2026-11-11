@@ -115,10 +115,14 @@ pub fn register_m3_producers(allowlist: &mut AdmissionAllowlist) {
     allowlist.register(session_slow_kind(), AdmissionClass::SpawnedSessionProgress);
 }
 
-/// `source` of the `session.finished` Agent Harbor's server publishes when an
-/// operator deletes a sub-session: composed by its own request handling from
-/// the session record it holds, not observed on an executor.
-pub const OPERATOR_DELETION_SOURCE: &str = "agent_harbor:session_deletion";
+/// `source` of the `session.finished` Agent Harbor's server publishes when a
+/// sub-session is deleted: composed by its own request handling from the
+/// session record it holds, not observed on an executor.
+///
+/// The queue keeps an entry from this source against a later same-correlation
+/// append from any other source ([`AgentEventQueue::append`]): the deleted
+/// sub-session's own launch settling afterwards must not overwrite it.
+pub const OPERATOR_DELETION_SOURCE: &str = crate::agent_event_queue::SESSION_DELETION_SOURCE;
 
 /// A publisher of `session.finished`, and of nothing else, over `store`'s
 /// database — the queue the parent's `ah agent monitor` reads — for the
@@ -460,20 +464,22 @@ pub struct FinishedRun {
     /// as short substrate-authored labels ("3 uncommitted files in /repo").
     /// Never the agent's words.
     pub annotations: Vec<String>,
-    /// Set when the operator deleted the session
-    /// ([`FinishedRun::with_operator_deletion`]), with the reason they gave.
+    /// Set when the session was deleted
+    /// ([`FinishedRun::with_operator_deletion`]), with the reason given.
     pub operator_deletion: Option<OperatorDeletion>,
 }
 
-/// An operator deleted the session (`DELETE /api/v1/sessions/{id}`,
+/// The session was deleted (`DELETE /api/v1/sessions/{id}`,
 /// `ah session cancel`): `specs/Session-Activity-States.md` § "Abandoning a
 /// session is deleting it".
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OperatorDeletion {
-    /// The operator's reason, bounded to one line of [`CAUSE_MAX_CHARS`]
-    /// characters, or `None` when they gave none. **Operator-authored**: it is
-    /// quoted and labelled as such wherever it is shown, never stated as
-    /// Agent Harbor's own account.
+    /// The reason given with the deletion, bounded to one line of
+    /// [`CAUSE_MAX_CHARS`] characters, or `None` when none was given.
+    /// **Unverified**: the server does not check who sent it (any caller that
+    /// may delete the session may give one, an agent included), so it is
+    /// quoted and labelled as unverified text wherever it is shown, never
+    /// attributed to the operator nor stated as Agent Harbor's own account.
     pub reason: Option<String>,
 }
 
@@ -661,14 +667,16 @@ impl FinishedRun {
         self
     }
 
-    /// The operator deleted the session, giving `reason` (bounded to one line
-    /// of [`CAUSE_MAX_CHARS`] characters, as a failure cause is; an empty
-    /// reason is none). A deleted session is `cancelled` whatever outcome it
-    /// had reached, and [`finished_summary`] says who ended it and quotes the
-    /// reason as operator-authored text.
+    /// The session was deleted, with `reason` (bounded to one line of
+    /// [`CAUSE_MAX_CHARS`] characters, as a failure cause is; an empty reason
+    /// is none). The outcome stays the one the run is constructed with: the
+    /// caller passes the session's own final outcome when it had one, and
+    /// `cancelled` when the deletion ended it. [`finished_summary`] says it was
+    /// deleted and quotes the reason as unverified text, and
+    /// [`AgentSessionProgress::publish_finished`] publishes it with no
+    /// follow-up command (a deleted session has no report to read).
     #[must_use]
     pub fn with_operator_deletion(mut self, reason: Option<&str>) -> Self {
-        self.outcome = TerminalOutcome::Cancelled;
         self.operator_deletion = Some(OperatorDeletion {
             reason: reason
                 .map(|reason| one_bounded_line(reason, CAUSE_MAX_CHARS))
@@ -766,16 +774,18 @@ pub fn finished_summary(run: &FinishedRun) -> String {
             ));
         }
     }
-    // Who ended it, when an operator deleted it, and why in their words:
-    // quoted, and labelled as theirs, like the agent's failure text above, so
-    // a reader never takes it for Agent Harbor's account
+    // That the session was deleted, and the reason given with the deletion:
+    // quoted and labelled unverified, like the agent's failure text above. It
+    // is not attributed to anyone — the server does not check who sends a
+    // deletion, so "the operator's" would be a claim it cannot make — and a
+    // reader never takes it for Agent Harbor's account
     // (`specs/Session-Activity-States.md` § "Abandoning a session is deleting
     // it").
     if let Some(deletion) = &run.operator_deletion {
-        summary.push_str("; deleted by the operator");
+        summary.push_str("; deleted");
         if let Some(reason) = &deletion.reason {
             summary.push_str(&format!(
-                "; reason (operator-authored, unverified): {reason:?}"
+                "; reason given with the deletion (unverified): {reason:?}"
             ));
         }
     }
@@ -941,11 +951,17 @@ impl AgentSessionProgress {
             // `finished_summary`.
             finished_summary(run),
         )
-        // The single advertised retrieval command, not a list of artifact
-        // paths and not `ah session logs`.
-        .with_follow_up(report_command(&run.subject_id))
         .with_correlation_id(&run.subject_id);
-        let finished = self.queue.append(org_id, recipient_session, event).await?;
+        let finished = if run.operator_deletion.is_some() {
+            // A deleted session has no report: `ah session report` answers
+            // `404` for it, so no follow-up command is advertised.
+            self.publish_deletion(org_id, recipient_session, &run.subject_id, event).await?
+        } else {
+            // The single advertised retrieval command, not a list of artifact
+            // paths and not `ah session logs`.
+            let event = event.with_follow_up(report_command(&run.subject_id));
+            self.queue.append(org_id, recipient_session, event).await?
+        };
 
         // A parent that reads late must not be sent to investigate a completed
         // run. Retraction is not just a flag: `AgentEventQueue::retract`
@@ -965,6 +981,58 @@ impl AgentSessionProgress {
         }
 
         Ok(finished)
+    }
+
+    /// Publish a deleted sub-session's `session.finished`, `event`, so that
+    /// it reaches the parent wherever its cursor is.
+    ///
+    /// The parent may already have read a `session.finished` for the same
+    /// sub-session (a stopped one's `cancelled`). An append under the same
+    /// correlation refreshes that entry **in place, under its old id**
+    /// ([`AgentEventQueue`] module docs, "Monotonic ids"), which a reader past
+    /// that id never reads. A deletion is a material change, not a cosmetic
+    /// refresh, so the standing entry is **replaced** instead
+    /// ([`AgentEventQueue::supersede`], module docs "Replacement"): the notice
+    /// is appended at a new id carrying `supersedes`, and a reader that has
+    /// not reached the old entry reads only the notice. With no standing
+    /// entry it is an ordinary append.
+    async fn publish_deletion(
+        &self,
+        org_id: &str,
+        recipient_session: &str,
+        subject_id: &str,
+        event: NewEvent,
+    ) -> Result<NotificationEvent, QueueError> {
+        let standing = self
+            .queue
+            .find_live_correlated(
+                org_id,
+                recipient_session,
+                &session_finished_kind(),
+                subject_id,
+            )
+            .await?;
+        match standing {
+            // Already the deletion notice (a retried deletion): leave it.
+            Some(prior) if prior.source == self.source => {
+                self.queue.append(org_id, recipient_session, event).await
+            }
+            Some(prior) => {
+                match self.queue.supersede(org_id, recipient_session, prior.id, event.clone()).await
+                {
+                    Ok(replaced) => Ok(replaced.replacement),
+                    // The entry stopped standing between the lookup and the
+                    // replacement (another writer replaced or withdrew it):
+                    // append, which lands at a new id or refreshes whatever
+                    // now holds the correlation.
+                    Err(QueueError::CannotSupersede { .. } | QueueError::UnknownEvent { .. }) => {
+                        self.queue.append(org_id, recipient_session, event).await
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            None => self.queue.append(org_id, recipient_session, event).await,
+        }
     }
 
     /// Publish `session.finished` for a single session **only if** `status` is
@@ -2220,13 +2288,15 @@ mod tests {
     }
 
     /// NI-OD6 (`specs/Session-Activity-States.md` § Abandoning a session is
-    /// deleting it): a sub-session the operator deleted is `cancelled`,
-    /// "deleted by the operator", and carries the operator's reason quoted and
-    /// labelled as operator-authored text, bounded like a failure cause. A
-    /// deletion without a reason states none. Whatever outcome the run had
-    /// reached, a deletion reports `cancelled`.
+    /// deleting it): a deleted sub-session's summary says it was deleted and
+    /// quotes the reason given with the deletion, labelled as unverified text
+    /// the server did not author and does not attribute (whoever could reach
+    /// the deletion endpoint sent it), bounded like a failure cause. A
+    /// deletion without a reason states none. The outcome is the run's own:
+    /// a session that had completed or failed keeps it, and `cancelled` is
+    /// only for a session the deletion itself ended.
     #[test]
-    fn a_deleted_session_s_summary_names_the_operator_and_quotes_the_reason() {
+    fn a_deleted_session_s_summary_keeps_its_outcome_and_quotes_the_reason_unverified() {
         let run = FinishedRun::session(
             "ses_child",
             "session",
@@ -2234,12 +2304,15 @@ mod tests {
             Duration::from_secs(185),
         )
         .with_operator_deletion(Some("the \"other\" attempt won"));
-        assert_eq!(run.outcome, TerminalOutcome::Cancelled);
+        assert_eq!(run.outcome, TerminalOutcome::Succeeded);
+        let summary = finished_summary(&run);
         assert_eq!(
-            finished_summary(&run),
-            "session ses_child cancelled after 3m5s; deleted by the operator; \
-             reason (operator-authored, unverified): \"the \\\"other\\\" attempt won\""
+            summary,
+            "session ses_child succeeded after 3m5s; deleted; \
+             reason given with the deletion (unverified): \"the \\\"other\\\" attempt won\""
         );
+        assert!(!summary.contains("operator-authored"), "{summary}");
+        assert!(!summary.contains("by the operator"), "{summary}");
 
         for none in [None, Some(""), Some(" \n\t ")] {
             let run = FinishedRun::session(
@@ -2251,24 +2324,19 @@ mod tests {
             .with_operator_deletion(none);
             assert_eq!(
                 finished_summary(&run),
-                "session ses_child cancelled after 5s; deleted by the operator",
+                "session ses_child cancelled after 5s; deleted",
                 "{none:?}"
             );
         }
 
         // One bounded line, whatever the reason held.
         let long = format!("first\nsecond\u{1b}[2J\u{7} {}", "x".repeat(1000));
-        let run = FinishedRun::session("s", "session", TerminalOutcome::Failed, Duration::ZERO)
-            .with_cause(Some("the agent's own failure text"))
+        let run = FinishedRun::session("s", "session", TerminalOutcome::Cancelled, Duration::ZERO)
             .with_operator_deletion(Some(&long));
         let summary = finished_summary(&run);
         assert!(!summary.chars().any(char::is_control), "{summary:?}");
-        assert!(
-            !summary.contains("agent's own failure text"),
-            "a deleted session's cause is not stated: {summary}"
-        );
         let (_, quoted) = summary
-            .split_once("reason (operator-authored, unverified): \"")
+            .split_once("reason given with the deletion (unverified): \"")
             .expect("labelled reason");
         let quoted = quoted.strip_suffix('"').expect("closing quote");
         assert!(quoted.starts_with("first second [2J x"), "{summary}");

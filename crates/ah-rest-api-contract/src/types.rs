@@ -9004,10 +9004,11 @@ pub struct SessionControlRequest {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DeleteSessionRequest {
-    /// Why the operator deleted the session. When the session is a
-    /// sub-session, the agent that launched it is told this text, quoted and
-    /// labelled as the operator's, in the sub-session's `session.finished`
-    /// notification (one line of at most 300 characters).
+    /// Why the session is deleted. When the session is a sub-session, the
+    /// agent that launched it is told this text, quoted and labelled as
+    /// unverified (the server does not check who sent it), in the
+    /// sub-session's `session.finished` notification (one line of at most 300
+    /// characters). A blank reason is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }

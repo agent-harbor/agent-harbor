@@ -65,7 +65,7 @@ pub use agent_event_pointer::{
 };
 pub use agent_event_queue::{
     AgentEventQueue, BatchClaim, ClaimOutcome, Drained, QueueError, RETRACTED_REPLACED,
-    RETRACTION_SOURCE, ReaderPeek, Retraction, Supersession,
+    RETRACTION_SOURCE, ReaderPeek, Retraction, SESSION_DELETION_SOURCE, Supersession,
 };
 pub use agent_injection::{
     InjectionClaim, InjectionClaimer, InjectionReader, InjectionRoute, PeekFailure, PeekedBatch,

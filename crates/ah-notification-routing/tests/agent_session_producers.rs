@@ -1470,3 +1470,137 @@ async fn test_session_slow_is_paused_during_a_rate_limit_wait_out() {
     );
     assert_eq!(drain(&harness).await.len(), 1);
 }
+
+/// NI-OD6 (`specs/Session-Activity-States.md` § Abandoning a session is
+/// deleting it): a deleted sub-session's `session.finished` reaches a parent
+/// whose cursor is already past the `session.finished` it was told earlier for
+/// the same sub-session. The deletion notice is a **replacement** at a new id
+/// (`AgentEventQueue::supersede`, module docs "Replacement"), not an in-place
+/// refresh under the old id, which a reader past that id never reads.
+///
+/// @spec specs/Session-Activity-States.md#abandoning-a-session-is-deleting-it
+#[tokio::test]
+async fn test_a_deletion_notice_reaches_a_parent_already_past_the_earlier_notice() {
+    let mut log = TestLog::new("deletion-notice-reaches-a-reader-past-the-old-entry");
+    let (harness, progress) = armed().await;
+    progress
+        .publish_finished(
+            ORG,
+            PARENT,
+            &FinishedRun::session(
+                RUN,
+                "session",
+                TerminalOutcome::Cancelled,
+                Duration::from_secs(5),
+            ),
+        )
+        .await
+        .expect("the earlier session.finished");
+    let read = drain(&harness).await;
+    let cursor = read.last().expect("the parent read the earlier notice").id;
+    log.record(format!("parent read up to {cursor}: {read:#?}"));
+
+    ah_notification_routing::operator_deletion_publisher(&harness.store)
+        .publish_finished(
+            ORG,
+            PARENT,
+            &FinishedRun::session(
+                RUN,
+                "session",
+                TerminalOutcome::Cancelled,
+                Duration::from_secs(5),
+            )
+            .with_operator_deletion(Some("superseded")),
+        )
+        .await
+        .expect("the deletion notice");
+    let next = harness
+        .queue
+        .read_from(ORG, PARENT, cursor)
+        .await
+        .expect("read past the cursor");
+    log.record(format!("parent's next read from {cursor}: {next:#?}"));
+    let finished = of_kind(&next, SESSION_FINISHED);
+    assert_eq!(
+        finished.len(),
+        1,
+        "the parent's next read holds the deletion notice: {next:#?}"
+    );
+    assert!(
+        finished[0].summary.contains("\"superseded\""),
+        "{:#?}",
+        finished[0]
+    );
+    assert_eq!(
+        finished[0].supersedes,
+        Some(cursor),
+        "it replaces the earlier notice"
+    );
+    assert_eq!(
+        finished[0].follow_up, None,
+        "a deleted session has no report to read: no follow-up command"
+    );
+    assert_eq!(
+        of_kind(&drain(&harness).await, SESSION_FINISHED).len(),
+        1,
+        "a late reader reads one session.finished for the sub-session"
+    );
+}
+
+/// NI-OD6: once a sub-session's deletion notice is in its parent's queue, a
+/// later `session.finished` for the same sub-session — the sub-session's own
+/// launch settling after the deletion cancelled it — does not replace it. The
+/// parent keeps the deletion and its reason, at the same id, and is told
+/// nothing new.
+///
+/// @spec specs/Session-Activity-States.md#abandoning-a-session-is-deleting-it
+#[tokio::test]
+async fn test_a_later_settlement_does_not_replace_a_deletion_notice() {
+    let mut log = TestLog::new("later-settlement-keeps-the-deletion-notice");
+    let (harness, progress) = armed().await;
+    let notice = ah_notification_routing::operator_deletion_publisher(&harness.store)
+        .publish_finished(
+            ORG,
+            PARENT,
+            &FinishedRun::session(
+                RUN,
+                "session",
+                TerminalOutcome::Cancelled,
+                Duration::from_secs(5),
+            )
+            .with_operator_deletion(Some("superseded")),
+        )
+        .await
+        .expect("the deletion notice");
+    log.record(format!("deletion notice: {notice:#?}"));
+    for outcome in [
+        TerminalOutcome::Failed,
+        TerminalOutcome::Cancelled,
+        TerminalOutcome::Succeeded,
+    ] {
+        let settled = progress
+            .publish_finished(
+                ORG,
+                PARENT,
+                &FinishedRun::session(RUN, "session", outcome, Duration::from_secs(9)),
+            )
+            .await
+            .expect("the settlement's publish is not an error");
+        log.record(format!("settlement {outcome}: {settled:#?}"));
+    }
+    let after = harness.queue.read_from(ORG, PARENT, notice.id).await.expect("read");
+    log.record(format!("after the notice: {after:#?}"));
+    assert!(
+        after.is_empty(),
+        "the parent is told nothing after the deletion: {after:#?}"
+    );
+    let all = drain(&harness).await;
+    let finished = of_kind(&all, SESSION_FINISHED);
+    assert_eq!(finished.len(), 1, "{all:#?}");
+    assert_eq!(finished[0].id, notice.id);
+    assert_eq!(finished[0].summary, notice.summary, "{all:#?}");
+    assert_eq!(
+        finished[0].source,
+        ah_notification_routing::OPERATOR_DELETION_SOURCE
+    );
+}

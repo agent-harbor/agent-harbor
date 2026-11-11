@@ -2485,6 +2485,7 @@ async fn concurrent_delete_session_during_launch_does_not_resurrect_deleted_sess
 
     delete_session(
         Extension(admission_tenant_ctx()),
+        Extension(ah_local_db::TeamContext::new(admission_tenant_ctx(), None)),
         State(state.clone()),
         Path(session_id.clone()),
         axum::body::Bytes::new(),
@@ -2789,6 +2790,7 @@ async fn concurrent_delete_session_between_row_insert_and_spec_register_does_not
 
     delete_session(
         Extension(admission_tenant_ctx()),
+        Extension(ah_local_db::TeamContext::new(admission_tenant_ctx(), None)),
         State(state.clone()),
         Path(session_id.clone()),
         axum::body::Bytes::new(),

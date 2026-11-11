@@ -4050,4 +4050,135 @@ mod tests {
         );
         assert!(!path.exists(), "no environment file is left behind");
     }
+
+    /// NI-OD6 B3 (`specs/Session-Activity-States.md` § Abandoning a session
+    /// is deleting it): a running sub-session is deleted — the server cancels
+    /// it, removes its row and publishes its deletion notice, with the reason,
+    /// to the parent — and then the sub-session's own launch settles. The
+    /// settlement finds no row, so it does not know an operator stopped it,
+    /// and publishes its own `session.finished` for the sub-session. That must
+    /// not replace the deletion notice: the parent keeps the reason.
+    ///
+    /// The seam is the settlement itself ([`publish_terminal_state`], what a
+    /// detached launch runs when its child exits), against a real migrated
+    /// daemon database and its notification queue, with the environment a
+    /// sub-session's launch has (`AH_SESSION_ID` naming the parent). A real
+    /// running child is not started here: what decides the outcome is this
+    /// call and what the queue does with it, and the CLI harness has no way
+    /// to hold a launched child at the moment between the deletion and its
+    /// settlement. The premise half shows the settlement does publish for a
+    /// sub-session that was not deleted, so the conclusion cannot pass by the
+    /// settlement publishing nothing.
+    ///
+    /// @tag agent-notification-channel
+    /// @spec specs/Session-Activity-States.md#abandoning-a-session-is-deleting-it
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn a_deleted_sub_session_s_settlement_keeps_its_deletion_notice() {
+        use ah_notification_routing::{
+            AdmissionAllowlist, AgentEventQueue, FinishedRun, NotificationStore,
+            operator_deletion_publisher, register_m3_producers,
+        };
+        let _env = crate::test_env::EnvSnapshot::take();
+        let home = tempfile::tempdir().expect("temp AH_HOME");
+        let database = home.path().join("daemon.sqlite");
+        let url = format!("sqlite:{}", database.display());
+        ah_local_db::Database::open(&url, &Default::default())
+            .await
+            .expect("migrate the database");
+        for name in [
+            crate::session_progress::ENV_NOTIFY_SESSION_ID,
+            crate::session_progress::ENV_SUPERVISOR_SESSION_ID,
+            crate::session_progress::ENV_SUPERVISOR_DAEMON_DB_PATH,
+            crate::session_progress::ENV_TENANT_ID,
+        ] {
+            std::env::remove_var(name);
+        }
+        std::env::set_var("AH_HOME", home.path());
+        std::env::set_var("AH_DAEMON_DB_PATH", &database);
+        std::env::set_var(crate::session_progress::ENV_SESSION_ID, "od6-parent");
+        let org = ah_local_db::DEFAULT_TENANT_ID;
+        let store = NotificationStore::open_at_url(&url).await.expect("notification store");
+        let mut allowlist = AdmissionAllowlist::new();
+        register_m3_producers(&mut allowlist);
+        let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
+
+        let settle = |child: &'static str| {
+            let database = database.clone();
+            async move {
+                // The launch's handle on its row, which the deletion removed
+                // (or which a launch that is not deleted never wrote here).
+                let sessions =
+                    crate::run_sessions::RunSessions::with_database_path(&database, child)
+                        .await
+                        .expect("the launch's session database");
+                // The cancellation killed the agent, so the launch ended with
+                // an error of its own.
+                publish_terminal_state(
+                    Some(&sessions),
+                    child,
+                    "session",
+                    TerminalOutcome::Failed,
+                    Duration::from_secs(9),
+                    &[],
+                    TerminalDetail {
+                        report_store: None,
+                        report_path: None,
+                        failure: Some("the agent was terminated by signal 15"),
+                        run_dir: None,
+                        conclusion: None,
+                        conclusion_truncated: false,
+                        background_terminated: false,
+                        dormant: None,
+                    },
+                )
+                .await;
+            }
+        };
+
+        // THE PREMISE: a sub-session's settlement publishes to the parent.
+        settle("od6-kept-child").await;
+        let told = queue.read_from(org, "od6-parent", 0).await.expect("queue");
+        assert!(
+            told.iter()
+                .any(|event| event.correlation_id.as_deref() == Some("od6-kept-child")),
+            "the settlement publishes its session.finished: {told:#?}"
+        );
+
+        // THE CONCLUSION: once the deletion notice is there, the settlement
+        // leaves it.
+        let notice = operator_deletion_publisher(&store)
+            .publish_finished(
+                org,
+                "od6-parent",
+                &FinishedRun::session(
+                    "od6-deleted-child",
+                    "session",
+                    TerminalOutcome::Cancelled,
+                    Duration::from_secs(5),
+                )
+                .with_operator_deletion(Some("superseded by the other attempt")),
+            )
+            .await
+            .expect("the deletion notice");
+        settle("od6-deleted-child").await;
+        let told = queue.read_from(org, "od6-parent", 0).await.expect("queue");
+        let about: Vec<_> = told
+            .iter()
+            .filter(|event| event.correlation_id.as_deref() == Some("od6-deleted-child"))
+            .collect();
+        assert_eq!(about.len(), 1, "{told:#?}");
+        assert_eq!(about[0].id, notice.id, "{told:#?}");
+        assert_eq!(
+            about[0].summary, notice.summary,
+            "the reason is kept: {told:#?}"
+        );
+        let after = queue.read_from(org, "od6-parent", notice.id).await.expect("queue");
+        assert!(
+            after
+                .iter()
+                .all(|event| event.correlation_id.as_deref() != Some("od6-deleted-child")),
+            "the parent is told nothing more about the deleted sub-session: {after:#?}"
+        );
+    }
 }

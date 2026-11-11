@@ -1170,8 +1170,9 @@ async fn session_commands_on_an_unknown_id_report_the_problem_not_a_debug_dump()
 /// `DELETE /api/v1/sessions/{id}`, and the daemon delivers it to the agent
 /// that launched the sub-session: the parent's notification queue, the one
 /// its `ah agent monitor` reads, holds the sub-session's `session.finished`
-/// with outcome `cancelled`, "deleted by the operator" and the reason quoted
-/// as operator-authored text. The sub-session is gone from `ah session list`.
+/// with outcome `cancelled`, "deleted" and the reason quoted as unverified
+/// text, with no follow-up command. The sub-session is gone from
+/// `ah session list`.
 ///
 /// No mocks: the real daemon and the real `ah` binary over the daemon's own
 /// database.
@@ -1263,10 +1264,11 @@ async fn session_cancel_reason_reaches_the_parent_of_a_deleted_sub_session() -> 
             .context("the parent was not told the sub-session's session.finished")?;
         anyhow::ensure!(
             finished.summary.contains(&format!("session {child} cancelled"))
-                && finished.summary.contains("deleted by the operator")
+                && finished.summary.contains("; deleted")
                 && finished.summary.contains(
-                    "reason (operator-authored, unverified): \"superseded by the other attempt\""
-                ),
+                    "reason given with the deletion (unverified): \"superseded by the other attempt\""
+                )
+                && finished.follow_up.is_none(),
             "the session.finished does not carry the deletion and its reason: {}",
             finished.summary
         );
