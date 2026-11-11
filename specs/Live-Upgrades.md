@@ -1052,8 +1052,7 @@ probe:
 | `quirks`           | anything else, with the versions it was seen on                                                    |
 | `tested_versions`  | the version range the declaration was verified on, by which test                                   |
 
-_Amendment (LU-M6 slice 2b part 2, proposed by the LU-M6 session; awaiting
-approval):_ `quit` is the line the runner types at the
+_Amendment (LU-M6 slice 2b part 2, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_ `quit` is the line the runner types at the
 agent's idle prompt, submitted with Enter, as a single write to the agent's
 terminal (Claude Code: `/exit`). An agent whose declaration has no `quit`
 cannot be stopped for an upgrade, so its preparation aborts with reason
@@ -1349,8 +1348,7 @@ target_runner }`. The runner waits for a safe checkpoint (§ Safe
    capture (§ The restart capture). It **copies the
    agent's native session files** (transcript, rollout, database) into the
    session's state directory, so a rollback can restore what the new
-   executable may migrate. _Amendment (LU-M6 slice 2b part 1, proposed by the
-   LU-M6 session; awaiting approval): the spec named the
+   executable may migrate. _Amendment (LU-M6 slice 2b part 1, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation): the spec named the
    pieces but not these seams._ The native session id is the one the
    recording's native-session ledger (`recorded-native-sessions.jsonl`) lists
    for this session and agent; a recording whose ledger lists none cannot be
@@ -1375,7 +1373,7 @@ from, to }`. From this frame on, viewers draw the placeholder
    keystrokes instead of sending them. Input that reaches the runner after
    the checkpoint and **before** the fence aborts the transition: the input
    is delivered to the agent, and the runner waits for the next checkpoint.
-   The fence is the epoch advance of Agent-Session-Supervision.md §7.5. _Amendment (LU-M6 slice 2b part 1, proposed; awaiting approval):_ "reaches the runner" is a write to the agent's terminal by any
+   The fence is the epoch advance of Agent-Session-Supervision.md §7.5. _Amendment (LU-M6 slice 2b part 1, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_ "reaches the runner" is a write to the agent's terminal by any
    path (a keystroke at the runner's own terminal, a follower's keystrokes, the
    daemon's injected input), counted where the runner writes to the PTY; the
    checkpoint is the moment the quiet period completes, so keystrokes typed
@@ -1398,8 +1396,7 @@ from, to }`. From this frame on, viewers draw the placeholder
    since the last `RunnerReplaced`, so the pane and `ai --ah-lite` stay up.
    When a rollback fails and the session ends `interrupted`, the viewer exits
    with status 75 (`EX_TEMPFAIL`) and prints the native resume command.
-   _Amendment (LU-M6 slice 2b part 2, proposed by the LU-M6 session; awaiting
-   approval):_
+   _Amendment (LU-M6 slice 2b part 2, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_
    - **Order.** At the fence the runner derives the resume argv (step 4) and
      writes the hand-off file, and only then types the quit, so a runner that
      dies during the stop leaves the daemon what its recovery reads (§ Failure
@@ -1408,7 +1405,7 @@ from, to }`. From this frame on, viewers draw the placeholder
      the 30 s count starts there. When it ends with the agent still running,
      the runner retires the tree with the termination its own Stop uses
      (`SIGTERM`, then `SIGKILL` after that termination's grace).
-   - **Late input.** Input that reached the agent after the fence (the gate's
+   - **Late input** (proposed; awaiting the operator: a turn ended after 30 s). Input that reached the agent after the fence (the gate's
      late writes) was delivered, so the agent may be mid-turn or have text in
      its composer. The quit is typed anyway; if the agent has not exited in 30 s
      the retirement ends the turn, which resumes from the transcript like any
@@ -1426,7 +1423,7 @@ from, to }`. From this frame on, viewers draw the placeholder
      `unit-hosted-runner` (the runner is a transient `ah-runner-*` user
      service, which would stop the successor with it: starting the successor
      as a unit of its own is not built yet).
-     _Amendment (LU-M6 slice 2b part 2 review fixes, proposed; awaiting approval):_
+     _Amendment (LU-M6 slice 2b part 2 review fixes, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_
    - **The composer is emptied first.** The quit is a line typed at the idle
      prompt, so text already in the composer would become part of it
      (`<draft>/exit` submitted as a prompt). After the fence, and before the
@@ -1438,7 +1435,7 @@ from, to }`. From this frame on, viewers draw the placeholder
      cleared too. When the line does not read empty the transition aborts:
      `session.upgrade.aborted { reason: "composer-not-cleared" }`, and the quit
      is never typed.
-     _Amendment (second review, proposed; awaiting approval):_ the keys are
+     _Amendment (second review, proposed; awaiting the operator, as a product-level choice: an upgrade that aborts for a long draft):_ the keys are
      written only to a line the runner reads whole (empty, or one row of text).
      A line the screen shows only in part (more than one row, a collapsed
      paste) aborts with `draft-unreadable` **before any key is typed**, since
@@ -1489,8 +1486,7 @@ from, to }`. From this frame on, viewers draw the placeholder
    text had the runner remove the identity flag from its own argv, which does
    not hold for the inner-launch shape. Approved by the manager agent-upgrades
    on 2026-11-10, under the operator's delegation._
-   _Amendment (LU-M6 slice 2b part 2, proposed by the LU-M6 session; awaiting
-   approval):_
+   _Amendment (LU-M6 slice 2b part 2, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_
    - **Where the program comes from.** The new runner, and the program of the
      resume command, are the `target_runner` of `PrepareUpgrade`: the **`ah`
      launcher executable of the current build** (`<runtime root>/bin/ah`), an
@@ -1508,7 +1504,7 @@ from, to }`. From this frame on, viewers draw the placeholder
      (`-- --resume <id>`), after any `--` arguments the launch already had,
      except an earlier selection of a conversation among them: the launch of
      a runner that a hand-over started carries a `--resume`, and it is replaced,
-     not repeated. _Amendment (review fixes, proposed; awaiting approval):_
+     not repeated. _Amendment (review fixes, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_
      every option that selects which conversation the agent continues is
      removed, not only `--resume`: `--resume [id]` and `-r [id]` (the id is
      optional, so a following word that starts with `-` is the agent's own
@@ -1535,8 +1531,7 @@ from, to }`. From this frame on, viewers draw the placeholder
    nothing but its final manifest and the copied native session files, it
    waits for `RunnerReplaced` (then exits) or the resume deadline (then rolls
    back, § Failure and rollback).
-   _Amendment (LU-M6 slice 2b part 2, proposed by the LU-M6 session; awaiting
-   approval):_
+   _Amendment (LU-M6 slice 2b part 2, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_
    - **The final manifest** says `state: "final"` and `last_emitted_frame_seq`
      (the highest sequence the runner's uplink to the daemon assigned: the
      `SessionEventSeq` counter of its daemon client; a runner that delivers
@@ -1554,7 +1549,7 @@ from, to }`. From this frame on, viewers draw the placeholder
      hand-off reads it); the old runner deletes it when it sees `resumed`. The
      previous generation's final manifest goes when the session's last runner
      exits, with that runner's own.
-     _Amendment (review fixes, proposed; awaiting approval):_ on seeing
+     _Amendment (review fixes, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_ on seeing
      `resumed` the old runner also deletes the upgrade state directory
      (`{id}.{generation}.upgrade/`: the capture, the copied native session files and the
      draft), which only a rollback needs and the rollback of § Failure and
@@ -1581,8 +1576,7 @@ from, to }`. From this frame on, viewers draw the placeholder
    The resume summary is delivered as § The resume summary says.
    Viewers drop the placeholder, take the screen snapshot and flush the
    keystrokes they buffered.
-   _Amendment (LU-M6 slice 2b part 2, proposed by the LU-M6 session; awaiting
-   approval):_
+   _Amendment (LU-M6 slice 2b part 2, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_
    - **Confirmed** is read from the activity record, with the checkpoint's
      predicate: the idle prompt is on the screen, no tool call or sub-agent
      runs, no menu, dialog or question is open, and that has held for the quiet
