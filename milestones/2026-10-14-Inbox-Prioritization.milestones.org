@@ -1074,6 +1074,16 @@
       description: Unit. The acting point's cache lifetime is capped at manager.acting-lifetime (operator decision 2026-11-11, proposal (d)): a 2-hour estimate acts at 54 min as the 1-hour cap does, an estimate equal to the cap is unchanged, a 5-minute estimate keeps its 4 min.
       status: passing 2026-11-11
       falsifying_mutation: Without the cap (the 2026-11-11 acting-point code) the 2-hour estimate acts at 108 min and the test fails (written before the fix: red, then green with it)
+    - test_name: test_manager_agent_defaults_to_the_first_installed_default_agent / test_manager_model_overrides_the_default_entrys_model / test_manager_agent_is_read_as_the_agent_flag_spells_it / test_manager_agent_not_installed_is_reported_not_resolved / test_no_manager_without_a_key_or_an_installed_default_agent / test_the_model_is_the_chosen_entrys_own
+      file: crates/ah-core/src/agent_selection_tests.rs
+      description: Unit, manager.agent / manager.model (Configuration.md [manager] Section). Unset, the agent is the first installed default-agents entry and the model that entry's own (spelled claude@latest or with spaces, and not filled in from a later entry for the same agent; the same lookup serves ah session new); manager.model overrides it; manager.agent is read as --agent spells it, an unknown or version-pinned one is refused, and one whose CLI is not installed is reported as its own case, not resolved (open question (c)); with neither key and no installed entry there is no Manager, the reason naming manager.agent and default-agents. Built, not yet called: the Manager session that uses it waits on decision 1's open questions.
+      status: passing 2026-11-11
+      falsifying_mutation: Written before choose_manager_agent (a todo!() stub: all five red); the chosen-entry test was red against the earlier model lookup (serde spelling, find_map over every entry)
+    - test_name: test_manager_agent_and_model_follow_the_precedence_chain / test_manager_agent_of_the_wrong_type_names_its_layer
+      file: crates/ah-cli/src/manager_session_agent.rs
+      description: Through the real configuration loader: --manager-agent/--manager-model beat the --config file, which beats AH_MANAGER_AGENT/AH_MANAGER_MODEL, which beat the repo and user [manager] agent/model, each key on its own; every layer loads with the keys; a non-string value names its layer.
+      status: passing 2026-11-11
+      falsifying_mutation: Letting the layered value beat the flag fails "the flags beat everything" (applied 2026-11-11: red; reverted)
     - test_name: e2e_scheduler_continues_an_ended_turn_at_the_acting_point / e2e_scheduler_cancels_the_evaluation_when_the_operator_answers / e2e_scheduler_holds_the_item_while_the_operator_has_it_open
       file: crates/ah-rest-server/tests/evaluation_scheduler_rest.rs
       description: Higher layer. A real server with its scheduler started, a live session parked at an ended turn, the server clock moved: the Manager's continue is delivered at 54 min (the acting point with no estimate) and not 1 s before; an operator answer at 30 min cancels it; a 30-minute hold moves it to 84 min. (Before 2026-11-11: 2 h, 1 h and 2 h 30, on the acting bias.)
