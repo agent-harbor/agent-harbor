@@ -1784,6 +1784,9 @@ impl RecordingAggregator {
             // reading: a single `task_manager_sock` connection may be shared
             // by several sessions, so this frame must not end the connection.
             | TaskManagerMessage::ProducerDrained(_)
+            // A follower frame (the runner lifts its fence for viewers only);
+            // the daemon is not sent it.
+            | TaskManagerMessage::RunnerReplacingAborted(_)
             | TaskManagerMessage::ScreenBacklogRequest(_) => {
                 debug!(
                     session_id = %session_id,
@@ -2173,6 +2176,7 @@ fn variant_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PrepareUpgrade(_) => "PrepareUpgrade",
         TaskManagerMessage::RunnerReplacing(_) => "RunnerReplacing",
         TaskManagerMessage::UpgradePrepared(_) => "UpgradePrepared",
+        TaskManagerMessage::RunnerReplacingAborted(_) => "RunnerReplacingAborted",
     }
 }
 

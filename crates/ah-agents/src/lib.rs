@@ -438,7 +438,8 @@ pub use session_watchers::recorder_ingest::{
     NativeSessionWatchPlan, agent_has_recorder_session_watcher,
     native_session_file_event_to_api_event, native_session_file_matches_launch_filters,
     native_session_file_matching_metadata, prepare_recorder_session_watcher,
-    prepare_recorder_session_watcher_resuming, spawn_recorder_session_watcher,
+    prepare_recorder_session_watcher_resuming, prepare_recorder_session_watcher_resuming_id,
+    spawn_recorder_session_watcher,
 };
 
 // Convenience constructors for each agent

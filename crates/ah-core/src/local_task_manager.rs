@@ -67,6 +67,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PrepareUpgrade(_) => "PrepareUpgrade",
         TaskManagerMessage::RunnerReplacing(_) => "RunnerReplacing",
         TaskManagerMessage::UpgradePrepared(_) => "UpgradePrepared",
+        TaskManagerMessage::RunnerReplacingAborted(_) => "RunnerReplacingAborted",
     }
 }
 
@@ -3061,7 +3062,8 @@ impl GenericLocalTaskManager {
                 Ok(
                     TaskManagerMessage::PrepareUpgrade(_)
                     | TaskManagerMessage::RunnerReplacing(_)
-                    | TaskManagerMessage::UpgradePrepared(_),
+                    | TaskManagerMessage::UpgradePrepared(_)
+                    | TaskManagerMessage::RunnerReplacingAborted(_),
                 ) => {
                     // The upgrade frames belong to the per-user daemon's
                     // recording aggregator (Live-Upgrades "Stop and resume");

@@ -43,7 +43,8 @@ use ah_agent_activity::{
 };
 use ah_agents::recorded_native_sessions::{RecordedNativeSessionEntry, RecordedNativeSessions};
 use ah_core::task_manager_wire::{
-    PrepareUpgradePayload, RunnerReplacingPayload, TaskManagerMessage, UpgradePreparedPayload,
+    PrepareUpgradePayload, RunnerReplacingAbortedPayload, RunnerReplacingPayload,
+    TaskManagerMessage, UpgradePreparedPayload,
 };
 use ah_recorder::input_gate::InputGate;
 use ah_rest_api_contract::SessionEvent;
@@ -829,7 +830,11 @@ impl UpgradeRunner {
         ) {
             PrepareOutcome::Aborted(aborted) => Effects {
                 events: aborted.events,
-                followers: None,
+                // The followers were sent `RunnerReplacing` at the fence and
+                // hold the upgrade placeholder; this frame lifts it.
+                followers: Some(TaskManagerMessage::RunnerReplacingAborted(
+                    RunnerReplacingAbortedPayload::new(self.identity.runner_generation, reason),
+                )),
                 daemon: vec![aborted.reply],
             },
             PrepareOutcome::Fenced(_) => Effects::default(),
