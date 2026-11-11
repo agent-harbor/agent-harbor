@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: PMON-M2: build the three framework changes the operator decided on 2026-11-11 (the panel's =span: "row"= hint, plugin options passed by the host, the real TUI box size; specified in specs/Plugin-Framework.md PF-AREQ1 to PF-AREQ3 and specs/Extensions.md, recorded in PMON-M2's Spec Changes) and the live panel on them: the refresh interval from the =refresh-interval= option (default 5 min), the full row on the web, TUI frames for the reported box. The reviewer commits this record and the spec changes first; fill in the commits of PMON-M2's Spec Changes entries then. PMON-P1 open question (8) (should rows whose session awaits input come first?) is still open for the operator. PMON-M0's spec entries still go to the operator.
+  :next_steps: PMON-M2: build the three framework changes the operator decided on 2026-11-11 (the panel's =span: "row"= hint, plugin options passed by the host, the real TUI box size; specified in specs/Plugin-Framework.md PF-AREQ1 to PF-AREQ3 and specs/Extensions.md, recorded in PMON-M2's Spec Changes) and the live panel on them: the refresh interval from the =refresh-interval= option (default 5 min), the full row on the web, TUI frames for the reported box. The spec changes are committed (b592d78c2, linked from PMON-M2's Spec Changes). PMON-P1 open question (8) (should rows whose session awaits input come first?) is still open for the operator. PMON-M0's spec entries still go to the operator.
   :last_updated: 2026-11-11
   :current_milestone: PMON-M2
   :executive_summary: PMON-M1 and PMON-P1 done: the operator approved the full-width table on 2026-11-11 and decided three plugin-framework changes (span hint, host-passed options, real TUI box), now specified; PMON-M2 builds them and the live panel.
@@ -423,12 +423,12 @@
     - spec: specs/Plugin-Framework.md
       sections: Authoritative requirements (PF-AREQ1, PF-AREQ2, PF-AREQ3); Extension Points > Panel placement hint (span); The Frame Protocol > Box size; Plugin Options; Manifest; Plugin Protocol
       summary: A panel may declare the optional placement hint span "row" beside minSize, and the WebUI then gives it the whole Analytics grid row (no effect in the TUI; unknown values ignored); plugins declare an options schema whose values come from the extensions.<name>.options.<key> configuration keys and reach the plugin as ctx.options at activation and through ctx.onOptionsChanged on change, secrets staying in the secrets capability; ah-tui reports a contribution's real box (the band's content size) at first layout and on every change, and the host delivers and replays it, while web panels lay out with CSS. One additive protocol minor (span on panel/web/frame, options in the manifest and enablement projection, the plugin/options notification).
-      commits: pending (uncommitted, for review)
+      commits: b592d78c2
       approval: approved 2026-11-11 by operator (operator review of 2026-11-11, given directly and quoted verbatim in PMON-P1 "Operator review, round 2"; no feedback id)
     - spec: specs/Extensions.md
       sections: Options & Schema-Driven Dialogs
       summary: Adds the json option type (any JSON value, a TOML table or array in configuration, validated against the option's JSON Schema, never interpolated) and states that UI plugins declare options in ah-plugin.json, which join the enclosing Extension's option schema under its extensions.<name>.options.<key> keys and are passed to the plugin by the plugin host.
-      commits: pending (uncommitted, for review)
+      commits: b592d78c2
       approval: approved 2026-11-11 by operator (operator review of 2026-11-11, given directly and quoted verbatim in PMON-P1 "Operator review, round 2"; no feedback id)
 
 *** Verification
@@ -478,7 +478,7 @@
       status: failing 2026-11-11 (independent review of the spec changes), only in its last step, =just md-mermaid-check=, and not because of these changes: neither changed spec has a mermaid block, the failing block is =specs/CLI/task.md= block 1 (untouched; =bash scripts/md-mermaid-validate.sh specs/CLI/task.md specs/Plugin-Framework.md specs/Extensions.md= reports only it), and the =specs/**/*.md= glob also walks the =specs/Public -> .= symlink loop ("Too many levels of symbolic links"). The steps before it: prek =lint-specs= (markdownlint) passed, =md-spell= 0 issues in 465 files, =md-links= non-fatal (its failures are external sites and the =specs/Public/...= paths of the loop), vale warn-only.
 
 *** Implementation Details
-    - The three framework changes come from the operator's review of 2026-11-11 (PMON-P1 "Operator review, round 2") and are specified in =specs/Plugin-Framework.md= (PF-AREQ1 to PF-AREQ3) and =specs/Extensions.md=; see this milestone's Spec Changes. The spec changes are committed by the reviewer before this milestone starts; when it is closed with =ah milestone complete --diff-base=, use a base before that commit (or fill in the Spec Changes =commits= with it), so the entries' commits fall inside the range.
+    - The three framework changes come from the operator's review of 2026-11-11 (PMON-P1 "Operator review, round 2") and are specified in =specs/Plugin-Framework.md= (PF-AREQ1 to PF-AREQ3) and =specs/Extensions.md=; see this milestone's Spec Changes. The spec changes were committed by the independent review in b592d78c2, before this milestone's code; when it is closed with =ah milestone complete --diff-base=, use a base before that commit so the Spec Changes entries' commits fall inside the range.
     - Survey facts the work starts from (2026-11-11, read-only): =PROTOCOL_MINOR= is 0 in both =messages.rs:470= and =protocol.ts:27= although the spec names =slot/upsert= protocol 1.1, and the v1 baseline pins "1.0"; =PluginContext= has no =options= (the plugin's =ctx.options= is always undefined); =serve.ts:375-385= already turns =contribution/resize= into a =resize= event for the worker; =ContributionResizeRecord= (=crates/ah-rest-server/src/plugin_frames.rs:187=) carries no tenant; the dashboard posts =boxW=/=boxH= and the supervisor forwards =box: {w, h}= (=plugin_host_supervisor.rs:481-499=).
 
 *** Modules to Study & Entry Points
