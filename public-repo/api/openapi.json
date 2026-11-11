@@ -12853,7 +12853,7 @@
       },
       "ManagerRequest": {
         "type": "object",
-        "description": "Per-task Manager Agent autonomy surface, carried on\n[`CreateTaskRequest::manager`].\n\nMirrors the `[manager]` config section / the `--auto-answer` CLI flag: it\ncarries the resolved set of categories Agent Harbor may answer automatically\n(via the Manager) instead of asking a human. Compiled server-side into the\nManager's `ConsentBoundary` (`questions`/`permissions` →\n`allow_answer_blocking`; `feedback` → `allow_async_feedback`;\n`product-decisions` → `allow_product_decision`; `allow_continue` always\ntrue). Omitting `autoAnswer` (serde default → empty) means \"no explicit set\non this surface\", so the engine-derived default applies.\n\n## Example JSON\n```json\n{ \"autoAnswer\": [\"questions\", \"permissions\"] }\n```",
+        "description": "Per-task Manager Agent autonomy surface, carried on\n[`CreateTaskRequest::manager`].\n\nMirrors the `[manager]` config section / the `--auto-answer` CLI flag: it\ncarries the resolved set of categories Agent Harbor may answer automatically\n(via the Manager) instead of asking a human. Compiled server-side into the\nManager's `ConsentBoundary` (`questions` → `allow_answer_blocking`;\n`permissions` → `allow_answer_permission`; `feedback` → `allow_async_feedback`;\n`product-decisions` → `allow_product_decision`; `allow_continue` always\ntrue). Omitting `autoAnswer` (serde default → empty) means \"no explicit set\non this surface\", so the engine-derived default applies.\n\n## Example JSON\n```json\n{ \"autoAnswer\": [\"questions\", \"permissions\"] }\n```",
         "properties": {
           "autoAnswer": {
             "type": "array",
@@ -16717,6 +16717,17 @@
               "null"
             ],
             "description": "Optional recommendation hint."
+          },
+          "permission": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PermissionOptionKind",
+                "description": "The ACP permission kind the option was offered as, set only on the\noptions of a permission gate (an ACP `session/request_permission`).\nA question whose options carry it is a permission gate\n(`specs/Agent-Question-Automation.md` § \"Answering a permission gate\")."
+              }
+            ]
           }
         }
       },
@@ -25729,6 +25740,16 @@
             "description": "Extension version."
           }
         }
+      },
+      "PermissionOptionKind": {
+        "description": "The kind of an option a permission gate offers, as ACP's\n[`PermissionOptionKind`](https://agentclientprotocol.com/protocol/tool-calls#permission-options)\nnames it. Answering a gate maps the answer onto these\n(`specs/Agent-Question-Automation.md` § \"Answering a permission gate\").",
+        "enum": [
+          "allow_once",
+          "allow_always",
+          "reject_once",
+          "reject_always"
+        ],
+        "type": "string"
       }
     }
   }

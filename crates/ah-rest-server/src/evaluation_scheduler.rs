@@ -64,7 +64,7 @@ use ah_llm_cost::{CacheWarmth, WarmthConfidence, WarmthState};
 use ah_manager_agent::decision::{
     AutonomyCurve, CacheDeadline, ConsentDecision, DeadlineConfidence, DeadlineEvaluation,
     DeadlineStep, DecisionContext, DecisionFramework, DecisionPoint, DecisionTimes, Evaluation,
-    EvaluationReason, ManagerLlm, OutstandingRequest, PromptAssembler,
+    EvaluationReason, ManagerLlm, OutstandingRequest, PromptAssembler, QuestionGate,
     consent_boundary_from_categories, deadline_step, evaluation_at,
 };
 use ah_rest_api_contract::SessionEvent;
@@ -621,7 +621,8 @@ impl ManagerItemEvaluator {
                         "the park names no request to answer".into(),
                     ));
                 };
-                DecisionPoint::parked(
+                DecisionPoint::parked_on(
+                    question_gate(item),
                     request_id,
                     item.question.clone().unwrap_or_default(),
                     recent,
@@ -712,11 +713,24 @@ impl ManagerItemEvaluator {
     }
 }
 
+/// What a session held on `item` waits on. A permission gate is one, and so
+/// is a pending question no question event explains (a native agent's own
+/// permission prompt reaches the server that way): it may be a gate, so
+/// answering it needs the `permissions` category
+/// (`specs/Agent-Question-Automation.md` § "Answering a permission gate").
+fn question_gate(item: &WaitingItem) -> QuestionGate {
+    match item.kind {
+        InboxItemKind::BlockedQuestion if item.question.is_some() => QuestionGate::Question,
+        _ => QuestionGate::Permission,
+    }
+}
+
 impl ManagerItemEvaluator {
     /// Whether `item` is still the wait its session is in: the same wait
     /// (its id), still of the kind the decision was made for (a wait refines
     /// in place, so an ended turn that turned out to be a question keeps its
-    /// id, and a turn-end steer must not reach the question), and not ended by
+    /// id, and a turn-end steer must not reach the question), parked on the
+    /// same request, and not ended by
     /// the session's status, as the inbox's own listing reads it
     /// ([`crate::inbox::status_ends_wait`]).
     async fn still_waiting(&self, item: &WaitingItem) -> bool {
@@ -733,7 +747,12 @@ impl ManagerItemEvaluator {
             })
             .await;
         let Some(waiting) = waiting.filter(|waiting| {
-            waiting.item_id(&item.session_id) == item.id && waiting.kind == item.kind
+            waiting.item_id(&item.session_id) == item.id
+                && waiting.kind == item.kind
+                // A second question inside the same wait (a new request the
+                // agent parked on) keeps the item's id and kind; an answer
+                // decided for the first must not release the second.
+                && waiting.request_id == item.request_id
         }) else {
             return false;
         };
