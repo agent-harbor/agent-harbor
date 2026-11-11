@@ -11375,7 +11375,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     let hook_stop = session_watcher_stop.clone();
     // NI-M3: Claude Code's state, from its hooks and its transcript ledger.
     let state_feed =
-        SessionStateFeed::for_launch(args.agent_software.as_deref(), session_watcher_active)
+        SessionStateFeed::for_launch(args.agent_software.as_deref(), watcher_plan.is_some())
             .map(|feed| std::sync::Arc::new(std::sync::Mutex::new(feed)));
     // The passthrough recorder runs no command-tree supervisor, so no process
     // tree feeds the record here (LU-M5).
@@ -14290,8 +14290,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     );
     // The session's activity record, fed by the heuristic settle and the question pipe (LU-M5).
     // NI-M3: Claude Code's state, from its hooks and its transcript ledger.
-    let mut state_feed =
-        SessionStateFeed::for_launch(args.agent_software.as_deref(), session_watcher_active);
+    let mut state_feed = SessionStateFeed::for_launch(
+        args.agent_software.as_deref(),
+        session_watcher_plan.is_some(),
+    );
     // LU-M5: the supervisor's process tree feeds the record's tool executions
     // (the agent's command relays, where the shim runs them under the takeover
     // relay) and its background work, once a second.
@@ -22562,12 +22564,12 @@ fn session_state_clock_ms() -> u64 {
 const SESSION_STATE_TICK_MS: u64 = 1_000;
 
 impl SessionStateFeed {
-    /// The feed of a launch, if the ledger can run for it.
-    fn for_launch(agent_software: Option<&str>, session_watcher_active: bool) -> Option<Self> {
+    /// The feed of a launch whose watcher runs (OD-19 (c) otherwise).
+    fn for_launch(agent_software: Option<&str>, watcher_runs: bool) -> Option<Self> {
         let claude = agent_software
             .and_then(ah_agent_activity::declaration_for_software)
             .is_some_and(|declaration| declaration.agent == "claude-code");
-        (claude && session_watcher_active).then(|| Self {
+        (claude && watcher_runs).then(|| Self {
             ledger: ah_agent_activity::ClaudeTaskLedger::default(),
             publisher: ah_agent_activity::StatePublisher::new(
                 ah_agent_activity::StateSource::ClaudeTaskLedger,
