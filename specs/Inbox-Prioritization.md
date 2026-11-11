@@ -523,10 +523,13 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
   kept per session, hydrated from the session's history (store and recording) the
   first time the inbox reads it and then fed each live event: the store's, and
   for a recorded session the events the daemon's recording aggregator writes.
-- **Kinds.** A question or a pending-question refinement is a blocked question; a
-  login request is a login request; any other park is an ended turn. A native
-  agent's permission prompt reaches the server as a pending question, so it is
-  listed as a blocked question: no timeline event tells a permission gate apart yet.
+- **Kinds.** A question whose options carry ACP permission kinds is a permission
+  gate ([Agent-Question-Automation.md → Answering a permission gate](Agent-Question-Automation.md#answering-a-permission-gate));
+  any other question or a pending-question refinement is a blocked question; a
+  login request is a login request; any other park is an ended turn. A pending
+  question no question event explains is listed as a blocked question, and the
+  Manager treats it as a gate. A native agent's tool-approval dialog the recorder
+  recognizes is listed as a blocked question until its options are marked.
   Async feedback requests are not collected yet.
 - **Entered time.** The first park of the wait; the item's id is the session and
   that time, so it stays the same while the wait is refined.

@@ -1468,7 +1468,10 @@ auto-answer = ["questions", "permissions"]   # set of categories AH may answer a
   Allowed values:
   - `questions` — synchronous `agentQuestion`s the agent asks (free-form / choice).
   - `permissions` — tool/approval gates (ACP `request_permission`, policy gates, sudo-style
-    approvals).
+    approvals). Answering a gate needs this category; `questions` alone never permits it
+    ([Agent-Question-Automation.md → Answering a permission gate](Agent-Question-Automation.md#answering-a-permission-gate)).
+  - (`questions` likewise needs its own category: `permissions` alone does not answer a
+    question.)
   - `feedback` — async feedback requests.
   - `product-decisions` — the Manager decides an open product question itself.
   - `safety-prompts` — a third-party agent's **own** confirmation for a destructive command

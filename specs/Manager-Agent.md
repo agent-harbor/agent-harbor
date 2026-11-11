@@ -1250,9 +1250,12 @@ time by writing a short Markdown document in their workspace at **`.ah/autonomy.
 
 Which of the four actions above the Manager is **permitted** to take at all is governed by the
 internal `ConsentBoundary` (`crates/ah-manager-agent/src/decision/boundary.rs`), enforced by
-`DecisionFramework::decide` after the LLM chooses. Its four flags —
+`DecisionFramework::decide` after the LLM chooses. Its flags —
 `allow_continue` / `allow_async_feedback` / `allow_answer_blocking` / `allow_product_decision`
-— map one-to-one onto the four decision cases.
+— map onto the four decision cases, and case 3 has a second flag, `allow_answer_permission`:
+answering a permission gate needs that one, answering a question the first
+([Agent-Question-Automation.md → Answering a permission gate](Agent-Question-Automation.md#answering-a-permission-gate);
+operator decision, 2026-11-11).
 
 The **user-facing surface** for this boundary is the single `--auto-answer` knob (a set of
 category values: `questions`, `permissions`, `feedback`, `product-decisions`, plus `all` /
