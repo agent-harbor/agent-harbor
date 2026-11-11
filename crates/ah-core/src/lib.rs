@@ -12,6 +12,7 @@ pub mod agent_binary;
 pub mod agent_catalog;
 pub mod agent_executor;
 pub mod agent_paths;
+pub mod agent_selection;
 pub mod agent_tasks;
 pub mod async_entrypoint;
 pub mod audit_manager;

@@ -10312,7 +10312,10 @@ pub async fn delete_session(
     }
 
     // Delete from database. The session-store write IS the OLTP control write;
-    // an outage here is exactly the §4 case the safety path covers.
+    // an outage here is exactly the §4 case the safety path covers. Deleting
+    // the row is what ends a hosted session on its executor: the store
+    // enqueues its `EndSession` in the delete's own transaction
+    // (Executor-Enrollment §3.1.1, D8; `ah_local_db::SessionStore::delete`).
     if let Err(e) = state.session_store.delete_session(&session_id).await {
         maybe_safety_fallback_stop(&state, &session_id, &e, "cancel session").await?;
     }
