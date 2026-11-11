@@ -508,7 +508,11 @@ _Amended in LU-M4:_
   connection, and its sender is `ah upgrade apply`, LU-M7) and the wait while
   the session reports `RunnerReplacing` (the message arrives with LU-M6).
   Until then a check that overlaps an agent upgrade can fail, and that viewer
-  keeps its build until the next current build.
+  keeps its build until the next current build. _Amendment (LU-M6 viewer gap,
+  proposed by the LU-M6 session; awaiting approval):_ the wait is built for a
+  viewer that sees the frame: while the placeholder of an agent upgrade
+  stands, the viewer starts no upgrade of its own. A check that began before
+  the frame can still fail, and then the rule above applies.
 - `--check-viewer` answers `ready` only for a live session: its screen, or
   the backlog floor that precedes it. A session that answers with its exit
   status has ended, and the check fails.
@@ -1052,8 +1056,7 @@ probe:
 | `quirks`           | anything else, with the versions it was seen on                                                    |
 | `tested_versions`  | the version range the declaration was verified on, by which test                                   |
 
-_Amendment (LU-M6 slice 2b part 2, proposed by the LU-M6 session; awaiting
-approval):_ `quit` is the line the runner types at the
+_Amendment (LU-M6 slice 2b part 2, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_ `quit` is the line the runner types at the
 agent's idle prompt, submitted with Enter, as a single write to the agent's
 terminal (Claude Code: `/exit`). An agent whose declaration has no `quit`
 cannot be stopped for an upgrade, so its preparation aborts with reason
@@ -1349,8 +1352,7 @@ target_runner }`. The runner waits for a safe checkpoint (§ Safe
    capture (§ The restart capture). It **copies the
    agent's native session files** (transcript, rollout, database) into the
    session's state directory, so a rollback can restore what the new
-   executable may migrate. _Amendment (LU-M6 slice 2b part 1, proposed by the
-   LU-M6 session; awaiting approval): the spec named the
+   executable may migrate. _Amendment (LU-M6 slice 2b part 1, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation): the spec named the
    pieces but not these seams._ The native session id is the one the
    recording's native-session ledger (`recorded-native-sessions.jsonl`) lists
    for this session and agent; a recording whose ledger lists none cannot be
@@ -1375,7 +1377,7 @@ from, to }`. From this frame on, viewers draw the placeholder
    keystrokes instead of sending them. Input that reaches the runner after
    the checkpoint and **before** the fence aborts the transition: the input
    is delivered to the agent, and the runner waits for the next checkpoint.
-   The fence is the epoch advance of Agent-Session-Supervision.md §7.5. _Amendment (LU-M6 slice 2b part 1, proposed; awaiting approval):_ "reaches the runner" is a write to the agent's terminal by any
+   The fence is the epoch advance of Agent-Session-Supervision.md §7.5. _Amendment (LU-M6 slice 2b part 1, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_ "reaches the runner" is a write to the agent's terminal by any
    path (a keystroke at the runner's own terminal, a follower's keystrokes, the
    daemon's injected input), counted where the runner writes to the PTY; the
    checkpoint is the moment the quiet period completes, so keystrokes typed
@@ -1386,6 +1388,46 @@ from, to }`. From this frame on, viewers draw the placeholder
    step 3 does about it is for that step to say. `RunnerReplacing` goes to the
    followers connected at the fence and is not kept in the backlog replayed to
    later attachers.
+   _Amendment (LU-M6 viewer gap, proposed by the LU-M6 session; awaiting
+   approval):_ the viewer's side of the fence, for a viewer of the runner's own
+   session socket (the local route), is this:
+   - **Placeholder.** On `RunnerReplacing` it holds the agent's output off the
+     terminal (the screen model keeps following it) and draws the placeholder
+     over the dimmed last screen: the session title and `Upgrading the agent
+<from> → <to> — the conversation resumes`. The frame carries the versions
+     and not the agent's name, so the line says "the agent"; a version the
+     runner did not know (`?`) is left out of the line. The viewer's own
+     commands that need the screen (the palette, the AH TUI) wait while it
+     stands, and a viewer upgrade (§ Viewer Upgrades) does not start.
+   - **Keystrokes.** The viewer keeps what the user types in order and sends
+     none of it while the placeholder stands: not to the runner being replaced
+     (it would be a write after the fence, which step 3's quit may then lose),
+     and not to the new runner before the viewer is connected to it. The
+     keys go out, in the order typed, when the placeholder is lifted.
+   - **A new frame, `RunnerReplacingAborted { generation, reason }`,** appended
+     to `TaskManagerMessage` after `UpgradePrepared`, is sent by the runner to
+     its connected followers when it aborts a transition after the fence (the
+     failures of step 3's first amendment: `handoff-write-failed`, an argv
+     that cannot be derived, a composer that is not cleared), together with
+     the release of the fence and `session.upgrade.aborted`. Like
+     `RunnerReplacing` it goes to the followers connected now and is not
+     kept in the backlog. A viewer that holds the placeholder of that
+     `generation` lifts it, repaints the agent's screen from its model and
+     sends the keys it held, to the runner that stayed. The daemon is not
+     sent it: it is told by `UpgradePrepared { aborted }`.
+   - **Keystrokes in flight.** The viewer's own queue holds the keys until the
+     connection's writer has taken them, and a key that the writer read but could
+     not send, or that was still in its pipe when the stream ended, is returned
+     to the front of the queue, so none is lost across a gap. What can still be
+     lost is a key the runner being replaced had read before the fence and not
+     yet written to the agent, and bytes a socket accepted before the runner
+     closed it: a write to a socket does not show that its peer read it, and
+     nothing before the fence can be told apart from it.
+   - **Known gap.** A viewer that attaches after the fence and before the old
+     runner closes its connections is not told of the fence (it is not kept in
+     the backlog, above), so it takes the close for the session's end. Recorded
+     in `issues/2026-11-11-a-viewer-that-attaches-during-the-fence-sees-the-session-end.org`;
+     not fixed in LU-M6's viewer gap.
 3. **Stop the agent.** The runner asks the agent to exit by its own quit
    command (the declaration's `quit`, § Per-agent declarations), waits up to
    30 s, then lets the command-tree supervisor retire the tree. Everything in
@@ -1398,8 +1440,25 @@ from, to }`. From this frame on, viewers draw the placeholder
    since the last `RunnerReplaced`, so the pane and `ai --ah-lite` stay up.
    When a rollback fails and the session ends `interrupted`, the viewer exits
    with status 75 (`EX_TEMPFAIL`) and prints the native resume command.
-   _Amendment (LU-M6 slice 2b part 2, proposed by the LU-M6 session; awaiting
-   approval):_
+   _Amendment (LU-M6 viewer gap, proposed by the LU-M6 session; awaiting
+   approval):_ no `RunnerReplaced` frame exists (step 6), so the viewer reads
+   "since the last `RunnerReplaced`" as "since it last connected to a runner
+   that served it", and the rule as follows. The runner tells followers the
+   session ended only by its exit frame (`PtyExit` or `ExitStatus`), which it
+   sends for the exit that is the session's end and not for the exit that is
+   the hand-over (the runner closes the connections without one). An exit
+   frame always ends the viewer, with that status, also after
+   `RunnerReplacing`: a Stop cancels the hand-over, and the runner then reports
+   the agent's exit as any session's. A stream that ends with no exit frame
+   after `RunnerReplacing` is the hand-over and not the session's end; with no
+   `RunnerReplacing` it is a session that ended with no reported status, as
+   before. A viewer that cannot reach a new runner within its reconnect window
+   (step 6) says that no new runner answered, and ends with status 75 if it is
+   a `--launched` viewer, rather than reporting the unreported-status failure
+   (1): the session may still resume or be recovered, and the viewer cannot
+   tell. A viewer that is not `--launched` has no agent status to report, so,
+   as for any ended attach, it prints the message and exits 0.
+   _Amendment (LU-M6 slice 2b part 2, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_
    - **Order.** At the fence the runner derives the resume argv (step 4) and
      writes the hand-off file, and only then types the quit, so a runner that
      dies during the stop leaves the daemon what its recovery reads (§ Failure
@@ -1408,7 +1467,7 @@ from, to }`. From this frame on, viewers draw the placeholder
      the 30 s count starts there. When it ends with the agent still running,
      the runner retires the tree with the termination its own Stop uses
      (`SIGTERM`, then `SIGKILL` after that termination's grace).
-   - **Late input.** Input that reached the agent after the fence (the gate's
+   - **Late input** (proposed; awaiting the operator: a turn ended after 30 s). Input that reached the agent after the fence (the gate's
      late writes) was delivered, so the agent may be mid-turn or have text in
      its composer. The quit is typed anyway; if the agent has not exited in 30 s
      the retirement ends the turn, which resumes from the transcript like any
@@ -1426,7 +1485,7 @@ from, to }`. From this frame on, viewers draw the placeholder
      `unit-hosted-runner` (the runner is a transient `ah-runner-*` user
      service, which would stop the successor with it: starting the successor
      as a unit of its own is not built yet).
-     _Amendment (LU-M6 slice 2b part 2 review fixes, proposed; awaiting approval):_
+     _Amendment (LU-M6 slice 2b part 2 review fixes, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_
    - **The composer is emptied first.** The quit is a line typed at the idle
      prompt, so text already in the composer would become part of it
      (`<draft>/exit` submitted as a prompt). After the fence, and before the
@@ -1438,7 +1497,7 @@ from, to }`. From this frame on, viewers draw the placeholder
      cleared too. When the line does not read empty the transition aborts:
      `session.upgrade.aborted { reason: "composer-not-cleared" }`, and the quit
      is never typed.
-     _Amendment (second review, proposed; awaiting approval):_ the keys are
+     _Amendment (second review, proposed; awaiting the operator, as a product-level choice: an upgrade that aborts for a long draft):_ the keys are
      written only to a line the runner reads whole (empty, or one row of text).
      A line the screen shows only in part (more than one row, a collapsed
      paste) aborts with `draft-unreadable` **before any key is typed**, since
@@ -1456,8 +1515,11 @@ from, to }`. From this frame on, viewers draw the placeholder
      the hand-off file and the upgrade state directory, releases the fence
      (a later `PrepareUpgrade` runs), records `session.upgrade.aborted
 { reason }` and answers the daemon `UpgradePrepared { aborted, reason }`
-     again. The followers' placeholder is lifted by the viewer-side handling
-     of `RunnerReplacing`, which is an open issue and not built here.
+     again. _Amendment (LU-M6 viewer gap, proposed by the LU-M6 session;
+     awaiting approval):_ the followers' placeholder is lifted by
+     `RunnerReplacingAborted`, which the runner sends to its followers at the
+     abort (step 2), so the viewer needs no other frame. (This replaces "the
+     viewer-side handling of `RunnerReplacing`, which is an open issue".)
    - **Every exit deletes what was not handed over.** A runner whose session
      ends in any way other than the hand-over (the agent exits on its own while
      the stop is under way, a Stop, a signal) deletes the hand-off file and the
@@ -1489,8 +1551,7 @@ from, to }`. From this frame on, viewers draw the placeholder
    text had the runner remove the identity flag from its own argv, which does
    not hold for the inner-launch shape. Approved by the manager agent-upgrades
    on 2026-11-10, under the operator's delegation._
-   _Amendment (LU-M6 slice 2b part 2, proposed by the LU-M6 session; awaiting
-   approval):_
+   _Amendment (LU-M6 slice 2b part 2, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_
    - **Where the program comes from.** The new runner, and the program of the
      resume command, are the `target_runner` of `PrepareUpgrade`: the **`ah`
      launcher executable of the current build** (`<runtime root>/bin/ah`), an
@@ -1508,7 +1569,7 @@ from, to }`. From this frame on, viewers draw the placeholder
      (`-- --resume <id>`), after any `--` arguments the launch already had,
      except an earlier selection of a conversation among them: the launch of
      a runner that a hand-over started carries a `--resume`, and it is replaced,
-     not repeated. _Amendment (review fixes, proposed; awaiting approval):_
+     not repeated. _Amendment (review fixes, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_
      every option that selects which conversation the agent continues is
      removed, not only `--resume`: `--resume [id]` and `-r [id]` (the id is
      optional, so a following word that starts with `-` is the agent's own
@@ -1535,8 +1596,7 @@ from, to }`. From this frame on, viewers draw the placeholder
    nothing but its final manifest and the copied native session files, it
    waits for `RunnerReplaced` (then exits) or the resume deadline (then rolls
    back, § Failure and rollback).
-   _Amendment (LU-M6 slice 2b part 2, proposed by the LU-M6 session; awaiting
-   approval):_
+   _Amendment (LU-M6 slice 2b part 2, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_
    - **The final manifest** says `state: "final"` and `last_emitted_frame_seq`
      (the highest sequence the runner's uplink to the daemon assigned: the
      `SessionEventSeq` counter of its daemon client; a runner that delivers
@@ -1554,7 +1614,7 @@ from, to }`. From this frame on, viewers draw the placeholder
      hand-off reads it); the old runner deletes it when it sees `resumed`. The
      previous generation's final manifest goes when the session's last runner
      exits, with that runner's own.
-     _Amendment (review fixes, proposed; awaiting approval):_ on seeing
+     _Amendment (review fixes, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_ on seeing
      `resumed` the old runner also deletes the upgrade state directory
      (`{id}.{generation}.upgrade/`: the capture, the copied native session files and the
      draft), which only a rollback needs and the rollback of § Failure and
@@ -1579,10 +1639,35 @@ from, to }`. From this frame on, viewers draw the placeholder
    2026-11-10, under the operator's delegation):
    the spec named the message but not its channel._
    The resume summary is delivered as § The resume summary says.
-   Viewers drop the placeholder, take the screen snapshot and flush the
-   keystrokes they buffered.
-   _Amendment (LU-M6 slice 2b part 2, proposed by the LU-M6 session; awaiting
-   approval):_
+   Viewers drop the placeholder and flush the keystrokes they buffered on the
+   new runner's first frame, and draw its screen snapshot as it arrives.
+   _Amendment (LU-M6 viewer gap, proposed by the LU-M6 session; awaiting
+   approval):_ no frame announces the new runner to the followers (the old runner
+   has released the socket, and `RunnerReplaced` reaches the old runner through
+   the manifest alone), so the viewer learns of it by connecting. After
+   `RunnerReplacing`, when its connection closes, a viewer of the runner's own
+   session socket connects to the same path again with a capped backoff (100
+   ms, doubling to 2 s) until its reconnect window of 150 s (30 s of step 3 and
+   120 s of this step) has passed since the connection closed. It keeps its
+   placeholder, its keystroke buffer, its input and resize paths across the
+   connections. On a new connection it sends its size and the screen request
+   first, as at an attach; **the first frame of the connection** is what lifts
+   the placeholder and releases the buffered keys, which then go to the new
+   runner in the order typed. The viewer does not wait for the snapshot
+   itself: the runner may send retained frames first, and the first frame
+   already shows a runner that serves the session; the snapshot, which the
+   runner sends in answer to the request, is drawn as it arrives. A
+   connection that reaches a listener that closes without a frame does not lift
+   it, and the attempts after it are paced by the same backoff (the backoff
+   starts again only after a connection that delivered a frame). **The window
+   is per gap**: it starts when a connection that delivered a frame closes
+   after `RunnerReplacing`, so a second replacement of one session has a window
+   of its own. A connection whose first frame is itself `RunnerReplacing` (a
+   runner that fences at once) keeps the placeholder up without a moment of
+   lifting. Only the local route reconnects;
+   a viewer that reaches its session through a daemon or a server (a brokered
+   or fleet attach) ends with its stream, as before.
+   _Amendment (LU-M6 slice 2b part 2, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_
    - **Confirmed** is read from the activity record, with the checkpoint's
      predicate: the idle prompt is on the screen, no tool call or sub-agent
      runs, no menu, dialog or question is open, and that has held for the quiet

@@ -2425,6 +2425,8 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
             Some(stop_on_close(&session_id)),
             snapshots,
             None,
+            // Through the daemon: no runner socket to find again.
+            None,
         )
         .await?;
         report_attach_exit(&session_id, exit);
@@ -2476,6 +2478,14 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
                 Some(stop_on_close(&session_id)),
                 snapshots,
                 upgrade,
+                // The runner's own socket: the viewer lives through the
+                // runner's replacement for an agent upgrade by connecting to
+                // the same path again (`specs/Live-Upgrades.md` § Stop and
+                // resume, steps 3 and 6).
+                Some(crate::session_attach_terminal::Reconnect::local(
+                    &session_id,
+                    &socket,
+                )),
             )
             .await?;
             if let Some(spec_file) = &respawn {
@@ -2527,6 +2537,8 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
                 Some(stop_on_close(&close_target)),
                 snapshots,
                 None,
+                // Through a server: a hand-over ends the stream, as before.
+                None,
             )
             .await?
         }
@@ -2558,6 +2570,11 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
     let status = match &exit {
         crate::session_attach_terminal::AttachExit::SessionEnded { status } => {
             Some(status.unwrap_or(UNREPORTED_STATUS_EXIT))
+        }
+        // No runner took the session over: not the agent's failure, and not
+        // an end. `EX_TEMPFAIL`, like a session whose rollback failed.
+        crate::session_attach_terminal::AttachExit::ReplacementLost { .. } => {
+            Some(crate::session_attach_terminal::REPLACEMENT_LOST_EXIT)
         }
         crate::session_attach_terminal::AttachExit::Detached => None,
     };
@@ -2703,6 +2720,14 @@ fn report_attach_exit(session_id: &str, exit: crate::session_attach_terminal::At
         }
         AttachExit::SessionEnded { .. } => {
             println!("Session {session_id} ended.");
+        }
+        AttachExit::ReplacementLost { waited } => {
+            println!(
+                "Session {session_id}: its runner was replaced for an agent upgrade and no new \
+                 runner answered within {} s. The session may still be running or recoverable: \
+                 `ah session attach {session_id}` tries again.",
+                waited.as_secs()
+            );
         }
     }
 }
@@ -5302,6 +5327,7 @@ async fn fetch_all_sessions(target: &RestTarget) -> Result<Vec<Session>> {
         task_id: None,
         page: None,
         per_page: Some(0),
+        offset: None,
     };
     Ok(target.rest_client().list_sessions(Some(&filters)).await?.items)
 }
@@ -5587,6 +5613,7 @@ fn session_list_filters(args: &SessionListArgs) -> FilterQuery {
         task_id: args.task_id.clone(),
         page,
         per_page,
+        offset: None,
     }
 }
 
@@ -7259,6 +7286,7 @@ pub(crate) mod tests {
             items: sessions,
             next_page: None,
             total: None,
+            offset: None,
         };
         let json = serde_json::to_value(&response).unwrap();
         let json_ids: Vec<&str> = json["items"]
@@ -7453,6 +7481,7 @@ pub(crate) mod tests {
             items: vec![pending.clone(), unreported.clone(), behind.clone()],
             next_page: None,
             total: Some(3),
+            offset: None,
         };
         keep_listed_sessions(&mut response, &args);
         let ids: Vec<&str> = response.items.iter().map(|session| session.id.as_str()).collect();
@@ -7470,6 +7499,7 @@ pub(crate) mod tests {
             items: vec![pending, unreported, behind],
             next_page: None,
             total: Some(3),
+            offset: None,
         };
         keep_listed_sessions(&mut response, &args);
         let ids: Vec<&str> = response.items.iter().map(|session| session.id.as_str()).collect();
@@ -7510,6 +7540,7 @@ pub(crate) mod tests {
             items: vec![behind, current],
             next_page: None,
             total: Some(2),
+            offset: None,
         };
         keep_listed_sessions(&mut response, &args);
         let ids: Vec<&str> = response.items.iter().map(|session| session.id.as_str()).collect();

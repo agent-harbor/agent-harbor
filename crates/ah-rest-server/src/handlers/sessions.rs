@@ -4655,6 +4655,7 @@ pub async fn list_sessions(
             .saturating_add(appended_fleet)
     };
     let (start, end, next_page) = session_list_page_window(&filters, total)?;
+    let listed_from = filters.offset.map(|_| start);
     filtered_sessions = filtered_sessions[start..end].to_vec();
     if !full_reconciliation {
         reconcile_listed_sessions_with_legacy_recordings(
@@ -4699,6 +4700,7 @@ pub async fn list_sessions(
         items: filtered_sessions,
         next_page,
         total: Some(response_total),
+        offset: listed_from.map(session_list_response_total).transpose()?,
     }))
 }
 
@@ -4755,7 +4757,17 @@ fn session_list_prefix_limit(
     if per_page == 0 || status_requires_recording_reconciliation {
         return Ok(None);
     }
-    Ok(Some((page as usize).saturating_mul(per_page as usize)))
+    Ok(Some(session_list_window_end(filters, page, per_page)))
+}
+
+/// Where the requested page ends in the list: the prefix of the list it
+/// needs.
+fn session_list_window_end(filters: &FilterQuery, page: u32, per_page: u32) -> usize {
+    let start = match filters.offset {
+        Some(offset) => offset as usize,
+        None => (page.saturating_sub(1) as usize).saturating_mul(per_page as usize),
+    };
+    start.saturating_add(per_page as usize)
 }
 
 fn session_list_page_window(
@@ -4780,15 +4792,19 @@ fn session_list_page_window(
     }
 
     let per_page_usize = per_page as usize;
-    let start = (page.saturating_sub(1) as usize).saturating_mul(per_page_usize).min(total);
-    let end = start.saturating_add(per_page_usize).min(total);
-    let next_start = (page as usize).saturating_mul(per_page_usize);
-    if next_start >= total {
+    let unclamped_end = session_list_window_end(filters, page, per_page);
+    let start = unclamped_end.saturating_sub(per_page_usize).min(total);
+    let end = unclamped_end.min(total);
+    if unclamped_end >= total {
         return Ok((start, end, None));
     }
-    let next_page = page
-        .checked_add(1)
-        .ok_or_else(|| ServerError::BadRequest("page is too large".to_string()))?;
+    let next_page = match filters.offset {
+        Some(_) => None,
+        None => Some(
+            page.checked_add(1)
+                .ok_or_else(|| ServerError::BadRequest("page is too large".to_string()))?,
+        ),
+    };
 
     let mut serializer = url::form_urlencoded::Serializer::new(String::new());
     if let Some(status) = &filters.status {
@@ -4806,7 +4822,11 @@ fn session_list_page_window(
     if let Some(task_id) = &filters.task_id {
         serializer.append_pair("task_id", task_id);
     }
-    serializer.append_pair("page", &next_page.to_string());
+    match next_page {
+        Some(next_page) => serializer.append_pair("page", &next_page.to_string()),
+        // `end` is at most an offset plus a `perPage`, both `u32`s.
+        None => serializer.append_pair("offset", &end.to_string()),
+    };
     serializer.append_pair("perPage", &per_page.to_string());
 
     Ok((
@@ -5240,9 +5260,14 @@ fn legacy_recording_scan_limit(filters: &FilterQuery) -> Option<usize> {
     if per_page == 0 {
         return None;
     }
-    let page = filters.page.unwrap_or(DEFAULT_SESSION_LIST_PAGE).max(1) as usize;
-    let desired = page
-        .saturating_mul(per_page as usize)
+    // A reader paging by offset compares pages with one another, and steps
+    // back up the list: the same recordings for every page keep the list
+    // from moving under it as the window does.
+    if filters.offset.is_some() {
+        return Some(LEGACY_RECORDING_SCAN_MAX);
+    }
+    let page = filters.page.unwrap_or(DEFAULT_SESSION_LIST_PAGE).max(1);
+    let desired = session_list_window_end(filters, page, per_page)
         .saturating_mul(LEGACY_RECORDING_SCAN_MULTIPLIER);
     Some(desired.clamp(LEGACY_RECORDING_SCAN_MIN, LEGACY_RECORDING_SCAN_MAX))
 }
@@ -18889,6 +18914,7 @@ mod tests {
             task_id: Some("task-1".to_string()),
             page: Some(2),
             per_page: Some(2),
+            offset: None,
         };
         let (start, end, next_page) = session_list_page_window(&filters, 5).unwrap();
 
@@ -18899,6 +18925,31 @@ mod tests {
                 "/api/v1/sessions?status=running&agent=codex&project_id=project-1&org_id=tenant-1&task_id=task-1&page=3&perPage=2"
             )
         );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_list_page_window_starts_at_an_offset() {
+        let filters = FilterQuery {
+            page: Some(7),
+            per_page: Some(3),
+            offset: Some(2),
+            ..FilterQuery::default()
+        };
+        let (start, end, next_page) = session_list_page_window(&filters, 6).unwrap();
+        assert_eq!((start, end), (2, 5), "the offset, not the page");
+        assert_eq!(
+            next_page.as_deref(),
+            Some("/api/v1/sessions?offset=5&perPage=3")
+        );
+        assert_eq!(session_list_prefix_limit(&filters, false).unwrap(), Some(5));
+
+        let past_the_end = FilterQuery {
+            offset: Some(9),
+            ..filters
+        };
+        let (start, end, next_page) = session_list_page_window(&past_the_end, 6).unwrap();
+        assert_eq!((start, end, next_page), (6, 6, None));
     }
 
     #[test]
