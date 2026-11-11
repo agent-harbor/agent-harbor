@@ -250,6 +250,12 @@
     State: NI-M6's BEFORE half is recorded under NI-M6 (§ Before sample). The session that did NI-M3 and NI-M4 stopped there, at its context budget.
     Next, in this order:
     - The ledger-sourced misses (=issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org=). They bear on the AFTER half, which will read every session from the ledger.
+      Manager, 2026-11-11: this gates pin 21. No build ships where the new detector is less precise on the live fleet than today's rule (41.7% against 72.7% in the BEFORE sample).
+      Method: use the six sessions checked in the issue. For each, find:
+      - its recorder's build on its host (=ah --version=, or the store path from the hub's executor record);
+      - the transcript its watcher pinned, against the one the agent writes now.
+      Report the cause to the manager before writing the fix; then the usual: failing test first, a revert check, an adversarial reviewer, a push to =agents=.
+      Access: from nixos-ci-bare-002, ssh reaches only home-pc (the other hosts refuse the key, 2026-11-11), so the per-host reads need the manager to arrange access or a session on each host.
     - NI-M5, the real Claude Code lab test.
     - NI-M6's AFTER half, once the manager says pin 21 is deployed, by the same route: the read-only relay, at least 30 screens, each screen's capture time recorded, and a drop for any upload older than 10 minutes.
     Tools from the BEFORE sample, in that session's scratchpad (not committed): =ni-m6/screen.py=, the read-only screen reader (run under =python3.withPackages (p: [p.websockets p.pyte])=), and the capture loop, 8 sessions in parallel.
