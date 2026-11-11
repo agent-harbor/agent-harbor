@@ -118,7 +118,16 @@ impl Fixture {
 
     async fn start_with(llm: ScriptedManagerLlm) -> Self {
         let llm = Arc::new(llm);
-        let setup = ManagerEvaluationSetup::new(llm.clone());
+        Self::start_with_llm(llm.clone(), llm).await
+    }
+
+    /// A server whose Manager is `manager`; `recorded` is the script it
+    /// answers from, kept to read which decisions were asked for.
+    async fn start_with_llm(
+        manager: Arc<dyn ah_manager_agent::decision::ManagerLlm>,
+        llm: Arc<ScriptedManagerLlm>,
+    ) -> Self {
+        let setup = ManagerEvaluationSetup::new(manager);
         let holds = setup.holds.clone();
         let config = ServerConfig {
             bind_addr: "127.0.0.1:0".parse().expect("valid REST bind addr"),
@@ -879,5 +888,182 @@ async fn e2e_scheduler_decides_an_item_whose_claim_lapsed() {
         delivered.len(),
         1,
         "decided at the acting point: {delivered:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Viewing heartbeats (decision 2)
+
+impl Fixture {
+    /// `PUT /api/v1/sessions/{session}/viewing`: the status.
+    async fn viewing(&self, session_id: &str) -> u16 {
+        reqwest::Client::new()
+            .put(format!(
+                "{}/api/v1/sessions/{session_id}/viewing",
+                self.harness.rest_url
+            ))
+            .send()
+            .await
+            .expect("PUT viewing")
+            .status()
+            .as_u16()
+    }
+}
+
+/// The heartbeat answers `204` for a session the caller can see and `404`
+/// for one it cannot, and it is not an answer: the item still waits.
+///
+/// @tag inbox-prioritization
+/// @spec specs/REST-Service/API.md#viewing-heartbeat
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_viewing_heartbeat_answers_and_is_not_an_answer() {
+    let fixture = Fixture::start().await;
+    let (session_id, item) = fixture.ended_turn().await;
+
+    assert_eq!(fixture.viewing(&session_id).await, 204);
+    assert_eq!(fixture.viewing(&session_id).await, 204, "idempotent");
+    assert_eq!(fixture.viewing("no-such-session").await, 404);
+    assert_eq!(
+        fixture.item_of(&session_id).await,
+        item,
+        "the same item still waits"
+    );
+}
+
+/// A viewing heartbeat holds the session's item, and the hold lapses 60 s
+/// after the last heartbeat: beats at 30:00 and 30:50 hold it until 31:50.
+/// The elapsed schedule does not advance while it is held, so the acting
+/// point (54 min) moves on by the 1 min 50 s held, and no further, however
+/// late the scheduler notices the lapse (`specs/Manager-Agent.md` § The
+/// evaluation scheduler, "What holds an item: viewer heartbeats").
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_viewing_heartbeat_holds_the_item_until_it_lapses() {
+    let mut log = TestLog::new("viewing");
+    let fixture = Fixture::start().await;
+    let (session_id, _) = fixture.ended_turn().await;
+    let held_for = ChronoDuration::seconds(110);
+
+    fixture.at(ChronoDuration::minutes(30));
+    assert_eq!(fixture.viewing(&session_id).await, 204);
+    tokio::time::sleep(QUIET).await;
+    fixture.at(ChronoDuration::minutes(30) + ChronoDuration::seconds(50));
+    assert_eq!(fixture.viewing(&session_id).await, 204);
+    tokio::time::sleep(QUIET).await;
+
+    // Beyond the unheld acting point, still inside the held one.
+    fixture.at(ChronoDuration::minutes(54) + held_for - ChronoDuration::seconds(1));
+    let early = fixture.delivered_within(&session_id, QUIET, &mut log).await;
+    assert!(
+        early.is_empty(),
+        "the held 1 min 50 s does not count: {early:?}"
+    );
+
+    fixture.at(ChronoDuration::minutes(54) + held_for);
+    let delivered = fixture.delivered_within(&session_id, DUE, &mut log).await;
+    assert_eq!(
+        delivered.len(),
+        1,
+        "delivered 1 min 50 s after the acting point: {delivered:?}"
+    );
+}
+
+/// The live-lease twin: a heartbeat kept up across the acting point keeps
+/// the Manager from deciding at all.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_scheduler_does_not_decide_an_item_being_viewed() {
+    let mut log = TestLog::new("viewed");
+    let fixture = Fixture::start().await;
+    let (session_id, _) = fixture.ended_turn().await;
+
+    for seconds in (53 * 60..=56 * 60).step_by(20) {
+        fixture.at(ChronoDuration::seconds(seconds));
+        assert_eq!(fixture.viewing(&session_id).await, 204);
+    }
+    let delivered = fixture.delivered_within(&session_id, QUIET, &mut log).await;
+    assert!(
+        delivered.is_empty(),
+        "a viewed item is not decided: {delivered:?}"
+    );
+    assert!(
+        fixture.llm.recorded_prompts().is_empty(),
+        "the Manager is not asked while the operator looks"
+    );
+}
+
+/// A Manager LLM that answers as its script says, but only once the test
+/// lets it: the test can act while the Manager decides. Stands in for a slow
+/// model; the decision's text is still `ScriptedManagerLlm`'s.
+struct GatedLlm {
+    inner: Arc<ScriptedManagerLlm>,
+    /// A permit per prompt received.
+    asked: tokio::sync::Semaphore,
+    /// A permit per prompt allowed to answer.
+    gate: tokio::sync::Semaphore,
+}
+
+#[async_trait::async_trait]
+impl ah_manager_agent::decision::ManagerLlm for GatedLlm {
+    async fn respond(
+        &self,
+        situation: ManagerSituation,
+        prompt: &str,
+    ) -> Result<String, ah_manager_agent::decision::ManagerLlmError> {
+        self.asked.add_permits(1);
+        self.gate.acquire().await.expect("gate open").forget();
+        self.inner.respond(situation, prompt).await
+    }
+}
+
+/// The operator opens the item while the Manager decides: a viewing heartbeat
+/// that lands after the evaluation fired, before it delivers, stops the
+/// delivery ("Just before it delivers, the scheduler checks again that the
+/// operator has not opened the item"; review finding, 2026-11-11). Once the
+/// operator looks away the item is decided again, later.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_a_heartbeat_while_the_manager_decides_stops_the_delivery() {
+    let mut log = TestLog::new("viewing-mid-decision");
+    let decision = format!(r#"{{"action":"continue","message":"{CONTINUE}"}}"#);
+    let scripted =
+        Arc::new(ScriptedManagerLlm::new().with(ManagerSituation::HeartbeatDecision, decision));
+    let llm = Arc::new(GatedLlm {
+        inner: scripted.clone(),
+        asked: tokio::sync::Semaphore::new(0),
+        gate: tokio::sync::Semaphore::new(0),
+    });
+    let fixture = Fixture::start_with_llm(llm.clone(), scripted).await;
+    let (session_id, _) = fixture.ended_turn().await;
+
+    fixture.at(ChronoDuration::minutes(54));
+    tokio::time::timeout(DUE, llm.asked.acquire())
+        .await
+        .expect("the Manager is asked at the acting point")
+        .expect("open")
+        .forget();
+    assert_eq!(fixture.viewing(&session_id).await, 204);
+    llm.gate.add_permits(1);
+    let delivered = fixture.delivered_within(&session_id, QUIET, &mut log).await;
+    assert!(
+        delivered.is_empty(),
+        "nothing is delivered to an item the operator opened mid-decision: {delivered:?}"
+    );
+
+    // The lease ends at 55:00 and the evaluation that did not decide is
+    // retried after it: the Manager is asked again and delivers.
+    llm.gate.add_permits(1);
+    fixture.at(ChronoDuration::minutes(57));
+    let delivered = fixture.delivered_within(&session_id, DUE, &mut log).await;
+    assert_eq!(
+        delivered.len(),
+        1,
+        "decided once the operator looked away: {delivered:?}"
     );
 }
