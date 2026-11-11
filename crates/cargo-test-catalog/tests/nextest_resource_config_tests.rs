@@ -1024,7 +1024,140 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         path: "crates/sandbox-seccomp/tests/deny_risky_filter_enforcement.rs",
         filter_fragments: &["package(sandbox-seccomp) & binary(deny_risky_filter_enforcement)"],
     },
+    // Six that landed 2026-11-08..10 and left this guard red on `agents`.
+    CoveredPtySource {
+        // Lists and kills real tmux sessions against the shared test server.
+        path: "crates/ah-agent-activity/tests/probe_tmux.rs",
+        filter_fragments: &["package(ah-agent-activity) & binary(probe_tmux)"],
+    },
+    CoveredPtySource {
+        // A `native_pty_system` pair with `ah agent record --passthrough` on it.
+        path: "crates/ah-cli/tests/remote_llm_proxy_e2e.rs",
+        filter_fragments: &["package(ah-cli) & binary(remote_llm_proxy_e2e)"],
+    },
+    CoveredPtySource {
+        // LU-M6 prepare-upgrade: `--passthrough` plus its own `openpty` pair.
+        path: "crates/ah-cli/tests/runner_prepare_upgrade_lu_m6.rs",
+        filter_fragments: &["package(ah-cli) & binary(runner_prepare_upgrade_lu_m6)"],
+    },
+    CoveredPtySource {
+        // LU-M6 resume: `--passthrough`.
+        path: "crates/ah-cli/tests/runner_upgrade_resume_lu_m6.rs",
+        filter_fragments: &["package(ah-cli) & binary(runner_upgrade_resume_lu_m6)"],
+    },
+    CoveredPtySource {
+        // NI-M3's session-state scenarios launch `--passthrough`. Two entries
+        // in the config carry the group: the scenario-specific override that
+        // owns the 600 s budget, and a whole-binary one for the third case.
+        path: "crates/ah-cli/tests/session_state_scenarios_e2e.rs",
+        filter_fragments: &["package(=ah-cli) & binary(=session_state_scenarios_e2e)"],
+    },
+    CoveredPtySource {
+        // Starts a real `PassthroughRecorder`, which allocates the recorder PTY.
+        path: "crates/ah-recorder/tests/handover_lu_m6.rs",
+        filter_fragments: &["package(ah-recorder) & binary(handover_lu_m6)"],
+    },
+    CoveredPtySource {
+        // M5's lineage e2e: a `native_pty_system` pair with `--passthrough` on
+        // it. Landed in 6432f173a6a, after the six above -- which is the
+        // cadence this list is maintained at.
+        path: "crates/ah-cli/tests/live_recorder_lineage_e2e.rs",
+        filter_fragments: &["package(ah-cli) & binary(live_recorder_lineage_e2e)"],
+    },
 ];
+
+/// The PTY markers a source may be EXEMPTED on, and the reason the list is
+/// this short.
+///
+/// Every other marker in [`PTY_SOURCE_MARKERS`] names something that *runs a
+/// program on a terminal* — `tmux`, an `expectrl` session, a
+/// `PassthroughRecorder`, a `native_pty_system()` harness. Those contend for
+/// the host's terminal state and for the recorder's singleton paths, so "needs
+/// no resource control" is not a claim anyone should be able to make about
+/// them through this list.
+///
+/// `openpty` alone is different in kind: it is the raw syscall, and a test may
+/// open a pair purely to observe what the kernel does to a write — no program
+/// attached, nothing shared. That is the only case
+/// [`UNCONSTRAINED_PTY_SOURCES`] admits. A source that wants an exemption on a
+/// heavier marker needs a change here first, and that change should be argued
+/// rather than made in passing.
+const PTY_EXEMPTIBLE_MARKERS: &[&str] = &[".openpty(", "openpty("];
+
+/// A detected PTY source accounted for by a DECLARATION THAT IT NEEDS NO
+/// RESOURCE CONTROL — the gate's third category, beside a filter
+/// ([`COVERED_PTY_SOURCES`]) and a serialized group
+/// ([`PTY_SOURCES_IN_SERIALIZED_GROUPS`]).
+///
+/// # Why a third category exists at all
+///
+/// It was added because the other two could not say something true.
+/// `agent-harbor-pm/issues/2026-11-08-run-sessions-pty-code-is-unaccounted-by-the-resource-group-gate.md`
+/// walks the measurement: a `#[cfg(test)]` unit that opens one `openpty` pair
+/// was detected, and **every** route the gate offered ended in asserting
+/// something false about it. Covering it requires `filter_fragments` the gate
+/// validates against a real nextest filter, writing that filter means putting
+/// the test in a `test-groups` entry, and **all nineteen groups are
+/// serializers**. There is no "accounted for, needs no constraint" slot, so the
+/// cheapest green was a claim that the test needs serialization. It does not.
+///
+/// # Why this is not the loophole it looks like
+///
+/// `CoveredPtySource { filter_fragments: &[] }` would already have made that
+/// gate green while asserting nothing — the covered loop iterates fragments, so
+/// an empty slice is a no-op. That shape was deliberately *not* used: it is
+/// indistinguishable from a real entry, so nothing marks it as an exemption and
+/// nothing stops the next one. This type is the opposite shape on all three
+/// counts:
+///
+/// 1. **The exemption is named.** An entry here is visibly not a covered source
+///    and not a group member. `grep` finds every one.
+/// 2. **The reason is required and is prose.** `justification` is asserted
+///    non-empty and long enough to be a sentence rather than a word, because
+///    the whole value of this category is that the claim is *stated*.
+/// 3. **The exemption is pinned to the evidence that earned it.** `markers`
+///    records the file's complete PTY-marker census, and the gate asserts the
+///    file still matches it exactly. Add a `tmux` call, a second `openpty`, or
+///    a `PassthroughRecorder` to an exempted file and the census no longer
+///    agrees, so the gate fails and the question is re-opened. An exemption
+///    cannot silently widen to cover code written after it.
+///
+/// Together with [`PTY_EXEMPTIBLE_MARKERS`], which bounds what may be exempted
+/// at all, that is the difference between "this test needs no constraint, and
+/// here is why, checked" and "this entry asserts nothing".
+#[derive(Debug)]
+struct UnconstrainedPtySource {
+    path: &'static str,
+    /// Why no nextest resource control is the right answer for this source.
+    /// Asserted non-empty and at least [`MIN_PTY_JUSTIFICATION_LEN`] bytes.
+    justification: &'static str,
+    /// Every [`PTY_SOURCE_MARKERS`] entry this file contains, with its
+    /// occurrence count, measured against the comment-stripped source the
+    /// detector itself scans. Asserted to match exactly — no missing marker,
+    /// no extra one, no changed count.
+    markers: &'static [(&'static str, usize)],
+}
+
+/// Long enough that a justification has to be a sentence. A one-word reason
+/// ("unit test") is exactly the thing this category exists to refuse.
+const MIN_PTY_JUSTIFICATION_LEN: usize = 120;
+
+const UNCONSTRAINED_PTY_SOURCES: &[UnconstrainedPtySource] = &[UnconstrainedPtySource {
+    path: "crates/ah-cli/src/run_sessions.rs",
+    justification: "`a_complaint_to_a_hung_up_terminal_does_not_panic` opens one `nix::pty::openpty` \
+         pair, drops the master to produce the hang-up a closed tmux pane leaves behind, \
+         and asserts a write to the slave fails with EIO. It then re-execs the test \
+         binary for that one test (`--exact --test-threads=1`) with the hung-up slave as \
+         the child's stderr, to prove the complaint path does not panic there. The child \
+         is short-lived, binds no port, starts no daemon, writes to no fixed path and \
+         attaches no program to a terminal -- there is nothing here another test could \
+         contend for. Every group the gate could put it in is a serializer, so covering \
+         it would cost the ah-cli lib-test target wall-clock AND record a false claim \
+         about its resource needs in a file whose value is that its claims are exact. \
+         See agent-harbor-pm/issues/2026-11-08-run-sessions-pty-code-is-unaccounted-by-\
+         the-resource-group-gate.md for the full measurement.",
+    markers: &[("openpty(", 1)],
+}];
 
 /// A PTY-backed test source whose resource control is a SERIALIZED group
 /// other than [`PTY_GROUP`], chosen for it on purpose and sized there.
@@ -9009,6 +9142,7 @@ fn detected_pty_test_sources_are_accounted_for_by_resource_group() {
         .iter()
         .map(|s| s.path)
         .chain(PTY_SOURCES_IN_SERIALIZED_GROUPS.iter().map(|s| s.path))
+        .chain(UNCONSTRAINED_PTY_SOURCES.iter().map(|s| s.path))
         .collect();
     let unaccounted: Vec<_> = discovered
         .iter()
@@ -9069,6 +9203,92 @@ fn detected_pty_test_sources_are_accounted_for_by_resource_group() {
                 source.path
             );
         }
+    }
+
+    // The third category. Each of these checks exists because without it the
+    // entry would assert less than it appears to -- see
+    // `UnconstrainedPtySource`'s header for why that matters here in
+    // particular.
+    let constrained: BTreeSet<&'static str> = COVERED_PTY_SOURCES
+        .iter()
+        .map(|s| s.path)
+        .chain(PTY_SOURCES_IN_SERIALIZED_GROUPS.iter().map(|s| s.path))
+        .collect();
+    for source in UNCONSTRAINED_PTY_SOURCES {
+        assert!(
+            root.join(source.path).exists(),
+            "unconstrained PTY source no longer exists: {}",
+            source.path
+        );
+
+        // An exemption for a file the detector no longer flags is dead weight
+        // that reads as a live claim. The same rule the other two lists get
+        // from their `exists` check, one step stronger: still detected, not
+        // merely still present.
+        assert!(
+            discovered.contains(source.path),
+            "unconstrained PTY source {} is no longer detected as PTY-backed, so its \
+             exemption asserts nothing. Remove the entry.",
+            source.path
+        );
+
+        // Double accounting would let a path be exempted here while a reader
+        // of either other list believed it constrained.
+        assert!(
+            !constrained.contains(source.path),
+            "PTY source {} is listed as unconstrained AND as covered/serialized. \
+             One path, one account.",
+            source.path
+        );
+
+        assert!(
+            source.justification.trim().len() >= MIN_PTY_JUSTIFICATION_LEN,
+            "unconstrained PTY source {} needs a justification of at least \
+             {MIN_PTY_JUSTIFICATION_LEN} bytes saying why no resource control is right; \
+             got {} bytes. This category's whole value is that the claim is stated.",
+            source.path,
+            source.justification.trim().len()
+        );
+
+        for (marker, _) in source.markers {
+            assert!(
+                PTY_EXEMPTIBLE_MARKERS.contains(marker),
+                "unconstrained PTY source {} declares marker {marker:?}, which is not \
+                 exemptible. Only {PTY_EXEMPTIBLE_MARKERS:?} may be: every other marker \
+                 names something that runs a program on a terminal, and those contend \
+                 for host state no declaration can wish away.",
+                source.path
+            );
+        }
+
+        // THE PIN. The census is taken from the same comment-stripped text the
+        // detector scans, so the two cannot disagree about what the file
+        // contains. Any drift -- an added marker, a second call, a removed one
+        // -- fails here and re-opens the question rather than inheriting the
+        // exemption.
+        let raw = fs::read_to_string(root.join(source.path))
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", source.path));
+        let searchable = searchable_test_source(source.path, &raw)
+            .unwrap_or_else(|| panic!("{} has no searchable source", source.path));
+        let actual: BTreeMap<&str, usize> = PTY_SOURCE_MARKERS
+            .iter()
+            .filter_map(|marker| {
+                let count = searchable.matches(marker).count();
+                (count > 0).then_some((*marker, count))
+            })
+            .collect();
+        let declared: BTreeMap<&str, usize> =
+            source.markers.iter().map(|(m, c)| (*m, *c)).collect();
+        assert_eq!(
+            actual, declared,
+            "the PTY-marker census of {} no longer matches its declared exemption.\n\
+             declared: {declared:?}\nactual:   {actual:?}\n\n\
+             An exemption is pinned to the evidence that earned it. If the new code \
+             still needs no resource control, update `markers` and say so in \
+             `justification`; if it does need control, move the path to \
+             COVERED_PTY_SOURCES or PTY_SOURCES_IN_SERIALIZED_GROUPS.",
+            source.path
+        );
     }
 }
 
