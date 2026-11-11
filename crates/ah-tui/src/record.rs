@@ -9411,7 +9411,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             let structured_agent_type = agent_type.clone();
             if let Some(mut session_file_event_rx) = ah_agents::spawn_recorder_session_watcher(
                 agent_type,
-                watcher_plan,
+                watcher_plan.with_agent_pid(recorder.child_pid()),
                 session_watcher_stop.clone(),
             ) {
                 let feed_tx = feed_tx.clone();
@@ -12295,7 +12295,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             );
             session_file_event_rx = ah_agents::spawn_recorder_session_watcher(
                 agent_type,
-                session_watcher_plan,
+                session_watcher_plan.with_agent_pid(agent_pid),
                 session_watcher_stop.clone(),
             );
         }
