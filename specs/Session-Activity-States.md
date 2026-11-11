@@ -622,9 +622,11 @@ waiting_on_operator`); a consumer keys on `state` and falls back to
   tool call or user input after the park releases it.
 
   A hub's session list and detail project these fields from the recording
-  each direct session's origin uploads, through the same fold. (The session
-  list of a multi-tenant server replays no recordings and carries none of
-  them.)
+  each direct session's origin uploads, through the same fold. The list
+  reads them from the summary the server keeps as the recording is written
+  ([§ Recording summaries are kept as recordings are written](#recording-summaries-are-kept-as-recordings-are-written));
+  the detail still folds the recording. (The session list of a
+  multi-tenant server replays no recordings and carries none of them.)
 
 - **Hub registration.** A session registered with the hub carries its last
   `state` (coordinated with the hub-session-identity work), so a
@@ -640,6 +642,100 @@ waiting_on_operator`); a consumer keys on `state` and falls back to
   recorder takes them (the passthrough recorder, LU-M5), and is otherwise
   unobservable and blocks the checkpoint, as OD-19 (c) requires. Never is it
   read as empty because the ledger's classes were assumed to be known.
+
+### Recording summaries are kept as recordings are written
+
+**Serves:** NI-AREQ1. Operator decision, 2026-11-11 (agent-harbor#673).
+
+The session list and the inbox read what a session's recording says
+(its status, its activity and wait state, its agent and model) from a
+summary the server keeps as the recording is written. They do not read
+the recording. Before this change, every `GET /api/v1/sessions` decoded the whole
+`events.ahr` of every session it listed, up to a thousand per call, and a
+fleet hub's four async workers spent their time on that alone.
+
+- **One row per recording.** `recording_summaries` (both database
+  backends) holds, per session that has an `events.ahr`:
+  - the fold over its events, the one "The REST server keeps it" (above)
+    describes and the list projects: its status and when it was set,
+    the times of its first and latest event, its agent and model, its
+    workspace, its failure reason, its activity and wait state (the
+    `WaitFold` itself, so that folding resumes where it stopped), and
+    the count of its agent events;
+  - where the fold stopped: the recording's file identity, the offset
+    just past the last complete block folded, the recording's first 16
+    bytes, and the recording's length and modification time at that
+    point;
+  - `fold_version`, the version of the fold's rules that wrote it.
+- **Kept as the recording is written.** Every writer of an `events.ahr`
+  writes through `AhrEventWriterRegistry`: the recording upload
+  (`recording/append`), QUIC recording ingest, an import, the session
+  store's own sessions, and direct sessions. After each write, flush,
+  truncation or finalize, the registry tells the summary maintainer which
+  session changed. The maintainer is a background task:
+  - It reads the recording from the row's offset, decodes only the blocks
+    appended since, folds them into the stored fold and writes the row
+    in one statement.
+  - It runs at most one fold per session at a time; a change that
+    arrives during a fold causes one more fold after it.
+  - Folds run on the blocking pool, a bounded number at once.
+  - No request waits for a fold. A row trails its recording by the time
+    of one fold, normally well under a second.
+  - A process that writes recordings beside the server's registry (the
+    daemon's recorder) is given the same maintainer for its own registry,
+    so that its sessions are not left to the backfill below.
+- **The recording stays the source of truth.** A fold starts again from
+  the recording's beginning when the recording is another file than the
+  one the row followed, is shorter than the row's offset, or no longer
+  has the row's first bytes or the row's bytes just before its offset (a
+  re-import, or a recorder that created the file again). A truncation for a re-import deletes the row
+  while it holds the session's events lock. A recording whose next block
+  cannot be decoded keeps a row that says so. Such a recording has no
+  summary, as a recording that could not be read whole had none before
+  this change, until it changes again.
+- **Backfill and missed writes.** At start-up, and every 10 minutes after
+  that, the maintainer compares every recording with its row and folds
+  each one that differs: no row yet, another file identity, another length
+  or modification time, or a `fold_version` older than the server's. This runs
+  in the background, a bounded number of recordings at a time. It builds
+  the rows of recordings written before this change, and of writes whose
+  notification was lost to a crash or to a recording written outside the
+  registry. On the first start after the upgrade it reads every
+  recording once. The hub's 3,445 recordings take minutes, and requests
+  are served throughout.
+  A row of an older `fold_version` is listed as it is until its fold is
+  redone. A backfill only deletes a row for a recording it finds missing:
+  a recordings directory that cannot be listed ends the pass without
+  changes, and a recording that cannot be `stat`ed for any reason but not
+  existing keeps its row.
+- **Readers read rows only.** These read only rows; none of them opens,
+  stats or decodes an `events.ahr`:
+  - the list's reconciliation of its store sessions with their
+    recordings;
+  - the sessions it lists from their recording alone, and their order,
+    newest recording first by the row's modification time, as before;
+  - its active-status scan window;
+  - the inbox's candidates that have no store row.
+
+  A store session whose recording has no row yet is listed from its store
+  row alone. A recording-only session without a row is not listed until
+  its first fold. That is normally within a second of its first write,
+  and after the upgrade, once the backfill reaches it. The session detail,
+  the event streams and the chat history still read the recording itself,
+  as before.
+
+- **Deletion.** Deleting a session ([§ Abandoning a session is deleting it](#abandoning-a-session-is-deleting-it))
+  deletes its row. A recording carrying `deleted.json` gets no row, and
+  the backfill skips it.
+- **Prompt text.** A row keeps the session's task prompt and the title
+  taken from its first prompt in plain columns, as `tasks.prompt` keeps a
+  store session's prompt, so the list shows them for a recording-only
+  session without opening its recording (operator decision, 2026-11-11).
+  They are among the plaintext copies of
+  [Encrypted-Chat-History-Database.md](Encrypted-Chat-History-Database.md)
+  item 5, which encrypting `daemon.sqlite` (SDS3) covers.
+- **Multi-tenant servers** replay no recordings for their list (above) and
+  keep no rows.
 
 ## Scenario Files
 
