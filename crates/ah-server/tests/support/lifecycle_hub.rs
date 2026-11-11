@@ -49,7 +49,7 @@ pub const API_KEY: &str = "frd-674-fixture-key-9c1d";
 /// The feed position the stand-in's `resync` frame names.
 pub const RESYNC_CURSOR: &str = "standin1-0";
 /// Sessions per page; the stand-in holds three pages of them.
-pub const PAGE_SIZE: u32 = 2;
+pub const PAGE_SIZE: u32 = 3;
 pub const SESSIONS: usize = 6;
 
 // ---------------------------------------------------------------------------
@@ -191,15 +191,16 @@ pub async fn real_sessions() -> Vec<Session> {
 #[derive(Default)]
 pub struct Hub {
     pub sessions: Mutex<Vec<Session>>,
-    /// Every page asked for, in order, with when it was asked for.
+    /// Where in the list each page asked for starts, in order, with when it
+    /// was asked for.
     pub pages: Mutex<Vec<(u32, Instant)>>,
     /// The `after` of every feed opened, in order.
     pub feeds: Mutex<Vec<Option<String>>>,
     /// List requests being answered right now, and the most at once.
     pub listing: AtomicUsize,
     pub most_listing: AtomicUsize,
-    /// The next request for this page is never answered.
-    pub hang_page: Mutex<Option<u32>>,
+    /// The next request for a page starting here is never answered.
+    pub hang_start: Mutex<Option<u32>>,
     /// Whether hanging that page also stalls the health probe, as a server
     /// whose workers are all busy does.
     pub hang_stalls_probe: AtomicBool,
@@ -207,12 +208,20 @@ pub struct Hub {
     pub stalled: AtomicBool,
     /// How long each page takes.
     pub page_delay: Mutex<Duration>,
+    /// Before answering a page starting at one of these places, delete the
+    /// sessions at its positions (once), as a server does while a resync
+    /// reads its list.
+    pub delete_before_start: Mutex<Vec<(u32, Vec<usize>)>>,
+    /// Page by `page` only and ignore `offset`, as a server from before
+    /// #675 does.
+    pub by_page: AtomicBool,
     /// Every accepted connection, so the test can cut them all.
     pub connections: Mutex<JoinSet<()>>,
 }
 
 impl Hub {
-    pub fn pages(&self) -> Vec<u32> {
+    /// Where each page asked for starts.
+    pub fn starts(&self) -> Vec<u32> {
         self.pages.lock().unwrap().iter().map(|(page, _)| *page).collect()
     }
 
@@ -313,12 +322,14 @@ async fn list_sessions(
     let page = query_number(&query, &["page"]).unwrap_or(1).max(1);
     let per_page = query_number(&query, &["perPage", "per_page", "limit"])
         .expect("the resync names its page size") as usize;
-    hub.pages.lock().unwrap().push((page, Instant::now()));
+    let offset = query_number(&query, &["offset"]).filter(|_| !hub.by_page.load(Ordering::SeqCst));
+    let asked_start = offset.unwrap_or((page - 1) * per_page as u32);
+    hub.pages.lock().unwrap().push((asked_start, Instant::now()));
     let _listing = Listing::start(&hub);
     let hang = {
-        let mut hang_page = hub.hang_page.lock().unwrap();
-        if *hang_page == Some(page) {
-            *hang_page = None;
+        let mut hang_start = hub.hang_start.lock().unwrap();
+        if *hang_start == Some(asked_start) {
+            *hang_start = None;
             true
         } else {
             false
@@ -332,14 +343,25 @@ async fn list_sessions(
     }
     let delay = *hub.page_delay.lock().unwrap();
     tokio::time::sleep(delay).await;
+    let deletion = {
+        let mut delete_before_start = hub.delete_before_start.lock().unwrap();
+        delete_before_start
+            .iter()
+            .position(|(at, _)| *at == asked_start)
+            .map(|found| delete_before_start.remove(found).1)
+    };
+    if let Some(positions) = deletion {
+        hub.delete(&positions);
+    }
     let sessions = hub.sessions.lock().unwrap().clone();
-    let start = (page as usize - 1) * per_page;
+    let start = (asked_start as usize).min(sessions.len());
     let items: Vec<Session> = sessions.iter().skip(start).take(per_page).cloned().collect();
     let next_page = (start + per_page < sessions.len()).then(|| (page + 1).to_string());
     axum::Json(SessionListResponse {
         items,
         next_page,
         total: Some(sessions.len() as u32),
+        offset: offset.map(|_| start as u32),
     })
 }
 
@@ -395,9 +417,15 @@ pub fn resynced(sync: &LifecycleSync, server: &str, hub: &Hub) -> bool {
         && hub.session_ids().iter().all(|id| sync.index().get_on(server, id).is_some())
 }
 
-/// The two requests for `page`: the one that was dropped and its retry.
-pub fn retried(requests: &[(u32, Instant)], page: u32) -> (Instant, Instant) {
-    let at: Vec<Instant> = requests.iter().filter(|(p, _)| *p == page).map(|(_, at)| *at).collect();
-    assert_eq!(at.len(), 2, "page {page} asked for twice: {requests:?}");
+/// The two requests for the page starting at `start`: the one that was
+/// dropped and its retry.
+pub fn retried(requests: &[(u32, Instant)], start: u32) -> (Instant, Instant) {
+    let at: Vec<Instant> =
+        requests.iter().filter(|(p, _)| *p == start).map(|(_, at)| *at).collect();
+    assert_eq!(
+        at.len(),
+        2,
+        "the page at {start} asked for twice: {requests:?}"
+    );
     (at[0], at[1])
 }

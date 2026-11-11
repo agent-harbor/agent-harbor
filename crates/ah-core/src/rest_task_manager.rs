@@ -1888,6 +1888,7 @@ mod tests {
                 items: vec![],
                 next_page: None,
                 total: Some(0),
+                offset: None,
             })
         }
 

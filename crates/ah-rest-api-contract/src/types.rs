@@ -4032,6 +4032,10 @@ pub struct SessionListResponse {
     #[serde(rename = "nextPage", skip_serializing_if = "Option::is_none")]
     pub next_page: Option<String>,
     pub total: Option<u32>,
+    /// Where in the list `items` starts, from 0, when the request named an
+    /// `offset`. A server that leaves it out paged by `page` instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
 }
 
 // SSZ Union-based session events for IPC communication
@@ -9337,6 +9341,11 @@ pub struct FilterQuery {
     /// Number of sessions per page. `0` requests the full unbounded list.
     #[serde(rename = "perPage", skip_serializing_if = "Option::is_none")]
     pub per_page: Option<u32>,
+    /// Where in the list the page starts, from 0, in place of `page`. Lets a
+    /// reader start a page inside the one before, to see whether the list
+    /// moved between its requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
 }
 
 /// Query parameters for session logs
