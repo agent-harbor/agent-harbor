@@ -1075,10 +1075,16 @@
       the daemon reading =UpgradePrepared= (nothing consumes it), the =--now=
       interrupt variant. Then the other agents (only Claude declares =quit=),
       then step 3 (GC roots, agy argv, resume summary and draft).
-    - Open from reviews / issues filed: viewers do not read =RunnerReplacing=
-      (a viewer sees its stream end like an ended session; =ai --ah-lite= is a
-      viewer, so this gates real use); followers keep the placeholder after an
-      abort; a dim suggestion in Claude's empty composer may read as a draft;
+    - Viewer gap (2026-11-11, session lu-m6, slice =viewer gap=): the local-route
+      viewer (=ah session attach=, so =ai --ah-lite=) now reads =RunnerReplacing=:
+      placeholder, held keystrokes, reconnect with backoff over 150 s, status 75
+      when no runner answers, and a new appended =RunnerReplacingAborted= frame
+      that lifts the placeholder after an abort (=session_attach_terminal.rs=,
+      =show_execution.rs=, =runner_upgrade.rs=). Both issues are resolved.
+      The spec amendments are marked "proposed, awaiting approval". Brokered and
+      fleet viewers, the share/join viewer and the in-process TUI follower still
+      end with their stream (their handling is not built).
+    - Open from reviews / issues filed: a dim suggestion in Claude's empty composer may read as a draft;
       a runner hosted as its own systemd unit refuses (=unit-hosted-runner=);
       the hand-off's sandbox, mounts and account fields stay empty; the
       =drain()= frame-sequence undercount (=last_emitted_frame_seq=) is a

@@ -758,7 +758,16 @@ async fn an_abort_after_the_fence_releases_it_and_a_later_request_runs() {
 
     let effects = runner.abort_fenced(ABORT_HANDOFF_WRITE_FAILED, "disk full", 9);
     assert!(!gate.is_fenced(), "the input gate's fence is lifted");
-    assert!(effects.followers.is_none());
+    // The followers were sent `RunnerReplacing` at the fence: they are told it
+    // is off, for the generation they were told about, with the reason.
+    let Some(TaskManagerMessage::RunnerReplacingAborted(lifted)) = &effects.followers else {
+        panic!(
+            "followers are told the fence is lifted: {:?}",
+            effects.followers
+        );
+    };
+    assert_eq!(lifted.generation, 1);
+    assert_eq!(lifted.reason_text(), ABORT_HANDOFF_WRITE_FAILED);
     assert_eq!(effects.events.len(), 1);
     let ah_rest_api_contract::SessionEvent::SessionActivityObservation(event) = &effects.events[0]
     else {

@@ -907,3 +907,10 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 name = "live_upgrades_m3"
 path = "tests/live_upgrades_m3.rs"
 required-features = ["attach-tui-seam"]
+
+# The LU-M6 viewer tests shorten the viewer's reconnect window with
+# `AH_ATTACH_RECONNECT_WINDOW_MS`, which only a build with this feature reads.
+[[test]]
+name = "viewer_runner_replacing_lu_m6"
+path = "tests/viewer_runner_replacing_lu_m6.rs"
+required-features = ["attach-tui-seam"]

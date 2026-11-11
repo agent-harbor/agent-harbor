@@ -1,7 +1,8 @@
 #+TITLE: A viewer treats the release of its session socket as the end of the session
 * Issue
   :PROPERTIES:
-  :status: filed (LU-M6 slice 2b part 2; the viewer side of Stop and resume is not built)
+  :status: resolved
+  :resolved: 2026-11-11
   :recorded: 2026-11-10
   :observed_in: agent-harbor lu-m6
   :area: the session viewer (crates/ah-tui, crates/ah-cli attach), specs/Live-Upgrades.md § Stop and resume steps 3 and 6
@@ -31,3 +32,17 @@
   Whether the new runner should also send followers an explicit
   =RunnerReplaced= frame (no such frame exists; the spec's amendment of
   2026-11-10 carries it to the old runner through the manifest only).
+
+* Resolution
+
+  A viewer of the runner's own session socket (the local route, so every
+  =ah <agent>= launch's viewer) now follows a hand-over: on =RunnerReplacing=
+  it draws the placeholder and holds its keystrokes, takes the release of the
+  socket as the hand-over, reconnects with a capped backoff for 150 s (30 s +
+  120 s), and on the first frame of the new runner lifts the placeholder and
+  sends the held keys. An exit frame still ends it with the agent's status; a
+  window that passes with no runner ends it with 75. No =RunnerReplaced= frame
+  was added: the viewer learns of the new runner by connecting
+  (specs/Live-Upgrades.md § Stop and resume, steps 2, 3 and 6, amendments
+  "LU-M6 viewer gap"). Tests: =crates/ah-cli/tests/viewer_runner_replacing_lu_m6.rs=.
+  Brokered and fleet viewers keep today's behaviour.

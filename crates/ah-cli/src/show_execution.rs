@@ -22,6 +22,9 @@
 
 use crate::predictive_echo::{PredictiveEcho, PredictiveEchoConfig, prediction_enabled_for};
 use ah_core::task_manager_ipc::connect as ipc_connect;
+use ah_core::task_manager_wire::{
+    RunnerReplacingAbortedPayload, RunnerReplacingPayload, TaskManagerMessage,
+};
 use ah_passthrough_protocol::{FollowerToServer, ServerToFollower};
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -163,6 +166,55 @@ pub struct FollowerOptions {
     /// repaints this follower from its terminal model when the request arrives,
     /// so the earlier it arrives the less of the retained frames is drawn.
     pub request_screen_backlog: bool,
+    /// Live-Upgrades LU-M6: sink for what the stream says about the runner that
+    /// serves it (a first frame, `RunnerReplacing`, and its abort), called from
+    /// the reader, in order with the output written to stdout. `None` for
+    /// consumers that do not follow a runner across an agent upgrade.
+    pub runner_events: Option<RunnerEventSink>,
+}
+
+/// What a session stream tells its follower about the runner behind it
+/// (`specs/Live-Upgrades.md` § Stop and resume).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunnerEvent {
+    /// The connection delivered its first frame: a runner serves it. Sent once
+    /// per connection, before that frame is handled.
+    Live,
+    /// The runner is about to replace the agent and, later, release the session
+    /// socket (step 2, the fence).
+    Replacing(RunnerReplacingPayload),
+    /// The transition aborted after the fence: the runner stays.
+    ReplacingAborted(RunnerReplacingAbortedPayload),
+}
+
+/// A callback taking the [`RunnerEvent`]s of a stream
+/// ([`FollowerOptions::runner_events`]).
+#[derive(Clone)]
+pub struct RunnerEventSink(Arc<dyn Fn(RunnerEvent) + Send + Sync>);
+
+impl RunnerEventSink {
+    pub fn new(report: impl Fn(RunnerEvent) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(report))
+    }
+
+    /// Report `event` to the callback.
+    pub fn emit(&self, event: RunnerEvent) {
+        (self.0)(event);
+    }
+}
+
+impl std::fmt::Debug for RunnerEventSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RunnerEventSink")
+    }
+}
+
+/// The sinks the reader task forwards frames to.
+struct ReaderSinks {
+    backlog_floor_tx: Option<crossbeam_channel::Sender<u64>>,
+    exit_status_tx: Option<crossbeam_channel::Sender<u32>>,
+    resize_sink: Option<ResizeSink>,
+    runner_events: Option<RunnerEventSink>,
 }
 
 /// A callback taking the agent's terminal size `(cols, rows)`
@@ -194,6 +246,7 @@ impl Default for FollowerOptions {
             control_rx: None,
             resize_sink: None,
             request_screen_backlog: false,
+            runner_events: None,
         }
     }
 }
@@ -365,37 +418,35 @@ where
     // the local stdout.
     let reader_stdout = local_stdout.clone();
     let reader_echo = predictive_echo.clone();
-    let reader_floor_tx = options.backlog_floor_tx.clone();
-    let reader_exit_tx = options.exit_status_tx.clone();
-    let reader_resize_sink = options.resize_sink.clone();
+    let sinks = ReaderSinks {
+        backlog_floor_tx: options.backlog_floor_tx.clone(),
+        exit_status_tx: options.exit_status_tx.clone(),
+        resize_sink: options.resize_sink.clone(),
+        runner_events: options.runner_events.clone(),
+    };
     let mut reader_task = tokio::spawn(async move {
+        // The first frame of the connection, whatever it is, shows that a
+        // runner serves it; the viewer of an upgrade learns of the new runner
+        // from it.
+        let mut announced_live = false;
+        let mut announce_live = |sinks: &ReaderSinks| {
+            if !std::mem::replace(&mut announced_live, true) {
+                if let Some(events) = &sinks.runner_events {
+                    (events.0)(RunnerEvent::Live);
+                }
+            }
+        };
         for frame in buffered_frames {
-            if handle_server_frame(
-                frame,
-                &reader_echo,
-                &reader_stdout,
-                clock_origin,
-                &reader_floor_tx,
-                &reader_exit_tx,
-                &reader_resize_sink,
-            )
-            .await
+            announce_live(&sinks);
+            if handle_server_frame(frame, &reader_echo, &reader_stdout, clock_origin, &sinks).await
             {
                 return;
             }
         }
 
         while let Ok(frame) = ServerToFollower::read_from(&mut reader).await {
-            if handle_server_frame(
-                frame,
-                &reader_echo,
-                &reader_stdout,
-                clock_origin,
-                &reader_floor_tx,
-                &reader_exit_tx,
-                &reader_resize_sink,
-            )
-            .await
+            announce_live(&sinks);
+            if handle_server_frame(frame, &reader_echo, &reader_stdout, clock_origin, &sinks).await
             {
                 break;
             }
@@ -501,9 +552,7 @@ async fn handle_server_frame<O>(
     predictive_echo: &Arc<Mutex<PredictiveEcho>>,
     stdout: &Arc<Mutex<O>>,
     clock_origin: StdInstant,
-    backlog_floor_tx: &Option<crossbeam_channel::Sender<u64>>,
-    exit_status_tx: &Option<crossbeam_channel::Sender<u32>>,
-    resize_sink: &Option<ResizeSink>,
+    sinks: &ReaderSinks,
 ) -> bool
 where
     O: AsyncWrite + Unpin + Send + 'static,
@@ -514,7 +563,7 @@ where
         } => {
             // Session-Sharing M14: forward the recorder-advertised backlog floor
             // to the viewer (if it scrubs). Not terminal, produces no PTY output.
-            if let Some(tx) = backlog_floor_tx {
+            if let Some(tx) = &sinks.backlog_floor_tx {
                 let _ = tx.send(recording_byte_offset);
             }
             false
@@ -529,7 +578,7 @@ where
         }
         ServerToFollower::Resize { cols, rows } => {
             debug!(cols, rows, "session socket resize");
-            if let Some(sink) = resize_sink {
+            if let Some(sink) = &sinks.resize_sink {
                 (sink.0)(cols, rows);
             }
             false
@@ -544,18 +593,35 @@ where
         }
         ServerToFollower::ExitCode(code) => {
             debug!(exit_code = code, "Received PtyExit from recorder");
-            if let Some(tx) = exit_status_tx {
+            if let Some(tx) = &sinks.exit_status_tx {
                 let _ = tx.send(code);
             }
             true
         }
         ServerToFollower::ExitStatus(status) => {
-            if let Some(tx) = exit_status_tx {
+            if let Some(tx) = &sinks.exit_status_tx {
                 let _ = tx.send(status);
             }
             true
         }
-        ServerToFollower::Pong(_) | ServerToFollower::Other(_) => {
+        // The runner's fence and its abort (Live-Upgrades "Stop and resume"):
+        // the viewer decides what they mean for what it shows and sends.
+        ServerToFollower::Other(message) => {
+            let event = match *message {
+                TaskManagerMessage::RunnerReplacing(payload) => {
+                    Some(RunnerEvent::Replacing(payload))
+                }
+                TaskManagerMessage::RunnerReplacingAborted(payload) => {
+                    Some(RunnerEvent::ReplacingAborted(payload))
+                }
+                _ => None,
+            };
+            if let (Some(events), Some(event)) = (&sinks.runner_events, event) {
+                (events.0)(event);
+            }
+            false
+        }
+        ServerToFollower::Pong(_) => {
             // Non-output frames are ignored after the startup RTT probe.
             false
         }
