@@ -1737,6 +1737,7 @@ async fn record_vm_session_state(
             );
             let session = InternalSession {
                 extras_request: None,
+                manager_request: None,
                 provisioned_workspace_cleanup: None,
                 session: Session {
                     id: session_id.to_string(),

@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use clap::Args;
 
-use ah_agents::runner_handoff::{AdoptedResources, Handoff};
+use ah_agents::runner_handoff::{AdoptedResources, Handoff, RecorderLaunch};
 
 use crate::record::RecordArgs;
 
@@ -51,7 +51,49 @@ pub struct Adopted {
     /// The file that claims this generation of the session for this runner,
     /// removed when it exits.
     pub claim: PathBuf,
+    /// The hand-off file this runner was started with. It stays where it is:
+    /// a daemon completing a failed hand-off reads it, and the old runner
+    /// deletes it once this one says `resumed`
+    /// (`specs/Live-Upgrades.md` § Stop and resume, step 5).
+    pub handoff_file: PathBuf,
+    /// The previous generation's final manifest, which goes with this
+    /// runner's own when the session's last runner exits.
+    pub previous_manifest: PathBuf,
 }
+
+/// Apply the recorder settings the old runner handed over to `args`: the
+/// successor is the same kind of recorder with the same daemon link. A flag
+/// the command line already carries is left as it is, and a setting the file
+/// leaves out leaves the argument alone.
+pub fn apply_recorder_launch(args: &mut RecordArgs, recorder: &RecorderLaunch) {
+    args.passthrough |= recorder.passthrough;
+    args.headless |= recorder.headless;
+    args.no_monitoring |= recorder.no_monitoring;
+    args.non_interactive |= recorder.non_interactive;
+    args.hooks_available |= recorder.hooks_available;
+    args.direct_events |= recorder.direct_events;
+    let fill = |slot: &mut Option<String>, value: &Option<String>| {
+        if slot.is_none() {
+            slot.clone_from(value);
+        }
+    };
+    fill(&mut args.task_manager_socket, &recorder.task_manager_socket);
+    fill(&mut args.agent_software, &recorder.agent_software);
+    fill(&mut args.agent_model, &recorder.agent_model);
+    fill(
+        &mut args.process_timeouts_mode,
+        &recorder.process_timeouts_mode,
+    );
+    // `--brotli-q` has a default, so only the default is the file's to replace.
+    if let Some(quality) = recorder.brotli_q {
+        if args.brotli_q == DEFAULT_BROTLI_Q {
+            args.brotli_q = quality;
+        }
+    }
+}
+
+/// `--brotli-q`'s default.
+const DEFAULT_BROTLI_Q: u32 = 4;
 
 /// Settle `args` from the hand-off file `--adopt` names, if it names one:
 /// read and check it, then replace the arguments a launch would have given
@@ -79,6 +121,7 @@ pub fn apply(args: &mut RecordArgs) -> Result<()> {
     }
     let handoff = Handoff::read(&file)?;
     let predecessor = handoff.check_predecessor(process_is_alive)?;
+    apply_recorder_launch(args, &handoff.recorder);
     // Only one runner takes a generation: a second one started from the same
     // hand-off must not also write the recording and the socket.
     let manifests = ah_core::task_manager_wire::runner_manifests_dir();
@@ -90,7 +133,9 @@ pub fn apply(args: &mut RecordArgs) -> Result<()> {
         )
         .trim_end_matches(".json")
     ));
-    Handoff::claim(&claim, std::process::id(), process_is_alive)?;
+    Handoff::claim(&claim, std::process::id(), |pid| {
+        process_is_alive(pid, None)
+    })?;
     // Another live recorder serving the socket would make this one bind a
     // private socket of its own instead (`claim_session_socket`): for an
     // adopter that means two runners for one session.
@@ -124,25 +169,43 @@ pub fn apply(args: &mut RecordArgs) -> Result<()> {
             .with_context(|| format!("entering the adopted workspace {}", workspace.display()))?;
         args.repo = Some(workspace.to_string_lossy().into_owned());
     }
-    args.runner_manifest = Some(ah_core::task_manager_wire::runner_manifests_dir().join(
-        ah_core::task_manager_wire::runner_generation_manifest_file_name(
-            args.session_id.as_deref().unwrap_or_default(),
-            handoff.runner_generation,
-        ),
-    ));
+    args.runner_manifest = Some(handoff.runner_manifest.clone().unwrap_or_else(|| {
+        ah_core::task_manager_wire::runner_manifests_dir().join(
+            ah_core::task_manager_wire::runner_generation_manifest_file_name(
+                args.session_id.as_deref().unwrap_or_default(),
+                handoff.runner_generation,
+            ),
+        )
+    }));
+    let previous_manifest = handoff.predecessor_manifest.clone();
     args.adoption.adopted = Some(Adopted {
         runner_generation: handoff.runner_generation,
         predecessor_manifest: handoff.predecessor_manifest,
         resources: handoff.adopted,
         last_emitted_frame_seq: predecessor.last_emitted_frame_seq,
         claim,
+        handoff_file: file,
+        previous_manifest,
     });
     Ok(())
 }
 
-/// Whether process `pid` runs. Where that cannot be told (not Unix), it does:
-/// the predecessor must then say `final`.
-fn process_is_alive(pid: u32) -> bool {
+/// Whether the process `pid`, started at `start_ticks` where that is known,
+/// runs. A pid that another process now holds is not the runner that wrote
+/// the manifest. Where the platform has no start time, the pid alone decides.
+pub fn process_is_alive(pid: u32, start_ticks: Option<u64>) -> bool {
+    match start_ticks {
+        Some(recorded) => ah_server::session_adoption::RecorderProcess {
+            pid,
+            start_ticks: Some(recorded),
+        }
+        .alive(),
+        None => pid_is_alive(pid),
+    }
+}
+
+/// Whether some process has this pid.
+fn pid_is_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
         let Ok(pid) = i32::try_from(pid) else {
@@ -157,5 +220,102 @@ fn process_is_alive(pid: u32) -> bool {
     {
         let _ = pid;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::*;
+
+    fn args(words: &[&str]) -> RecordArgs {
+        let mut argv = vec!["record"];
+        argv.extend_from_slice(words);
+        RecordArgs::parse_from(argv)
+    }
+
+    fn launch() -> RecorderLaunch {
+        RecorderLaunch {
+            passthrough: true,
+            headless: true,
+            task_manager_socket: Some("/run/tm.sock".into()),
+            agent_software: Some("claude".into()),
+            agent_model: Some("opus".into()),
+            no_monitoring: true,
+            non_interactive: true,
+            hooks_available: true,
+            process_timeouts_mode: Some("monitor".into()),
+            brotli_q: Some(7),
+            direct_events: true,
+        }
+    }
+
+    /// The successor is the same kind of recorder as the runner it replaces:
+    /// every setting the file carries reaches the arguments the recorder reads.
+    #[test]
+    fn the_handed_over_recorder_settings_reach_the_arguments() {
+        let mut args = args(&["--adopt", "/h.json"]);
+        apply_recorder_launch(&mut args, &launch());
+        assert!(args.passthrough && args.headless);
+        assert_eq!(args.task_manager_socket.as_deref(), Some("/run/tm.sock"));
+        assert_eq!(args.agent_software.as_deref(), Some("claude"));
+        assert_eq!(args.agent_model.as_deref(), Some("opus"));
+        assert!(args.no_monitoring && args.non_interactive && args.hooks_available);
+        assert_eq!(args.process_timeouts_mode.as_deref(), Some("monitor"));
+        assert_eq!(args.brotli_q, 7);
+        assert!(args.direct_events);
+    }
+
+    /// A flag on the command line is the operator's: the file does not
+    /// override it; a setting the file leaves out changes nothing.
+    #[test]
+    fn the_command_line_wins_and_an_empty_file_changes_nothing() {
+        let mut args = args(&[
+            "--adopt",
+            "/h.json",
+            "--task-manager-socket",
+            "/mine.sock",
+            "--agent-software",
+            "codex",
+        ]);
+        apply_recorder_launch(&mut args, &launch());
+        assert_eq!(args.task_manager_socket.as_deref(), Some("/mine.sock"));
+        assert_eq!(args.agent_software.as_deref(), Some("codex"));
+
+        let mut plain = self::args(&["--adopt", "/h.json"]);
+        apply_recorder_launch(&mut plain, &RecorderLaunch::default());
+        assert!(!plain.passthrough && !plain.headless && !plain.no_monitoring);
+        assert_eq!(plain.task_manager_socket, None);
+        assert_eq!(plain.brotli_q, 4, "the default stays");
+    }
+
+    /// A predecessor is a process: this one, by its start time, runs; the same
+    /// pid at another start time does not; a process that ended does not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn liveness_is_a_pid_and_its_start_time() {
+        let own = std::process::id();
+        let ticks = ah_server::session_adoption::RecorderProcess::of(own)
+            .start_ticks
+            .expect("linux has process start times");
+        assert!(process_is_alive(own, Some(ticks)));
+        assert!(
+            process_is_alive(own, None),
+            "no start time: the pid decides"
+        );
+        assert!(
+            !process_is_alive(own, Some(ticks + 1)),
+            "a pid another process holds is not the runner"
+        );
+
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        let child_ticks = ah_server::session_adoption::RecorderProcess::of(pid).start_ticks;
+        child.wait().unwrap();
+        assert!(
+            !process_is_alive(pid, child_ticks),
+            "a process that ended is gone"
+        );
     }
 }

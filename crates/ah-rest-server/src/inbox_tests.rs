@@ -55,6 +55,63 @@ fn status(offset: u64, status: SessionStatus) -> SessionEvent {
     SessionEvent::status(status, at(offset))
 }
 
+/// A permission gate's question: its options carry ACP permission kinds, as
+/// the REST ACP client reports a `session/request_permission`.
+fn gate(offset: u64) -> SessionEvent {
+    let option = |id: &str, kind| ah_rest_api_contract::SessionAgentQuestionOption {
+        id: Some(id.into()),
+        label: id.into(),
+        permission: Some(kind),
+        ..Default::default()
+    };
+    SessionEvent::agent_question(
+        "acp-question-s1-0",
+        SessionAgentQuestionKind::Confirmation,
+        "Permission requested for tool call rm-1",
+        &[
+            option(
+                "allow_once",
+                ah_rest_api_contract::PermissionOptionKind::AllowOnce,
+            ),
+            option(
+                "reject_once",
+                ah_rest_api_contract::PermissionOptionKind::RejectOnce,
+            ),
+        ],
+        at(offset),
+    )
+}
+
+/// A question whose options carry permission kinds is a permission gate,
+/// whichever of the park's reports comes first; a question with plain options
+/// is not (`specs/Agent-Question-Automation.md` § "Answering a permission
+/// gate").
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Agent-Question-Automation.md#answering-a-permission-gate
+#[test]
+fn test_a_question_with_permission_options_is_a_permission_gate() {
+    let pending =
+        SessionEvent::session_awaiting_input_kind("r", AwaitingInputKind::QuestionPending, at(11));
+    for events in [
+        vec![gate(10), parked(11)],
+        vec![parked(10), gate(11)],
+        vec![pending.clone(), gate(12)],
+        vec![gate(10), pending],
+    ] {
+        assert_eq!(
+            WaitFold::of(&events).waiting().map(|w| w.kind),
+            Some(Kind::PermissionGate),
+            "{events:?}"
+        );
+    }
+    assert_eq!(
+        WaitFold::of(&[question(10, "Rebase?"), parked(11)]).waiting().map(|w| w.kind),
+        Some(Kind::BlockedQuestion)
+    );
+}
+
 /// NI-M3: a `session.activity.state` other than `waiting_on_operator`
 /// releases a park; `waiting_on_operator` and an unreadable payload do not,
 /// and a later park opens a new wait
@@ -76,11 +133,14 @@ fn test_ni_m3_a_published_state_other_than_waiting_on_operator_releases_the_park
             at(offset),
         )
     };
-    for released in ["working", "waiting_on_background", "idle", "ended"] {
+    for released in ["working", "waiting_on_background", "idle"] {
         let events = [parked(10), state(11, released)];
         assert!(WaitFold::of(&events).waiting().is_none(), "{released}");
         assert!(WaitFold::is_relevant(&events[1]));
     }
+    // A published `ended` is one execution's exit: the final status that
+    // follows it decides (NI-OD5).
+    assert!(WaitFold::of(&[parked(10), state(11, "ended")]).waiting().is_some());
     let held = [
         state(9, "waiting_on_operator"),
         parked(10),
@@ -117,7 +177,7 @@ fn test_ni_m3_a_published_state_other_than_waiting_on_operator_releases_the_park
 /// calls reach the server as `tool_use` while the main agent's question is
 /// open (the session watcher forwards sub-agent transcripts too), and a
 /// question needs input whatever else runs. Only a resume, a published state
-/// other than `waiting_on_operator` or a final status releases it. A
+/// other than `waiting_on_operator` or a dismissing status releases it. A
 /// recorder that publishes no state keeps the old release on any tool call
 /// or input (`test_wait_fold_parks_and_releases`).
 ///
@@ -173,15 +233,20 @@ fn test_ni_m3_a_tool_call_does_not_release_a_park_once_the_state_is_published() 
         tool(11),
     ];
     assert!(WaitFold::of(&late).waiting().is_some(), "state after park");
-    // The releases that remain.
+    // The releases that remain. Of the final statuses only a dismissal
+    // releases a question, which outlives its agent's exit (operator
+    // decision, 2026-11-10; the test below).
     for release in [
         SessionEvent::session_resumed(SessionDeliverer::Human, at(13)),
         state(13, "working"),
-        status(13, SessionStatus::Completed),
+        status(13, SessionStatus::Cancelled),
     ] {
         let events: Vec<_> = open.iter().cloned().chain([release.clone()]).collect();
         assert_eq!(WaitFold::of(&events).waiting(), None, "{release:?}");
     }
+    let exited: Vec<_> =
+        open.iter().cloned().chain([status(13, SessionStatus::Completed)]).collect();
+    assert!(WaitFold::of(&exited).waiting().is_some(), "completed");
     // A payload that does not parse is no published state: the old rule.
     let garbled =
         SessionEvent::session_activity_observation(ah_agent_activity::STATE_EVENT, "{", at(9));
@@ -455,6 +520,275 @@ async fn test_ni_m3_the_inbox_does_not_read_the_recordings_of_store_backed_sessi
     );
 }
 
+/// An open question outlives its agent (operator decision, 2026-11-10): a
+/// question, permission or login wait survives a published `ended` and the
+/// final statuses that only say the process ended, and ends on an answer or
+/// a dismissal (`cancelled`, `reclaimed`). A turn-end wait survives a
+/// published `ended` too, and ends on every final status but `stopped` and
+/// `interrupted` (NI-OD5, `test_ni_od5_a_turn_end_outlives_a_stop_and_a_lost_execution`).
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Session-Activity-States.md#a-question-outlives-its-agent
+#[test]
+fn test_ni_m3_an_open_question_outlives_the_agent_and_a_turn_end_does_not() {
+    let ended = SessionEvent::session_activity_observation(
+        ah_agent_activity::STATE_EVENT,
+        format!(r#"{{"state":"ended","since":{}}}"#, at(20)),
+        at(20),
+    );
+    let login = SessionEvent::login_required("login-1", "anthropic", "claude", at(10));
+    let pending = SessionEvent::session_awaiting_input_kind(
+        "question-pipe",
+        AwaitingInputKind::QuestionPending,
+        at(10),
+    );
+    let questions = [question(10, "?"), login, pending];
+    let exits = [
+        SessionStatus::Stopped,
+        SessionStatus::Interrupted,
+        SessionStatus::Completed,
+        SessionStatus::Failed,
+        SessionStatus::Finished,
+    ];
+    for asked in &questions {
+        let fold = WaitFold::of([asked, &ended]);
+        assert!(fold.waiting().is_some(), "{asked:?} then ended");
+        for exit in &exits {
+            let fold = WaitFold::of([asked, &ended, &status(21, exit.clone())]);
+            assert!(fold.waiting().is_some(), "{asked:?} then {exit:?}");
+            assert!(
+                fold.waiting_in(Some(exit)).is_some(),
+                "{asked:?} in {exit:?}"
+            );
+        }
+        for dismissal in [SessionStatus::Cancelled, SessionStatus::Reclaimed] {
+            let fold = WaitFold::of([asked, &status(21, dismissal.clone())]);
+            assert!(fold.waiting().is_none(), "{asked:?} then {dismissal:?}");
+            let fold = WaitFold::of([asked]);
+            assert!(
+                fold.waiting_in(Some(&dismissal)).is_none(),
+                "{asked:?} in {dismissal:?}"
+            );
+        }
+        let answered = SessionEvent::session_resumed(SessionDeliverer::Human, at(30));
+        assert!(WaitFold::of([asked, &ended, &answered]).waiting().is_none());
+    }
+    for exit in exits.iter().chain(&[SessionStatus::Cancelled]) {
+        let fold = WaitFold::of([&parked(10), &status(21, exit.clone())]);
+        let kept = matches!(exit, SessionStatus::Stopped | SessionStatus::Interrupted);
+        assert_eq!(fold.waiting().is_some(), kept, "a turn end then {exit:?}");
+        assert_eq!(
+            WaitFold::of([&parked(10)]).waiting_in(Some(exit)).is_some(),
+            kept,
+            "a turn end in {exit:?}"
+        );
+        assert!(WaitFold::is_relevant(&status(21, exit.clone())), "{exit:?}");
+    }
+    assert!(WaitFold::of([&parked(10), &ended]).waiting().is_some());
+}
+
+/// NI-OD5 (operator decision, 2026-11-10): a deliberate stop (`stopped`) and
+/// a lost execution (`interrupted`) end an execution, not the session. A
+/// turn end's wait outlives both, in the inbox and in the session view
+/// alike, and a published `ended` releases it no more than it releases a
+/// question: only the final status that follows decides. Without an open
+/// wait the view shows the status itself, never `ended`; the statuses that
+/// end the session's work still read `ended`.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Session-Activity-States.md#a-stop-or-a-lost-execution-does-not-end-a-session
+#[test]
+fn test_ni_od5_a_turn_end_outlives_a_stop_and_a_lost_execution() {
+    let published = |offset: u64, state: &str| {
+        SessionEvent::session_activity_observation(
+            ah_agent_activity::STATE_EVENT,
+            format!(
+                r#"{{"state":"{state}","source":"claude-task-ledger","since":{}}}"#,
+                at(offset)
+            ),
+            at(offset),
+        )
+    };
+    let view = |fold: &WaitFold, status: &SessionStatus| {
+        let mut activity = ah_rest_api_contract::SessionActivity::default();
+        fold.project(&mut activity, Some(status));
+        activity
+    };
+    let turn_end = [
+        published(9, "waiting_on_operator"),
+        parked(10),
+        published(20, "ended"),
+    ];
+    for dormant in [SessionStatus::Stopped, SessionStatus::Interrupted] {
+        // The status as an event of the timeline (a recorder's final
+        // status), and as the store's row only (a stop the store wrote, a
+        // daemon's startup reconciliation).
+        let with_event = WaitFold::of(turn_end.iter().chain([&status(21, dormant.clone())]));
+        let row_only = WaitFold::of(&turn_end);
+        for fold in [&with_event, &row_only] {
+            assert_eq!(
+                fold.waiting_in(Some(&dormant)).map(|w| w.kind),
+                Some(Kind::EndedTurn),
+                "the inbox keeps a turn end through {dormant}"
+            );
+            let activity = view(fold, &dormant);
+            assert!(activity.awaiting_input, "the view waits through {dormant}");
+            assert_eq!(
+                activity.state.as_deref(),
+                Some("waiting_on_operator"),
+                "{dormant}"
+            );
+        }
+        // No wait: shown as such, from the session's status.
+        let quiet = WaitFold::of([&published(5, "working"), &status(21, dormant.clone())]);
+        let activity = view(&quiet, &dormant);
+        assert!(!activity.awaiting_input);
+        assert_eq!(
+            activity.state.as_deref(),
+            Some(dormant.to_string().as_str())
+        );
+        assert_eq!(activity.state_source.as_deref(), Some("session-status"));
+        // A resume answers the wait, whatever the status says.
+        let answered = SessionEvent::session_resumed(SessionDeliverer::Human, at(30));
+        let fold = WaitFold::of(turn_end.iter().chain([&answered]));
+        assert!(fold.waiting_in(Some(&dormant)).is_none(), "{dormant}");
+    }
+    // The wait shown after a published `ended` is the wait's own state:
+    // its source, start and counts are those of the `waiting_on_operator`
+    // publication, not of the `ended` one that followed it.
+    let with_counts = |offset: u64, state: &str, source: &str, counts: &str| {
+        SessionEvent::session_activity_observation(
+            ah_agent_activity::STATE_EVENT,
+            format!(
+                r#"{{"state":"{state}","source":"{source}","since":{},"counts":{counts}}}"#,
+                at(offset)
+            ),
+            at(offset),
+        )
+    };
+    let waited_then_ended = WaitFold::of([
+        &with_counts(
+            9,
+            "waiting_on_operator",
+            "turn-end-hook",
+            r#"{"watchers":1}"#,
+        ),
+        &parked(10),
+        &with_counts(20, "ended", "claude-task-ledger", r#"{"watchers":0}"#),
+    ]);
+    for dormant in [SessionStatus::Stopped, SessionStatus::Interrupted] {
+        let activity = view(&waited_then_ended, &dormant);
+        assert_eq!(
+            (
+                activity.state.as_deref(),
+                activity.state_source.as_deref(),
+                activity.state_since,
+                activity
+                    .state_counts
+                    .as_ref()
+                    .and_then(|counts| counts.get("watchers").copied()),
+            ),
+            (
+                Some("waiting_on_operator"),
+                Some("turn-end-hook"),
+                Some(at(9)),
+                Some(1)
+            ),
+            "{dormant}"
+        );
+    }
+    // Once a final status ends the wait, the `ended` publication is current.
+    let activity = view(&waited_then_ended, &SessionStatus::Completed);
+    assert_eq!(
+        activity
+            .state_counts
+            .as_ref()
+            .and_then(|counts| counts.get("watchers").copied()),
+        Some(0)
+    );
+
+    // The statuses that end the session's work end the turn end's wait, in
+    // both channels, and read `ended`.
+    for ended in [
+        SessionStatus::Completed,
+        SessionStatus::Failed,
+        SessionStatus::Cancelled,
+        SessionStatus::Finished,
+        SessionStatus::Reclaimed,
+    ] {
+        let fold = WaitFold::of(turn_end.iter().chain([&status(21, ended.clone())]));
+        assert!(fold.waiting().is_none(), "{ended}");
+        assert!(WaitFold::of(&turn_end).waiting_in(Some(&ended)).is_none());
+        let activity = view(&WaitFold::of(&turn_end), &ended);
+        assert!(!activity.awaiting_input, "{ended}");
+        assert_eq!(activity.state.as_deref(), Some("ended"), "{ended}");
+    }
+}
+
+/// NI-OD5: the state a wait shows through a published `ended` is its own
+/// execution's. A resume starts a new execution, so the publication before
+/// an earlier execution's `ended` (its source and counts) is not the new
+/// wait's. And a recorder that published state, but nothing in this
+/// execution before its `ended`, did publish: the park that holds the wait
+/// came from its turn-end hook, so the source is `turn-end-hook`, never
+/// `legacy-park` (which names a recorder that publishes no state), and no
+/// counts are claimed, since the only ones are the `ended` publication's.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Session-Activity-States.md#a-stop-or-a-lost-execution-does-not-end-a-session
+#[test]
+fn test_ni_od5_a_wait_shows_its_own_executions_state_through_ended() {
+    let published = |offset: u64, state: &str, counts: &str| {
+        SessionEvent::session_activity_observation(
+            ah_agent_activity::STATE_EVENT,
+            format!(
+                r#"{{"state":"{state}","source":"claude-task-ledger","since":{},"counts":{counts}}}"#,
+                at(offset)
+            ),
+            at(offset),
+        )
+    };
+    let view = |fold: &WaitFold, status: &SessionStatus| {
+        let mut activity = ah_rest_api_contract::SessionActivity::default();
+        fold.project(&mut activity, Some(status));
+        activity
+    };
+    let resumed = SessionEvent::session_resumed(SessionDeliverer::Human, at(10));
+    let execution_1 = [
+        published(5, "working", r#"{"watchers":3}"#),
+        published(8, "ended", r#"{"watchers":0}"#),
+    ];
+    let execution_2 = [parked(20), published(30, "ended", r#"{"watchers":0}"#)];
+    let resumed_fold = WaitFold::of(execution_1.iter().chain([&resumed]).chain(execution_2.iter()));
+    // `ended` is the only publication the recorder ever made.
+    let only_ended = WaitFold::of(&execution_2);
+    for (name, fold) in [("resumed", &resumed_fold), ("only-ended", &only_ended)] {
+        for dormant in [SessionStatus::Stopped, SessionStatus::Interrupted] {
+            let activity = view(fold, &dormant);
+            assert_eq!(
+                (
+                    activity.awaiting_input,
+                    activity.state.as_deref(),
+                    activity.state_source.as_deref(),
+                    activity.state_since,
+                    activity.state_counts.clone(),
+                ),
+                (
+                    true,
+                    Some("waiting_on_operator"),
+                    Some("turn-end-hook"),
+                    Some(at(20)),
+                    None,
+                ),
+                "{name}, {dormant}"
+            );
+        }
+    }
+}
+
 /// Each park starts a wait at its time, each release ends it, and a wait
 /// keeps its start while later reports make it more specific.
 ///
@@ -562,7 +896,11 @@ fn test_wait_fold_parks_and_releases() {
         Some(Kind::BlockedQuestion)
     );
     assert!(WaitFold::is_relevant(&status(51, SessionStatus::Completed)));
-    assert!(!WaitFold::is_relevant(&status(51, SessionStatus::Stopped)));
+    assert!(WaitFold::is_relevant(&status(51, SessionStatus::Stopped)));
+    assert!(WaitFold::is_relevant(&status(
+        51,
+        SessionStatus::Interrupted
+    )));
 
     // A second wait after a release starts at its own time (a new item).
     let resumed = SessionEvent::session_resumed(SessionDeliverer::Human, at(61));

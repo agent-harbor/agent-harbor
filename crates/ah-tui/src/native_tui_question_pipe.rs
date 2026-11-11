@@ -164,6 +164,7 @@ impl ProxyQuestion {
                         .map(|s| s.to_string()),
                     preview: None,
                     recommended: None,
+                    permission: None,
                 })
             })
             .collect();
@@ -668,6 +669,7 @@ impl RecorderQuestionPipe {
                 description: None,
                 preview: None,
                 recommended: None,
+                permission: None,
             })
             .collect();
         vec![
@@ -1888,6 +1890,7 @@ mod tests {
                     description: Some("Stateless".to_string()),
                     preview: None,
                     recommended: Some(true),
+                    permission: None,
                 },
                 SessionAgentQuestionOption {
                     id: Some("cookies".to_string()),
@@ -1895,6 +1898,7 @@ mod tests {
                     description: None,
                     preview: None,
                     recommended: Some(false),
+                    permission: None,
                 },
             ],
         });

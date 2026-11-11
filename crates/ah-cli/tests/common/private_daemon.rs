@@ -255,18 +255,25 @@ fn spawn_owner_watchdog(_home: &Path, _pid_file: &Path) -> Option<std::process::
 
 /// The `ah` binary a namespace runs: the one Cargo built for this test when
 /// the including crate is `ah-cli` (`CARGO_BIN_EXE_ah`), else the one the
-/// including test names in `AH_TEST_AH_BINARY` (another package's test, such
-/// as `ah-tui`'s `account_limits_page_hub.rs`, which builds it first), else
-/// the workspace's `target/debug/ah`.
+/// nextest setup script `build-workspace-bin-ah` built and named in
+/// `AH_TEST_WORKSPACE_BIN_ah` (another package's test, such as `ah-tui`'s
+/// `account_limits_page_hub.rs`).
+///
+/// `CARGO_BIN_EXE_ah` is honoured only when the including crate is `ah-cli`
+/// (`CARGO_PKG_NAME`): `scripts/rust-test-binary-env.sh`, which every test
+/// recipe wraps the build in, exports it as `target/debug/ah` for every
+/// package, so `option_env!` alone would hand another package's test that
+/// path at compile time and bypass the setup script's variable.
+///
+/// There is no fallback to the workspace's `target/debug/ah`: another
+/// package's test run does not rebuild it, so it may be stale or built with
+/// other features, and `ah_test_paths::require_workspace_binary` fails
+/// naming the fix instead.
 pub fn ah_binary() -> PathBuf {
-    if let Some(built) = option_env!("CARGO_BIN_EXE_ah") {
-        return PathBuf::from(built);
+    if env!("CARGO_PKG_NAME") == "ah-cli" {
+        if let Some(built) = option_env!("CARGO_BIN_EXE_ah") {
+            return PathBuf::from(built);
+        }
     }
-    if let Some(named) = std::env::var_os("AH_TEST_AH_BINARY").filter(|value| !value.is_empty()) {
-        return PathBuf::from(named);
-    }
-    let target = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
-    target.join("debug").join(if cfg!(windows) { "ah.exe" } else { "ah" })
+    ah_test_paths::require_workspace_binary("ah")
 }

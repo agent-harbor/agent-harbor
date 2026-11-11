@@ -61,6 +61,16 @@ pub struct SchemaRoot {
     #[serde(default, rename = "secret-shielding")]
     pub secret_shielding: Option<ah_config_types::secret_shielding::SecretShieldingConfig>,
 
+    /// OpenTelemetry export (`[telemetry.otel]`): the OTLP exporter, its
+    /// turnkey vendor preset and content controls. See
+    /// `specs/OpenTelemetry-Observability-Export.md` § "Turnkey Vendor Presets
+    /// & Configuration". The table is validated (fail-closed on inline
+    /// credentials) by `ah_config_types::telemetry::OtelConfig::validate`
+    /// when it is used, so a refused table names the key and its reference
+    /// form rather than failing the whole layer here.
+    #[serde(default)]
+    pub telemetry: Option<ah_config_types::telemetry::TelemetryConfig>,
+
     /// Request-capture / artifact-writer profile (TPWI M17). Every key in it is
     /// security-critical and resolved by the monotonic policy floor.
     #[serde(default)]

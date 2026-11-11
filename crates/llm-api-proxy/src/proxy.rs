@@ -8254,6 +8254,8 @@ mod otel_trace_propagation_tests {
             max_export_batch_size: 64,
             scheduled_delay: std::time::Duration::from_millis(50),
             export_timeout: std::time::Duration::from_secs(5),
+            vendor: ah_otel::VendorProfile::Generic,
+            status: None,
         })
         .unwrap();
         let emitter = TelemetryEmitter::new(

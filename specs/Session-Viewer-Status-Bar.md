@@ -1,7 +1,7 @@
 ---
 title: Session Viewer Status Bar
 status: Approved (operator, 2026-11-05)
-last_updated: 2026-11-04
+last_updated: 2026-11-11
 ---
 
 # Session Viewer Status Bar
@@ -418,24 +418,60 @@ Serves: SVSB-AREQ6.
 
 Serves: SVSB-AREQ3.
 
-Shows, for the last main-conversation request, what
+Approved by the operator on 2026-11-11. Shows, for the last main-conversation
+request, what
 [LLM-Request-Capture.md § The context breakdown](LLM-Request-Capture.md#lrc-areq4)
-provides: occupancy against the window; the cached, written and uncached
-shares; the size of each part (system prompt, tool definitions per source,
-memory files, conversation messages, largest tool results and attachments),
-labelled as estimates; the cache lifetime, expiry and cost if cold; and the
-session's compactions with occupancy before and after. The Agent Activity
-view's `F2` context sidebar shows the same content.
+provides. The breakdown is **asked for, not pushed**: it is not carried on the
+event stream and the viewer never requests it per record. Two kinds of rows
+therefore appear:
 
-Until the proxy reports the breakdown (LRC-AREQ4), the popup shows the
-occupancy against the window, the cached, written and uncached shares and
-the output from the request's usage, and the compactions; the prompt parts
-and the cache lifetime, expiry and cost if cold read "not reported" rather
-than a figure (LRC-AREQ4 names their contents but not their shape, carrier
-or tokenizer: issues/2026-11-09-lrc-areq4-names-the-breakdown-s-contents-but-not-its-shape-carrier-or-tokenizer.org,
-on `agents` at 2d6b1810e). A partial or estimated ledger (LLM-Request-Capture.md
-LRC-AREQ1) says so at the bottom. The sidebar puts the same rows above its
-list of context files.
+- **From the usage records the viewer already holds, at once:** occupancy
+  against the window (the record's `contextWindowTokens` when it has one), the
+  cached, written and uncached shares and the output, and the session's
+  compactions with occupancy before and after (the viewer derives them from
+  the records whose role is `compaction`).
+- **From the breakdown endpoint, when the operator opens the popup (a click on
+  `N% ctx`, the leader followed by its key) or the Agent Activity view's `F2`
+  sidebar:** the files still in the context with their line ranges and tokens
+  (the primary list: `src/foo.rs 1-200, 410-460  3.1K`), the parts (system
+  prompt, tool definitions per set, memory files, conversation messages), the
+  largest tool results and attachments (named by tool and turn, never by
+  content), the cache lifetime, the time left before it expires and the cost if
+  cold. The cost if cold also prices an account switch (see the account popup).
+
+The viewer asks `GET /api/v1/sessions/{id}/context-breakdown`
+([REST API § Context Breakdown](REST-Service/API.md#context-breakdown)) for the
+request whose figure it shows, naming it by `requestId`. The answer may take
+seconds (the holder counts tokens), so:
+
+- the endpoint's rows show a **loading state** (`counting…`) while the
+  usage rows are already drawn;
+- an answer is kept per `(session, requestId)`, so reopening the popup for the
+  same request asks nothing; a main request that completes while the popup is
+  open marks the endpoint's rows `stale` (one request old, two, …) and offers
+  `r` to ask again. It does not ask by itself;
+- the time left before the cache expires is a duration at the moment of the
+  answer: the viewer counts it down against its own clock, corrected by the
+  answer's age, and shows `expired` at zero;
+- a count marked `estimated` is shown with a `~` and a footnote. A Claude
+  model's per-part and per-file counts are always estimates (Anthropic
+  publishes no tokenizer for current models, so each is the share of the
+  provider's exact prompt total that an offline tokenizer gives it); the parts
+  still sum to the provider's prompt tokens;
+- an error is shown in place of the endpoint's rows, in words, and never blocks
+  the usage rows: `the session has ended, so its request is no longer held` (a
+  recording or the replay viewer shows this at once and asks nothing for a
+  recording), `the request is no longer held` (evicted), `a newer request
+finished; press r` (the `409`), `the proxy did not answer`, `too many
+requests, try again in Ns`, and for a missing session or a user who may not
+  see it, the same `not available`.
+
+A partial or estimated ledger (LLM-Request-Capture.md LRC-AREQ1) says so at the
+bottom. The Agent Activity view's `F2` context sidebar puts the same rows above
+its list of context files; the files list of the breakdown replaces the
+sidebar's guessed grouping where an answer exists and the grouping
+(`agents_md`, `referenced_guide`, `requested`) stays as the fallback while it
+loads or when it is unavailable.
 
 ### Account popup
 

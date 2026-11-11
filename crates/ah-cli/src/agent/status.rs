@@ -724,6 +724,7 @@ fn format_status(status: &SessionStatus) -> String {
         // state: "Finished" alone reads as an outcome, and this one is not.
         SessionStatus::Finished => "Finished (resources held)".to_string(),
         SessionStatus::Reclaimed => "Reclaimed (resources released)".to_string(),
+        SessionStatus::Interrupted => "Interrupted".to_string(),
     }
 }
 

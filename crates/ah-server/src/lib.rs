@@ -33,6 +33,7 @@ pub mod session_router;
 pub mod spawn;
 #[cfg(feature = "test-support")]
 pub mod test_support;
+pub mod upgrade_frames;
 pub mod uploader;
 pub mod upstream;
 pub mod vault_sync;

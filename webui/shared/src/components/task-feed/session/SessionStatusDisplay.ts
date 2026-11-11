@@ -58,7 +58,10 @@ export const getStatusDisplay = (status: SessionStatus | string): StatusDisplayI
     // released) render like `completed`: the work ended and nothing is claimed
     // to have gone wrong. Without arms of their own they would fall through to
     // the `?` default, which is what an unrecognized status gets.
+    // `interrupted` (a lost execution, NI-OD5) renders like `stopped`, which
+    // it was written as before.
     case 'stopped':
+    case 'interrupted':
     case 'completed':
     case 'finished':
     case 'reclaimed':

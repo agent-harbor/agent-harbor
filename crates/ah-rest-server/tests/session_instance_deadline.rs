@@ -92,8 +92,9 @@ async fn insert_live_session(state: &AppState, session_id: &str) {
     .expect("insert the session");
 }
 
-/// D5: a session-scoped SVID's `not_after` is the earlier of the ordinary
-/// one-hour lifetime and its session's deadline; a renewal is capped the same
+/// D5: a session-scoped SVID's `not_after` is the earlier of the configured
+/// lifetime (none by default; Identity-Lifetimes.md) and its session's
+/// deadline; a renewal is capped the same
 /// way; and nothing is issued for a session past its deadline, neither a
 /// first SVID (`401 session_deadline_passed`) nor a renewal.
 #[tokio::test]

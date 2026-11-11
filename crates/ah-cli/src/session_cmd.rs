@@ -1383,8 +1383,20 @@ pub async fn handle_session_command(
         }
         SessionCommands::Cancel(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
-            let response =
-                target.delete_empty_ok(&format!("/api/v1/sessions/{}", args.session_id)).await?;
+            // The reason travels in the request; for a sub-session the server
+            // delivers it to the agent that launched it
+            // (specs/Session-Activity-States.md § Abandoning a session is
+            // deleting it). No `--reason` sends no body.
+            let body =
+                args.reason.clone().map(|reason| ah_rest_api_contract::DeleteSessionRequest {
+                    reason: Some(reason),
+                });
+            let response = target
+                .delete_with_body(
+                    &format!("/api/v1/sessions/{}", args.session_id),
+                    body.as_ref(),
+                )
+                .await?;
             if json {
                 print_json_value(response)
             } else {

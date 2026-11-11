@@ -3,8 +3,9 @@
 
 //! A daemon restart while interactive sessions run: the new daemon adopts a
 //! session when its recorder reconnects (`specs/Auto-Daemonization.md`
-//! § Foreground reconnection (daemon restart)), and stops for good only the
-//! sessions that ended.
+//! § Foreground reconnection (daemon restart)), and marks `interrupted` (a
+//! lost execution, `specs/Session-Activity-States.md` NI-OD5) the sessions no
+//! recorder returns for.
 //!
 //! Each scenario runs the production startup reconciliation — the pass over
 //! the persisted rows the daemon runs before publishing its REST endpoint
@@ -200,7 +201,7 @@ impl Host {
         )
         .await
         .unwrap();
-        ah_server::session_adoption::stop_persisted_running_sessions(
+        ah_server::session_adoption::interrupt_persisted_running_sessions(
             self.db.pool(),
             &tenant,
             Some(&self.recordings),
@@ -370,18 +371,19 @@ async fn a_session_stopped_at_startup_runs_again_once_its_recorder_reconnects() 
         );
     }
 
-    // No recorder within the grace: both are stopped, row and recording.
+    // No recorder within the grace: both are interrupted (a lost execution
+    // nobody decided, NI-OD5), row and recording.
     for session_id in [by_producer, by_control] {
         assert!(
             wait_until(Duration::from_secs(10), || async {
-                host.row(session_id).await.0 == "stopped"
+                host.row(session_id).await.0 == "interrupted"
             })
             .await,
-            "{session_id} is stopped once the grace passed"
+            "{session_id} is interrupted once the grace passed"
         );
         assert_eq!(
             host.statuses(session_id).last(),
-            Some(&SessionStatus::Stopped)
+            Some(&SessionStatus::Interrupted)
         );
     }
 
@@ -403,10 +405,10 @@ async fn a_session_stopped_at_startup_runs_again_once_its_recorder_reconnects() 
             statuses,
             vec![
                 SessionStatus::Running,
-                SessionStatus::Stopped,
+                SessionStatus::Interrupted,
                 SessionStatus::Running
             ],
-            "{session_id}'s recording keeps the stop and reads running again"
+            "{session_id}'s recording keeps the interruption and reads running again"
         );
     }
 }
@@ -447,10 +449,17 @@ async fn a_session_that_ended_is_not_revived_by_a_reconnecting_recorder() {
             vec![SessionEvent::status(SessionStatus::Completed, t)],
             vec![SessionStatus::Running, SessionStatus::Completed],
         ),
+        // A disconnect marker as a daemon before NI-OD5 wrote it, and as
+        // one writes it now.
         (
             "sess-disconnect-marker",
             vec![SessionEvent::status(SessionStatus::Stopped, t)],
             vec![SessionStatus::Running, SessionStatus::Stopped],
+        ),
+        (
+            "sess-disconnect-marker-interrupted",
+            vec![SessionEvent::status(SessionStatus::Interrupted, t)],
+            vec![SessionStatus::Running, SessionStatus::Interrupted],
         ),
         (
             "sess-agent-exited",
@@ -460,7 +469,7 @@ async fn a_session_that_ended_is_not_revived_by_a_reconnecting_recorder() {
                 None,
                 t,
             )],
-            vec![SessionStatus::Running, SessionStatus::Stopped],
+            vec![SessionStatus::Running, SessionStatus::Interrupted],
         ),
     ];
     for (session_id, tail, _) in &ended {
@@ -520,10 +529,10 @@ async fn the_event_a_producer_reconnects_with_is_recorded() {
     let _control = control_link_reconnects(&daemon.socket, spared).await;
     assert!(
         wait_until(Duration::from_secs(10), || async {
-            host.statuses(stopped).last() == Some(&SessionStatus::Stopped)
+            host.statuses(stopped).last() == Some(&SessionStatus::Interrupted)
         })
         .await,
-        "the session with no recorder is stopped once the grace passed"
+        "the session with no recorder is interrupted once the grace passed"
     );
     let mut producers = Vec::new();
     for session_id in [spared, stopped] {
@@ -572,8 +581,8 @@ async fn a_direct_session_row_is_stopped_by_the_start_as_before() {
     let row = host.row(session_id).await;
     log.write(format!("row right after the start's pass: {row:?}"));
     assert_eq!(
-        row.0, "stopped",
-        "the row pass stops a direct session's row"
+        row.0, "interrupted",
+        "the row pass interrupts a direct session's row"
     );
     tokio::time::sleep(Duration::from_millis(600)).await;
     let statuses = host.statuses(session_id);
@@ -624,14 +633,17 @@ async fn daemon_restart_keeps_live_sessions_running() {
     // The recorder exits without reconnecting: now the session is stopped.
     recorder.0.kill().unwrap();
     recorder.0.wait().unwrap();
-    let stopped = wait_until(Duration::from_secs(15), || async {
-        host.row(session_id).await.0 == "stopped"
+    let interrupted = wait_until(Duration::from_secs(15), || async {
+        host.row(session_id).await.0 == "interrupted"
     })
     .await;
     let statuses = host.statuses(session_id);
     log.write(format!("after the recorder exited: statuses={statuses:?}"));
-    assert!(stopped, "a session whose recorder is gone is stopped");
-    assert_eq!(statuses.last(), Some(&SessionStatus::Stopped));
+    assert!(
+        interrupted,
+        "a session whose recorder is gone is interrupted"
+    );
+    assert_eq!(statuses.last(), Some(&SessionStatus::Interrupted));
 }
 
 /// What `GET /api/v1/sessions/{id}` and the session list say of `session_id`:
@@ -708,7 +720,7 @@ async fn a_session_awaiting_its_live_recorder_reads_reconnecting() {
         .await;
     let http = reqwest::Client::new();
     let gone_stopped = wait_until(Duration::from_secs(15), || async {
-        host.row(gone).await.0 == "stopped"
+        host.row(gone).await.0 == "interrupted"
     })
     .await;
     let live_view = rest_view(&http, &harness, live).await;
@@ -716,18 +728,21 @@ async fn a_session_awaiting_its_live_recorder_reads_reconnecting() {
     log.write(format!(
         "past the grace: live={live_view:?} gone={gone_view:?} gone_stopped={gone_stopped}"
     ));
-    assert!(gone_stopped, "a session whose recorder is gone is stopped");
+    assert!(
+        gone_stopped,
+        "a session whose recorder is gone is interrupted"
+    );
     let reconnecting = ("running".to_string(), true);
     assert_eq!(
         live_view,
         (reconnecting.clone(), reconnecting),
         "a live recorder's session reads running and reconnecting, on its own and in the list"
     );
-    let stopped = ("stopped".to_string(), false);
+    let interrupted = ("interrupted".to_string(), false);
     assert_eq!(
         gone_view,
-        (stopped.clone(), stopped),
-        "a stopped session is not reconnecting"
+        (interrupted.clone(), interrupted),
+        "an interrupted session is not reconnecting"
     );
 
     // Its control link is back: it reads plain `running`.
@@ -851,7 +866,7 @@ async fn a_live_runner_spares_only_its_own_session() {
     let _daemon = host.restart_daemon_with_live_runners(Duration::from_millis(300), runners).await;
     let row_only_after_rows_pass = host.row(row_only).await;
     let dead_stopped = wait_until(Duration::from_secs(15), || async {
-        host.row(dead).await.0 == "stopped"
+        host.row(dead).await.0 == "interrupted"
     })
     .await;
     // Past the grace, and a poll of the live sessions.
@@ -869,9 +884,9 @@ async fn a_live_runner_spares_only_its_own_session() {
     ));
     assert!(
         dead_stopped,
-        "the session whose recorder is gone is stopped"
+        "the session whose recorder is gone is interrupted"
     );
-    assert_eq!(dead_statuses.last(), Some(&SessionStatus::Stopped));
+    assert_eq!(dead_statuses.last(), Some(&SessionStatus::Interrupted));
     assert_eq!(
         live_statuses,
         vec![SessionStatus::Running],
@@ -889,13 +904,16 @@ async fn a_live_runner_spares_only_its_own_session() {
     live_runner.0.kill().unwrap();
     live_runner.0.wait().unwrap();
     let live_stopped = wait_until(Duration::from_secs(15), || async {
-        host.row(live).await.0 == "stopped"
+        host.row(live).await.0 == "interrupted"
     })
     .await;
     let live_statuses = host.statuses(live);
     log.write(format!(
         "after the runner exited: statuses={live_statuses:?}"
     ));
-    assert!(live_stopped, "a session whose runner is gone is stopped");
-    assert_eq!(live_statuses.last(), Some(&SessionStatus::Stopped));
+    assert!(
+        live_stopped,
+        "a session whose runner is gone is interrupted"
+    );
+    assert_eq!(live_statuses.last(), Some(&SessionStatus::Interrupted));
 }

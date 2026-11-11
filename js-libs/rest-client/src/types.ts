@@ -706,7 +706,14 @@ export type SessionStatus =
    * it. A session that has a verdict records it as `completed` / `failed` /
    * `cancelled` instead.
    */
-  | 'reclaimed';
+  | 'reclaimed'
+  /**
+   * The session's execution was lost (its host, recorder or agent process
+   * went away) and nobody decided it stops. Dormant and resumable like
+   * `stopped`, which now means only a deliberate stop; neither ends the
+   * session (`specs/Session-Activity-States.md`, NI-OD5).
+   */
+  | 'interrupted';
 
 /**
  * Starting-point selection mode exposed by REST sessions.
@@ -1277,6 +1284,19 @@ export interface TaskSessionsResponse {
 export interface SessionPromptRequest {
   /** Text prompt to inject into the running session */
   prompt: string;
+}
+
+/**
+ * Optional request body for deleting a session.
+ *
+ * Sent to `DELETE /api/v1/sessions/{id}`, which cancels the session and
+ * deletes it: the only way to abandon a session. For a sub-session, the agent
+ * that launched it is told the reason, quoted as unverified text (the server
+ * does not check who sent it).
+ */
+export interface DeleteSessionRequest {
+  /** Why the session is deleted */
+  reason?: string;
 }
 
 /**

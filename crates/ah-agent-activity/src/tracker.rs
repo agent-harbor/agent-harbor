@@ -79,6 +79,10 @@ pub enum Signal {
     },
     /// What the screen shows now.
     Screen(Ui),
+    /// The input line as the screen shows it now, read with the declaration's
+    /// `draft` method. It is the person's own text: the record keeps it for
+    /// the runner's checkpoint and never serializes it (OD-4).
+    Draft(Draft),
     QueuedInput {
         text: String,
     },
@@ -325,6 +329,7 @@ impl ActivityTracker {
             }
             Signal::WatcherEnded { id } => remove_id(&mut self.record.watchers, &id),
             Signal::Screen(ui) => self.record.ui = ui,
+            Signal::Draft(draft) => self.record.draft = draft,
             Signal::QueuedInput { text } => {
                 self.queued_count += 1;
                 // Input queued while the turn has ended gets the T9 bound

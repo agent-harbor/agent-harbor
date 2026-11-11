@@ -16,7 +16,7 @@ use crate::view_model::session_viewer_model::{
     SessionViewerViewModel, TerminalOutputSpan,
 };
 use ah_mux_ah::cursor::{CursorShape, FrameCursor, OverlayCursor, PaneCursor, PaneViewport};
-use ah_plugin_protocol::compositor::cell_modifiers;
+use ah_plugin_protocol::compositor::{cell_modifiers, cell_symbol};
 use ah_recorder::{LineIndex, ScreenLineIndex, TerminalState};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -87,46 +87,22 @@ fn ansi_content_to_spans(content: &str, row_cols: u16, default_bg: Color) -> Vec
             if cell.is_wide_continuation() {
                 continue;
             }
-            let contents = cell.contents();
-            let mut chars = contents.chars();
-            let symbol = match chars.next() {
-                // A wide cell holding more than one character: a character
-                // the parser made wide with VARIATION SELECTOR-16, or an
-                // emoji cluster (a ZWJ sequence, a skin-tone modifier, a
-                // flag) it put in one cell (`specs/ah-agent-record.md` § 7.2,
-                // "Where the parser follows xterm"). It is drawn whole, which
-                // ratatui lays out as one grapheme two columns wide over the
-                // cell and its continuation. Its first character alone can be
-                // one column wide (`❤` of `❤️‍🔥`, a regional indicator), and
-                // the rest of the line would shift left. A ZWJ the cluster
-                // ends with is left out, so ratatui does not join the next
-                // cell's character to it. When the program writes over the
-                // continuation, the parser clears the cell, and it is drawn
-                // as a blank below. In the last column of the agent's row the
-                // recorder's parser kept the cell one column wide; this wider
-                // parser widened it again from the formatted line, so its
-                // first character is drawn there, one column wide, as it is
-                // there. So is a cell whose contents `unicode-width` does not
-                // measure two columns wide.
-                Some(c) if !c.is_control() && cell.is_wide() && contents.len() > c.len_utf8() => {
-                    let cluster = contents.trim_end_matches('\u{200d}');
-                    if col + 1 < row_cols && unicode_width::UnicodeWidthStr::width(cluster) == 2 {
-                        cluster
-                    } else {
-                        &contents[..c.len_utf8()]
-                    }
-                }
-                // A narrow cell draws its first character, one column wide;
-                // a wide cell holding one character draws it over the cell
-                // and its continuation. A narrow cell can still hold a
-                // character with VS16 that `unicode-width` measures two
-                // columns wide only in this parser's last column, where it
-                // is drawn one column wide too: every other one this parser
-                // reads, the recorder's last-column one included, it has
-                // made a wide cell (`specs/ah-agent-record.md` § 7.2).
-                Some(c) if !c.is_control() => &contents[..c.len_utf8()],
-                _ => " ",
-            };
+            // A wide cell holding more than one character (a character the
+            // parser made wide with VARIATION SELECTOR-16, or an emoji
+            // cluster it put in one cell, `specs/ah-agent-record.md` § 7.2,
+            // "Where the parser follows xterm") is drawn whole, over the
+            // cell and its continuation (cell_symbol). When the program
+            // writes over the continuation, the parser clears the cell, and
+            // it is drawn as a blank. In the last column of the agent's row
+            // the recorder's parser kept the cell one column wide; this
+            // wider parser widened it again from the formatted line, so its
+            // first character is drawn there, one column wide, as it is
+            // there. A narrow cell can still hold a character with VS16 that
+            // `unicode-width` measures two columns wide only in this
+            // parser's last column, where it is drawn one column wide too:
+            // every other one this parser reads, the recorder's last-column
+            // one included, it has made a wide cell.
+            let symbol = cell_symbol(cell, col + 1 >= row_cols);
 
             // Build the style for this cell
             let mut cell_style = Style::default();

@@ -127,7 +127,7 @@ pub fn idle_timeout_secs_from_resolved(resolved_json: &Value) -> Option<u64> {
 /// workspace from the working directory; this resolves with none. `None` when
 /// the configuration cannot be loaded, which leaves the default in force.
 pub fn host_resolved_config() -> Option<Value> {
-    match crate::config::load_config_in_workspace(None, None, None, &[], None) {
+    match crate::config::load_host_config() {
         Ok(config) => Some(config.resolved_json),
         Err(error) => {
             warn!(

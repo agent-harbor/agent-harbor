@@ -12,6 +12,7 @@ use crate::shield::{
     scrub_telemetry_attributes,
 };
 use crate::span::{Attribute, AttributeValue, SpanRecord};
+use crate::trace_context::TraceContext;
 
 /// A component's (or a session's) handle on the shared [`ExportPipeline`],
 /// bound to that session's [`TelemetryShield`] and [`ContentPolicy`].
@@ -69,7 +70,10 @@ impl TelemetryEmitter {
         &self.pipeline
     }
 
-    /// End (if not ended), scrub and queue `span`. Never blocks on I/O.
+    /// End (if not ended), add the common attributes and the preset's
+    /// vendor aliases ([`crate::vendor::VendorProfile::map_span`]), then
+    /// scrub and queue `span`. The aliases are added before the scrubber
+    /// runs, so they are shielded like everything else. Never blocks on I/O.
     pub fn emit(&self, mut span: SpanRecord) -> ScrubReport {
         span.end();
         for attr in &self.common {
@@ -77,6 +81,7 @@ impl TelemetryEmitter {
                 span.attributes.push(attr.clone());
             }
         }
+        self.pipeline.settings().vendor.map_span(&mut span);
         let report = scrub_telemetry_attributes(&mut span, &self.shield, &self.policy);
         self.pipeline.record_redactions(report.redactions);
         self.pipeline.enqueue(span);
@@ -95,10 +100,24 @@ impl TelemetryEmitter {
         &self,
         instrument: &Instrument,
         value: f64,
+        attributes: Vec<Attribute>,
+    ) -> RecordOutcome {
+        self.record_metric_in(instrument, value, attributes, None)
+    }
+
+    /// [`Self::record_metric`] for a measurement taken inside the trace
+    /// `context` (the span it belongs to): presets that ask for exemplars
+    /// (`grafana`) attach that trace to the series' point. Never blocks on
+    /// I/O.
+    pub fn record_metric_in(
+        &self,
+        instrument: &Instrument,
+        value: f64,
         mut attributes: Vec<Attribute>,
+        context: Option<&TraceContext>,
     ) -> RecordOutcome {
         let redactions = scrub_metric_attributes(&mut attributes, &self.shield);
         self.pipeline.record_redactions(redactions);
-        self.pipeline.record_metric(instrument, value, attributes)
+        self.pipeline.record_metric(instrument, value, attributes, context)
     }
 }

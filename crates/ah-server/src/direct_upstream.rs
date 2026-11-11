@@ -37,10 +37,15 @@
 //!
 //! An answer that the server does not know the session (`404`) — it lost the
 //! registration — re-registers it and re-uploads from the first record, at
-//! most [`DirectUpstreamConfig::max_reregistrations`] times; any other refusal
-//! (`400`, `403`, `409`: the id is a session the server did not get from this
-//! machine) ends that session's upload to that server. Transport failures and
-//! `5xx` are retried.
+//! most [`DirectUpstreamConfig::max_reregistrations`] times. An answer that
+//! the server **deleted** the session (`410 Gone`, code `session_deleted`, to
+//! a registration, an append or a finalize) ends that session's replication
+//! to that server for good: it is never registered there again, since that is
+//! what would bring a deleted session back (`specs/Session-Activity-States.md`
+//! § Abandoning a session is deleting it). The local copy is kept. Any other
+//! refusal (`400`, `403`, `409`: the id is a session the server did not get
+//! from this machine) also ends that session's upload to that server.
+//! Transport failures and `5xx` are retried.
 //!
 //! The same workers also hold each server's **reverse stream**
 //! (`GET /api/v1/daemon-channel`): the server sends attach, diff, logs and
@@ -1254,6 +1259,38 @@ async fn adopt_registered_handle(
     }
 }
 
+/// Whether `err` is the server's answer that it deleted the session
+/// (`410 Gone`): the session is not to be sent there again.
+fn deleted_on_server(err: &RestClientError) -> bool {
+    status_of(err) == Some(reqwest::StatusCode::GONE)
+}
+
+/// The server deleted `session_id` (it answered `what` with `410 Gone`): stop
+/// replicating it there for good. The outbox is settled as abandoned, so no
+/// later pass, connection or daemon start registers it again.
+fn deleted_by_server(
+    inner: &Inner,
+    server: &str,
+    session_id: &str,
+    outbox: OutboxState,
+    what: &str,
+) -> Pass {
+    info!(
+        event = "upstream_session_deleted_on_server",
+        session_id = %session_id,
+        server = %server,
+        "the server deleted the session; it is no longer replicated there"
+    );
+    give_up(
+        inner,
+        server,
+        session_id,
+        outbox,
+        format!("the server deleted the session (410 Gone to the {what})"),
+    );
+    Pass::Done
+}
+
 fn give_up(inner: &Inner, server: &str, session_id: &str, mut outbox: OutboxState, reason: String) {
     warn!(
         event = "upstream_session_abandoned",
@@ -1408,6 +1445,9 @@ async fn pay_session(
                 )
                 .await;
             }
+            Err(err) if deleted_on_server(&err) => {
+                return deleted_by_server(inner, server, session_id, outbox, "registration");
+            }
             Err(err) if is_refusal(&err) => {
                 give_up(
                     inner,
@@ -1482,6 +1522,9 @@ async fn pay_session(
             Err(err) if status_of(&err) == Some(reqwest::StatusCode::NOT_FOUND) => {
                 return server_lost_session(inner, server, session_id, outbox, sent);
             }
+            Err(err) if deleted_on_server(&err) => {
+                return deleted_by_server(inner, server, session_id, outbox, "append");
+            }
             Err(err) if status_of(&err) == Some(reqwest::StatusCode::CONFLICT) => {
                 // Finalized there already (an earlier daemon finished it).
                 end_upload_streak(sent, session_id, server, total);
@@ -1555,6 +1598,9 @@ async fn pay_session(
                 // (a `404` cannot follow a finalize that succeeded: that one
                 // settled the outbox). It holds none of the recording now.
                 return server_lost_session(inner, server, session_id, outbox, sent);
+            }
+            Err(err) if deleted_on_server(&err) => {
+                return deleted_by_server(inner, server, session_id, outbox, "finalize");
             }
             Err(err) if is_refusal(&err) => {
                 give_up(

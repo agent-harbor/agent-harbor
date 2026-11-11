@@ -26,6 +26,13 @@
 //!   ah.otel.reason="queue_full"}`, so attribute cardinality cannot grow the
 //!   recorder's or the proxy's memory without bound.
 //!
+//! - **Exemplars.** A measurement recorded with the trace it was taken in
+//!   ([`MetricStore::record_with_exemplar`]) leaves that trace's `trace_id`
+//!   and `span_id` on its series as the point's OTLP `Exemplar` (the latest
+//!   one per series), which Grafana uses to jump from a Prometheus panel to
+//!   the Tempo trace. The pipeline passes exemplars only for presets that
+//!   ask for them (`grafana`).
+//!
 //! The data model is the OTLP metrics protocol:
 //! <https://opentelemetry.io/docs/specs/otlp/> and
 //! <https://opentelemetry.io/docs/specs/otel/metrics/data-model/>.
@@ -35,6 +42,7 @@ use std::collections::BTreeMap;
 use opentelemetry_proto::tonic::metrics::v1 as proto;
 
 use crate::span::Attribute;
+use crate::trace_context::TraceContext;
 
 /// What an [`Instrument`] aggregates into.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -114,6 +122,8 @@ struct Series {
     aggregation: Aggregation,
     last_unix_nanos: u64,
     changed: bool,
+    /// The latest measurement's trace, when one was given.
+    exemplar: Option<proto::Exemplar>,
 }
 
 /// One series' identity: the instrument name and its attributes rendered in
@@ -170,6 +180,19 @@ impl MetricStore {
         attributes: Vec<Attribute>,
         now_unix_nanos: u64,
     ) -> RecordOutcome {
+        self.record_with_exemplar(instrument, value, attributes, now_unix_nanos, None)
+    }
+
+    /// [`Self::record`], leaving `exemplar` — the trace the measurement was
+    /// taken in — on the series as its point's exemplar.
+    pub fn record_with_exemplar(
+        &mut self,
+        instrument: &Instrument,
+        value: f64,
+        attributes: Vec<Attribute>,
+        now_unix_nanos: u64,
+        exemplar: Option<&TraceContext>,
+    ) -> RecordOutcome {
         if !value.is_finite() || (instrument.kind == InstrumentKind::Counter && value < 0.0) {
             return RecordOutcome::Rejected;
         }
@@ -202,6 +225,7 @@ impl MetricStore {
             },
             last_unix_nanos: now_unix_nanos,
             changed: false,
+            exemplar: None,
         });
         match &mut series.aggregation {
             Aggregation::Sum(total) => *total += value,
@@ -231,6 +255,20 @@ impl MetricStore {
         }
         series.last_unix_nanos = now_unix_nanos;
         series.changed = true;
+        if let Some(context) = exemplar {
+            series.exemplar = Some(proto::Exemplar {
+                filtered_attributes: Vec::new(),
+                time_unix_nano: now_unix_nanos,
+                span_id: context.span_id.to_bytes().to_vec(),
+                trace_id: context.trace_id.to_bytes().to_vec(),
+                value: Some(match (instrument.kind, instrument.value_type) {
+                    (InstrumentKind::Histogram { .. }, _) | (_, ValueType::Double) => {
+                        proto::exemplar::Value::AsDouble(value)
+                    }
+                    (_, ValueType::Int) => proto::exemplar::Value::AsInt(value.round() as i64),
+                }),
+            });
+        }
         RecordOutcome::Recorded
     }
 
@@ -256,6 +294,7 @@ impl MetricStore {
             taken.push(key.clone());
             let instrument = series.instrument;
             let attributes: Vec<_> = series.attributes.iter().map(Attribute::to_proto).collect();
+            let exemplars: Vec<proto::Exemplar> = series.exemplar.iter().cloned().collect();
             let metric = by_name.entry(instrument.name).or_insert_with(|| proto::Metric {
                 name: instrument.name.to_string(),
                 description: instrument.description.to_string(),
@@ -274,6 +313,7 @@ impl MetricStore {
                         start_time_unix_nano: start_unix_nanos,
                         time_unix_nano: series.last_unix_nanos,
                         value: Some(number(*total)),
+                        exemplars,
                         ..Default::default()
                     });
                 }
@@ -283,6 +323,7 @@ impl MetricStore {
                         start_time_unix_nano: start_unix_nanos,
                         time_unix_nano: series.last_unix_nanos,
                         value: Some(number(*last)),
+                        exemplars,
                         ..Default::default()
                     });
                 }
@@ -310,6 +351,7 @@ impl MetricStore {
                         explicit_bounds: bounds,
                         min: (*count > 0).then_some(*min),
                         max: (*count > 0).then_some(*max),
+                        exemplars,
                         ..Default::default()
                     });
                 }
@@ -453,6 +495,30 @@ mod tests {
         assert_eq!(point.count, 5);
         assert_eq!(point.sum, Some(1106.5));
         assert_eq!((point.min, point.max), (Some(0.5), Some(1000.0)));
+    }
+
+    #[test]
+    fn exemplars_carry_the_latest_trace_of_their_series() {
+        let mut store = MetricStore::new(16);
+        let first = TraceContext::new_root();
+        let second = TraceContext::new_root();
+        store.record_with_exemplar(&HISTOGRAM, 5.0, Vec::new(), 1, Some(&first));
+        store.record_with_exemplar(&HISTOGRAM, 7.0, Vec::new(), 2, Some(&second));
+        store.record(&COUNTER, 1.0, Vec::new(), 3);
+        let (metrics, _) = store.take_changed(0, 100);
+        let histogram = metrics.iter().find(|m| m.name == "test.histogram").unwrap();
+        let Some(proto::metric::Data::Histogram(histogram)) = &histogram.data else {
+            panic!("histogram")
+        };
+        let exemplar = &histogram.data_points[0].exemplars[0];
+        assert_eq!(exemplar.trace_id, second.trace_id.to_bytes().to_vec());
+        assert_eq!(exemplar.span_id, second.span_id.to_bytes().to_vec());
+        assert_eq!(exemplar.value, Some(proto::exemplar::Value::AsDouble(7.0)));
+        let counter = metrics.iter().find(|m| m.name == "test.count").unwrap();
+        let Some(proto::metric::Data::Sum(sum)) = &counter.data else {
+            panic!("sum")
+        };
+        assert!(sum.data_points[0].exemplars.is_empty());
     }
 
     #[test]

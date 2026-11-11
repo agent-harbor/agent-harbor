@@ -7375,6 +7375,20 @@
           }
         }
       },
+      "DeleteSessionRequest": {
+        "type": "object",
+        "description": "The optional body of `DELETE /api/v1/sessions/{id}`, which cancels a\nsession and deletes it. Deleting is the only way to abandon a session; a\nrequest with no body, an empty body or no `reason` deletes it without one.",
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the session is deleted. When the session is a sub-session, the\nagent that launched it is told this text, quoted and labelled as\nunverified (the server does not check who sent it), in the\nsub-session's `session.finished` notification (one line of at most 300\ncharacters). A blank reason is none."
+          }
+        },
+        "additionalProperties": false
+      },
       "DeleteSnapshotResponse": {
         "type": "object",
         "description": "Response for `DELETE /api/v1/snapshots/{id}`.",
@@ -12839,7 +12853,7 @@
       },
       "ManagerRequest": {
         "type": "object",
-        "description": "Per-task Manager Agent autonomy surface, carried on\n[`CreateTaskRequest::manager`].\n\nMirrors the `[manager]` config section / the `--auto-answer` CLI flag: it\ncarries the resolved set of categories Agent Harbor may answer automatically\n(via the Manager) instead of asking a human. Compiled server-side into the\nManager's `ConsentBoundary` (`questions`/`permissions` →\n`allow_answer_blocking`; `feedback` → `allow_async_feedback`;\n`product-decisions` → `allow_product_decision`; `allow_continue` always\ntrue). Omitting `autoAnswer` (serde default → empty) means \"no explicit set\non this surface\", so the engine-derived default applies.\n\n## Example JSON\n```json\n{ \"autoAnswer\": [\"questions\", \"permissions\"] }\n```",
+        "description": "Per-task Manager Agent autonomy surface, carried on\n[`CreateTaskRequest::manager`].\n\nMirrors the `[manager]` config section / the `--auto-answer` CLI flag: it\ncarries the resolved set of categories Agent Harbor may answer automatically\n(via the Manager) instead of asking a human. Compiled server-side into the\nManager's `ConsentBoundary` (`questions` → `allow_answer_blocking`;\n`permissions` → `allow_answer_permission`; `feedback` → `allow_async_feedback`;\n`product-decisions` → `allow_product_decision`; `allow_continue` always\ntrue). Omitting `autoAnswer` (serde default → empty) means \"no explicit set\non this surface\", so the engine-derived default applies.\n\n## Example JSON\n```json\n{ \"autoAnswer\": [\"questions\", \"permissions\"] }\n```",
         "properties": {
           "autoAnswer": {
             "type": "array",
@@ -16478,7 +16492,7 @@
               "string",
               "null"
             ],
-            "description": "The session's activity state (`specs/Session-Activity-States.md`\n§ States): `idle`, `working`, `waiting_on_background`,\n`waiting_on_operator` or `ended`. Absent when nothing the session\nrecorded decides it; a consumer then falls back to `awaiting_input`,\nwhich stays the needs-input predicate (`state = waiting_on_operator`)."
+            "description": "The session's activity state (`specs/Session-Activity-States.md`\n§ States): `idle`, `working`, `waiting_on_background`,\n`waiting_on_operator`, `stopped`, `interrupted` or `ended`. A session\nwhose status is `stopped` or `interrupted` keeps an open wait as\n`waiting_on_operator`, and reads as the status only without one; it is\nnever `ended` (§ A stop or a lost execution does not end a session).\nAbsent when nothing the session\nrecorded decides it; a consumer then falls back to `awaiting_input`,\nwhich stays the needs-input predicate (`state = waiting_on_operator`)."
           },
           "state_counts": {
             "type": [
@@ -16509,7 +16523,7 @@
               "string",
               "null"
             ],
-            "description": "What decided `state`: `claude-task-ledger`, `turn-end-hook`,\n`native-question`, `session-status` (the session's terminal status) or\n`legacy-park` (a recorder that predates the state, read from its park)."
+            "description": "What decided `state`: `claude-task-ledger`, `turn-end-hook`,\n`native-question`, `session-status` (the session's status: `stopped`,\n`interrupted` or `ended`) or\n`legacy-park` (a recorder that predates the state, read from its park)."
           },
           "state_unobservable": {
             "type": [
@@ -16703,6 +16717,17 @@
               "null"
             ],
             "description": "Optional recommendation hint."
+          },
+          "permission": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PermissionOptionKind",
+                "description": "The ACP permission kind the option was offered as, set only on the\noptions of a permission gate (an ACP `session/request_permission`).\nA question whose options carry it is a permission gate\n(`specs/Agent-Question-Automation.md` § \"Answering a permission gate\")."
+              }
+            ]
           }
         }
       },
@@ -22007,7 +22032,8 @@
           "failed",
           "cancelled",
           "finished",
-          "reclaimed"
+          "reclaimed",
+          "interrupted"
         ]
       },
       "SessionStatusEvent": {
@@ -25855,6 +25881,16 @@
             "description": "Extension version."
           }
         }
+      },
+      "PermissionOptionKind": {
+        "description": "The kind of an option a permission gate offers, as ACP's\n[`PermissionOptionKind`](https://agentclientprotocol.com/protocol/tool-calls#permission-options)\nnames it. Answering a gate maps the answer onto these\n(`specs/Agent-Question-Automation.md` § \"Answering a permission gate\").",
+        "enum": [
+          "allow_once",
+          "allow_always",
+          "reject_once",
+          "reject_always"
+        ],
+        "type": "string"
       }
     }
   }

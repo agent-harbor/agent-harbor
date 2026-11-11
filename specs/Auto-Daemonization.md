@@ -260,6 +260,16 @@ The server stores the name in its own scope, the host the registration
 names, and answers with the name it gave the session (SH-AREQ5). The name is
 the identifier people quote. The description stays the free-text label.
 
+Decision of the operator, 2026-11-10: the record may also carry the
+authentication mode of the credentials the session's launch picked:
+`subscription` or `api_key`. Agent Harbor's surface catalog keys every
+Claude Code cache surface on that mode. Without it the server cannot
+estimate the cache warmth of a direct session ([Inbox-Prioritization.md](Inbox-Prioritization.md)
+§ Surface identification). The record carries no plan and no plan state; the
+server takes those from its account-limits ledger. A launch that picked no
+account reports no mode, and the server does not infer one, so that
+session's estimate stays unknown.
+
 - _Rationale:_ with several sessions running, a manager on another machine
   must tell them apart without opening each one's logs, and the working
   directory, prompt and repository stay on this machine (§ Daemon as local
@@ -680,7 +690,10 @@ a watchdog on its own OS thread (`crates/ah-cli/src/daemon/shutdown.rs`):
 `AH_DAEMON_SHUTDOWN_DEADLINE_SECS`, default 15 s (the 5 s drain, the
 recording uploader's 5 s flush, and slack). Each phase (`stop-accepting`,
 `fleet-goodbye`, `upstream-shutdown`, `background-workers-stop`,
-`recording-upload-flush`, `rest-stop`, `release-pid-file`,
+`recording-upload-flush`, `otel-flush` (the daemon's OpenTelemetry exporter,
+bounded at 2 s; see
+[OpenTelemetry-Observability-Export.md](OpenTelemetry-Observability-Export.md)),
+`rest-stop`, `release-pid-file`,
 `runtime-teardown`) is logged with its duration. Past the deadline the
 watchdog logs the phase that stalled, removes the PID files and sockets the
 daemon still owns (sockets only while the PID file still names it, since a
@@ -1420,7 +1433,10 @@ AD-AREQ5):
    registration names the session's agent with its version and model, this
    machine's device name and the launch's `--description` (AD-AREQ6) — each
    only when known, never a launch-time stand-in such as `latest` or
-   `default` — with its status and times; the daemon registers it again
+   `default` — the authentication mode of the credentials account the
+   launch picked, when it picked one (`subscription` or `api_key`,
+   operator decision of 2026-11-10), with its status and times; the daemon
+   registers it again
    whenever any of these changes (a model the agent selected after launch,
    say), not only its status. The model has two sources. The launch's is
    the one the agent CLI is given: a model chosen in the arguments after

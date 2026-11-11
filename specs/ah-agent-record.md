@@ -1111,12 +1111,46 @@ alternate-screen switches among them, before its model):
   two. A cell holds at most 21 bytes of UTF-8, so a longer cluster (a family
   of four, 25 bytes) is split into two wide cells, four columns (two in
   tmux), and the ZWJ between them, which the first cell has no room for, is
-  dropped. The join depends only on where the cursor is, as in tmux, so two
-  cells that would join but were written apart (the cursor moved between
-  them, or they sit on either side of a wrapped row's end) are joined when
-  the parser's formatted contents are replayed; that replay does not
-  reproduce such a screen exactly
-  (`issues/2026-11-09-a-replayed-screen-joins-emoji-cells-the-program-wrote-apart.org`).
+  dropped. The join depends only on where the cursor is, as in tmux, so a
+  program can leave two cells that would join apart (it writes the second
+  one first, or they sit on either side of a wrapped row's end), and tmux
+  3.6a keeps them apart too. The parser's formatted contents (a full
+  redraw, a row and a diff, which snapshots, repaints and the viewer's
+  lines are made of) never print the second cell right after the first,
+  so replayed into the parser or into tmux 3.6a they rebuild such a
+  screen. They erase the first, print the second, then print the first
+  again. When the second ends in the last column, the cursor must still
+  wait to wrap after it, for the next row's first character to wrap the
+  row. In a full redraw and a diff the first is printed after all the
+  rows, and a cursor left waiting there is reached from the last cell of a
+  row above and line feeds, as for an empty last cell; only with no such
+  row above is the cursor saved and restored around the first. A row
+  formatted on its own saves and restores the cursor around the first.
+  The parser restores a saved cursor past the end of the row, but tmux
+  restores it into the last column, so those two cases are rebuilt
+  exactly only in the parser. A row's first cell that would join the last
+  cell of the wrapped row above is printed after a space and a backspace
+  that wrap the row, not right after that cell. A cell in the last column
+  whose contents are two columns wide (a cluster completed there, or a
+  character with VS16) holds the cursor on it when printed, so printing it
+  cannot leave the cursor waiting to wrap after it. When its row is
+  wrapped, a full redraw and a diff print a space there first, which leaves
+  the cursor waiting for the next row's first character to wrap the row,
+  and print the cell again after all the rows. When the cell would join
+  the cell before it, the cells it would join are erased first and printed
+  again after it, as above. A cursor waiting to wrap on that row is reached
+  from the last cell of a row above and line feeds; only with no such row
+  above is a space printed there and the cursor saved and restored around
+  the cell printed again. A row formatted on its own saves and restores the
+  cursor around the cell printed again too. Only the parser restores the
+  saved cursor past the end of the row, so tmux 3.6a rebuilds the wrapped
+  row from the space, the wrap and the cell printed again, but not those
+  two cases. Where a row formatted on its own moves back along the row,
+  to print a cell apart from the cells it would join or to print such a
+  cell again, it moves with CHA (`CSI Ps G`), which keeps the row the
+  cursor is on, so the row can be printed on any row, as the
+  terminal snapshot does with each held line
+  (`issues/2026-11-10-a-terminal-snapshot-replays-an-emoji-cell-kept-apart-onto-its-first-row.org`).
 - **IND and NEL move down a row.** IND (`ESC D`) moves the cursor down one
   row in its column and scrolls the scroll region at its bottom margin, as
   LF does; NEL (`ESC E`) is a carriage return and an IND
@@ -1143,6 +1177,16 @@ alternate-screen switches among them, before its model):
   was formatted at, so a line never wraps in it: a line of the frame
   scrollback keeps the width the agent's terminal had when it was captured
   (`issues/2026-11-09-the-session-viewers-line-parser-panics-on-a-row-wider-than-1000-columns.org`).
+  A snapshot of the terminal replayed into a parser as wide as the
+  terminal is now (`TerminalState::snapshot_formatted`, which seeds the
+  native session viewer and the tool-execution follower pane) has one row
+  per held line, so it cuts such a line to the width now, as the viewer
+  draws it: the line is parsed again at its own width and only its first
+  columns are formatted, without a wide character whose second column
+  falls past the cut
+  (`issues/2026-11-09-the-terminal-snapshot-replays-wrap-a-frame-scrollback-line-wider-than-the-terminal-now.org`).
+  Each line of the snapshot ends with an SGR reset, so the colours a line
+  ends in, at a cut or in its last column, do not carry into the next line.
 
 **Alternate screen in the headless mirror.** With `--no-viewer` the
 recorder mirrors the agent's output to its own terminal (normally a tmux

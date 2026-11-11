@@ -34,33 +34,10 @@ use ah_rest_api_contract::{SessionEvent, SessionLlmRequestEvent};
 use crate::prevented_halts::PreventedHaltsExporter;
 use crate::processor::SessionContext;
 
-/// Bucket boundaries of `gen_ai.client.token.usage`: the explicit buckets
-/// the OpenTelemetry GenAI metric conventions recommend
-/// (<https://opentelemetry.io/docs/specs/semconv/gen-ai/gen-ai-metrics/#metric-gen_aiclienttokenusage>).
-pub const TOKEN_USAGE_BUCKETS: &[f64] = &[
-    1.0, 4.0, 16.0, 64.0, 256.0, 1024.0, 4096.0, 16384.0, 65536.0, 262144.0, 1048576.0, 4194304.0,
-    16777216.0, 67108864.0,
-];
-
-/// `gen_ai.client.token.usage`: tokens per LLM request and token type.
-pub const TOKEN_USAGE: Instrument = Instrument {
-    name: "gen_ai.client.token.usage",
-    description: "Tokens used per LLM request, by token type",
-    unit: "{token}",
-    kind: InstrumentKind::Histogram {
-        bounds: TOKEN_USAGE_BUCKETS,
-    },
-    value_type: ValueType::Double,
-};
-
-/// `ah.llm.cost.usd`: cumulative priced LLM spend.
-pub const LLM_COST_USD: Instrument = Instrument {
-    name: "ah.llm.cost.usd",
-    description: "LLM spend priced with the built-in price table",
-    unit: "USD",
-    kind: InstrumentKind::Counter,
-    value_type: ValueType::Double,
-};
+// `gen_ai.client.token.usage` and `ah.llm.cost.usd` are declared once in
+// `ah_otel::semconv`, shared with the export self-test
+// (`ah_otel::self_test`), and re-exported here where they were first defined.
+pub use ah_otel::semconv::{LLM_COST_USD, TOKEN_USAGE, TOKEN_USAGE_BUCKETS};
 
 /// `ah.session.cpu.utilization`: CPU time over wall-clock time of the last
 /// sampling window (1.0 = one core busy for the whole window).
@@ -169,13 +146,29 @@ impl SessionMetricsBridge {
     /// records its tokens and cost. Returns the `ah.recovery.source` of a
     /// newly counted prevented halt.
     pub fn observe(&self, event: &SessionEvent) -> Option<&'static str> {
-        if let SessionEvent::LlmRequest(request) = event {
-            self.observe_llm_request(request);
-        }
-        self.prevented.observe(&self.ctx, event, Some(&self.emitter))
+        self.observe_in(event, None)
     }
 
-    fn observe_llm_request(&self, request: &SessionLlmRequestEvent) {
+    /// [`Self::observe`] for an event recorded inside the trace `context`
+    /// (the recorder's current turn): presets that ask for exemplars
+    /// (`grafana`) attach it to the token, cost and prevented-halts points,
+    /// so a metric panel links to the trace.
+    pub fn observe_in(
+        &self,
+        event: &SessionEvent,
+        context: Option<&ah_otel::TraceContext>,
+    ) -> Option<&'static str> {
+        if let SessionEvent::LlmRequest(request) = event {
+            self.observe_llm_request(request, context);
+        }
+        self.prevented.observe_in(&self.ctx, event, Some(&self.emitter), context)
+    }
+
+    fn observe_llm_request(
+        &self,
+        request: &SessionLlmRequestEvent,
+        context: Option<&ah_otel::TraceContext>,
+    ) {
         let Some(tokens) = crate::processor::llm_request_tokens(request) else {
             // No usage reported: nothing to count, and no cost to invent.
             return;
@@ -203,7 +196,7 @@ impl SessionMetricsBridge {
         for (token_type, count) in token_types(&tokens) {
             let mut attributes = base.clone();
             attributes.push(Attribute::new("gen_ai.token.type", token_type));
-            self.emitter.record_metric(&TOKEN_USAGE, count as f64, attributes);
+            self.emitter.record_metric_in(&TOKEN_USAGE, count as f64, attributes, context);
         }
         // Priced on the request's own date, as the session cost report does
         // (`crate::cost::session_cost_report`); an unpriced model exports no
@@ -221,7 +214,7 @@ impl SessionMetricsBridge {
             if let Some(team) = &self.labels.team_id {
                 attributes.push(Attribute::new("ah.team_id", team.as_str()));
             }
-            self.emitter.record_metric(&LLM_COST_USD, cost, attributes);
+            self.emitter.record_metric_in(&LLM_COST_USD, cost, attributes, context);
         }
     }
 

@@ -889,6 +889,7 @@ impl SessionStore for ScenarioSessionStore {
                     extras_request: crate::models::StoredExtrasRequest::from_task_request(
                         request.extras.as_ref(),
                     ),
+                    manager_request: None,
                     provisioned_workspace_cleanup: None,
                     session,
                     logs: vec![],
@@ -1264,6 +1265,7 @@ impl ScenarioSessionStore {
                     "resuming" => SessionStatus::Resuming,
                     "stopping" => SessionStatus::Stopping,
                     "stopped" => SessionStatus::Stopped,
+                    "interrupted" => SessionStatus::Interrupted,
                     "completed" => SessionStatus::Completed,
                     "failed" => SessionStatus::Failed,
                     _ => SessionStatus::Running,

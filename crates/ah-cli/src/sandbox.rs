@@ -6561,6 +6561,9 @@ fn external_pty_relay_recorder_config(
         link_resolver_root: None,
         // A relay records nothing, so it has no session spans to export.
         telemetry: None,
+        // A relay serves no agent upgrade: it has no runner to fence.
+        input_gate: None,
+        handover: None,
         // Best-effort finalization, the value every other production
         // construction site takes via `Default`; the one exception is ACP
         // `terminal/create` in `ah-agents`, which spawns and owns its command
@@ -8876,7 +8879,8 @@ mod tests {
     /// (`crate::agent::launch_wait::RerunOutcome`): the relaunched command's
     /// code or signal is the wait status the launch ends by, and only a stop
     /// this launch was sent (and terminated the scope with) is a stop — the
-    /// relaunched copy dying by a signal of its own is `failed`.
+    /// relaunched copy dying by a signal of its own lost its execution and is
+    /// `interrupted` (NI-OD5), as the recorder reads the same death.
     ///
     /// @tag inbox-prioritization
     /// @tag unit
@@ -8907,7 +8911,7 @@ mod tests {
                 Some(libc::SIGKILL),
                 None,
                 None,
-                AdoptedRunEnd::Failed,
+                AdoptedRunEnd::Interrupted,
             ),
             (
                 RelaunchEnded::Stopped(libc::SIGTERM),

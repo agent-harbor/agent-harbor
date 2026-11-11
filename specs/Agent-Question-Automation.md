@@ -227,27 +227,101 @@ being veto-live and sandboxed. The recognizers, the gate, and the logging are sp
 
 The resolved set is compiled into a `ConsentBoundary` and fed into `DecisionFramework::decide`:
 
-| Category                           | `ConsentBoundary` flag   |
-| ---------------------------------- | ------------------------ |
-| `questions` **or** `permissions`   | `allow_answer_blocking`  |
-| `feedback`                         | `allow_async_feedback`   |
-| `product-decisions`                | `allow_product_decision` |
-| `safety-prompts`                   | _(none — see below)_     |
-| _(always, independent of the set)_ | `allow_continue = true`  |
+| Category                           | `ConsentBoundary` flag    |
+| ---------------------------------- | ------------------------- |
+| `questions`                        | `allow_answer_blocking`   |
+| `permissions`                      | `allow_answer_permission` |
+| `feedback`                         | `allow_async_feedback`    |
+| `product-decisions`                | `allow_product_decision`  |
+| `safety-prompts`                   | _(none — see below)_      |
+| _(always, independent of the set)_ | `allow_continue = true`   |
 
-`all` sets every flag; `none` sets all three gated flags `false` while leaving
+`all` sets every flag; `none` sets all four gated flags `false` while leaving
 `allow_continue = true` — i.e. even with `--auto-answer none` the Manager may still urge the
 implementer to continue / steer it (the safest action), but it will **not** answer questions,
-approve gates, resolve feedback, or make product decisions on the user's behalf. `questions` and
-`permissions` both map to `allow_answer_blocking` because both are synchronous, blocking gates
-released the same way (`Session::deliver`); they are kept as **separate knob values** so a user
-can reason about them independently even though today they share one boundary flag (a future
-`ConsentBoundary` split can separate them without changing the knob's surface).
+approve gates, resolve feedback, or make product decisions on the user's behalf.
+
+`questions` and `permissions` are separate flags (operator decision, 2026-11-11). Both are
+synchronous, blocking waits released the same way (`Session::deliver`), and both are the
+Manager's `answer_blocking_question` action, but answering a permission gate decides whether a
+gated operation runs. So answering a **permission gate** needs `permissions` in the set
+(`allow_answer_permission`), and `questions` alone never permits it; answering a **question**
+needs `questions` (`allow_answer_blocking`), and `permissions` alone does not permit that either.
+`DecisionFramework::decide` clamps an answer against the flag of the wait it answers, and the
+boundary the Manager's prompt shows is the one for that wait. Which waits are permission gates
+is in [Answering a permission gate](#answering-a-permission-gate).
 
 `safety-prompts` maps to **no** `ConsentBoundary` flag. The boundary's four flags mirror the
 Manager's four actions, and accepting an agent's own safety confirmation is none of them — it is
 not a decision made from a question's text. Code therefore reads the category directly, with
 `ah_domain_types::safety_prompts_enabled`, and `consent_boundary_from_categories` ignores it.
+
+<a id="delivering-to-a-held-question"></a>
+
+### Delivering to a held question
+
+A session **held on its question** (a blocking `request_permission` or question RPC
+the agent is waiting on) takes whatever is delivered to it as the question's reply:
+the release bridge resolves the held RPC with the first message that arrives, and
+on an approval gate it selects the allow option. A Manager steer to such a session
+would therefore decide the question, and on an approval gate approve the gated
+operation, although `continue` is allowed under every `--auto-answer` set.
+
+So a session held on its question receives **only an answer to the question**
+(`answer_blocking_question`, and only when the boundary allows it). Every other
+action — `continue`, `continue_while_asking_async`, `make_product_decision` — is
+refused at the delivery seam (`ManagerDelivery::carry_out` returns
+`HeldOnQuestion`), whichever Manager chose it and whenever it was evaluated, and the
+question stays open for the operator. The
+[evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler) applies the same
+rule before it delivers, so it records such an evaluation as deferred. This is the
+rule [Inbox-Prioritization.md → Deadline-anchored timing](Inbox-Prioritization.md#deadline-anchored-timing)
+states for the deadline evaluation, applied to every Manager delivery.
+
+<a id="answering-a-permission-gate"></a>
+
+### Answering a permission gate
+
+Operator decision, 2026-11-11.
+
+**What is a permission gate.** An approval the agent waits on before it runs an operation: an
+ACP `session/request_permission`, and any other wait the server cannot tell apart from one.
+
+- A gate reaches the timeline as an `agentQuestion` whose options each carry the ACP
+  `PermissionOptionKind` they were offered as (`permission`: `allow_once`, `allow_always`,
+  `reject_once` or `reject_always`). An `agentQuestion` with such options is a permission gate,
+  and the inbox lists it as `permission_gate`.
+- A wait known only as a pending question (`SessionAwaitingInputKind::QuestionPending` with no
+  `agentQuestion` saying what it asks) may be a gate, so the Manager treats it as one: answering
+  it needs `permissions`.
+- A native agent's tool-approval dialog that the recorder's screen recognizers turn into an
+  `agentQuestion` (OpenCode's "Allow once / Allow always / Reject", Cursor's "Run (once)", and the
+  like) is a gate too, and its options must carry their permission kinds as an ACP gate's do. ☐
+  Not built: the recognizers do not mark them yet. Until they do, the Manager does not deliver to
+  native-TUI questions at all (their request ids are not feedback requests), so no such dialog is
+  answered under `questions`; marking them is a precondition of that delivery.
+
+**How an answer releases it.** The Manager's answer to a gate is text, and a gate takes an
+option. The release maps one onto the other, and never approves what it cannot read as an
+approval:
+
+1. An answer that names an offered option, by its id or its label (case and surrounding
+   whitespace ignored), selects that option.
+2. Otherwise an answer whose first word is a refusal (`no`, `deny`, `reject`, `don't`,
+   `do not`, `never`, `stop`, `cancel`) **denies the gate**: it selects the `reject_once` option,
+   else another reject option, and cancels the request when none is offered.
+3. Otherwise an answer whose first word is an approval (`yes`, `allow`, `approve`, `proceed`,
+   `ok`, `okay`, `go`, `sure`, `confirm`) approves it once: it selects the `allow_once` option.
+   An approval never selects `allow_always`, which grants more than this gate, unless the answer
+   names it (rule 1), so at a gate that offers no `allow_once` it falls to rule 4.
+4. Any other answer releases nothing. The delivery fails, the gate stays open for the operator,
+   and the scheduler retries the evaluation later as one that did not decide.
+
+The answer mapped is what the answerer wrote: a Manager answer arrives framed for the agent
+(`[from: Manager]`, perhaps after the multi-participant preamble), and the framing is removed
+before the mapping, while an untrusted sender's envelope is never read as an answer. The same
+mapping applies to the operator's answer delivered as text, so a "No" typed into the inline card
+denies the gate too.
 
 ### Surfaces (standard precedence chain)
 
@@ -414,9 +488,12 @@ invalid value is an error naming its layer. It is carried per task as
 `{ "manager": { "autoAnswerTiming": "cache-deadline" } }`. The schedule, the fire
 margin and what the Manager may do at the deadline are specified in
 [Inbox Prioritization → Deadline-anchored timing](Inbox-Prioritization.md#deadline-anchored-timing).
-The setting is resolved, validated and carried to the task executor, but no Manager
-scheduler fires evaluations at a scheduled time yet, so it does not yet change when
-a running session is answered
+The setting is resolved, validated and carried to the task executor, and stored
+with the session. The REST server's
+[evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler) fires evaluations
+at the scheduled time. It starts only on a server given a Manager LLM, and no
+production configuration gives one yet, so in a shipped daemon or hub the setting
+still does not change when a running session is answered
 ([issue](../issues/2026-11-05-manager-has-no-evaluation-scheduler.org)).
 
 ## Human Fallback: Inline Card + Inbox-on-Stop
@@ -438,6 +515,10 @@ answer it automatically), the question must reach a human:
   Input-Required inbox in [`WebUI-PRD.md`](WebUI-PRD.md). The blocked question sorts into the
   **blocked (agent stopped)** bucket, ahead of async feedback requests. Answering it from the
   inbox delivers through the same `Session::deliver` path (resuming the session if dormant).
+  Until then the session view (on a hub too) shows the session as waiting as well
+  (`awaiting_input: true`, state `waiting_on_operator`), even after its agent process has
+  exited: [Session-Activity-States.md § A question outlives its agent](Session-Activity-States.md#a-question-outlives-its-agent)
+  (operator decision, 2026-11-10).
 
 ☐ When a draft exists ([The answering timeline](Manager-Agent.md#the-answering-timeline)), the card
 shows it pre-selected or pre-filled, marked as the manager's draft with its

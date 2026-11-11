@@ -2026,10 +2026,13 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
                 "serve-remote verifies device tokens by server introspection"
             );
             server_client = Some(client.clone());
-            Arc::new(ServerIntrospectionVerifier::new(
-                client,
-                Duration::from_secs(args.token_cache_ttl),
-            ))
+            // The last good answers survive a restart (decision Q117).
+            Arc::new(
+                ServerIntrospectionVerifier::new(client, Duration::from_secs(args.token_cache_ttl))
+                    .with_answers_file(
+                        llm_api_proxy::remote::token_answers::AnswersFile::in_state_dir(&state_dir),
+                    ),
+            )
         }
     };
     // Upstream credentials come from this host's own registry (never from

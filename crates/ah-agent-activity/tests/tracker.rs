@@ -7,7 +7,7 @@
 //! logged as a discrepancy and treated as running.
 
 use ah_agent_activity::{
-    ActivityTracker, Blocker, Observability, ParkKind, Signal, Ui, checkpoint_blockers,
+    ActivityTracker, Blocker, Draft, Observability, ParkKind, Signal, Ui, checkpoint_blockers,
     is_safe_checkpoint,
 };
 
@@ -173,5 +173,26 @@ fn an_unobservable_class_blocks_the_checkpoint() {
     assert_eq!(
         checkpoint_blockers(tracker.record()),
         vec![Blocker::Unobservable("sub_agents")]
+    );
+}
+
+/// The draft the screen shows reaches the record, where the runner's
+/// checkpoint reads it to keep it for the resume (LU-M6). The record never
+/// serializes it (OD-4).
+#[test]
+fn the_draft_signal_sets_the_records_draft() {
+    let mut tracker = ActivityTracker::new(Observability::all());
+    assert_eq!(tracker.record().draft, Draft::Empty);
+    tracker.apply(Signal::Draft(Draft::Text("half a sentence".into())));
+    assert_eq!(
+        tracker.record().draft,
+        Draft::Text("half a sentence".into())
+    );
+    tracker.apply(Signal::Draft(Draft::Unreadable));
+    assert_eq!(tracker.record().draft, Draft::Unreadable);
+    let json = serde_json::to_string(tracker.record()).expect("record serializes");
+    assert!(
+        !json.contains("sentence"),
+        "the draft is never serialized: {json}"
     );
 }

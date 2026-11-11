@@ -29,6 +29,7 @@ export interface BuildStandaloneSessionDagInput {
 // (`crates/ah-rest-api-contract/src/types.rs`).
 const TERMINAL_STATUSES = new Set([
   'stopped',
+  'interrupted',
   'completed',
   'failed',
   'cancelled',

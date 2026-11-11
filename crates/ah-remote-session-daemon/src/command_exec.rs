@@ -780,7 +780,7 @@ async fn relay_pty_events<W>(
                     break;
                 }
             }
-            PtyEvent::Exit { code } => {
+            PtyEvent::Exit { code, .. } => {
                 let code = code.unwrap_or(u32::MAX);
                 let mut w = writer.lock().await;
                 let _ = TaskManagerMessage::PtyExit(code).write_to(&mut *w).await;

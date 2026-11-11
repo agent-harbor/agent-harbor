@@ -23,8 +23,20 @@ pub enum SessionState {
     /// A question is open, or the turn ended with nothing running: the
     /// operator must act. The only state that needs input.
     WaitingOnOperator,
-    /// The agent process exited.
+    /// The agent process exited. Read alone, an exit of one execution: the
+    /// REST server replaces it with the session's own state once the final
+    /// status that follows it arrives (§ States).
     Ended,
+    /// The session was stopped deliberately (status `stopped`) and no wait
+    /// for the operator is open. Never published by a recorder: the REST
+    /// server projects it from the session's status (`state_source:
+    /// session-status`; § A stop or a lost execution does not end a session).
+    Stopped,
+    /// The session's execution was lost without anyone deciding it (status
+    /// `interrupted`) and no wait for the operator is open. Like
+    /// [`SessionState::Stopped`], projected by the REST server from the
+    /// session's status, never published by a recorder.
+    Interrupted,
 }
 
 impl SessionState {
@@ -41,22 +53,26 @@ impl SessionState {
             SessionState::WaitingOnBackground => "waiting_on_background",
             SessionState::WaitingOnOperator => "waiting_on_operator",
             SessionState::Ended => "ended",
+            SessionState::Stopped => "stopped",
+            SessionState::Interrupted => "interrupted",
         }
     }
 }
 
-/// The session's state, by the precedence of § States: ended, then a
-/// question (whatever runs), then a running turn, then no turn yet, then a
-/// turn end with or without self-resuming work.
+/// The session's state, by the precedence of § States: a question (whatever
+/// runs, and after the agent exited), then ended, then a running turn, then
+/// no turn yet, then a turn end with or without self-resuming work.
 pub fn session_state(tracker: &ActivityTracker) -> SessionState {
     let record = tracker.record();
-    if tracker.exited() {
-        return SessionState::Ended;
-    }
     // A question, a permission prompt, a menu or a dialog waits on the
-    // operator even while sub-agents run (NI-AREQ1, NI-OD4).
+    // operator even while sub-agents run (NI-AREQ1, NI-OD4), and outlives
+    // the agent's exit until it is answered or dismissed (operator decision,
+    // 2026-11-10; § A question outlives its agent).
     if question_open(record) {
         return SessionState::WaitingOnOperator;
+    }
+    if tracker.exited() {
+        return SessionState::Ended;
     }
     match record.turn {
         Turn::Running => SessionState::Working,

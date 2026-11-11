@@ -866,6 +866,7 @@ impl<'a> SessionDeliveryStore<'a> {
                             | "paused"
                             | "stopping"
                             | "stopped"
+                            | "interrupted"
                             | "completed"
                             | "failed"
                             | "cancelled"

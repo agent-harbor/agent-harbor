@@ -1161,7 +1161,11 @@ test-incremental-migration-embedding *args:
 
 # Run focused tests for a single package without pre-building the global
 # helper-binary set. Use this only for tests that do not spawn repo helper
-# binaries from target/debug; use test-rust-package when in doubt.
+# binaries from target/debug; use test-rust-package when in doubt. A test
+# whose other-package binaries are declared as nextest setup scripts
+# (`.config/nextest.toml`, e.g. `scripts/build-workspace-binaries-for-tests.sh`)
+# gets them built fresh here too: nextest runs the setup for the selected
+# tests, whichever recipe started it.
 [doc("Run one package's tests, building only that package (the fastest single-test loop)")]
 [positional-arguments]
 test-rust-package-focused pkg *args: clean-ci-skipped-tests

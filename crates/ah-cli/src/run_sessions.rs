@@ -274,6 +274,29 @@ pub(crate) fn launch_database_lock_wait() -> std::time::Duration {
         .unwrap_or(LAUNCH_DATABASE_LOCK_WAIT)
 }
 
+/// How a run ended without reaching an outcome of its own: the two dormant
+/// statuses of `specs/Session-Activity-States.md` § A stop or a lost
+/// execution does not end a session (NI-OD5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DormantEnd {
+    /// Somebody decided the run stops (a stop signal the launch received):
+    /// `stopped`.
+    Stopped,
+    /// The run's execution was lost without anyone deciding it (the launch
+    /// lost its terminal): `interrupted`.
+    Interrupted,
+}
+
+impl DormantEnd {
+    /// The `sessions.status` this end writes.
+    pub fn status(self) -> &'static str {
+        match self {
+            Self::Stopped => "stopped",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
 impl RunSessions {
     /// Open the caller's daemon database, creating and migrating it if needed.
     ///
@@ -944,12 +967,19 @@ impl RunSessions {
 
     /// Mark the run `stopped`: it was stopped from outside (a signal asked the
     /// process that owns it to terminate) before it could reach an outcome of
-    /// its own — the status `ah session stop` and the daemon's startup sweep
-    /// write for the same fact. Its children are settled first, as for
-    /// [`Self::finish_run`] with released resources.
+    /// its own — the status `ah session stop` writes for the same fact. Its
+    /// children are settled first, as for [`Self::finish_run`] with released
+    /// resources.
     pub async fn stop_run(&self) {
+        self.end_run_dormant(DormantEnd::Stopped).await;
+    }
+
+    /// End the run without an outcome of its own, in the dormant status
+    /// `end` names ([`DormantEnd`]). Its children are settled first, as for
+    /// [`Self::finish_run`] with released resources.
+    pub async fn end_run_dormant(&self, end: DormantEnd) {
         self.settle_unfinished_reviewers(true).await;
-        self.set_status(&self.run_id.clone(), "stopped", true).await;
+        self.set_status(&self.run_id.clone(), end.status(), true).await;
     }
 
     /// Settle every registered reviewer whose row does not yet tell the truth.

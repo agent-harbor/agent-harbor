@@ -1217,6 +1217,7 @@ async fn run_enrollment_task(
             }
         }
 
+        renew_before_connect(&name, &entry).await;
         match config.connector.connect(&entry).await {
             Ok(conn) => {
                 let stable_id = conn.stable_id();
@@ -2036,14 +2037,45 @@ fn renewable_identity(
     )
 }
 
+/// Renew this enrollment's own SVID before a connect attempt when it is due or
+/// has expired (`specs/Identity-Lifetimes.md` §2; Executor-Enrollment §3.1.1).
+/// Renewal runs over REST, so a server that dropped the connection the
+/// in-connection renewal rides on cannot let the SVID lapse, and an expired one
+/// that was not revoked is renewed instead of presented and refused. A failure
+/// is logged and the attempt goes ahead: the connect reports what the server
+/// makes of the identity.
+async fn renew_before_connect(name: &str, entry: &EnrollmentEntry) {
+    let org_id = derive_hello_identity(entry).await.org_id;
+    let Some(identity) = renewable_identity(entry, &org_id) else {
+        return;
+    };
+    match identity.renew_if_due().await {
+        Ok(Some(renewed)) => info!(
+            component = "ah-enrollment-pool",
+            enrollment = %name,
+            serial = %renewed.serial_hex,
+            not_after = renewed.not_after_unix,
+            "renewed this enrollment's SVID before reconnecting"
+        ),
+        Ok(None) => {}
+        Err(err) => warn!(
+            component = "ah-enrollment-pool",
+            enrollment = %name,
+            error = %format!("{err:#}"),
+            "could not renew this enrollment's SVID before reconnecting; connecting anyway"
+        ),
+    }
+}
+
 /// When `identity` is next due for renewal, as a timer deadline; `None` when
-/// the certificate cannot be read (nothing to renew).
+/// the certificate cannot be read or does not expire (nothing to renew), or
+/// when the time is too far off for the clock to hold.
 async fn next_renewal_instant(
     identity: &crate::server::svid_renewal::RenewableIdentity,
 ) -> Option<tokio::time::Instant> {
-    let due = identity.renew_at_unix().await.ok()?;
+    let due = identity.renew_at_unix().await.ok()??;
     let wait = u64::try_from(due.saturating_sub(chrono::Utc::now().timestamp())).unwrap_or(0);
-    Some(tokio::time::Instant::now() + Duration::from_secs(wait))
+    tokio::time::Instant::now().checked_add(Duration::from_secs(wait))
 }
 
 /// A future that completes at `at`, or never.

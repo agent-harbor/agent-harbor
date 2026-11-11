@@ -525,6 +525,19 @@ pub trait TaskController: Send + Sync {
         anyhow::bail!("no terminal transport is available for session {session_id}")
     }
 
+    /// Ask the runner of `session_id` to prepare an agent upgrade
+    /// (`specs/Live-Upgrades.md` § Stop and resume, step 1) over its control
+    /// connection. The default errors: a controller with no recorder
+    /// connections reaches no runner.
+    async fn prepare_upgrade(
+        &self,
+        session_id: &str,
+        _target_agent: &str,
+        _target_runner: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("no recorder control connection available for session {session_id}")
+    }
+
     /// Resize the running agent's PTY to (cols, rows): an explicit resize from
     /// a client, or the grid this server's terminal viewers settled on
     /// (`crate::terminal_viewers`, specs/WebUI-Terminal-Size.md).
@@ -761,6 +774,15 @@ impl TaskController for TaskExecutor {
 
     async fn inject_resize(&self, session_id: &str, cols: u16, rows: u16) -> anyhow::Result<()> {
         self.inject_resize(session_id, cols, rows).await
+    }
+
+    async fn prepare_upgrade(
+        &self,
+        session_id: &str,
+        target_agent: &str,
+        target_runner: &str,
+    ) -> anyhow::Result<()> {
+        TaskExecutor::prepare_upgrade(self, session_id, target_agent, target_runner).await
     }
 
     async fn session_socket_path(&self, session_id: &str) -> anyhow::Result<Option<PathBuf>> {
@@ -4088,9 +4110,10 @@ async fn build_enrollment_service(
         && crate::config::is_postgres(&config.database_path);
 
     if !real_hosted {
-        return Ok(Some(crate::enrollment::EnrollmentService::new_for_tests(
-            db,
-        )));
+        return Ok(Some(
+            crate::enrollment::EnrollmentService::new_for_tests(db)
+                .with_svid_lifetime_secs(config.platform.executor_svid_lifetime_secs()),
+        ));
     }
 
     let cert_path = config.platform.executor_svid_ca_cert_path.as_ref();
@@ -4132,7 +4155,9 @@ async fn build_enrollment_service(
                 trust_domain,
                 "hosted executor enrollment enabled with replica-stable identity"
             );
-            Ok(Some(service))
+            Ok(Some(service.with_svid_lifetime_secs(
+                config.platform.executor_svid_lifetime_secs(),
+            )))
         }
         _ => anyhow::bail!(
             "hosted executor enrollment configuration is partial: set all of \

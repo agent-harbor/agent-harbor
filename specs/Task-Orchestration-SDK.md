@@ -206,7 +206,10 @@ Body:
 
 The server constructs the full `CreateSessionRequest` by merging this
 body with the parent task's `agents`, `sandbox`, `fleet`, `runtime`,
-`output`, `llmProvider`, and `delivery` fields. Returns the
+`output`, `llmProvider`, and `delivery` fields. A body that names no `agent`
+runs the agent of the task's **first** session — the oldest by creation time,
+which is the session the task was created with — never that of whichever
+sub-session the server happens to list first. Returns the
 `SessionInfo` shape from [REST-Service/API.md §Get Task Sessions (DAG)](REST-Service/API.md#get-task-sessions-dag).
 
 #### Working copies of sub-sessions

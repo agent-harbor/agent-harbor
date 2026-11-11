@@ -257,6 +257,22 @@ pub enum SessionStatus {
     /// *does* have a verdict records it as `Completed` / `Failed` /
     /// `Cancelled`, which already imply nothing of theirs is still held.
     Reclaimed,
+    /// **The session's execution was lost and nobody decided it.**
+    ///
+    /// Its agent process crashed or was killed by a signal its recorder did
+    /// not send, its recorder vanished, or the daemon (or the whole host)
+    /// restarted and found the row still `running`, or the launch lost its
+    /// terminal. A dormant status like [`SessionStatus::Stopped`], which keeps
+    /// the deliberate stops (an operator, a manager or policy): neither ends
+    /// the session, neither claims an outcome, and every reader that treats
+    /// `Stopped` treats this the same unless the spec says otherwise
+    /// (`specs/Session-Activity-States.md` § A stop or a lost execution does
+    /// not end a session, operator decision NI-OD5).
+    ///
+    /// Appended after [`SessionStatus::Reclaimed`] on purpose: this enum is an
+    /// SSZ tag enum, so a variant's position is its wire tag and the existing
+    /// variants must keep theirs.
+    Interrupted,
 }
 
 impl std::fmt::Display for SessionStatus {
@@ -275,6 +291,7 @@ impl std::fmt::Display for SessionStatus {
             SessionStatus::Cancelled => "cancelled",
             SessionStatus::Finished => "finished",
             SessionStatus::Reclaimed => "reclaimed",
+            SessionStatus::Interrupted => "interrupted",
         };
         write!(f, "{}", status_str)
     }
@@ -306,7 +323,8 @@ impl SessionStatus {
             | SessionStatus::Failed
             | SessionStatus::Cancelled
             | SessionStatus::Finished
-            | SessionStatus::Reclaimed => SessionLiveness::Dormant,
+            | SessionStatus::Reclaimed
+            | SessionStatus::Interrupted => SessionLiveness::Dormant,
         }
     }
 
@@ -341,6 +359,7 @@ impl SessionStatus {
                 | SessionStatus::Cancelled
                 | SessionStatus::Finished
                 | SessionStatus::Reclaimed
+                | SessionStatus::Interrupted
         )
     }
 
@@ -382,6 +401,7 @@ impl SessionStatus {
             "cancelled" => SessionStatus::Cancelled,
             "finished" => SessionStatus::Finished,
             "reclaimed" => SessionStatus::Reclaimed,
+            "interrupted" => SessionStatus::Interrupted,
             _ => return None,
         })
     }
@@ -405,6 +425,7 @@ impl SessionStatus {
             SessionStatus::Cancelled,
             SessionStatus::Finished,
             SessionStatus::Reclaimed,
+            SessionStatus::Interrupted,
         ]
     }
 }
@@ -469,6 +490,10 @@ impl From<SessionStatus> for ah_domain_types::TaskState {
             SessionStatus::Failed => TaskState::Failed,
             SessionStatus::Cancelled => TaskState::Cancelled,
             SessionStatus::Finished | SessionStatus::Reclaimed => TaskState::Stopped,
+            // A lost execution reads as a stopped task, exactly as it did
+            // while it was written as `stopped`; giving the parent task a
+            // meaning of its own is not part of NI-OD5.
+            SessionStatus::Interrupted => TaskState::Stopped,
         }
     }
 }
@@ -1057,6 +1082,31 @@ pub fn render_attributed_message(from: &Participant, body: &str) -> String {
             format!("{open}\n{escaped}\n</participant_message>")
         }
     }
+}
+
+/// The body a **trusted** sender wrote, recovered from a message framed by
+/// [`render_attributed_message`] (and possibly preceded by the host's
+/// preamble or a join announcement): the text after the last line that is a
+/// `[from: …]` header. [`escape_participant_framing`] neutralizes every
+/// `[from:` token in a body, so the last header line is always the host's.
+/// A message with no trusted header (an unframed delivery, or an untrusted
+/// sender's envelope) is returned whole.
+///
+/// A consumer that must read what the sender *said*, not the framed prompt,
+/// uses this: the release of a held permission gate maps the answer's words
+/// onto the gate's options (`specs/Agent-Question-Automation.md`
+/// § "Answering a permission gate"). The body is still escaped.
+pub fn attributed_message_body(framed: &str) -> &str {
+    let mut body = framed;
+    let mut rest = framed;
+    while let Some(line_end) = rest.find('\n') {
+        let line = &rest[..line_end];
+        rest = &rest[line_end + 1..];
+        if line.starts_with("[from: ") && line.ends_with(']') {
+            body = rest;
+        }
+    }
+    body
 }
 
 /// The host-generated framing marker recorded on the [`ContextInjectionTag::Attribution`]
@@ -3304,13 +3354,18 @@ pub struct SessionActivity {
     pub reconnecting: bool,
     /// The session's activity state (`specs/Session-Activity-States.md`
     /// § States): `idle`, `working`, `waiting_on_background`,
-    /// `waiting_on_operator` or `ended`. Absent when nothing the session
+    /// `waiting_on_operator`, `stopped`, `interrupted` or `ended`. A session
+    /// whose status is `stopped` or `interrupted` keeps an open wait as
+    /// `waiting_on_operator`, and reads as the status only without one; it is
+    /// never `ended` (§ A stop or a lost execution does not end a session).
+    /// Absent when nothing the session
     /// recorded decides it; a consumer then falls back to `awaiting_input`,
     /// which stays the needs-input predicate (`state = waiting_on_operator`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
     /// What decided `state`: `claude-task-ledger`, `turn-end-hook`,
-    /// `native-question`, `session-status` (the session's terminal status) or
+    /// `native-question`, `session-status` (the session's status: `stopped`,
+    /// `interrupted` or `ended`) or
     /// `legacy-park` (a recorder that predates the state, read from its park).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_source: Option<String>,
@@ -6583,7 +6638,9 @@ pub struct SessionAccountSwitchedEvent {
 /// See `specs/Agent-Question-Automation.md` §"Synchronous Blocking
 /// Questions vs. Async Feedback Requests".
 // Re-exported canonically from `ah-domain-types`
-pub use ah_domain_types::session_event::{SessionAgentQuestionKind, SessionAgentQuestionOption};
+pub use ah_domain_types::session_event::{
+    PermissionOptionKind, SessionAgentQuestionKind, SessionAgentQuestionOption,
+};
 
 /// Session-lifecycle event: the native/third-party agent is **blocked on a
 /// question** and the session has parked awaiting an answer.
@@ -9209,6 +9266,22 @@ pub struct SessionControlRequest {
     pub reason: Option<String>,
 }
 
+/// The optional body of `DELETE /api/v1/sessions/{id}`, which cancels a
+/// session and deletes it. Deleting is the only way to abandon a session; a
+/// request with no body, an empty body or no `reason` deletes it without one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DeleteSessionRequest {
+    /// Why the session is deleted. When the session is a sub-session, the
+    /// agent that launched it is told this text, quoted and labelled as
+    /// unverified (the server does not check who sent it), in the
+    /// sub-session's `session.finished` notification (one line of at most 300
+    /// characters). A blank reason is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Pagination query parameters
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -9464,8 +9537,8 @@ impl TaskExecutorRequest {
 /// Mirrors the `[manager]` config section / the `--auto-answer` CLI flag: it
 /// carries the resolved set of categories Agent Harbor may answer automatically
 /// (via the Manager) instead of asking a human. Compiled server-side into the
-/// Manager's `ConsentBoundary` (`questions`/`permissions` →
-/// `allow_answer_blocking`; `feedback` → `allow_async_feedback`;
+/// Manager's `ConsentBoundary` (`questions` → `allow_answer_blocking`;
+/// `permissions` → `allow_answer_permission`; `feedback` → `allow_async_feedback`;
 /// `product-decisions` → `allow_product_decision`; `allow_continue` always
 /// true). Omitting `autoAnswer` (serde default → empty) means "no explicit set
 /// on this surface", so the engine-derived default applies.
@@ -16371,6 +16444,7 @@ mod tests {
                 "cancelled".to_string(),
                 "finished".to_string(),
                 "reclaimed".to_string(),
+                "interrupted".to_string(),
             ],
             "the terminal set is this and nothing else; a variant missing from \
              it is a variant some waiter will never leave"
@@ -16392,6 +16466,55 @@ mod tests {
              held; if `reclaimed` or an outcome joined it, teardown would \
              never release anything"
         );
+    }
+
+    /// `interrupted` (NI-OD5) is a dormant, terminal status that reads like
+    /// `stopped` everywhere, and it was appended so that no existing SSZ tag
+    /// moved: a peer built before it decodes every older status unchanged.
+    ///
+    /// @tag session-lifecycle
+    /// @spec specs/Session-Activity-States.md
+    #[test]
+    fn test_ni_od5_interrupted_is_appended_dormant_and_terminal() {
+        use ssz::{Decode, Encode};
+        let status = SessionStatus::Interrupted;
+        assert_eq!(
+            serde_json::to_value(&status).expect("serialize"),
+            json!("interrupted")
+        );
+        assert_eq!(status.to_string(), "interrupted");
+        assert_eq!(
+            SessionStatus::from_wire_str("interrupted"),
+            Some(status.clone())
+        );
+        assert!(status.is_terminal(), "no event of a lost execution follows");
+        assert_eq!(status.liveness(), SessionLiveness::Dormant);
+        assert_eq!(
+            status.resources_released(),
+            SessionStatus::Stopped.resources_released(),
+            "`interrupted` reads like `stopped` on the resource axis"
+        );
+        assert_eq!(
+            ah_domain_types::TaskState::from(status.clone()),
+            ah_domain_types::TaskState::Stopped
+        );
+
+        // The tag is the variant's position: every older variant keeps its
+        // own, and `interrupted` takes the next one after `reclaimed`.
+        for (tag, status) in SessionStatus::all().iter().enumerate() {
+            let bytes = status.as_ssz_bytes();
+            assert_eq!(
+                bytes,
+                vec![u8::try_from(tag).expect("tag fits")],
+                "{status}"
+            );
+            assert_eq!(
+                &SessionStatus::from_ssz_bytes(&bytes).expect("decode"),
+                status
+            );
+        }
+        assert_eq!(SessionStatus::Reclaimed.as_ssz_bytes(), vec![12]);
+        assert_eq!(SessionStatus::Interrupted.as_ssz_bytes(), vec![13]);
     }
 
     fn repo_free_draft() -> DraftCreate {

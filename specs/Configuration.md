@@ -1469,7 +1469,10 @@ auto-answer = ["questions", "permissions"]   # set of categories AH may answer a
   Allowed values:
   - `questions` — synchronous `agentQuestion`s the agent asks (free-form / choice).
   - `permissions` — tool/approval gates (ACP `request_permission`, policy gates, sudo-style
-    approvals).
+    approvals). Answering a gate needs this category; `questions` alone never permits it
+    ([Agent-Question-Automation.md → Answering a permission gate](Agent-Question-Automation.md#answering-a-permission-gate)).
+  - (`questions` likewise needs its own category: `permissions` alone does not answer a
+    question.)
   - `feedback` — async feedback requests.
   - `product-decisions` — the Manager decides an open product question itself.
   - `safety-prompts` — a third-party agent's **own** confirmation for a destructive command
@@ -1542,6 +1545,42 @@ after the layers merge. An invalid value in any layer is an error naming that la
 higher layer overrides it. The modes, the fire margin and what the Manager may do at the
 deadline are specified in
 [Inbox-Prioritization.md → Deadline-anchored timing](Inbox-Prioritization.md#deadline-anchored-timing).
+
+`manager.agent` and `manager.model` choose the agent software and model of the server's Manager
+session, the ordinary agent session the evaluation scheduler starts or continues to evaluate a
+waiting item (operator decision, 2026-11-10;
+[Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler)):
+
+```toml
+[manager]
+agent = "claude"   # spelled as --agent spells it; default: the user's default agent
+model = "opus"     # default: that default-agents entry's model, else the agent's own default
+```
+
+- `manager.agent`: **Flag** `--manager-agent`, **ENV** `AH_MANAGER_AGENT`. Default: the user's
+  configured default agent, the first `default-agents` entry whose agent CLI is installed on the
+  host, as `ah session new` resolves it.
+- `manager.model`: **Flag** `--manager-model`, **ENV** `AH_MANAGER_MODEL`. Default: the model of
+  that same `default-agents` entry; when it names none, the agent's own default.
+- **Precedence**: the standard chain. The server and the daemon read both from the host's layers.
+  With neither key set and no installed `default-agents` entry there is no Manager session, and
+  the scheduler does not run; the server logs why.
+
+The Manager acts in time to use the warm cache (operator decision, 2026-11-10;
+[Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler)): an
+item's first elapsed evaluation fires at its cache lifetime minus the fire margin after it entered
+the inbox, about 50 minutes for a Claude Code subscription's 1-hour cache, and about 4 minutes
+for a 5-minute API cache. The two keys of that schedule (operator decision, 2026-11-11):
+
+```toml
+[manager]
+acting-lifetime = "1h"   # the cache lifetime acted within when the server has no estimate
+acting-bias = 0.5        # 0.0..=1.0; after an evaluation that defers, the bias it waits for next
+```
+
+`acting-lifetime` is the fallback `L` used only when the server has no warmth estimate for the
+session. `acting-bias` applies only to re-planning an item after an evaluation that deferred; the
+first evaluation is always at the acting point.
 
 ☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in
 [Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):
@@ -2728,6 +2767,40 @@ reporting off with `enabled = false` and
 force-on. `AH_DISABLE_BREAKAGE_REPORTS` (any value) and `DO_NOT_TRACK=1`
 disable reporting in a process; both are read by hand, since the `AH_*`
 mapping does not map nested keys.
+
+### `[telemetry]` Section
+
+OpenTelemetry export (`[telemetry.otel]`, `OtelConfig`,
+`crates/ah-config-types/src/telemetry.rs`). The keys, validation and
+behaviour are
+[OpenTelemetry-Observability-Export.md](OpenTelemetry-Observability-Export.md)
+§ "Turnkey Vendor Presets & Configuration" and § "Exporter Lifecycle". Which
+layers decide the table depends on the process:
+
+- **An `ah` command** resolves it from its layered configuration and hands it
+  to what it launches (`AH_TELEMETRY_OTEL`). A table it inherited instead is
+  still bound by the `enforced` pins of its own `configured`-tier layers
+  ([Non-overridable pins](#non-overridable-pins-generalized)), so an
+  `AH_TELEMETRY_OTEL` exported in a shell cannot override an organization's
+  pinned endpoint.
+- **The daemon** reads it once, at startup, from the host's own layers
+  (system, user, environment), never from a workspace or repository its
+  working directory is in, and ignores an inherited `AH_TELEMETRY_OTEL`: it
+  is shared by every repository on the host (the rule
+  `daemon.idle-timeout-secs` follows).
+- **A session the daemon launches** gets the table of its own configuration
+  (its organization's and team's database layers over its workspace's file
+  layers, with their pins), and never the daemon's.
+
+The table is an ordinary preference, not a
+[security-critical key](#security-critical-keys-and-the-monotonic-policy-floor):
+a repository's `.agents/config.toml` may set it for its own sessions,
+credential references included. Whether its endpoint, credential references
+and content switches should be, as `breakage-reports.endpoint` is, is an open
+policy question
+(`issues/2026-11-10-a-repository-telemetry-otel-table-chooses-where-its-sessions-export-and-which-secrets-they-send.org`).
+Until it is settled, an organization that must control the export route pins
+the table (`enforced = ["telemetry.otel"]`) in a trusted layer.
 
 ### `[plugin-host]` Section
 

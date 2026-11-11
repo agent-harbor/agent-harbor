@@ -305,6 +305,45 @@ pub struct SessionAgentQuestionOption {
     /// Optional recommendation hint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended: Option<bool>,
+    /// The ACP permission kind the option was offered as, set only on the
+    /// options of a permission gate (an ACP `session/request_permission`).
+    /// A question whose options carry it is a permission gate
+    /// (`specs/Agent-Question-Automation.md` § "Answering a permission gate").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<PermissionOptionKind>,
+}
+
+/// The kind of an option a permission gate offers, as ACP's
+/// [`PermissionOptionKind`](https://agentclientprotocol.com/protocol/tool-calls#permission-options)
+/// names it. Answering a gate maps the answer onto these
+/// (`specs/Agent-Question-Automation.md` § "Answering a permission gate").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionOptionKind {
+    /// Allow the operation this once.
+    AllowOnce,
+    /// Allow it, and operations like it from now on.
+    AllowAlways,
+    /// Reject the operation this once.
+    RejectOnce,
+    /// Reject it, and operations like it from now on.
+    RejectAlways,
+}
+
+impl PermissionOptionKind {
+    /// Whether choosing the option lets the operation run.
+    pub const fn allows(self) -> bool {
+        matches!(self, Self::AllowOnce | Self::AllowAlways)
+    }
+}
+
+impl SessionAgentQuestionOption {
+    /// Whether `options` are a permission gate's: any of them carries a
+    /// permission kind.
+    pub fn is_permission_gate(options: &[SessionAgentQuestionOption]) -> bool {
+        options.iter().any(|option| option.permission.is_some())
+    }
 }
 
 /// One LLM request's usage record (`specs/LLM-Request-Capture.md` LRC-AREQ1),

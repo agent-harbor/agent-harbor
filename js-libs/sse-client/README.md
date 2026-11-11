@@ -108,6 +108,7 @@ const finalStatus = await waitForSessionCompletion(
 
 console.log('Session finished with status:', finalStatus);
 // finalStatus will be one of: 'completed', 'failed', 'cancelled', 'stopped',
+// 'interrupted' (a lost execution),
 // 'finished' (work ended, resources still held) or 'reclaimed' (resources released)
 ```
 

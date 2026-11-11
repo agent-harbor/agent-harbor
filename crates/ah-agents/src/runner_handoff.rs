@@ -30,6 +30,13 @@ pub const MAX_HANDOFF_BYTES: u64 = 4 * 1024 * 1024;
 /// The state word of a manifest whose runner has stopped writing.
 pub const MANIFEST_STATE_FINAL: &str = "final";
 
+/// The state word of a manifest whose runner writes the session.
+pub const MANIFEST_STATE_RUNNING: &str = "running";
+
+/// The state word of a new runner's manifest once its resumed agent is
+/// confirmed (`specs/Live-Upgrades.md` § Stop and resume, step 6).
+pub const MANIFEST_STATE_RESUMED: &str = "resumed";
+
 /// What a runner hands to the next generation of the same session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Handoff {
@@ -57,6 +64,58 @@ pub struct Handoff {
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
+    /// The old runner's recorder settings, so the successor is the same kind
+    /// of recorder with the same daemon link.
+    #[serde(default)]
+    pub recorder: RecorderLaunch,
+    /// Where the adopting runner writes its generation manifest, which the old
+    /// runner watches for `resumed`. Absent: the runners directory's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_manifest: Option<PathBuf>,
+}
+
+/// The settings of the old runner's `ah agent record` that its successor
+/// repeats (`specs/Live-Upgrades.md` § Stop and resume, step 4). Everything a
+/// launch derives again for itself (sockets it binds, the monitor, the files
+/// it places) is left out; so is anything naming the old agent version.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecorderLaunch {
+    /// `--passthrough`.
+    #[serde(default)]
+    pub passthrough: bool,
+    /// `--headless`.
+    #[serde(default)]
+    pub headless: bool,
+    /// `--task-manager-socket`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_manager_socket: Option<String>,
+    /// `--agent-software`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_software: Option<String>,
+    /// `--agent-model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_model: Option<String>,
+    /// `--no-monitoring`.
+    #[serde(default)]
+    pub no_monitoring: bool,
+    /// `--non-interactive`.
+    #[serde(default)]
+    pub non_interactive: bool,
+    /// `--hooks-available`.
+    #[serde(default)]
+    pub hooks_available: bool,
+    /// `--process-timeouts-mode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_timeouts_mode: Option<String>,
+    /// `--brotli-q`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brotli_q: Option<u32>,
+    /// The old runner delivered its events on the task manager's socket
+    /// directly (`AH_TASK_MANAGER_DIRECT_SOCKET=1`). That variable is one the
+    /// successor's spawn withholds with the rest of the session's, so the
+    /// choice travels here.
+    #[serde(default)]
+    pub direct_events: bool,
 }
 
 /// The identities of what the session's launch provisioned.
@@ -98,6 +157,11 @@ pub enum HandoffError {
 #[derive(Debug, Clone, Deserialize)]
 pub struct PredecessorManifest {
     pub pid: u32,
+    /// The runner process's start time (`/proc/<pid>/stat` field 22), where
+    /// the platform has one: with `pid` it names the process, so a pid that
+    /// another process now holds is not the runner.
+    #[serde(default)]
+    pub process_start_ticks: Option<u64>,
     /// The session the manifest belongs to, when it says.
     #[serde(default)]
     pub session_id: Option<String>,
@@ -201,6 +265,7 @@ impl Handoff {
             ("predecessor_manifest", Some(&handoff.predecessor_manifest)),
             ("session_socket", Some(&handoff.session_socket)),
             ("recording", handoff.recording.as_ref()),
+            ("runner_manifest", handoff.runner_manifest.as_ref()),
             ("workspace", handoff.adopted.workspace.as_ref()),
         ];
         for (name, path) in paths {
@@ -215,10 +280,11 @@ impl Handoff {
     /// writing: its manifest says `final`, or its process is gone (a runner
     /// that died mid-upgrade, whose hand-off the daemon completes). Only one
     /// generation writes the `.ahr` and the session socket at a time.
-    /// `process_alive` tells whether a pid still runs.
+    /// `process_alive` tells whether the process with this pid and start time
+    /// (when the manifest has one) still runs.
     pub fn check_predecessor(
         &self,
-        process_alive: impl Fn(u32) -> bool,
+        process_alive: impl Fn(u32, Option<u64>) -> bool,
     ) -> Result<PredecessorManifest, HandoffError> {
         let path = &self.predecessor_manifest;
         let manifest = read_predecessor(path)?;
@@ -253,7 +319,7 @@ impl Handoff {
                 manifest.runner_generation
             )));
         }
-        if !manifest.is_final() && process_alive(manifest.pid) {
+        if !manifest.is_final() && process_alive(manifest.pid, manifest.process_start_ticks) {
             return Err(HandoffError::PredecessorRunning(format!(
                 "process {} of {} has not written its final manifest",
                 manifest.pid,
@@ -346,6 +412,89 @@ impl Handoff {
     }
 }
 
+/// The file name of `session_id`'s hand-off file beside its manifests:
+/// `{id}.handoff.json`, the id encoded as a manifest's is
+/// (`ah_core::task_manager_wire::runner_manifest_file_name`). No generation is
+/// in it: there is one hand-off at a time, and a daemon completing a failed one
+/// finds it by the session id alone.
+pub fn handoff_file_name(session_id: &str) -> String {
+    let manifest = ah_core::task_manager_wire::runner_manifest_file_name(session_id);
+    let stem = manifest.strip_suffix(".json").unwrap_or(&manifest);
+    format!("{stem}.handoff.json")
+}
+
+/// Rewrite the manifest at `path` as the final state of a runner that has
+/// stopped writing: `state: "final"`, `last_emitted_frame_seq` when known, and
+/// `ended_at_unix_ms`. Every other field stays as the runner wrote it. The
+/// manifest is replaced in one step, owner-only.
+pub fn finalize_manifest(
+    path: &Path,
+    last_emitted_frame_seq: Option<u64>,
+    now_ms: u64,
+) -> std::io::Result<()> {
+    update_manifest(path, |object| {
+        object.insert("state".into(), MANIFEST_STATE_FINAL.into());
+        match last_emitted_frame_seq {
+            Some(seq) => {
+                object.insert("last_emitted_frame_seq".into(), seq.into());
+            }
+            None => {
+                object.remove("last_emitted_frame_seq");
+            }
+        }
+        object.insert("ended_at_unix_ms".into(), now_ms.into());
+        Ok(())
+    })
+}
+
+/// Move the manifest at `path` from `running` to `resumed`: the new runner's
+/// word that the resumed agent is confirmed, which the old runner watches for
+/// (`specs/Live-Upgrades.md` § Stop and resume, step 6). A manifest in any
+/// other state is refused.
+pub fn mark_manifest_resumed(path: &Path, now_ms: u64) -> std::io::Result<()> {
+    update_manifest(path, |object| {
+        match object.get("state").and_then(serde_json::Value::as_str) {
+            Some(MANIFEST_STATE_RUNNING) => {}
+            other => {
+                return Err(std::io::Error::other(format!(
+                    "a manifest in state {other:?} cannot move to {MANIFEST_STATE_RESUMED}"
+                )));
+            }
+        }
+        object.insert("state".into(), MANIFEST_STATE_RESUMED.into());
+        object.insert("resumed_at_unix_ms".into(), now_ms.into());
+        Ok(())
+    })
+}
+
+/// The `state` word of the manifest at `path`; `None` when the file is not
+/// there, is unreadable, or says none.
+pub fn manifest_state(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    value.get("state")?.as_str().map(str::to_string)
+}
+
+/// Read the manifest at `path` as a JSON object, let `change` edit it, and
+/// replace the file with the result in one step, owner-only.
+fn update_manifest(
+    path: &Path,
+    change: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let bytes = std::fs::read(path)?;
+    let mut value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let object = value.as_object_mut().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the manifest is not an object",
+        )
+    })?;
+    change(object)?;
+    let bytes = serde_json::to_vec_pretty(&value).map_err(std::io::Error::other)?;
+    crate::agent_record::write_owner_only(path, &bytes)
+}
+
 /// The manifest at `path`, read like a hand-off file's input is: no link
 /// followed, a regular file, bounded.
 fn read_predecessor(path: &Path) -> Result<PredecessorManifest, HandoffError> {
@@ -408,6 +557,14 @@ mod tests {
             pty_rows: 40,
             command: "claude".into(),
             args: vec!["--resume".into(), "abc".into()],
+            recorder: RecorderLaunch {
+                passthrough: true,
+                headless: true,
+                task_manager_socket: Some("/run/tm.sock".into()),
+                agent_software: Some("claude".into()),
+                ..RecorderLaunch::default()
+            },
+            runner_manifest: None,
         }
     }
 
@@ -454,20 +611,20 @@ mod tests {
 
         manifest(dir.path(), serde_json::json!({"pid": 7, "state": "final"}));
         assert!(
-            next.check_predecessor(|_| true).is_ok(),
+            next.check_predecessor(|_, _| true).is_ok(),
             "final: alive or not"
         );
 
         manifest(dir.path(), serde_json::json!({"pid": 7}));
         assert!(
             matches!(
-                next.check_predecessor(|_| true),
+                next.check_predecessor(|_, _| true),
                 Err(HandoffError::PredecessorRunning(_))
             ),
             "alive and not final"
         );
         assert!(
-            next.check_predecessor(|_| false).is_ok(),
+            next.check_predecessor(|_, _| false).is_ok(),
             "died mid-upgrade"
         );
 
@@ -476,7 +633,7 @@ mod tests {
             serde_json::json!({"pid": 7, "state": "final", "runner_generation": 2}),
         );
         assert!(matches!(
-            next.check_predecessor(|_| false),
+            next.check_predecessor(|_, _| false),
             Err(HandoffError::WrongGeneration(_))
         ));
     }
@@ -503,7 +660,7 @@ mod tests {
             serde_json::json!({"pid": 7, "state": "final", "session_id": "other"}),
         );
         assert!(
-            next.check_predecessor(|_| false)
+            next.check_predecessor(|_, _| false)
                 .unwrap_err()
                 .to_string()
                 .contains("another session")
@@ -513,14 +670,14 @@ mod tests {
             serde_json::json!({"pid": 7, "state": "final", "session_socket": "/elsewhere.sock"}),
         );
         assert!(
-            next.check_predecessor(|_| false)
+            next.check_predecessor(|_, _| false)
                 .unwrap_err()
                 .to_string()
                 .contains("another session socket")
         );
         manifest(dir.path(), serde_json::json!({"pid": 0, "state": "final"}));
         assert!(
-            next.check_predecessor(|_| false)
+            next.check_predecessor(|_, _| false)
                 .unwrap_err()
                 .to_string()
                 .contains("no process")
@@ -531,7 +688,7 @@ mod tests {
         manifest(dir.path(), serde_json::json!({"pid": 7, "state": "final"}));
         std::fs::write(&next.session_socket, b"precious").unwrap();
         assert!(
-            next.check_predecessor(|_| false)
+            next.check_predecessor(|_, _| false)
                 .unwrap_err()
                 .to_string()
                 .contains("not a socket")
@@ -541,7 +698,7 @@ mod tests {
         std::fs::write(&target, b"x").unwrap();
         std::os::unix::fs::symlink(&target, next.recording.as_ref().unwrap()).unwrap();
         assert!(
-            next.check_predecessor(|_| false)
+            next.check_predecessor(|_, _| false)
                 .unwrap_err()
                 .to_string()
                 .contains("not a regular file")
@@ -559,5 +716,136 @@ mod tests {
         ));
         Handoff::claim(&claim, 200, |_| false).unwrap();
         assert_eq!(std::fs::read_to_string(&claim).unwrap(), "200");
+    }
+
+    /// A predecessor is a process, not a number: the manifest's pid with its
+    /// start time. The same pid started at another time is some other process,
+    /// so the runner is gone and the successor may start.
+    #[test]
+    fn a_reused_pid_is_not_the_predecessor() {
+        let dir = tempfile::tempdir().unwrap();
+        let next = handoff(dir.path(), 2);
+        manifest(
+            dir.path(),
+            serde_json::json!({"pid": 7, "process_start_ticks": 1000}),
+        );
+        // The process now at pid 7 started at tick 1000: the runner itself.
+        let runner_itself = |pid: u32, ticks: Option<u64>| pid == 7 && ticks == Some(1000);
+        assert!(matches!(
+            next.check_predecessor(runner_itself),
+            Err(HandoffError::PredecessorRunning(_))
+        ));
+        // Pid 7 now belongs to a process that started at tick 5000.
+        let someone_else = |pid: u32, ticks: Option<u64>| pid == 7 && ticks == Some(5000);
+        assert!(next.check_predecessor(someone_else).is_ok());
+        // A manifest without a start time falls back to the pid alone.
+        manifest(dir.path(), serde_json::json!({"pid": 7}));
+        assert!(matches!(
+            next.check_predecessor(|pid, ticks| pid == 7 && ticks.is_none()),
+            Err(HandoffError::PredecessorRunning(_))
+        ));
+    }
+
+    /// The recorder settings travel in the file; a file written before they
+    /// existed reads as the defaults.
+    #[test]
+    fn the_recorder_settings_round_trip_and_default_when_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("handoff.json");
+        let written = handoff(dir.path(), 2);
+        written.write(&path).unwrap();
+        let read = Handoff::read(&path).unwrap();
+        assert!(read.recorder.passthrough && read.recorder.headless);
+        assert_eq!(
+            read.recorder.task_manager_socket.as_deref(),
+            Some("/run/tm.sock")
+        );
+
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        value.as_object_mut().unwrap().remove("recorder");
+        std::fs::remove_file(&path).unwrap();
+        crate::agent_record::write_owner_only(&path, value.to_string().as_bytes()).unwrap();
+        assert_eq!(
+            Handoff::read(&path).unwrap().recorder,
+            RecorderLaunch::default()
+        );
+    }
+
+    #[test]
+    fn the_hand_off_file_is_named_by_the_encoded_session_id() {
+        assert_eq!(handoff_file_name("s1"), "s1.handoff.json");
+        assert_eq!(handoff_file_name("a/b"), "a%2Fb.handoff.json");
+    }
+
+    /// The old runner's last word: `final`, with the frame sequence the next
+    /// generation continues from, and nothing else of the manifest lost.
+    #[cfg(unix)]
+    #[test]
+    fn the_final_manifest_keeps_the_runners_fields_and_adds_the_sequence() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        manifest(
+            dir.path(),
+            serde_json::json!({"pid": 7, "state": "running", "session_id": "s1", "runner_generation": 1}),
+        );
+        let path = dir.path().join("s1.json");
+        finalize_manifest(&path, Some(41), 1234).unwrap();
+        let read = read_predecessor(&path).unwrap();
+        assert!(read.is_final());
+        assert_eq!(read.last_emitted_frame_seq, Some(41));
+        assert_eq!((read.pid, read.runner_generation), (7, 1));
+        assert_eq!(read.session_id.as_deref(), Some("s1"));
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(value["ended_at_unix_ms"], 1234);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // A runner that knows no sequence leaves the field out.
+        manifest(
+            dir.path(),
+            serde_json::json!({"pid": 7, "state": "running"}),
+        );
+        finalize_manifest(&path, None, 5).unwrap();
+        assert_eq!(
+            read_predecessor(&path).unwrap().last_emitted_frame_seq,
+            None
+        );
+        // A manifest that is not there cannot be finalized.
+        assert!(finalize_manifest(&dir.path().join("none.json"), None, 5).is_err());
+    }
+
+    /// `resumed` is the new runner's confirmation: only a running manifest
+    /// moves to it, and the state is readable by the watcher.
+    #[test]
+    fn a_running_manifest_moves_to_resumed_and_nothing_else_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s1.json");
+        assert_eq!(manifest_state(&path), None, "no file, no state");
+        manifest(
+            dir.path(),
+            serde_json::json!({"pid": 7, "state": "running"}),
+        );
+        assert_eq!(manifest_state(&path).as_deref(), Some("running"));
+        mark_manifest_resumed(&path, 99).unwrap();
+        assert_eq!(manifest_state(&path).as_deref(), Some("resumed"));
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            (value["pid"].as_u64(), value["resumed_at_unix_ms"].as_u64()),
+            (Some(7), Some(99))
+        );
+
+        manifest(dir.path(), serde_json::json!({"pid": 7, "state": "final"}));
+        assert!(
+            mark_manifest_resumed(&path, 99).is_err(),
+            "a final manifest is not resumed"
+        );
+        assert_eq!(manifest_state(&path).as_deref(), Some("final"));
+        std::fs::write(&path, b"{not json").unwrap();
+        assert_eq!(manifest_state(&path), None);
     }
 }
