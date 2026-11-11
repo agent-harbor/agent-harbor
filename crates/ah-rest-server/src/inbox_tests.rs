@@ -310,14 +310,17 @@ async fn test_ni_m3_the_inbox_lists_a_recording_only_session() {
     let state_in = |mode: crate::config::DeploymentMode| {
         let recordings_dir = recordings_dir.clone();
         async move {
-            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig {
-                recordings_dir: Some(recordings_dir),
-                deployment_mode: mode,
-                ..Default::default()
-            })
-            .await
-            .expect("mock dependencies")
-            .into_state()
+            let state =
+                crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig {
+                    recordings_dir: Some(recordings_dir),
+                    deployment_mode: mode,
+                    ..Default::default()
+                })
+                .await
+                .expect("mock dependencies")
+                .into_state();
+            crate::recording_summaries::catch_up(&state).await.expect("recording summaries");
+            state
         }
     };
     let org = ah_local_db::DEFAULT_TENANT_ID;
@@ -376,8 +379,8 @@ async fn test_ni_m3_the_inbox_lists_a_recording_only_session() {
 /// window over recordings (the newest few hundred by modification time). A
 /// parked session stops writing to its recording, so once enough newer
 /// recordings exist the window would drop it although nothing answered it.
-/// The inbox scans every recording; a recording that changes is read again
-/// (here: its session completes and leaves the inbox).
+/// The inbox reads every recording's summary; a recording that changes is
+/// folded again (here: its session completes and leaves the inbox).
 ///
 /// @tag inbox-prioritization
 /// @tag unit
@@ -419,6 +422,7 @@ async fn test_ni_m3_a_parked_recording_older_than_the_list_window_stays_in_the_i
     .await
     .expect("mock dependencies")
     .into_state();
+    crate::recording_summaries::catch_up(&state).await.expect("recording summaries");
     let org = ah_local_db::DEFAULT_TENANT_ID;
     let ids = |inbox: InboxResponse| {
         inbox.items.into_iter().map(|item| item.session.id).collect::<Vec<_>>()
@@ -434,23 +438,24 @@ async fn test_ni_m3_a_parked_recording_older_than_the_list_window_stays_in_the_i
         .expect("inbox");
     assert_eq!(ids(inbox), vec![parked_id]);
 
-    // The session completes: its recording changes and is read again.
+    // The session completes: its recording changes and is folded again.
     writer
         .write_event(parked_id, &status(30, SessionStatus::Completed), 0)
         .expect("write recording event");
     writer.flush_session(parked_id);
+    crate::recording_summaries::catch_up(&state).await.expect("recording summaries");
     let inbox = inbox_for(&state, &FilterQuery::default(), org, None, true)
         .await
         .expect("inbox");
     assert!(ids(inbox).is_empty(), "a completed session is no item");
 }
 
-/// The inbox reads only the recordings of sessions the store does not hold.
-/// The daemon writes a recording for every recorded session, so most
-/// recordings belong to store-backed sessions, and those are the ones that
-/// keep growing: reading them would re-parse every active recording on each
-/// park and release (the cache-expiry notifier reads the inbox on each). A
-/// store-backed session's recording is never parsed, so it is never cached.
+/// The inbox reads no recording: the sessions the store does not hold come
+/// from their recording summaries (`crate::recording_summaries`). The daemon
+/// writes a recording for every recorded session, and those of the active
+/// sessions keep growing; reading them would decode every active recording
+/// on each park and release (the cache-expiry notifier reads the inbox on
+/// each). A store-backed session is not repeated from its recording.
 ///
 /// The store is the mock dependencies' in-memory one, as in
 /// `test_ni_m3_the_inbox_lists_a_recording_only_session`.
@@ -502,8 +507,17 @@ async fn test_ni_m3_the_inbox_does_not_read_the_recordings_of_store_backed_sessi
         }
         writer.flush_session(id);
     }
+    crate::recording_summaries::catch_up(&state).await.expect("recording summaries");
+    let paths = [store_backed.as_str(), recording_only]
+        .map(|id| crate::ahr_events::events_ahr_path(&recordings_dir, id));
+    let decodes = || {
+        paths
+            .each_ref()
+            .map(|path| crate::ahr_events::session_info_decodes::count(path))
+    };
+    let folded = decodes();
 
-    inbox_for(
+    let inbox = inbox_for(
         &state,
         &FilterQuery::default(),
         ah_local_db::DEFAULT_TENANT_ID,
@@ -512,12 +526,9 @@ async fn test_ni_m3_the_inbox_does_not_read_the_recordings_of_store_backed_sessi
     )
     .await
     .expect("inbox");
-    let read = state.inbox.recording_summaries().cached_session_ids();
-    assert!(read.contains(recording_only), "{read:?}");
-    assert!(
-        !read.contains(&store_backed),
-        "the store-backed session's recording was read: {read:?}"
-    );
+    assert_eq!(decodes(), folded, "the inbox decodes no recording");
+    let recorded = inbox.items.iter().filter(|item| item.session.id == recording_only).count();
+    assert_eq!(recorded, 1, "the recording-only session, from its summary");
 }
 
 /// An open question outlives its agent (operator decision, 2026-11-10): a

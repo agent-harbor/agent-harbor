@@ -709,6 +709,15 @@ async fn complete_reimport(
     RecordingsIndexStore::truncate_on(tx.as_mut(), session_id)
         .await
         .map_err(internal)?;
+    // So does the recording summary (Session-Activity-States.md § "Recording
+    // summaries are kept as recordings are written"), kept only where
+    // sessions are listed from their recordings: the release of the events
+    // lock after the commit folds the new recording.
+    if crate::handlers::sessions::allow_unscoped_sessions(state) {
+        ah_local_db::RecordingSummaries::delete_on(tx.as_mut(), session_id)
+            .await
+            .map_err(internal)?;
+    }
     // The session index's entry goes with the recording it was built from
     // (Fleet-Session-Archive.md §4): the new upload's finalize, or the next
     // search, indexes the new recording.
