@@ -627,6 +627,17 @@ impl RecorderTelemetry {
         }
     }
 
+    /// Drop the open command `execution_id` without a span: the process was
+    /// taken for one of the agent's commands and turned out to launch the
+    /// agent (`specs/OpenTelemetry-Observability-Export.md`, `ah.command_exec`),
+    /// so no end will close it.
+    pub fn forget_command(&self, execution_id: &str) {
+        let mut state = self.lock();
+        state.commands.retain(|command| {
+            command.ended_at.is_some() || command.execution.execution_id != execution_id
+        });
+    }
+
     /// Record the reclaimable bytes of the recorder's snapshot `snapshot_id`,
     /// reported by its producer before it is registered; it lands on the
     /// commands whose post snapshot it becomes.
