@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: NI-M3: close the passthrough recorder's follower connections on shutdown (issue 2026-11-08 § Diagnosis), then close NI-M3; operator decisions NI-OD5 and NI-OD6 pending. NI-M2 follow-up: attribute the 75 late continuations and the 42 unattributed task notifications of § Evidence. Then NI-M3: the recorder tails the main and sub-agent transcripts into ClaudeTaskLedger, emits the park only for waiting_on_operator and session.activity.state on every change; the REST server and inbox read it; the stand-in claude plays the scenarios end to end.
+  :next_steps: NI-M4 (the safe checkpoint reads the same state). Operator questions from NI-M3 (§ Hand-off 2026-11-11): reboot SIGTERM as stopped, a non-signal crash exit as failed, session.finished cancelled for a dormant sub-session, remote signal deaths, IDE plugin labels, the origin daemon's copy of a deleted direct session. NI-M2 follow-up: attribute the 75 late continuations and the 42 unattributed task notifications of § Evidence.
   :last_updated: 2026-11-10
   :current_milestone: NI-M3
   :executive_summary: Planned: "needs input" becomes the operator-waiting state only; a session whose sub-agents, background commands or monitors still run is waiting on background work and stays out of the inbox, proven step by step by scenario files.
@@ -111,7 +111,8 @@
 
 ** NI-M3: Recorder, daemon and REST server end to end
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
+   :completed: 2026-11-11
    :depends_on: NI-M2
    :END:
 
@@ -122,8 +123,18 @@
     - [X] The Claude Code session watcher's records reach the ledger. Read again on 2026-11-07, the watcher already forwards every record with its raw line, the ones it does not convert (=queue-operation=, the =system= notices) as =Unknown= events, and the sub-agent transcripts beside the main one; the plan's premise that its parser drops them was wrong. The recorder reads the first part of each record and skips the copy of a record Claude Code wrote again (=ClaudeCodeSessionWatcher::is_record_written_again=), so each record reaches the ledger once.
     - [X] Both recorders (passthrough and native TUI) run the state feed for Claude Code with its watcher: =ClaudeTaskLedger= and the tracker fed every transcript line and the clock once a second, =SessionAwaitingInput= only once waiting_on_operator has held for 5 s, =SessionResumed= when a parked session leaves it, =session.activity.state= on every change (=StatePublisher=, crates/ah-agent-activity/src/state.rs; =SessionStateFeed=, crates/ah-tui/src/record.rs). The ledger alone keeps =sub_agents= then; the LU-M5 hooks are not applied.
     - [X] =state=, =state_source=, =state_since=, =state_counts= and =state_unobservable= (requested by the fleet managers, 2026-11-05, to replace pane scraping): the REST server's session list and detail responses, and so =ah session list --json= / =ah session show --json=, which print them; the inbox fold releases a wait on a non-operator state. On a hub (a single-user server that direct sessions register with and upload their recordings to) the list and detail carry them too, projected from the uploaded recording (2026-11-10, =test_ni_m3_a_session_stopped_on_a_question_waits_in_every_channel=). Not in NI-M3: a multi-tenant server's session list replays no recordings and carries none of them, and a registration carrying its session's last =state= stays with hub-session-identity.
-    - [X] A session stopped on an open question waits in every channel (operator decision, 2026-11-10; Session-Activity-States.md § A question outlives its agent): the recorder publishes =waiting_on_operator=, not =ended=, when the agent exits on a question; the session view projects =awaiting_input= and =state= from the inbox's =WaitFold=, so the session list, the detail (on a hub too) and the inbox agree; a question ends only on an answer or a dismissal (=cancelled=, =reclaimed=). Open decisions for the operator: NI-OD5 (a turn end whose session is =stopped=: ended in the view, kept by the inbox, unchanged) and NI-OD6 (no action dismisses the question of a session nobody will resume).
+    - [X] A session stopped on an open question waits in every channel (operator decision, 2026-11-10; Session-Activity-States.md § A question outlives its agent): the recorder publishes =waiting_on_operator=, not =ended=, when the agent exits on a question; the session view projects =awaiting_input= and =state= from the inbox's =WaitFold=, so the session list, the detail (on a hub too) and the inbox agree; a question ends only on an answer or a dismissal (=cancelled=, =reclaimed=). NI-OD5 and NI-OD6 were decided by the operator on 2026-11-10; see the next two items.
+    - [X] A stop or a lost execution does not end a session (operator decision NI-OD5, 2026-11-10; Session-Activity-States.md § A stop or a lost execution does not end a session): =stopped= is only a deliberate stop; a lost host, terminal or recorder, a daemon restart's reconciliation and an agent killed by a signal nobody sent are the new =interrupted= (appended to the SSZ enum, dormant, resumable). A turn end and a question both survive either in the session list, the detail and the inbox; the view shows =stopped= / =interrupted= (=state_source: session-status=), never =ended=. A later settlement keeps the recorder's dormant status; start-up settles only from a status newer than the latest start.
+    - [X] Abandoning a session is deleting it (operator decision NI-OD6, 2026-11-10; § Abandoning a session is deleting it): no dismiss action and no age limit. =DELETE /api/v1/sessions/{id}= (and =ah session cancel --reason=) takes an optional reason; a deleted session leaves every channel (list, detail, inbox, search, chat history), recording-only sessions included, and is not created again (=deleted.json= marker; a hub answers =410 session_deleted= and the origin daemon stops replicating it). A deleted sub-session's reason reaches its first parent as its =session.finished= (unverified, bounded, a new queue id, final against a later settlement, team-scoped).
+    - [X] The passthrough recorder exits in time: closing the session socket without confirmed retirement joins its followers, so the headless control bridge reads EOF when =run()= returns (=issues/2026-11-08-the-passthrough-claude-recorder-does-not-exit-within-15-s-of-its-agent.org=, resolved).
     - [X] The stand-in =claude= that plays a scenario's steps under the real launcher, recorder, daemon and REST server. All 19 scenarios pass under the native TUI recorder and 17 under the passthrough recorder (the two that draw a question are skipped there: that backend reads no screen); see § Hand-off (2026-11-08).
+
+*** Hand-off (2026-11-11)
+    State: NI-M3 completed; on =agents= (pushed): d9301a22e (NI-OD5 spec), 07f931b5d, 186c62dcf, 8db492777, 2c594009b, ad7dceb44, d6d3cb243 (NI-OD5 code, three adversarial review rounds), 4d41c48eb (the recorder's slow exit), 382bdde7e (merge of origin/agents, with the Live-Upgrades handover: a handed-over runner publishes no terminal status), ab0b5ea24 (NI-OD6 spec), a5557fb19 and f8aed6c6a (NI-OD6 code and its review fixes), 043ae7ef1 (merge).
+    Evidence: the NI-OD5 and NI-OD6 tests below, each red before its fix and red again with the fix reverted (logs kept in the session's scratchpad); after the merge ah-recorder 439/441 (the two failures, a pinned Claude Code settings source and the enforcement veto self-test, also fail on origin/agents), ah-server 301/301, ah-tui 271 focused, ah-cli 116 focused, ah-rest-server 111 focused, WebUI type check; for NI-OD6 ah-rest-server 231 focused, ah-rest-api-contract 392/392, ah-notification-routing 294/294, ah-server 28 focused. =direct_sessions_reach_hub_m20=: 5 of 9 pass; the other 4 fail identically on a155dfdaa, before this work (=issues/2026-11-04-direct-sessions-m20-suite-fails-and-aborts-on-the-host-independent-of-the-signing-change.org=).
+    Open for the operator: (1) a SIGTERM at reboot or logout reads as a deliberate =stopped=; (2) a crash that exits with a code and no signal is =failed=, which ends a turn-end wait, while § States calls a crashed agent =interrupted=; (3) =session.finished= tells a parent =cancelled= for a stopped or interrupted sub-session, which is resumable; (4) a remote agent's signal death reads =failed= (=PtyExit= carries only a code; a wire change); (5) the IDE plugins render =stopped= / =interrupted= as Failed; (6) whether deleting a direct session should also delete the origin daemon's local copy.
+    Known residuals: =crates/ah-tui/src/record.rs= is 62 bytes under the 1 MiB pre-commit limit and needs a wider split; a handed-over =ah agent start= runner returns =Ok=, so its =LaunchSettlement= would mark the row =completed= (upstream, predates NI-OD5); the NI-OD6 notice goes to the first parent, which for an =ah review= reviewer is the review-run node; a failed publish to the parent after a deletion is not retried; the B3 test drives the settlement seam, not a running child.
+    Next: NI-M4.
 
 *** Hand-off (2026-11-10)
     State: on =agents=: 0e6160fd7 (spec, "an open question outlives its agent", operator decision 2026-11-10: Session-Activity-States.md § States, § A question outlives its agent, NI-OD5, NI-OD6; Inbox-Prioritization.md and Agent-Question-Automation.md cross-reference it), e418a6c21 (a session stopped on a question waits in every channel: recorder precedence, the inbox's =WaitFold= release rule, the session view projecting from the same fold), 15ca5abc1 (the NI-M1 count: 13 misreported scenarios since =subagent_tool_use_during_a_question=, failing on agents since 2026-11-08). Two adversarial review passes; the first found that ending turn-end waits on =stopped= widened the inbox's scope, so turn ends keep each channel's previous rule (NI-OD5).
@@ -178,6 +189,36 @@
     - test_name: test_ni_m3_an_open_question_outlives_the_agents_exit
       description: The recorder's state stays waiting_on_operator when the agent exits with a question or permission prompt open.
       status: passing (2026-11-10; failed before the fix with ended)
+    - test_name: test_ni_m3_an_open_question_outlives_the_agent_and_a_turn_end_does_not
+      description: (NI-OD5 update) a turn end is released by every final status but stopped and interrupted, and not by a published ended.
+      status: passing (2026-11-11)
+    - test_name: test_ni_od5_a_turn_end_outlives_a_stop_and_a_lost_execution
+      description: The inbox fold keeps a turn end and a question through stopped and interrupted, shows them as such once nothing waits, and takes a wait's source and counts from its own execution.
+      status: passing (2026-11-11; failed before the fix)
+    - test_name: test_ni_od5_a_stopped_or_interrupted_session_waits_or_shows_its_status_in_every_channel
+      description: On a hub (SQLite store, the real start-up reconciliation), a turn-end session whose host dies stays waiting and resumable in the list, the detail and the inbox; a deliberate stop shows stopped; neither reads ended.
+      status: passing (2026-11-11; failed with inbox.rs reverted)
+    - test_name: test_ni_od5_a_recorded_launch_keeps_its_recorders_dormant_status
+      description: A recorded launch's settlement keeps the recorder's stopped or interrupted, also while the row still reads running; a daemon's earlier interrupted is still replaced.
+      status: passing (2026-11-11; failed before the fix)
+    - test_name: test_ni_od5_a_status_event_older_than_the_latest_resume_does_not_settle_the_row
+      description: Start-up reconciliation settles a row only from a status newer than its latest start or revival.
+      status: passing (2026-11-11; failed before the fix)
+    - test_name: test_ni_od5_a_recorder_lost_to_a_read_error_is_interrupted
+      description: A recorder lost to a clean EOF or a read error is marked interrupted; an operator's stopped or cancelled row gets no marker.
+      status: passing (2026-11-11; failed before the fix)
+    - test_name: test_followers_read_eof_when_run_returns_without_confirmed_retirement
+      description: A session-socket follower reads EOF once run() returns without confirmed retirement (the passthrough recorder's slow exit); end to end, passthrough_claude_stop_hook_projects_awaiting_input_into_session_show passes in 16.9 s.
+      status: passing (2026-11-10; failed before the fix and with it reverted)
+    - test_name: test_ni_od6_a_deleted_session_is_in_no_channel_whatever_its_status
+      description: Deleting a session waiting on a question or a turn end while stopped, interrupted or completed, or one that exists only as a recording, removes it from the list, the detail and the inbox, also after a server restart.
+      status: passing (2026-11-11; failed before the fix)
+    - test_name: test_ni_od6_a_deleted_direct_session_is_not_registered_again
+      description: A hub answers 410 session_deleted to a deleted direct session's registration, append and finalize; a_session_deleted_on_the_hub_is_not_replicated_again (ah-server) shows the origin daemon stops.
+      status: passing (2026-11-11; failed before the fix)
+    - test_name: test_ni_od6_deleting_a_sub_session_tells_its_parent_why
+      description: A deleted sub-session's reason reaches its first parent as session.finished (also past an earlier notice, final against a later settlement, kept outcome, team-scoped); session_cancel_reason_reaches_the_parent_of_a_deleted_sub_session runs it through ah session cancel --reason.
+      status: passing (2026-11-11; failed before the fix)
 
 ** NI-M4: The safe checkpoint reads the same state
    :PROPERTIES:
