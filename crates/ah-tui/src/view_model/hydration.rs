@@ -86,7 +86,14 @@ pub fn recorded_usage_events<'a>(
             }
             _ => None,
         })
-        .filter(|event| matches!(event, ContractSessionEvent::LlmUsage(_)))
+        // The usage records, and the agent's reports of its own session (the
+        // cost popup's cross-check, LRC-AREQ2).
+        .filter(|event| {
+            matches!(
+                event,
+                ContractSessionEvent::LlmUsage(_) | ContractSessionEvent::AgentSessionReport(_)
+            )
+        })
         .map(session_event_from_contract)
         .collect()
 }

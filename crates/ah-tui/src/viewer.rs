@@ -208,73 +208,124 @@ pub(crate) fn render_view_frame(
     render_session_viewer(frame, view_model, &mut hit_registry, theme);
 }
 
-/// The standalone viewer's context figure and its breakdown popup
-/// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3, § Context breakdown,
-/// § Popups), for the `.ahr` replay viewer (`ah agent replay --viewer`).
+/// The standalone viewer's usage segments and their popups
+/// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3, SVSB-AREQ6,
+/// SVSB-AREQ10, § Context breakdown, § Cost popup, § Popups), for the `.ahr`
+/// replay viewer (`ah agent replay --viewer`).
 ///
 /// It owns the view's usage source (the recording's records, counted by
 /// [`SessionUsage`], the one place a viewer counts them) and the status row's
 /// hit zones of the last frame, as the row registered them
-/// (`render_session_viewer`), so a click on `N% ctx` lands on exactly the
-/// cells it is drawn in. The popup is the one the switchable views draw
-/// ([`crate::view::context_breakdown::render_context_popup`]) from the same
-/// [`crate::view_model::context_breakdown::ContextBreakdownViewModel`]: while
-/// it is open it takes every key, and `Esc` or a click outside closes it.
+/// (`render_session_viewer`), so a click on `N% ctx`, the cost or the
+/// spending rate lands on exactly the cells they are drawn in. The popups
+/// are the ones the switchable views draw
+/// ([`crate::view::context_breakdown::render_context_popup`],
+/// [`crate::view::cost_popup::render_cost_popup`]) from the same view
+/// models: while one is open it takes every key, and `Esc` or a click
+/// outside closes it.
 #[derive(Debug)]
 pub struct ViewerContextBreakdown {
     usage: crate::view_model::context_breakdown::SessionUsage,
     hits: HitTestRegistry<SessionViewerMouseAction>,
     popup: bool,
     popup_rect: Option<ratatui::layout::Rect>,
+    cost_popup: bool,
+    cost_rects: Option<crate::view::cost_popup::CostPopupRects>,
+    /// Where the cost popup's checkbox persists its choice
+    /// (`tui.status-bar.cost`); `None` keeps it for this viewer only.
+    cost_config_path: Option<std::path::PathBuf>,
+}
+
+/// The one-row status bar of a standalone viewer whose session uses the
+/// settings of `settings`: the shown figure and the rate window, applied to
+/// `usage`.
+fn apply_cost_settings(
+    usage: &mut crate::view_model::context_breakdown::SessionUsage,
+    settings: &Settings,
+) {
+    usage.set_cost_choice(settings.status_bar_cost());
+    usage.set_cost_rate_window(settings.status_bar_cost_rate_window_minutes());
 }
 
 impl Default for ViewerContextBreakdown {
-    /// No usage source: no `N% ctx`, no popup.
+    /// No usage source: no `N% ctx`, no cost, no popup.
     fn default() -> Self {
         Self::new(Default::default())
     }
 }
 
 impl ViewerContextBreakdown {
-    /// The breakdown of the view whose usage source is `usage`.
+    /// The segments of the view whose usage source is `usage`, with the
+    /// default cost settings.
     pub fn new(usage: crate::view_model::context_breakdown::SessionUsage) -> Self {
+        Self::with_settings(usage, &Settings::default())
+    }
+
+    /// [`Self::new`] showing the figure and rate window `settings` configure;
+    /// the cost popup's checkbox writes to their configuration file.
+    pub fn with_settings(
+        mut usage: crate::view_model::context_breakdown::SessionUsage,
+        settings: &Settings,
+    ) -> Self {
+        apply_cost_settings(&mut usage, settings);
         Self {
             usage,
             hits: HitTestRegistry::new(),
             popup: false,
             popup_rect: None,
+            cost_popup: false,
+            cost_rects: None,
+            cost_config_path: settings.status_bar_config_path.clone(),
         }
     }
 
-    /// Show the usage source's `N% ctx` in `view_model`'s status row (none
-    /// when no source is attached).
-    pub fn apply_to(&self, view_model: &mut SessionViewerViewModel) {
-        view_model.set_footer_context_percent(self.usage.context_percent());
+    /// The view's usage source.
+    pub fn usage(&self) -> &crate::view_model::context_breakdown::SessionUsage {
+        &self.usage
     }
 
-    /// Whether the popup is open.
+    /// See [`Self::usage`] (a pinned clock in tests).
+    pub fn usage_mut(&mut self) -> &mut crate::view_model::context_breakdown::SessionUsage {
+        &mut self.usage
+    }
+
+    /// Show the usage source's `N% ctx` and cost segments in `view_model`'s
+    /// status row (none when no source is attached).
+    pub fn apply_to(&self, view_model: &mut SessionViewerViewModel) {
+        view_model.set_footer_context_percent(self.usage.context_percent());
+        view_model.set_footer_cost(self.usage.cost_segment());
+    }
+
+    /// Whether the context breakdown popup is open.
     pub fn popup_open(&self) -> bool {
         self.popup
     }
 
+    /// Whether the cost popup is open.
+    pub fn cost_popup_open(&self) -> bool {
+        self.cost_popup
+    }
+
     /// Draw `view_model`'s frame, keeping its status row's hit zones, then
-    /// the popup above `N% ctx` while it is open.
+    /// the open popup above its segment. The segments are refreshed first:
+    /// the spending rate moves with the clock.
     pub fn render(
         &mut self,
         frame: &mut Frame,
         view_model: &mut SessionViewerViewModel,
         theme: &Theme,
     ) {
+        self.apply_to(view_model);
         self.hits.clear();
         render_session_viewer(frame, view_model, &mut self.hits, theme);
         self.popup_rect = None;
+        self.cost_rects = None;
+        let anchor = |action: fn(&SessionViewerMouseAction) -> bool| {
+            self.hits.zones().iter().find(|zone| action(&zone.action)).map(|zone| zone.rect)
+        };
         if self.popup {
-            let anchor = self
-                .hits
-                .zones()
-                .iter()
-                .find(|zone| matches!(zone.action, SessionViewerMouseAction::OpenContextBreakdown))
-                .map(|zone| zone.rect);
+            let anchor =
+                anchor(|action| matches!(action, SessionViewerMouseAction::OpenContextBreakdown));
             self.popup_rect = Some(crate::view::context_breakdown::render_context_popup(
                 frame,
                 frame.area(),
@@ -282,39 +333,78 @@ impl ViewerContextBreakdown {
                 self.usage.breakdown(),
                 theme,
             ));
+        } else if self.cost_popup {
+            let anchor = anchor(|action| matches!(action, SessionViewerMouseAction::OpenCostPopup));
+            let model = crate::view_model::cost_popup::CostPopupViewModel::from_usage(&self.usage);
+            self.cost_rects = Some(crate::view::cost_popup::render_cost_popup(
+                frame,
+                frame.area(),
+                anchor,
+                &model,
+                theme,
+            ));
         }
     }
 
-    /// A left click at (`column`, `row`): on `N% ctx` it opens the popup;
-    /// while the popup is open, a click outside it closes it and one inside
-    /// does nothing else. Returns whether the click was taken.
+    /// The cost popup's **Show real cost** checkbox: switch the shown figure
+    /// and persist it when the settings came from configuration.
+    pub fn toggle_real_cost(&mut self) {
+        let choice = self.usage.cost_view().choice.other();
+        self.usage.set_cost_choice(choice);
+        if let Some(path) = &self.cost_config_path {
+            if let Err(error) = crate::settings::persist_status_bar_cost(path, choice) {
+                tracing::warn!(%error, path = %path.display(), "could not persist tui.status-bar.cost");
+            }
+        }
+    }
+
+    /// A left click at (`column`, `row`): on `N% ctx` it opens the
+    /// breakdown, on the cost or the spending rate the cost popup; while a
+    /// popup is open, a click outside it closes it, one on the cost popup's
+    /// checkbox toggles it, and any other inside does nothing else. Returns
+    /// whether the click was taken.
     pub fn handle_click(&mut self, column: u16, row: u16) -> bool {
+        let contains = |r: ratatui::layout::Rect| {
+            column >= r.x && column < r.x + r.width && row >= r.y && row < r.y + r.height
+        };
         if self.popup {
-            let inside = self.popup_rect.is_some_and(|r| {
-                column >= r.x && column < r.x + r.width && row >= r.y && row < r.y + r.height
-            });
-            if !inside {
+            if !self.popup_rect.is_some_and(contains) {
                 self.close();
             }
             return true;
         }
-        match self.hits.hit_test(column, row) {
-            Some(hit) if matches!(hit.action, SessionViewerMouseAction::OpenContextBreakdown) => {
+        if self.cost_popup {
+            match self.cost_rects {
+                Some(rects) if rects.checkbox.is_some_and(contains) => self.toggle_real_cost(),
+                Some(rects) if contains(rects.popup) => {}
+                _ => self.close(),
+            }
+            return true;
+        }
+        match self.hits.hit_test(column, row).map(|hit| hit.action.clone()) {
+            Some(SessionViewerMouseAction::OpenContextBreakdown) => {
                 self.popup = true;
+                true
+            }
+            Some(SessionViewerMouseAction::OpenCostPopup) => {
+                self.cost_popup = true;
                 true
             }
             _ => false,
         }
     }
 
-    /// A key: while the popup is open it takes every key and `Esc` closes
-    /// it; otherwise `keys:toggle-context-sidebar` (`F2`) opens it when the
-    /// row shows `N% ctx` (the post-record viewer keeps its bare keys,
+    /// A key: while a popup is open it takes every key and `Esc` closes it
+    /// (`Space` or `Enter` toggles the cost popup's checkbox); otherwise
+    /// `keys:toggle-context-sidebar` (`F2`) opens the breakdown when the row
+    /// shows `N% ctx` (the post-record viewer keeps its bare keys,
     /// `specs/ah-agent-record.md` §6.0.5). Returns whether the key was taken.
     pub fn handle_key(&mut self, key: &KeyEvent) -> bool {
-        if self.popup {
-            if key.code == KeyCode::Esc {
-                self.close();
+        if self.popup || self.cost_popup {
+            match key.code {
+                KeyCode::Esc => self.close(),
+                KeyCode::Char(' ') | KeyCode::Enter if self.cost_popup => self.toggle_real_cost(),
+                _ => {}
             }
             return true;
         }
@@ -332,6 +422,8 @@ impl ViewerContextBreakdown {
     fn close(&mut self) {
         self.popup = false;
         self.popup_rect = None;
+        self.cost_popup = false;
+        self.cost_rects = None;
     }
 }
 
@@ -486,7 +578,18 @@ impl ViewerEventLoop {
     /// Attach the view's usage source (the recording's usage records): the
     /// status row shows its `N% ctx`, which opens the breakdown.
     pub fn set_session_usage(&mut self, usage: crate::view_model::context_breakdown::SessionUsage) {
-        self.context = ViewerContextBreakdown::new(usage);
+        self.set_session_usage_with_settings(usage, &Settings::default());
+    }
+
+    /// [`Self::set_session_usage`] showing the cost figure and rate window
+    /// `settings` configure (`tui.status-bar.cost`,
+    /// `tui.status-bar.cost-rate-window`).
+    pub fn set_session_usage_with_settings(
+        &mut self,
+        usage: crate::view_model::context_breakdown::SessionUsage,
+        settings: &Settings,
+    ) {
+        self.context = ViewerContextBreakdown::with_settings(usage, settings);
         self.context.apply_to(&mut self.view_model);
     }
 

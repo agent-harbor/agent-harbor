@@ -1439,6 +1439,8 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionGitCommitPatchId(_) => "session_git_commit_patch_id",
         SessionEvent::AgentCacheReport(_) => "agent_cache_report",
         SessionEvent::LlmUsage(_) => "llm_usage",
+        SessionEvent::AgentSessionReport(_) => "agent_session_report",
+        SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
     }
 }
 
@@ -1636,6 +1638,15 @@ fn event_label(event: &SessionEvent) -> String {
             (true, Some(expires_at)) => format!("Agent cache report: warm until {expires_at}"),
             _ => "Agent cache report: cold".to_string(),
         },
+        SessionEvent::AgentSessionReport(event) => format!(
+            "Agent session report: {} {}",
+            String::from_utf8_lossy(&event.agent),
+            String::from_utf8_lossy(&event.native_session_id)
+        ),
+        SessionEvent::LlmUsageTiming(event) => format!(
+            "Usage timing: {}",
+            String::from_utf8_lossy(&event.request_id)
+        ),
         SessionEvent::LlmUsage(event) => format!(
             "LLM usage: {} {} ({})",
             String::from_utf8_lossy(&event.model),

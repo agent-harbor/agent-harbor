@@ -1,0 +1,123 @@
+#+TITLE: The recorder cannot name the session a codex resume --last or opencode --continue launch continues, so it has no lineage total
+
+* Issue
+  :PROPERTIES:
+  :status: open blocked on an operator decision on a rule-4 exception
+  :recorded: 2026-11-10
+  :observed_in: agent-harbor @ 21210bc43 + Status-Row-And-Cost-Meter M5 (status-bar)
+  :area: specs/AHR-Event-Fusion.md (Native Session Ownership Invariant), crates/ah-agents/src/session_watchers/recorder_ingest.rs, crates/ah-tui/src/lineage.rs
+  :END:
+
+* Observed
+
+  The lineage total of a resumed conversation is found through the agent's
+  own session id (LRC-AREQ2 "As implemented (M5)"). A launch that names its
+  session in its arguments (=codex resume <uuid>=, =codex exec resume
+  <uuid>=, =opencode --session <id>= / =-s <id>= / =--session=<id>=)
+  reports that id from the arguments (=lineage::launch_named_session=,
+  =source: launch-arguments=), reading no native session file.
+
+  A launch that continues "the most recent session" names none:
+
+  - =codex resume --last= (and =codex exec resume --last=): Codex picks the
+    most recently updated thread of the working directory among the
+    interactive sources (=latest_session_lookup_params= in
+    =third-party/codex/codex-rs/tui/src/lib.rs=: =sort_key: UpdatedAt=,
+    =INTERACTIVE_SESSION_SOURCES= unless =--include-non-interactive=), then
+    appends to that thread's existing rollout
+    (=RolloutRecorderParams::Resume=, =open_rollout_for_append= in
+    =third-party/codex/codex-rs/rollout/src/recorder.rs=), writing no new
+    =session_meta=.
+  - =opencode --continue= / =-c= ("continue the last session", OpenCode
+    1.14.31's CLI): OpenCode continues the most recently updated session
+    and adds the new turn to its existing session file or =session= row.
+
+  Which session that is can only be read from the agent's native home, and
+  the continued session's file or row existed before the launch. The
+  recorder's watcher never reads a pre-launch session
+  (=prepare_recorder_session_watcher_resuming='s baseline), so such a
+  launch reports no native id: its session has no lineage total, not even a
+  partial one, and the agent's later turns in that session are not
+  ingested.
+
+* Expected
+
+  specs/LLM-Request-Capture.md LRC-AREQ2: "A conversation resumed from an
+  earlier session (=--resume=) also has a lineage total", for every agent.
+
+  specs/AHR-Event-Fusion.md § Native Session Ownership Invariant, rule 4:
+  "Without an expected native session ID supplied by the launcher, every
+  ordinary session file in that baseline is ineligible even if it is
+  replaced or appended after launch." Its only exception is a transcript
+  the launcher names with =--follow-native-session=. Nothing lets the
+  recorder decide, from the native home, which pre-launch session a launch
+  continues. Meeting LRC-AREQ2 for these launches needs an exception to
+  rule 4, which loosens a security invariant: an operator decision.
+
+* Evidence
+
+  - Code reading of the cited Codex and OpenCode sources and of
+    =recorder_ingest.rs=.
+  - An implementation of the proposal below passed watcher-level tests (a
+    continued rollout followed from its pre-launch length with its header;
+    an OpenCode JSON and SQLite session with only its new messages) and
+    end-to-end tests of =codex resume --last= and =opencode --continue= in
+    both recorder loops, with the session's file existing before launch.
+    It was withdrawn because the rule-4 change it needs is not approved.
+
+* Suggested direction
+
+  Proposed rule text, appended to rule 4 after the =--follow-native-session=
+  exception:
+
+  #+begin_quote
+  A second exception is a session the recorded launch's own arguments
+  continue (=codex resume= / =codex exec resume= with or without a session
+  id or =--last=, =opencode --session= / =--continue=). The recorder names
+  it before the child starts, so the expected native session ID is still
+  supplied before spawn: the ID the arguments give, else the launch
+  workspace's most recently updated top-level session in the baseline, as
+  the agent picks it (only interactive sessions for =codex resume --last=
+  without =--include-non-interactive=; none when two tie). It is followed
+  only when it is the one top-level baseline session of the launch's
+  workspace with that ID that the agent wrote to after the launch started
+  (a rollout grown past its baseline length, as the same object; an
+  OpenCode session file rewritten or given a message, or a shared-store row
+  updated or given a message since the launch), from its state at launch:
+  a rollout from its baseline length with its =session_meta= header sent
+  first, an OpenCode session with only the messages created since the
+  launch. Each forwarded event is revalidated as for the named transcript
+  (same object, same declared session and workspace).
+  #+end_quote
+
+  Design:
+
+  - The session is named before spawn. For "the most recent" forms the
+    recorder picks it as the agent does (Codex: interactive sources only,
+    by update time; OpenCode: the most recently updated top-level session
+    of the directory). If two candidates tie, none is named and nothing is
+    followed (fail closed).
+  - It is followed only after the agent writes to it, and only from its
+    state at launch: a Codex rollout from its pre-launch length (Codex
+    appends with no new header, so the header is read from its first
+    record and sent first); an OpenCode session with a history boundary at
+    the launch's start (only messages created since are forwarded).
+  - The ownership lease on (native home, agent, workspace) still excludes
+    a second recorder; a second launch-valid root session still fails
+    closed.
+
+  Trade-off: an unrecorded process (the user running the agent directly
+  in the same workspace and home) that continues the same session during
+  the recording would have its turns ingested into this recording. That
+  misattribution is what rule 4 was written to prevent; the proposal
+  narrows it to the one session the launch itself continues.
+
+  The alternative is to accept no lineage total for these launches and
+  record that limitation in LRC-AREQ2.
+
+* Related
+
+  - specs/LLM-Request-Capture.md LRC-AREQ2 "As implemented (M5)"
+  - specs/AHR-Event-Fusion.md § Native Session Ownership Invariant
+  - issues/2026-11-10-grok-and-unwatched-agents-report-no-native-session-id-for-the-lineage-total.org
+  - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (M5, deliverable 2)

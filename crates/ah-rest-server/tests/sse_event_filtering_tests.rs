@@ -601,6 +601,8 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionGitCommitPatchId(_) => "SessionGitCommitPatchId",
         SessionEvent::AgentCacheReport(_) => "AgentCacheReport",
         SessionEvent::LlmUsage(_) => "LlmUsage",
+        SessionEvent::AgentSessionReport(_) => "AgentSessionReport",
+        SessionEvent::LlmUsageTiming(_) => "LlmUsageTiming",
     }
 }
 

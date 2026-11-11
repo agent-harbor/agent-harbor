@@ -23,6 +23,9 @@
 //!   row of the lifetime table in `specs/3rd-Party-Agents/Prompt-Caching.md`);
 //! - [`live_usage`]: the live usage records of every request, their roles and
 //!   the de-duplicating ledger consumers read them through (LRC-AREQ1);
+//! - [`session_cost`]: the session cost ledger, both figures and the
+//!   spending rate (LRC-AREQ2), priced with every multiplier of § Pricing
+//!   parity;
 //! - [`warmth`]: a stopped session's cache-warmth estimate
 //!   (`specs/Inbox-Prioritization.md` § "Cache Warmth").
 
@@ -33,6 +36,7 @@ pub mod occupancy;
 pub mod prices;
 pub mod prompt;
 pub mod quota;
+pub mod session_cost;
 pub mod surfaces;
 pub mod usage;
 pub mod warmth;
@@ -42,7 +46,7 @@ pub use observation::{
     AccountCacheAttribution, AccountCacheKey, AccountCacheTracker, AccountCacheTurn,
     CacheObservation, ObservationDecoder, ObservationEncoder, account_switch_cost_delta,
 };
-pub use prices::{CostBreakdown, PriceTable, ResolvedRates};
+pub use prices::{CostBreakdown, PriceTable, PricingModifiers, ResolvedRates, reported_cost_usd};
 pub use prompt::{CacheDirectives, CachePoint};
 pub use quota::{PlanQuota, QuotaStatus};
 pub use surfaces::{
