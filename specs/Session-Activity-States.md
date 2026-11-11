@@ -633,8 +633,13 @@ waiting_on_operator`); a consumer keys on `state` and falls back to
   declaration's `sub_agent_report` becomes "the task ledger (transcript)"
   once a real-agent lab run has measured it (NI-M5; until then the version
   probe would rightly fail an unmeasured report), and its `sub_agents` class
-  is observable only through the ledger; until the ledger runs, the class is
-  unobservable and blocks the checkpoint, as OD-19 (c) requires.
+  is observable through the ledger. Where the ledger does not run (no session
+  watcher, or another recording of the same agent home and workspace holds
+  the native session lease), the recorder builds no state feed: the class is
+  then fed by Claude Code's `SubagentStart` / `SubagentStop` hooks where the
+  recorder takes them (the passthrough recorder, LU-M5), and is otherwise
+  unobservable and blocks the checkpoint, as OD-19 (c) requires. Never is it
+  read as empty because the ledger's classes were assumed to be known.
 
 ## Scenario Files
 
