@@ -3691,6 +3691,30 @@ pub struct InboxResponse {
     pub degraded: Vec<InboxDegradedServer>,
 }
 
+/// `POST /api/v1/inbox/items/{itemId}/claim`: the Manager about to decide
+/// the item (`specs/REST-Service/API.md` § Claim an inbox item).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxClaimRequest {
+    /// The session id of the deciding Manager.
+    pub claimant: String,
+}
+
+/// An inbox item's claim: who holds it and when it lapses. The answer to a
+/// claim that succeeded (`200`), and to one refused because another Manager
+/// holds the item (`409`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxClaim {
+    /// The session id of the Manager holding the claim.
+    pub claimant: String,
+    /// When the claim lapses on its own (10 minutes after it was taken or
+    /// last renewed).
+    pub expires_at: DateTime<Utc>,
+}
+
 /// A connected server missing from a merged inbox, and why.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

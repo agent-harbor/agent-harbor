@@ -8,8 +8,9 @@
 //! and the ranking live in [`crate::inbox`].
 
 use ah_local_db::TenantContext;
-use ah_rest_api_contract::{FilterQuery, InboxResponse};
-use axum::extract::{Extension, Query, State};
+use ah_rest_api_contract::{FilterQuery, InboxClaim, InboxClaimRequest, InboxResponse};
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::StatusCode;
 use axum::response::Json;
 
 use crate::ServerResult;
@@ -67,4 +68,117 @@ pub async fn get_inbox(
         return Ok(Json(inbox));
     }
     Ok(Json(crate::inbox::with_fleet(&state, inbox).await))
+}
+
+/// `DELETE /api/v1/inbox/items/{itemId}/claim`'s query: who releases.
+#[derive(Debug, Default, serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct InboxClaimReleaseQuery {
+    /// The session id of the Manager releasing its claim.
+    pub claimant: String,
+}
+
+/// Whether `item_id` waits in this server's inbox, as the caller's inbox
+/// lists it (the session list's scoping). A claim is for a waiting item: an
+/// item that was answered, or never existed, has nothing to decide.
+async fn item_is_waiting(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    team_ctx: &ah_local_db::TeamContext,
+    item_id: &str,
+) -> ServerResult<bool> {
+    let org_id = tenant_ctx.org_id().as_ref().to_string();
+    let team = team_ctx.team().map(|team| team.as_str());
+    let allow_unscoped = matches!(state.config.deployment_mode, DeploymentMode::SingleUser);
+    let inbox = crate::inbox::inbox_for(
+        state,
+        &FilterQuery::default(),
+        &org_id,
+        team,
+        allow_unscoped,
+    )
+    .await
+    .map_err(|error| ServerError::Internal(format!("the inbox could not be read: {error}")))?;
+    Ok(inbox.items.iter().any(|item| item.id == item_id))
+}
+
+/// The contract form of a claim.
+fn claim_body(claim: &crate::inbox_claims::InboxClaim) -> InboxClaim {
+    InboxClaim {
+        claimant: claim.claimant.clone(),
+        expires_at: i64::try_from(claim.expires_at_ms)
+            .ok()
+            .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+            .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC),
+    }
+}
+
+/// The server's time, in Unix milliseconds, on the clock the evaluation
+/// scheduler runs by, so a claim lapses on the same time line the
+/// scheduler plans on.
+fn now_ms(state: &AppState) -> u64 {
+    u64::try_from(state.cache_warmth.clock().now().timestamp_millis()).unwrap_or_default()
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/inbox/items/{itemId}/claim",
+    params(("itemId" = String, Path, description = "The inbox item's id")),
+    request_body = InboxClaimRequest,
+    responses(
+        (status = 200, description = "Claimed, or renewed by the same claimant", body = InboxClaim),
+        (status = 400, description = "No claimant named"),
+        (status = 404, description = "The item is not waiting"),
+        (status = 409, description = "Another Manager holds the item", body = InboxClaim)
+    ),
+    tag = "sessions"
+)]
+/// Claim a waiting item for the Manager about to decide it
+/// (`specs/REST-Service/API.md` § Claim an inbox item).
+pub async fn claim_inbox_item(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(team_ctx): Extension<ah_local_db::TeamContext>,
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+    Json(request): Json<InboxClaimRequest>,
+) -> ServerResult<(StatusCode, Json<InboxClaim>)> {
+    let claimant = request.claimant.trim();
+    if claimant.is_empty() {
+        return Err(ServerError::BadRequest("a claim names its claimant".into()));
+    }
+    if !item_is_waiting(&state, &tenant_ctx, &team_ctx, &item_id).await? {
+        return Err(ServerError::NotFound(format!(
+            "inbox item {item_id} is not waiting"
+        )));
+    }
+    match state.config.inbox_claims.claim(&item_id, claimant, now_ms(&state)) {
+        Ok(claim) => Ok((StatusCode::OK, Json(claim_body(&claim)))),
+        Err(held) => Ok((StatusCode::CONFLICT, Json(claim_body(&held)))),
+    }
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/v1/inbox/items/{itemId}/claim",
+    params(("itemId" = String, Path, description = "The inbox item's id"), InboxClaimReleaseQuery),
+    responses((status = 204, description = "The caller holds no claim on the item now")),
+    tag = "sessions"
+)]
+/// Release the caller's claim on an item. Idempotent: releasing a claim the
+/// caller does not hold (it lapsed, was released, or is another Manager's)
+/// changes nothing and still answers `204`.
+pub async fn release_inbox_item_claim(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(team_ctx): Extension<ah_local_db::TeamContext>,
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+    Query(query): Query<InboxClaimReleaseQuery>,
+) -> ServerResult<StatusCode> {
+    // Only an item in the caller's inbox is released, as only such an item
+    // is claimed: a caller outside its scope cannot free another
+    // organization's item for a second Manager.
+    if item_is_waiting(&state, &tenant_ctx, &team_ctx, &item_id).await? {
+        state.config.inbox_claims.release(&item_id, query.claimant.trim());
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
