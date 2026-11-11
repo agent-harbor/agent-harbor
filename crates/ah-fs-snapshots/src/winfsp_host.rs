@@ -859,7 +859,7 @@ fn rotate_host_log_if_large(path: &Path) {
     }
 }
 
-fn locate_host_binary() -> Result<PathBuf> {
+pub(crate) fn locate_host_binary() -> Result<PathBuf> {
     // Resolve relative to the workspace's `target/` directory.  Prefer the
     // build profile matching THIS caller — when both `target/release` and
     // `target/debug` exist (a common dev mix where CI/bench produced a
@@ -907,19 +907,83 @@ fn locate_host_binary() -> Result<PathBuf> {
     } else {
         ["release", "debug"]
     };
-    for root in &target_roots {
+
+    // The directory of the running `ah.exe`.  For an *installed* `ah` (a
+    // release / home-switch bundle, no source tree) `detect_workspace_root`
+    // falls back to `current_dir()` — the repo being branched — so the
+    // build-output roots above find nothing: that tree has no
+    // `target/<profile>/agentharborfs-winfsp-host.exe`.  The Windows bundle
+    // instead ships the host binary *beside* `ah.exe`, so search there too.
+    // `current_exe()` can fail (very rare); then we simply skip this leg.
+    let exe_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+
+    if let Some(found) = find_host_binary(&target_roots, exe_dir.as_deref(), &profiles) {
+        return Ok(found);
+    }
+    bail!(
+        "{HOST_BINARY_NAME} not found. Searched build-output roots {target_roots:?} \
+         (profiles: {profiles:?}) and beside the running ah.exe ({}) — both directly and \
+         under {profiles:?}. For a source/dev tree, build it with: \
+         cargo build --release -p agentharborfs-winfsp-host; for an installed ah, the \
+         Windows bundle must ship {HOST_BINARY_NAME} next to ah.exe.",
+        exe_dir
+            .as_deref()
+            .map(|d| d.display().to_string())
+            .unwrap_or_else(|| "<current_exe unavailable>".to_string()),
+    )
+}
+
+/// The file name of the WinFsp host helper shipped beside `ah.exe` and emitted
+/// by `cargo build -p agentharborfs-winfsp-host`.
+const HOST_BINARY_NAME: &str = "agentharborfs-winfsp-host.exe";
+
+/// Pure path-search for the WinFsp host binary, factored out of
+/// [`locate_host_binary`] so it can be unit-tested without touching the real
+/// `current_exe()`, `CARGO_TARGET_DIR`, or workspace layout.
+///
+/// Search order — first existing candidate wins:
+///   1. `<target_root>/<profile>/agentharborfs-winfsp-host.exe` for every
+///      `target_root` (in order: `$CARGO_TARGET_DIR`, then `<workspace>/target`)
+///      and every `profile`.  These are the build-output directories and are
+///      searched **first**, so a freshly built host binary still wins for
+///      source/dev work (see the stale-build reasoning in `locate_host_binary`).
+///   2. `<exe_dir>/agentharborfs-winfsp-host.exe` — beside the running
+///      `ah.exe`, where the Windows home-switch bundle installs the host helper.
+///   3. `<exe_dir>/<profile>/agentharborfs-winfsp-host.exe` — a defensive
+///      fallback in case a bundle nests the helper under a profile subdir.
+///
+/// `exe_dir` is optional because `current_exe()` can fail; when `None`, only
+/// the build-output roots are consulted.
+fn find_host_binary(
+    target_roots: &[PathBuf],
+    exe_dir: Option<&Path>,
+    profiles: &[&str],
+) -> Option<PathBuf> {
+    // Build-output roots first: a matching-profile binary from the correct
+    // build directory must beat an install-dir copy for source/dev use.
+    for root in target_roots {
         for profile in profiles {
-            let candidate = root.join(profile).join("agentharborfs-winfsp-host.exe");
+            let candidate = root.join(profile).join(HOST_BINARY_NAME);
             if candidate.exists() {
-                return Ok(candidate);
+                return Some(candidate);
             }
         }
     }
-    bail!(
-        "agentharborfs-winfsp-host.exe not found under any of {:?} (profiles: {profiles:?}). \
-         Build it with: cargo build --release -p agentharborfs-winfsp-host",
-        target_roots
-    )
+    // Then the install/bin dir: the normal path for an installed `ah`, whose
+    // bundle puts the host helper next to `ah.exe`.
+    if let Some(dir) = exe_dir {
+        let beside = dir.join(HOST_BINARY_NAME);
+        if beside.exists() {
+            return Some(beside);
+        }
+        for profile in profiles {
+            let candidate = dir.join(profile).join(HOST_BINARY_NAME);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 fn detect_workspace_root() -> Result<PathBuf> {
@@ -2623,6 +2687,108 @@ mod workspace_root_tests {
             "an explicit workspace/repo must be honored verbatim, never \
              re-derived from CWD"
         );
+    }
+}
+
+#[cfg(test)]
+mod find_host_binary_tests {
+    use super::{HOST_BINARY_NAME, find_host_binary};
+    use std::fs;
+    use std::path::PathBuf;
+
+    const PROFILES: [&str; 2] = ["release", "debug"];
+
+    fn touch(path: &std::path::Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, b"stub").unwrap();
+    }
+
+    /// Scenario for the installed-`ah` case (issue 2026-11-08): the host
+    /// binary ships *beside* `ah.exe` and there is NO `target/<profile>` under
+    /// any build-output root (the branched repo has never been built).  The
+    /// locator must still find the host next to the running exe.
+    ///
+    /// This test fails against the pre-fix search order, which consulted only
+    /// the build-output roots and never `exe_dir`.
+    #[test]
+    fn finds_host_beside_exe_when_no_target_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The install/bin dir: `ah.exe` and the host helper side by side, the
+        // layout the Windows home-switch bundle produces.
+        let exe_dir = tmp.path().join("AppData").join("Local").join("agent-harbor").join("bin");
+        touch(&exe_dir.join("ah.exe"));
+        let host = exe_dir.join(HOST_BINARY_NAME);
+        touch(&host);
+
+        // A build-output root that exists but holds no host binary — this is
+        // the branched repo's `target`, which never contains the helper for an
+        // installed `ah`.
+        let branched_target = tmp.path().join("ahfsrepro").join("target");
+        fs::create_dir_all(branched_target.join("release")).unwrap();
+        let target_roots = vec![branched_target];
+
+        let found = find_host_binary(&target_roots, Some(&exe_dir), &PROFILES)
+            .expect("host binary must be found beside the running ah.exe");
+        assert_eq!(
+            found, host,
+            "locator should return the beside-exe host binary"
+        );
+    }
+
+    /// A build-output host (dev/source tree) must take precedence over an
+    /// install-dir copy, so a freshly `cargo build`-ed host still wins for
+    /// source work — the stale-build guard documented in `locate_host_binary`.
+    #[test]
+    fn target_dir_takes_precedence_over_exe_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let built = target.join("release").join(HOST_BINARY_NAME);
+        touch(&built);
+
+        let exe_dir = tmp.path().join("bin");
+        touch(&exe_dir.join(HOST_BINARY_NAME));
+
+        let target_roots = vec![target];
+        let found = find_host_binary(&target_roots, Some(&exe_dir), &PROFILES)
+            .expect("host binary must be found in the build-output root");
+        assert_eq!(
+            found, built,
+            "a build-output host binary must win over an install-dir copy for dev/source use"
+        );
+    }
+
+    /// With neither a build-output host nor a beside-exe host, the locator
+    /// returns `None` (the caller turns that into the actionable `bail!`).
+    #[test]
+    fn returns_none_when_nothing_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let empty_target = tmp.path().join("target");
+        fs::create_dir_all(&empty_target).unwrap();
+        let exe_dir = tmp.path().join("bin");
+        fs::create_dir_all(&exe_dir).unwrap();
+
+        let target_roots: Vec<PathBuf> = vec![empty_target];
+        assert!(
+            find_host_binary(&target_roots, Some(&exe_dir), &PROFILES).is_none(),
+            "no host binary anywhere must yield None"
+        );
+    }
+
+    /// The profile-nested install fallback: a bundle that places the host
+    /// under `<exe_dir>/<profile>/` is still discovered.
+    #[test]
+    fn finds_host_under_exe_dir_profile_subdir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe_dir = tmp.path().join("bin");
+        let host = exe_dir.join("release").join(HOST_BINARY_NAME);
+        touch(&host);
+
+        let target_roots: Vec<PathBuf> = Vec::new();
+        let found = find_host_binary(&target_roots, Some(&exe_dir), &PROFILES)
+            .expect("host binary under <exe_dir>/<profile> must be found");
+        assert_eq!(found, host);
     }
 }
 

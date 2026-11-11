@@ -7534,7 +7534,7 @@
 
 ** AL33: the fleet hub as the account-limits source clients pull from
    :PROPERTIES:
-   :status: planned
+   :status: superseded
    :depends_on: AL16 AL17
    :external_prereqs: specs/Self-Hosted-Fleet.md (the hub this reads from is that campaign's)
    :complexity: large
@@ -7575,6 +7575,14 @@
       and freshness match what it pulled.
     - A hub-outage test: the fallback to local state, the note that says so,
       and no silent staleness.
+
+*** Delivered elsewhere (2026-11-11)
+    Superseded by **AL39 and AL40** of
+    [[file:2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org][Account-Limits-Dashboard-Hub-and-Later]],
+    per the operator decision of 2026-10-30 recorded in this file's Document
+    section: "AL39 and AL40 together are AL33's delivery". The hand-off below
+    is what that campaign built on, and is kept as the record of the seams it
+    was handed.
 
 *** Hand-off to the account-limits campaign (2026-10-30)
     This milestone is **handed to the account-limits campaign to implement**.
@@ -7632,7 +7640,7 @@
 
 ** AL34: `ah account-limits`, the top-level CLI verb for the merged view
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: AL4 AL4b
    :external_prereqs: AL33 (the hub source this switches to)
    :complexity: small
@@ -7675,6 +7683,13 @@
 
     The verb name is the operator's (2026-10-30): =ah account-limits=.
 
+*** Delivered (2026-11-11)
+    The verb is in and still wired on =agents=
+    (=Commands::AccountLimits=, =crates/ah-cli/src/account_limits.rs=).
+    **AL42** of the Hub-and-Later file moves its reading to the hub, per the
+    operator decision: "AL42 builds on AL34". The seam that made that a
+    one-place change is the one named below.
+
 *** Coordination
     This milestone is implemented by the subscription-model campaign against
     the **current daemon REST**, deliberately behind the one seam AL33
@@ -7690,7 +7705,7 @@
 
 ** AL35: the `ah tui` native limits page
    :PROPERTIES:
-   :status: planned
+   :status: superseded
    :depends_on: AL34
    :external_prereqs: AL33 (the hub source this switches to)
    :complexity: medium
@@ -7743,6 +7758,17 @@
     rewrote =tests/account_limits_view_tests.rs= for the WebUI dense table
     (see AL43). This campaign leaves AL35's status to the subscription
     campaign.
+
+*** Delivered elsewhere (2026-11-11)
+    Superseded by **AL43** of the Hub-and-Later file, per the operator
+    decision: "AL43 builds on AL35". That milestone took the
+    =AccountLimitsApi= seam this one introduced and built the full page on it
+    — the MVVM split under =crates/ah-tui/src/account_limits/= with
+    =HubAccountLimitsApi= reading the hub and the device's local copy as the
+    marked fallback, the dashboard's "Limits" button and =F7=, and the
+    scenario-driven stubs. The view module this milestone added was replaced
+    by that implementation; the seam it was built around is what survived,
+    which is what the hand-off was for.
 
 *** Coordination
     As AL34: implemented against the current daemon REST, behind the seam
@@ -7830,7 +7856,7 @@
 
 ** AL38: `ah accounts rotate`, a low-level rotation of a config dir's active Claude login
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL9 AL29
    :external_prereqs: specs/Credentials-Management.md § Multi-Account Selection Policy (the credential-acquisition campaign owns =selection.rs=); Credential-Automation.milestones.org M15 (Claude/Cursor rotation, live)
    :complexity: medium
