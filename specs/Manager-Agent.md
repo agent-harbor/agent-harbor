@@ -1399,7 +1399,10 @@ was given, and so it does not schedule evaluations.
 
   where `L` is the session's cache lifetime as the server's warmth estimate
   reads it (`ttl`), and the default below when the server has no estimate for
-  the session. The bias the Manager is shown there is the autonomy curve's at
+  the session. An estimate with no deadline (a cache reported cold, with no
+  expiry) counts as no estimate, so `L` is the default then too; the acting
+  point is planned on the estimate as it reads when the item is planned, and
+  until the item is first evaluated a new estimate plans it again. The bias the Manager is shown there is the autonomy curve's at
   that time, so on the default curve it acts at low autonomy: it keeps the
   session moving without deciding what depends on the operator
   (§ Autonomy bias), within the item's `--auto-answer` boundary.
