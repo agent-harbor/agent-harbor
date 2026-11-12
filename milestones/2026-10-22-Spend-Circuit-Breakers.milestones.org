@@ -282,3 +282,129 @@
     - =crates/ah-cli/src/session_cmd.rs= — =ah session resume <id> --approve-budget <delta>= CLI implementation
     - =crates/ah-notification-routing/src/lib.rs= — Smart Inbox item creation and =spend.approve= escalation routing
     - =crates/ah-rest-server/src/budget.rs= — =approve-budget= REST handlers and transactional override audit persistence
+
+** M6: Workspace-Template Org-Envelope Breaker Enforcement
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2 M4
+   :END:
+
+   Added 2026-11-12 on the operator decision of 2026-11-08 (relayed by fm-mgr) that
+   closed Workspace Templates M4 as delivered: the cumulative enforcement it
+   deferred (=milestones/2026-10-22-Workspace-Templates-and-Org-Chart.milestones.org=
+   M4, first remainder) is owned here, because it needs the ledger (M2) and the
+   dispatch gate (M4) of this plan. Workspace Templates M4 already delivers the
+   pure policy half (=CircuitBreakerPolicy::evaluate=, =admit_spend_proposal=,
+   =OrgContext::circuit_breaker_status= over a caller-supplied spent-so-far).
+   This milestone must build no second ledger, rollup or enforcement point.
+
+*** Deliverables
+    - [ ] Feed the daily and monthly =org= and =workspace= window totals of =SpendLedgerStore= (M2 =spend_window_rollups=) into =OrgContext::circuit_breaker_status= as its =SpentSoFar=, so a workspace configured by a Workspace Template (=extensions.<template>.options.{daily_spend_cap_usd,monthly_spend_cap_usd}= and the =[org.spend]= envelope) has a measured breaker state.
+    - [ ] Have =SpendEnforcer::check_dispatch_admission= (M4) consult =CircuitBreakerPolicy::admit_spend_proposal= for such a workspace (or replace the policy's ceilings with this plan's effective org ceilings populating the same =CircuitBreakerPolicy=), so task dispatch is refused with =budget_exhausted= while the breaker is =tripped= and a proposal that would cross a ceiling is refused while it is =armed=.
+    - [ ] Freeze branch promotion for a workspace whose breaker is =tripped=: the automatic and manual promotion paths of the workspace refuse with the same =budget_exhausted= answer, and resume when the window rolls over or a =spend.approve= holder raises the ceiling (M5 override).
+    - [ ] Persist the =unlimited= / =armed= / =tripped= transition of a workspace breaker, once per window epoch, so the Org-Chart view and the escalation alert (M7) read one recorded state.
+
+*** Verification
+    - test_name: test_workspace_template_breaker_trips_from_ledger_totals_and_freezes_dispatch
+      description: A workspace initialized with a template that sets a monthly ceiling has its breaker measured from SpendLedgerStore totals; recording turns up to the ceiling transitions it armed to tripped and the next dispatch is refused with 429 budget_exhausted naming the org window.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: Records ledger turns summing to 99% of the monthly ceiling (dispatch admitted, breaker armed) and then one more turn that reaches it, and asserts the breaker is tripped and the next spawnSession is refused.
+      negative_control: A workspace with no ceiling configured stays unlimited and is never refused, whatever the ledger total.
+      falsifying_mutation: Evaluating CircuitBreakerPolicy against a zero or constant spent-so-far instead of the ledger total leaves the breaker armed and the refusal assertion fails.
+      allowed_mocks: None. Real SpendLedgerStore on SQLite, real REST server.
+
+    - test_tripped_workspace_breaker_freezes_branch_promotion_until_window_rolls_over
+      description: While the workspace breaker is tripped a promotion request is refused with budget_exhausted; after the window rolls over, or a spend.approve holder raises the ceiling, the same request is admitted.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: Asserts the refused promotion changed no ref, and the admitted one after the ceiling is raised does.
+      negative_control: A promotion in a different workspace of the same organization whose breaker is armed is admitted while the first is frozen.
+      falsifying_mutation: Gating only task dispatch and not the promotion path lets the frozen promotion through and fails the test.
+      allowed_mocks: None.
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - =crates/ah-org-context/src/lib.rs= — =CircuitBreakerPolicy=, =SpentSoFar= and =OrgContext::circuit_breaker_status=
+    - =crates/ah-rest-server/src/budget.rs= — =SpendEnforcer::check_dispatch_admission= consulting the policy
+    - =crates/ah-rest-server/tests/sdk_budget.rs= — enforcement integration tests
+
+** M7: Circuit-Breaker Trip Escalation Alert to the spend.approve Chain
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5 M6
+   :END:
+
+   Added 2026-11-12 on the same operator decision: the escalation alert that
+   Workspace Templates M4 deferred ("dispatch an escalation alert to
+   =OrgContext::escalation_chain("spend.approve")=") hooks onto the trip event
+   (M6) and the Smart Inbox escalation (M5) of this plan.
+
+*** Deliverables
+    - [ ] On the recorded =tripped= transition of a workspace breaker (M6), create the Smart Inbox escalation item of M5 addressed to =OrgContext::circuit_breaker_escalation_people= in chain order (=[org.escalation]= =spend.approve=, else =default=), the last role of the chain being the human of last resort the Workspace Template names.
+    - [ ] Deliver it once per window epoch: a retry, a restart or a second ledger turn after the trip does not page again, and a re-trip in a later window does.
+
+*** Verification
+    - test_workspace_breaker_trip_pages_the_spend_approve_chain_once_per_window
+      description: Tripping a template-configured workspace breaker creates exactly one escalation item addressed to the spend.approve chain in order, a further turn and a server restart create none, and a trip in the next window creates one more.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: Asserts the recipients equal escalation_people for spend.approve in order and the item count is exactly one after three post-trip turns and a restart.
+      negative_control: A workspace with no spend.approve or default chain is refused at configuration time (the zero-human fail-closed rule) rather than tripping with nobody to page.
+      falsifying_mutation: Dispatching on every ledger turn while tripped, instead of on the transition, yields several items and fails the once-per-window assertion.
+      allowed_mocks: None.
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - =crates/ah-org-context/src/lib.rs= — =circuit_breaker_escalation_chain= and =circuit_breaker_escalation_people=
+    - =crates/ah-notification-routing/src/lib.rs= — Smart Inbox item creation and escalation routing
+    - =crates/ah-rest-server/tests/sdk_budget.rs= — escalation integration tests
+
+** M8: Spend Figures on the Org-Chart and Per-Role Accumulated Spend
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2 M6
+   :END:
+
+   Added 2026-11-12 on the same operator decision: the spend figures that
+   Workspace Templates M5 and M6 deferred (=circuitBreaker= spend fields, the
+   per-role accumulated spend and remaining-envelope percentage, and the drawer's
+   spend utilization) are read from the ledger of M2 and the breaker of M6.
+
+*** Deliverables
+    - [ ] Fill =OrgChartLive= with the ledger's =SpentSoFar= in =GET /api/v1/workspaces/{id}/org-chart= (=project_org_chart= in =crates/ah-org-context/src/org_chart.rs=), set =liveSources.spendLedger= to true, and so replace the =unobserved= breaker with the measured =armed= or =tripped= state with its =spentUsd=, =remainingUsd=, =usedPercent= and =exhausted= per window.
+    - [ ] Add the per-role accumulated spend for the current period and the remaining-envelope percentage to =OrgRoleNode= / =OrgPersonNode= from the =role= scope rollups of =spend_window_rollups=, absent (never zero-filled) when the ledger was not read.
+    - [ ] Render them in the WebUI: the Spend & Circuit-Breaker gauge shows the measured figures, and the inspection drawer shows the role's spend utilization instead of "Not available".
+
+*** Verification
+    - test_org_chart_endpoint_reports_ledger_spend_for_breaker_and_roles
+      description: Over a real server and ledger, recording turns for two roles changes the endpoint's circuitBreaker spend fields and each role's accumulated spend and remaining-envelope percentage to the ledger's exact figures, with liveSources.spendLedger true.
+      status: pending
+      file: crates/ah-rest-server/tests/workspace_org_chart.rs
+      vacuity_guard: Asserts exact USD figures derived from the ledger totals for the two roles and the workspace window, and that the same endpoint before any turn reports a zero-spend armed breaker rather than unobserved once the ledger was read.
+      negative_control: With the ledger unreadable (store error), the breaker is unobserved, liveSources.spendLedger is false and no per-role figure is present.
+      falsifying_mutation: Reading spend from the scheduler or hard-coding zero leaves the figures unchanged after the recorded turns and fails the exact-figure assertions.
+      allowed_mocks: None.
+
+    - test_org_chart_view_shows_role_spend_utilization_when_the_projection_carries_it
+      description: The WebUI drawer renders a role's accumulated spend and utilization percentage and the gauge its measured windows when the projection carries them, and keeps the Not available text when it does not.
+      status: pending
+      file: webui/app/src/routes/(app)/__tests__/org-chart.test.tsx
+      vacuity_guard: Asserts the exact figures and percentage text for a role in a fully live fixture, and the Not available reason for a role without them.
+      negative_control: A projection without per-role spend never shows a number or an empty meter for that role.
+      falsifying_mutation: Rendering utilization as 0% for a missing reading fails the absent-not-zero assertion.
+      allowed_mocks: None. The REST client module is replaced as in the existing route tests; the figures are contract-typed fixtures.
+
+*** Implementation Details
+    (Populated when milestone work begins)
+
+*** Key Source Files
+    - =crates/ah-org-context/src/org_chart.rs= — the shared projection and =OrgChartLive=
+    - =crates/ah-rest-server/src/handlers/workspaces.rs= — the org-chart handler that reads the ledger
+    - =crates/ah-rest-api-contract/src/org.rs= — role and person spend fields
+    - =webui/app/src/components/org-chart/SpendBreakerGauge.tsx= — the gauge
+    - =webui/app/src/components/org-chart/OrgInspectionDrawer.tsx= — the drawer's utilization row

@@ -582,7 +582,7 @@ ah workspace templates show <NAME> [--json]
 
 ### Materialization Details
 
-_Added 2026-11-04 during milestone M3 (`crates/ah-cli/src/workspace_template.rs`,
+_Added 2026-11-04 during milestone M3 (`crates/ah-cli/src/workspace_template.rs`, since moved to `crates/ah-workspace-template` so the server shares it (M7),
 `workspace_cmd.rs`), where the sections above are silent. The reference for the
 commands is [CLI → Workspace](CLI/workspace.md#ah-workspace-init)._
 
@@ -673,6 +673,138 @@ commands is [CLI → Workspace](CLI/workspace.md#ah-workspace-init)._
   dry run, and again immediately before writing.
 - **Pins.** A key an admin pinned below the workspace-file scope is refused by
   the dry run and the real run alike, as `ah config set` refuses it.
+
+### Server-Side Template Apply
+
+_Added 2026-11-12 during milestone M7 (operator decision 2026-11-08, relayed by
+fm-mgr) so the WebUI template picker can apply a template. The rules below are
+new and agent-proposed; they await human approval. Code:
+`crates/ah-workspace-template` (the shared planner and materializer),
+`crates/ah-rest-server/src/handlers/workspace_template_apply.rs` and
+`workspaces::apply_workspace_template`._
+
+`POST /api/v1/workspaces/{id}/template` is `ah workspace init --template
+[--dry-run]` run by the server, on a checkout the server hosts. It exists
+because the picker cannot run a command on the operator's machine; it does not
+replace the CLI, and the CLI keeps working on any checkout.
+
+**Request** (`ApplyWorkspaceTemplateRequest`, camelCase, unknown fields refused):
+
+| Field        | Meaning                                                                                               |
+| ------------ | ----------------------------------------------------------------------------------------------------- |
+| `template`   | The template Extension name (`--template`). Required, non-blank.                                      |
+| `overrides`  | Map of option key to value (`--set key=value`). A key must not be empty or contain `=`. Default `{}`. |
+| `connectors` | Connector Extension names (`--with`), in order. Default `[]`.                                         |
+| `dryRun`     | Compute and return the plan and write nothing (`--dry-run`). Default `false`.                         |
+
+There is no `path` or `name` field: the workspace is the `{id}` in the URL, and
+`.ah-workspace` is never created by this endpoint (see "Path trust").
+
+**Response** `200` (`ApplyWorkspaceTemplateResponse`): `{ "dryRun", "plan",
+"applied" }`, where `plan` is the `WorkspaceTemplatePlan` and `applied` the
+`ApplyReport` that `ah workspace init --template … --json` prints under the same
+names (snake_case keys, exactly as the CLI prints them), and `applied` is `null`
+for a dry run. Two differences from the CLI document, both to keep host layout
+private: `plan.root` is `.` and `plan.configuration.path` is
+`.agents/workspace.toml`.
+
+**Path trust.** The request never names a path, and the server never derives one
+from a caller-supplied string. A catalog workspace has no host path of its own
+(the catalog stores identity, name, team and the enrollment source), so the only
+checkout the server may write for a workspace is one it **hosts**. A deployment
+hosts at most one: a single-user server's configured `workspace_root`
+(`ServerConfig::workspace_root`), and only when the `ws_<ULID>` in that
+checkout's `.ah-workspace` equals `{id}`. The endpoint answers `409` ("not
+hosted") when any of these holds, and writes nothing:
+
+- the deployment is multi-tenant (it hosts no checkouts: the identity of a row
+  is not enough to choose a directory on a shared host);
+- no `workspace_root` is configured (the server does not fall back to its
+  working directory);
+- the root does not exist or is not a directory;
+- the root's `.ah-workspace` is absent, carries no identity, carries another
+  identity, does not parse, or is a symlink that leaves the workspace or
+  dangles (so a link cannot make a checkout claim another workspace's identity).
+
+The root is canonicalized before use. The planner then applies the CLI's rules,
+unchanged, to the paths it writes: `.agents`, `.agents/workspace.toml`,
+`.ah-workspace` and every template directory are refused when they are (or pass
+through) a symlink leaving the workspace, dangle, or are of the wrong kind; a
+template directory path with `..` or a leading `/` is refused by manifest
+validation; the checks run at plan time and again immediately before writing. A
+refusal is `422` and nothing is written. Error text never names a host path (the
+root is replaced by `<workspace>`; the full error is logged).
+
+**Authorization.** The caller must be an authenticated principal holding
+`AdministerWorkspaces` on the workspace's team (a team administrator). Applying
+a template writes governance (`[org]` roles, escalation, spend envelopes,
+schedules), which is the kind of change enrolling or deleting a workspace is,
+not a `ManageTeamResources` change. A dry run needs the same permission, because
+the plan reveals the current values of the managed keys. For an
+organization-level workspace (no active team) the caller must be an organization
+owner or operator; a local, single-user server's requests are that owner, as for
+every other workspace handler. A caller without the permission gets `403`.
+
+**Tenancy.** The workspace is looked up in the caller's organization and scoped
+to the caller's team exactly like `GET /api/v1/workspaces/{id}`: a workspace
+that does not exist, or that belongs to another team or organization, is `404`,
+never `403` or `409`, so the endpoint reveals nothing about identities
+elsewhere. The tenant check precedes every look at the host, so a foreign
+identity cannot be used to probe the hosted checkout.
+
+**Merge semantics, preview parity and idempotency.** The endpoint calls the same
+function as the CLI (`ah_workspace_template::plan_and_apply`), so it merges into
+`.agents/workspace.toml` through `config_core::workspace_file` /
+`config_core::writer::commit_patch_cas` with the "Merge semantics" of
+"Materialization Details": template-managed keys are set, every other key,
+comment and `[[org.roles]]` entry is kept, pins refuse, the merged file and its
+`[org]` sections must validate. `dryRun: true` returns the plan the real run
+would act on and writes nothing, so a preview followed by the same request
+without `dryRun` applies exactly what was shown, unless the file changed in
+between (the compare-and-swap write then merges onto the new content). Applying
+the same request twice converges: the second answer has every managed key
+`unchanged` and an `applied` report with `configuration_changed = false` and
+nothing created. Pins are those of the workspace's resolved database
+configuration (organization, team and workspace layers), so a key an
+administrator enforced above the workspace file is refused as `ah config set`
+refuses it.
+
+**What it does not do.** It does not create `.ah-workspace` or mint an identity
+(that is `ah workspace enroll`), does not enroll or re-enroll the workspace
+(the enrollment record is untouched, so the changed file is not a newly
+accepted revision), does not write the database configuration layer, and does
+not read a vault (connector credential hints report `unknown`, not `missing`).
+A record created with `POST /api/v1/workspaces` is not hosted until a checkout
+enrolled under its identity is the server's `workspace_root`, so applying to it
+is `409` and the picker shows the CLI command instead.
+
+| Status | When                                                                                                                                                   |
+| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `200`  | Planned (dry run) or planned and applied.                                                                                                              |
+| `400`  | Malformed identity, blank `template`, or an override key that is empty or contains `=`.                                                                |
+| `403`  | The caller lacks `AdministerWorkspaces` (or, with no team, is not an organization owner or operator).                                                  |
+| `404`  | No such workspace in the caller's team or organization.                                                                                                |
+| `409`  | The server does not host this workspace's checkout.                                                                                                    |
+| `422`  | The planner refused: unknown template, refused `--set`/`--with`, pinned key, symlinked managed path, invalid merged organization. Nothing was written. |
+
+Open (needs a human decision, not decided here): a registry that maps catalog
+workspaces to hosted checkouts on a multi-tenant host (for example a per-team
+workspaces directory and its quota and isolation rules). Until one is specified,
+a multi-tenant server answers `409`.
+
+Open (needs a human decision, not decided here): the symlink refusals are
+check-then-write. They run at plan time and again immediately before writing, but
+a process that can modify the hosted checkout (an agent session running in it)
+could replace `.agents` or a template directory with a symlink leaving the
+workspace between the last check and the write, so the write would follow it. The
+configuration file itself is written by temporary file and atomic rename, and the
+README is written with `create_new`, so neither replaces a file in place. Closing
+the window needs descriptor-relative writes (`openat` with `O_NOFOLLOW` per path
+component) in `ah-workspace-template`, which changes the CLI as well; whether to
+require that, or to accept the window because the hosted checkout is already
+writable by the principals who could exploit it, is a security decision.
+Until decided, the endpoint's guarantee is the one stated above: the checks run
+before the write, not atomically with it.
 
 ## WebUI Org-Chart and Heartbeat View
 
@@ -777,7 +909,11 @@ the endpoint is listed in [REST API](REST-Service/API.md)._
   yet, so `oracleSessions` and `spendLedger` are `false`, trigger heartbeats
   have no `live`, and per-role accumulated spend (the "per role/workspace" item
   above) is not projected. These fill in when those stores land, with no
-  change to the shape.
+  change to the shape. Each has a named owner: the spend ledger is
+  [Spend Circuit-Breakers](Spend-Circuit-Breakers.md) M2, consumed by its M6
+  (enforcement) and M8 (the figures on the chart); the persistent sessions are
+  Enabled Practices EP11 and the trigger bindings Graph Workflows and Triggers
+  GW8, consumed by Workspace Templates M8.
 - **Circuit-breaker states.** Beyond `unlimited`, `armed` and `tripped`, a fourth
   state `unobserved` means a ceiling is configured but no spend reading was
   available: whether it is armed or tripped cannot be told, so it must not be
@@ -924,19 +1060,22 @@ above is silent or names state that does not exist yet._
   value outside the set, an unknown key or a missing required option. It
   writes nothing. It cannot say which configuration keys would be added or
   updated in an existing `.agents/workspace.toml`, or which credentials the vault
-  lacks; that is `ah workspace init --template … --dry-run` in the checkout, and
-  the tab says so and prints the exact invocation.
-- **Submitting does not apply the template.** Applying a template writes
-  `.agents/workspace.toml`, the directory skeleton and starter READMEs of a
-  _checkout_; no server endpoint does that. Submitting the dialog therefore
-  creates the workspace record (`POST /api/v1/workspaces`, the name only) and
-  shows the `ah workspace init --template <name> --name <name> --set k=v --with
-<connector>` invocation that applies the template. The selected template,
-  overrides and connectors are the dialog's request to its host
-  (`WorkspaceTemplateRequest`), but the server persists none of them. Whether the
-  server should apply a template to a workspace's database configuration layer
-  (and how that relates to the identity `ah workspace init` and `ah workspace
-enroll` mint) is an open product decision.
+  lacks; that is the server's `dryRun: true` plan (see "Server-Side Template
+  Apply") for a workspace the server hosts, or `ah workspace init --template …
+--dry-run` in the checkout, and the tab says so and prints the exact
+  invocation.
+- **Submitting creates the record, then applies the template when the server
+  can.** Submitting the dialog creates the workspace record (`POST
+/api/v1/workspaces`, the name only) and then asks the server to apply the
+  selected template (`POST /api/v1/workspaces/{id}/template`, see "Server-Side
+  Template Apply"). When the server hosts no checkout for that identity (the
+  usual case for a record created from the dialog: a new record has no checkout
+  carrying its identity) the endpoint answers `409`, and the dialog says the
+  record was created, that the server could not apply the template and why, and
+  prints the `ah workspace init --template <name> --name <name> --set k=v --with
+<connector>` invocation that does. A `403` or `422` is reported the same way;
+  the record is never rolled back. A successful apply reports the configuration
+  keys changed and the setup hints of the plan.
 
 ## Cross-References
 
