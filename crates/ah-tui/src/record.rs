@@ -8716,6 +8716,14 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     let upgrade_runner = upgrade_runner_for(&args, stop_refusal);
     let handover_signal =
         upgrade_runner.as_ref().map(|_| ah_recorder::handover::HandoverSignal::new());
+    // A runner that adopted a session has not confirmed its resume: until it
+    // does, its agent's exit is a failed resume the old runner rolls back, not
+    // the session's end (`specs/Live-Upgrades.md` § Failure and rollback).
+    if args.adoption.adopted.is_some() {
+        if let Some(signal) = &handover_signal {
+            signal.arm_until_confirmed();
+        }
+    }
     let handover_slot: std::sync::Arc<std::sync::Mutex<Option<StopState>>> = Default::default();
     let (upgrade_requests_tx, upgrade_requests_rx) =
         mpsc::unbounded_channel::<ah_core::task_manager_wire::PrepareUpgradePayload>();
@@ -9758,6 +9766,14 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                     slot: handover_slot.clone(),
                 }
             });
+        // A runner that adopted a session can be asked to stand down until it
+        // has confirmed the resume of its agent.
+        #[cfg(unix)]
+        if args.adoption.adopted.is_some() {
+            if let Some(parts) = &handover {
+                spawn_stand_down_listener(parts.signal.clone(), parts.shutdown.clone())?;
+            }
+        }
         // A runner that adopted a session confirms the resume of its agent.
         let resume = args.adoption.adopted.as_ref().zip(handover_context.as_ref()).and_then(
             |(_, context)| {
@@ -9777,6 +9793,11 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                         .unwrap_or_else(|| crate::runner_upgrade::UNKNOWN_VERSION.to_string()),
                     state_dir,
                     session_id: context.session_id.clone(),
+                    rollback_reason: args
+                        .adoption
+                        .adopted
+                        .as_ref()
+                        .and_then(|adopted| adopted.rollback_reason.clone()),
                 })
             },
         );
@@ -9908,6 +9929,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         return complete_handover(
             handover_context,
             handover_slot,
+            handover_signal.clone(),
             event_forwarder,
             runner_files.as_mut(),
         )
@@ -12286,6 +12308,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     let mut native_stop: Option<crate::runner_handover::StopPlan> = None;
     let mut native_pending: Option<NativePendingStop> = None;
     let mut quit_deadline: Option<tokio::time::Instant> = None;
+    // A request to end the session arrived: a runner that has not confirmed
+    // its resume then ends the session normally instead of standing down.
+    let mut stand_down_cancelled = false;
+    // Asked by the old runner to stand down (`SIGUSR1`): the agent's tree is
+    // being retired and its exit is the failed resume.
+    let mut standing_down = false;
     // A runner that adopted a session confirms the resume of its agent.
     let mut resume_watch: Option<ResumeWatch> = args
         .adoption
@@ -12313,6 +12341,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     .unwrap_or_else(|| crate::runner_upgrade::UNKNOWN_VERSION.to_string()),
                 state_dir,
                 session_id: context.session_id.clone(),
+                rollback_reason: args
+                    .adoption
+                    .adopted
+                    .as_ref()
+                    .and_then(|adopted| adopted.rollback_reason.clone()),
             })
         });
     if let Some(telemetry) = recorder_telemetry.as_ref() {
@@ -12760,6 +12793,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     #[cfg(unix)]
     let mut sighup = signal::unix::signal(signal::unix::SignalKind::hangup())
         .context("Failed to set up SIGHUP handler")?;
+    // The old runner's request to stand down (`SIGUSR1`): only a runner that
+    // adopted a session reads it, so a plain runner keeps the default
+    // disposition.
+    #[cfg(unix)]
+    let mut sigusr1 = if args.adoption.adopted.is_some() {
+        Some(
+            signal::unix::signal(signal::unix::SignalKind::user_defined1())
+                .context("Failed to set up the stand-down (SIGUSR1) handler")?,
+        )
+    } else {
+        None
+    };
     // On Windows, SIGHUP doesn't exist. Use a channel that never sends
     // so the select! branch compiles but never fires.
     #[cfg(windows)]
@@ -12768,6 +12813,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     let (_sigint_tx, mut sigint) = tokio::sync::mpsc::unbounded_channel::<()>();
     #[cfg(not(unix))]
     let (_sigterm_tx, mut sigterm) = tokio::sync::mpsc::unbounded_channel::<()>();
+    #[cfg(not(unix))]
+    let mut sigusr1: Option<tokio::sync::mpsc::UnboundedReceiver<()>> = None;
 
     debug!("Signal handling set up");
 
@@ -12954,6 +13001,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 &mut native_pending,
                 &mut native_stop,
                 &mut quit_deadline,
+                &mut stand_down_cancelled,
             );
             force_recorded_child_termination(&mut session, agent_pid, true);
             break;
@@ -12975,6 +13023,23 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             error!(%error, "Failed to flush due AHR recording block");
                         }
                     }
+                    // The old runner asks this runner to stand down.
+                    _ = async {
+                        match sigusr1.as_mut() {
+                            Some(stream) => {
+                                stream.recv().await;
+                            }
+                            None => future::pending::<()>().await,
+                        }
+                    } => {
+                        if resume_watch.is_some() && !stand_down_cancelled {
+                            info!("asked to stand down before the resume was confirmed; retiring the agent");
+                            standing_down = true;
+                            quit_deadline = Some(tokio::time::Instant::now());
+                        } else {
+                            debug!("a request to stand down arrived when it could not apply; ignored");
+                        }
+                    }
                     _ = sigterm.recv() => {
                         info!(agent_pid = ?agent_pid, "Received SIGTERM; terminating recorded process tree");
                         native_cancel_handover(
@@ -12982,6 +13047,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         &mut native_pending,
                         &mut native_stop,
                         &mut quit_deadline,
+                        &mut stand_down_cancelled,
         );
                         recorder_stop.get_or_insert(RecorderStop::Requested);
                         arm_recorded_child_termination(
@@ -13173,10 +13239,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                                     &mut key_burst,
                                                 );
                                                 native_cancel_handover(
-                                                handover_context.as_ref(),
-                                                &mut native_pending,
-                                                &mut native_stop,
-                                                &mut quit_deadline,
+                        handover_context.as_ref(),
+                        &mut native_pending,
+                        &mut native_stop,
+                        &mut quit_deadline,
+                        &mut stand_down_cancelled,
         );
                                                 if !exited {
                                                     if let Err(e) = session.kill_child() {
@@ -13663,10 +13730,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 );
                             } else if sig == 1 || sig == 15 {
                                 native_cancel_handover(
-                                handover_context.as_ref(),
-                                &mut native_pending,
-                                &mut native_stop,
-                                &mut quit_deadline,
+                        handover_context.as_ref(),
+                        &mut native_pending,
+                        &mut native_stop,
+                        &mut quit_deadline,
+                        &mut stand_down_cancelled,
         );
                                 task_manager_termination_requested = true;
                                 recorder_stop.get_or_insert(RecorderStop::Requested);
@@ -13687,10 +13755,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 }
                                 if sig == 9 {
                                     native_cancel_handover(
-                                    handover_context.as_ref(),
-                                    &mut native_pending,
-                                    &mut native_stop,
-                                    &mut quit_deadline,
+                        handover_context.as_ref(),
+                        &mut native_pending,
+                        &mut native_stop,
+                        &mut quit_deadline,
+                        &mut stand_down_cancelled,
         );
                                     task_manager_termination_requested = true;
                                     recorder_stop.get_or_insert(RecorderStop::Requested);
@@ -14247,7 +14316,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     // Process PTY events directly from the session
                     pty_event = session.next_event() => {
                         match pty_event {
-                            Some(PtyEvent::Exit { code, signaled }) if native_stop.is_some() => {
+                            Some(PtyEvent::Exit { code, signaled })
+                                if native_stop.is_some()
+                                    || (standing_down && !stand_down_cancelled)
+                                    // A runner that has not confirmed its resume: its
+                                    // agent's exit is a failed resume the old runner
+                                    // rolls back, unless a request to end the session
+                                    // came first.
+                                    || (resume_watch.is_some()
+                                        && !stand_down_cancelled
+                                        && recorder_stop.is_none()
+                                        && !task_manager_termination_requested) =>
+                            {
                                 // The agent was asked to quit for an upgrade: its end
                                 // is the hand-over, not the session's. No follower, no
                                 // daemon and no state feed is told the session ended,
@@ -15084,6 +15164,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         &mut native_pending,
                         &mut native_stop,
                         &mut quit_deadline,
+                        &mut stand_down_cancelled,
         );
                         recorder_stop.get_or_insert(RecorderStop::Lost);
                         arm_recorded_child_termination(
@@ -15611,6 +15692,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             &mut native_pending,
             &mut native_stop,
             &mut quit_deadline,
+            &mut stand_down_cancelled,
         );
         if let Some(context) = handover_context.as_ref() {
             context.discard_transition();
@@ -15640,11 +15722,32 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // to confirm the resume (steps 4 to 6 of Stop and resume).
     if handed_over {
         let leftovers = runner_files.as_mut().map(|files| files.hand_over()).unwrap_or_default();
-        let (Some(context), Some(plan)) = (handover_context.as_ref(), native_stop.as_ref()) else {
+        let Some(context) = handover_context.as_ref() else {
             anyhow::bail!("the agent ended as a hand-over, but none was planned");
         };
+        let Some(plan) = native_stop.as_ref() else {
+            // No stop of this runner's own: it adopted a session and its resume
+            // was not confirmed (the agent ended, or the old runner asked it to
+            // stand down). It tells no one the session ended; the old runner
+            // takes the session back.
+            if resume_watch.is_none() {
+                anyhow::bail!("the agent ended as a hand-over, but none was planned");
+            }
+            if let Some(client) = held_daemon_client {
+                let _ = client.close().await;
+            }
+            context
+                .finish_stand_down(last_emitted)
+                .context("writing the final manifest of a runner that stands down")?;
+            warn!(
+                generation = context.generation,
+                "stood down: the resume was not confirmed, so the previous runner takes the session back"
+            );
+            return Ok(());
+        };
         let outcome = run_successor(context, plan, last_emitted, &leftovers).await;
-        return conclude_native_handover(held_daemon_client, outcome).await;
+        return conclude_native_handover(context, plan, &leftovers, held_daemon_client, outcome)
+            .await;
     }
 
     // The agent was stopped at its login prompt, or after a long silence in a
@@ -19879,6 +19982,11 @@ mod daemon_session_client_migration_tests {
     /// does not stop the session while the new runner starts), says why it
     /// failed with a reason code on that connection, and then closes it and
     /// exits `EX_TEMPFAIL`. The daemon is the real aggregator and event writer.
+    ///
+    /// The rollback that follows the failure (§ Failure and rollback) has
+    /// nothing to restore here (no state directory), so it fails at once; the
+    /// daemon is then told why, with the command that resumes the agent's own
+    /// session by hand, and that the session ended `interrupted`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_failed_native_handover_sends_the_failed_event_and_closes_the_daemon_client() {
         let env = InProcDaemon::new();
@@ -19894,8 +20002,35 @@ mod daemon_session_client_migration_tests {
 
         let outcome = super::SuccessorOutcome::Failed(
             crate::runner_handover::HandoverFailure::SuccessorExited,
+            Vec::new(),
         );
-        let error = super::conclude_native_handover(Some(forwarder), outcome)
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::runner_handover::HandoverContext {
+            session_id: session_id.into(),
+            generation: 1,
+            manifest_path: dir.path().join("s.json"),
+            environment: Vec::new(),
+            session_socket: dir.path().join("s.sock"),
+            recording: None,
+            pty: (80, 24),
+            workspace: None,
+            command: "ah".into(),
+            args: Vec::new(),
+            software: "claude".into(),
+            recorder: Default::default(),
+            resume_launch: None,
+            own_exe: None,
+            rollback: false,
+        };
+        let plan = crate::runner_handover::StopPlan {
+            handoff_file: dir.path().join("s.handoff.json"),
+            quit: Vec::new(),
+            clear_input: Vec::new(),
+            program: "ah".into(),
+            native_session_id: "native-1".into(),
+            previous_agent: None,
+        };
+        let error = super::conclude_native_handover(&context, &plan, &[], Some(forwarder), outcome)
             .await
             .expect_err("a failed hand-over is an error");
         let exit = error
@@ -19931,6 +20066,41 @@ mod daemon_session_client_migration_tests {
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&payload).unwrap(),
             serde_json::json!({ "reason": "successor-exited" })
+        );
+
+        // The rollback could not go on: the daemon is told, and the session
+        // ends `interrupted`.
+        let events = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let events = reconstruct_session_events(&events_path).unwrap_or_default();
+                if events.iter().any(|event| {
+                    matches!(event,
+                    SessionEvent::Status(status) if status.status == SessionStatus::Interrupted)
+                }) {
+                    break events;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the daemon must record that the session ended interrupted");
+        let failed = events
+            .iter()
+            .find_map(|event| match event {
+                SessionEvent::SessionActivityObservation(o)
+                    if o.name == b"session.upgrade.rollback_failed" =>
+                {
+                    Some(o.payload.clone())
+                }
+                _ => None,
+            })
+            .expect("the rollback's failure is recorded");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&failed).unwrap(),
+            serde_json::json!({
+                "reason": "native-files-not-restored",
+                "resume_command": "claude --resume native-1",
+            })
         );
     }
 

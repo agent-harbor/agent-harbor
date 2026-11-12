@@ -1453,11 +1453,14 @@ from, to }`. From this frame on, viewers draw the placeholder
    after `RunnerReplacing` is the hand-over and not the session's end; with no
    `RunnerReplacing` it is a session that ended with no reported status, as
    before. A viewer that cannot reach a new runner within its reconnect window
-   (step 6) says that no new runner answered, and ends with status 75 if it is
-   a `--launched` viewer, rather than reporting the unreported-status failure
-   (1): the session may still resume or be recovered, and the viewer cannot
-   tell. A viewer that is not `--launched` has no agent status to report, so,
-   as for any ended attach, it prints the message and exits 0.
+   (step 6) says that no new runner answered, and ends with status 75, rather
+   than reporting the unreported-status failure (1): the session may still
+   resume or be recovered, and the viewer cannot tell. _Amendment (LU-M6 viewer
+   gap, approved by the operator on 2026-11-12, via the manager
+   agent-upgrades):_ this holds for every viewer, `--launched` or not; it
+   replaces "ends with status 75 if it is a `--launched` viewer ... a viewer that
+   is not `--launched` ... exits 0". The other ends of an attach that is not
+   `--launched` still exit 0.
    _Amendment (LU-M6 slice 2b part 2, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_
    - **Order.** At the fence the runner derives the resume argv (step 4) and
      writes the hand-off file, and only then types the quit, so a runner that
@@ -1679,17 +1682,25 @@ from, to }`. From this frame on, viewers draw the placeholder
      (`{id}.{generation}.upgrade/draft/`, 0600). After the confirmation the new runner types
      it back as one bracketed paste, without submitting it, and deletes the
      file. A draft that was not readable whole is not restored; the log says so.
-   - **At the resume deadline** (120 s without `resumed`) the old runner,
-     until the rollback of § Failure and rollback is built, records
-     `session.upgrade.failed { reason: "resume-not-confirmed" }`, deletes
-     nothing, and exits with status 75 (`EX_TEMPFAIL`).
+   - **At the resume deadline** (120 s without `resumed`) the old runner
+     records `session.upgrade.failed { reason: "resume-not-confirmed" }`, and
+     takes the session back (§ Failure and rollback). _Amendment (LU-M6 slice
+     3b, proposed by the LU-M6 session; awaiting approval):_ this replaces
+     "until the rollback is built, deletes nothing and exits with status 75":
+     the old runner still ends with status 75 (`EX_TEMPFAIL`; the choice
+     between 75 and 0 for a rolled-back upgrade is not made here), but only
+     after the rollback has been tried.
    - **Failure reasons.** `session.upgrade.failed { reason }` carries a code,
      from both recorders (the headless runner and the native one):
      `resume-not-confirmed` (the deadline), `successor-spawn-failed` (the new
      runner could not be started) and `successor-exited` (it ended before it
      said `resumed`). At the deadline the old runner first stops the new runner
      it started (`SIGTERM`, then `SIGKILL`), so no two runners hold the session;
-     rolling back is § Failure and rollback's.
+     rolling back is § Failure and rollback's. _Amendment (LU-M6 slice 3b,
+     proposed by the LU-M6 session; awaiting approval):_ the stop of a new
+     runner that still runs is the stand-down of § Failure and rollback (a
+     `SIGUSR1` and, after 10 s, `SIGKILL` of its process group), not `SIGTERM`,
+     which a runner reads as a request to end the session.
    - **Reading `resumed`.** The old runner accepts the new runner's manifest
      only when its `session_id`, `runner_generation` and `pid` are the ones it
      expects and the file is owned by the user running the old runner; the
@@ -1852,6 +1863,107 @@ Both upgrade policies authorize an automatic rollback ([OD-11](#od-11-automatic-
   manifest and the hand-off file, and performs step 4 itself with the
   capsule's environment (allowlist plus secret references), recording that
   the environment was reconstructed.
+
+_Amendment (LU-M6 slice 3b, proposed by the LU-M6 session; awaiting approval):_
+the rollback as built, which the first two bullets above leave open. It is the
+old runner's, in both recorders, and it runs after the old runner has recorded
+`session.upgrade.failed { reason }` (the reasons of step 6, "Failure reasons").
+
+- **Stand down.** The old runner asks a new runner that still runs to stand
+  down with `SIGUSR1`. A new runner reads that only until its resume is
+  confirmed (afterwards the signal is ignored, as nothing may take a confirmed
+  session back). It retires its agent's tree, tells no follower and no daemon
+  that the session ended, closes the `.ahr`, releases the session socket
+  without removing it, writes its manifest `final` with
+  `last_emitted_frame_seq`, and exits. The same stand-down is what a new runner
+  does **by itself** when the resumed agent exits before `resumed` and nothing
+  asked it to (a Stop, a termination signal or the daemon's shutdown still end
+  the session normally): the exit of an agent that never reached its idle
+  prompt is a failed resume and not the session's end, so a new agent that dies
+  at once sends no terminal status. After 10 s the old runner kills the new
+  runner's tree. _Amendment (LU-M6 slice 3b review fixes, proposed by the LU-M6
+  session; awaiting approval):_ the tree is **not** the new runner's process
+  group: the recorder starts the agent on a pseudo-terminal as the leader of a
+  session of its own, so a `SIGKILL` of the runner's group leaves a live agent
+  behind. The old runner therefore keeps the descendants of the new runner it
+  has seen (their pid with start time, read from `/proc` while it waits and
+  again before it kills), and after the kill checks that every one of them, and
+  the group, is gone (for up to 3 s). Processes that are still there fail the
+  rollback with `new-agent-still-running` **before** any file is restored, so no
+  second agent is ever started beside a live one. Where the platform offers no
+  process tree to read (anything but Linux for now), only the group is known.
+  The manifest of a new runner is read again before every signal that kills:
+  one that says `resumed` by then confirmed in time, is not killed, and the
+  upgrade has succeeded (the same for the rollback runner). A new runner that
+  has ended, or was never started, is not asked to stand down.
+- **Restore.** The old runner copies every file saved at step 1 back over its
+  original, each through a temporary file in the original's directory and a
+  rename, and never over a link; the temporary file is created exclusively, so
+  a link planted at its name is not followed. A session file that the store
+  names through a link (a Stow or Nix-linked store) is resolved when it is
+  saved, and the file it leads to is what is saved and restored (the link stays
+  a link). A new runner that was never started never ran the new executable, so
+  nothing is restored for it. Files the new executable added are not
+  deleted. A file that cannot be restored fails the rollback
+  (`native-files-not-restored`): starting the previous executable on a
+  half-restored session would be worse than stopping.
+- **Start.** The previous agent is the executable the old runner's agent file
+  recorded; the old runner reads the record when it plans the stop, before a
+  new runner can overwrite the file. The rollback pins the recorded canonical
+  path through the agent's override variable (for Claude Code
+  `AH_CLAUDE_BINARY`, the record's `override_env_var`), which the new runner's
+  inner launch resolves before anything else, so the resume runs that file and
+  not what a new launch would resolve. A previous executable that is gone, or
+  that is not the file the record identified (an install overwrote it in
+  place), or a record that names no override variable to pin it through, fails
+  the rollback (`previous-executable-unusable`); a Nix store
+  path never changes in place, so it is always the recorded one. The runner is
+  the old runner's own executable, the previous build. The hand-off is the
+  step-4 hand-off rewritten for the rollback: generation `+2` (the failed
+  new runner held `+1`), the old runner's final manifest as predecessor (whose
+  generation is two behind, which the adoption accepts for a hand-off that
+  names a rollback reason), the same resume argv, and `rollback_reason`. The
+  rollback runner's frame numbering continues after the highest number the old
+  runner (which sent `failed` first) or the stood-down new runner (its final
+  manifest) used; when the new runner had to be killed and so could not say,
+  the numbering skips 1,000,000 (also when this runner has used no number of
+  its own), so the daemon, which drops a number it has
+  seen, loses none of the rollback runner's events.
+- **Confirm.** The rollback runner confirms its resume as step 6 says (the same
+  120 s), restores the draft the old runner kept (§ Safe checkpoint), moves its
+  manifest to `resumed`, and then records `session.upgrade.rolled_back {
+reason }`, where `reason` is the code of the failure that led to the rollback.
+  It writes no `session.upgrade.completed`, so the daemon never reads a
+  rollback as an adoption. On `resumed` the old runner deletes what the
+  transition left (the hand-off, the upgrade state directory, the failed new
+  runner's manifest and claim) and ends.
+- **The rollback fails too.** A rollback that cannot restore the files, whose
+  previous executable is unusable, whose runner cannot be started, ends before
+  `resumed` or is not confirmed in time (`native-files-not-restored`,
+  `previous-executable-unusable`, `rollback-spawn-failed`, `rollback-exited`,
+  `rollback-not-confirmed`, `new-agent-still-running`) ends the session `interrupted`: after the rollback
+  runner (if any) has been stood down, the old runner records
+  `session.upgrade.rollback_failed { reason, resume_command }` (the command is
+  the agent's own, for Claude Code `claude --resume <native id>`, and is
+  written to the runner's log too), sends the daemon the terminal status
+  `interrupted`, and ends with status 75. The viewers that were waiting see no
+  runner and end as step 3's viewer amendment says.
+- **No retry.** The pending upgrade that failed is not asked again: the trigger
+  asks once for each pending change. _(Proposed; product-level, awaiting the
+  operator: that a rolled-back session reads `failed (<reason>)` in the
+  `UPGRADE` column and in `ah upgrade status`, as an aborted preparation does,
+  until a new `PrepareUpgrade` or a fence clears it.)_ The daemon sets the
+  mark when it reads `session.upgrade.rolled_back`, with the reason the event
+  carries.
+- **Not built in this slice.** The pin of the previous executable (the launch
+  override and its note of the original) is in the environment of the rollback
+  runner's resume launch and is inherited by what the agent starts, so a nested
+  `ah <agent>` inside the session resolves the pinned executable; scoping it to
+  the resume launch needs a launcher-level pin parameter, because the agents
+  re-resolve their executable from the override in several places. The viewer does not print the native resume
+  command (it learns of the rollback's failure only as a runner that never
+  answers); the hub and the WebUI carry neither `failed (<reason>)` nor the
+  `interrupted` attention; the runner-dies-mid-upgrade recovery by the daemon.
 
 ## Which Binaries a Restart Uses
 

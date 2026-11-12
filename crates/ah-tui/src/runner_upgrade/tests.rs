@@ -797,3 +797,166 @@ async fn an_abort_after_the_fence_releases_it_and_a_later_request_runs() {
         "{again:?}"
     );
 }
+
+// ---- Restoring the saved native session files (the rollback) ------------------
+
+/// A state directory holding the copy of `original`, listed as the checkpoint
+/// lists it.
+fn saved_state(dir: &Path, original: &Path, copy_text: &str) -> PathBuf {
+    let state = dir.join("state");
+    fs::create_dir_all(state.join("native")).unwrap();
+    let copy = state.join("native").join(original.file_name().unwrap());
+    fs::write(&copy, copy_text).unwrap();
+    fs::write(
+        state.join(NATIVE_COPY_MANIFEST),
+        serde_json::to_vec(&SavedNativeSession {
+            agent: "claude-code".into(),
+            native_session_id: "n1".into(),
+            files: vec![SavedFile {
+                original: original.to_path_buf(),
+                copy,
+            }],
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    state
+}
+
+/// The copy made at the checkpoint overwrites what the new executable did to
+/// the original, through a rename, with the original's permissions kept, and
+/// puts back a file the new executable removed.
+#[test]
+fn the_saved_native_session_files_overwrite_what_the_new_executable_did() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("store/n1.jsonl");
+    fs::create_dir_all(original.parent().unwrap()).unwrap();
+    fs::write(&original, "migrated").unwrap();
+    fs::set_permissions(&original, fs::Permissions::from_mode(0o640)).unwrap();
+    let state = saved_state(dir.path(), &original, "as it was");
+
+    assert_eq!(restore_native_session(&state).unwrap(), 1);
+    assert_eq!(fs::read_to_string(&original).unwrap(), "as it was");
+    assert_eq!(
+        fs::metadata(&original).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    let leftovers: Vec<_> = fs::read_dir(original.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(
+        leftovers.len(),
+        1,
+        "no temporary file is left: {leftovers:?}"
+    );
+
+    // The new executable removed the file (and its directory).
+    fs::remove_dir_all(original.parent().unwrap()).unwrap();
+    assert_eq!(restore_native_session(&state).unwrap(), 1);
+    assert_eq!(fs::read_to_string(&original).unwrap(), "as it was");
+}
+
+/// What the store holds in the original's place is not followed: a link planted
+/// there is refused and its target is untouched; a listing that names a copy
+/// outside the state directory, or a relative original, is refused; and a
+/// state directory with no listing fails.
+#[test]
+fn a_restore_refuses_links_and_listings_that_name_other_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("precious");
+    fs::write(&target, "mine").unwrap();
+    let original = dir.path().join("n1.jsonl");
+    std::os::unix::fs::symlink(&target, &original).unwrap();
+    let state = saved_state(dir.path(), &original, "as it was");
+    assert!(restore_native_session(&state).is_err());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "mine");
+
+    // A copy outside the state directory.
+    let elsewhere = dir.path().join("elsewhere");
+    fs::write(&elsewhere, "not saved by the checkpoint").unwrap();
+    let state = dir.path().join("state2");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(
+        state.join(NATIVE_COPY_MANIFEST),
+        serde_json::to_vec(&SavedNativeSession {
+            agent: "claude-code".into(),
+            native_session_id: "n1".into(),
+            files: vec![SavedFile {
+                original: dir.path().join("o.jsonl"),
+                copy: elsewhere,
+            }],
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(restore_native_session(&state).is_err());
+    assert!(!dir.path().join("o.jsonl").exists());
+
+    assert!(restore_native_session(&dir.path().join("none")).is_err());
+}
+
+/// A session file reached through a link (a Stow or Nix-linked store) is saved
+/// by what the link leads to, and a rollback restores that file and leaves the
+/// link a link: the save and the restore agree on the file, where the save used
+/// to refuse the link and the restore never wrote through one.
+#[test]
+fn a_session_file_behind_a_link_is_saved_and_restored_by_its_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real/n1.jsonl");
+    fs::create_dir_all(real.parent().unwrap()).unwrap();
+    fs::write(&real, "at the checkpoint").unwrap();
+    let link = dir.path().join("linked-n1.jsonl");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    // The directory beside it, under the linked name's stem.
+    let state = dir.path().join("state");
+    let saved = copy_native_session(
+        &RecordedNativeSessionEntry {
+            agent: "claude-code".into(),
+            native_session_id: "n1".into(),
+            native_path: link.clone(),
+            session_id: "s".into(),
+            recorded_at: chrono::Utc::now(),
+        },
+        &state,
+    )
+    .expect("a linked session file is saved");
+    assert_eq!(saved.files.len(), 1);
+    assert_eq!(
+        saved.files[0].original,
+        real.canonicalize().unwrap(),
+        "by its target"
+    );
+    fs::write(
+        state.join(NATIVE_COPY_MANIFEST),
+        serde_json::to_vec(&saved).unwrap(),
+    )
+    .unwrap();
+
+    fs::write(&real, "migrated").unwrap();
+    assert_eq!(restore_native_session(&state).unwrap(), 1);
+    assert_eq!(fs::read_to_string(&real).unwrap(), "at the checkpoint");
+    assert!(
+        fs::symlink_metadata(&link).unwrap().file_type().is_symlink(),
+        "the link stays"
+    );
+}
+
+/// The temporary file is created exclusively: a link planted at its name is
+/// replaced, never written through.
+#[test]
+fn a_link_planted_at_the_restore_temporary_name_is_not_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("n1.jsonl");
+    fs::write(&original, "migrated").unwrap();
+    let state = saved_state(dir.path(), &original, "as it was");
+    let victim = dir.path().join("victim");
+    fs::write(&victim, "precious").unwrap();
+    let temporary = dir.path().join(format!("n1.jsonl.ah-restore-{}", std::process::id()));
+    std::os::unix::fs::symlink(&victim, &temporary).unwrap();
+    assert_eq!(restore_native_session(&state).unwrap(), 1);
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "precious");
+    assert_eq!(fs::read_to_string(&original).unwrap(), "as it was");
+}
