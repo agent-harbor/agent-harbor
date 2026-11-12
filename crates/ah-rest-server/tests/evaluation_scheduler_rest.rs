@@ -127,6 +127,19 @@ impl Fixture {
         manager: Arc<dyn ah_manager_agent::decision::ManagerLlm>,
         llm: Arc<ScriptedManagerLlm>,
     ) -> Self {
+        Self::start_over(manager, llm, None, None).await
+    }
+
+    /// A server over `database` (a fresh in-memory one when `None`), whose
+    /// clock starts at `now` (the wall clock's second when `None`): a second
+    /// server over the first one's database and clock is the first one
+    /// restarted.
+    async fn start_over(
+        manager: Arc<dyn ah_manager_agent::decision::ManagerLlm>,
+        llm: Arc<ScriptedManagerLlm>,
+        database: Option<Arc<ah_local_db::Database>>,
+        now: Option<DateTime<Utc>>,
+    ) -> Self {
         let setup = ManagerEvaluationSetup::new(manager);
         let holds = setup.holds.clone();
         let config = ServerConfig {
@@ -136,8 +149,15 @@ impl Fixture {
         };
         config.manager_evaluation.install(setup);
         let controller = Arc::new(TestTaskController::new());
-        let harness = RestHarness::start_with_config(controller.clone(), config).await;
-        let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("now");
+        let harness = match database {
+            Some(database) => {
+                RestHarness::start_with_config_and_database(controller.clone(), config, database)
+                    .await
+            }
+            None => RestHarness::start_with_config(controller.clone(), config).await,
+        };
+        let now = now
+            .unwrap_or_else(|| DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("now"));
         let clock = Arc::new(ManualWarmthClock::new(now));
         harness.cache_warmth.use_clock(clock.clone());
         Self {
@@ -409,6 +429,92 @@ async fn e2e_scheduler_never_steers_a_session_held_on_its_question() {
     assert!(
         delivered.is_empty(),
         "a continue must not reach a session held on its question: {delivered:?}"
+    );
+}
+
+/// The Manager's continuing script: every item it is asked about, the ended
+/// turns and the questions alike, it continues.
+fn continuing() -> Arc<ScriptedManagerLlm> {
+    let decision = format!(r#"{{"action":"continue","message":"{CONTINUE}"}}"#);
+    Arc::new(
+        ScriptedManagerLlm::new()
+            .with(ManagerSituation::HeartbeatDecision, decision.clone())
+            .with(ManagerSituation::AnswerImplementerQuestion, decision),
+    )
+}
+
+/// Wait until `llm` was asked `count` times, or [`DUE`] passed.
+async fn asked_within(llm: &ScriptedManagerLlm, count: usize) -> usize {
+    let until = tokio::time::Instant::now() + DUE;
+    while llm.recorded_prompts().len() < count && tokio::time::Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    llm.recorded_prompts().len()
+}
+
+/// The scheduler's evaluations outlive the server (`specs/Manager-Agent.md`
+/// § The evaluation scheduler, "Across a restart"): a question the Manager
+/// was asked at its acting point, and deferred, is not asked again at that
+/// point by the server restarted over the same database, which resumes the
+/// item from its record. Its twins: the first server does ask, so the item
+/// is live and due when the second one starts; and the second server does
+/// evaluate an ended turn it has no record of, due at the same moment.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_scheduler_resumes_its_evaluations_after_a_restart() {
+    let mut log = TestLog::new("restart-resumes");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!("sqlite:{}", dir.path().join("state.sqlite").display());
+    let database = Arc::new(
+        ah_local_db::Database::open(&url, &ah_local_db::PoolConfig::default())
+            .await
+            .expect("open db"),
+    );
+
+    let llm = continuing();
+    let first = Fixture::start_over(llm.clone(), llm, Some(database.clone()), None).await;
+    let (session_id, item) = first.held_on_question().await;
+    let now = first.now;
+    first.at(ChronoDuration::minutes(54));
+    let asked = asked_within(&first.llm, 1).await;
+    log.record(format!("first server asked {asked} time(s) about {item}"));
+    assert_eq!(
+        asked, 1,
+        "the first server evaluates the question at its acting point"
+    );
+    // The evaluation ends (and is recorded) after the Manager answers.
+    tokio::time::sleep(QUIET).await;
+    first.harness.shutdown();
+
+    let llm = continuing();
+    let second = Fixture::start_over(llm.clone(), llm, Some(database), Some(now)).await;
+    assert_eq!(
+        second.item_of(&session_id).await,
+        item,
+        "the same wait is in the restarted server's inbox"
+    );
+    // An ended turn parked at the same moment, which the second server has
+    // no record of: its acting point is due too, so the second server is
+    // asked about it, and only about it. (It also wakes the scheduler, which
+    // first planned before the fixture's clock was installed.)
+    let (fresh, _) = second.ended_turn().await;
+    second.at(ChronoDuration::minutes(55));
+    let asked = asked_within(&second.llm, 1).await;
+    tokio::time::sleep(QUIET).await;
+    let situations: Vec<ManagerSituation> = second
+        .llm
+        .recorded_prompts()
+        .into_iter()
+        .map(|(situation, _)| situation)
+        .collect();
+    log.record(format!("second server asked {asked}: {situations:?}"));
+    assert_eq!(
+        situations,
+        [ManagerSituation::HeartbeatDecision],
+        "the fresh ended turn ({fresh}) is evaluated, and the question evaluated \
+         before the restart is not evaluated again after it"
     );
 }
 

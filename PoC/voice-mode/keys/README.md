@@ -33,6 +33,13 @@ It explains what it does, then offers two routes:
   without creating a key when the Gemini API is not enabled in the project,
   and prints the `gcloud services enable` command instead. It takes the new key
   from `gcloud services api-keys get-key-string`, so nothing is pasted.
+  Before any of that it checks gcloud's login without prompting
+  (`gcloud auth print-access-token --quiet`, stdin from `/dev/null`, the
+  token discarded). When the login is missing, has expired or needs
+  reauthentication, the recipe stops with exit status 3 before any other
+  gcloud call, and asks you to run `gcloud auth login` and rerun it, or to
+  take `--route url`. A login that fails in a later step (the billing
+  check, the services check, the create) stops the same way.
 - **url**: opens <https://aistudio.google.com/apikey> (`--no-open` only
   prints it), with short instructions, and reads the pasted key with hidden
   input (`read -s`; it refuses to run without a terminal, so a key cannot be
@@ -120,5 +127,9 @@ They check:
   creates nothing without confirmation;
 - the gcloud route creates a key restricted to the Gemini API, with file
   logging off, and refuses a key string that fails the format check;
+- a missing, expired or reauthentication-requiring gcloud login stops the
+  gcloud route up front (and in the billing, services and create steps) with
+  exit status 3 and the `gcloud auth login` / `--route url` message, and the
+  url route does not need gcloud at all;
 - a seal that does not read back is reported as a failure;
 - sealing writes the documented item, and `with-gemini-key` reads it back.
