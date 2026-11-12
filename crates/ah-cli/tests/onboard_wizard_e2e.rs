@@ -496,6 +496,12 @@ fn wizard_on(user: &UserHost, root: &Path) -> tui_testing::TestedTerminalProgram
         .env("AH_BIN", user.shim.to_string_lossy())
         .env("AH_INVOCATION_LOG", user.invocations.to_string_lossy())
         .env("AH_INSECURE_TLS", "1")
+        // As in `UserHost::command`: an inherited `AH_LOG_FILE` (a dev shell
+        // exports the user's own `agent-harbor.log`) would hand the daemon the
+        // wizard auto-starts the user's real log, which a test daemon must
+        // never use (specs/Auto-Daemonization.md § Test-run binding).
+        .env_remove("AH_LOG_FILE")
+        .env_remove("XDG_DATA_HOME")
         .env("PATH", path)
 }
 
