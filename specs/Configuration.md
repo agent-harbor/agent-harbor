@@ -620,6 +620,16 @@ Configuration keys are therefore split into two classes:
     exports only to an endpoint a trusted layer configured (see
     [`[telemetry]`](#telemetry-section)). Approved 2026-11-12 by the
     operator, relayed by fm-mgr (OpenTelemetry-Observability-Export M6).
+  - `servers.<name>.trust` and `servers.<name>.allow-non-tee-managed` — a hub's
+    trust level decides who may vouch for executors that receive the user's
+    credentials, so only the user and org scopes are read, a lower scope may
+    only lower trust or turn the allowance off, and the commercial Agent Harbor
+    hub cannot be raised to `trusted` (see [Hub-Trust.md](Hub-Trust.md)).
+  - `[fleet.remedies.rent]` — automatic renting spends money, so it is read
+    from the user scope and the DB workspace and org scopes. A repository,
+    environment or command-line scope may only lower `policy` or narrow the
+    caps, classes, pools and providers, never enable renting or raise a cap
+    (see [Compute-Remedies.md → Rental policy](Fleet-Balance/Compute-Remedies.md#rental-policy)).
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then

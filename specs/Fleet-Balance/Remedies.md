@@ -1,0 +1,222 @@
+---
+status: Draft
+last_updated: 2026-11-09
+---
+
+# Remedies
+
+> **Status:** ☐ Proposed, 2026-11-09. Serves
+> [FBAL-AREQ3](Fleet-Balance.md#fbal-areq3-an-inference-deficit-can-be-remedied-with-automated-help),
+> [FBAL-AREQ4](Fleet-Balance.md#fbal-areq4-a-compute-deficit-can-be-remedied-with-automated-help) and
+> [FBAL-AREQ5](Fleet-Balance.md#fbal-areq5-a-backlog-deficit-can-be-remedied-with-automated-help).
+> Part of the [Fleet Balance](Fleet-Balance.md) suite.
+
+## Summary
+
+A **remedy** is a proposed action that grows the binding resource of a pool, or
+releases perishable surplus that nothing can use. The server generates remedies
+from the [balance model](Balance-Model.md), ranks them, and offers the best ones.
+Depending on the action, it then carries them out, or prepares them up to the
+step a person must take. This document defines what all remedies share: the
+record, the lifecycle, how much Agent Harbor may do on its own, who may approve
+spending, and how prices are shown. The actions themselves are catalogued by
+resource:
+
+- [Inference-Remedies.md](Inference-Remedies.md)
+- [Compute-Remedies.md](Compute-Remedies.md)
+- [Backlog-Remedies.md](Backlog-Remedies.md)
+
+## The remedy record
+
+```text
+Remedy
+  id            rem_<ulid>
+  kind          inference | compute | backlog | release
+  action        catalog name, e.g. inference.upgrade_plan, compute.rent_managed, backlog.hunt
+  pool          the capacity pool it serves (Balance-Model.md § Capacity pools)
+  condition     correlation id of the deficit or perishable surplus it answers,
+                e.g. balance:deficit:any:backlog
+  options       1–2 concrete choices, each with:
+                  effect_sessions   expected change in the pool's supply (sustainable sessions)
+                  time_to_effect    expected delay until the supply changes
+                  price             optional; see Prices
+                  detail            action-specific (plan, machine class, campaign kind, …)
+  autonomy      recommend | prepare | execute     (see Autonomy)
+  status        see Lifecycle
+  accepted_by   the person who accepted it, or the configuration policy it ran under
+  evidence      ids of what it produced: requests, sessions, accounts, executors, issues
+  created_at, updated_at
+```
+
+`release` remedies give capacity back: stopping a rented executor that idles,
+downgrading or cancelling a subscription whose quota has gone unused for
+several windows, and retiring an owned machine an acquisition review recommends
+retiring. They are generated from perishable surplus and from
+[fleet economics](Fleet-Economics.md), not from deficits. Lasting additions,
+such as buying a machine, likewise come from an
+[acquisition review](Fleet-Economics.md#acquisition-reviews) of the history
+(`compute.acquire`), never from a single deficit.
+
+## Lifecycle
+
+```mermaid
+stateDiagram-v2
+  [*] --> proposed
+  proposed --> offered: ranked into the top offers
+  offered --> accepted: a person accepts, or a policy admits it
+  offered --> dismissed: a person dismisses it
+  offered --> expired: its condition clears
+  accepted --> in_progress
+  in_progress --> waiting_on_person: a step only a person can take
+  waiting_on_person --> in_progress: the request completes
+  in_progress --> done: every step finished
+  in_progress --> failed
+  done --> verified: the pool's supply moved
+  done --> unverified: verification window passed without the move
+  verified --> [*]
+  unverified --> [*]
+  failed --> [*]
+  dismissed --> [*]
+  expired --> [*]
+```
+
+- **Waiting on a person.** A step that needs a login, a payment or a decision
+  raises a durable request in the inbox and parks the remedy, as a
+  `LoginRequest` parks its requester
+  ([Interactive-Login-Requests.md](../Interactive-Login-Requests.md#the-login-as-inbox-task-model)).
+  The remedy resumes when the request completes and fails when it is cancelled.
+- **Verification.** A remedy is `verified` when its artifact exists and the
+  pool's supply has grown by at least half the chosen option's `effect_sessions`
+  within `fleet.balance.verify-window` (default 2 hours, or 24 hours for
+  campaigns). The artifact is an account in rotation, an executor that has run a
+  session, or ready work that has been counted. Otherwise it ends `unverified`.
+  Unverified remedies lower the ranking of their action for that pool until the
+  next success, so an action that does not help stops being offered first.
+
+## Autonomy
+
+| Level       | Agent Harbor does                                                   | The person does                                 |
+| ----------- | ------------------------------------------------------------------- | ----------------------------------------------- |
+| `recommend` | Names the action, its expected effect and where to do it            | Everything                                      |
+| `prepare`   | Every step up to the one that needs a person, then raises a request | The decision, login or payment, in that request |
+| `execute`   | The whole action, then reports it                                   | Nothing; may reverse it                         |
+
+Each action in the catalogues declares the highest level it supports. The
+operator can lower any action's level with
+`fleet.balance.remedies.<action>.autonomy`. An action runs at `execute` only
+when all of these hold:
+
+- it is free, or it costs money under a **remedy policy** (below);
+- it is reversible or self-limiting, such as a rental that auto-stops when idle;
+- the principal that runs it holds the grants it needs, such as `task.create`
+  for a hunting campaign started by the fleet manager
+  ([Organizational-Context.md → Request categories](../Organizational-Context.md#request-categories)).
+
+## Spend authority
+
+- Accepting an option that has a price is a `spend.approve` request. Only a
+  person who holds the grant, within their `[org.spend]` envelope, can accept it.
+  The fleet manager never exercises `spend.approve` on its own authority
+  ([Organizational-Context.md → Consent-boundary mapping](../Organizational-Context.md#consent-boundary-mapping)).
+- A **remedy policy** in the configuration lets a costing action run at
+  `execute`. The user enables it in their user scope for their own fleet, or a
+  workspace or org admin enables it in the DB workspace or org scope. It caps
+  the monthly amount and the units held at once. Policies are security-critical
+  keys, so a repository's configuration can only narrow them. Spending under a
+  policy is charged to the [Spend-Circuit-Breakers.md](../Spend-Circuit-Breakers.md)
+  budgets of the scope that enabled it, and when a cap is reached the action
+  falls back to `prepare`. Renting executors is the action that has one
+  ([Compute-Remedies.md → Rental policy](Compute-Remedies.md#rental-policy)).
+- No policy makes Agent Harbor buy a subscription or a machine.
+- Purchases of LLM subscriptions never run at `execute`. Payment for them is
+  always made by a person on the provider's own page
+  ([Inference-Remedies.md → The purchase request](Inference-Remedies.md#the-purchase-request)).
+
+## Prices
+
+The ban on API-price dollar figures
+([WUI-AREQ1](../WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)) concerns
+estimates derived from token prices, which are not what a subscriber pays. A
+remedy's `price` is something else: the list price of what the operator would
+buy, from the seller. The costs on the [fleet economics](Fleet-Economics.md)
+page are likewise built only from prices and charges the operator pays, and
+follow that page's visibility rule.
+
+- Prices appear only on a remedy's offer page in the WebUI or app, and in
+  `ah fleet remedy show`. They never appear in the popup, notifications, inbox
+  lines or session views.
+- Every price carries its `source` and `fetched_at`: the plan catalogue entry
+  ([Subscription-Model.md](../Subscription-Model.md)) or the managed-executor
+  price book. The seller's checkout is authoritative, and the offer page says
+  so.
+- An option whose price is unknown says "price on the provider's page" rather
+  than guessing one.
+
+## Sizing
+
+An option is sized to the deficit, not to the largest unit on sale: the smallest
+unit whose `effect_sessions` covers the deficit, plus at most one larger
+alternative. A remedy is never sized past the point where another resource would
+bind, since that capacity would be idle on arrival. The operator sees, for
+example, "adds about 3 sessions; backlog binds after that".
+
+## Ranking
+
+Open remedies of all kinds are ranked by, in order:
+
+1. **Cost class.** Free with no decision, then free with a decision, then
+   costing money.
+2. **Perishability.** Remedies that use perishable surplus before its deadline.
+3. **Throughput gained.** `min(effect_sessions, deficit)`.
+4. **Time to effect.** Shorter first.
+
+The top `fleet.balance.remedies.offer-count` (default 3) are `offered`. The
+popup shows two of them ([Fleet-Popup.md → Remedies](Fleet-Popup.md#remedies)).
+
+## Delivery
+
+- Each offered remedy is a level-triggered notification keyed `remedy:<id>`
+  ([Notification-Routing.md → Level-triggered notifications](../Notification-Routing.md#level-triggered-condition-mirrored-notifications)).
+  It is updated in place while it is open and retracted when it leaves
+  `offered`. Remedies costing money go to the operator's routes. Free ones go to
+  the WebUI inbox only, unless routed elsewhere.
+- The fleet manager is woken when a remedy is offered or ends
+  ([Manager-Agent.md → The fleet manager](../Manager-Agent.md#the-fleet-manager)).
+  It accepts `execute`-level remedies within its grants and explains the rest
+  to the operator when asked.
+- **Dismissal** snoozes the same action for the same pool for
+  `fleet.balance.remedies.snooze` (default 24 hours). "Don't suggest this
+  again" records a standing rule, listed and removable in
+  `ah fleet remedy rules`.
+- Every state change is a key event
+  ([Fleet-Observability.md → FOBS-AREQ1](../Fleet-Observability.md#fobs-areq1-key-transitions-are-named-events))
+  naming the person or policy behind it.
+
+## REST
+
+| Method | Path                                   | Purpose                                                       |
+| ------ | -------------------------------------- | ------------------------------------------------------------- |
+| GET    | `/api/v1/fleet/remedies?status=&kind=` | List remedies visible to the caller                           |
+| GET    | `/api/v1/fleet/remedies/{id}`          | One remedy with options, prices and evidence                  |
+| POST   | `/api/v1/fleet/remedies/{id}/accept`   | Accept an option (`{"option": 0}`); `spend.approve` if priced |
+| POST   | `/api/v1/fleet/remedies/{id}/dismiss`  | Dismiss (`{"snooze": "24h"}` or `{"rule": true}`)             |
+
+A `remedy` SSE event on the fleet event stream carries each state change. The CLI
+is [CLI/fleet.md → `ah fleet remedy`](../CLI/fleet.md#ah-fleet-remedy).
+
+## Testing Strategy
+
+- **Lifecycle.** A state-machine test over every transition, with a test clock
+  for expiry and verification windows.
+- **Authority.** Accepting a priced option without `spend.approve`, or beyond
+  the person's `[org.spend]` envelope, is refused. The fleet manager's principal
+  cannot accept one. An `execute` action whose policy cap is reached falls back
+  to `prepare`, and a policy set only in a repository scope enables nothing.
+- **Ranking and sizing.** Table-driven over synthetic deficits and catalogues:
+  options never exceed the next binding resource, and perishable remedies outrank
+  equal non-perishable ones.
+- **Delivery.** One notification per remedy, updated and retracted. A dismissal
+  suppresses the same action and pool for the snooze, and a rule suppresses it
+  until the rule is removed.
+- **No prices leak.** The popup fixture, notification payloads and inbox lines
+  of a priced remedy contain no currency amount.
