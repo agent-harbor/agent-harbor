@@ -709,7 +709,6 @@ mod tests {
                 remote: None,
                 tip_commit_time: None,
                 tip_commit_message: None,
-                match_ranges: Vec::new(),
             },
             BranchDisplayItem {
                 name: "develop".to_string(),
@@ -725,7 +724,6 @@ mod tests {
                 remote: None,
                 tip_commit_time: None,
                 tip_commit_message: None,
-                match_ranges: Vec::new(),
             },
         ];
 
@@ -789,7 +787,6 @@ mod tests {
             remote: None,
             tip_commit_time: None,
             tip_commit_message: None,
-            match_ranges: Vec::new(),
         }];
 
         let mut vm = BranchCreationViewModel::new(

@@ -1,0 +1,55 @@
+#+TITLE: TPK-AREQ3 does not say whether the arrows wrap, or what Shift+Tab and Backspace do with focus on the list
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor @ 2aee5b1ab
+  :area: specs/TUI-PRD.md (TPK-AREQ3), crates/ah-tui/src/view_model/picker.rs
+  :END:
+
+* Observed
+
+  TPK-AREQ3 lists the keys of the picker but leaves five behaviours open that
+  the implementation had to decide:
+
+  - The arrows at the ends of the list. The dialogs the picker replaced wrapped
+    (=tests/overlay_tests.rs=, =modal_navigation_wraps_with_keyboard_operations=,
+    asserts it for the repository dialog), while the agent multi-selector's
+    line navigation stops at the ends.
+  - =Shift+Tab=. The old dialogs treated it as "previous"; the spec gives =Tab=
+    only ("move focus from the filter box to the list (and back)").
+  - =Backspace= and characters other than =j=, =k= and =/= with focus on the
+    list. The spec says printable characters and =Backspace= edit the filter
+    "(the filter box has focus)", and says nothing about the list.
+  - What the mouse wheel does: "scroll the list" could mean moving the
+    viewport or the highlight.
+  - Whether =Tab= in the agent multi-selector is the picker's. The table
+    "How the existing dialogs map onto the picker" says the filter, list keys
+    and mouse of the multi-selector come from the picker, which reads as
+    =Tab= (focus) too; the multi-selector used =Tab= to move to the next
+    option, and two tests of =prd_input_tests.rs= asserted it.
+
+* Expected
+
+  Not specified. Implemented, and written into the module documentation of
+  =picker.rs=: the arrows (and =j= / =k=) wrap in the repository and branch dialogs, as the
+  replaced dialogs did (in the agent multi-selector =j= / =k= stop at the ends,
+  as its arrows do), while
+  pages, Home, End and the wheel stop at the ends; =Shift+Tab= moves the
+  highlight up; =Backspace= and other characters do nothing with focus on the
+  list; the wheel moves the highlight by one row (the list scrolls to keep it in
+  view); =Tab= in the agent multi-selector moves focus (its two tests now assert
+  that, and cycle by =Shift+Tab=). The operator is asked to confirm or amend
+  TPK-AREQ3.
+
+* Evidence
+
+  - =specs/TUI-PRD.md= TPK-AREQ3 table.
+  - =crates/ah-tui/tests/picker_dialog.rs= (=arrows_move_in_either_focus_and_home_end_pages_move_the_highlight=,
+    =j_is_text_in_the_filter_and_a_key_on_the_list=) pins the choices made.
+
+* Related
+
+  - issues/2026-11-12-the-picker-spec-makes-j-and-k-list-keys-but-the-filter-box-takes-every-printable-character.org
+  - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (M13)

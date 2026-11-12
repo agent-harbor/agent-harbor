@@ -1140,8 +1140,13 @@ The TUI uses specialized Ratatui ecosystem crates for enhanced input handling:
 
 ##### Picker Dialog
 
-Approved by the operator on 2026-11-12. ☐ Planned (milestone M13 of
-[the status-row plan](../milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org)).
+Approved by the operator on 2026-11-12. ◐ Part A of milestone M13 of
+[the status-row plan](../milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org)
+is implemented: the picker (`view_model/picker.rs`, `view/picker.rs`), the
+repository and branch dialogs as its instances, and the filter and list keys of
+the agent multi-selector. The account picker (part B) and the inline instances
+for the existing-tasks filter controls (which have no dialog yet, see
+`issues/`) are planned.
 
 One **picker** is the common definition of every single-choice selection
 dialog of the TUI: a list of items under a filter box, from which the operator
@@ -1457,7 +1462,7 @@ An interactive dialog for creating new branches directly from the branch selecto
 
 ### Repository Selector
 
-**Implementation Status**: ✅ **IMPLEMENTED (core)** (February 2026) — `repository_selector_model.rs` with `RepositorySelectorViewModel` (pin metadata wiring is partial in current dashboard integration path).
+**Implementation Status**: ✅ **IMPLEMENTED (core)** (February 2026) — `repository_selector_model.rs` builds the repository dialog as a picker instance (`repository_picker`; pin metadata wiring is partial in current dashboard integration path).
 
 The repository selector is an instance of the [picker dialog](#picker-dialog) and adds the following to it:
 
