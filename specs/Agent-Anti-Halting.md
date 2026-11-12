@@ -1933,6 +1933,9 @@ relays every trace notification to it, so no bridge shadows another.
   **started by the agent** (an agent-side process, below), and not inside an already-monitored
   command's tree. Every traced process started inside a command joins its tree (its output is
   the command's output); the diagnosis inspects the whole tree regardless.
+  The recorder's command-trace snapshot trigger and its `ah.command_exec` spans select their
+  commands by this same rule and implementation (`specs/AHR-Event-Fusion.md` § "How the shim
+  identifies top-level executions"), whether or not the session runs the monitor.
 - **Who the agent is.** _Agent-side_ processes — the agent's own runtime and the plumbing that
   launches it — are never commands:
   - the recorded command (started by the recorder, or by the command supervisor it starts);

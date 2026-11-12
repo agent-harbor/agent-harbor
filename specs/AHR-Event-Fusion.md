@@ -836,9 +836,55 @@ should be taken when `npm test` exits, not for each file write.
 
 **How the shim identifies top-level executions:**
 
-The shim tracks the process tree. The top-level execution is the process
-spawned directly by the agent (the one whose PID is the direct child of
-the agent's shell). When this process exits, the shim does not wait a fixed
+The shim tracks the process tree. The top-level execution is a **command** as
+the Anti-Halting Monitor defines one (`specs/Agent-Anti-Halting.md` § "Live
+command execution: the monitor in the recorder", "What a command is" and "Who
+the agent is"): a shell invoked on a command string (`bash -c`, `sh -c`,
+`zsh -lc`, `cmd /c`, `pwsh -Command`, also behind a wrapper such as
+`sandbox-exec … -- bash -lc`) that an agent-side process starts, outside the
+tree of another command, and not one of the agent's internal shells. The
+project keeps one definition of a command: the recorder's snapshot trigger and
+its `ah.command_exec` spans (`specs/OpenTelemetry-Observability-Export.md`)
+select the processes the monitor selects, by the same rule and the same
+implementation, whether or not the session runs the monitor.
+
+That rule finds the agent below Agent Harbor's own launch. A process is not the
+agent's command, and its exit takes no snapshot, when it is:
+
+- the recorded command, whether the recorder starts it or the command
+  supervisor the recorder starts to own it does (`ah_proc_contain::command_supervisor`),
+  and whatever its program is — `ah <agent>` itself, the `.ah-wrapped` binary a
+  Nix-installed `ah` runs, the agent recorded directly;
+- a process an Agent Harbor launcher marks as the agent or its launch wrapper
+  with `AH_AGENT_LAUNCHED_BY` (`ah <agent> --no-record`, the `sh -c`
+  stdin-prompt wrappers, the request-capture launcher, every ACP launch), and
+  every process between it and the recorder: a launch wrapper taken for a
+  command before the agent appeared stops being one, and its end takes no
+  snapshot and closes no span;
+- anything else an agent-side process starts that is not a command-string
+  shell: the agent's runtime however it is shaped, and the helpers it runs
+  directly;
+- one of the agent's internal shells (Agent Harbor's own hooks, the hooks the
+  agents mark, shell-environment snapshots and probes, a package runner's
+  script).
+
+What the monitor later stops watching because of what a command does — a
+command whose output turns out to be JSON-RPC (an MCP or language server the
+agent launched through a shell), one running `ah agent monitor` — is about
+stall detection, not about what a command is: such a command still takes its
+snapshot and has its span when it ends.
+
+So an agent that runs a program without a shell, as a tool call, takes no
+command-trace snapshot for it; the agent's hooks or its tool-result events are
+the trigger for such tools. _Operator decision (2026-11-11, recorded by the
+UX hunt's manager): snapshots follow the Anti-Halting Monitor's definition of
+a command, so the project keeps one definition. Until then this section
+selected the process "spawned directly by the agent", which the recorder read
+as a direct child of the process it started: under the command supervisor and
+`ah <agent>` that was the agent itself, so none of the commands of an
+ah-launched agent took a snapshot and the agent's own exit took one._
+
+When a command exits, the shim does not wait a fixed
 grace period — a fixed delay both over-waits the common case and under-waits a
 slow one. Instead it waits for **quiescence** of the tool's side effects:
 
@@ -863,8 +909,10 @@ before quiescence), the resulting `RecSnapshot` is marked
 snapshot** for the same tool execution when the detached writer finally quiesces,
 rather than silently capturing a torn filesystem state.
 
-The `parent_pid` field in `CommandStart` events enables this: the shim
-knows which process is the root of the tool execution tree.
+The `parent_pid` field in `CommandStart` events, with the environment the shim
+reports with each start (where `AH_AGENT_LAUNCHED_BY` and the agents' internal
+shell marks are read), enables this: the recorder knows which process is the
+root of the tool execution tree.
 
 **How hooks avoid this problem:**
 
@@ -892,10 +940,10 @@ provided to the recorder at session start.
 
 #### Summary of Snapshot Trigger Rules
 
-| Agent Has Hooks?           | Trigger Source                      | Shim Role                                       | Transitive Handling                                            |
-| -------------------------- | ----------------------------------- | ----------------------------------------------- | -------------------------------------------------------------- |
-| Yes (Claude Code)          | `ah agent fs snapshot` from hook    | Capture output/exit codes only, NO snapshots    | Hook fires once per tool, inherently correct                   |
-| No (Codex, OpenCode, etc.) | Shim detects top-level process exit | Capture output/exit codes AND trigger snapshots | Shim tracks process tree, snapshots only for root process exit |
+| Agent Has Hooks?           | Trigger Source                      | Shim Role                                       | Transitive Handling                                           |
+| -------------------------- | ----------------------------------- | ----------------------------------------------- | ------------------------------------------------------------- |
+| Yes (Claude Code)          | `ah agent fs snapshot` from hook    | Capture output/exit codes only, NO snapshots    | Hook fires once per tool, inherently correct                  |
+| No (Codex, OpenCode, etc.) | Shim detects top-level process exit | Capture output/exit codes AND trigger snapshots | Shim tracks process tree, snapshots only for a command's exit |
 
 | File Location                                           | Snapshot? |
 | ------------------------------------------------------- | --------- |

@@ -26,7 +26,9 @@ use crate::viewer::{
     update_row_metadata_with_autofollow,
 };
 use ah_agents::request_capture::{self, REQUEST_CAPTURE_ENV, RequestCaptureSetting};
-use ah_agents::{CommandTraceBridge, CommandTraceBridgeConfig};
+use ah_agents::{
+    AgentCommandEvent, AgentCommandsSetup, CommandTraceBridge, CommandTraceBridgeConfig,
+};
 use ah_core::task_manager::SessionEvent as CoreSessionEvent;
 use ah_core::task_manager_ipc::{IpcListener, connect as ipc_connect};
 use ah_core::task_manager_wire::TaskManagerMessage;
@@ -4431,37 +4433,25 @@ fn recorder_telemetry_for(args: &RecordArgs) -> Option<ah_recorder::RecorderTele
     Some(RecorderTelemetry::new(emitter, trace, attributes))
 }
 
-/// Feed one command-trace event to the span bridge when it is about one of
-/// the agent's direct children (the commands the snapshots bracket, as the
-/// snapshot trigger below selects them). The shim can report the start of one
-/// process more than once (`traced`); only its first start is traced. Ends
-/// pass through: the bridge pairs them with the starts it traces.
-fn trace_direct_command(
-    telemetry: &ah_recorder::RecorderTelemetry,
-    event: &CoreSessionEvent,
-    agent_pid: Option<u32>,
-    traced: &mut HashSet<(String, u32)>,
-) {
+/// Feed one of the agent's commands to the span bridge: its start and end
+/// become an `ah.command_exec` span, and a process found not to be a command
+/// after all (a launch wrapper) is dropped without one. These are the commands
+/// the snapshot trigger below brackets, placed by the Anti-Halting Monitor's
+/// rule (`ah_agents::AgentCommands`; `specs/AHR-Event-Fusion.md` § "How the
+/// shim identifies top-level executions").
+fn trace_agent_command(telemetry: &ah_recorder::RecorderTelemetry, event: &AgentCommandEvent) {
     match event {
-        CoreSessionEvent::CommandStart {
-            execution_id,
-            parent_pid,
-            pid,
-            ..
-        } => {
-            if agent_pid.is_some()
-                && *parent_pid == agent_pid
-                && traced.insert((execution_id.clone(), *pid))
-            {
-                telemetry.observe_command_event(event);
-            }
+        AgentCommandEvent::Started(event) | AgentCommandEvent::Ended(event) => {
+            telemetry.observe_command_event(event);
         }
-        CoreSessionEvent::CommandEnd { .. } => telemetry.observe_command_event(event),
-        _ => {}
+        AgentCommandEvent::Released { execution_id, .. } => {
+            telemetry.forget_command(execution_id);
+        }
     }
 }
 
-/// Pairs the agent's direct-child `CommandStart`s with their `CommandEnd`s.
+/// Pairs the starts of the agent's commands (`AgentCommandEvent::Started`)
+/// with their ends.
 ///
 /// The shim names the process every message is about in its execution id
 /// (`ah_command_trace_proto::command_id_for_pid`), so an end pops exactly the
@@ -4470,9 +4460,9 @@ fn trace_direct_command(
 /// still pair, first-in first-out within that shared id, which is the only
 /// pairing such a producer allows.
 #[derive(Default)]
-struct DirectChildTracker {
-    by_execution_id: HashMap<String, VecDeque<DirectChildKey>>,
-    /// Direct-child starts that have already been seen during this recording.
+struct AgentCommandTracker {
+    by_execution_id: HashMap<String, VecDeque<AgentCommandKey>>,
+    /// Command starts that have already been seen during this recording.
     ///
     /// The command trace shim can report multiple `CommandStart` events for
     /// the same process when shell wrappers exec through several executable
@@ -4482,11 +4472,11 @@ struct DirectChildTracker {
     seen_starts: HashSet<(String, u32)>,
 }
 
-struct DirectChildKey {
+struct AgentCommandKey {
     snapshot_key: String,
 }
 
-impl DirectChildTracker {
+impl AgentCommandTracker {
     fn track_start(&mut self, execution_id: String, pid: u32) -> Option<String> {
         if !self.seen_starts.insert((execution_id.clone(), pid)) {
             return None;
@@ -4496,10 +4486,22 @@ impl DirectChildTracker {
         self.by_execution_id
             .entry(execution_id.clone())
             .or_default()
-            .push_back(DirectChildKey {
+            .push_back(AgentCommandKey {
                 snapshot_key: snapshot_key.clone(),
             });
         Some(snapshot_key)
+    }
+
+    /// The process `pid` started as `execution_id` is not a command after all
+    /// (`AgentCommandEvent::Released`): no end will pair with its start.
+    fn release(&mut self, execution_id: &str, pid: u32) {
+        let snapshot_key = format!("{execution_id}:pid:{pid}");
+        if let Some(queue) = self.by_execution_id.get_mut(execution_id) {
+            queue.retain(|key| key.snapshot_key != snapshot_key);
+            if queue.is_empty() {
+                self.by_execution_id.remove(execution_id);
+            }
+        }
     }
 
     fn pop_end(&mut self, execution_id: &str) -> Option<String> {
@@ -8471,7 +8473,7 @@ fn with_takeover_transport(
 async fn start_passthrough_anti_halting(
     setup: ah_agents::LiveAntiHaltingSetup,
     events: mpsc::UnboundedSender<SessionEvent>,
-    trace_events: broadcast::Sender<CoreSessionEvent>,
+    agent_commands: broadcast::Sender<AgentCommandEvent>,
     env_vars: &mut Vec<(String, String)>,
 ) -> Option<(
     ah_core::task_manager_wire::ScopedSocketPath,
@@ -8486,15 +8488,23 @@ async fn start_passthrough_anti_halting(
         }
     };
     let (setup, takeover) = with_takeover_transport(setup);
+    let session_id = setup.session_id().to_owned();
     let mut config = CommandTraceBridgeConfig::new(socket.path())
-        .with_anti_halting(setup.with_session_events(events).with_agent_host(std::process::id()));
+        .with_anti_halting(setup.with_session_events(events).with_agent_host(std::process::id()))
+        .with_agent_commands(AgentCommandsSetup {
+            agent_host_pid: std::process::id(),
+            session_id,
+            events: agent_commands,
+        });
     // A bridge the launcher set up for the session (the REST executor's, with
     // command tracing enabled) keeps receiving everything through a relay.
     if let Some(upstream) = env::var_os("AH_CMDTRACE_SOCKET").filter(|value| !value.is_empty()) {
         config = config.with_upstream(PathBuf::from(upstream));
     }
-    // The monitor is fed directly; the bridge's broadcast of trace events
-    // (`trace_events`) feeds the session's command spans when it exports.
+    // The monitor is fed directly, and the agent's commands
+    // (`agent_commands`) feed the session's command spans when it exports;
+    // nothing subscribes to the bridge's broadcast of every trace event.
+    let (trace_events, _) = broadcast::channel::<CoreSessionEvent>(1);
     match CommandTraceBridge::start(config, trace_events).await {
         Ok(bridge) => {
             env_vars.extend(command_trace_shim_env_vars(socket.path(), None));
@@ -8723,10 +8733,10 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     // capture; it ends however this function returns.
     let passthrough_telemetry = recorder_telemetry_for(&args);
     let _finish_telemetry = FinishTelemetryOnDrop(passthrough_telemetry.clone());
-    // The command-trace bridge's broadcast (it exists when the live
-    // Anti-Halting Monitor brings one). Subscribed before the agent starts,
-    // so its first commands are not missed.
-    let (passthrough_trace_events, _) = broadcast::channel::<CoreSessionEvent>(256);
+    // The agent's commands, from the command-trace bridge (it exists when the
+    // live Anti-Halting Monitor brings one). Subscribed before the agent
+    // starts, so its first commands are not missed.
+    let (passthrough_trace_events, _) = broadcast::channel::<AgentCommandEvent>(256);
     let passthrough_trace_rx =
         passthrough_telemetry.as_ref().map(|_| passthrough_trace_events.subscribe());
     // The captured LLM requests reach the session as `LlmRequest` events
@@ -9075,20 +9085,16 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             .context("Failed to start passthrough recorder")?,
     };
 
-    // OpenTelemetry (M3): the agent's direct children, from the command
-    // trace, become `ah.command_exec` spans (the foreground recorder's
-    // `trace_direct_command`). Without a command-trace bridge the broadcast
+    // OpenTelemetry (M3): the agent's commands, from the command trace,
+    // become `ah.command_exec` spans (the foreground recorder's
+    // `trace_agent_command`). Without a command-trace bridge the broadcast
     // closes at once and so does this task.
     let passthrough_command_spans = match (passthrough_telemetry.clone(), passthrough_trace_rx) {
         (Some(telemetry), Some(mut trace_rx)) if anti_halting_bridge.is_some() => {
-            let agent_pid = recorder.child_pid();
             Some(tokio::spawn(async move {
-                let mut traced = HashSet::new();
                 loop {
                     match trace_rx.recv().await {
-                        Ok(event) => {
-                            trace_direct_command(&telemetry, &event, agent_pid, &mut traced)
-                        }
+                        Ok(event) => trace_agent_command(&telemetry, &event),
                         Err(broadcast::error::RecvError::Lagged(missed)) => {
                             debug!(missed, "command spans missed trace events");
                         }
@@ -10798,6 +10804,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // so we don't miss any events.
     let (cmdtrace_event_tx, _) = broadcast::channel::<CoreSessionEvent>(256);
     let mut cmdtrace_event_rx = cmdtrace_event_tx.subscribe();
+    // The agent's commands among the traced processes, placed by the
+    // Anti-Halting Monitor's rule whether or not the monitor runs: what the
+    // shim snapshot trigger and the command spans below work on
+    // (`specs/AHR-Event-Fusion.md` § "How the shim identifies top-level
+    // executions").
+    let (agent_command_tx, _) = broadcast::channel::<AgentCommandEvent>(256);
+    let mut agent_command_rx = agent_command_tx.subscribe();
 
     // M10: the session's live Anti-Halting Monitor runs on this bridge — the
     // one the shim in the agent's commands reports to. `--no-monitoring`
@@ -10866,7 +10879,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         &cmdtrace_socket_path,
         safety_prompt_socket_scope.as_ref().map(|scope| scope.path()),
     );
-    let mut cmdtrace_bridge_config = CommandTraceBridgeConfig::new(cmdtrace_socket_path.clone());
+    let mut cmdtrace_bridge_config = CommandTraceBridgeConfig::new(cmdtrace_socket_path.clone())
+        .with_agent_commands(AgentCommandsSetup {
+            agent_host_pid: std::process::id(),
+            session_id: args.session_id.clone().unwrap_or_default(),
+            events: agent_command_tx,
+        });
     if let Some(policy) = session_safety.as_ref().map(|safety| safety.policy.clone()) {
         cmdtrace_bridge_config = cmdtrace_bridge_config.with_exec_policy(policy);
     }
@@ -11777,10 +11795,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         });
     }
 
-    // Get the agent's PID so the command trace forwarding task can filter
-    // events to only direct children of the agent process.
+    // The recorded process (the command supervisor on Unix), for the trace
+    // log: which traced processes are the agent's commands is the
+    // agent-commands feed's to say.
     let agent_pid = recorder.child_pid();
-    debug!(agent_pid = ?agent_pid, "Agent process PID for command trace filtering");
+    debug!(agent_pid = ?agent_pid, "Recorded process PID");
 
     let terminal_marker_trace_path = env::var("AH_SNAPSHOT_TRACE_LOG").ok();
     let write_terminal_marker_trace = |msg: &str| {
@@ -11803,18 +11822,20 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         codex_tui_tool_boundary_snapshots_enabled
     ));
 
-    // Spawn the command trace forwarding task now that we know the agent PID.
-    // Only direct children of the agent process (parent_pid == agent_pid)
-    // trigger snapshots — this filters out git internals, node workers, etc.
+    // Spawn the command trace forwarding task. Only the agent's commands
+    // (`agent_command_rx`: a command-string shell the agent starts, as the
+    // Anti-Halting Monitor defines a command) trigger snapshots — not the
+    // agent itself or its launch plumbing, nor what a command runs (git
+    // internals, node workers, etc.).
     //
     // TODO: Add a has_changes check to skip snapshots when the workspace is
     // clean. AgentHarborFS can track dirty state internally (cheapest). Git needs
     // `git diff-index --quiet HEAD`. Benchmark in fs-snapshots E2E tests.
     let cmdtrace_telemetry = recorder_telemetry.clone();
     tokio::spawn(async move {
-        let mut direct_children = DirectChildTracker::default();
+        let mut direct_children = AgentCommandTracker::default();
         let mut snapshot_gate = ShimSnapshotGate::default();
-        let mut traced_children = HashSet::new();
+        let (mut trace_open, mut commands_open) = (true, true);
         // Trace log for debugging snapshot acceptance/rejection
         let trace_path = env::var("AH_SNAPSHOT_TRACE_LOG").ok();
         let write_trace = |msg: &str| {
@@ -11826,16 +11847,69 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         ));
 
         loop {
-            let received = cmdtrace_event_rx.recv().await;
-            if let (Some(telemetry), Ok(event)) = (cmdtrace_telemetry.as_ref(), received.as_ref()) {
-                trace_direct_command(telemetry, event, agent_pid, &mut traced_children);
-            }
+            // Both sources, until both have closed: the agent's commands, and
+            // every traced event (for file writes).
+            let received = tokio::select! {
+                received = agent_command_rx.recv(), if commands_open => match received {
+                    Ok(event) => {
+                        if let Some(telemetry) = cmdtrace_telemetry.as_ref() {
+                            trace_agent_command(telemetry, &event);
+                        }
+                        match event {
+                            AgentCommandEvent::Started(event) | AgentCommandEvent::Ended(event) => {
+                                Ok(event)
+                            }
+                            AgentCommandEvent::Released { execution_id, pid } => {
+                                direct_children.release(&execution_id, pid);
+                                write_trace(&format!(
+                                    "RELEASED pid={} id={} (it launches the agent)",
+                                    pid, execution_id
+                                ));
+                                continue;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        commands_open = false;
+                        continue;
+                    }
+                    Err(error) => Err(error),
+                },
+                received = cmdtrace_event_rx.recv(), if trace_open => match received {
+                    // A process the agent-commands feed does not report is
+                    // not one of the agent's commands.
+                    Ok(CoreSessionEvent::CommandStart {
+                        pid,
+                        parent_pid,
+                        executable,
+                        ..
+                    }) => {
+                        write_trace(&format!(
+                            "START exe={} pid={} ppid={:?} direct=false",
+                            executable, pid, parent_pid
+                        ));
+                        continue;
+                    }
+                    Ok(CoreSessionEvent::CommandEnd { .. }) => continue,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        trace_open = false;
+                        continue;
+                    }
+                    other => other,
+                },
+                else => {
+                    debug!("Command trace event channels closed");
+                    break;
+                }
+            };
             if !shim_snapshot_triggers && received.is_ok() {
                 // The shim runs only for the live Anti-Halting Monitor (which
                 // the bridge feeds directly); its events trigger no snapshots.
                 continue;
             }
             match received {
+                // One of the agent's commands started (the trace log still
+                // says `direct=true`, which its readers parse).
                 Ok(CoreSessionEvent::CommandStart {
                     execution_id,
                     parent_pid,
@@ -11843,41 +11917,24 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     executable,
                     ..
                 }) => {
-                    // Track processes whose parent is the agent
-                    let is_direct = agent_pid.is_some() && parent_pid == agent_pid;
-
-                    if is_direct {
-                        let snapshot_key = direct_children.track_start(execution_id.clone(), pid);
-                        if snapshot_key.is_some() {
-                            write_trace(&format!(
-                                "START exe={} pid={} ppid={:?} direct=true",
-                                executable, pid, parent_pid
-                            ));
-                            debug!(
-                                execution_id = %execution_id,
-                                pid = pid,
-                                parent_pid = ?parent_pid,
-                                executable = %executable,
-                                "Tracking direct child of agent process"
-                            );
-                        } else {
-                            write_trace(&format!(
-                                "START exe={} pid={} id={} SKIPPED(duplicate_start)",
-                                executable, pid, execution_id
-                            ));
-                        }
-                    } else {
+                    let snapshot_key = direct_children.track_start(execution_id.clone(), pid);
+                    if snapshot_key.is_some() {
                         write_trace(&format!(
-                            "START exe={} pid={} ppid={:?} direct=false",
+                            "START exe={} pid={} ppid={:?} direct=true",
                             executable, pid, parent_pid
                         ));
-                        trace!(
+                        debug!(
                             execution_id = %execution_id,
                             pid = pid,
                             parent_pid = ?parent_pid,
-                            agent_pid = ?agent_pid,
-                            "Ignoring non-direct child process"
+                            executable = %executable,
+                            "Tracking one of the agent's commands"
                         );
+                    } else {
+                        write_trace(&format!(
+                            "START exe={} pid={} id={} SKIPPED(duplicate_start)",
+                            executable, pid, execution_id
+                        ));
                     }
                 }
                 Ok(CoreSessionEvent::CommandEnd {
@@ -11969,8 +12026,6 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             tool_use_id: None,
                             expected_event_index: None,
                         });
-                    } else {
-                        // Not a direct child — don't log (too noisy)
                     }
                 }
                 Ok(CoreSessionEvent::FileWrite {
@@ -12082,10 +12137,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     warn!(skipped = n, "Command trace event receiver lagged");
                 }
-                Err(broadcast::error::RecvError::Closed) => {
-                    debug!("Command trace event channel closed");
-                    break;
-                }
+                // Closed channels were handled where they were received.
+                Err(broadcast::error::RecvError::Closed) => {}
             }
         }
     });
@@ -16952,7 +17005,7 @@ mod esc_action_tests {
 #[cfg(test)]
 mod shim_snapshot_gate_tests {
     use super::{
-        CodexRenderedToolBlockDetector, CopilotNativeFileToolMarkerDetector, DirectChildTracker,
+        AgentCommandTracker, CodexRenderedToolBlockDetector, CopilotNativeFileToolMarkerDetector,
         ExpectedToolSnapshot, GeminiRenderedToolBlockDetector, GooseRenderedToolBlockDetector,
         ShimSnapshotGate, ShimSnapshotGateDecision, TerminalToolMarkerKind,
         pop_expected_tool_snapshot, push_expected_tool_snapshot, scan_dir_for_shim_lib,
@@ -17113,7 +17166,7 @@ mod shim_snapshot_gate_tests {
     #[test]
     fn direct_child_tracker_disambiguates_reused_zero_execution_id() {
         let mut log = TestLog::new("direct_child_tracker_disambiguates_reused_zero_execution_id");
-        let mut tracker = DirectChildTracker::default();
+        let mut tracker = AgentCommandTracker::default();
 
         let first = tracker.track_start("0".to_string(), 1001);
         let duplicate = tracker.track_start("0".to_string(), 1001);
@@ -17145,7 +17198,7 @@ mod shim_snapshot_gate_tests {
     #[test]
     fn direct_child_tracker_pairs_ends_with_the_process_they_name() {
         let mut log = TestLog::new("direct_child_tracker_pairs_ends_with_the_process_they_name");
-        let mut tracker = DirectChildTracker::default();
+        let mut tracker = AgentCommandTracker::default();
 
         let first = tracker.track_start("3001".to_string(), 3001);
         let second = tracker.track_start("3002".to_string(), 3002);
@@ -17177,7 +17230,7 @@ mod shim_snapshot_gate_tests {
         let mut log =
             TestLog::new("gate_accepts_reused_protocol_ids_when_tracker_provides_process_keys");
         let pending = AtomicUsize::new(2);
-        let mut tracker = DirectChildTracker::default();
+        let mut tracker = AgentCommandTracker::default();
         let mut gate = ShimSnapshotGate::default();
 
         tracker.track_start("0".to_string(), 2001);
@@ -20128,362 +20181,7 @@ mod fm1_recorder_fusion_tests {
 }
 
 #[cfg(all(test, unix))]
-mod passthrough_otel_tests {
-    //! OpenTelemetry-Observability-Export M3 on the headless passthrough
-    //! recorder: `execute_with_passthrough_api` — the path every
-    //! REST-launched session records through — exports its `ah.session` →
-    //! `ah.turn` → `ah.command_exec` trace under `AH_TRACEPARENT` and hands
-    //! its current turn to the request capture.
-    //!
-    //! Stand-ins, and why:
-    //! - The OTLP collector is the in-process `OtlpHttpReceiver`: tests have
-    //!   no network or vendor account, and what it decodes is what the real
-    //!   exporter sent over a real socket.
-    //! - The request capture is the test itself, accepting the recorder's
-    //!   connection on the notification socket and reading the frames it
-    //!   writes there: a real `llm-api-proxy` would add a provider upstream
-    //!   and change nothing about the frames (the proxy's side of the
-    //!   hand-off is `llm-api-proxy`'s `recorder_turn_handoff` test).
-    //! - The command-trace shim is the test writing `CommandStart` /
-    //!   `CommandEnd` frames to the recorder's real command-trace bridge
-    //!   socket, exactly as the shim frames them: the shim's cdylib is not a
-    //!   dependency of this crate's tests, and a frame names the agent as
-    //!   its parent only if the agent really is that process.
-    //!
-    //! Everything else is the production path: the real recorder with a real
-    //! PTY child, its hook IPC socket, its live Anti-Halting Monitor's
-    //! command-trace bridge, and the scrubbing emitter and exporter.
-
-    use super::*;
-    use ah_otel::test_support::{
-        OtlpHttpReceiver, TestLog, span_attribute, span_int_attribute, span_string_attribute,
-    };
-    use ssz::{Decode as _, Encode as _};
-    use tokio::io::AsyncReadExt as _;
-
-    const PATIENCE: Duration = Duration::from_secs(30);
-    const SECRET: &str = "ghp_secret123";
-    /// The traced command's pid: no such process needs to exist, only its
-    /// parent must be the agent.
-    const COMMAND_PID: u32 = 3_999_999;
-
-    /// Restores an environment variable when the test ends (nextest runs
-    /// each test in its own process; this keeps a plain `cargo test` honest).
-    struct EnvRestore(&'static str, Option<std::ffi::OsString>);
-
-    impl Drop for EnvRestore {
-        fn drop(&mut self) {
-            match self.1.take() {
-                Some(value) => std::env::set_var(self.0, value),
-                None => std::env::remove_var(self.0),
-            }
-        }
-    }
-
-    /// A POSIX shell to record as the agent that the recorder will give the
-    /// command-trace shim, so the live Anti-Halting Monitor starts its
-    /// command-trace bridge and exports `AH_CMDTRACE_SOCKET` to it.
-    ///
-    /// The recorder starts no bridge for an agent it may not inject the shim
-    /// into (`execute_with_passthrough_api`, `passthrough_image_blocker`), and
-    /// on macOS whether that holds for Apple's own shells is the kernel's
-    /// per-version decision: `/bin/sh` is an `arm64e` image, and since macOS
-    /// 26.5.1 the kernel runs it with pointer authentication enabled, so dyld
-    /// would terminate it with the `arm64` shim inserted
-    /// (`specs/Command-Execution-Tracing.md` § 7; measured in
-    /// `exec_image_compat`'s system-tools test). So the shell is chosen by the
-    /// recorder's own verdict ([`ah_agents::recorded_image_blocker`]) rather
-    /// than hardcoded: `/bin/sh` wherever it can take the shim (always off
-    /// macOS), else the development shell's `sh` or `bash` from `PATH`.
-    fn shim_injectable_shell() -> PathBuf {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        std::iter::once(PathBuf::from("/bin/sh"))
-            .chain(std::env::split_paths(&path).flat_map(|dir| [dir.join("sh"), dir.join("bash")]))
-            .find(|shell| {
-                shell.is_file()
-                    && ah_agents::recorded_image_blocker(&shell.to_string_lossy()).is_none()
-            })
-            .unwrap_or_else(|| {
-                panic!(
-                    "no shell the command-trace shim can be injected into: /bin/sh cannot take \
-                     it here, and no other sh or bash is on PATH; run inside the development \
-                     shell"
-                )
-            })
-    }
-
-    fn emitter(receiver: &OtlpHttpReceiver) -> ah_otel::TelemetryEmitter {
-        let config: ah_config_types::telemetry::OtelConfig =
-            serde_json::from_value(serde_json::json!({
-                "enabled": true,
-                "endpoint": receiver.endpoint(),
-                "protocol": "otlp-http",
-                "scheduled_delay_ms": 50,
-                "export_timeout_ms": 5000,
-                "include_command_args": true,
-            }))
-            .expect("valid [telemetry.otel]");
-        let settings = ah_otel::ExporterSettings::from_config(&config, |_| None).expect("settings");
-        ah_otel::TelemetryEmitter::new(
-            ah_otel::ExportPipeline::start(settings).expect("pipeline"),
-            ah_recorder::telemetry::recorder_telemetry_shield(),
-            ah_otel::ContentPolicy::from_config(&config),
-        )
-    }
-
-    /// Read one length-prefixed SSZ frame the recorder wrote to the capture.
-    async fn read_turn_context(stream: &mut ah_ipc::BoxedIpcStream) -> String {
-        loop {
-            let mut len = [0u8; 4];
-            stream.read_exact(&mut len).await.expect("frame length");
-            let mut frame = vec![0u8; u32::from_le_bytes(len) as usize];
-            stream.read_exact(&mut frame).await.expect("frame");
-            match ah_core::expected_events_client::ExpectedEventResponse::from_ssz_bytes(&frame)
-                .expect("an ExpectedEventResponse frame")
-            {
-                ah_core::expected_events_client::ExpectedEventResponse::TurnContext(value) => {
-                    return String::from_utf8(value).expect("utf-8 traceparent");
-                }
-                _ => continue,
-            }
-        }
-    }
-
-    /// Send command-trace frames as the shim frames them.
-    async fn send_trace_frames(socket: &Path, requests: &[ah_command_trace_proto::Request]) {
-        let mut stream =
-            ah_ipc::connect(socket).await.expect("connect to the command-trace bridge");
-        for request in requests {
-            let body = request.as_ssz_bytes();
-            stream
-                .write_all(&u32::try_from(body.len()).expect("frame length").to_le_bytes())
-                .await
-                .expect("write frame length");
-            stream.write_all(&body).await.expect("write frame");
-        }
-        stream.flush().await.expect("flush");
-        // Let the bridge read everything before the connection closes.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn passthrough_recorder_exports_its_session_turn_and_command_spans_and_hands_off_turns() {
-        let mut log = TestLog::new("passthrough-recorder-otel");
-        let receiver = OtlpHttpReceiver::start().await;
-        let ids = ah_otel::SessionTraceIds::derive("root-pt", "sess-pt");
-        let trace = ah_recorder::trace_context::SessionTrace::new(ids.session.clone());
-        let _traceparent = EnvRestore("AH_TRACEPARENT", std::env::var_os("AH_TRACEPARENT"));
-        std::env::set_var("AH_TRACEPARENT", ids.session.to_traceparent());
-
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let info = tmp.path().join("agent-info");
-        let release = tmp.path().join("release.fifo");
-        let mkfifo =
-            std::process::Command::new("mkfifo").arg(&release).status().expect("run mkfifo");
-        assert!(mkfifo.success(), "mkfifo");
-        // The agent reports its pid and the sockets it was handed, then waits
-        // (a shell builtin read: it starts no command of its own) until the
-        // test releases it.
-        let script = format!(
-            r#"printf '%s\n%s\n%s\n' "$$" "$AH_CMDTRACE_SOCKET" "$AH_RECORDER_IPC_SOCKET" > '{info}.tmp' && mv '{info}.tmp' '{info}'; read _ < '{release}'"#,
-            info = info.display(),
-            release = release.display(),
-        );
-
-        // The capture's side of the notification socket.
-        let notify_scope =
-            allocate_scoped_recorder_socket("notify-otel-", "events.sock").expect("socket path");
-        let mut capture_listener =
-            ah_ipc::IpcListener::bind(notify_scope.path()).expect("bind the notification socket");
-
-        let telemetry_emitter = emitter(&receiver);
-        let mut args = super::session_metadata_tests::minimal_record_args();
-        args.command = shim_injectable_shell().to_string_lossy().into_owned();
-        args.args = vec!["-c".to_string(), script];
-        args.headless = true;
-        args.passthrough = true;
-        args.out_file = Some(tmp.path().join("out.ahr"));
-        args.notification_socket = Some(notify_scope.path().to_string_lossy().into_owned());
-        args.anti_halting = Some(Box::new(ah_agents::LiveAntiHaltingSetup::new(
-            ah_command_trace_server::anti_halting::AntiHaltingConfig::default()
-                .with_evidence_dir(tmp.path().join("evidence")),
-            "sess-pt",
-        )));
-        args.otel = Some(ah_recorder::telemetry::RecorderOtelSetup {
-            emitter: telemetry_emitter.clone(),
-            attributes: ah_recorder::telemetry::SessionAttributes {
-                session_id: Some("sess-pt".into()),
-                role: Some("implementer".into()),
-                sandbox_type: Some("none".into()),
-                campaign_key: Some("root-pt".into()),
-                ..Default::default()
-            },
-        });
-        let recording = tokio::spawn(async move {
-            // The recorder is !Send; it runs on a thread of its own.
-            tokio::task::spawn_blocking(move || {
-                tokio::runtime::Handle::current().block_on(execute_with_passthrough_api(args))
-            })
-            .await
-            .expect("recorder thread")
-        });
-
-        // --- The agent is up; the capture attaches ------------------------
-        let deadline = tokio::time::Instant::now() + PATIENCE;
-        let agent_info = loop {
-            if let Ok(text) = std::fs::read_to_string(&info) {
-                break text;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the agent never reported"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        };
-        let mut lines = agent_info.lines();
-        let agent_pid: u32 = lines.next().expect("pid").parse().expect("numeric pid");
-        let cmdtrace_socket = PathBuf::from(lines.next().expect("command-trace socket"));
-        let ipc_socket = PathBuf::from(lines.next().expect("recorder IPC socket"));
-        log.record("agent", (&agent_pid, &cmdtrace_socket, &ipc_socket));
-        assert!(
-            !cmdtrace_socket.as_os_str().is_empty(),
-            "the command-trace bridge runs"
-        );
-
-        let mut capture = tokio::time::timeout(PATIENCE, capture_listener.accept())
-            .await
-            .expect("the recorder attaches to the capture")
-            .expect("accept the recorder");
-        let first = tokio::time::timeout(PATIENCE, read_turn_context(&mut capture))
-            .await
-            .expect("the current turn is handed off on attach");
-        assert_eq!(first, trace.turn(1).to_traceparent());
-
-        // --- A person resumes a parked turn: turn 2 opens and is handed off
-        let hooks = ah_recorder::ipc::IpcClient::new(ipc_socket);
-        assert!(hooks.notify_activity(true).await.expect("park").is_success());
-        assert!(hooks.notify_activity(false).await.expect("resume").is_success());
-        let second = tokio::time::timeout(PATIENCE, read_turn_context(&mut capture))
-            .await
-            .expect("the new turn is handed off");
-        assert_eq!(second, trace.turn(2).to_traceparent());
-
-        // --- The agent runs a command in turn 2 ---------------------------
-        let execution = ah_command_trace_proto::command_id_for_pid(COMMAND_PID);
-        send_trace_frames(
-            &cmdtrace_socket,
-            &[
-                ah_command_trace_proto::Request::CommandStart(
-                    ah_command_trace_proto::CommandStart {
-                        command_id: execution,
-                        pid: COMMAND_PID,
-                        ppid: agent_pid,
-                        cwd: tmp.path().to_string_lossy().as_bytes().to_vec(),
-                        executable: b"/usr/bin/bash".to_vec(),
-                        args: vec![
-                            b"bash".to_vec(),
-                            b"-c".to_vec(),
-                            format!("GITHUB_TOKEN={SECRET} gh pr list").into_bytes(),
-                        ],
-                        env: vec![],
-                        start_time_ns: 0,
-                    },
-                ),
-                ah_command_trace_proto::Request::CommandEnd(ah_command_trace_proto::CommandEnd {
-                    command_id: execution,
-                    exit_code: 0,
-                    signal: 0,
-                    end_time_ns: 0,
-                }),
-            ],
-        )
-        .await;
-
-        // --- The agent exits; the recorder finishes the session -----------
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        std::fs::write(&release, b"\n").expect("release the agent");
-        let result = tokio::time::timeout(Duration::from_secs(120), recording)
-            .await
-            .expect("the recorder exits")
-            .expect("recorder task");
-        log.record("recorder result", &result);
-        result.expect("the passthrough recording succeeds");
-        assert!(
-            telemetry_emitter.pipeline().flush(Duration::from_secs(20)).await,
-            "flush"
-        );
-
-        // --- What the collector received ----------------------------------
-        let spans = receiver.spans();
-        log.record("spans", &spans);
-        let named = |name: &str| spans.iter().filter(|s| s.name == name).collect::<Vec<_>>();
-        let sessions = named("ah.session");
-        assert_eq!(sessions.len(), 1, "{spans:?}");
-        let session = sessions[0];
-        let turns = named("ah.turn");
-        let turn = |index: i64| {
-            turns
-                .iter()
-                .find(|t| span_int_attribute(t, "ah.turn.index") == Some(index))
-                .unwrap_or_else(|| panic!("turn {index}: {turns:?}"))
-        };
-        let commands: Vec<_> = named("ah.command_exec")
-            .into_iter()
-            .filter(|c| span_int_attribute(c, "process.pid") == Some(i64::from(COMMAND_PID)))
-            .collect();
-        assert_eq!(commands.len(), 1, "{spans:?}");
-        let command = commands[0];
-
-        // One trace, campaign → session → turn → command, under the
-        // session context `AH_TRACEPARENT` named.
-        let trace_id = ids.session.trace_id.to_bytes().to_vec();
-        assert!(spans.iter().all(|s| s.trace_id == trace_id), "{spans:?}");
-        assert_eq!(session.span_id, ids.session.span_id.to_bytes().to_vec());
-        assert_eq!(
-            session.parent_span_id,
-            ids.campaign.span_id.to_bytes().to_vec()
-        );
-        for index in [1, 2] {
-            assert_eq!(turn(index).parent_span_id, session.span_id);
-            assert_eq!(
-                turn(index).span_id,
-                trace.turn(index as u64).span_id.to_bytes().to_vec()
-            );
-        }
-        assert_eq!(
-            command.parent_span_id,
-            turn(2).span_id,
-            "the command ran in turn 2"
-        );
-        assert_eq!(span_int_attribute(command, "process.exit_code"), Some(0));
-        assert_eq!(
-            span_int_attribute(command, "process.parent_pid"),
-            Some(i64::from(agent_pid))
-        );
-        for span in [session, *turn(1), command] {
-            assert_eq!(
-                span_string_attribute(span, "ah.session_id"),
-                Some("sess-pt")
-            );
-            assert_eq!(span_string_attribute(span, "ah.role"), Some("implementer"));
-        }
-        // The command line's token was scrubbed before it was queued.
-        let Some(ah_otel::proto::tonic::common::v1::any_value::Value::ArrayValue(argv)) =
-            span_attribute(command, ah_otel::shield::ATTR_COMMAND_ARGS)
-        else {
-            panic!("argv exported as a string array: {command:?}");
-        };
-        let script = argv.values.get(2).and_then(|v| match &v.value {
-            Some(ah_otel::proto::tonic::common::v1::any_value::Value::StringValue(s)) => {
-                Some(s.as_str())
-            }
-            _ => None,
-        });
-        assert_eq!(script, Some("GITHUB_TOKEN=[REDACTED] gh pr list"));
-        let raw = receiver.raw_trace_bodies().concat();
-        assert!(!raw.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()));
-    }
-}
+mod passthrough_otel_tests;
 
 #[cfg(test)]
 mod native_session_lease_tests {
