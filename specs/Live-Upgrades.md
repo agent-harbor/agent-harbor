@@ -1453,11 +1453,14 @@ from, to }`. From this frame on, viewers draw the placeholder
    after `RunnerReplacing` is the hand-over and not the session's end; with no
    `RunnerReplacing` it is a session that ended with no reported status, as
    before. A viewer that cannot reach a new runner within its reconnect window
-   (step 6) says that no new runner answered, and ends with status 75 if it is
-   a `--launched` viewer, rather than reporting the unreported-status failure
-   (1): the session may still resume or be recovered, and the viewer cannot
-   tell. A viewer that is not `--launched` has no agent status to report, so,
-   as for any ended attach, it prints the message and exits 0.
+   (step 6) says that no new runner answered, and ends with status 75, rather
+   than reporting the unreported-status failure (1): the session may still
+   resume or be recovered, and the viewer cannot tell. _Amendment (LU-M6 viewer
+   gap, approved by the operator on 2026-11-12, via the manager
+   agent-upgrades):_ this holds for every viewer, `--launched` or not; it
+   replaces "ends with status 75 if it is a `--launched` viewer ... a viewer that
+   is not `--launched` ... exits 0". The other ends of an attach that is not
+   `--launched` still exit 0.
    _Amendment (LU-M6 slice 2b part 2, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_
    - **Order.** At the fence the runner derives the resume argv (step 4) and
      writes the hand-off file, and only then types the quit, so a runner that
