@@ -100,6 +100,7 @@ mod task_names {
     pub(super) const INBOUND_EMAIL_DISPATCHER: &str = "inbound email dispatcher";
     pub(super) const IMAP_INBOUND_SOURCE: &str = "IMAP inbound source";
     pub(super) const SCHEDULED_TASKS_RUNNER: &str = "scheduled tasks runner";
+    pub(super) const PRACTICE_RESOURCES_RECONCILER: &str = "practice-owned resource reconciler";
     pub(super) const RATE_LIMIT_WAKE_WORKER: &str = "rate-limit wake worker";
     pub(super) const CREDENTIAL_FACTS_DERIVER: &str = "account limits credential facts deriver";
     pub(super) const HISTORY_RETENTION: &str = "account limits history retention";
@@ -216,6 +217,66 @@ pub struct BoundServer {
 /// embed, like [`DefaultServerDependencies::new`].
 pub type ServerFuture<T> =
     std::pin::Pin<Box<dyn std::future::Future<Output = ServerResult<T>> + Send>>;
+
+/// Build the Scheduled Tasks Runner on `state` and spawn it; its abort handle
+/// and its wakeup and shutdown channels. Its first poll waits for
+/// `startup_swept` (the practice-owned resource reconciler's startup sweep),
+/// or for that sender to be dropped.
+///
+/// A plain function, not inlined into the server's boot future: none of the
+/// values built here lives across an await, but inlined, the Runner, its
+/// dispatcher (which holds an [`AppState`]) and the spawned future would
+/// each take a slot of that future's poll frame, which runs on the caller's
+/// stack with little to spare (see [`ServerFuture`]).
+#[inline(never)]
+fn spawn_scheduled_tasks_runner(
+    state: &AppState,
+    startup_swept: tokio::sync::oneshot::Receiver<()>,
+) -> (
+    tokio::task::AbortHandle,
+    tokio::sync::mpsc::UnboundedSender<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let pool = state.background_db.pool().clone();
+    // Phase F.13: attach the system-task handler so the
+    // dispatcher routes audit-log-reap sentinel payloads to the
+    // in-process reaper.
+    let system_task_handler: std::sync::Arc<
+        dyn ah_scheduled_tasks_runtime::fire_dispatcher::SystemTaskHandler,
+    > = std::sync::Arc::new(
+        crate::scheduled_task_system_handlers::AuditLogReapHandler::new(pool.clone()),
+    );
+    // WA5: every target is dispatched in process — a `Task` target
+    // through admission (the occurrence as its caller and
+    // idempotency key, `timeout_secs` as its `max-runtime`), a
+    // delegated-agent inbound through the inbound route's body, a
+    // cancel through the task-cancel route's body. The runner is
+    // spawned before the server binds, so it has no port to call.
+    let dispatcher = crate::scheduled_launch::AdmittingFireDispatcher::new(state.clone())
+        .with_system_task_handler(system_task_handler);
+    // The handlers' clock: `next_fire_at` they write and the
+    // Runner's due query read one "now".
+    let clock = std::sync::Arc::clone(&state.scheduled_tasks_clock);
+    let cfg = ah_scheduled_tasks_runtime::RunnerConfig {
+        poll_interval: std::time::Duration::from_secs(5),
+        log_tag: Some("scheduled-tasks-runner".to_string()),
+        misfire_lateness_threshold_secs: Some(300),
+        ..ah_scheduled_tasks_runtime::RunnerConfig::default()
+    };
+    let (runner, handle) = ah_scheduled_tasks_runtime::Runner::new(pool, clock, dispatcher, cfg);
+    let runner_task = tokio::spawn(async move {
+        // Released by the sweep, or by its worker stopping first.
+        let _ = startup_swept.await;
+        if let Err(e) = runner.run().await {
+            tracing::error!(error = %e, "Scheduled Tasks Runner exited with error");
+        }
+    });
+    (
+        runner_task.abort_handle(),
+        handle.wakeup_tx,
+        handle.shutdown_tx,
+    )
+}
 
 impl Server {
     /// Create a new server instance
@@ -611,46 +672,19 @@ impl Server {
             tracing::warn!(error = %err, "audit-log reaper seeding failed; daily sweep will not run until resolved");
         }
 
-        let (scheduled_tasks_wakeup_tx, scheduled_tasks_shutdown_tx) = {
-            let pool = state.background_db.pool().clone();
-            // Phase F.13: attach the system-task handler so the
-            // dispatcher routes audit-log-reap sentinel payloads to the
-            // in-process reaper.
-            let system_task_handler: std::sync::Arc<
-                dyn ah_scheduled_tasks_runtime::fire_dispatcher::SystemTaskHandler,
-            > = std::sync::Arc::new(
-                crate::scheduled_task_system_handlers::AuditLogReapHandler::new(pool.clone()),
-            );
-            // WA5: every target is dispatched in process — a `Task` target
-            // through admission (the occurrence as its caller and
-            // idempotency key, `timeout_secs` as its `max-runtime`), a
-            // delegated-agent inbound through the inbound route's body, a
-            // cancel through the task-cancel route's body. The runner is
-            // spawned before the server binds, so it has no port to call.
-            let dispatcher = crate::scheduled_launch::AdmittingFireDispatcher::new(state.clone())
-                .with_system_task_handler(system_task_handler);
-            // The handlers' clock: `next_fire_at` they write and the
-            // Runner's due query read one "now".
-            let clock = std::sync::Arc::clone(&state.scheduled_tasks_clock);
-            let cfg = ah_scheduled_tasks_runtime::RunnerConfig {
-                poll_interval: std::time::Duration::from_secs(5),
-                log_tag: Some("scheduled-tasks-runner".to_string()),
-                misfire_lateness_threshold_secs: Some(300),
-                ..ah_scheduled_tasks_runtime::RunnerConfig::default()
-            };
-            let (runner, handle) =
-                ah_scheduled_tasks_runtime::Runner::new(pool, clock, dispatcher, cfg);
-            let runner_task = tokio::spawn(async move {
-                if let Err(e) = runner.run().await {
-                    tracing::error!(error = %e, "Scheduled Tasks Runner exited with error");
-                }
-            });
-            dependency_tasks.push(
-                task_names::SCHEDULED_TASKS_RUNNER,
-                runner_task.abort_handle(),
-            );
-            (handle.wakeup_tx, handle.shutdown_tx)
-        };
+        // Enabled-Practices EP5: the Runner's first poll waits for the
+        // reconciler worker's startup sweep of practice-owned resources
+        // (started below), so a schedule whose practice was disabled while
+        // the server was down is retired before it can fire (the Runner's
+        // fire-time check backs this up for anything changed later). The
+        // sweep runs on the worker, not awaited here: this boot future runs
+        // on the caller's stack (see [`ServerFuture`]).
+        let (practice_startup_swept_tx, practice_startup_swept_rx) =
+            tokio::sync::oneshot::channel::<()>();
+
+        let (runner_task, scheduled_tasks_wakeup_tx, scheduled_tasks_shutdown_tx) =
+            spawn_scheduled_tasks_runner(&state, practice_startup_swept_rx);
+        dependency_tasks.push(task_names::SCHEDULED_TASKS_RUNNER, runner_task);
         // RAR5: sessions the LLM API proxy parked `Dormant` until their
         // account's rate/usage limit resets are resumed on the same account
         // when the reset arrives.
@@ -694,6 +728,15 @@ impl Server {
         let mut state = state;
         state.scheduled_tasks_wakeup_tx = Some(scheduled_tasks_wakeup_tx);
         *state.scheduled_tasks_shutdown_tx.lock().unwrap() = Some(scheduled_tasks_shutdown_tx);
+        // Enabled-Practices EP5: the practice-owned resource reconciler's
+        // worker: the startup sweep (which releases the Runner above), then
+        // requests, workspace deletions and the periodic sweep. Started on the
+        // state that carries the Runner's wakeup channel, so a schedule it
+        // writes is picked up at once.
+        dependency_tasks.push(
+            task_names::PRACTICE_RESOURCES_RECONCILER,
+            crate::practice_resources::spawn_worker(&state, practice_startup_swept_tx),
+        );
         if let Some(handle) = start_branch_maintenance_worker_from_state(&mut state) {
             dependency_tasks.push(task_names::BRANCH_MAINTENANCE, handle);
         }
@@ -5116,6 +5159,7 @@ mod tests {
                 task_names::SCHEDULED_TASKS_RUNNER,
                 task_names::RATE_LIMIT_WAKE_WORKER,
                 task_names::HISTORY_RETENTION,
+                task_names::PRACTICE_RESOURCES_RECONCILER,
             ]),
             "local Server::new must own exactly these dependency tasks"
         );
@@ -5274,6 +5318,7 @@ mod tests {
                 task_names::SCHEDULED_TASKS_RUNNER,
                 task_names::RATE_LIMIT_WAKE_WORKER,
                 task_names::HISTORY_RETENTION,
+                task_names::PRACTICE_RESOURCES_RECONCILER,
                 task_names::BRANCH_MAINTENANCE,
             ]),
             "injected local state must own exactly these dependency tasks"

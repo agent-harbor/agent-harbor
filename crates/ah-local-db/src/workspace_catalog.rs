@@ -342,6 +342,46 @@ impl WorkspaceCatalog {
         rows.iter().map(Self::map_row).collect()
     }
 
+    /// The organizations whose workspaces enrollment is in force, across
+    /// organizations: the tenants the practice-owned resource reconciler's
+    /// startup and periodic sweeps walk. On a connection that is not signed
+    /// for one organization; where forced row-level security hides rows from
+    /// it (hosted PostgreSQL's background login), it answers what it may see.
+    pub async fn list_active_org_ids(conn: &mut sqlx::AnyConnection) -> crate::Result<Vec<String>> {
+        let sql = portable_conn(
+            conn,
+            "SELECT DISTINCT CAST(org_id AS TEXT) AS org_id FROM workspaces \
+             WHERE enrollment_state IN ('provisional', 'enrolled') ORDER BY 1",
+        );
+        let rows = sqlx::query(&sql).fetch_all(&mut *conn).await?;
+        rows.iter()
+            .map(|row| row.try_get::<String, _>("org_id").map_err(crate::Error::from))
+            .collect()
+    }
+
+    /// Every workspace of organization `org_id`, of every team, whose
+    /// enrollment is in force (provisional or enrolled), by identity: the
+    /// workspaces that may own server-side contributions, which the
+    /// practice-owned resource reconciler instantiates parts in
+    /// (`specs/Enabled-Practices.md` § "Practice-owned server resources").
+    /// Run in the organization's signed tenant transaction.
+    pub async fn list_active_in_org(
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+    ) -> crate::Result<Vec<CatalogWorkspace>> {
+        let sql = portable_conn(
+            conn,
+            &format!(
+                "SELECT {SELECT_COLUMNS} FROM workspaces \
+                 WHERE CAST(org_id AS TEXT) = ? \
+                   AND enrollment_state IN ('provisional', 'enrolled') \
+                 ORDER BY uid"
+            ),
+        );
+        let rows = sqlx::query(&sql).bind(org_id).fetch_all(&mut *conn).await?;
+        rows.iter().map(Self::map_row).collect()
+    }
+
     /// Every workspace, of every organization, whose enrollment is in force
     /// (provisional or enrolled) and accepted a source revision, by
     /// organization and identity: what a tenant-global background service

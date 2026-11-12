@@ -411,6 +411,7 @@ impl RestHarness {
             delegated_agent_outbound_audit_writer: None,
             cost_budget_notifier: None,
             scheduled_tasks_wakeup_tx: None,
+            practice_resources: Default::default(),
             scheduled_tasks_clock: std::sync::Arc::new(
                 ah_scheduled_tasks_runtime::SystemClock::new(),
             ),

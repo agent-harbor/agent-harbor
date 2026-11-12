@@ -92,6 +92,8 @@ pub mod rest_multi_participant_harness;
 pub mod rest_task_harness;
 pub mod sandbox_verification;
 pub mod sandboxed_matrix_runner;
+#[cfg(unix)]
+pub mod scheduler_harness;
 pub mod session_seeding;
 pub mod terminal;
 mod test_credentials;

@@ -385,48 +385,59 @@
    :END:
 
 *** Deliverables
-    - [ ] Scheduler: nullable owner key =(tenant, extension, part kind, part id, instantiation scope)= (part kind =schedule=), workspace and repository scope, upsert by owner, retirement with revival (=retired_at=, distinct from the =Disabled= soft-delete status), fire-time effectiveness check, =on_retire=.
-    - [ ] Add the =[[schedules]]= part with =${options.*}= interpolation and an optional =when= guard. =every= takes a duration in EP1's =duration= syntax, converted at materialization to the scheduler's interval trigger in seconds (=every_secs=); a value that is not a whole number of minutes, at least one, fails reconciliation for that part.
+    - [X] Scheduler: nullable owner key =(tenant, extension, part kind, part id, instantiation scope)= (part kind =schedule=), workspace and repository scope, upsert by owner, retirement with revival (=retired_at=, distinct from the =Disabled= soft-delete status), fire-time effectiveness check, =on_retire=.
+    - [X] Add the =[[schedules]]= part with =${options.*}= interpolation and an optional =when= guard. =every= takes a duration in EP1's =duration= syntax, converted at materialization to the scheduler's interval trigger in seconds (=every_secs=); a value that is not a whole number of minutes, at least one, fails reconciliation for that part.
     - [ ] Add the =workflow= variant to =ScheduledTaskSpec= (today =Task= and =DelegatedAgentInbound=) and its dispatch: a fire creates one workflow task, labelled with the workflow and the owner key, that runs the referenced ah-lib workflow on the Generalized Workflow Engine in a server-managed working copy of the scope's repository, with the owner key, scope and resolved options as JSON input. No server-side runner for the engine exists (=ah exec= runs it only in the client, editing the caller's checkout in place), so this milestone adds one that reuses the engine and =workflow_task_request='s task shape with a server-managed working copy instead of =in_place=. Map a template's =workflow= target to it and a task template to =Task= with the scope's workspace and repository; resolve the reference through the overlay chain at materialization and fail reconciliation for that part, visibly, when it does not resolve.
     - [ ] Fire owned schedules as the Extension's execution principal =extension:<name>= (Server-Initiated-Workflows.md, Authority): no organization role, launches confined to the owned resource's workspace and repository, acting in the team that owns that workspace, the Extension's effective capability envelope, the default task profile and budget. The dispatcher's host bearer token is not the task's identity; the task records the principal, owner key and enablement origin.
-    - [ ] Reconciler as a pure desired-set function plus an applier per part kind, keyed by the full owner key and generic over part kind so EP11 adds the persistent-agent applier without changing it; run on fragment writes and reloads, Extension install/update/removal, server deletion of a workspace (WA1), startup and a periodic sweep. Owned rows whose workspace no longer exists are retired.
-    - [ ] Show owned schedules as managed by the practice in WebUI, TUI and =ah scheduled-task list|show=. REST refuses deletion and edits of recurrence, target, concurrency policy, owner and scope of an owned row, naming the Extension and the controlling option; the CLI, WebUI and TUI relay that refusal; pause and resume stay allowed.
+    - [X] Reconciler as a pure desired-set function plus an applier per part kind, keyed by the full owner key and generic over part kind so EP11 adds the persistent-agent applier without changing it; run on fragment writes and reloads, Extension install/update/removal, server deletion of a workspace (WA1), startup and a periodic sweep. Owned rows whose workspace no longer exists are retired.
+    - [X] Show owned schedules as managed by the practice in WebUI, TUI and =ah scheduled-task list|show=. REST refuses deletion and edits of recurrence, target, concurrency policy, owner and scope of an owned row, naming the Extension and the controlling option; the CLI, WebUI and TUI relay that refusal; pause and resume stay allowed.
     - [X] Fix the scheduler defects EP5 builds on, each with the regression test its issue names, and resolve each issue by deleting it in the fixing commit (all thirteen were still open; each is resolved by this deliverable and retired): REST-created tasks never fire (issue =2026-10-11-rest-created-scheduled-tasks-never-fire=), triggers never dispatched (=2026-10-11-a-manual-scheduled-task-trigger-is-never-dispatched=), trigger overrides ignored (=2026-10-11-a-scheduled-trigger-ignores-its-override-prompt-and-labels=), CLI RRULE tag (=2026-10-11-the-cli-sends-rrule-schedules-under-a-tag-the-server-rejects=), =ah task --schedule= payload (=2026-10-11-ah-task-schedule-stores-a-payload-the-task-endpoint-rejects=), jitter (=2026-10-11-scheduled-task-jitter-is-never-applied=), cron and RRULE evaluation (=2026-10-11-cron-and-rrule-schedules-fire-on-different-days-than-specified=), history reaper (=2026-10-11-scheduled-task-run-history-is-never-reaped=), runs leave in-flight states at dispatch (=2026-10-11-a-scheduled-run-leaves-the-in-flight-states-at-dispatch=), downstream task ID (=2026-10-11-a-scheduled-runs-downstream-task-id-is-never-recorded=), downstream cancel (issue =2026-10-11-cancelling-a-scheduled-runs-downstream-task-does-nothing=, fixed in =5d3f6de9de=, retired; the agent process a cancel left running was issue =2026-10-17-a-cancelled-sessions-acp-agent-keeps-running=, fixed in =77196a6b3a=, retired too), started_at (=2026-10-11-a-scheduled-runs-started-at-is-never-saved=), failure classification and notification (=2026-10-11-scheduled-run-failures-are-neither-classified-nor-notified=), paused_until (=2026-10-11-a-paused-scheduled-task-never-resumes-at-paused-until=). A promotion schedule needs fires that happen, =Forbid= that holds while a run's task is still running, and cancellation that stops it.
 
 *** Verification
     - test_name: e2e_practices_schedule_retired_on_toggle_off
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: Enabling materialises the schedule; toggling off retires it and an injected clock past the next fire creates no run.
-      status: pending
+      status: passing
     - test_name: e2e_practices_schedule_retired_on_pin_false
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: An org pin to false retires a repository-enabled practice's schedule.
-      status: pending
+      status: passing
     - test_name: e2e_practices_schedule_retired_on_repo_config_commit
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: A commit removing the enablement from .agents/config.toml retires the schedule at the next sweep.
-      status: pending
+      status: passing
     - test_name: e2e_practices_schedule_retired_on_uninstall_disable_state_and_update
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: Uninstall, the admin disabled state, lapsed entitlement, and an update that drops the part each retire the schedule.
-      status: pending
+      status: passing
     - test_name: e2e_practices_schedule_option_change_updates_in_place
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: Changing the interval option updates the same row; no duplicate is created.
-      status: pending
+      status: passing
     - test_name: e2e_practices_schedule_manual_untouched
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: A manual schedule with similar name and target survives every reconciliation.
-      status: pending
+      status: passing
     - test_name: e2e_practices_schedule_startup_sweep_after_offline_disable
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: A practice disabled while the server is down is retired by the startup sweep before any fire.
-      status: pending
+      status: passing
     - test_name: e2e_practices_schedule_fire_races_disable
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: A fire that races a disable creates no task, through the fire-time check, with reconciliation deliberately delayed.
-      status: pending
+      status: passing
     - test_name: e2e_practices_schedule_reenable_revives_identity
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: Re-enabling revives the same schedule id with its run history.
-      status: pending
+      status: passing
     - test_name: e2e_practices_schedule_two_servers_no_duplicates
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: Postgres-gated; two servers reconciling concurrently produce exactly one owned row per key.
-      status: pending
+      status: passing
     - test_name: e2e_practices_schedule_every_from_duration_option
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: A fixture schedule with =every = "${options.interval}"= materializes as an interval trigger with =every_secs = 1800= for =30m=; setting the option to =2h= updates the same row to =every_secs = 7200=; =90s= fails reconciliation for that part with a visible error naming the part and the option.
-      status: pending
+      status: passing
     - test_name: e2e_practices_schedule_workflow_target_runs_workflow
       description: A fixture Extension in an ah-lib overlay declares a schedule whose =workflow= names a fixture workflow that writes its JSON input to a file. With an injected clock past the fire and no =ah exec= client running, the real server creates one workflow task labelled with the workflow and owner key, and the file holds the owner key, the repository scope and the resolved option values. Setting an option so the =when= guard is false retires the row; a reference that does not resolve leaves no row and reports the part's error.
       status: pending
@@ -434,21 +445,29 @@
       description: Real server with a non-owner human token as the dispatcher's credential. The fired task records =extension:<name>= and the owner key as its creator, not the token's user; the workflow's attempt to read an organization-level resource is refused; a repository-scope =.agents/config.toml= that names a broader capability does not widen the task's envelope.
       status: pending
     - test_name: e2e_practices_schedule_retired_on_workspace_deletion
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: Deleting the workspace from the server retires its workspace- and repository-scope owned rows before their next fire; run history remains readable and no task is created afterwards.
-      status: pending
+      status: passing
     - test_name: e2e_practices_schedule_owned_edit_refusals
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: Through REST, =ah scheduled-task= and the TUI view model, deleting an owned schedule and editing its recurrence, target or scope are refused with the owning Extension and controlling option named, and the row is unchanged; pause and resume succeed; the same edits on a manual schedule succeed.
-      status: pending
+      status: passing
     - test_name: e2e_scheduler_defects_fixed
       file: tests/e2e-tests/acp-client-runs-scenario/tests/scheduler_defects_e2e.rs
       description: Through the real server and CLI, with an injected clock: an every-minute task created over REST and one created with =ah task --schedule= each fire and record the created task's ID and =started_at=; a PATCHed schedule moves =next_fire_at=; a trigger with an override prompt creates a task with that prompt; an RRULE schedule from the CLI is accepted; a Forbid task whose task is still running skips the next fire, and a Replace or =timeout_secs= expiry stops that task; two tasks with equal cron and =jitter_secs= get distinct in-range fire times; a reaper pass trims runs to =max_runs=; a task paused until a past instant resumes without a catch-up run; =0 9 1 * MON= fires on a Monday that is not the 1st.
       status: passing
     - test_name: e2e_practices_reconciler_owner_key_includes_part_kind
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs
       description: A test-only second part kind, registered through the applier interface EP11 uses, shares a part id with a schedule in one Extension and scope. Reconciliation keeps two owned resources, and disabling the second part's =when= guard retires only it. The test-only kind is justified in the test header: the persistent-agent applier arrives in EP11.
-      status: pending
+      status: passing
 
 *** Implementation Details
-    - Part A (the scheduler-defects deliverable) is done; the owned schedules, the =[[schedules]]= part, the reconciler, the =workflow= target and the Extension principal (part B) remain, so EP5 stays open.
+    - Part A (the scheduler-defects deliverable) is done. Part B1 is done: the owner key, scopes, upsert, retirement and revival, the fire-time check and =on_retire=; the =[[schedules]]= part (task templates); the reconciler and its triggers; the managed display and refusals. Part B2 remains — the =workflow= target with its server-side runner and firing as the =extension:<name>= principal (=e2e_practices_schedule_workflow_target_runs_workflow=, =e2e_practices_schedule_fires_as_extension_principal=) — so EP5 stays open.
+    - B1 owner key: =scheduled_tasks.owner_extension/owner_part_kind/owner_part_id/owner_scope= + =owner_json= (title, =on_retire=, the option each managed field comes from, the part's latest error), =repository_id=, =retired_at= (migration =20261109000100_practice_owned_schedules=, SQLite and PostgreSQL, nullable columns and a non-unique partial index). Uniqueness without a new unique index: an owned task's name is =practice:<ext>/<kind>/<part>@<scope>=, created with =INSERT … ON CONFLICT DO NOTHING= then updated by key; manual names may not use the =practice:= prefix. =ScheduledTasksStore::update_task= keeps an owned row's name, schedule, target, concurrency and scope; =delete_task= refuses owned rows; =due_now= and the resume paths skip retired rows; =record_fire= never re-arms one.
+    - B1 part and reconciler: =crates/ah-extensions/src/owned_parts.rs= (=SchedulePart=, the =when= grammar =WhenExpr=, =every= → =every_secs= whole minutes, the pure =desired_set= over =PartKind=s); =crates/ah-rest-server/src/practice_resources/= (=scopes.rs= instantiation scopes — enrolled workspaces, and catalog repositories whose detected workspace is one of them, with the committed =.agents/config.toml= at the default branch; =schedules.rs= the schedule applier; =mod.rs= the =PartApplier= registry, worker and =owner_is_effective=). Triggers: =PUT /api/v1/extras/defaults=, =POST /api/v1/config/reload=, the server's =/extras= install/remove, the workspace-deleted event, a startup sweep, run first by the reconciler worker, which the Runner awaits before its first poll, and a 5-minute sweep. A failing part keeps its row and records =owner.error=; an unresolvable scope changes nothing it owns. The Runner asks =FireDispatcher::owner_is_effective= before dispatching any run of an owned task and records =Skipped(OwnerNotEffective)=; for a scheduled fire it asks before the concurrency policy acts, and a REST =trigger= of an owned task that is retired or not effective is recorded the same way before its policy acts, so a skipped fire or trigger never replaces the run =on_retire= lets finish.
+    - B1 surfaces: REST =409 scheduled_task_managed= (field, Extension, option, detail) for delete and edits of recurrence, target, concurrency policy, name/owner and scope; =include_retired= and the =workspace_id= filter on the list; =ah scheduled-task list|show= print =managed_by= and relay refusals; TUI =ScheduledTaskRow::managed_by=, =RestScheduledTasksApi=, the view model's refusal notice (the view itself is not yet wired into the dashboard, as =specs/TUI-PRD.md= records); WebUI list badge, detail panel and refusal banner.
+    - B1 tests: =tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs= (the 14 B1 cells, and =e2e_practices_schedule_on_retire_cancels_or_finishes=, which covers =on_retire= and the fire-time check's precedence over =Replace=; the scheduler harness is shared with part A's =scheduler_defects_e2e.rs= through =src/scheduler_harness.rs=, which now gives each test its own =AH_HOME=); unit tests in =owned_parts.rs=, the TUI's =tui_scheduled_tasks_view_relays_a_refusal_and_marks_managed_rows=, the CLI's =managed_tasks_are_annotated_and_refusals_relayed= and the WebUI's =scheduled-tasks-managed.test.tsx=. Recorded, not fixed: a =DELETE /api/v1/workspaces/{id}= racing another SQLite writer answers 500 =database is locked= (=issues/2026-11-09-a-workspace-delete-racing-another-sqlite-writer-answers-500-database-is-locked.org=).
+    - B1 spec status: the behaviour decided where the specs were silent (instantiation scopes and the committed-file rule, the reserved name, the refusal body, =include_retired=, manual =workspace_uid=/=repository_id=, the skip reasons, failing-part handling, the sweep cadence and startup ordering, the task-template and =when= grammar) awaits operator approval before it is written into =specs/Scheduled-Tasks.md=, =specs/Enabled-Practices.md=, =specs/Extensions.md=, =specs/CLI/task.md= and =specs/TUI-PRD.md=.
     - One helper computes every =next_fire_at=: =ah_scheduled_tasks_parser::scheduled_next_fire_at= / =next_fire_for_task= (anchored at the task's =created_at= for RRULE =DTSTART=, rounded up to the next minute; jittered per task ID and base instant, the next fire being the first base whose jittered instant is after the cursor). REST create, =PATCH= of =schedule=, =status= or =paused_until=, =pause= (clears it), =resume=, the seeded audit-log reaper (repaired on restart when it has none), the manager-agent tools and the Runner all use it. Create and =PATCH= refuse a schedule that does not evaluate and a =jitter_secs= above 3600 with =400 scheduled_task_schedule_invalid=.
     - Cron is evaluated on the wall clock of its timezone: a day-of-month and day-of-week pair that are both restricted is the union of two single-field schedules (Vixie rule: a field starting with =*= or =?= does not restrict); a time inside a spring-forward gap fires once at the first valid minute after it; a repeated fall-back time fires at its first instant. RRULE occurrences are generated the same way, with a UTC =UNTIL= converted to that wall clock.
     - The REST handlers and the Runner read one clock, =AppState::scheduled_tasks_clock= (=SystemClock= in production), which is how =e2e_scheduler_defects_fixed= injects =StubClock=.

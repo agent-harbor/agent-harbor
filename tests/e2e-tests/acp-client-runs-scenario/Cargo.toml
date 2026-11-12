@@ -424,6 +424,9 @@ ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }
 ah-rest-server = { workspace = true }
 ah-scenario-format = { workspace = true }
+# The scheduled-task runtime's injected clock (`scheduler_harness`) and its
+# dispatcher trait (`wa5_admission_e2e`: the server's in-process cancel).
+ah-scheduled-tasks-runtime = { workspace = true }
 
 # Multi-participant E2E (session-sharing + org-context RBAC): mint HS256 JWTs so
 # the REAL DefaultGranteeResolver authorizes each participant from org.toml.
@@ -552,9 +555,6 @@ ah-notification-routing = { workspace = true }
 # the sandbox with the host's root and home read-only (layer 2), the recording
 # removal stubs (layer 4) and the refuse-root check (layer 5).
 ah-safety-harness = { workspace = true }
-# The scheduled-task runner's dispatcher trait (`wa5_admission_e2e`: the
-# server's in-process cancel).
-ah-scheduled-tasks-runtime = { workspace = true }
 mock-agent = { workspace = true }
 # TPWI M29 unit C2
 # (`tests/scenario_session_through_the_real_relay_m29.rs`) drives the two
@@ -567,6 +567,8 @@ mock-agent = { workspace = true }
 # second, incompatible copy.
 p256 = { version = "0.13", features = ["ecdsa"] }
 rand = "0.8"
+# `practice_schedules_e2e` renders the TUI Scheduled Tasks view into a buffer.
+ratatui = { workspace = true }
 # Additional test dependencies if needed
 serial_test = { workspace = true }
 # `any` + `postgres`: TPWI M29 unit C1

@@ -1616,6 +1616,18 @@ pub async fn resolve_database_configuration_with(
     selectors: &DbLayerSelectors<'_>,
     extra: Vec<InjectedLayer>,
 ) -> anyhow::Result<config_core::Resolved> {
+    let mut injected = assemble_db_injected_layers(db, selectors)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to assemble database config layers: {e}"))?;
+    injected.extend(extra);
+    merge_database_layers(&injected)
+}
+
+/// Merge already-assembled database layers (and caller-built ones) the way
+/// [`resolve_database_configuration_with`] does: the server has no client
+/// files, so the file layers point at paths that do not exist. Synchronous,
+/// so a caller can run it off the async workers.
+pub fn merge_database_layers(injected: &[InjectedLayer]) -> anyhow::Result<config_core::Resolved> {
     let paths = config_core::paths::Paths {
         system: std::path::PathBuf::from("/nonexistent/ah-server-db-only-system.toml"),
         user: std::path::PathBuf::from("/nonexistent/ah-server-db-only-user.toml"),
@@ -1623,11 +1635,7 @@ pub async fn resolve_database_configuration_with(
         repo_user: None,
         cli_config: None,
     };
-    let mut injected = assemble_db_injected_layers(db, selectors)
-        .await
-        .map_err(|e| anyhow::anyhow!("failed to assemble database config layers: {e}"))?;
-    injected.extend(extra);
-    config_core::load_all_with_injected(&paths, None, &injected)
+    config_core::load_all_with_injected(&paths, None, injected)
 }
 
 /// The part of `resolved` the database layers set: every leaf value whose

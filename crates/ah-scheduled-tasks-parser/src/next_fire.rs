@@ -546,6 +546,10 @@ mod tests {
             notify_on_failure: false,
             created_at: now,
             updated_at: now,
+            workspace_uid: None,
+            repository_id: None,
+            owner: None,
+            retired_at: None,
         }
     }
 

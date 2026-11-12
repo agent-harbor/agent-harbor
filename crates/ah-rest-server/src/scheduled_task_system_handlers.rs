@@ -176,6 +176,10 @@ fn audit_log_reap_task(
         notify_on_failure: true,
         created_at: now,
         updated_at: now,
+        workspace_uid: None,
+        repository_id: None,
+        owner: None,
+        retired_at: None,
     };
     // Its first fire, like any task created enabled.
     task.next_fire_at = ah_scheduled_tasks_parser::scheduled_next_fire_at(&task, now)
@@ -323,6 +327,10 @@ mod tests {
             notify_on_failure: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            workspace_uid: None,
+            repository_id: None,
+            owner: None,
+            retired_at: None,
         };
         let run = ScheduledTaskRun {
             id: "run".into(),
@@ -388,6 +396,10 @@ mod tests {
             notify_on_failure: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            workspace_uid: None,
+            repository_id: None,
+            owner: None,
+            retired_at: None,
         };
         let run = ScheduledTaskRun {
             id: "run".into(),

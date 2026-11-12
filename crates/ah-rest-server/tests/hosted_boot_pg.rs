@@ -488,6 +488,10 @@ async fn assert_hosted_parity_store_paths(url: &str, org_id: &str) {
         notify_on_failure: true,
         created_at: now,
         updated_at: now,
+        workspace_uid: None,
+        repository_id: None,
+        owner: None,
+        retired_at: None,
     };
     let scheduled = ScheduledTasksStore::new(database.pool());
     scheduled.create_task(&task).await.expect("create PostgreSQL scheduled task");
@@ -1766,6 +1770,10 @@ fn due_worker_task(
         notify_on_failure: false,
         created_at: now,
         updated_at: now,
+        workspace_uid: None,
+        repository_id: None,
+        owner: None,
+        retired_at: None,
     }
 }
 
