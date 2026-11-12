@@ -48,19 +48,21 @@ records, per site and per handoff, the time from the challenge to the person
 taking over, the person's minutes on it, and whether the flow then completed,
 so the cost of a browser path in the person's time is known.
 
-#### BRW-AREQ3: Hardening means looking like one consistent person, never defeating a challenge `[status:proposed]`
+#### BRW-AREQ3: Look like one consistent person; captchas go to a granted solver or to the person; each site has a mode `[status:approved]`
 
-Proposed by the campaign manager on 2026-11-12 for the operator to decide; it
-settles the conflict between this folder and
-[Voice-Backend-System.md](../Voice-Backend-System.md) ("No CAPTCHA solving,
-anti-bot bypass") recorded in
-`issues/2026-11-03-the-live-adapter-tests-hide-automation-from-provider-pages-while-voice-backend-system-rules-out-anti-bot-bypass.org`.
-Agent Harbor removes automation tells and keeps each profile's fingerprint,
-locale, time zone and pacing stable and plausible for the person or company it
-belongs to. It never solves or bypasses a captcha or other challenge (the
-person does, under BRW-AREQ2), and it does not use an agent on a site whose
-terms forbid agents: the person marks such a site operator-only in the profile,
-and agents may only read alert mail about it.
+Decided by the operator on 2026-11-12. Agent Harbor removes automation tells and
+keeps each profile's fingerprint, locale, time zone and pacing stable and
+plausible for the person or company it belongs to; it does not spoof or rotate
+fingerprints beyond what Electron provides (Non-Goals below). A captcha is
+solved by a **captcha-solver provider** only when the session holds the
+captcha capability
+([Interactive-Login-Requests.md APR-AREQ4](../Interactive-Login-Requests.md#apr-areq4-the-operator-grants-a-session-capabilities-within-limits-at-two-layers-statusapproved)):
+providers are pluggable, each with a monthly spend cap, and every use is
+audited; none is configured by default. Otherwise the person solves it
+(BRW-AREQ2). Each site has a mode the operator sets in the profile's
+configuration: `agent` (full use within the session's capabilities),
+`read-only`, or `operator-only` (agents only read alert mail about it). A site
+whose terms forbid agents should be set `operator-only`.
 
 ### Non-Goals (v1)
 

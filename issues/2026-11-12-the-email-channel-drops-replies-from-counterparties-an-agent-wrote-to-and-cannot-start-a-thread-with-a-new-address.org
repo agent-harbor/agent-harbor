@@ -24,5 +24,6 @@
   =In-Reply-To= / =References=, through the authentication gate) reaches the
   owning agent through the conversation dispatch path; an agent can send a
   first message to a new address from the organization's own mailbox, gated
-  by an approval request (APR-AREQ1) unless a standing approval covers it.
+  by an approval request (APR-AREQ1) unless the session holds the capability
+  (APR-AREQ4).
   Unrelated mail from unbound senders is still dropped.

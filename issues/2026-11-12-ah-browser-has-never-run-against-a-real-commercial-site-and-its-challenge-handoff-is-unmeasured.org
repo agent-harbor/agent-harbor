@@ -23,4 +23,5 @@
   classifieds and a hosting provider's pages, read-only, reporting pass,
   challenge or block per site; challenges hand the live page to the person
   through an inbox request and remote view, with the handoff measured.
-  BRW-AREQ3 (proposed, operator to decide) settles the hardening posture.
+  BRW-AREQ3: a consistent profile, a granted captcha-solver provider, and
+  per-site modes (agent, read-only, operator-only).
