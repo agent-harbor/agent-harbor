@@ -1441,6 +1441,7 @@ dependencies = [
  "ah-voice",
  "ah-workflows",
  "ah-workspace-delta",
+ "ah-workspace-template",
  "anti-halting-recorded-harness",
  "anyhow",
  "assert_cmd",
@@ -3840,6 +3841,7 @@ dependencies = [
  "ah-voice",
  "ah-workflows",
  "ah-workspace-delta",
+ "ah-workspace-template",
  "anyhow",
  "argon2",
  "async-trait",
@@ -4869,6 +4871,24 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "ah-workspace-template"
+version = "0.6.17"
+dependencies = [
+ "ah-config-types",
+ "ah-core",
+ "ah-extensions",
+ "ah-org-context",
+ "ah-vault",
+ "anyhow",
+ "config-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml 0.8.2",
+ "toml_edit 0.20.2",
 ]
 
 [[package]]

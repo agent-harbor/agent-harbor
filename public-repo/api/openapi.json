@@ -10520,6 +10520,15 @@
               "null"
             ],
             "description": "Filter sessions by task ID."
+          },
+          "offset": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Where in the list the page starts, from 0, in place of `page`. Lets a\nreader start a page inside the one before, to see whether the list\nmoved between its requests.",
+            "minimum": 0
           }
         }
       },
@@ -20241,6 +20250,15 @@
             ],
             "format": "int32",
             "minimum": 0
+          },
+          "offset": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Where in the list `items` starts, from 0, when the request named an\n`offset`. A server that leaves it out paged by `page` instead.",
+            "minimum": 0
           }
         }
       },
@@ -25898,6 +25916,66 @@
           "reject_always"
         ],
         "type": "string"
+      },
+      "ApplyWorkspaceTemplateRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/workspaces/{id}/template`: the server-side counterpart\nof `ah workspace init --template <NAME> [--set K=V]... [--with C]...\n[--dry-run]` (`specs/Workspace-Templates.md` §\"Server-Side Template Apply\").\n\nThe request names no path: the workspace is the `{id}` in the URL and the\nserver resolves its checkout itself.",
+        "required": [
+          "template"
+        ],
+        "properties": {
+          "connectors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Connector Extensions to enable (`--with`), in order."
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "Compute and return the plan without writing anything (`--dry-run`)."
+          },
+          "overrides": {
+            "type": "object",
+            "description": "Option overrides by key (`--set key=value`). A key is a declared option\nor `<practice>.<option>`; it must not contain `=`.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "template": {
+            "type": "string",
+            "description": "The template Extension name (`--template`)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ApplyWorkspaceTemplateResponse": {
+        "type": "object",
+        "description": "Answer of `POST /api/v1/workspaces/{id}/template`: the document\n`ah workspace init --template ... --json` prints, with the server's host\npaths made workspace-relative.",
+        "required": [
+          "dryRun",
+          "plan"
+        ],
+        "properties": {
+          "applied": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "What the apply did (`marker_written`, `configuration_changed`,\n`directories_created`, `readmes_created`, as the CLI's `applied`);\n`null` for a dry run."
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "Whether nothing was written because the request asked for a dry run."
+          },
+          "plan": {
+            "type": "object",
+            "description": "The `WorkspaceTemplatePlan` of `ah workspace init --json` (snake_case\nkeys, exactly as the CLI prints them): the `.ah-workspace` action, every\nmanaged configuration key marked add / update / unchanged, roles,\nescalation, schedules, triggers, directories, connectors and setup\nhints. `root` is `.` and `configuration.path` is\n`.agents/workspace.toml`; no host path is returned."
+          }
+        }
       }
     }
   }

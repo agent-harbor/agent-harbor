@@ -115,6 +115,7 @@ pub mod whatsapp_oauth;
 /// controller's committed steps and the progress driver's run pass.
 pub mod workflow_runs;
 pub mod workspace_org_chart;
+pub mod workspace_template_apply;
 pub mod workspace_templates;
 pub mod workspaces;
 pub mod zulip_oauth;
