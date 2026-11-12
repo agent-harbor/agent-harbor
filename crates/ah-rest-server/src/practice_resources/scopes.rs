@@ -28,6 +28,7 @@
 //! configuration error, a repository file that cannot be read) is reported
 //! as unresolved, and reconciliation leaves what it owns untouched.
 
+use ah_process_output::ReliableOutput as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -346,7 +347,7 @@ fn committed_file(root: &Path, revision: &str) -> Result<Option<String>> {
             .arg("-C")
             .arg(root)
             .args(args)
-            .output()
+            .reliable_output()
             .with_context(|| format!("running git in {}", root.display()))
     };
     let commit = format!("{revision}^{{commit}}");

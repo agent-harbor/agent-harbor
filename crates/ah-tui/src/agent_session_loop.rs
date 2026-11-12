@@ -63,16 +63,7 @@ pub(crate) fn spawn_activity_scheduler(
 /// co-owned native SessionViewer across the `spawn_blocking` boundary (the
 /// `Rc<RefCell<TerminalState>>` itself is not `Send`).
 fn dump_terminal_state_bytes(state: &Rc<RefCell<TerminalState>>) -> Vec<u8> {
-    let ts = state.borrow();
-    let total = ts.total_output_lines_in_memory();
-    let mut out: Vec<u8> = Vec::new();
-    for i in 0..total {
-        if i > 0 {
-            out.extend_from_slice(b"\r\n");
-        }
-        out.extend_from_slice(&ts.line_content_formatted(ah_recorder::InMemoryLineIndex(i)));
-    }
-    out
+    state.borrow().snapshot_formatted()
 }
 
 /// The view `deps.ui_mode` starts on.
@@ -1845,6 +1836,8 @@ async fn run_agent_activity_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use ah_process_output::ReliableOutput;
     // `decide` is provided by the `ApprovalDecider` trait; bring it into scope so
     // the tests can drive the real blocking decider on `PendingRegistry`.
     use ah_sudo_broker::ApprovalDecider as _;
@@ -1895,7 +1888,7 @@ mod tests {
             .arg("-c")
             .arg(&command_line)
             .current_dir(workspace.path())
-            .output()
+            .reliable_output()
             .expect("execute quoted external editor command");
         let marker = workspace.path().join("AH-EXTERNAL-EDITOR-INJECTION");
         let mut log_file = std::fs::File::create(&log).expect("create external editor test log");

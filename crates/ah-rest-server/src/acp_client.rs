@@ -36,7 +36,9 @@
 //! - TUI ACP Client: `crates/ah-tui/src/acp_client.rs`
 
 use agent_client_protocol as acp;
-use ah_rest_api_contract::{SessionAgentQuestionKind, SessionAgentQuestionOption};
+use ah_rest_api_contract::{
+    PermissionOptionKind, SessionAgentQuestionKind, SessionAgentQuestionOption,
+};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -318,6 +320,7 @@ impl RestAcpClient {
                     description: o.description.clone(),
                     preview: None,
                     recommended: None,
+                    permission: None,
                 })
                 .collect(),
         };
@@ -645,6 +648,7 @@ fn blocking_question_from_options(args: &acp::RequestPermissionRequest) -> Block
                 opt.kind,
                 acp::PermissionOptionKind::AllowOnce | acp::PermissionOptionKind::AllowAlways
             )),
+            permission: Some(permission_kind(opt.kind)),
         })
         .collect();
 
@@ -672,6 +676,18 @@ fn blocking_question_from_options(args: &acp::RequestPermissionRequest) -> Block
         kind,
         prompt: format!("Permission requested for tool call {}", args.tool_call.id.0),
         options,
+    }
+}
+
+/// The contract's name for an ACP permission option kind, which marks the
+/// option as a permission gate's (`specs/Agent-Question-Automation.md`
+/// § "Answering a permission gate").
+fn permission_kind(kind: acp::PermissionOptionKind) -> PermissionOptionKind {
+    match kind {
+        acp::PermissionOptionKind::AllowOnce => PermissionOptionKind::AllowOnce,
+        acp::PermissionOptionKind::AllowAlways => PermissionOptionKind::AllowAlways,
+        acp::PermissionOptionKind::RejectOnce => PermissionOptionKind::RejectOnce,
+        acp::PermissionOptionKind::RejectAlways => PermissionOptionKind::RejectAlways,
     }
 }
 

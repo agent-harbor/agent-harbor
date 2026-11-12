@@ -13,6 +13,7 @@
 //! launcher-commands e2e tests exercise against a real `ah agent start`).
 
 use super::*;
+use ah_process_output::ReliableWaitWithOutput;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -222,7 +223,8 @@ async fn test_the_listener_reads_each_signal_s_origin() {
 
 /// The launch's exit code is the agent's own: its code, or `128 +
 /// signal` when it died by one — never the signal the launch received —
-/// and the run ends `stopped` exactly when a stop signal ended it.
+/// and the run ends dormant exactly when a stop signal ended it: `stopped`
+/// for a `SIGINT`, `interrupted` for a `SIGTERM` or a `SIGHUP`.
 ///
 /// @tag inbox-prioritization
 /// @tag unit
@@ -247,11 +249,35 @@ fn test_waited_agent_exit_code_is_the_agents_own() {
     assert_eq!(killed_by_int.exit_code(), 128 + libc::SIGINT);
     let exited_0_after_term = waited(0, Some(libc::SIGTERM));
     assert_eq!(exited_0_after_term.exit_code(), 0);
-    assert_eq!(exited_0_after_term.end(), AdoptedRunEnd::Stopped);
+    // NI-M7 (1): a `SIGTERM` (a reboot, a logout) is not a stop anybody
+    // decided either.
+    assert_eq!(exited_0_after_term.end(), AdoptedRunEnd::Interrupted);
+    assert_eq!(killed_by_term.end(), AdoptedRunEnd::Interrupted);
     assert_eq!(waited(0, None).end(), AdoptedRunEnd::Succeeded);
     assert_eq!(waited(0, None).exit_code(), 0);
+    // NI-OD5: a hangup (the launch lost its terminal) is not a stop anybody
+    // decided, whatever the agent then did.
+    assert_eq!(
+        waited(0, Some(libc::SIGHUP)).end(),
+        AdoptedRunEnd::Interrupted
+    );
+    assert_eq!(
+        waited(libc::SIGHUP, Some(libc::SIGHUP)).end(),
+        AdoptedRunEnd::Interrupted
+    );
     assert_eq!(waited(7 << 8, None).end(), AdoptedRunEnd::Failed);
     assert_eq!(waited(7 << 8, None).exit_code(), 7);
+    // NI-OD5 (S5): an agent that died by a signal this launch did not send
+    // (the OOM killer's SIGKILL, a SIGSEGV) lost its execution, as the
+    // recorder reads the same death: `interrupted`, not `failed`.
+    assert_eq!(
+        waited(libc::SIGKILL, None).end(),
+        AdoptedRunEnd::Interrupted
+    );
+    assert_eq!(
+        waited(libc::SIGSEGV | 0x80, None).end(),
+        AdoptedRunEnd::Interrupted
+    );
 }
 
 /// A real child that notes each signal it receives in `<dir>/signals`
@@ -336,10 +362,13 @@ fn read_lines(path: &Path) -> Vec<String> {
 }
 
 /// A settle callback that counts its calls.
-fn counting_settle() -> (Arc<AtomicUsize>, impl FnOnce() -> std::future::Ready<()>) {
+fn counting_settle() -> (
+    Arc<AtomicUsize>,
+    impl FnOnce(crate::session_priority::AdoptedRunEnd) -> std::future::Ready<()>,
+) {
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&calls);
-    (calls, move || {
+    (calls, move |_end| {
         counted.fetch_add(1, Ordering::SeqCst);
         std::future::ready(())
     })
@@ -357,7 +386,7 @@ fn log_path(name: &str) -> PathBuf {
 /// A `SIGTERM` sent to the launch alone (`kill(2)`) is forwarded to the
 /// agent exactly once; the agent's own status
 /// (here `exit 143` from its trap) is the launch's; the row is settled
-/// `stopped` once.
+/// once.
 ///
 /// @tag inbox-prioritization
 /// @tag unit
@@ -411,14 +440,14 @@ async fn test_wait_does_not_forward_a_tree_wide_sigterm() {
     assert_eq!(waited.exit_code(), 143);
     assert_eq!(
         waited.end(),
-        crate::session_priority::AdoptedRunEnd::Stopped
+        crate::session_priority::AdoptedRunEnd::Interrupted
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
-/// An agent that ignores a stop signal is settled `stopped` after the
-/// settle grace while it still runs, then killed after the exit grace;
-/// the launch exits `128 + SIGKILL`, as the agent's own status says.
+/// An agent that ignores a stop signal is settled after the settle grace
+/// while it still runs, then killed after the exit grace; the launch exits
+/// `128 + SIGKILL`, as the agent's own status says.
 ///
 /// @tag inbox-prioritization
 /// @tag unit
@@ -434,8 +463,8 @@ async fn test_wait_settles_then_kills_an_agent_that_outlives_the_grace() {
     let settled_after = Arc::new(std::sync::Mutex::new(None));
     let observed = Arc::clone(&settled_after);
     let started = std::time::Instant::now();
-    let waited = wait_for_adopted_agent(&mut agent.child, &mut rx, FAST, here(), move || {
-        *observed.lock().expect("lock") = Some(started.elapsed());
+    let waited = wait_for_adopted_agent(&mut agent.child, &mut rx, FAST, here(), move |end| {
+        *observed.lock().expect("lock") = Some((started.elapsed(), end));
         std::future::ready(())
     })
     .await
@@ -451,7 +480,14 @@ async fn test_wait_settles_then_kills_an_agent_that_outlives_the_grace() {
     )
     .ok();
     assert_eq!(agent.signals(), vec!["HUP"], "see {}", log.display());
-    let settled_after = settled_after.lock().expect("lock").expect("settled");
+    let (settled_after, settled_as) = settled_after.lock().expect("lock").expect("settled");
+    // NI-OD5: a hangup is a lost terminal, which nobody decided.
+    assert_eq!(
+        settled_as,
+        crate::session_priority::AdoptedRunEnd::Interrupted,
+        "see {}",
+        log.display()
+    );
     assert!(
         settled_after >= FAST.settle && settled_after < FAST.exit,
         "settled while the agent ran, after the settle grace: {settled_after:?}; see {}",
@@ -639,7 +675,7 @@ fn test_a_launch_ends_as_its_agent_did() {
             "test_a_launch_ends_as_its_agent_did",
             &[(EXIT_LIKE_ENV, raw.to_string())],
         )
-        .wait_with_output()
+        .reliable_wait_with_output()
         .expect("wait for the re-run");
         std::fs::write(
             &log,
@@ -717,7 +753,7 @@ fn test_a_launch_whose_agent_crashed_dies_by_its_signal_without_a_core() {
             "test_a_launch_whose_agent_crashed_dies_by_its_signal_without_a_core",
             &[(CRASHED_AGENT_ENV, format!("{name}:{}", noted.display()))],
         )
-        .wait_with_output()
+        .reliable_wait_with_output()
         .expect("wait for the re-run");
         let log = log_path("test_a_launch_whose_agent_crashed_dies_by_its_signal_without_a_core");
         let seen = std::fs::read_to_string(&noted).unwrap_or_default();
@@ -886,10 +922,15 @@ fn test_an_agent_whose_launch_died_before_its_prctl_kills_itself() {
 /// function, so each case here holds for all three. Real SQLite rows,
 /// registered as a launch registers them and read back through a second
 /// connection: a re-run that exits 0 is `completed`; one that exits
-/// non-zero, **dies by a signal** (the relaunched copy killed outright), or
-/// dumps core is `failed`; one this launch was told to stop is `stopped`,
-/// whatever code its agent then chose — except a `SIGINT` after which the run
-/// succeeded anyway, which is `completed`. Without a row nothing is written.
+/// non-zero is `failed`; one that **dies by a signal** this launch did not
+/// send (the relaunched copy killed outright) or dumps core lost its
+/// execution and is `interrupted`, as the recorder reads the same death
+/// (NI-OD5); one this launch was told to stop (`SIGINT`, the sandbox's
+/// `SIGQUIT`) is `stopped`, whatever code its agent then chose — except a
+/// `SIGINT` after which the run succeeded anyway, which is `completed` — and
+/// one that ended on a `SIGHUP` (the launch lost its terminal, NI-OD5) or a
+/// `SIGTERM` (a reboot or a logout, NI-M7 (1)) is `interrupted`. Without a
+/// row nothing is written.
 ///
 /// @tag inbox-prioritization
 /// @tag unit
@@ -902,12 +943,13 @@ async fn test_a_rerun_settles_the_row_from_how_it_ended() {
     let cases = [
         (code(0), None, "completed"),
         (code(3), None, "failed"),
-        (died(libc::SIGKILL), None, "failed"),
-        (died(libc::SIGTERM), None, "failed"),
-        (died(libc::SIGSEGV | 0x80), None, "failed"),
-        (code(7), Some(libc::SIGTERM), "stopped"),
-        (died(libc::SIGTERM), Some(libc::SIGTERM), "stopped"),
-        (code(0), Some(libc::SIGHUP), "stopped"),
+        (died(libc::SIGKILL), None, "interrupted"),
+        (died(libc::SIGTERM), None, "interrupted"),
+        (died(libc::SIGSEGV | 0x80), None, "interrupted"),
+        (code(7), Some(libc::SIGTERM), "interrupted"),
+        (died(libc::SIGTERM), Some(libc::SIGTERM), "interrupted"),
+        (code(0), Some(libc::SIGHUP), "interrupted"),
+        (died(libc::SIGHUP), Some(libc::SIGHUP), "interrupted"),
         (died(libc::SIGQUIT), Some(libc::SIGQUIT), "stopped"),
         (code(130), Some(libc::SIGINT), "stopped"),
         (code(0), Some(libc::SIGINT), "completed"),
@@ -1256,7 +1298,7 @@ async fn test_a_stop_signal_before_the_spawn_ends_the_launch() {
         "test_a_stop_signal_before_the_spawn_ends_the_launch",
         &[(EARLY_STOP_ENV, "1".to_string())],
     )
-    .wait_with_output()
+    .reliable_wait_with_output()
     .expect("wait for the re-run");
     assert_eq!(
         ended.status.signal(),

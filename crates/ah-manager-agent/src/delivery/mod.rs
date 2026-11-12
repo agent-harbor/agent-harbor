@@ -125,6 +125,16 @@ pub enum DeliveryError {
         /// The absent field.
         field: &'static str,
     },
+    /// The session is held on its question (a blocking RPC the agent is
+    /// waiting on), and the action does not answer it. Whatever is delivered
+    /// to such a session is taken as the question's reply, so a steer would
+    /// decide the question, and on an approval gate approve it
+    /// (`specs/Agent-Question-Automation.md` § Delivering to a held question).
+    #[error("session is held on its question; {kind} does not answer it")]
+    HeldOnQuestion {
+        /// The action kind (wire tag).
+        kind: &'static str,
+    },
     /// Advancing the originating feedback request to `Answered` failed.
     #[error(transparent)]
     Feedback(#[from] FeedbackAnswerError),
@@ -226,6 +236,23 @@ impl ManagerDelivery {
             ConsentDecision::DeferToHuman(_) => return Err(DeliveryError::DeferredToHuman),
         };
 
+        // A session parked on its question waits on the blocking RPC that
+        // asked it, and takes whatever reaches it as the reply: the release
+        // bridge resolves an approval gate with its allow option whatever the
+        // message says. So it receives only an answer to the question; a
+        // steer would decide the question for the operator
+        // (`specs/Agent-Question-Automation.md` § Delivering to a held
+        // question). Refused before anything is recorded or sent.
+        if matches!(
+            decision_point.implementer_state,
+            ImplementerState::ParkedOnQuestion { .. }
+        ) && action.kind() != ManagerActionKind::AnswerBlockingQuestion
+        {
+            return Err(DeliveryError::HeldOnQuestion {
+                kind: action.action.as_str(),
+            });
+        }
+
         // Both decision points are *awaiting user action to continue*: a parked
         // question and a turn-end report each leave the session sitting until the
         // user acts, which is a halt (`specs/Prevented-Halts-Metric.md`).
@@ -246,10 +273,9 @@ impl ManagerDelivery {
             {
                 self.deliver_answer(session, request_id, action).await
             }
-            // Every other combination is a continuation/steer: a turn-end
-            // report, or an async-feedback / product-decision / continue chosen
-            // for a parked session (which steers rather than directly resolving
-            // the parked request). None of these touch the feedback sink.
+            // Every other combination is a continuation/steer of a turn-end
+            // report (a parked session was refused one above). None of these
+            // touch the feedback sink.
             _ => self.deliver_continue(session, action).await,
         }
     }
@@ -697,6 +723,62 @@ mod tests {
             owner_framed.contains("[from: Alice (owner)]\nwhat about the docs?"),
             "owner message carries the owner header, not the Manager's; got: {owner_framed:?}"
         );
+    }
+
+    /// A session parked on its question is held on a blocking RPC: whatever
+    /// reaches it is taken as the question's reply, and the release bridge
+    /// answers an approval gate with its allow option. So a steer — `continue`,
+    /// `continue_while_asking_async` or `make_product_decision` — must never
+    /// reach it: only an answer to the question does
+    /// (`specs/Agent-Question-Automation.md` § Delivering to a held question).
+    #[tokio::test]
+    async fn a_steer_never_reaches_a_session_held_on_its_question() {
+        for action in [
+            continue_action("work on the docs meanwhile"),
+            ManagerAction {
+                action: ManagerActionKind::ContinueWhileAskingAsync,
+                message: Some("carry on with the parser".into()),
+                feedback_question: Some("Which DB?".into()),
+                answer: None,
+                decision: None,
+                rationale: None,
+            },
+            ManagerAction {
+                action: ManagerActionKind::MakeProductDecision,
+                message: None,
+                feedback_question: None,
+                answer: None,
+                decision: Some("Adopt X.".into()),
+                rationale: None,
+            },
+        ] {
+            let kind = action.kind();
+            let feedback = Arc::new(RecordingFeedback::default());
+            let delivery = ManagerDelivery::new(feedback.clone());
+            let sink = Arc::new(RecordingSink::default());
+            let agent = Arc::new(MockRunningAgent::new("s-held", vec![]));
+            let mut session = Session::live("s-held", agent.clone());
+            session.set_lifecycle_sink(sink.clone());
+            session.set_inbox(Arc::new(RecordingInbox::default()));
+
+            let dp = DecisionPoint::parked("fr-held", "Delete the build cache?", vec![]);
+            let outcome = act_outcome(action, &dp);
+            let err = delivery.carry_out(&mut session, &dp, &outcome).await.unwrap_err();
+
+            assert!(
+                matches!(err, DeliveryError::HeldOnQuestion { .. }),
+                "{kind:?}: {err:?}"
+            );
+            assert!(
+                recorded_prompts(&agent).await.is_empty(),
+                "{kind:?} reached the agent"
+            );
+            assert!(feedback.calls.lock().unwrap().is_empty(), "{kind:?}");
+            assert!(
+                sink.events.lock().unwrap().is_empty(),
+                "{kind:?} touched the timeline"
+            );
+        }
     }
 
     #[tokio::test]

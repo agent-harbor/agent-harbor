@@ -61,6 +61,16 @@ pub struct SchemaRoot {
     #[serde(default, rename = "secret-shielding")]
     pub secret_shielding: Option<ah_config_types::secret_shielding::SecretShieldingConfig>,
 
+    /// OpenTelemetry export (`[telemetry.otel]`): the OTLP exporter, its
+    /// turnkey vendor preset and content controls. See
+    /// `specs/OpenTelemetry-Observability-Export.md` § "Turnkey Vendor Presets
+    /// & Configuration". The table is validated (fail-closed on inline
+    /// credentials) by `ah_config_types::telemetry::OtelConfig::validate`
+    /// when it is used, so a refused table names the key and its reference
+    /// form rather than failing the whole layer here.
+    #[serde(default)]
+    pub telemetry: Option<ah_config_types::telemetry::TelemetryConfig>,
+
     /// Request-capture / artifact-writer profile (TPWI M17). Every key in it is
     /// security-critical and resolved by the monotonic policy floor.
     #[serde(default)]
@@ -109,6 +119,10 @@ pub struct SchemaRoot {
     /// Session-sharing origin and audience-scope policy.
     /// See `specs/Session-Sharing.md` §"Custom Domains and Permalink Base URL".
     pub sharing: Option<ah_config_types::sharing::SharingConfig>,
+
+    /// The terminal UI's sections: `[tui.status-bar]`, the session viewer's
+    /// status row (`specs/Session-Viewer-Status-Bar.md` § Configuration).
+    pub tui: Option<ah_config_types::ui::TuiSection>,
 
     /// Inbound-email (agent mailbox) address model: `inbound-email.mail-domain`
     /// or `inbound-email.address-template`. See `specs/Communication-Channels.md`

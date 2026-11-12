@@ -18,6 +18,7 @@
 //! the same database and the same fetch cache — everything the producer keeps
 //! across a server restart; it holds no other state.
 
+use ah_process_output::ReliableOutput;
 #[path = "common/failure_log.rs"]
 mod failure_log;
 
@@ -62,7 +63,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
+        .reliable_output()
         .expect("run git");
     assert!(
         output.status.success(),
@@ -714,7 +715,7 @@ fn sandbox_available(log: &mut FailureLog) -> bool {
             "--fork",
             "true",
         ])
-        .output();
+        .reliable_output();
     match probe {
         Ok(output) if output.status.success() => true,
         other => {

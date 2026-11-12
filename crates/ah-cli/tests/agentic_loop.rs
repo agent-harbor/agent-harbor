@@ -16,6 +16,7 @@
 //!   3. `ah review <id>` closes on pass and refuses on failure — the outer
 //!      loop's single close step — using the same gate.
 
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -131,7 +132,7 @@ fn agentic_dry_run_renders_driver_prompt_pointed_at_file() {
             "in-place",
         ])
         .current_dir(&repo_root)
-        .output()
+        .reliable_output()
         .expect("run ah implement");
 
     assert!(
@@ -161,7 +162,7 @@ fn milestone_complete_gate_blocks_incomplete_and_closes_complete() {
     let out = Command::new(ah_bin())
         .args(["milestone", "complete", "M2", file.to_str().unwrap()])
         .current_dir(tmp.path())
-        .output()
+        .reliable_output()
         .unwrap();
     assert!(!out.status.success(), "gate must refuse to close M2");
     assert_eq!(status_of(&file, "M2"), "planned", "M2 status unchanged");
@@ -170,7 +171,7 @@ fn milestone_complete_gate_blocks_incomplete_and_closes_complete() {
     let out = Command::new(ah_bin())
         .args(["milestone", "complete", "M1", file.to_str().unwrap()])
         .current_dir(tmp.path())
-        .output()
+        .reliable_output()
         .unwrap();
     assert!(
         out.status.success(),
@@ -260,7 +261,7 @@ fn agentic_loop_completes_fixture() {
         let out = Command::new(ah_bin())
             .args(["review", "milestone", id, file.to_str().unwrap()])
             .current_dir(tmp.path())
-            .output()
+            .reliable_output()
             .unwrap();
         assert!(
             out.status.success(),
@@ -288,7 +289,7 @@ fn review_milestone_closes_on_pass_and_refuses_on_failure() {
     let out = Command::new(ah_bin())
         .args(["review", "milestone", "M2", file.to_str().unwrap()])
         .current_dir(tmp.path())
-        .output()
+        .reliable_output()
         .unwrap();
     assert!(!out.status.success(), "review must refuse to close M2");
     assert_eq!(status_of(&file, "M2"), "planned");
@@ -297,7 +298,7 @@ fn review_milestone_closes_on_pass_and_refuses_on_failure() {
     let out = Command::new(ah_bin())
         .args(["review", "milestone", "M1", file.to_str().unwrap()])
         .current_dir(tmp.path())
-        .output()
+        .reliable_output()
         .unwrap();
     assert!(
         out.status.success(),

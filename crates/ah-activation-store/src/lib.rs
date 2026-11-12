@@ -512,7 +512,7 @@ impl ActivationStore {
             }
         }
 
-        for reference in &references {
+        for reference in &mut references {
             let path = self.reference_path(&reference.reference_id);
             if let Some(gc_root) = reference.runtime_root.gc_root.as_deref() {
                 check_gc_root_publication(gc_root, &reference.runtime_root.root)?;
@@ -524,6 +524,12 @@ impl ActivationStore {
                         reference_id: reference.reference_id.clone(),
                     });
                 }
+                // An idempotent retry must report the reference that is
+                // actually persisted. The freshly built one carries a new
+                // `created_at_unix_seconds`, so returning it made a retry's
+                // receipt differ from the first call's whenever the clock
+                // crossed a second boundary.
+                *reference = existing;
             }
             // Publish authority-bound release ownership BEFORE creating a GC root.
             // Otherwise a failed JSON write leaves a root that terminal

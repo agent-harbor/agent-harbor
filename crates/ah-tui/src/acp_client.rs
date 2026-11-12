@@ -506,6 +506,11 @@ fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
         CoreSessionEvent::PriorityChanged { from, to, by, .. } => {
             Some(format!("[priority] {from} -> {to} (by {by})"))
         }
+        // A usage record and the agent's session report are ledger data,
+        // not output.
+        CoreSessionEvent::LlmUsage { .. }
+        | CoreSessionEvent::AgentSessionReport { .. }
+        | CoreSessionEvent::CostLineage { .. } => None,
     }
 }
 
@@ -1215,7 +1220,12 @@ pub(crate) fn task_event_to_activity_row(
         | CoreSessionEvent::TurnComplete { .. }
         | CoreSessionEvent::LlmRequest { .. }
         | CoreSessionEvent::SessionAccount { .. }
-        | CoreSessionEvent::PriorityChanged { .. } => None,
+        | CoreSessionEvent::PriorityChanged { .. }
+        // A usage record feeds the usage ledger, not the timeline; so does
+        // the agent's session report.
+        | CoreSessionEvent::LlmUsage { .. }
+        | CoreSessionEvent::AgentSessionReport { .. }
+        | CoreSessionEvent::CostLineage { .. } => None,
     }
 }
 
@@ -1464,6 +1474,16 @@ fn task_event_to_session_event(session_id: &str, event: &CoreSessionEvent) -> Op
         CoreSessionEvent::PriorityChanged { from, to, by, ts } => Some(
             SessionEvent::priority_changed(*from, *to, by, ts.timestamp_millis() as u64),
         ),
+        CoreSessionEvent::LlmUsage { record, .. } => Some(SessionEvent::LlmUsage(
+            ah_rest_api_contract::SessionLlmUsageEvent::from(&**record),
+        )),
+        CoreSessionEvent::AgentSessionReport { report, .. } => {
+            Some(SessionEvent::AgentSessionReport(
+                ah_rest_api_contract::SessionAgentSessionReportEvent::from(report),
+            ))
+        }
+        // Resolved in the viewing process; it has no wire form.
+        CoreSessionEvent::CostLineage { .. } => None,
     }
 }
 
@@ -2833,7 +2853,8 @@ where
 ///
 /// Search order:
 /// 1. AH_COMMAND_TRACE_SHIM environment variable (explicit override)
-/// 2. The shim already loaded into this process ([`loaded_command_trace_shim`])
+/// 2. The shim already loaded into this process
+///    ([`ah_command_trace_proto::shim_artifact::loaded_in_process`])
 /// 3. Development build detection (if exe in target/debug or target/release)
 /// 4. Production installation (same dir as exe, then system lib paths)
 ///
@@ -2867,7 +2888,7 @@ fn find_installed_shim() -> Option<PathBuf> {
     // 2. The shim this process already runs under. The agent is given the
     //    same file, so this process's shim, which propagates itself onto the
     //    agent's spawn, adds nothing and the agent loads one copy.
-    if let Some(loaded) = loaded_command_trace_shim() {
+    if let Some(loaded) = ah_command_trace_proto::shim_artifact::loaded_in_process() {
         tracing::debug!(path = %loaded.display(), "Using the shim loaded into this process");
         return Some(loaded);
     }
@@ -2948,110 +2969,6 @@ fn find_installed_shim() -> Option<PathBuf> {
     None
 }
 
-/// The command-trace shim loaded into this process, by the file the loader
-/// loaded it from: an `ah acp-client` started by a recorder runs under the
-/// recorder's shim, which propagates itself onto every process this one
-/// starts.
-///
-/// Giving the agent a shim found by searching instead (cargo's `deps/`
-/// artifact, while the recorder found the copy one level up) gave it two
-/// copies of the shim (`specs/Command-Execution-Tracing.md`, "Several copies
-/// of the shim"; on macOS before the copies were guarded, the agent died with
-/// `SIGSEGV` at its first command).
-///
-/// Every loaded image is looked at, not only the first one that exports the
-/// stackable-hooks propagation registry: another library built on
-/// stackable-hooks (the AgentHarborFS interpose shim) loaded ahead of the
-/// command-trace shim exports the same registry, and a `dlsym` of it would
-/// name that library and miss the shim. An image is accepted when its file
-/// name is the shim's artifact name and the file is still there.
-fn loaded_command_trace_shim() -> Option<PathBuf> {
-    loaded_image_paths().into_iter().find(|path| {
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(ah_command_trace_proto::shim_artifact::is_shim_file_name)
-            && path.is_file()
-    })
-}
-
-/// The files of the images the dynamic loader has loaded into this process,
-/// in load order (`_dyld_image_count` / `_dyld_get_image_name`,
-/// <https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/dyld.3.html>).
-#[cfg(target_os = "macos")]
-fn loaded_image_paths() -> Vec<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    // `<mach-o/dyld.h>`, declared here: the `libc` crate deprecates its own
-    // declarations in favour of another crate, while these are stable dyld
-    // API (`stackable-hooks` declares them the same way).
-    unsafe extern "C" {
-        fn _dyld_image_count() -> u32;
-        fn _dyld_get_image_name(image_index: u32) -> *const std::ffi::c_char;
-    }
-    // SAFETY: `_dyld_get_image_name` returns null for an index past the end
-    // (an image unloaded since the count was taken) or a NUL-terminated path
-    // the loader owns while the image stays loaded; it is copied out at once.
-    unsafe {
-        (0.._dyld_image_count())
-            .filter_map(|index| {
-                let name = _dyld_get_image_name(index);
-                (!name.is_null()).then(|| {
-                    PathBuf::from(std::ffi::OsStr::from_bytes(
-                        std::ffi::CStr::from_ptr(name).to_bytes(),
-                    ))
-                })
-            })
-            .collect()
-    }
-}
-
-/// The files of the objects the dynamic linker has loaded into this process,
-/// in load order (`dl_iterate_phdr(3)`,
-/// <https://man7.org/linux/man-pages/man3/dl_iterate_phdr.3.html>). The main
-/// program is reported with an empty name and so is left out.
-#[cfg(target_os = "linux")]
-fn loaded_image_paths() -> Vec<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-
-    unsafe extern "C" fn collect(
-        info: *mut libc::dl_phdr_info,
-        _size: libc::size_t,
-        paths: *mut libc::c_void,
-    ) -> libc::c_int {
-        // SAFETY: `dl_iterate_phdr` passes a valid `info` for the duration of
-        // the call, and `paths` is the `Vec` handed to it below.
-        unsafe {
-            let paths = &mut *(paths as *mut Vec<PathBuf>);
-            let name = (*info).dlpi_name;
-            if !name.is_null() {
-                let bytes = std::ffi::CStr::from_ptr(name).to_bytes();
-                if !bytes.is_empty() {
-                    paths.push(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)));
-                }
-            }
-        }
-        0
-    }
-
-    let mut paths: Vec<PathBuf> = Vec::new();
-    // SAFETY: the callback only reads the `info` it is given and appends to
-    // `paths`, which outlives the call; it never unwinds.
-    unsafe {
-        libc::dl_iterate_phdr(
-            Some(collect),
-            &mut paths as *mut Vec<PathBuf> as *mut libc::c_void,
-        );
-    }
-    paths
-}
-
-/// Not looked for where the loader offers no list of loaded images to this
-/// crate (Windows, and other systems): the search order then starts at the
-/// build and install paths.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn loaded_image_paths() -> Vec<PathBuf> {
-    Vec::new()
-}
-
 /// Set up command tracing infrastructure if task_manager_socket is configured.
 ///
 /// Returns (bridge, env_vars, event_rx, temp_dir):
@@ -3072,6 +2989,12 @@ fn loaded_image_paths() -> Vec<PathBuf> {
 /// client was itself given (`AH_CMDTRACE_SOCKET`: the recorder hosting the
 /// session, whose bridge runs the session's live Anti-Halting Monitor), so the
 /// agent's commands reach that monitor although the agent reports here.
+///
+/// An agent launched as a protected macOS system binary (`/bin/sh -c 'exec
+/// "$0" "$@"' agent`, as distribution wrappers start agents) is started as
+/// that binary's drop-in replacement, which takes the shim
+/// (`ah_agents::sip_replacement_launch`): the fifth value is the executable
+/// to start in place of `acp_command.binary` when the shim is injected.
 async fn setup_command_tracing(
     acp_command: &AcpLaunchCommand,
 ) -> anyhow::Result<(
@@ -3079,9 +3002,12 @@ async fn setup_command_tracing(
     Vec<(String, String)>,
     Option<tokio::sync::broadcast::Receiver<ah_core::task_manager::SessionEvent>>,
     Option<TempDir>,
+    Option<PathBuf>,
 )> {
     let binary = acp_command.binary.to_string_lossy();
-    if let Some(reason) = ah_agents::recorded_image_blocker(&binary)
+    let replacement = ah_agents::sip_replacement_launch(&binary, None);
+    let launched = replacement.as_deref().unwrap_or(&binary);
+    if let Some(reason) = ah_agents::recorded_image_blocker(launched)
         .or_else(|| ah_agents::agent_shim_incompatibility(&binary, &acp_command.args, None))
     {
         tracing::warn!(
@@ -3089,7 +3015,7 @@ async fn setup_command_tracing(
             "Not injecting the command-trace shim into the ACP agent, so its commands are not \
              traced (and no stalled command of it will be detected): {reason}"
         );
-        return Ok((None, Vec::new(), None, None));
+        return Ok((None, Vec::new(), None, None, None));
     }
 
     // Find shim library
@@ -3097,9 +3023,17 @@ async fn setup_command_tracing(
         Some(path) => path,
         None => {
             tracing::debug!("Command trace shim not found, command tracing disabled");
-            return Ok((None, Vec::new(), None, None));
+            return Ok((None, Vec::new(), None, None, None));
         }
     };
+    if let Some(replacement) = &replacement {
+        tracing::info!(
+            agent = %binary,
+            replacement = %replacement,
+            "Starting the ACP agent's protected system binary as its drop-in replacement, which \
+             takes the command-trace shim"
+        );
+    }
 
     // Create temp directory for socket
     let temp_dir =
@@ -3130,7 +3064,13 @@ async fn setup_command_tracing(
         "Command tracing enabled"
     );
 
-    Ok((Some(bridge), shim_vars, Some(event_rx), Some(temp_dir)))
+    Ok((
+        Some(bridge),
+        shim_vars,
+        Some(event_rx),
+        Some(temp_dir),
+        replacement.map(PathBuf::from),
+    ))
 }
 
 /// Spawn a forwarder task that forwards CommandTrace events to the daemon.
@@ -3424,12 +3364,18 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     };
 
     // Set up command tracing if task_manager_socket is configured
-    let (command_trace_bridge, shim_env_vars, event_rx, _trace_temp_dir) =
+    let (command_trace_bridge, shim_env_vars, event_rx, _trace_temp_dir, sip_replacement) =
         if config.task_manager_socket.is_some() {
             setup_command_tracing(&config.acp_command).await?
         } else {
-            (None, Vec::new(), None, None)
+            (None, Vec::new(), None, None, None)
         };
+    // The agent's launch command, with a protected system binary replaced by
+    // the drop-in the shim was set up for (`setup_command_tracing`).
+    let mut agent_command = config.acp_command.clone();
+    if let Some(replacement) = sip_replacement {
+        agent_command.binary = replacement;
+    }
 
     let agent_env_vars =
         agent_env_vars_with_session_home(shim_env_vars, config.session_home.as_deref());
@@ -3459,7 +3405,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     let cwd = std::env::current_dir()?;
     tracing::debug!("ACP client workspace_dir (from current_dir): {:?}", cwd);
     let session_config = ah_agents::tui_session::TuiSessionConfig::builder()
-        .agent_command(config.acp_command.clone())
+        .agent_command(agent_command)
         .workspace_dir(cwd.clone())
         .pty_cols(120)
         .pty_rows(40)
@@ -3909,64 +3855,6 @@ mod tests {
     use ah_server::recorder::{DaemonSessionClient, RecordingAggregator};
     use chrono::Utc;
     use std::time::Duration;
-
-    /// The list [`loaded_command_trace_shim`] searches is the loader's own:
-    /// it names the C library this test binary runs with, by an absolute
-    /// path to an existing file (on macOS the shared cache keeps no file for
-    /// it, so only the name is checked there).
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[test]
-    fn loaded_image_paths_lists_the_c_library() {
-        let paths = loaded_image_paths();
-        let libc_image = paths.iter().find(|path| {
-            path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
-                name == "libSystem.B.dylib"
-                    || name.starts_with("libc.so")
-                    || name.starts_with("libc.musl")
-            })
-        });
-        let Some(libc_image) = libc_image else {
-            panic!("the loaded images must include the C library: {paths:?}");
-        };
-        assert!(libc_image.is_absolute(), "{libc_image:?}");
-        #[cfg(target_os = "linux")]
-        assert!(libc_image.is_file(), "{libc_image:?}");
-    }
-
-    /// The loaded shim is the one the loader was told to insert: none for a
-    /// test binary run plainly (the search then falls through to the build
-    /// and install paths), and the shim's file when the binary is run with
-    /// `DYLD_INSERT_LIBRARIES` / `LD_PRELOAD` naming it (as under an Agent
-    /// Harbor session, or run by hand that way to check the positive case).
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[test]
-    fn loaded_shim_is_the_one_the_loader_inserted() {
-        let variable = if cfg!(target_os = "macos") {
-            "DYLD_INSERT_LIBRARIES"
-        } else {
-            "LD_PRELOAD"
-        };
-        let canonical = |path: &std::path::Path| std::fs::canonicalize(path).ok();
-        let inserted = std::env::var(variable).unwrap_or_default();
-        let expected = inserted
-            .split([':', ' '])
-            .map(std::path::Path::new)
-            .find(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(ah_command_trace_proto::shim_artifact::is_shim_file_name)
-                    && path.is_file()
-            })
-            .and_then(canonical);
-        let found = loaded_command_trace_shim().as_deref().and_then(canonical);
-        // A shim told to hide its preload entry (`AH_CMDTRACE_HIDE_PRELOAD_ENV`,
-        // set by some session launchers) removes the variable this compares
-        // against, while it stays loaded.
-        if expected.is_none() && std::env::var_os("AH_CMDTRACE_HIDE_PRELOAD_ENV").is_some() {
-            return;
-        }
-        assert_eq!(found, expected, "{variable}={inserted:?}");
-    }
 
     /// A failed run exits with the provider error that failed it, not with
     /// whatever was logged while the bridge shut down afterwards.

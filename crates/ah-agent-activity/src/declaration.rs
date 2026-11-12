@@ -42,12 +42,42 @@ pub enum DraftSource {
     EmptyOnly { placeholder: &'static str },
 }
 
+/// How the runner asks an agent to exit at a checkpoint (the declaration's
+/// `quit`, `specs/Live-Upgrades.md` § Per-agent declarations): a line typed at
+/// the idle prompt and submitted with Enter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuitCommand {
+    /// The line typed at the idle prompt, without its Enter.
+    pub line: &'static str,
+    /// The keystrokes that empty the input line before the quit is typed, so
+    /// text the person left there (or a draft the runner has already kept)
+    /// does not become part of the quit and get submitted as a prompt. The
+    /// runner reads the line back with the declaration's `draft` method and
+    /// does not type the quit until it reads empty
+    /// (`specs/Live-Upgrades.md` § Stop and resume, step 3).
+    pub clear_input: &'static [u8],
+}
+
+impl QuitCommand {
+    /// The bytes to write to the agent's terminal: the line, then Enter, in
+    /// one write so no other input falls between them.
+    pub fn keystrokes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.line.len() + 1);
+        bytes.extend_from_slice(self.line.as_bytes());
+        bytes.push(b'\r');
+        bytes
+    }
+}
+
 /// One agent's live-upgrade declaration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveUpgradeDeclaration {
     pub agent: &'static str,
     /// The resume argv, with `{id}` for the native session id.
     pub resume_argv: &'static str,
+    /// How to ask the agent to exit at a checkpoint. `None` when no test has
+    /// measured one for the agent: it cannot be stopped for an upgrade yet.
+    pub quit: Option<QuitCommand>,
     /// The screen pattern of the idle input prompt; empty when nothing has measured it.
     pub idle_prompt: &'static str,
     /// How the agent frames that input line (measured with the prompt).
@@ -84,6 +114,16 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
     LiveUpgradeDeclaration {
         agent: "claude-code",
         resume_argv: "claude --resume {id}",
+        // Ctrl-E moves to the end of the line and Ctrl-U deletes back to its
+        // start, the readline bindings Claude Code's input line follows
+        // (https://code.claude.com/docs/en/interactive-mode, "Keyboard
+        // shortcuts"). Not measured against the lab's Claude yet; the runner
+        // reads the line back and aborts the transition when it is not empty,
+        // so a wrong binding costs an upgrade and never a prompt.
+        quit: Some(QuitCommand {
+            line: "/exit",
+            clear_input: b"\x05\x15",
+        }),
         idle_prompt: "❯ ",
         prompt_frame: PromptFrame::Ruled,
         draft: DraftSource::Screen,
@@ -114,6 +154,7 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
     LiveUpgradeDeclaration {
         agent: "codex",
         resume_argv: "codex resume {id}",
+        quit: None,
         idle_prompt: "› ",
         prompt_frame: PromptFrame::Bare,
         draft: DraftSource::EmptyOnly {
@@ -142,6 +183,7 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
     LiveUpgradeDeclaration {
         agent: "grok",
         resume_argv: "grok --resume {id}",
+        quit: None,
         idle_prompt: "❯ ",
         prompt_frame: PromptFrame::Boxed,
         draft: DraftSource::Screen,
@@ -168,6 +210,7 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
     LiveUpgradeDeclaration {
         agent: "opencode",
         resume_argv: "opencode --session {id}",
+        quit: None,
         idle_prompt: "┃",
         prompt_frame: PromptFrame::BarBlock,
         draft: DraftSource::Screen,
@@ -194,6 +237,7 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
     LiveUpgradeDeclaration {
         agent: "agy",
         resume_argv: "agy --conversation={id}",
+        quit: None,
         idle_prompt: "> ",
         prompt_frame: PromptFrame::Ruled,
         draft: DraftSource::Screen,
@@ -226,6 +270,7 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
     LiveUpgradeDeclaration {
         agent: "amp",
         resume_argv: "amp threads continue {id}",
+        quit: None,
         idle_prompt: "",
         prompt_frame: PromptFrame::Bare,
         draft: DraftSource::Screen,

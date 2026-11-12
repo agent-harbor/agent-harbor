@@ -21,6 +21,7 @@
 
 #![allow(clippy::disallowed_methods)] // tests print diagnostics
 
+use ah_process_output::ReliableOutput;
 use std::path::Path;
 use std::process::Command;
 
@@ -74,7 +75,7 @@ fn run_git(dir: &Path, args: &[&str]) {
         .current_dir(dir)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .output()
+        .reliable_output()
         .expect("git command failed to execute");
     assert!(
         output.status.success(),
@@ -89,7 +90,7 @@ fn get_head_commit(repo: &Path) -> String {
     let output = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(repo)
-        .output()
+        .reliable_output()
         .expect("git rev-parse");
     assert!(output.status.success(), "git rev-parse HEAD failed");
     String::from_utf8(output.stdout).unwrap().trim().to_string()

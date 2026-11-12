@@ -13,12 +13,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
 
 use super::Theme;
-use super::branch_selector::render_branch_selector;
 use super::dialogs::{
     FuzzySearchModal, render_fuzzy_modal, render_model_selection_modal_with_hit_regions,
     render_settings_dialog,
 };
-use super::repository_selector::render_repository_selector;
+use super::picker::{PickerPlacement, render_picker};
 use crate::view_model::agents_selector_model::FilteredOption;
 use crate::view_model::{ModalState, ViewModel};
 
@@ -57,36 +56,30 @@ pub fn render_modals(
             render_task_search_modal(frame, view_model, area, theme);
         }
         ModalState::RepositorySearch => {
-            // Render repository selector using the specialized view that matches the spec design
-            if let Some(repo_selector) = &view_model.repository_selector {
-                render_repository_selector(frame, repo_selector, area, theme, hit_registry);
-            } else if let Some(modal) = &view_model.active_modal {
-                // Fallback to generic fuzzy modal if repository_selector is not initialized
-                render_fuzzy_modal_with_mouse_support(
+            // The repository dialog is an instance of the picker (TPK-AREQ1).
+            if let Some(picker) = &view_model.repository_selector {
+                render_picker_dialog(
                     frame,
-                    modal,
+                    picker,
                     area,
+                    view_model,
                     theme,
                     hit_registry,
-                    3,
-                    "Select Repository",
+                    crate::view_model::MouseAction::ActivateRepositoryModal,
                 );
             }
         }
         ModalState::BranchSearch => {
-            // Render branch selector using the specialized view that matches the spec design
-            if let Some(branch_selector) = &view_model.branch_selector {
-                render_branch_selector(frame, branch_selector, area, theme, hit_registry);
-            } else if let Some(modal) = &view_model.active_modal {
-                // Fallback to generic fuzzy modal if branch_selector is not initialized
-                render_fuzzy_modal_with_mouse_support(
+            // The branch dialog is an instance of the picker too.
+            if let Some(picker) = &view_model.branch_selector {
+                render_picker_dialog(
                     frame,
-                    modal,
+                    picker,
                     area,
+                    view_model,
                     theme,
                     hit_registry,
-                    3,
-                    "Select Branch",
+                    crate::view_model::MouseAction::ActivateBranchModal,
                 );
             }
         }
@@ -116,7 +109,10 @@ pub fn render_modals(
                         area,
                         theme,
                         hit_registry,
-                        view_model.loading_models,
+                        super::dialogs::ModelSelectionDrawState {
+                            is_loading: view_model.loading_models,
+                            focus: view_model.agent_selector_focus,
+                        },
                     );
                 } else {
                     // For other modal types, use fuzzy search rendering
@@ -711,135 +707,50 @@ fn render_task_info_modal(
     );
 }
 
-/// Render fuzzy search modal with mouse click support
-fn render_fuzzy_modal_with_mouse_support(
+/// Draw a picker instance of the dashboard and register its mouse zones.
+///
+/// The style is the user's `tui.selection-dialog-style` (the dashboard's draft
+/// controls prescribe the modal style when it is `default`). The inline style
+/// covers the control that opened the dialog, whose rectangle is the hit zone
+/// the dashboard registered for `opener`; without one the dialog is drawn as a
+/// modal.
+fn render_picker_dialog(
     frame: &mut Frame,
-    modal: &crate::view_model::ModalViewModel,
+    picker: &crate::view_model::PickerViewModel,
     area: Rect,
+    view_model: &ViewModel,
     theme: &Theme,
     hit_registry: &mut crate::view::HitTestRegistry<crate::view_model::MouseAction>,
-    input_height: u16,
-    title: &str,
+    opener: crate::view_model::MouseAction,
 ) {
-    // Calculate modal dimensions - larger for better visibility
-    // Width: 80% of screen, min 50, max 100 columns
-    let modal_width = ((area.width as f32 * 0.8) as u16).clamp(50, 100).min(area.width - 4);
-    // Height: 70% of screen, min 15, max 30 rows
-    let modal_height = ((area.height as f32 * 0.7) as u16).clamp(15, 30).min(area.height - 4);
+    use crate::view_model::MouseAction;
 
-    // Position modal slightly below center to align with agent selection modal
-    // The offset pushes it down by ~15% of screen height for visual consistency
-    let vertical_offset = (area.height as f32 * 0.08) as u16;
-    let modal_y = ((area.height - modal_height) / 2).saturating_add(vertical_offset);
-
-    let modal_area = Rect {
-        x: (area.width - modal_width) / 2,
-        y: modal_y.min(area.height.saturating_sub(modal_height + 1)),
-        width: modal_width,
-        height: modal_height,
-    };
-
-    // Shadow effect (offset darker rectangle)
-    let mut shadow_area = modal_area;
-    shadow_area.x += 1;
-    shadow_area.y += 1;
-    let shadow = Block::default().style(Style::default().bg(theme.shadow));
-    frame.render_widget(Clear, shadow_area);
-    frame.render_widget(shadow, shadow_area);
-
-    // Main modal with Charm styling - use provided title
-    let title_with_spaces = format!(" {} ", title);
-    let title_line = Line::from(vec![
-        Span::raw("┤").fg(theme.primary),
-        Span::raw(title_with_spaces)
-            .style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
-        Span::raw("├").fg(theme.primary),
-    ]);
-
-    let modal_block = Block::default()
-        .title(title_line)
-        .title_alignment(Alignment::Left)
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.border_focused))
-        .padding(Padding::new(1, 1, 0, 0))
-        .style(Style::default().bg(theme.surface));
-
-    frame.render_widget(Clear, modal_area);
-    let inner_area = modal_block.inner(modal_area);
-    frame.render_widget(modal_block, modal_area);
-
-    // Split into input and options areas
-    let layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(input_height), // Input area
-            Constraint::Min(0),               // Options area
-        ])
-        .split(inner_area);
-
-    // Input section
-    let input_block = Block::default()
-        .borders(Borders::BOTTOM)
-        .border_style(Style::default().fg(theme.border));
-    frame.render_widget(input_block, layout[0]);
-
-    // Input area (inside the input block, leaving space for the bottom border)
-    let input_area = Rect {
-        x: layout[0].x,
-        y: layout[0].y + 1,
-        width: layout[0].width.saturating_sub(2),
-        height: 1,
-    };
-
-    let input_paragraph =
-        Paragraph::new(modal.input_value.as_str()).style(Style::default().fg(theme.text));
-    frame.render_widget(input_paragraph, input_area);
-
-    // Options section
-    let options_area = layout[1];
-    let start_index = modal.selected_index.saturating_sub(5);
-    let visible_options = modal
-        .filtered_options
+    let style = crate::view_model::PickerStyle::resolve(
+        &view_model.settings.selection_dialog_style(),
+        picker.options().default_style,
+    );
+    let anchor = hit_registry
+        .zones()
         .iter()
-        .enumerate()
-        .skip(start_index)
-        .take(options_area.height as usize)
-        .collect::<Vec<_>>();
+        .rev()
+        .find(|zone| zone.action == opener)
+        .map(|zone| zone.rect);
+    let layout = render_picker(
+        frame,
+        picker,
+        area,
+        PickerPlacement::for_style(style, anchor),
+        theme,
+    );
 
-    for (i, (global_idx, option)) in visible_options.into_iter().enumerate() {
-        let y = options_area.y + i as u16;
-
-        // Render option text
-        let style = if global_idx == modal.selected_index {
-            Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(theme.text)
-        };
-
-        match option {
-            FilteredOption::Option { text, .. } => {
-                // Add padding for better alignment
-                let padded_text = format!("  {}", text);
-                let line = Line::from(vec![Span::styled(padded_text, style)]);
-                let rect = Rect {
-                    x: options_area.x,
-                    y,
-                    width: options_area.width,
-                    height: 1,
-                };
-                frame.render_widget(Paragraph::new(line), rect);
-
-                // Register hit region for mouse click
-                hit_registry.register(
-                    rect,
-                    crate::view_model::MouseAction::ModalSelectOption(global_idx),
-                );
-            }
-            FilteredOption::Separator { .. } => {
-                // Skip separators for mouse clicks
-            }
-        }
+    // A click on a row is a click on that item (the view model decides what
+    // choosing it does). The confirm step has no zone in the dashboard: none of
+    // its instances declares one.
+    for (rect, row) in &layout.rows {
+        hit_registry.register(*rect, MouseAction::ModalSelectOption(*row));
+    }
+    if let Some(rect) = layout.header_action {
+        hit_registry.register(rect, MouseAction::CreateNewBranch);
     }
 }
 

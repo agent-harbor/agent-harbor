@@ -308,11 +308,14 @@ remote part of ACS-M2.
 - The operator's decisions Q6, Q7 and Q8 (`34bc6c0076`, § Decisions).
 - The nested-shim fix that the session's tests needed (`0d108c7e86`,
   stackable-hooks; issue
-  `issues/2026-11-02-a-second-command-trace-shim-preloaded-under-an-agent-harbor-session-overflows-the-stack-so-mitm-tests-run-from-a-session-fail.org`).
+  `issues/2026-11-02-a-second-command-trace-shim-preloaded-under-an-agent-harbor-session-overflows-the-stack-so-mitm-tests-run-from-a-session-fail.org`,
+  closed 2026-11-09 and removed, in git history).
   The operator decided there (2026-11-05) that a nested launch reuses the
   command-trace shim already loaded instead of adding a second copy; built
-  for `ah tui acp-client` only (`59900c94a6`), the issue now tracks the
-  other launchers.
+  first for `ah tui acp-client` (`59900c94a6`), then for every launcher
+  through one shared lookup (`shim_artifact::loaded_in_process`;
+  `specs/Command-Execution-Tracing.md`, "Several copies of the shim"), which
+  closed the issue.
 
 **Next, in order.**
 

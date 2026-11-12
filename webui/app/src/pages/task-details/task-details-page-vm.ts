@@ -169,6 +169,7 @@ function toTaskHistoryStatus(status: string | undefined): TaskHistoryStatus {
     case 'provisioning':
       return status;
     case 'stopped':
+    case 'interrupted':
     case 'pausing':
     case 'resuming':
       return 'paused';
@@ -193,6 +194,7 @@ function toSessionStatus(status: string | undefined): SessionStatus | undefined 
     case 'resuming':
     case 'stopping':
     case 'stopped':
+    case 'interrupted':
     case 'completed':
     case 'failed':
     case 'cancelled':
@@ -746,6 +748,7 @@ export function createTaskDetailsPageVM(
       'cancelled',
       'canceled',
       'stopped',
+      'interrupted',
       // A session whose work ended has no live agent, so its terminal must be
       // read-only: opening an interactive socket to it addresses a process
       // that is gone.

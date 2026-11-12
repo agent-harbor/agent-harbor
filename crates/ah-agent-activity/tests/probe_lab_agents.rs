@@ -95,3 +95,51 @@ fn opencode_passes_the_screen_checks() {
 fn agy_passes_the_screen_checks() {
     check("agy", "agy");
 }
+
+/// The whole probe on the real agents: `--version`, the screen checks and the
+/// joined observation, evaluated against the declaration. What the lab cannot
+/// exercise is unavailable for that check, so no agent is `Probed` or `Tested`
+/// until the relay check has a reading: agy's missing turn-end reading and the
+/// relay are the first unavailable checks.
+fn probe(name: &str, agent: &str) -> ah_agent_activity::ProbeOutcome {
+    use ah_agent_activity::{ExecutableProbeRunner, ProbeCache};
+    let mock = std::env::var_os("AH_PROBE_LAB_MOCK")
+        .expect("AH_PROBE_LAB_MOCK names the llm-api-proxy binary");
+    let (executable, version) = declared_executable(name, agent).unwrap_or_else(|| {
+        panic!("no {name} at its declared version on PATH or in AH_PROBE_LAB_AGENT_DIR")
+    });
+    let runner = ExecutableProbeRunner::with_driver(
+        LabScreenDriver::new(mock),
+        std::time::Duration::from_secs(20),
+    );
+    ProbeCache::default().outcome(
+        "lab",
+        &executable,
+        declaration_for(agent).unwrap(),
+        &version,
+        &runner,
+    )
+}
+
+#[test]
+#[ignore = "needs the agent installed and the scenario mock built (AH_PROBE_LAB_MOCK)"]
+fn the_real_agents_are_unavailable_for_the_checks_the_lab_cannot_make() {
+    use ah_agent_activity::{ProbeCheck::*, ProbeOutcome::Unavailable};
+    for (name, agent, first_unavailable) in [
+        ("claude", "claude-code", ToolRelayChild),
+        ("codex", "codex", ToolRelayChild),
+        ("grok", "grok", ToolRelayChild),
+        ("opencode", "opencode", ToolRelayChild),
+        // agy reports no tool executions, so its first unavailable check is the
+        // turn end its hooks never reported.
+        ("agy", "agy", TurnEndReport),
+    ] {
+        assert_eq!(
+            probe(name, agent),
+            Unavailable {
+                check: first_unavailable
+            },
+            "{agent}"
+        );
+    }
+}

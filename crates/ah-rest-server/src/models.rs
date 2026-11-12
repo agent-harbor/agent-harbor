@@ -21,6 +21,24 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{debug, warn};
 
+/// The status a recorder's or launch's terminal `status` is written as on a
+/// session that reads `current`: an `interrupted` that reaches a session in
+/// `stopping` (an operator's stop in progress, written before the daemon
+/// signals the session's launch) is `stopped`, because the recorder or launch
+/// reads the stop's `SIGTERM` as a lost execution
+/// (`specs/Session-Activity-States.md` § How an execution ends, decision 1).
+/// Every other status is written as it is. The durable store decides the
+/// same in its write (`ah_local_db::SessionStore::publish_terminal_status_returning`).
+pub(crate) fn recorder_terminal_status_over(
+    current: &SessionStatus,
+    status: SessionStatus,
+) -> SessionStatus {
+    match (current, status) {
+        (SessionStatus::Stopping, SessionStatus::Interrupted) => SessionStatus::Stopped,
+        (_, status) => status,
+    }
+}
+
 /// Check if a SessionEvent is a terminal status event (completed, failed, cancelled, stopped).
 /// Used to close the session's AHR writer without sealing the recording.
 fn is_terminal_status_event(event: &SessionEvent) -> bool {
@@ -228,6 +246,15 @@ pub struct InternalSession {
     /// when the task named no Extension. Not part of the public `Session`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extras_request: Option<StoredExtrasRequest>,
+    /// The task's Manager settings (`CreateTaskRequest::manager`: its
+    /// `--auto-answer` set and `--auto-answer-timing`), stored with the session
+    /// so the evaluation scheduler applies the item's boundary and timing mode
+    /// to every waiting item of it, after a restart too
+    /// (`specs/Manager-Agent.md` § The evaluation scheduler). `None` when the
+    /// task named none, and for a direct session, which no Manager settings
+    /// reach. Not part of the public `Session`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_request: Option<ah_rest_api_contract::ManagerRequest>,
     /// The cleanup handle of the workspace the executor provisioned for the
     /// session, while the session holds one ([`ProvisionedWorkspaceCleanup`]).
     /// Recorded together with the workspace's mount path before the agent
@@ -441,6 +468,8 @@ struct PersistedSessionRuntimeParts {
     allowed_tools: Option<Vec<String>>,
     /// The task's Extensions request ([`InternalSession::extras_request`]).
     extras_request: Option<StoredExtrasRequest>,
+    /// The task's Manager settings ([`InternalSession::manager_request`]).
+    manager_request: Option<ah_rest_api_contract::ManagerRequest>,
     /// The provisioned workspace's cleanup handle
     /// ([`InternalSession::provisioned_workspace_cleanup`]).
     provisioned_workspace_cleanup: Option<ProvisionedWorkspaceCleanup>,
@@ -493,6 +522,10 @@ const PERSISTED_LLM_PROVIDER_KEY: &str = "llm_provider_endpoint";
 /// The key the persisted record stores the provisioned workspace's cleanup
 /// handle under ([`InternalSession::provisioned_workspace_cleanup`]).
 const PERSISTED_WORKSPACE_CLEANUP_KEY: &str = "provisioned_workspace_cleanup";
+
+/// The key the persisted record stores the task's Manager settings under
+/// ([`InternalSession::manager_request`]).
+const PERSISTED_MANAGER_REQUEST_KEY: &str = "manager_request";
 
 /// A session's LLM provider as the persisted record stores it: its endpoint,
 /// API style, model and placeholder marker, never a configured credential.
@@ -634,6 +667,12 @@ fn persisted_runtime_config_json(internal: &InternalSession) -> String {
             }
             None => {}
         }
+        if let Some(manager) = internal.manager_request.as_ref() {
+            map.insert(
+                PERSISTED_MANAGER_REQUEST_KEY.to_string(),
+                serde_json::to_value(manager).unwrap_or(serde_json::Value::Null),
+            );
+        }
         if let Some(cleanup) = internal.provisioned_workspace_cleanup.as_ref() {
             map.insert(
                 PERSISTED_WORKSPACE_CLEANUP_KEY.to_string(),
@@ -682,6 +721,18 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         .and_then(|output| serde_json::from_value::<OutputConfig>(output.clone()).ok());
     let allowed_tools = persisted_allowed_tools(value.get("allowed_tools"));
     let extras_request = persisted_extras_request(value.get("extras_request"));
+    // Settings that do not read back are logged and read as none, which the
+    // evaluation scheduler takes as the narrowest boundary (only `continue`).
+    let manager_request = value
+        .get(PERSISTED_MANAGER_REQUEST_KEY)
+        .filter(|manager| !manager.is_null())
+        .and_then(|manager| {
+            serde_json::from_value::<ah_rest_api_contract::ManagerRequest>(manager.clone())
+                .map_err(|error| {
+                    tracing::warn!(%error, "stored Manager settings do not read back; ignored");
+                })
+                .ok()
+        });
     // A handle that does not read back is logged, not dropped silently: the
     // workspace it names stays held until an operator removes it.
     let provisioned_workspace_cleanup = value
@@ -730,6 +781,7 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         starting_point_selection,
         allowed_tools,
         extras_request,
+        manager_request,
         provisioned_workspace_cleanup,
         llm_provider,
         description,
@@ -1614,6 +1666,7 @@ impl SessionStore for InMemorySessionStore {
                     extras_request: crate::models::StoredExtrasRequest::from_task_request(
                         request.extras.as_ref(),
                     ),
+                    manager_request: request.manager.clone(),
                     provisioned_workspace_cleanup: None,
                     session,
                     logs: vec![],
@@ -1709,7 +1762,7 @@ impl SessionStore for InMemorySessionStore {
             .ok_or_else(|| anyhow::anyhow!("unknown session {session_id}"))?;
         if !session.session.status.is_terminal() {
             let previous = session.session.status.clone();
-            session.session.status = status;
+            session.session.status = recorder_terminal_status_over(&previous, status);
             session.session.ended_at = Some(Utc::now());
             session.touch();
             self.lifecycle.session_updated(&session.session, Some(&previous), Some(None));
@@ -2743,6 +2796,7 @@ impl DatabaseSessionStore {
             SessionStatus::Cancelled => "cancelled".to_string(),
             SessionStatus::Finished => "finished".to_string(),
             SessionStatus::Reclaimed => "reclaimed".to_string(),
+            SessionStatus::Interrupted => "interrupted".to_string(),
         }
     }
 
@@ -3092,6 +3146,7 @@ impl DatabaseSessionStore {
             output: persisted.output,
             fleet_assignment: None, // Populated by task handler when fleet config is provided
             extras_request: persisted.extras_request,
+            manager_request: persisted.manager_request,
             provisioned_workspace_cleanup: persisted.provisioned_workspace_cleanup,
         }
     }
@@ -4216,6 +4271,7 @@ impl SessionStore for DatabaseSessionStore {
                     extras_request: crate::models::StoredExtrasRequest::from_task_request(
                         request.extras.as_ref(),
                     ),
+                    manager_request: request.manager.clone(),
                     provisioned_workspace_cleanup: None,
                     session: Session {
                         id: session_id.clone(),
@@ -4703,19 +4759,24 @@ impl SessionStore for DatabaseSessionStore {
         let tenant = self.tenant_context_for_session_record(session_id, Some(&snapshot)).await?;
         let previous_status = snapshot.session.status.clone();
         let mut terminal = snapshot.session;
-        terminal.status = status.clone();
+        terminal.status = recorder_terminal_status_over(&previous_status, status.clone());
         self.record_session_git(&terminal).await;
         let ended_at = Utc::now();
-        let changed = self
+        // The status the row now reads: the store keeps an operator's stop in
+        // progress over a recorder's `interrupted`
+        // (`ah_local_db::SessionStore::publish_terminal_status_returning`).
+        let written = self
             .db_session_store(&tenant)
-            .publish_terminal_status(
+            .publish_terminal_status_returning(
                 session_id,
                 &Self::session_status_to_string(status.clone()),
                 &ended_at.to_rfc3339(),
             )
             .await?;
-        if changed {
+        if let Some(written) = written {
+            let status = Self::string_to_session_status(&written);
             let mut published = terminal;
+            published.status = status.clone();
             published.ended_at = Some(ended_at);
             if let Some(cached) = self.sessions.write().await.get_mut(session_id) {
                 cached.session.status = status;
@@ -7517,6 +7578,7 @@ mod tests {
 
         let internal = InternalSession {
             extras_request: None,
+            manager_request: None,
             provisioned_workspace_cleanup: None,
             session: Session {
                 id: session_id.to_string(),

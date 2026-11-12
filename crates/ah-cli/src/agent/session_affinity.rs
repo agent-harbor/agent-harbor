@@ -80,7 +80,7 @@ impl LaunchAccountAffinity {
         match Database::open_sqlite_path_with_migration_lock_wait(
             path,
             &ah_local_db::PoolConfig::default(),
-            ah_local_db::MigrationLockWait::AtMost(crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT),
+            ah_local_db::MigrationLockWait::AtMost(crate::run_sessions::launch_database_lock_wait()),
         )
         .await
         {

@@ -23,6 +23,7 @@ const TERMINAL_SESSION_STATUSES = new Set([
   'failed',
   'cancelled',
   'stopped',
+  'interrupted',
   'finished',
   'reclaimed',
 ]);

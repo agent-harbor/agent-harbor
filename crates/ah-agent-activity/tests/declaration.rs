@@ -65,3 +65,46 @@ fn agy_1_3_5_resume_behavior_is_measured() {
         Measured::Unmeasured => panic!("agy 1.3.5 was measured"),
     }
 }
+
+/// `quit` is how the runner asks an agent to exit at a checkpoint (LU-M6): for
+/// Claude Code the line `/exit`, typed at the idle prompt and submitted with
+/// Enter in one write. An agent whose quit no test has measured declares none,
+/// so an upgrade of it is refused rather than guessed.
+#[test]
+fn claude_quits_with_exit_typed_and_submitted_in_one_write() {
+    let declaration = declaration_for("claude-code").expect("declared");
+    let quit = declaration.quit.expect("claude declares its quit");
+    assert_eq!(quit.line, "/exit");
+    assert_eq!(quit.keystrokes(), b"/exit\r".to_vec());
+    assert!(
+        !quit.clear_input.is_empty(),
+        "the quit is typed on an emptied input line"
+    );
+}
+
+#[test]
+fn an_agent_with_no_measured_quit_declares_none() {
+    for agent in ["codex", "grok", "opencode", "agy", "amp"] {
+        assert!(
+            declaration_for(agent).expect("declared").quit.is_none(),
+            "{agent}: a quit nobody measured must not be declared"
+        );
+    }
+}
+
+/// A declared quit is a plain line: no control byte of its own, so the only
+/// key in the write is the submitting Enter.
+#[test]
+fn a_declared_quit_line_holds_no_control_byte() {
+    for declaration in DECLARATIONS {
+        if let Some(quit) = declaration.quit {
+            assert!(!quit.line.is_empty());
+            assert!(
+                quit.line.bytes().all(|byte| byte >= 0x20 && byte != 0x7f),
+                "{}: {:?}",
+                declaration.agent,
+                quit.line
+            );
+        }
+    }
+}

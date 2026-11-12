@@ -58,3 +58,64 @@
   just test-rust-package-focused ah-tui -E \
     'binary(snapshot_indicator_integration) & (test(=snapshot_indicator_codex_tui) | test(=snapshot_indicator_cursor_tui) | test(=snapshot_indicator_goose))'
   #+end_src
+
+* Three causes (2026-11-10, origin/agents 48abf70ad)
+
+  Each test was run on unchanged code, its trace log, AHR and (from this
+  change on) the scenario proxy's request log kept on the failure
+  (=retain_failure_artifact=). Each fails for a cause of its own.
+
+  - *Goose: the recorder does not find the agent.* The recorder counts as
+    the agent's commands only the children of its own child, which is the
+    command supervisor; goose is that child's child, so goose's shell
+    tools are grandchildren and take no snapshot, and goose's own exit
+    takes one. Filed apart (issue 2026-11-10, the recorder takes the
+    launcher for the agent) and fixed by 06e0339e7 after the operator
+    decision in 43aa1523c: the recorder selects the agent's commands by the
+    Anti-Halting Monitor's rule. =snapshot_indicator_goose= passes.
+  - *Codex TUI: not a defect; the run's environment.* The scripted write
+    runs =python3 -c ...= and Codex answered =zsh:1: command not found:
+    python3= (exit 127), so the proxy rightly reported no tool result and
+    Codex retried the turn until the poll ended. On NixOS, =/etc/zshenv=
+    sources the system environment again when =__NIXOS_SET_ENVIRONMENT_DONE=
+    is unset, and with the harness's isolated =HOME= the PATH it sets has
+    no =python3=. The launcher keeps that marker
+    (=crates/ah-cli/src/agent/start.rs=), but a =systemd-run --user= unit,
+    as the hand-off recommends for long runs, starts without it
+    (=systemctl --user show-environment= lacks it). Run from an
+    interactive shell's environment, =snapshot_indicator_codex_tui= passes.
+    The full ah-tui package run this issue was filed from was very likely
+    such a unit.
+  - *Cursor TUI: the scenario proxy's Cursor mock no longer understands
+    cursor-agent 2026.09.28-64d2043.* The proxy's debug log has
+    =Failed to parse Cursor BidiAppend request: unsupported protobuf wire
+    type 7= on every turn, and every shell tool result decodes as
+    =Failed { reason: "tool_result failure field 2" }=, so no tool result is
+    reported and each RunSSE stream ends with =Cursor tool result did not
+    complete=. The expected events are broadcast. The same happens from an
+    interactive shell. Still open here.
+
+* Cursor TUI on 2026-11-12 (origin/agents 2a243a7d8, cursor-agent 2026.09.28-64d2043)
+
+  The parse failure above no longer reproduces, though nothing in the
+  proxy's Cursor mock (=crates/llm-api-proxy/src/cursor_proto.rs=,
+  =handle_cursor_bidi_append=) changed after 48abf70ad. Three runs of
+  =snapshot_indicator_cursor_tui=, each as a =systemd-run --user= unit:
+
+  - Two passed (58 s and 62 s). In the second, whose proxy request log was
+    kept, the mock translated every turn into one of 12 chat requests, the
+    tool results included.
+  - One failed (162 s) for a different reason: cursor-agent never sent its
+    prompt. The proxy's debug log (=--log-file=, =--log-level debug=) has
+    only the startup calls (=DashboardService=, =AvailableModels=,
+    =/v1/traces=) and no =BidiAppend= or =RunSSE=, and no =Failed to parse
+    Cursor BidiAppend= line. The prompt stayed in Cursor's composer under
+    its start-up tip (=Tip: You can start the Cursor CLI with `agent`=),
+    and the harness's one fallback submit (=retry_initial_prompt_submit_if_needed=,
+    a lone =\r=) did not submit it either.
+
+  So what is left for the Cursor TUI is an intermittent unsubmitted
+  prompt (one run in three here), not the BidiAppend parser. Next step:
+  find out why Cursor ignores the Enter (the tip line, or input arriving
+  before the composer accepts it) and fix the submit in the harness, or in
+  the recorder's input path if the keys are lost there.

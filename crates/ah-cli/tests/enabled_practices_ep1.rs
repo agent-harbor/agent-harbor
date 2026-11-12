@@ -36,6 +36,7 @@
 
 #![allow(clippy::disallowed_methods)] // tests print diagnostics (repo convention)
 
+use ah_process_output::ReliableOutput;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -194,7 +195,7 @@ impl Fixture {
         for key in git {
             command.env_remove(key);
         }
-        let output = command.output().expect("run the ah binary");
+        let output = command.reliable_output().expect("run the ah binary");
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         log.record(format!(

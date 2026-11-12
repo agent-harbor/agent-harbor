@@ -38,6 +38,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -336,7 +337,7 @@ fn cost_report(ahr: &Path, extra: &[&str], log: &TestLog) -> Value {
         .arg(ahr)
         .args(extra)
         .env("AH_HOME", ahr.parent().expect("dir").join("ah-home"))
-        .output()
+        .reliable_output()
         .expect("run ah session cost");
     log.output("ah session cost", &output);
     assert!(
@@ -994,12 +995,20 @@ async fn e2e_cost_subscription_api_equivalent_and_quota() {
     );
 }
 
+/// Built for this run by the nextest setup script
+/// (`scripts/build-workspace-binaries-for-tests.sh`): the binary belongs to
+/// another package, which `cargo nextest run -p` of this crate would not
+/// rebuild, so a target-directory lookup could hand back a stale build.
 fn ah_path() -> PathBuf {
-    workspace_binary_path("ah", "ah-cli")
+    ah_test_paths::require_workspace_binary("ah")
 }
 
+/// Built for this run by the nextest setup script
+/// (`scripts/build-workspace-binaries-for-tests.sh`): the binary belongs to
+/// another package, which `cargo nextest run -p` of this crate would not
+/// rebuild, so a target-directory lookup could hand back a stale build.
 fn llm_api_proxy_path() -> PathBuf {
-    workspace_binary_path("llm-api-proxy", "llm-api-proxy")
+    ah_test_paths::require_workspace_binary("llm-api-proxy")
 }
 
 fn https_origin_client_path() -> PathBuf {
@@ -1009,23 +1018,4 @@ fn https_origin_client_path() -> PathBuf {
     let exe = std::env::current_exe().expect("current test executable");
     let profile_dir = exe.parent().and_then(Path::parent).expect("profile directory");
     profile_dir.join("https_origin_client")
-}
-
-fn workspace_binary_path(bin: &str, package: &str) -> PathBuf {
-    if let Some(path) = std::env::var_os(format!("CARGO_BIN_EXE_{bin}")) {
-        return PathBuf::from(path);
-    }
-    let exe = std::env::current_exe().expect("current test executable");
-    let profile_dir = exe.parent().and_then(Path::parent).expect("profile directory");
-    let path = profile_dir.join(bin);
-    if path.is_file() {
-        return path;
-    }
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    let status = StdCommand::new(cargo)
-        .args(["build", "-p", package, "--bin", bin])
-        .status()
-        .unwrap_or_else(|error| panic!("invoke cargo build for {bin}: {error}"));
-    assert!(status.success(), "failed to build {bin}");
-    path
 }

@@ -2026,10 +2026,13 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
                 "serve-remote verifies device tokens by server introspection"
             );
             server_client = Some(client.clone());
-            Arc::new(ServerIntrospectionVerifier::new(
-                client,
-                Duration::from_secs(args.token_cache_ttl),
-            ))
+            // The last good answers survive a restart (decision Q117).
+            Arc::new(
+                ServerIntrospectionVerifier::new(client, Duration::from_secs(args.token_cache_ttl))
+                    .with_answers_file(
+                        llm_api_proxy::remote::token_answers::AnswersFile::in_state_dir(&state_dir),
+                    ),
+            )
         }
     };
     // Upstream credentials come from this host's own registry (never from
@@ -4464,23 +4467,18 @@ impl Redirector {
 }
 
 fn native_connect_redirect_env(redirect_rule: &str) -> Vec<(&'static str, String)> {
-    // On macOS the launcher must restrict propagation: propagating the
-    // Rust-built arm64 dylib into system arm64e tools (e.g. /bin/sh) makes
-    // dyld reject those child commands, breaking agent wrappers that exec
-    // through `/bin/sh`. The launcher therefore disables auto-propagation and
-    // sets HIDE_PRELOAD so the preload variable disappears once the bounded
-    // wrapper chain reaches the real agent.
-    //
-    // On Linux/Windows there is no equivalent system-binary mix and we
-    // *want* the shim to propagate into every subprocess the agent spawns,
-    // so AHR event fusion (specs/AHR-Event-Fusion.md) can correlate
-    // file writes and tool executions with LLM requests.
-    let mut env = vec![("AH_CMDTRACE_CONNECT_REDIRECTS", redirect_rule.to_string())];
-    if cfg!(target_os = "macos") {
-        env.push(("AH_CMDTRACE_DISABLE_AUTO_PROPAGATION", "1".to_string()));
-        env.push(("AH_CMDTRACE_HIDE_PRELOAD_ENV", "1".to_string()));
-    }
-    env
+    // The shim propagates into every subprocess the agent spawns, on every
+    // platform, so AHR event fusion (specs/AHR-Event-Fusion.md) can correlate
+    // file writes and tool executions with LLM requests and the live
+    // Anti-Halting Monitor sees what the agent's shells run. On macOS this
+    // once stopped at the agent (`AH_CMDTRACE_DISABLE_AUTO_PROPAGATION` and
+    // `AH_CMDTRACE_HIDE_PRELOAD_ENV`), because the arm64 dylib propagated into
+    // Apple's arm64e tools (e.g. `/bin/sh`) made dyld kill them. The
+    // propagation hooks now withhold the shim from any image that cannot take
+    // it (`exec_image_compat`) and execute stackable-hooks' drop-in
+    // replacement for a protected system binary (`AH_SANDBOX_TOOLS_DIR`,
+    // specs/Command-Execution-Tracing.md § 7), so nothing is scoped.
+    vec![("AH_CMDTRACE_CONNECT_REDIRECTS", redirect_rule.to_string())]
 }
 
 /// SBI-M4b: decide whether to wrap the agent launch in the `ah agent
@@ -4890,6 +4888,16 @@ async fn wait_for_notification_subscriber(
     }
 }
 
+/// The command-trace shim `raw-tls-mitm-launch` preloads into its child.
+///
+/// Order: an explicit `--shim`, then `AH_COMMAND_TRACE_SHIM` (both taken as
+/// given, even when they name a file other than the shim this process runs
+/// under), then the shim already loaded into this process, then the
+/// executable's `deps/`. The loaded shim comes before the search so that a
+/// launcher started under a session's shim gives its child that same file:
+/// propagation then adds nothing and the child loads one copy, where a
+/// `deps/` copy beside it made every hook run twice on Linux
+/// (`specs/Command-Execution-Tracing.md`, "Several copies of the shim").
 fn resolve_command_trace_shim(
     explicit: Option<PathBuf>,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -4898,6 +4906,9 @@ fn resolve_command_trace_shim(
     }
     if let Some(path) = std::env::var_os("AH_COMMAND_TRACE_SHIM") {
         return Ok(PathBuf::from(path));
+    }
+    if let Some(path) = ah_command_trace_proto::shim_artifact::loaded_in_process() {
+        return Ok(path);
     }
 
     let current_exe = std::env::current_exe()?;
@@ -11148,6 +11159,7 @@ fn extract_and_broadcast_anthropic_sse_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     use futures::{SinkExt, StreamExt};
     use std::sync::Arc;
     use tokio::sync::broadcast;
@@ -11951,17 +11963,9 @@ timeline:
             by_key["AH_CMDTRACE_CONNECT_REDIRECTS"],
             "93.184.216.34:443=127.0.0.1:5555"
         );
-        // macOS restricts the shim to the immediate child (see
-        // native_connect_redirect_env for the arm64/arm64e rationale); Linux
-        // and Windows want full propagation so AHR event fusion can attribute
-        // every descendant syscall.
-        if cfg!(target_os = "macos") {
-            assert_eq!(by_key["AH_CMDTRACE_DISABLE_AUTO_PROPAGATION"], "1");
-            assert_eq!(by_key["AH_CMDTRACE_HIDE_PRELOAD_ENV"], "1");
-        } else {
-            assert!(!by_key.contains_key("AH_CMDTRACE_DISABLE_AUTO_PROPAGATION"));
-            assert!(!by_key.contains_key("AH_CMDTRACE_HIDE_PRELOAD_ENV"));
-        }
+        // Full propagation on every platform (see native_connect_redirect_env).
+        assert!(!by_key.contains_key("AH_CMDTRACE_DISABLE_AUTO_PROPAGATION"));
+        assert!(!by_key.contains_key("AH_CMDTRACE_HIDE_PRELOAD_ENV"));
     }
 
     #[test]
@@ -12843,7 +12847,7 @@ timeline:
         if let Some(path) = ah_log_file {
             command.env(ah_logging::AH_LOG_FILE_ENV, path);
         }
-        let output = command.output().expect("the child runs");
+        let output = command.reliable_output().expect("the child runs");
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let report = write_unit_test_log(
             "logging-child",
@@ -12929,7 +12933,7 @@ timeline:
             .env(INIT_TRACING_CHILD_LOG, log)
             .env(super::PROXY_LOG_ENV, value)
             .env_remove("RUST_LOG")
-            .output()
+            .reliable_output()
             .expect("the child runs");
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         let log_text = std::fs::read_to_string(log).unwrap_or_default();

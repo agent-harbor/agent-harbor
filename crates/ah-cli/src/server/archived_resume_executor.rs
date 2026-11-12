@@ -68,7 +68,7 @@ use ah_executor_control_proto::{
 use tracing::{info, warn};
 
 use crate::rest_cli::RestTarget;
-use crate::server::recording_credentials::FleetRecordingCredentials;
+use crate::server::recording_credentials::RecordingCredentialSource;
 use crate::session_file_cmd::SessionFileAgent;
 use crate::session_resume_archived::{
     ARCHIVED_RESUME_AGENTS, ArchivedResumeResult, DownloadFailure, LaunchOptions, RecordOutput,
@@ -87,7 +87,7 @@ pub struct ExecutorResumeContext<'a> {
     /// The hub's REST base URL (the enrollment's `server_url`).
     pub server_url: Option<&'a str>,
     /// The enrollment's recording-upload credentials.
-    pub credentials: Option<&'a FleetRecordingCredentials>,
+    pub credentials: Option<&'a dyn RecordingCredentialSource>,
     /// Refuses a working directory this executor does not serve
     /// (`ExecutorWorkspaceState::check_agent_cwd`).
     pub check_cwd: &'a (dyn Fn(&str) -> Result<(), PullRpcError> + Send + Sync),

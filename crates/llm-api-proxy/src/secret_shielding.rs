@@ -1581,6 +1581,8 @@ mod otel_export_tests {
             max_export_batch_size: 64,
             scheduled_delay: std::time::Duration::from_millis(50),
             export_timeout: std::time::Duration::from_secs(5),
+            vendor: ah_otel::VendorProfile::Generic,
+            status: None,
         })
         .unwrap()
     }
@@ -1830,5 +1832,36 @@ mod otel_export_tests {
         assert_eq!(out.unwrap(), format!("a={placeholder} b={placeholder}"));
         assert_eq!(n, 1);
         assert_eq!(shield.scrub_text("plain words only").1, 0);
+    }
+
+    /// Every fresh canary (`ah_otel::self_test::canary_secret`) is caught by
+    /// the GitHub-token signature, so a session that does not declare it as a
+    /// secret still never exports it. The canary used to carry 40 characters
+    /// after `ghp_`, which the signature's exact 36 does not match: only the
+    /// entropy heuristic could catch it, and about one random canary in five
+    /// fell under its floor and was exported verbatim (found by the
+    /// OpenTelemetry M5 campaign test). Many canaries, so a shape the
+    /// signature misses cannot pass by luck.
+    #[test]
+    fn every_canary_is_replaced_by_the_github_token_signature() {
+        let shield = telemetry_shield(None);
+        for _ in 0..2000 {
+            let canary = ah_otel::self_test::canary_secret();
+            let text = format!("deploy key: {canary} (keep it)");
+            let spans = ah_credentials::secret_patterns::find_secret_spans(&text);
+            assert!(
+                spans
+                    .iter()
+                    .any(|span| span.detector == "github-token"
+                        && text[span.start..span.end] == canary),
+                "{canary} is not matched whole by the github-token signature: {spans:?}"
+            );
+            let (out, n) = shield.scrub_text(&text);
+            let out = out.unwrap_or_else(|| panic!("{canary} was not replaced"));
+            assert!(
+                n >= 1 && !out.contains(ah_otel::self_test::CANARY_PREFIX),
+                "{out}"
+            );
+        }
     }
 }

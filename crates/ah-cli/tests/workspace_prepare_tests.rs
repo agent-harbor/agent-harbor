@@ -13,6 +13,7 @@
 //! - JSON output format
 //! - Error handling for non-git directories and invalid branch names
 
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -28,7 +29,7 @@ fn run_workspace_prepare(args: &[&str], cwd: Option<&PathBuf>) -> Output {
         cmd.current_dir(dir);
     }
 
-    cmd.output().expect("Failed to execute command")
+    cmd.reliable_output().expect("Failed to execute command")
 }
 
 fn run_ah_with_home(args: &[&str], cwd: Option<&PathBuf>, ah_home: &PathBuf) -> Output {
@@ -43,7 +44,7 @@ fn run_ah_with_home(args: &[&str], cwd: Option<&PathBuf>, ah_home: &PathBuf) -> 
         cmd.current_dir(dir);
     }
 
-    cmd.output().expect("Failed to execute ah command")
+    cmd.reliable_output().expect("Failed to execute ah command")
 }
 
 fn cleanup_workspace(json: &serde_json::Value) {
@@ -64,7 +65,7 @@ fn cleanup_workspace(json: &serde_json::Value) {
             "--exec-path",
             exec_path,
         ])
-        .output()
+        .reliable_output()
         .expect("Failed to execute workspace cleanup");
     assert!(
         output.status.success(),
@@ -82,7 +83,7 @@ fn create_temp_git_repo() -> TempDir {
     let init = Command::new("git")
         .args(["init"])
         .current_dir(temp_dir.path())
-        .output()
+        .reliable_output()
         .expect("Failed to run git init");
     assert!(init.status.success(), "git init failed");
 
@@ -90,20 +91,20 @@ fn create_temp_git_repo() -> TempDir {
     Command::new("git")
         .args(["config", "user.email", "test@example.com"])
         .current_dir(temp_dir.path())
-        .output()
+        .reliable_output()
         .expect("Failed to configure git email");
 
     Command::new("git")
         .args(["config", "user.name", "Test User"])
         .current_dir(temp_dir.path())
-        .output()
+        .reliable_output()
         .expect("Failed to configure git name");
 
     // Disable GPG signing to avoid failures when global config has commit.gpgsign=true
     Command::new("git")
         .args(["config", "commit.gpgsign", "false"])
         .current_dir(temp_dir.path())
-        .output()
+        .reliable_output()
         .expect("Failed to disable GPG signing");
 
     // Create initial commit so we have a branch to work with
@@ -113,13 +114,13 @@ fn create_temp_git_repo() -> TempDir {
     Command::new("git")
         .args(["add", "."])
         .current_dir(temp_dir.path())
-        .output()
+        .reliable_output()
         .expect("Failed to git add");
 
     let commit = Command::new("git")
         .args(["commit", "-m", "Initial commit"])
         .current_dir(temp_dir.path())
-        .output()
+        .reliable_output()
         .expect("Failed to git commit");
     assert!(commit.status.success(), "git commit failed");
 
@@ -131,7 +132,7 @@ fn get_current_branch(repo_path: &PathBuf) -> String {
     let output = Command::new("git")
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .current_dir(repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to get current branch");
 
     String::from_utf8_lossy(&output.stdout).trim().to_string()
@@ -146,7 +147,7 @@ fn branch_exists(repo_path: &PathBuf, branch_name: &str) -> bool {
             &format!("refs/heads/{}", branch_name),
         ])
         .current_dir(repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to check branch existence");
 
     output.status.success()
@@ -367,7 +368,7 @@ fn test_workspace_prepare_task_id_checks_out_existing_branch() {
     Command::new("git")
         .args(["branch", task_id])
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to create branch");
 
     assert!(

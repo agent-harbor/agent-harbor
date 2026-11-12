@@ -19,6 +19,7 @@ pub mod event;
 pub mod follower_updates;
 pub mod golden;
 pub mod inline_prompt;
+pub mod lineage;
 pub mod live_keys;
 pub mod live_mouse;
 pub mod live_relay;
@@ -31,8 +32,12 @@ pub mod notification_inject;
 /// manager, fed from its own session socket.
 pub mod passthrough_control_bridge;
 pub mod record;
+mod record_native_sessions;
 pub mod recorder_control_link;
 pub mod replay;
+pub mod runner_adopt;
+pub mod runner_handover;
+pub mod runner_upgrade;
 pub mod scheduled_tasks;
 /// The recorded session's safety machinery: its removal policy, its
 /// enforcement self-test, and the gate the question pipe asks before it
@@ -116,7 +121,7 @@ pub use view_model::{
     ViewModel,
     phase_to_status_text,
 };
-pub use viewer::{ViewerConfig, ViewerEventLoop};
+pub use viewer::{ViewerConfig, ViewerContextBreakdown, ViewerEventLoop};
 
 use ratatui::{Terminal, backend::TestBackend};
 

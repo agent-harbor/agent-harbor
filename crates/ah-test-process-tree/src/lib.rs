@@ -95,6 +95,7 @@ pub mod children;
 pub mod executable;
 mod scan;
 
+use ah_process_output::ReliableWaitWithOutput;
 pub use executable::{retry_while_text_file_busy, write_executable, write_executable_with_mode};
 
 use std::collections::BTreeMap;
@@ -240,7 +241,7 @@ impl ProcessTree {
             .stderr(Stdio::piped());
         let child = command.spawn()?;
         self.add_root(pid_of(child.id()), None);
-        child.wait_with_output()
+        child.reliable_wait_with_output()
     }
 
     /// Take the process `pid` — spawned from a command [`ProcessTree::tag`]ged

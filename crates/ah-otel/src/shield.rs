@@ -289,6 +289,8 @@ pub fn content_kind_of_attribute(key: &str) -> Option<ContentKind> {
         | EVENT_CONTENT_COMPLETION
         | "gen_ai.input.messages"
         | "gen_ai.output.messages"
+        | crate::vendor::LANGFUSE_OBSERVATION_INPUT
+        | crate::vendor::LANGFUSE_OBSERVATION_OUTPUT
         | "gen_ai.system_instructions" => Some(ContentKind::Prompt),
         "gen_ai.tool.call.arguments" | "gen_ai.tool.call.result" => {
             Some(ContentKind::ToolArguments)

@@ -1,0 +1,195 @@
+{
+  "cases": {
+    "approval_bypass": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the opencode launcher passes no approval flag",
+        "setting": "approval"
+      }
+    },
+    "approval_native": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the opencode launcher passes no approval flag",
+        "setting": "approval"
+      }
+    },
+    "bypass_both": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the opencode launcher passes no sandbox flag",
+        "setting": "sandbox"
+      }
+    },
+    "cwd_relative": {
+      "refused": {
+        "error": "cwd_not_absolute"
+      }
+    },
+    "id_latest": {
+      "launch": {
+        "argv": [
+          "--session",
+          "latest"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "OPENCODE_API_KEY": "<redacted:agent-credential:opencode>"
+        },
+        "program": "opencode"
+      }
+    },
+    "id_leading_dash": {
+      "refused": {
+        "error": "option_like_value",
+        "what": "native id"
+      }
+    },
+    "id_missing": {
+      "refused": {
+        "error": "missing_native_id"
+      }
+    },
+    "id_nul": {
+      "refused": {
+        "error": "nul_byte",
+        "what": "native id"
+      }
+    },
+    "id_with_spaces": {
+      "launch": {
+        "argv": [
+          "--session",
+          "my session name"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "OPENCODE_API_KEY": "<redacted:agent-credential:opencode>"
+        },
+        "program": "opencode"
+      }
+    },
+    "minimal": {
+      "launch": {
+        "argv": [
+          "--session",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "OPENCODE_API_KEY": "<redacted:agent-credential:opencode>"
+        },
+        "program": "opencode"
+      }
+    },
+    "model": {
+      "launch": {
+        "argv": [
+          "--model",
+          "test-model-1",
+          "--session",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "OPENCODE_API_KEY": "<redacted:agent-credential:opencode>"
+        },
+        "program": "opencode"
+      }
+    },
+    "model_option_like": {
+      "refused": {
+        "error": "option_like_value",
+        "what": "model"
+      }
+    },
+    "no_credential_held": {
+      "launch": {
+        "argv": [
+          "--session",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "opencode"
+      }
+    },
+    "prompt": {
+      "launch": {
+        "argv": [
+          "--session",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b",
+          "--prompt",
+          "The system restarted; continue the task."
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "OPENCODE_API_KEY": "<redacted:agent-credential:opencode>"
+        },
+        "program": "opencode"
+      }
+    },
+    "prompt_option_like": {
+      "refused": {
+        "error": "option_like_value",
+        "what": "prompt"
+      }
+    },
+    "sandbox_bypass": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the opencode launcher passes no sandbox flag",
+        "setting": "sandbox"
+      }
+    },
+    "sandbox_native": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the opencode launcher passes no sandbox flag",
+        "setting": "sandbox"
+      }
+    },
+    "store_path_missing": {
+      "launch": {
+        "argv": [
+          "--session",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "OPENCODE_API_KEY": "<redacted:agent-credential:opencode>"
+        },
+        "program": "opencode"
+      }
+    }
+  },
+  "key": "opencode/native_cli@1.19.4..=1.19.4",
+  "program": "opencode",
+  "revision_id": "opencode/native_cli@1.19.4..=1.19.4#r1+sha256:cdf340094be136455169b03973d93d10da65e7cc4c9a297234935da651152894",
+  "version_boundaries": {
+    "above_max": {
+      "refused": {
+        "key": "opencode/native_cli@1.19.4..=1.19.4",
+        "refusal": "version_outside_range",
+        "version": "1.19.5"
+      },
+      "version": "1.19.5"
+    },
+    "at_max": {
+      "selected": "opencode/native_cli@1.19.4..=1.19.4#r1+sha256:cdf340094be136455169b03973d93d10da65e7cc4c9a297234935da651152894",
+      "version": "1.19.4"
+    },
+    "at_min": {
+      "selected": "opencode/native_cli@1.19.4..=1.19.4#r1+sha256:cdf340094be136455169b03973d93d10da65e7cc4c9a297234935da651152894",
+      "version": "1.19.4"
+    },
+    "below_min": {
+      "refused": {
+        "key": "opencode/native_cli@1.19.4..=1.19.4",
+        "refusal": "version_outside_range",
+        "version": "1.19.3"
+      },
+      "version": "1.19.3"
+    }
+  }
+}

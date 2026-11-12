@@ -60,6 +60,7 @@ uuid = { workspace = true }
 [dev-dependencies]
 # The collector tests' fixture provider and runtime (`tests/api_collectors.rs`).
 ah-cred-test-server = { path = "../ah-cred-test-server" }
+ah-process-output = { workspace = true }
 # The merge key's order-independence property test.
 proptest = "1.6"
 tokio = { workspace = true }

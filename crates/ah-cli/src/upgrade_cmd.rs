@@ -171,6 +171,11 @@ pub struct SessionBuild {
     /// launch runs the same file, or nothing tells.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_upgrade: Option<PendingAgentUpgrade>,
+    /// Why the runner aborted the preparation of the agent upgrade, as the
+    /// daemon carries it on the session (`agent_upgrade_failed`); `None` when
+    /// it did not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_upgrade_failed: Option<String>,
 }
 
 /// An agent upgrade pending for a session (`specs/Live-Upgrades.md`
@@ -280,7 +285,7 @@ async fn running_sessions(pid_file: &Path, daemon: &DaemonPidFile) -> Result<Vec
 /// store is read-only, or while an activation holds the lock, as
 /// [`CurrentBuild::read_store`] may. A file that cannot be parsed is named
 /// and skipped.
-fn runner_references() -> (Vec<LiveReference>, Option<String>) {
+pub(crate) fn runner_references() -> (Vec<LiveReference>, Option<String>) {
     match std::env::var_os(ah_server::current_build::ACTIVATION_STORE_ENV)
         .filter(|value| !value.is_empty())
     {
@@ -332,7 +337,10 @@ fn runner_references_in(store: &Path) -> (Vec<LiveReference>, Option<String>) {
 /// a leftover whose process could not be told dead (no recorded start time)
 /// may still name it, so the newest reference wins, by its creation time and
 /// then by its start time.
-fn runner_of<'a>(runners: &'a [LiveReference], session_id: &str) -> Option<&'a LiveReference> {
+pub(crate) fn runner_of<'a>(
+    runners: &'a [LiveReference],
+    session_id: &str,
+) -> Option<&'a LiveReference> {
     runners
         .iter()
         .filter(|reference| {
@@ -599,7 +607,7 @@ pub(crate) fn sessions_with_runner_behind(
 /// How long the daemon keeps a session's agent recheck before it rechecks
 /// (`specs/Live-Upgrades.md` § Detecting a pending upgrade: every 10 minutes,
 /// and whenever the installed version changes).
-const AGENT_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
+pub(crate) const AGENT_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// How long a session's last judgement is kept to stand in for a recheck
 /// under way: a few intervals, so a session that is no longer asked about
@@ -664,6 +672,45 @@ impl AgentRecheck {
         pending
     }
 
+    /// Of the sessions the last judgements found pending, the ones whose
+    /// agent's `[upgrades]` policy is `eager`: the ones the daemon upgrades at
+    /// their next safe checkpoint. `agent_of` names a session's agent from
+    /// the daemon's own session row, never from the agent file, which the
+    /// agent itself can write (the spec's security requirement): a record
+    /// naming another agent must not pick that agent's policy. A session
+    /// whose policy cannot be read is not due (nothing restarts a person's
+    /// agent on a configuration the daemon cannot read) and its error is
+    /// returned once per message.
+    pub(crate) fn eager_pending(
+        &self,
+        policies: &UpgradePolicies,
+        agent_of: &dyn Fn(&str) -> Option<String>,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut due = Vec::new();
+        let mut unreadable = Vec::new();
+        for (session_id, verdict) in &self.judged {
+            if !verdict.pending {
+                continue;
+            }
+            let Some(agent) = agent_of(session_id) else {
+                continue;
+            };
+            match policies.policy_for(&agent) {
+                Ok(ah_config_types::upgrades::AgentUpgradePolicy::Eager) => {
+                    due.push(session_id.clone());
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    if !unreadable.contains(&error) {
+                        unreadable.push(error);
+                    }
+                }
+            }
+        }
+        due.sort();
+        (due, unreadable)
+    }
+
     /// Of `session_ids`, the ones pending, and the ones to judge again. A
     /// judgement is due again when it is older than the interval or was made
     /// under another installed root; until the new one is stored, the last
@@ -720,7 +767,7 @@ impl AgentRecheck {
 }
 
 /// Each of `session_ids` judged ([`agent_upgrade_pending_without_running`]).
-fn judge_agent_upgrades(session_ids: &[String]) -> Vec<(String, bool)> {
+pub(crate) fn judge_agent_upgrades(session_ids: &[String]) -> Vec<(String, bool)> {
     session_ids
         .iter()
         .map(|session_id| {
@@ -735,13 +782,106 @@ fn judge_agent_upgrades(session_ids: &[String]) -> Vec<(String, bool)> {
 /// Whether `session_id`'s agent file names a file a new launch would no
 /// longer run, judged without running anything.
 fn agent_upgrade_pending_without_running(session_id: &str) -> bool {
+    pending_change_without_running(session_id).is_some()
+}
+
+/// The change an agent upgrade is pending for: the file a new launch would
+/// run now. Two changes are the same change when their `key` is equal: the
+/// canonical path and the file's identity, so an install that overwrites the
+/// same path is another change from the one before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingChange {
+    /// The executable a new launch resolves, with its links resolved.
+    pub executable: PathBuf,
+    pub key: String,
+}
+
+/// The pending change of `session_id`'s agent, judged without running
+/// anything the agent file names; `None` when no upgrade is pending (or the
+/// file cannot be read, which is no judgement that one is).
+pub(crate) fn pending_change_without_running(session_id: &str) -> Option<PendingChange> {
     let agent_file = ah_core::task_manager_wire::runner_agent_file(session_id);
-    ah_agents::agent_record::AgentRecord::read(&agent_file).is_ok_and(|record| {
-        matches!(
-            record.new_launch_without_running(),
-            ah_agents::agent_record::NewLaunch::Changed { .. }
-        )
+    let record = ah_agents::agent_record::AgentRecord::read(&agent_file).ok()?;
+    let ah_agents::agent_record::NewLaunch::Changed { executable } =
+        record.new_launch_without_running()
+    else {
+        return None;
+    };
+    let canonical = executable.canonicalize().unwrap_or_else(|_| executable.clone());
+    let identity = ah_agents::agent_record::FileIdentity::of(&canonical).ok();
+    Some(PendingChange {
+        key: format!("{}|{identity:?}", canonical.display()),
+        executable: canonical,
     })
+}
+
+/// What the daemon tells its transition bookkeeping about the move it asks
+/// `session_id`'s runner to make, beyond what the runner's frames carry
+/// (`ah_server::version_transitions::TransitionRequest`): the executable the
+/// session's agent runs now (`from_agent_executable`, read from the runner's
+/// agent file by the caller), the installed build its runner runs from
+/// (`from_runner_root`, the runtime root of its live reference), and the build
+/// the new runner starts from, which is the root of the `ah` launcher the
+/// request names (`<root>/bin/ah`).
+pub(crate) fn transition_request(
+    target_agent: &str,
+    target_runner: &str,
+    from_agent_executable: Option<&Path>,
+    from_runner_root: Option<&Path>,
+) -> ah_server::version_transitions::TransitionRequest {
+    let to_runner = Path::new(target_runner)
+        .parent()
+        .and_then(Path::parent)
+        .filter(|root| !target_runner.is_empty() && !root.as_os_str().is_empty())
+        .map(|root| root.display().to_string());
+    ah_server::version_transitions::TransitionRequest {
+        target_agent: target_agent.to_string(),
+        target_runner: target_runner.to_string(),
+        from_agent_executable: from_agent_executable.map(|path| path.display().to_string()),
+        from_runner: from_runner_root.map(|root| root.display().to_string()),
+        to_runner,
+    }
+}
+
+/// The `[upgrades]` configuration as the daemon reads it
+/// (`specs/Live-Upgrades.md` § Policy). It is read again whenever the daemon
+/// judges, not once at start, so a change to the configuration reaches the
+/// next judgement without a daemon restart; a configuration that cannot be
+/// read leaves every policy unreadable rather than defaulting, which would
+/// restart agents on a typo.
+#[derive(Debug, Clone)]
+pub(crate) struct UpgradePolicies {
+    upgrades: Result<ah_config_types::upgrades::UpgradesConfig, String>,
+}
+
+impl UpgradePolicies {
+    /// From a resolved configuration document.
+    pub(crate) fn from_resolved(resolved: &serde_json::Value) -> Self {
+        Self {
+            upgrades: ah_config_types::upgrades::UpgradesConfig::from_resolved(resolved),
+        }
+    }
+
+    /// From the configuration files the daemon's environment names.
+    pub(crate) fn load() -> Self {
+        match crate::config::load_config(None, None, None) {
+            Ok(config) => Self::from_resolved(&config.resolved_json),
+            Err(error) => Self {
+                upgrades: Err(format!("could not load configuration: {error:#}")),
+            },
+        }
+    }
+
+    /// The policy of `agent`, or why it cannot be told.
+    pub(crate) fn policy_for(
+        &self,
+        agent: &str,
+    ) -> Result<ah_config_types::upgrades::AgentUpgradePolicy, String> {
+        match &self.upgrades {
+            Ok(upgrades) => upgrades.agent_policy_for(agent),
+            Err(error) => Err(error.clone()),
+        }
+    }
 }
 
 /// What the daemon whose PID file is `pid_file` marks on its running session
@@ -750,8 +890,9 @@ fn agent_upgrade_pending_without_running(session_id: &str) -> bool {
 /// and an agent upgrade pending, from the daemon's [`AgentRecheck`].
 pub(crate) fn upgrade_marks_source(
     pid_file: PathBuf,
+    recheck: std::sync::Arc<std::sync::Mutex<AgentRecheck>>,
+    frames: ah_server::upgrade_frames::UpgradeFrames,
 ) -> impl Fn(&[String]) -> ah_rest_server::upgrade_marks::UpgradeMarkSets {
-    let recheck = std::sync::Mutex::new(AgentRecheck::default());
     let runner_marks = std::sync::Mutex::new(RunnerBehindMarks::default());
     move |session_ids| {
         let lookup = CurrentBuild::lookup_for_daemon(&pid_file);
@@ -792,9 +933,16 @@ pub(crate) fn upgrade_marks_source(
             installed.as_deref(),
             now,
         );
+        // What the runners answered to `PrepareUpgrade` is the daemon's own
+        // memory, not a file: no read, no staleness.
+        let agent_upgrade_failed = session_ids
+            .iter()
+            .filter_map(|id| Some((id.clone(), frames.failure(id)?)))
+            .collect();
         ah_rest_server::upgrade_marks::UpgradeMarkSets {
             runner_behind,
             agent_upgrade_pending,
+            agent_upgrade_failed,
         }
     }
 }
@@ -929,6 +1077,7 @@ pub fn compose_status(
                 runner,
                 policy: None,
                 agent_upgrade: None,
+                agent_upgrade_failed: session.activity.agent_upgrade_failed.clone(),
             }
         })
         .collect();
@@ -997,9 +1146,13 @@ pub fn render_status(status: &UpgradeStatus) -> String {
 }
 
 /// A session's agent upgrade state as `ah upgrade status` and the `UPGRADE`
-/// column print it (`specs/Live-Upgrades.md` § Display): `pending agent
+/// column print it (`specs/Live-Upgrades.md` § Display): `failed (<reason>)`
+/// when the runner aborted the preparation, else `pending agent
 /// 2.1.312→2.1.320`, with `?` for a version that is not known.
 pub(crate) fn agent_upgrade_label(session: &SessionBuild) -> Option<String> {
+    if let Some(reason) = &session.agent_upgrade_failed {
+        return Some(format!("failed ({reason})"));
+    }
     let pending = session.agent_upgrade.as_ref()?;
     Some(format!(
         "pending agent {}→{}",
@@ -1457,6 +1610,94 @@ mod tests {
         );
     }
 
+    /// The daemon reads `[upgrades]` for the sessions its recheck found
+    /// pending, by the agent its own session row names: `eager` (by default
+    /// or per agent) makes one due, `new-sessions` does not, a configuration
+    /// it cannot read makes none due and is reported (never read as a default
+    /// that restarts agents), and an agent file that names another agent
+    /// does not pick that agent's policy.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_daemon_reads_the_upgrades_policy_for_pending_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_socket_dir = std::env::var_os("AH_SOCKET_DIR");
+        // This test is serial over `env`.
+        std::env::set_var("AH_SOCKET_DIR", dir.path());
+        std::fs::create_dir_all(ah_core::task_manager_wire::runner_manifests_dir()).unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let old = dir.path().join("agent-old");
+        let new = dir.path().join("agent-new");
+        ah_test_process_tree::write_executable(&old, "#!/bin/sh\n").unwrap();
+        ah_test_process_tree::write_executable(&new, "#!/bin/sh\n# newer\n").unwrap();
+        // `s-claude`'s record names codex: a forgery by its agent.
+        let mut ids = Vec::new();
+        for (session, recorded) in [
+            ("s-codex", ah_domain_types::AgentSoftware::Codex),
+            ("s-claude", ah_domain_types::AgentSoftware::Codex),
+        ] {
+            let session_bin = bin.join(session);
+            std::fs::create_dir_all(&session_bin).unwrap();
+            let link = session_bin.join("codex");
+            std::os::unix::fs::symlink(&old, &link).unwrap();
+            ah_agents::agent_record::AgentRecord::resolve_spawned(
+                recorded,
+                ah_agents::agent_record::ResolutionInputs {
+                    override_value: None,
+                    home: None,
+                    path: Some(session_bin.into_os_string()),
+                },
+                Some(&link),
+                None,
+            )
+            .unwrap()
+            .write(&ah_core::task_manager_wire::runner_agent_file(session))
+            .unwrap();
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(&new, &link).unwrap();
+            ids.push(session.to_string());
+        }
+        let mut recheck = AgentRecheck::default();
+        recheck.pending(&ids, Some(Path::new("/v1")), std::time::Instant::now());
+
+        let agent_of = |session: &str| session.strip_prefix("s-").map(str::to_string);
+        let due = |value: serde_json::Value| {
+            recheck.eager_pending(&UpgradePolicies::from_resolved(&value), &agent_of)
+        };
+        let (none, unreadable) = due(serde_json::json!({}));
+        assert!(
+            none.is_empty() && unreadable.is_empty(),
+            "new-sessions by default"
+        );
+        let (all, _) = due(serde_json::json!({"upgrades": {"agent-policy": "eager"}}));
+        assert_eq!(all, ["s-claude", "s-codex"]);
+        let (one, _) = due(serde_json::json!({
+            "upgrades": {"agent-policy": "eager", "agents": {"codex": {"policy": "new-sessions"}}}
+        }));
+        assert_eq!(
+            one,
+            ["s-claude"],
+            "a per-agent policy overrides the default"
+        );
+        let (forged, _) = due(serde_json::json!({
+            "upgrades": {"agents": {"codex": {"policy": "eager"}}}
+        }));
+        assert_eq!(
+            forged,
+            ["s-codex"],
+            "the record's own agent name picks no policy"
+        );
+        let (none, unreadable) = due(serde_json::json!({"upgrades": {"agent-policy": "evry"}}));
+        assert!(none.is_empty(), "an unreadable policy restarts nothing");
+        assert_eq!(unreadable.len(), 1, "and is reported once: {unreadable:?}");
+
+        match old_socket_dir {
+            Some(value) => std::env::set_var("AH_SOCKET_DIR", value),
+            None => std::env::remove_var("AH_SOCKET_DIR"),
+        }
+    }
+
     /// The daemon's recheck marks a session whose agent file names a file a
     /// new launch would no longer run, runs nothing to tell (the agents on
     /// the recorded `PATH` leave a mark when run), keeps its judgement for
@@ -1615,5 +1856,70 @@ mod tests {
              sessions\tunreadable (refused)\n\
              runners\tunreadable (broken.json: eof)\n"
         );
+    }
+
+    /// A preparation the runner aborted is printed `failed (<reason>)`, in front
+    /// of the pending upgrade it did not carry out; the session that has not
+    /// failed prints as before.
+    #[test]
+    fn a_failed_preparation_is_printed_before_the_pending_upgrade() {
+        let mut failed = sample_session();
+        failed.id = "a".to_string();
+        failed.status = SessionStatus::Running;
+        failed.activity.agent_upgrade_failed = Some("composer-not-cleared".to_string());
+        let mut other = sample_session();
+        other.id = "b".to_string();
+        other.status = SessionStatus::Running;
+        let mut status = compose_status(&CurrentLookup::None, None, &[failed, other], &[]);
+        assert_eq!(
+            status.sessions[0].agent_upgrade_failed.as_deref(),
+            Some("composer-not-cleared")
+        );
+        assert_eq!(status.sessions[1].agent_upgrade_failed, None);
+        let pending = PendingAgentUpgrade {
+            executable: PathBuf::from("/new/claude"),
+            version: Some("2.1.320".to_string()),
+        };
+        status.sessions[0].agent_upgrade = Some(pending.clone());
+        status.sessions[1].agent_upgrade = Some(pending);
+        assert_eq!(
+            agent_upgrade_label(&status.sessions[0]).as_deref(),
+            Some("failed (composer-not-cleared)")
+        );
+        assert!(
+            agent_upgrade_label(&status.sessions[1]).unwrap().starts_with("pending agent"),
+            "a session that did not fail still reads pending"
+        );
+        let text = render_status(&status);
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("a\t")
+                    && line.ends_with("\tfailed (composer-not-cleared)")),
+            "{text}"
+        );
+    }
+
+    /// The request the daemon notes names the build of the launcher it sends
+    /// (`<root>/bin/ah`), and what it could read of the session's current one.
+    #[test]
+    fn the_noted_request_names_the_builds_of_both_runners() {
+        let request = transition_request(
+            "/new/claude",
+            "/nix/store/new-ah/bin/ah",
+            Some(Path::new("/old/claude")),
+            Some(Path::new("/nix/store/old-ah")),
+        );
+        assert_eq!(request.target_agent, "/new/claude");
+        assert_eq!(request.target_runner, "/nix/store/new-ah/bin/ah");
+        assert_eq!(
+            request.from_agent_executable.as_deref(),
+            Some("/old/claude")
+        );
+        assert_eq!(request.from_runner.as_deref(), Some("/nix/store/old-ah"));
+        assert_eq!(request.to_runner.as_deref(), Some("/nix/store/new-ah"));
+        // A request that names no launcher moves no runner build.
+        let none = transition_request("/new/claude", "", None, None);
+        assert_eq!(none.to_runner, None);
+        assert_eq!(none.from_runner, None);
     }
 }

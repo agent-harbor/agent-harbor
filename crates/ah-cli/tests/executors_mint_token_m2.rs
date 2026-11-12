@@ -29,6 +29,7 @@
 //! `executor_gateways` row whose `svid_serial` equals that row's serial proves a
 //! real mTLS QUIC handshake completed — i.e. the executor connected.
 
+use ah_process_output::ReliableOutput;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -290,7 +291,7 @@ async fn test_executors_mint_token_then_enroll_install() -> Result<()> {
         // key must come from the catalog entry.
         .env_remove("AH_API_KEY")
         .stdin(Stdio::null())
-        .output()
+        .reliable_output()
         .with_context(|| format!("run ah executors mint-token; {}", log.context()))?;
     log.record(format!(
         "mint-token status={} stdout={} stderr={}",

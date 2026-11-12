@@ -14,6 +14,13 @@
 //! records them as the session's `agent_cache_report` event; the server's
 //! warmth estimate takes them over every other source.
 //!
+//! The same input names Claude Code's own session (`session_id`, which a
+//! `--resume` keeps) and its running total (`cost.total_cost_usd`). Those go
+//! to the recorder as the session's `agent_session_report` event: the
+//! session viewer finds the earlier sessions of a resumed conversation by the
+//! native id (the lineage total) and shows the total as the cost popup's
+//! cross-check (`specs/LLM-Request-Capture.md` LRC-AREQ2).
+//!
 //! Then it prints the status line the user configured, if any: the launch
 //! hands that command over in [`STATUS_LINE_CHAIN_ENV`], and it runs with the
 //! same input, its output printed unchanged. Without one it prints nothing.
@@ -26,7 +33,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use ah_agents::claude::STATUS_LINE_CHAIN_ENV;
-use ah_rest_api_contract::SessionAgentCacheReportEvent;
+use ah_rest_api_contract::{SessionAgentCacheReportEvent, SessionAgentSessionReportEvent};
 use clap::Args;
 
 /// How long the command waits for the recorder's answer: the status line is
@@ -135,6 +142,9 @@ pub async fn status_line(
             ),
             (None, _) => {}
         }
+        if let (Some(report), Some(socket)) = (session_report(input, now_ms), socket) {
+            forward_session_report(report, socket).await;
+        }
     };
     let line = async {
         match chain {
@@ -170,6 +180,67 @@ pub fn cache_report(input: &[u8], now_ms: u64) -> Option<SessionAgentCacheReport
             .and_then(serde_json::Value::as_u64),
         timestamp: now_ms,
     })
+}
+
+/// The agent session report in Claude Code's status-line input, stamped
+/// `now_ms`: its `session_id` and `cost.total_cost_usd`
+/// (<https://code.claude.com/docs/en/statusline>; Claude Code 2.1.312's
+/// status-line input builder writes `session_id` with the hook fields and
+/// `cost: { total_cost_usd, … }` from the same counter as its `cost-state`
+/// transcript entries). `None` when the input is not JSON or names no
+/// session; a total that is missing, negative or not finite is left out.
+pub fn session_report(input: &[u8], now_ms: u64) -> Option<SessionAgentSessionReportEvent> {
+    let value: serde_json::Value = serde_json::from_slice(input).ok()?;
+    let session_id = value
+        .get("session_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?;
+    let total = value
+        .pointer("/cost/total_cost_usd")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|usd| usd.is_finite() && *usd >= 0.0)
+        .map(|usd| (usd * 1_000_000.0).round() as u64);
+    Some(SessionAgentSessionReportEvent {
+        agent: b"claude".to_vec(),
+        native_session_id: session_id.as_bytes().to_vec(),
+        total_cost_micro_usd: total,
+        // The recorder knows whether its launch resumed; it sets this.
+        resumed: false,
+        timestamp: now_ms,
+        source: ah_rest_api_contract::AGENT_SESSION_REPORT_SOURCE_STATUS_LINE
+            .as_bytes()
+            .to_vec(),
+    })
+}
+
+/// Send `report` to the recorder, logging (never failing) what goes wrong.
+async fn forward_session_report(report: SessionAgentSessionReportEvent, socket: &Path) {
+    let client = ah_recorder::ipc::IpcClient::new(socket.to_path_buf());
+    match tokio::time::timeout(
+        RECORDER_DEADLINE,
+        client.notify_agent_session_report(report),
+    )
+    .await
+    {
+        Ok(Ok(response)) if response.is_success() => {}
+        Ok(Ok(response)) => tracing::debug!(
+            component = "ah-cli",
+            socket = %socket.display(),
+            "the recorder refused the agent session report: {}",
+            response.error_message().unwrap_or_default()
+        ),
+        Ok(Err(error)) => tracing::debug!(
+            component = "ah-cli",
+            socket = %socket.display(),
+            "could not send the agent session report to the recorder: {error}"
+        ),
+        Err(_) => tracing::debug!(
+            component = "ah-cli",
+            socket = %socket.display(),
+            "the recorder did not answer the agent session report in time"
+        ),
+    }
 }
 
 /// A lifetime as Claude Code spells it (`"5m"`, `"1h"`; seconds as `"30s"`)

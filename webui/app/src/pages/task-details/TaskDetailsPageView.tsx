@@ -9,7 +9,7 @@
  */
 
 import { Present } from '../../lib/Present';
-import { answerOwnedQuestion } from '../../lib/answer-owned-question';
+import { answerOwnedQuestion, sessionClosedToAnswers } from '../../lib/answer-owned-question';
 import { SIGN_IN_COMMAND } from '../../lib/chat-history-access';
 import { StepUpPrompt } from '../../components/data-access/StepUpPrompt';
 import { formatLastActivity } from '../../lib/chat-history-time';
@@ -78,6 +78,7 @@ function isSessionCompleted(status: string | undefined): boolean {
     status === 'failed' ||
     status === 'cancelled' ||
     status === 'stopped' ||
+    status === 'interrupted' ||
     status === 'finished' ||
     status === 'reclaimed'
   );
@@ -1132,11 +1133,16 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           onAnswerQuestion={answerOwnedQuestion(
                             ownerSessionId,
                             focusedSessionId,
-                            // A stopped (dormant) session's question is still
-                            // answered here; answering resumes it
-                            // (Agent-Question-Automation, inbox-on-stop).
+                            // Only `cancelled` and `reclaimed` close a
+                            // question; after any other final status it is
+                            // still answered here, and answering resumes the
+                            // session (NI-OD5, § A question outlives its
+                            // agent).
                             () =>
-                              focusedSessionIsTerminal() && focusedSessionStatus() !== 'stopped',
+                              sessionClosedToAnswers(
+                                focusedSessionIsTerminal(),
+                                focusedSessionStatus(),
+                              ),
                             answerQuestion,
                           )}
                           onHeroStop={handleStopFocusedSession}

@@ -7,6 +7,7 @@
 // gate once the daemon serve path is ported to Windows.
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Stdio as StdStdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -203,7 +204,7 @@ fn run_git(root: &Path, args: &[&str]) -> Result<()> {
     let output = std::process::Command::new("git")
         .args(args)
         .current_dir(root)
-        .output()
+        .reliable_output()
         .with_context(|| format!("running git {args:?} in {}", root.display()))?;
     if !output.status.success() {
         bail!(
@@ -495,7 +496,7 @@ fn resolve_emacs_with_magit(repo: &Path) -> Result<(PathBuf, Vec<PathBuf>)> {
              paths = [ m ] ++ m.propagatedBuildInputs; }",
         ])
         .current_dir(repo)
-        .output()
+        .reliable_output()
         .context("building Magit load-path fixture through Nix")?;
     if !output.status.success() {
         bail!(

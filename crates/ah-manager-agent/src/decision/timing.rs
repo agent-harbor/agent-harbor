@@ -161,11 +161,10 @@ pub enum DeadlineStep {
 /// boundary allowed (`specs/Inbox-Prioritization.md` § "Deadline-anchored
 /// timing").
 ///
-/// "Allowed" is the boundary's verdict on the action kind: `questions` and
-/// `permissions` both allow answering a blocking question, whichever kind
-/// of question the session is held on. Telling the two apart is the
-/// delivery seam's defect, recorded in agent-harbor
-/// `issues/2026-11-05-a-manager-steer-to-a-session-held-on-an-approval-gate-approves-it.org`.
+/// "Allowed" is the boundary's verdict, which `DecisionFramework::decide`
+/// already took for the wait the session is held on: `questions` allows
+/// answering a question and `permissions` a permission gate
+/// (`specs/Agent-Question-Automation.md` § "Answering a permission gate").
 pub fn deadline_step(consent: &ConsentDecision, held: bool) -> DeadlineStep {
     match consent {
         ConsentDecision::Act(action)

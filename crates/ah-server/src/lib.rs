@@ -33,9 +33,11 @@ pub mod session_router;
 pub mod spawn;
 #[cfg(feature = "test-support")]
 pub mod test_support;
+pub mod upgrade_frames;
 pub mod uploader;
 pub mod upstream;
 pub mod vault_sync;
+pub mod version_transitions;
 
 pub use client::{EnsureDaemonOptions, ensure_daemon_running};
 pub use port::{CurrentPortOptions, current_port, current_port_with_options};

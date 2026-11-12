@@ -350,6 +350,7 @@ fn kill_process_group(child: &mut Child) {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
 
     fn write_program(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
         let path = dir.join(name);
@@ -428,7 +429,7 @@ mod tests {
     fn process_alive(pid: &str) -> bool {
         let output = std::process::Command::new("ps")
             .args(["-o", "stat=", "-p", pid])
-            .output()
+            .reliable_output()
             .expect("run ps");
         let state = String::from_utf8_lossy(&output.stdout).trim().to_string();
         !state.is_empty() && !state.starts_with('Z')

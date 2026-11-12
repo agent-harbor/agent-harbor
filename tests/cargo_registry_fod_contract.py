@@ -10,7 +10,10 @@ import hashlib
 import inspect
 import json
 import os
+import subprocess
+import sys
 import tempfile
+from functools import cache
 from pathlib import Path
 from typing import Callable
 from unittest.mock import patch
@@ -56,7 +59,7 @@ target = __TARGET__
 args = sys.argv[1:]
 rebuild = "--rebuild" in args
 targeted = target in args
-record = {"args": args, "had_output": output.is_file(), "env": sorted(os.environ)}
+record = {"args": args, "had_output": output.is_file(), "env": dict(os.environ)}
 with ledger.open("a", encoding="utf-8") as stream:
     stream.write(json.dumps(record) + "\\n")
 
@@ -125,6 +128,105 @@ else:
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise policy.ContractError(message)
+
+
+# Variables the stages may receive whatever the policy passes them.
+ALLOWED_ENVIRONMENT = frozenset({
+    "PATH", "LANG", "LC_ALL", "LC_CTYPE", "NIX_REMOTE",
+    "NIX_SSL_CERT_FILE", "SSL_CERT_FILE", "http_proxy",
+    "https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+    # macOS CoreFoundation injects __CF_USER_TEXT_ENCODING into every
+    # child process; nothing in this repository sets or forwards it.
+    # Without it this contract cannot pass on a Mac at all -- it reports
+    # "inherited credential/config variables" for a locale hint that
+    # carries no credential and says nothing about the policy under
+    # test, and that failure masks the real assertions behind it.
+    "__CF_USER_TEXT_ENCODING",
+})
+
+
+@cache
+def surroundings_environment() -> dict[str, str]:
+    """The environment a child started with an empty one receives anyway.
+
+    A process tracer can put itself back into the environment of every
+    process it starts, so a command stays traced when its parent builds a
+    fresh environment for it: Agent Harbor's command-trace shim adds
+    ``LD_PRELOAD`` (``DYLD_INSERT_LIBRARIES`` on macOS),
+    ``AH_CMDTRACE_SOCKET`` and ``POSIX_SPAWN_USEVFORK``
+    (``specs/Command-Execution-Tracing.md``, "Propagation adds the shim to a
+    child's preload list"). What arrives in a child started with no
+    environment at all comes from the surroundings, not from the policy, so
+    the stages may receive it too, with the same values
+    (``issues/2026-11-09-the-cargo-registry-contract-fails-on-every-tree-under-the-command-trace-shim.org``).
+    """
+
+    probe = subprocess.run(
+        [sys.executable, "-I", "-c", "import json, os; print(json.dumps(dict(os.environ)))"],
+        env={},
+        check=False,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    require(
+        probe.returncode == 0,
+        f"the empty-environment probe failed: {probe.stderr.strip()}",
+    )
+    return json.loads(probe.stdout)
+
+
+def inherited_variables(
+    environment: dict[str, str], surroundings: dict[str, str]
+) -> list[str]:
+    """The names in a stage's environment the policy must not have passed.
+
+    A variable is allowed by name (``ALLOWED_ENVIRONMENT``), or when the
+    surroundings give it to any child (``surroundings_environment``) with
+    the same value. A value that differs from the surroundings' one, such as
+    a preload list with another library in it, came from the policy.
+    """
+
+    return sorted(
+        name
+        for name, value in environment.items()
+        if name not in ALLOWED_ENVIRONMENT and surroundings.get(name) != value
+    )
+
+
+def verify_inherited_variable_check() -> int:
+    """Pin ``inherited_variables`` on fixed surroundings; return the cases run."""
+
+    shim = {
+        "LD_PRELOAD": "/nix/store/shim/lib/libah_command_trace_shim.so",
+        "AH_CMDTRACE_SOCKET": "/run/user/1000/ah-cmdtrace.sock",
+        "POSIX_SPAWN_USEVFORK": "1",
+    }
+    cases = (
+        # The tracer's own variables, as it gives them to every child.
+        ({"PATH": "/bin", **shim}, shim, []),
+        ({"PATH": "/bin", **shim}, {}, sorted(shim)),
+        # A credential stays inherited under a tracer too.
+        ({"HOME": "/home/u", "GITHUB_TOKEN": "t", **shim}, shim, ["GITHUB_TOKEN", "HOME"]),
+        # A value is allowed only under the name the surroundings give it:
+        # a credential that happens to equal one of the tracer's values
+        # (here POSIX_SPAWN_USEVFORK's) is still inherited.
+        ({"GITHUB_TOKEN": shim["POSIX_SPAWN_USEVFORK"], **shim}, shim, ["GITHUB_TOKEN"]),
+        # A preload list the policy passed on, with another library in it.
+        (
+            {**shim, "LD_PRELOAD": f"/evil.so:{shim['LD_PRELOAD']}"},
+            shim,
+            ["LD_PRELOAD"],
+        ),
+    )
+    for environment, surroundings, expected in cases:
+        got = inherited_variables(environment, surroundings)
+        require(
+            got == expected,
+            f"inherited_variables({sorted(environment)}, {sorted(surroundings)}) "
+            f"returned {got}, expected {expected}",
+        )
+    return len(cases)
 
 
 def active_shell_lines(source: str) -> list[str]:
@@ -400,22 +502,13 @@ def exercise(
                 calls[2]["had_output"],
                 f"{scenario} rebuilt without an already valid first output",
             )
-        allowed_environment = {
-            "PATH", "LANG", "LC_ALL", "LC_CTYPE", "NIX_REMOTE",
-            "NIX_SSL_CERT_FILE", "SSL_CERT_FILE", "http_proxy",
-            "https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
-            # macOS CoreFoundation injects __CF_USER_TEXT_ENCODING into every
-            # child process; nothing in this repository sets or forwards it.
-            # Without it this contract cannot pass on a Mac at all -- it reports
-            # "inherited credential/config variables" for a locale hint that
-            # carries no credential and says nothing about the policy under
-            # test, and that failure masks the real assertions behind it.
-            "__CF_USER_TEXT_ENCODING",
-        }
+        surroundings = surroundings_environment()
         for index, call in enumerate(calls):
+            inherited = inherited_variables(call["env"], surroundings)
             require(
-                set(call["env"]).issubset(allowed_environment),
-                f"{scenario} stage {index + 1} inherited credential/config variables",
+                not inherited,
+                f"{scenario} stage {index + 1} inherited credential/config variables: "
+                f"{', '.join(inherited)}",
             )
 
 
@@ -618,6 +711,7 @@ def verify_fod_regressions() -> None:
     wiring_mutants = verify_protected_wiring_mutations(
         workflow, justfile, wrapper, mandatory_main
     )
+    inherited_cases = verify_inherited_variable_check()
 
     cases = (
         ("cold", False, None, 3),
@@ -803,7 +897,8 @@ def verify_fod_regressions() -> None:
 
     print(
         f"validated {len(cases)} prewarm/cold/warm and failure scenarios plus "
-        f"{len(guard_cases)} prewarm-input guard cases; "
+        f"{len(guard_cases)} prewarm-input guard cases and {inherited_cases} "
+        "inherited-variable cases; "
         f"rejected {len(mutations)} FOD and {wiring_mutants} protected-CI mutations"
     )
 

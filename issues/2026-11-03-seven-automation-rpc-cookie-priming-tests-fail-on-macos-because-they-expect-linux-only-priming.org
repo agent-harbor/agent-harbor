@@ -88,6 +88,17 @@
   decision this issue asks for should settle how many flushes a carry makes
   on Linux as well.
 
+  Still failing on Linux on 2026-11-12 (x86_64 workstation, dev shell Node
+  24.14.1): the same two, all three attempts each, on a clean tree of
+  agents @ 1909ba6abc9 with everything stashed, and in the whole =unit=
+  project on agents @ 35cbba86112 with unrelated electron-app changes
+  (1328 passed, 4 failed). A candidate for the second flush, not confirmed
+  for these two tests: =startSession= can call
+  =primeLinuxChromiumCookiesIntoSession= twice, once for the chromium root's
+  =Default= child and once for the session profile path
+  (=electron-app/src/main/automation-rpc.ts= lines 1994 and 1999 on
+  17398286e6f), and every call ends in =cookies.flushStore()= (line 4964).
+
 * Related
 
   specs/Interactive-Login-Requests.md; specs/Agent-Browsers/Agent-Browser-Profiles.md.

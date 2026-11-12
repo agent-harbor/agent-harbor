@@ -67,6 +67,37 @@ pub fn hydrate_activity_rows_system_clock(
     hydrate_activity_rows(events, AGENT_ACTIVITY_RETAIN_MAX, &SystemClock)
 }
 
+/// The usage records (`specs/LLM-Request-Capture.md` LRC-AREQ1) a recording
+/// holds, in recorded order, as the core session events every view feeds its
+/// usage ledger from: each `AgentEvent` record's payload is a JSON contract
+/// event (what the recorder writes), lowered through the same
+/// [`ah_core::session_event_from_contract`] as the live path. A recording made
+/// before the recorder wrote usage records yields none, and its viewer shows
+/// no `N% ctx` (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3). A payload
+/// that is not a contract event is skipped.
+pub fn recorded_usage_events<'a>(
+    events: impl IntoIterator<Item = &'a ah_recorder::AhrEvent>,
+) -> Vec<ah_core::SessionEvent> {
+    events
+        .into_iter()
+        .filter_map(|event| match event {
+            ah_recorder::AhrEvent::AgentEvent { payload, .. } => {
+                serde_json::from_slice::<ContractSessionEvent>(payload).ok()
+            }
+            _ => None,
+        })
+        // The usage records, and the agent's reports of its own session (the
+        // cost popup's cross-check, LRC-AREQ2).
+        .filter(|event| {
+            matches!(
+                event,
+                ContractSessionEvent::LlmUsage(_) | ContractSessionEvent::AgentSessionReport(_)
+            )
+        })
+        .map(session_event_from_contract)
+        .collect()
+}
+
 /// Build an [`AgentSessionViewModel`] hydrated from a session's recorded events
 /// (catch-up), ready to then follow live.
 ///

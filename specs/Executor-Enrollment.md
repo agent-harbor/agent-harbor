@@ -705,18 +705,26 @@ friction:
   row is revoked or expired, the gateway closes the connection and delivers
   nothing more on it (`access_point::recheck_live_identity`,
   `command_dispatch_worker`). Revocation no longer waits for a reconnect.
-- **A service daemon renews its SVID.** SVIDs live for an hour
-  (`enrollment::DEFAULT_SVID_TTL_SECS`). An enrollment daemon renews the SVID
-  it redeemed itself (one under its identity directory) once two thirds of
-  its lifetime have passed, over the existing rotation path:
+- **An SVID does not expire unless its lifetime is configured**
+  ([Identity-Lifetimes.md](Identity-Lifetimes.md), operator decision
+  2026-11-10). By default the server issues an SVID whose `not_after` is
+  `99991231235959Z` (RFC 5280's "no well-defined expiration date"), and
+  revocation is what ends it. An operator may set a lifetime with
+  `platform.executor_svid_lifetime_secs` (`AH_EXECUTOR_SVID_LIFETIME_SECS`).
+- **A service daemon renews an SVID that expires.** An enrollment daemon
+  renews the SVID it redeemed itself (one under its identity directory) once
+  two thirds of its lifetime have passed, over the existing rotation path:
   `POST /api/v1/executors/enroll` with `method = "svid_renewal"`, proving
-  possession of the current key (§3.7, "Renewal"). It then tells the gateway
-  over the live connection (`ControlMessage::SvidRenewed`), which checks that
-  the new serial is the same identity, rebinds its lease to it and keeps the
-  connection. The next reconnect presents the new certificate. A daemon whose
-  renewal keeps failing reaches the old certificate's expiry and is treated
-  as before: its connection is closed, and an `auto` row re-runs the §2.4.2
-  mint.
+  possession of the current key (§3.7, "Renewal"). Renewal does not depend on
+  the QUIC connection: the daemon renews on schedule while connected, and
+  again before every reconnect attempt once renewal is due, so a hub that
+  drops the connection cannot let the SVID lapse. After a renewal on a live
+  connection it tells the gateway (`ControlMessage::SvidRenewed`), which
+  checks that the new serial is the same identity, rebinds its lease to it
+  and keeps the connection. The next reconnect presents the new certificate.
+  An SVID that expired anyway, but was not revoked, is renewed before the
+  next reconnect; it does not become terminal. An SVID with no expiry is
+  never renewed.
 
 **Session-scoped identities.** A per-session VM holds its own SVID inside the
 session domain, so that identity is what the session can steal. It is
@@ -744,8 +752,9 @@ launch whose lease intent fails boots nothing. Such an identity:
 - lives no longer than its session's hard deadline (D5 below, Batch K2b): the
   token carries the deadline (`session_deadline`, the launch plus the maximum
   session lifetime), the issuance records it
-  (`issued_svids.session_deadline`), the SVID's `not_after` is the earlier of
-  the one-hour lifetime and the deadline, a renewal is capped the same way,
+  (`issued_svids.session_deadline`), the SVID's `not_after` is the deadline,
+  or the configured SVID lifetime when that is earlier, a renewal is capped
+  the same way,
   and nothing is issued or renewed once it has passed
   (`401 session_deadline_passed` at redemption);
 - cannot share an executor id with a pool executor of its organization: an
@@ -870,12 +879,68 @@ platform-provisioned host, and only the platform makes an executor one:
    - **D5. A session instance ends.** A `session_instance` lease gets a hard
      deadline: its start plus the maximum session lifetime, **24 hours** by
      default and overridable by the operator. A session-scoped SVID's
-     `not_after` is the earlier of the default one-hour lifetime and that
-     deadline, and no renewal extends past it.
+     `not_after` is that deadline, or the configured SVID lifetime when that
+     is earlier (an SVID has no lifetime of its own by default since
+     2026-11-10; [Identity-Lifetimes.md](Identity-Lifetimes.md)), and no
+     renewal extends past it.
    - **D6. A Windows managed host takes hosted work only when it is bound to a
      single principal.** Until the Windows guest runtime exists (K4), hosted
      work for a Windows managed host that serves more than one principal is
      refused with `409`.
+
+   <!-- cspell:words passt -->
+
+   The owner settled the questions the K2c plan left open on 2026-11-05:
+   - **D7. The guest's network.** Each guest runs in a network namespace of
+     its own through `pasta` (passt) with `--no-map-gw`: it has no route to
+     the host's loopback services (the gateway, the REST server, the control
+     socket), to another guest, or to another guest's forwarded port.
+     Ordinary internet egress stays open. The guest uploads its recording
+     directly to the hub with the session bundle's recording-upload token, and
+     the host pushes each fresh token into the guest before the current one
+     expires (the guest holds no identity to ask with). Batch K2c-1 defines the
+     configuration and the provisioner contract that carries it; the real QEMU
+     wiring is K2c-2.
+   - **D8. A guest's end is explicit.** The server sends the executor an
+     `EndSession` pull-RPC (§6.3) when a session ends, and the executor tears
+     the session's guest down on receipt (its VM, its disk, its key), so the
+     guest lives exactly as long as the session. A session ends when it is
+     deleted, not when its agent run ends: its diff, file reads, review,
+     recording and forks are served from its guest after the run, for as long
+     as the server routes them to the executor (§6.3, "What the session ended
+     means"). A host
+     that runs its sessions itself releases the session's in-memory state and
+     nothing more: it never deletes a workspace, a snapshot or a recording it
+     keeps today. D5's deadline stays as a backstop: the executor also tears a
+     guest down past its deadline when no `EndSession` arrives. An idle-linger
+     timer is not the mechanism.
+   - **D9. Task `.ah/` state.** Each guest session is a replica of its own in
+     the server's task-state sync
+     ([Hosted-Tenant-Isolation.md §Task state on more than one executor](Hosted-Tenant-Isolation.md#task-state-on-more-than-one-executor)):
+     two sessions on one guest-mode host are two machines, and nothing assumes
+     they share a filesystem. The server-side change (the replica key and the
+     "same executor, not synced" rule in `hosted_task_state_sync`) is K2c-3.
+   - **D10. A guest's workspace follows
+     [Session-Starting-Points.md](Session-Starting-Points.md).** A per-session
+     guest is a per-task VM ("Per-Task Environments"): it boots from the
+     image-backed starting point, a QCOW2 overlay on the Layer 4 branch
+     starting-point image (or the Layer 3 project image, or the Layer 2 AH
+     base image, when no newer layer exists; "Image-Backed Starting Point
+     Layers"). State that is uncommitted, or newer than the image, arrives as
+     a cross-environment delta (VCS-tracked files only, computed and applied
+     through `ah-repo` and `ah-workspace-delta`; "Cross-Environment
+     Handling"), applied inside the guest. Nothing is mounted from the host.
+     Using real images is K2c-2 and K2d; there is no other seeding mechanism.
+
+   Settled with them: the guest runs a persistent runner that holds the
+   session's state across SSH sessions and host restarts; every new guest's
+   first exchange is a protocol-version handshake; a guest-mode host withdraws
+   `operations.program` and `sessions.resume` from its `Hello` and refuses the
+   branch verbs (`guest_session_unsupported`) until K2c-4; the executor's
+   command journal, which holds the serialized results of non-idempotent
+   commands, is allowed controller data; and the guest's own disk and VM
+   directory are its block device, not a shared filesystem, with its serial
+   console off or bounded.
 
    It lands in four sub-batches:
    - **K2a (delivered)**: every per-session VM token is session-scoped (the
@@ -895,8 +960,72 @@ platform-provisioned host, and only the platform makes an executor one:
      ([Durable-Execution-State-and-HA.md §3](Durable-Execution-State-and-HA.md#3-the-reconciler--reaper)).
      The lease's `session_id` now names the session the VM runs (it held the
      VM's name, which the lease keeps as `attributes.vm_name`).
-   - **K2c (pending)**: the guest-session runtime on a managed host (D2) and
-     the forwarding of session-scoped calls into the guest (D3).
+   - **K2c**: the guest-session runtime on a managed host (D2) and the
+     forwarding of session-scoped calls into the guest (D3), in four
+     sub-batches:
+     - **K2c-1 (delivered)**: everything but the hypervisor, with a fake
+       guest. Guest mode is opt-in through the host's own configuration only
+       (`enrollment.session-runtime = "guest"`,
+       [Configuration.md](Configuration.md)); unset, the daemon runs exactly
+       today's code path, so personal, BYO and operator hosts keep their zero
+       setup tax.
+       - **The guest protocol** (`ah-executor-control-proto::guest`): one
+         request and one reply frame per SSH exchange, a version handshake
+         (`GUEST_PROTOCOL_VERSION`; a guest on another version is torn down,
+         `guest_protocol_mismatch`), and the **session bundle**: the
+         credentials the host redeemed over its own connection (the
+         task-scoped SDK token among them), the recording-upload token and the
+         Extras bundle. Never the SVID, its key or the executor credential
+         key.
+       - **The guest runner** (`ah server guest-runner`, hidden):
+         `install-bundle` writes the bundle to the guest's tmpfs
+         (`/run/ah-guest/bundle.json`, mode 0600) from the SSH session's
+         standard input; `serve` is the persistent runner, serving the
+         session's pull-RPCs with the same `InVmLocalServices` a host uses,
+         its recording kept on the guest's disk; `call` proxies one request
+         to it and answers the handshake itself. The runner refuses any
+         request that names another session, or none
+         (`guest_session_mismatch`).
+       - **The transport**: system `ssh` with `-F` the null device, no
+         forwarding of any kind, the key minted for that guest alone, the
+         guest's host key pinned under a per-guest alias, a fixed remote argv
+         of plain tokens and the data on standard input only
+         (`ah_remote_exec::PinnedSshTarget`), multiplexed over a ControlMaster
+         of the guest's own.
+       - **The provisioner contract** (`GuestProvisioner`): `provision` takes
+         the session's starting point (an image reference and an optional
+         delta, D10); the per-guest key and the guest's pre-generated host key
+         live in the guest's VM directory and are destroyed with it. Only a
+         fake provisioner exists; a guest-mode host has no usable runtime.
+       - **The router** (`GuestSessionServices`): every session-scoped verb
+         is forwarded to the session's guest and served nowhere else (an
+         exhaustive classification, `guest_route`, so a new verb does not
+         compile until it is routed); a session with no guest is refused
+         (`guest_session_not_found`); `ExecuteOperation`, `CancelOperation`,
+         `ResumeAgent` and the branch verbs are refused
+         (`guest_session_unsupported`). The host keeps the fence, the command
+         journal, credential redemption and result retention.
+       - **Fail closed**: a guest-mode host whose runtime is not usable (no
+         provisioner, a failed probe, or a value of the key other than `host`
+         or `guest`) refuses every session (`guest_runtime_unavailable`) and
+         reports `bare`; it never runs a session on the host.
+       - **`EndSession`** (D8), end to end: the server emits it and the
+         executor acts on it (§6.3), with the deadline backstop.
+
+       The `Hello` still reports `session.shape = bare` on every host.
+
+     - **K2c-2 (pending)**: the QEMU/KVM provisioner (no shares, `pasta`
+       networking per D7, serial console off or bounded, the pinned host key
+       injected through cloud-init, crash-safe lifecycle and orphan
+       reconcile), the real-KVM security tests, and only then the `Hello`
+       reporting `guest` on a host whose runtime is configured and ready.
+     - **K2c-3 (pending)**: workspace parity (the hosted-workspace corpus run
+       through the router) and task state (D9): each guest session its own
+       replica in the server's task-state sync; a fork seeded into a guest of
+       its own.
+     - **K2c-4 (pending)**: terminal attach, `ResumeAgent` and
+       `ExecuteOperation` in a guest, and session-scoped branch verbs.
+
    - **K2d (pending)**: the real platform `ProvisioningBackend` (today only an
      in-process fake) and the guest images, built from the
      `ah-vm-image-templates` `agents` branch.
@@ -1240,8 +1369,14 @@ Two enrollment methods are supported:
    renewal revokes the renewed serial too, so no renewal outlives a
    revocation. The old serial stays valid until it expires, so a connection
    that presented it keeps working; the executor rebinds it to the new serial
-   (§3.1.1). A revoked, expired, unknown or foreign serial, a bad signature,
-   a stale time and a replayed proof are refused with `401 renewal_refused`.
+   (§3.1.1). An **expired** serial is renewed when it is unrevoked and is the
+   identity's newest issuance, so an executor that stayed disconnected past
+   its SVID's lifetime renews on reconnect instead of re-enrolling
+   ([Identity-Lifetimes.md](Identity-Lifetimes.md) §2). An expired serial
+   that a later issuance superseded renews nothing, so an old key cannot mint
+   a new identity. A revoked, unknown or foreign serial, an expired
+   superseded one, a certificate not yet valid, a bad signature, a stale time
+   and a replayed proof are refused with `401 renewal_refused`.
    A key held by a TPM or KMS (K3) changes only who signs; the proof stays
    the same.
 
@@ -1788,6 +1923,61 @@ advertise it and could not decode it), or one whose operator's manifest
 withdraws it, is refused there with a `409` that names the executor and the
 unmet capability, and nothing is placed.
 
+#### EndSession (server → executor)
+
+`PullRpcRequest::EndSession { session_id }` (Batch K2c-1, decision D8 of
+§3.1.1) tells the executor a session has ended, so it releases what it holds
+for it. Answered `Ack`; idempotent (a session the executor holds nothing for
+is no error).
+
+- **What "the session ended" means.** The server serves a placed session's
+  post-run surfaces (its diff and file reads, review, recording seek, forks,
+  every `Workspace` operation of §6.9) from its executor for as long as its
+  placement row exists, whatever that placement's status: the row
+  (`hosted_executor_assignments`) is the route
+  (`executor_routing::DurableExecutorRouter`). The row is deleted with the
+  session's own row (`ON DELETE CASCADE`), and nothing else deletes a session
+  row (deleting a task leaves its sessions). So **a session ends when it is
+  deleted**: `DELETE /api/v1/sessions/{id}`, which `DELETE /api/v1/tasks/{id}`
+  fans out to. Its agent run ending does **not** end it: a placement that
+  reaches `succeeded`, `failed` or `cancelled` (the run completed or failed,
+  after its task-state merge-back; the dispatch timed out; the placement was
+  withdrawn, fenced out or recovered as cancelled) still has its post-run
+  surfaces served, and a stopped session (`POST …/stop`) is still
+  addressable. Ending a guest at the end of its run is the option the owner
+  rejected for D8. The cost is capacity: a finished session's guest keeps one
+  of its host's guests (`enrollment.guest.max-guests`) until the session is
+  deleted or its deadline passes, and a host at its maximum refuses new
+  sessions (`guest_runtime_unavailable`). Reclaiming an idle guest's capacity
+  without losing its state (suspending it to disk) is left to K2c-2 and K2d.
+- **When the server sends it.** Deleting a session enqueues its `EndSession`
+  in the delete's own transaction (`ah_local_db::SessionStore::delete`), before
+  the row and its placement go, so the end is recorded exactly when the
+  session goes and never for a delete that fails or rolls back (a `DELETE`
+  whose cancellation fails leaves the session, and its guest, in place). On a
+  hosted server that transaction is the organization's signed one, under
+  forced row-level security. The reaper's deadline pass (D5) also enqueues it
+  for a `session_instance` lease's session past its deadline.
+- **Exactly once, durably.** The command id is derived from the session
+  (`end-session:<session>`), so a second end is a no-op; it waits in the
+  durable command queue for its executor (up to seven days) and is delivered
+  over the executor's next connection, through any gateway, on the session's
+  own shard.
+- **Only to an executor that understands it.** The gateway does not deliver
+  it to an executor whose inventory lacks `sessions.end` (§6.8), which is one
+  built before it: the command completes without delivery rather than being
+  retried into a dead letter. An empty inventory is not taken for one (an
+  older connection's disconnect can clear the rows its successor's `Hello`
+  wrote), so it is delivered to; an inventory that cannot be read is retried.
+- **On the executor.** A guest-mode host destroys the session's guest (its VM,
+  its disk, its key) and serves the session nothing more
+  (`guest_session_not_found`). A host that runs its sessions itself releases
+  the session's retained `ExecuteAgent` result and nothing on disk: the
+  workspace, its snapshots and its recording are kept as before. A guest-mode
+  host also destroys a guest past its deadline when no `EndSession` arrives
+  (D5, the backstop); a guest whose destruction fails stays on its books, so a
+  redelivered `EndSession` or the next deadline sweep tries again.
+
 #### AttachSessionTerminal
 
 Implements `ah session attach <SESSION_ID>` (and the WebUI terminal panel) for a
@@ -2036,7 +2226,8 @@ Executor-side reconnect (the `ah-enrollment-daemon.service` unit):
   reconnect loop: 1 s, 2 s, 5 s, 10 s, 30 s, 60 s (capped).
 - Each reconnect attempt uses the **current** SVID — the SPIRE
   agent / file-IDP watcher rotates SVIDs in the background, and the
-  daemon renews the SVID it redeemed itself (§3.1.1, §3.7 "Renewal");
+  daemon renews the SVID it redeemed itself (§3.1.1, §3.7 "Renewal"),
+  first renewing it when it is due or has expired;
   the daemon picks up new materials on the next reconnect without
   re-running enrollment, and keeps the live connection across a
   renewal.
@@ -2184,10 +2375,18 @@ value this server does not recognise also reads as `unknown`.
 Every enrollment daemon advertises it (version `1.0.0`, `SystemWide`,
 `Available`) after the manifest merge, with one attribute, `shape`: `guest`
 when each session runs in a guest VM of its own, `bare` when sessions run on
-the host. Daemons report `bare` until the guest-session runtime exists (K2c).
-An executor that advertises no such feature, or any other value, reads as
-`bare`. Placement trusts it only from a managed-class issuance (§3.1.1, D4);
+the host. Daemons report `bare` until the guest-session runtime exists: a
+host configured to run sessions in guests (`enrollment.session-runtime =
+"guest"`, Batch K2c-1) still reports `bare`, and reports `guest` only from
+Batch K2c-2, once its runtime is configured and ready. An executor that
+advertises no such feature, or any other value, reads as `bare`. Placement trusts it only from a managed-class issuance (§3.1.1, D4);
 for every other executor it means nothing.
+
+**`sessions.end` is a non-canonical convention in use today** (Batch K2c-1).
+Every enrollment daemon that understands `EndSession` (§6.3) advertises it
+(version `1.0.0`, `SystemWide`, `Available`, no attributes) after the manifest
+merge. The gateway does not deliver an `EndSession` to an executor whose
+inventory lacks it (§6.3).
 
 **`vault.device` is a non-canonical convention in use today.** An executor
 whose host is a device of the user's credential vault

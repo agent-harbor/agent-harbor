@@ -43,6 +43,7 @@
 // `#![cfg(unix)]` for the same reason `ah_credential_broker` is.
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -196,7 +197,7 @@ fn t_a_granted_session_runs_the_broker_under_its_own_account() {
         .arg(&provider_ca_path)
         .arg("--isolation-probe")
         .arg(&isolation_probe)
-        .output()
+        .reliable_output()
         .expect("run the brokered-session probe");
     let report = ProbeReport::parse(&out, &sentinel);
     log.report(&report);

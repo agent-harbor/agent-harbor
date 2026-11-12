@@ -15,6 +15,17 @@ token**:
 - Sent as `Proxy-Authorization` for `CONNECT`, or as a header in base-URL mode.
 - The proxy rejects missing, expired or revoked tokens before any upstream
   connection.
+- Only the server's answer ends a token (decision Q117,
+  [LLM-Request-Capture.md § Hub outages](LLM-Request-Capture.md#device-token-hub-outages)):
+  an introspection answer of revoked, expired or unknown, at admission or at
+  revalidation, refuses it (`401`) and closes its capture sessions. While the
+  server does not answer, a token it accepted before keeps working on that
+  last good answer (until the expiry the answer carried), and a token it never
+  accepted is refused `503` `remote_proxy_token_verifier_unavailable`. So
+  during a server outage a revoked token keeps working until the server
+  answers again, also across a proxy restart: the last good answers are kept
+  in `device-token-answers.json` (mode `0600`) in the proxy's state
+  directory, as token digests, device ids and expiries, never tokens.
 
 **One token per device (decision Q28).** A device holds one device proxy
 token per vouching server, in its **device token store**

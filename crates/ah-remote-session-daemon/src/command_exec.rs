@@ -364,38 +364,19 @@ fn wrap_argv_with_extra_fds(
 /// `sandbox-tools` package, which live under `/nix/store` (NOT a SIP-protected
 /// `/bin`/`/usr/bin` prefix), so `DYLD_INSERT_LIBRARIES` survives their exec.
 ///
-/// Prefers `AH_SANDBOX_TOOLS_DIR` (set by the dev-shell / packaged launcher),
-/// then falls back to scanning `/nix/store` for a `sandbox-tools` output — the
-/// same discovery order as `ah-cli`'s `discover_sandbox_tools_dir`, so the daemon
-/// resolves the identical toolchain whether or not it inherited the env var.
-/// Returns `None` when no such toolchain exists (e.g. a non-nix remote host); the
+/// The directory is found as every launcher finds the drop-in replacements
+/// (`exec_image_compat::sandbox_tools_dir`: `AH_SANDBOX_TOOLS_DIR`, an app
+/// bundle's own directory, the directory compiled into this build), then, as
+/// `ah-cli`'s `discover_sandbox_tools_dir` does, by scanning `/nix/store`
+/// (`exec_image_compat::nix_store_sandbox_tools_dir`), so the daemon resolves
+/// the identical toolchain whether or not it inherited the env var. Returns
+/// `None` when no such toolchain exists (e.g. a non-nix remote host); the
 /// caller then falls back to the stock `/bin/sh`.
 #[cfg(target_os = "macos")]
 fn sip_safe_tools_bin() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("AH_SANDBOX_TOOLS_DIR") {
-        if !dir.is_empty() {
-            let bin = PathBuf::from(&dir).join("bin");
-            if bin.is_dir() {
-                return Some(bin);
-            }
-        }
-    }
-    if let Ok(entries) = std::fs::read_dir("/nix/store") {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let is_tools = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.contains("sandbox-tools") && !name.ends_with(".drv"));
-            if is_tools {
-                let bin = path.join("bin");
-                if bin.is_dir() {
-                    return Some(bin);
-                }
-            }
-        }
-    }
-    None
+    exec_image_compat::sandbox_tools_dir()
+        .or_else(exec_image_compat::nix_store_sandbox_tools_dir)
+        .map(|dir| dir.join("bin"))
 }
 
 /// Rewrite the routed program to its non-SIP `sandbox-tools` equivalent when it
@@ -780,7 +761,7 @@ async fn relay_pty_events<W>(
                     break;
                 }
             }
-            PtyEvent::Exit { code } => {
+            PtyEvent::Exit { code, .. } => {
                 let code = code.unwrap_or(u32::MAX);
                 let mut w = writer.lock().await;
                 let _ = TaskManagerMessage::PtyExit(code).write_to(&mut *w).await;
@@ -966,6 +947,24 @@ mod tests {
             text.contains("MARKER::done"),
             "wrapped child must run the marker with empty fd-3 snapshot; got PTY output {text:?}"
         );
+    }
+
+    /// The daemon's toolchain is the launchers' replacement directory
+    /// (`exec_image_compat::sandbox_tools_dir`), and its `bin/`: one lookup,
+    /// so the daemon and the agents' launchers never disagree on which
+    /// toolchain stands in for the protected binaries.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_toolchain_is_the_launchers_replacement_directory() {
+        let Some(dir) = exec_image_compat::sandbox_tools_dir() else {
+            // Then only the store scan can supply one.
+            assert_eq!(
+                sip_safe_tools_bin(),
+                exec_image_compat::nix_store_sandbox_tools_dir().map(|dir| dir.join("bin"))
+            );
+            return;
+        };
+        assert_eq!(sip_safe_tools_bin(), Some(dir.join("bin")));
     }
 
     /// On macOS an interposed command (`interpose_active = true`) must be wrapped

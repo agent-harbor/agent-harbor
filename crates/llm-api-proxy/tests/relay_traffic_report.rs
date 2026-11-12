@@ -29,6 +29,7 @@
 //!
 //! Every key and token here is a fake test value.
 
+use ah_process_output::ReliableOutput;
 #[path = "support/remote_proxy.rs"]
 mod support;
 
@@ -104,7 +105,7 @@ async fn run_recorded_relay(
         command.env_remove(name);
     }
     command.stdin(Stdio::null());
-    let relay_run = tokio::task::spawn_blocking(move || command.output());
+    let relay_run = tokio::task::spawn_blocking(move || command.reliable_output());
 
     // The recorder: connect once the relay has bound the socket, and read
     // until the relay closes it after its final report. It runs apart from

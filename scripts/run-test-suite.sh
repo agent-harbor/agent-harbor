@@ -686,6 +686,17 @@ if [[ -n "${_wt_root:-}" ]]; then
     export AH_DAEMON_CONTROL_SOCK="$AH_TEST_TMPDIR/agentharbor/daemon.sock"
   fi
   export AH_DAEMON_DB_PATH="$AH_HOME/daemon.sqlite"
+  # A backstop, not a budget. The product bounds opening a session or daemon
+  # database at five seconds (`run_sessions::LAUNCH_DATABASE_LOCK_WAIT`), which
+  # is a decision about a person at a terminal: a launch that cannot reach the
+  # database in that time goes on without it rather than appear to hang. The
+  # suite is not a person at a terminal. Thousands of tests run in parallel,
+  # each creating and migrating a database of its own in a temp directory of
+  # its own, and on a loaded runner a first open crosses five seconds for
+  # reasons that have nothing to do with the behaviour under test: fourteen
+  # `ah-cli` cases failed that way on gpu-server-001, unwrapping the `None` an
+  # exhausted bound returns. Raising it here moves the suite's bound only.
+  export AH_LAUNCH_DB_WAIT_SECS="${AH_LAUNCH_DB_WAIT_SECS:-120}"
   if [[ -z "${AH_WEBUI_PID_FILE:-}" ||
     (-n "$_inherited_suite_run_id" && -n "$_inherited_ah_home" &&
     "$_inherited_webui_pid_file" == "$_inherited_ah_home/webui.pid") ]]; then

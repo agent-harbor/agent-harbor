@@ -15,6 +15,7 @@ name = "inspect_ahr"
 path = "../../tests/tools/inspect_ahr.rs"
 
 [dependencies]
+ah-process-output = { workspace = true }
 
 # Agent Harbor workspace crates
 # OpenTelemetry export (M3): the session span's prevented-halts count and the
@@ -71,7 +72,6 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = "0.3"
 tui-textarea = { workspace = true }
-unicode-width = { workspace = true }
 vt100 = { workspace = true }
 
 [dev-dependencies]

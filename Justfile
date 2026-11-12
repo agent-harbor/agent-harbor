@@ -1161,16 +1161,20 @@ test-incremental-migration-embedding *args:
 
 # Run focused tests for a single package without pre-building the global
 # helper-binary set. Use this only for tests that do not spawn repo helper
-# binaries from target/debug; use test-rust-package when in doubt.
+# binaries from target/debug; use test-rust-package when in doubt. A test
+# whose other-package binaries are declared as nextest setup scripts
+# (`.config/nextest.toml`, e.g. `scripts/build-workspace-binaries-for-tests.sh`)
+# gets them built fresh here too: nextest runs the setup for the selected
+# tests, whichever recipe started it.
 [doc("Run one package's tests, building only that package (the fastest single-test loop)")]
 [positional-arguments]
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single'"$(shift; {{quote-args}})"
 
-[doc("Run the LU-M3 attached-viewer tests (they need the attach-tui-seam feature)")]
+[doc("Run the LU-M3 and LU-M6 attached-viewer tests (they need the attach-tui-seam feature)")]
 [positional-arguments]
 test-live-upgrades-viewer *args: clean-ci-skipped-tests
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --features attach-tui-seam --profile single -E "binary(live_upgrades_m3)" '"$({{quote-args}})"
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --features attach-tui-seam --profile single -E "binary(live_upgrades_m3) | binary(viewer_runner_replacing_lu_m6)" '"$({{quote-args}})"
 
 # Live-Upgrades LU-AREQ7: what lets a build run beside the previous fleet
 # pin's, in both directions, through a daemon hand-over and its rollback. The

@@ -114,7 +114,18 @@ The shared `session-capabilities` fragment (included by every role) gains the
 parent side: read a launched session's result with `ah session report <id>`
 when its `session.finished` arrives; its `outcome:` line and verification are
 claims — check the commits and re-run what matters before relying on them;
-a launched session that raises a blocker is waiting for you.
+a launched session that raises a blocker is waiting for you. A launched
+session that was stopped or interrupted arrives as its `session.finished`
+with that status, `stopped` or `interrupted`, never `cancelled`, and says it
+can be resumed with `ah session resume <id>` (the event's `status` and
+`resumable` fields carry the same; operator decision, 2026-11-12,
+[Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
+decision 3). A launched
+session that was deleted arrives as its `session.finished`, with its own
+final outcome when it had one and `cancelled` otherwise, saying it was
+deleted and quoting the reason given with the deletion as unverified text,
+with no follow-up command
+([Session-Activity-States.md § Abandoning a session is deleting it](Session-Activity-States.md#abandoning-a-session-is-deleting-it)).
 
 ## How the result reaches the parent
 

@@ -260,6 +260,16 @@ The server stores the name in its own scope, the host the registration
 names, and answers with the name it gave the session (SH-AREQ5). The name is
 the identifier people quote. The description stays the free-text label.
 
+Decision of the operator, 2026-11-10: the record may also carry the
+authentication mode of the credentials the session's launch picked:
+`subscription` or `api_key`. Agent Harbor's surface catalog keys every
+Claude Code cache surface on that mode. Without it the server cannot
+estimate the cache warmth of a direct session ([Inbox-Prioritization.md](Inbox-Prioritization.md)
+§ Surface identification). The record carries no plan and no plan state; the
+server takes those from its account-limits ledger. A launch that picked no
+account reports no mode, and the server does not infer one, so that
+session's estimate stays unknown.
+
 - _Rationale:_ with several sessions running, a manager on another machine
   must tell them apart without opening each one's logs, and the working
   directory, prompt and repository stay on this machine (§ Daemon as local
@@ -680,7 +690,10 @@ a watchdog on its own OS thread (`crates/ah-cli/src/daemon/shutdown.rs`):
 `AH_DAEMON_SHUTDOWN_DEADLINE_SECS`, default 15 s (the 5 s drain, the
 recording uploader's 5 s flush, and slack). Each phase (`stop-accepting`,
 `fleet-goodbye`, `upstream-shutdown`, `background-workers-stop`,
-`recording-upload-flush`, `rest-stop`, `release-pid-file`,
+`recording-upload-flush`, `otel-flush` (the daemon's OpenTelemetry exporter,
+bounded at 2 s; see
+[OpenTelemetry-Observability-Export.md](OpenTelemetry-Observability-Export.md)),
+`rest-stop`, `release-pid-file`,
 `runtime-teardown`) is logged with its duration. Past the deadline the
 watchdog logs the phase that stalled, removes the PID files and sockets the
 daemon still owns (sockets only while the PID file still names it, since a
@@ -1361,7 +1374,7 @@ When the user has one or more remote servers configured under `[servers]`:
 5. **Still hosts the local task-manager socket.** Foreground agents continue to report locally; the daemon then registers each of their sessions with, and re-emits their events to, every connected server, over that server's connection of item 1 (AD-AREQ1, AD-AREQ5). This is critical because:
    - The local terminal/multiplexer is the right place for the foreground agent regardless of remote/local mode.
    - The daemon's local recording aggregator can buffer events during transient network or server outages.
-6. **Serves its sessions to the server over a reverse stream** (Serves: AD-AREQ1, AD-AREQ4). A session registered with a server (§ AHR streaming upstream, step 0) is attached to and diffed _through that server_ from another machine, and the machine running it holds no inbound port. So the daemon keeps one more long-lived stream open on each server's connection of item 1, `GET /api/v1/daemon-channel` ([REST-Service/API.md](REST-Service/API.md)), on which the server sends it requests for those sessions: an attach (the enrollment channel's `AttachSessionTerminal`, with its mode, backlog and viewport, and its `AttachOk`/`AttachErr` answers), the attached client's input, a diff, the session's logs, and its files (the changed-file list, one file's metadata, raw content or diff — the `ah session files/file/diff` family). The daemon serves each from its own copy of the session — the terminal it already relays to local followers; the diff, the logs and the files its own `GET /api/v1/sessions/{id}/diff`, `…/logs`, `…/files`, `…/files/{path}`, `…/files/content/{path}` and `…/diff/{path}` answer (for an interactive agent, its terminal output; for an in-place session, its changes measured from the Git launch baseline only that machine records) — and answers on `POST /api/v1/daemon-channel/{requestId}`, the attach as a stream of follower-protocol frames. It enforces a read-only attachment itself. The stream is reopened with the connection; while it is down the server answers attach, diff, logs and files for the session `503 origin_unreachable`, and nothing local waits for it. What the server learns of a session is only what step 0 and the upload send it — the agent with its version and model, the name of the machine it runs on, the operator's description of it, the times, the status and the session's events; never its working directory or prompt — plus the diffs, logs, files and terminal output a user on that server asks for. The session's participants and filesystem snapshots are asked the same way (`participants`, `fsSnapshots`), and answered `503 origin_unreachable` the same way: the daemon serves every attachment of the session — the terminal it was launched from, local attaches and the ones relayed through any server — so it alone knows who is attached, and counts each one while it is connected.
+6. **Serves its sessions to the server over a reverse stream** (Serves: AD-AREQ1, AD-AREQ4). A session registered with a server (§ AHR streaming upstream, step 0) is attached to and diffed _through that server_ from another machine, and the machine running it holds no inbound port. So the daemon keeps one more long-lived stream open on each server's connection of item 1, `GET /api/v1/daemon-channel` ([REST-Service/API.md](REST-Service/API.md)), on which the server sends it requests for those sessions: an attach (the enrollment channel's `AttachSessionTerminal`, with its mode, backlog and viewport, and its `AttachOk`/`AttachErr` answers), the attached client's input, a diff, the session's logs, and its files (the changed-file list, one file's metadata, raw content or diff — the `ah session files/file/diff` family). The daemon serves each from its own copy of the session — the terminal it already relays to local followers; the diff, the logs and the files its own `GET /api/v1/sessions/{id}/diff`, `…/logs`, `…/files`, `…/files/{path}`, `…/files/content/{path}` and `…/diff/{path}` answer (for an interactive agent, its terminal output; for an in-place session, its changes measured from the Git launch baseline only that machine records) — and answers on `POST /api/v1/daemon-channel/{requestId}`, the attach as a stream of follower-protocol frames. It enforces a read-only attachment itself. The stream is reopened with the connection; while it is down the server answers attach, diff, logs and files for the session `503 origin_unreachable`, and nothing local waits for it. What the server learns of a session is only what step 0 and the upload send it — the agent with its version and model, the name of the machine it runs on, the operator's description of it, the times, the status and the session's events; never its working directory or prompt — plus the diffs, logs, files and terminal output a user on that server asks for. The session's participants and filesystem snapshots are asked the same way (`participants`, `fsSnapshots`), and answered `503 origin_unreachable` the same way: the daemon serves every attachment of the session — the terminal it was launched from, local attaches and the ones relayed through any server — so it alone knows who is attached, and counts each one while it is connected. The same stream tells it of a session the server deleted (`sessionDeleted`): the daemon deletes its own copy, as a local deletion would, and acknowledges once it holds none, and the server repeats an unacknowledged one on every later stream (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6).
 
 The reverse stream of item 6 has three rules that settle how it is held:
 
@@ -1420,7 +1433,10 @@ AD-AREQ5):
    registration names the session's agent with its version and model, this
    machine's device name and the launch's `--description` (AD-AREQ6) — each
    only when known, never a launch-time stand-in such as `latest` or
-   `default` — with its status and times; the daemon registers it again
+   `default` — the authentication mode of the credentials account the
+   launch picked, when it picked one (`subscription` or `api_key`,
+   operator decision of 2026-11-10), with its status and times; the daemon
+   registers it again
    whenever any of these changes (a model the agent selected after launch,
    say), not only its status. The model has two sources. The launch's is
    the one the agent CLI is given: a model chosen in the arguments after
@@ -1430,7 +1446,10 @@ AD-AREQ5):
    `model_selected` event: an ACP agent's acknowledged selection, or, for a
    native Claude Code session that names no model at launch, the
    `message.model` of its transcript's first main-thread assistant record,
-   and again whenever that model changes; a sub-agent's model and Claude
+   and again whenever that model changes (for a launch that resumes a
+   session in place, `-- --resume <id>`, the first such record it appends
+   to that session's transcript: [AHR-Event-Fusion.md](AHR-Event-Fusion.md)
+   § "Native Session Ownership Invariant"); a sub-agent's model and Claude
    Code's `<synthetic>` stand-in are never reported.
 1. As `TaskManagerMessage::SessionEvent` / `PtyData` / `PtyResize`
    records arrive on `task_manager_sock`, the daemon writes them

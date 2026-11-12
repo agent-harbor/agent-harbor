@@ -45,6 +45,7 @@
 //! machinery is identical on both paths, so the tests genuinely exercise the
 //! production continuation recipe.
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -517,7 +518,7 @@ impl ZfsCloneRemounter for ProductionZfsCloneRemounter {
                 ZFS_CLONE_IDENTITY_PROPERTIES,
                 clone,
             ])
-            .output()
+            .reliable_output()
             .map_err(|error| {
                 anyhow::anyhow!("failed to run `zfs get` for clone {clone}: {error}")
             })?;
@@ -1348,7 +1349,7 @@ fn read_zfs_list_rows() -> Vec<ZfsListRow> {
     let output = std::process::Command::new("zfs")
         .args(["list", "-H", "-o", "name,mountpoint,mounted"])
         .stderr(std::process::Stdio::null())
-        .output();
+        .reliable_output();
     match output {
         Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
             .lines()

@@ -17,6 +17,7 @@ use ah_local_db::{
     ResourceProvider as LedgerProvider, ZFS_STARTING_POINT_CANDIDATE_KIND,
     ZfsStartingPointClosureIdentity,
 };
+use ah_process_output::ReliableOutput;
 use std::collections::HashMap;
 use std::path::Component;
 use std::path::{Path, PathBuf};
@@ -159,7 +160,7 @@ fn query_zfs_space(client: &DaemonClient, target: &str) -> Option<(u64, u64)> {
         .args(["list", "-H", "-p", "-o", "used,referenced", target])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output();
+        .reliable_output();
     if let Ok(output) = &direct {
         if output.status.success() {
             if let Some(space) = parse_zfs_space_fields(&String::from_utf8_lossy(&output.stdout)) {
@@ -428,7 +429,7 @@ fn query_local_ownership(dataset: &str) -> Result<LocalOwnership> {
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()?;
+        .reliable_output()?;
     if !output.status.success() {
         return Err(ah_fs_snapshots_traits::Error::provider(format!(
             "could not read the Agent Harbor ownership of ZFS dataset '{dataset}': {}",
@@ -1297,7 +1298,7 @@ impl ZfsProvider {
                 .arg(path)
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
-                .output()?;
+                .reliable_output()?;
 
             if linux_output.status.success() {
                 let name = String::from_utf8_lossy(&linux_output.stdout).trim().to_string();
@@ -1321,7 +1322,7 @@ impl ZfsProvider {
         let mount_output = std::process::Command::new("mount")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
-            .output()?;
+            .reliable_output()?;
 
         if mount_output.status.success() {
             let mount_stdout = String::from_utf8_lossy(&mount_output.stdout);
@@ -1373,7 +1374,7 @@ impl ZfsProvider {
             .args(["list", "-H", "-o", "mountpoint"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output();
+            .reliable_output();
 
         if let Ok(output) = zfs_list {
             if output.status.success() {
@@ -1427,7 +1428,7 @@ impl ZfsProvider {
             .arg("mount")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .output()
+            .reliable_output()
             .map_err(|error| {
                 ah_fs_snapshots_traits::Error::provider(format!(
                     "Failed to query ZFS mounts: {error}"
@@ -1571,7 +1572,7 @@ impl ZfsProvider {
             .args(["mount"])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
-            .output()?;
+            .reliable_output()?;
 
         if mount_output.status.success() {
             let mut candidates = Vec::new();
@@ -1612,7 +1613,7 @@ impl ZfsProvider {
             .args(["list", "-H", "-o", "name,mountpoint"])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
-            .output()?;
+            .reliable_output()?;
 
         if !output.status.success() {
             return Err(ah_fs_snapshots_traits::Error::provider(
@@ -1737,7 +1738,7 @@ impl ZfsProvider {
         let mount_output = std::process::Command::new("mount")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
-            .output()?;
+            .reliable_output()?;
 
         if mount_output.status.success() {
             let mount_stdout = String::from_utf8_lossy(&mount_output.stdout);
@@ -2111,7 +2112,7 @@ impl ZfsProvider {
             .args(["list", "-H", "-o", "name", "-t", "filesystem"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output()?;
+            .reliable_output()?;
 
         if !output.status.success() {
             return Err(ah_fs_snapshots_traits::Error::provider(
@@ -2137,7 +2138,7 @@ impl ZfsProvider {
                 .args(["get", "-H", "-o", "value", "mountpoint", dataset])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
-                .output()?;
+                .reliable_output()?;
 
             if mountpoint_output.status.success() {
                 let mountpoint = String::from_utf8(mountpoint_output.stdout)
@@ -2348,7 +2349,7 @@ fn read_retained_child_identity(child: &str) -> anyhow::Result<(String, String)>
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .reliable_output()
         .map_err(|error| anyhow::anyhow!("failed to read AH identity of {child}: {error}"))?;
     if !output.status.success() {
         anyhow::bail!(
@@ -3188,7 +3189,7 @@ impl ZfsProvider {
                 "used,referenced",
                 &snap.id,
             ])
-            .output();
+            .reliable_output();
 
         if let Ok(out) = &direct {
             if out.status.success() {
@@ -3263,7 +3264,7 @@ fn snapshot_out_of_space_hint(dataset: &str, error: &str) -> Option<String> {
             dataset,
         ])
         .stderr(std::process::Stdio::null())
-        .output()
+        .reliable_output()
         .ok()
         .filter(|output| output.status.success())?;
     let text = String::from_utf8_lossy(&output.stdout);
@@ -3364,7 +3365,7 @@ fn dataset_available_bytes(dataset: &str) -> Option<u64> {
     let output = std::process::Command::new("zfs")
         .args(["get", "-Hp", "-o", "value", "available", dataset])
         .stderr(std::process::Stdio::null())
-        .output()
+        .reliable_output()
         .ok()
         .filter(|output| output.status.success())?;
     String::from_utf8_lossy(&output.stdout).trim().parse::<u64>().ok()

@@ -1377,7 +1377,7 @@ Wants=zfs.target
 
 [Service]
 Type=notify
-ExecStart=$daemon_bin --socket-path /run/agentharborfsd/ah-fs-snapshots-daemon
+ExecStart=$daemon_bin --socket-path /run/agentharborfsd/ah-fs-snapshots-daemon --idle-exit-after 10min
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=30

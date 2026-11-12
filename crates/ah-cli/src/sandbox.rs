@@ -21,6 +21,8 @@ use ah_fs_snapshots::{
 };
 #[cfg(target_os = "macos")]
 use ah_fs_snapshots_daemon::client::{DaemonClient, MacosLaunchRequest};
+#[cfg(target_os = "linux")]
+use ah_process_output::ReliableOutput;
 #[cfg(target_os = "macos")]
 use ah_sandbox_macos::SbplBuilder;
 use anyhow::{Context, Result};
@@ -893,7 +895,7 @@ fn wait_for_delegated_scope_collection(systemctl: &Path, scope: &str) -> Result<
 fn delegated_scope_is_collected(systemctl: &Path, scope: &str) -> Result<bool> {
     let output = std::process::Command::new(systemctl)
         .args(["--user", "show", "--property=LoadState", "--value", scope])
-        .output()
+        .reliable_output()
         .with_context(|| format!("failed to inspect delegated scope {scope}"))?;
     if !output.status.success() {
         return Err(anyhow::anyhow!(
@@ -911,7 +913,7 @@ fn delegated_scope_is_collected(systemctl: &Path, scope: &str) -> Result<bool> {
 fn delegated_scope_is_active(systemctl: &Path, scope: &str) -> Result<bool> {
     let output = std::process::Command::new(systemctl)
         .args(["--user", "show", "--property=ActiveState", "--value", scope])
-        .output()
+        .reliable_output()
         .with_context(|| format!("failed to inspect delegated scope {scope}"))?;
     if !output.status.success() {
         return Err(anyhow::anyhow!(
@@ -5972,58 +5974,22 @@ pub fn configure_macos_launcher(
     config
 }
 
-/// Discover a SIP-safe tools directory for sandbox PATH overrides.
+/// Discover a SIP-safe tools directory for sandbox PATH overrides: the
+/// drop-in replacements for the protected system binaries, found as every
+/// launcher finds them (`exec_image_compat::sandbox_tools_dir`: the
+/// `AH_SANDBOX_TOOLS_DIR` variable, an app bundle's own directory, the
+/// directory compiled into this build).
 #[cfg(target_os = "macos")]
 fn discover_sandbox_tools_dir() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("AH_SANDBOX_TOOLS_DIR") {
-        if !dir.is_empty() {
-            return Some(PathBuf::from(dir));
-        }
-    }
-    if let Some(default_dir) = option_env!("AH_SANDBOX_TOOLS_DIR_DEFAULT") {
-        if !default_dir.is_empty() {
-            return Some(PathBuf::from(default_dir));
-        }
+    if let Some(dir) = exec_image_compat::sandbox_tools_dir() {
+        tracing::debug!(sandbox_tools_dir = %dir.display(), "Discovered sandbox-tools");
+        return Some(dir);
     }
 
-    // macOS app bundle relative-path discovery:
-    // When ah is at .../Contents/Resources/cli/ah-arm64, look for
-    // .../Contents/Resources/sandbox-tools/ (one level up from cli/).
-    // This allows the Electron app bundle to ship sandbox-tools alongside the CLI
-    // without requiring Nix on the target machine.
-    if let Ok(exe) = std::env::current_exe() {
-        // Resolve symlinks to get the actual binary path
-        if let Ok(canonical) = exe.canonicalize() {
-            if let Some(cli_dir) = canonical.parent() {
-                let sandbox_dir = cli_dir.join("..").join("sandbox-tools");
-                if let Ok(resolved) = sandbox_dir.canonicalize() {
-                    if resolved.is_dir() && resolved.join("bin").is_dir() {
-                        tracing::debug!(
-                            sandbox_tools_dir = %resolved.display(),
-                            "Discovered sandbox-tools relative to binary"
-                        );
-                        return Some(resolved);
-                    }
-                }
-            }
-        }
-    }
-
-    // Fallback for dev shells where the wrapper did not set AH_SANDBOX_TOOLS_DIR:
-    // attempt to locate a nix-store sandbox-tools package. This keeps mac interpose
-    // tests working even when the binary is built directly with `cargo build`.
-    if let Ok(entries) = std::fs::read_dir("/nix/store") {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) {
-                if name.contains("sandbox-tools") && !name.ends_with(".drv") {
-                    return Some(path);
-                }
-            }
-        }
-    }
-
-    None
+    // Fallback for a binary built with `cargo build --release` and run without
+    // AH_SANDBOX_TOOLS_DIR (a release build compiles no default in): a
+    // nix-store sandbox-tools package, if the host has one.
+    exec_image_compat::nix_store_sandbox_tools_dir()
 }
 
 /// Resolve the executable path of `candidate` using the provided PATH string.
@@ -6540,6 +6506,7 @@ fn external_pty_relay_recorder_config(
         pty_cols: cols,
         pty_rows: rows,
         out_file: None, // Don't record to .ahr file
+        append_recording: false,
         brotli_q: 4,
         session_socket_max_frames: 1024,
         session_socket_max_bytes: 4 * 1024 * 1024, // 4 MiB
@@ -6560,6 +6527,9 @@ fn external_pty_relay_recorder_config(
         link_resolver_root: None,
         // A relay records nothing, so it has no session spans to export.
         telemetry: None,
+        // A relay serves no agent upgrade: it has no runner to fence.
+        input_gate: None,
+        handover: None,
         // Best-effort finalization, the value every other production
         // construction site takes via `Default`; the one exception is ACP
         // `terminal/create` in `ah-agents`, which spawns and owns its command
@@ -8260,8 +8230,13 @@ pub(crate) fn find_agentharborfs_daemon_binary() -> Option<std::path::PathBuf> {
 ///
 /// Search order:
 /// 1. `AH_CMDTRACE_SHIM_PATH` (explicit override)
-/// 2. Direct path in target/<profile>/
-/// 3. The workspace `target/<profile>/deps/`
+/// 2. The shim already loaded into this process
+///    ([`ah_command_trace_proto::shim_artifact::loaded_in_process`]): the
+///    sandboxed child inherits it by propagation anyway, so naming the same
+///    file keeps it to one copy (`specs/Command-Execution-Tracing.md`,
+///    "Several copies of the shim")
+/// 3. Direct path in target/<profile>/
+/// 4. The workspace `target/<profile>/deps/`
 #[cfg(target_os = "macos")]
 fn find_command_trace_shim() -> Option<std::path::PathBuf> {
     use std::path::PathBuf;
@@ -8274,7 +8249,12 @@ fn find_command_trace_shim() -> Option<std::path::PathBuf> {
         }
     }
 
-    // 2/3. The workspace build roots, honoring CARGO_TARGET_DIR (see
+    // 2. The shim this process already runs under.
+    if let Some(loaded) = ah_command_trace_proto::shim_artifact::loaded_in_process() {
+        return Some(loaded);
+    }
+
+    // 3/4. The workspace build roots, honoring CARGO_TARGET_DIR (see
     // crate::workspace_artifacts). The stable linked name first, then Cargo's
     // hash-suffixed copy under deps/, which is the only copy present when the
     // shim has not been re-linked under its stable name.
@@ -8864,8 +8844,11 @@ mod tests {
     /// its launch registered, by the rule every re-run site shares
     /// (`crate::agent::launch_wait::RerunOutcome`): the relaunched command's
     /// code or signal is the wait status the launch ends by, and only a stop
-    /// this launch was sent (and terminated the scope with) is a stop — the
-    /// relaunched copy dying by a signal of its own is `failed`.
+    /// signal this launch was sent (and terminated the scope with) is a stop
+    /// — the relaunched copy dying by a signal of its own lost its execution
+    /// and is `interrupted` (NI-OD5), as the recorder reads the same death,
+    /// and so does a `SIGTERM` this launch was sent (a reboot or a logout,
+    /// NI-M7 (1)).
     ///
     /// @tag inbox-prioritization
     /// @tag unit
@@ -8896,13 +8879,22 @@ mod tests {
                 Some(libc::SIGKILL),
                 None,
                 None,
-                AdoptedRunEnd::Failed,
+                AdoptedRunEnd::Interrupted,
             ),
+            // NI-M7 (1): a `SIGTERM` (a reboot, a logout) is a lost
+            // execution; the sandbox's `SIGQUIT` and a `SIGINT` are stops.
             (
                 RelaunchEnded::Stopped(libc::SIGTERM),
                 Some(libc::SIGTERM),
                 None,
                 Some(libc::SIGTERM),
+                AdoptedRunEnd::Interrupted,
+            ),
+            (
+                RelaunchEnded::Stopped(libc::SIGQUIT),
+                Some(libc::SIGQUIT),
+                None,
+                Some(libc::SIGQUIT),
                 AdoptedRunEnd::Stopped,
             ),
         ] {
@@ -10151,6 +10143,7 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn test_sandbox_workspace_agentharborfs() {
+        use ah_process_output::ReliableOutput;
         // Test the new --fs-provider and --agentharborfs-socket flags
         // This test exercises the end-to-end sandbox command with AgentHarborFS provider
         use std::process::Command;
@@ -10191,7 +10184,9 @@ mod tests {
             "agentharborfs test",
         ]);
 
-        let output = cmd.output().expect("Failed to run ah sandbox with agentharborfs command");
+        let output = cmd
+            .reliable_output()
+            .expect("Failed to run ah sandbox with agentharborfs command");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -10242,8 +10237,9 @@ mod tests {
             "disable test",
         ]);
 
-        let output_disable =
-            cmd_disable.output().expect("Failed to run ah sandbox with disable command");
+        let output_disable = cmd_disable
+            .reliable_output()
+            .expect("Failed to run ah sandbox with disable command");
         let stdout_disable = String::from_utf8_lossy(&output_disable.stdout);
         let stderr_disable = String::from_utf8_lossy(&output_disable.stderr);
 

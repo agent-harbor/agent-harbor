@@ -38,6 +38,7 @@
 //!    Python half in `scripts/test_check_migrations_append_only.py`, and the
 //!    last test below closes the loop over the real migration files.
 
+use ah_process_output::ReliableOutput;
 #[path = "support/schema_snapshot.rs"]
 mod schema_snapshot;
 #[path = "support/test_log.rs"]
@@ -67,7 +68,7 @@ const MIGRATION_CHECKSUM_MANIFEST: &str = include_str!("fixtures/migration_check
 /// SHA-384 of `MIGRATION_CHECKSUM_MANIFEST` itself. Appending a migration
 /// changes the manifest, so this constant moves with it in the same commit,
 /// which makes every manifest change a visible, reviewable act.
-const MIGRATION_CHECKSUM_MANIFEST_SHA384: &str = "0fac97c37391e924c4ee3b39c7d61230fb1b48a66bebf8cc110af44c97376e0a67267d004fa6e5b5bb6e602bfa0aeef2";
+const MIGRATION_CHECKSUM_MANIFEST_SHA384: &str = "dc8bb358d48510c4460977a32c5a8dca0338be3f5469866bf6d9351cce3297aa8c6eaa152239af7c1a70f2bc84b3adf9";
 
 /// Repository-relative directories whose `.sql` files the manifest must pin
 /// completely, with the versioning convention their runner expects.
@@ -478,7 +479,7 @@ fn python_hook_computes_the_same_checksums_for_the_real_migration_files() {
         .arg("--checksum")
         .args(&files)
         .current_dir(&repository_root)
-        .output()
+        .reliable_output()
         .expect("run the migrations hook in --checksum mode (python3 must be on PATH)");
     log.record(String::from_utf8_lossy(&output.stderr));
     assert!(

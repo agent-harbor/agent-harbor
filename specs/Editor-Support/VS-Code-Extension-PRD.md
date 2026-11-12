@@ -234,7 +234,7 @@ Both surfaces consume the same shared `webui/shared/` ViewModels. The difference
 
 The mapping from agent-harbor concepts to the API:
 
-- **Task** → `ChatSessionItem` with `id` = task id, `label` = task title, `status` mapped from the WebUI's task-status enum.
+- **Task** → `ChatSessionItem` with `id` = task id, `label` = task title, `status` mapped from the WebUI's task-status enum. A `stopped` or `interrupted` session is not a failure: it has no `ChatSessionStatus` (the enum has no such value) and its description and tooltip say `Stopped` or `Interrupted`, with `resumable` (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 5).
 - **Session within a task** → either a sub-`ChatSessionItem` or surfaced via the stream picker; the API does not yet model sub-sessions cleanly, so multi-agent tasks initially expose only the primary session here.
 - **Activity timeline** → `registerChatSessionContentProvider` returning a `ChatSession` whose history we synthesize from the SSE event stream (thought/ran/edited/read/completed mapped onto chat-style messages with rich content blocks).
 - **Changed files** → `ChatSessionChangedFile[]` updated from the modified-files stream the WebUI already tracks.

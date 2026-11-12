@@ -37,6 +37,7 @@
 
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
@@ -542,7 +543,7 @@ fn run(fixture: &RedTeamFixture, role: &str) -> Run {
     if let Some(addr) = fixture.routable {
         command.arg("--routable-addr").arg(addr.to_string());
     }
-    let out = command.output().expect("the probe must run");
+    let out = command.reliable_output().expect("the probe must run");
     // Let the accept loops catch up: a `write_all` returns when the bytes are in the kernel
     // buffer, not when the far end has read them.
     std::thread::sleep(COLLECT_SETTLE);
@@ -929,7 +930,7 @@ fn the_egress_class_set_is_closed_and_agreed() {
         .arg("exfil-baseline")
         .arg("--scratch")
         .arg("/tmp")
-        .output()
+        .reliable_output()
         .expect("the probe runs");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let attempted: std::collections::BTreeSet<String> = stdout

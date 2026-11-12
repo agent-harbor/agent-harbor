@@ -1,0 +1,99 @@
+#+TITLE: A release bump that moves the platform pin has no documented order that both just repin-webui-deps and the commit hooks accept
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: the v0.6.17 release bump e02ab8096 (2026-11-08), as relayed by the operator from the release agent's account; code and docs read at agents @ 1909ba6abc
+  :area: scripts/repin-webui-deps.sh (=just repin-webui-deps=); .pre-commit-config.yaml (=cargo-lock-is-locked=, =platform-pin-agreement=, =webui-deps-fingerprint=, =webui-deps-pin=); docs/Release-Checklist.md
+  :END:
+
+* Observed
+
+  A release bump moves the platform pin. =e02ab8096= ("chore(release): Bump
+  version to 0.6.17") changes the =platform= gitlink, =flake.lock=, the
+  platform identity oracles in three =tests/*_contract.py= files, =Cargo.lock=,
+  =nix/webui-csr.nix= and =tests/webui_csr_deps_contract.py= (the WebUI pins),
+  and the package versions. Its message says it "pins platform at 6c52767
+  ... and refreshes the WebUI dependency fingerprint".
+
+  The 0.6.17 release agent reported this to the operator. =just
+  repin-webui-deps= refused to run until the moved platform gitlink was
+  committed. But a commit carrying only the pin move failed the Cargo lock
+  hook. The agent got through by stashing the pin move, repinning against
+  the old committed gitlink, and then restoring the stash.
+
+  Verified by reading the code at =1909ba6abc=:
+
+  - =scripts/repin-webui-deps.sh= refuses unless =git submodule status
+    platform= starts with a space ("the platform submodule is not checked
+    out at its committed revision"). =git submodule status= compares the
+    checkout with the gitlink in the *index*, so the guard's message says
+    "committed" for a condition that a staged gitlink would satisfy.
+  - The script then evaluates =.#webuiDependencyPins=. That evaluation reads
+    =inputs.platform=, which is the =flake.lock= revision, not the gitlink.
+  - =webui-deps-fingerprint= (pre-commit, =always_run=) hashes the
+    checked-out =platform/package.json= and names =just repin-webui-deps=
+    when the pin is stale. So a commit that moves the gitlink before the
+    repin is refused whenever the platform's =package.json= changed.
+  - =cargo-lock-is-locked= runs only when a =Cargo.toml= or =Cargo.lock= is
+    staged. Since BPP-M2f, its regression test resolves against the
+    platform revision in the index.
+  - =platform-pin-agreement= (=always_run=) refuses unless the gitlink,
+    =flake.lock= and the identity oracles all name one revision.
+  - docs/Release-Checklist.md says nothing about the platform pin, the
+    Cargo lock refresh or =just repin-webui-deps=. Its "Code Preparation"
+    list names only =Cargo.toml=, =package.json= files and =Info.plist=. It
+    also tells the reader to check out and tag =main=.
+
+  Not verified: which hook refused the pin-only commit, and with what
+  message; whether the gitlink was staged when the repin refused; and
+  whether a single commit holding the pin move, the refreshed =Cargo.lock=
+  and the repin (run with the gitlink staged) would have passed every hook.
+  The release agent's exact commands and outputs are not in the
+  repository, and no bump was replayed for this record.
+
+* Expected
+
+  Not specified. Proposed: docs/Release-Checklist.md (or the recipe it
+  points to) gives the one order of operations for a bump that moves the
+  platform pin. That order should pass every hook in a single commit, the
+  way =e02ab8096= ended up: gitlink, =flake.lock= and oracles, then the
+  Cargo lock refresh, then =just repin-webui-deps=, then one commit. A
+  stash-and-restore should not be needed. =repin-webui-deps.sh= should
+  state in its message what it checks: the checkout against the
+  index/staged gitlink.
+
+* Evidence
+
+  - =git show --stat e02ab8096= (22 files, listed above).
+  - =scripts/repin-webui-deps.sh=: the =platform_status= guard.
+  - =.pre-commit-config.yaml=: the four hooks named above, with their
+    =files:=, =always_run= and =stages:=.
+  - =git show origin/agents:docs/Release-Checklist.md=, § "Pre-Release
+    Checklist" and § "Creating a Release".
+  - git-submodule(1), "status": "prefixed with =+= if the currently checked
+    out submodule commit does not match the SHA-1 found in the index of the
+    containing repository" (https://git-scm.com/docs/git-submodule).
+
+* Suggested direction
+
+  Replay a bump on a throwaway branch to find the hook that actually
+  refuses. Then either:
+  - document the working single-commit order in the checklist and the
+    script's header; or
+  - give =just set-version= (or a new recipe) a step that moves the
+    platform pin with everything that depends on it.
+
+  The second removes the hand ordering but makes the bump script responsible
+  for the pin, which today it is not.
+
+* Related
+
+  - [[file:2026-11-12-bump-version-sh-rewrites-the-macos-info-plists-that-release-bumps-leave-out.org][bump-version.sh rewrites the macOS Info.plists that release bumps leave out]]:
+    the other gap between the bump tooling, the checklist and what bumps
+    actually commit.
+  - [[file:2026-11-02-the-cargo-lock-hook-checks-against-the-checked-out-platform-not-its-pin.org][The Cargo.lock hook checks against the checked-out platform, not its pin]].
+  - [[file:2026-11-06-the-webui-deps-pin-pre-push-hook-blocks-a-push-silently-while-the-nix-daemon-is-stuck.org][The webui-deps-pin pre-push hook blocks a push silently while the Nix daemon is stuck]].
+  - milestones/2026-11-02-Background-Process-Packaging.milestones.org,
+    BPP-M2f (the committed-gitlink Cargo lock regression).

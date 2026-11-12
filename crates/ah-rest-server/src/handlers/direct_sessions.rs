@@ -489,6 +489,14 @@ pub async fn register_direct_session(
         }
         Some(_) => false,
         None => {
+            // A session deleted here is not registered again: its origin
+            // daemon re-registers a session the server answers `404` for, and
+            // a new row would bring the deleted session back to every
+            // channel (`specs/Session-Activity-States.md` § Abandoning a
+            // session is deleting it). `410` tells the daemon to stop.
+            crate::session_deletion::refuse_deleted(&state, &session_id).await.inspect_err(
+                |_| log_refused(&session_id, Some(&origin), "session_deleted", None, None),
+            )?;
             // A session this server holds that is not a direct one (placed,
             // imported, or created here) is never taken over.
             let existing = ah_local_db::SessionStore::for_database(&state.db, &tenant_ctx)

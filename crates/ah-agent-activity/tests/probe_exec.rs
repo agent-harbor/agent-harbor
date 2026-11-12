@@ -49,6 +49,7 @@ impl ScenarioDriver for HealthyDriver {
         &self,
         _executable: &Path,
         _declaration: &LiveUpgradeDeclaration,
+        _version: &str,
     ) -> Result<ScenarioObservation, ProbeUnavailable> {
         Ok(ScenarioObservation {
             turn_end_fired: true,
@@ -58,6 +59,7 @@ impl ScenarioDriver for HealthyDriver {
             watcher_seen: true,
             quit_exits: true,
             resume_restores_history: true,
+            unavailable: Vec::new(),
         })
     }
 }
@@ -422,6 +424,7 @@ fn a_result_does_not_outlive_the_version_or_declaration_it_was_for() {
             &self,
             _: &Path,
             _: &LiveUpgradeDeclaration,
+            _: &str,
         ) -> Result<ScenarioObservation, ProbeUnavailable> {
             Ok(ScenarioObservation {
                 turn_end_fired: false,
@@ -431,6 +434,7 @@ fn a_result_does_not_outlive_the_version_or_declaration_it_was_for() {
                 watcher_seen: true,
                 quit_exits: true,
                 resume_restores_history: true,
+                unavailable: Vec::new(),
             })
         }
     }

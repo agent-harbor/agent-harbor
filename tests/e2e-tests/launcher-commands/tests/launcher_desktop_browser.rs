@@ -3,6 +3,7 @@
 
 //! E2E tests verifying that desktop, browser, and web flags appear in help output.
 
+use ah_process_output::ReliableOutput;
 use std::process::Command;
 
 use launcher_commands_e2e::resolve_ah_bin;
@@ -12,7 +13,7 @@ fn test_codex_help_shows_desktop_flag() {
     let ah_bin = resolve_ah_bin();
     let output = Command::new(&ah_bin)
         .args(["codex", "--help"])
-        .output()
+        .reliable_output()
         .expect("Failed to run ah codex --help");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -27,7 +28,7 @@ fn test_codex_help_shows_browser_flag() {
     let ah_bin = resolve_ah_bin();
     let output = Command::new(&ah_bin)
         .args(["codex", "--help"])
-        .output()
+        .reliable_output()
         .expect("Failed to run ah codex --help");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -42,7 +43,7 @@ fn test_codex_help_shows_web_flag() {
     let ah_bin = resolve_ah_bin();
     let output = Command::new(&ah_bin)
         .args(["codex", "--help"])
-        .output()
+        .reliable_output()
         .expect("Failed to run ah codex --help");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);

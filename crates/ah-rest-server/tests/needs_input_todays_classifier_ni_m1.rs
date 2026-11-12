@@ -150,5 +150,8 @@ fn test_ni_m1_todays_classifier_misreports_self_resuming_sessions() {
             "turn_end_with_nothing_running",
         ]
     );
-    assert_eq!(misreported.len(), 12, "{misreported:?}");
+    // 13 since `subagent_tool_use_during_a_question` (2026-11-08): today's
+    // classifier lets the sub-agent's tool call release the main agent's
+    // open question.
+    assert_eq!(misreported.len(), 13, "{misreported:?}");
 }

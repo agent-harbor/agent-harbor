@@ -18,6 +18,7 @@ use ah_agents::acp_session::{AcpAgentSession, AcpSessionConfig};
 use ah_core::task_manager::SessionEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentActivitySource, SessionState};
 use ah_lib_loader::AhLib;
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -882,7 +883,7 @@ fn capture_workspace_diff(workspace: &Path) -> Result<String> {
         .arg("diff")
         .arg("HEAD")
         .current_dir(workspace)
-        .output()
+        .reliable_output()
         .context("Failed to run git diff")?;
 
     if output.status.success() {

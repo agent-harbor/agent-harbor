@@ -6,6 +6,7 @@
 use crate::traits::{
     AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
 };
+use ah_process_output::ReliableOutput;
 use async_trait::async_trait;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -644,7 +645,7 @@ impl AgentExecutor for AntigravityGuiAgent {
                     .arg("CFBundleShortVersionString")
                     .arg("raw")
                     .arg(plist_path)
-                    .output()
+                    .reliable_output()
                 {
                     if output.status.success() {
                         let ver_str = String::from_utf8_lossy(&output.stdout).trim().to_string();

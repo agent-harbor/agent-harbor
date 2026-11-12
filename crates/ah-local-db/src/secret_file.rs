@@ -227,6 +227,8 @@ fn sync_dir(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use ah_process_output::ReliableOutput;
 
     #[test]
     fn creates_owner_only_file_with_contents_and_no_temp_leftovers() {
@@ -294,7 +296,7 @@ mod tests {
             .args(["--exact", TEST_PATH, "--nocapture", "--test-threads=1"])
             .env(CHILD_ENV, TEST_PATH)
             .env(DONE_ENV, &done)
-            .output()
+            .reliable_output()
             .expect("spawn the permissive-umask child");
         assert!(
             output.status.success() && done.exists(),

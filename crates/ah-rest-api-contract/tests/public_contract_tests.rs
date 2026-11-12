@@ -529,3 +529,37 @@ fn test_openapi_publishes_llm_proxy_contract() {
         "a listed token never carries its value"
     );
 }
+
+/// NI-OD6 (`specs/REST-Service/API.md` § Stop / Cancel): the optional body
+/// of `DELETE /api/v1/sessions/{id}`, `{ "reason": "..." }`, is a published
+/// schema, in the generated contract and in `public-repo/api/openapi.json`;
+/// a body without `reason` is a deletion without one.
+///
+/// @spec specs/Session-Activity-States.md#abandoning-a-session-is-deleting-it
+#[test]
+fn test_delete_session_request_is_a_published_schema() {
+    use ah_rest_api_contract::DeleteSessionRequest;
+
+    let request: DeleteSessionRequest =
+        serde_json::from_value(json!({ "reason": "superseded" })).expect("parse");
+    assert_eq!(request.reason.as_deref(), Some("superseded"));
+    let request: DeleteSessionRequest = serde_json::from_value(json!({})).expect("parse");
+    assert_eq!(request.reason, None);
+
+    let generated = serde_json::to_value(ah_rest_api_contract::openapi_schema())
+        .expect("serialize generated OpenAPI schema");
+    let published_path = repo_root().join("public-repo/api/openapi.json");
+    let published: Value = serde_json::from_str(
+        &std::fs::read_to_string(&published_path)
+            .unwrap_or_else(|err| panic!("read {}: {err}", published_path.display())),
+    )
+    .unwrap_or_else(|err| panic!("parse {}: {err}", published_path.display()));
+    for (source, openapi) in [("generated", &generated), ("published", &published)] {
+        assert!(
+            openapi
+                .pointer("/components/schemas/DeleteSessionRequest/properties/reason")
+                .is_some(),
+            "the {source} contract publishes DeleteSessionRequest.reason"
+        );
+    }
+}

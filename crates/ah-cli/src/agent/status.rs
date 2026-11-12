@@ -644,6 +644,17 @@ impl AgentStatusArgs {
                     e.test_count_label()
                 );
             }
+            // A hop carrier, folded into its usage record before storage.
+            SessionEvent::LlmUsageTiming(_) => {}
+            SessionEvent::AgentSessionReport(e) => {
+                let timestamp = format_timestamp(e.timestamp / 1000);
+                println!(
+                    "[{}] AGENT SESSION: {} {}",
+                    timestamp,
+                    String::from_utf8_lossy(&e.agent),
+                    String::from_utf8_lossy(&e.native_session_id)
+                );
+            }
             SessionEvent::LlmUsage(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!(
@@ -713,6 +724,7 @@ fn format_status(status: &SessionStatus) -> String {
         // state: "Finished" alone reads as an outcome, and this one is not.
         SessionStatus::Finished => "Finished (resources held)".to_string(),
         SessionStatus::Reclaimed => "Reclaimed (resources released)".to_string(),
+        SessionStatus::Interrupted => "Interrupted".to_string(),
     }
 }
 

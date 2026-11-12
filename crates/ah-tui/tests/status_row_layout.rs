@@ -3,12 +3,13 @@
 
 //! The session viewer's status row as each view draws it
 //! (`specs/Session-Viewer-Status-Bar.md` § Layout, § Gutters and § "When the
-//! row is too narrow"; SVSB-AREQ1, SVSB-AREQ2, SVSB-AREQ4, SVSB-AREQ5).
+//! row is too narrow"; SVSB-AREQ1, SVSB-AREQ2, SVSB-AREQ4, SVSB-AREQ5,
+//! SVSB-AREQ6, SVSB-AREQ10).
 //!
 //! Layer: the real `SwitchableSession` the live recorder builds
 //! (`SwitchableSession::for_live_recording`) and the one the post-record
 //! viewer builds (`SwitchableSession::new`), fed the way their loops feed
-//! them (PTY bytes, a `TurnComplete` session event, the halts and snapshot
+//! them (PTY bytes, a usage record, the halts and snapshot
 //! figures, the session's agent and snapshot mode) and rendered through the
 //! real renderer into a `TestBackend`. Nothing is mocked; the only stand-in
 //! is the terminal, a `TestBackend` instead of a TTY.
@@ -83,7 +84,12 @@ const HALTS_COMPACT: &str = "\u{26E8} 3";
 const CHANGES: &str = "\u{25F3} 5 changes recorded \u{00B7} 412 MB";
 const CHANGES_COMPACT: &str = "\u{25F3} 5 \u{00B7} 412 MB";
 const CHANGES_NO_DISK: &str = "\u{25F3} 5";
-const CONTEXT: &str = "Context: 30%";
+const CONTEXT: &str = "30% ctx";
+/// The cost of the fixture's one request (60,000 uncached input tokens of
+/// Claude Sonnet 4.5 at its $3 per million, LRC-AREQ2), and its spending
+/// rate, long idle (the request completed at the epoch's first millisecond).
+const COST: &str = "$0.18";
+const RATE: &str = "$0.00/h";
 const CAPTION: &str = "Ctrl+^ to execute AH commands";
 const CAPTION_SHORT: &str = "Ctrl+^ AH commands";
 const CAPTION_KEY: &str = "Ctrl+^";
@@ -209,13 +215,9 @@ fn feed_busy_session(
     for i in 0..200 {
         session.feed_pty_bytes(format!("output line {i}\r\n").as_bytes());
     }
-    // 60K of a 200K window: 30%.
-    session.feed_session_event(&ah_core::SessionEvent::TurnComplete {
-        stop_reason: "end_turn".to_string(),
-        input_tokens: 50_000,
-        output_tokens: 10_000,
-        ts: chrono::Utc::now(),
-    });
+    // A main request of 60K tokens on a 200K-window model: 30%
+    // (LRC-AREQ3). The record attaches the usage source (SVSB-AREQ3).
+    session.feed_contract_session_event(main_request("req_main-1", 60_000));
     session.native_mut().set_halts_prevented(3);
     session.native_mut().set_snapshot_footprint(SessionSnapshotFootprint {
         snapshot_count: 5,
@@ -230,6 +232,24 @@ fn feed_busy_session(
         total_reclaimable_bytes: 0,
         reclaimable_reportable: false,
     });
+}
+
+/// A main request's usage record (LRC-AREQ1) of `tokens` uncached input
+/// tokens on a 200K-window model: the live feed `N% ctx` is built from.
+fn main_request(id: &str, tokens: u64) -> ah_rest_api_contract::SessionEvent {
+    ah_rest_api_contract::SessionEvent::LlmUsage(ah_rest_api_contract::SessionLlmUsageEvent {
+        request_id: id.as_bytes().to_vec(),
+        role: b"main".to_vec(),
+        model: b"claude-sonnet-4-5".to_vec(),
+        usage: Some(std::sync::Arc::new(ah_rest_api_contract::TokenUsage {
+            input_tokens: Some(tokens),
+            output_tokens: Some(0),
+            ..ah_rest_api_contract::TokenUsage::default()
+        })),
+        source: b"local-proxy".to_vec(),
+        completed_at_ms: 1,
+        ..Default::default()
+    })
 }
 
 /// The status row (the screen's last row) at `width`, one string of every
@@ -265,6 +285,12 @@ fn sep(a: &str, b: &str) -> String {
     format!("{a} \u{2022} {b}")
 }
 
+/// `left` followed by the cost and the spending rate (§ Layout: `{changes}
+/// {cost} {cost-rate}`).
+fn with_cost(left: &str) -> String {
+    sep(&sep(left, COST), RATE)
+}
+
 /// The agents of the matrix and their gutters (§ Gutters).
 const AGENTS: [(AgentSoftware, usize); 2] = [(AgentSoftware::Claude, 2), (AgentSoftware::Codex, 1)];
 
@@ -272,16 +298,18 @@ const AGENTS: [(AgentSoftware, usize); 2] = [(AgentSoftware::Claude, 2), (AgentS
 // The native live recorder at 80, 120 and 202 columns
 // ---------------------------------------------------------------------------
 
-/// The native live recorder's row, `{inbox} {halts} {changes} {spacer}
-/// {context} {leader}`, for Claude Code (gutter 2) and Codex (gutter 1), with
-/// snapshots on and off, at 80, 120 and 202 columns: exact rows.
+/// The native live recorder's row, `{inbox} {halts} {changes} {cost}
+/// {cost-rate} {spacer} {context} {leader}`, for Claude Code (gutter 2) and
+/// Codex (gutter 1), with snapshots on and off, at 80, 120 and 202 columns:
+/// exact rows.
 ///
-/// With snapshots the full row needs 100 columns for Claude Code and 98 for
+/// With snapshots the full row needs 113 columns for Claude Code and 111 for
 /// Codex, so 120 and 202 show it whole; 80 shortens the caption (step 1) and,
-/// that not being enough, takes the halts and changes' compact forms (step 3).
-/// Without snapshots there is no changes segment (SVSB-AREQ1) and even 80
-/// shows the full row. No row has a scroll position (SVSB-AREQ2) or a switch
-/// affordance (SVSB-AREQ4).
+/// that not being enough, takes the halts and changes' compact forms (step 3),
+/// keeping the cost and the rate. Without snapshots there is no changes
+/// segment (SVSB-AREQ1): the full row needs 81 columns for Claude Code, whose
+/// caption shortens at 80, and 79 for Codex. No row has a scroll position
+/// (SVSB-AREQ2) or a switch affordance (SVSB-AREQ4).
 #[test]
 fn native_live_row_at_80_120_and_202_columns() {
     let mut log = TestLog::new("native_live_row_at_80_120_and_202_columns");
@@ -298,11 +326,16 @@ fn native_live_row_at_80_120_and_202_columns() {
                     (true, 80) => expected_row(
                         width,
                         inset,
-                        &sep(HALTS_COMPACT, CHANGES_COMPACT),
+                        &with_cost(&sep(HALTS_COMPACT, CHANGES_COMPACT)),
                         &short_right,
                     ),
-                    (true, _) => expected_row(width, inset, &sep(HALTS, CHANGES), &full_right),
-                    (false, _) => expected_row(width, inset, HALTS, &full_right),
+                    (true, _) => {
+                        expected_row(width, inset, &with_cost(&sep(HALTS, CHANGES)), &full_right)
+                    }
+                    (false, 80) if inset == 2 => {
+                        expected_row(width, inset, &with_cost(HALTS), &short_right)
+                    }
+                    (false, _) => expected_row(width, inset, &with_cost(HALTS), &full_right),
                 };
                 assert_eq!(row, expected, "{agent:?}, {snapshots:?}, {width} columns");
 
@@ -361,73 +394,64 @@ fn native_live_row_gutters_match_the_agent_at_202_columns() {
 /// to 1 for a Claude Code session: every width shows exactly the forms its
 /// range calls for, in the order the spec gives up segments — the caption's
 /// short form, the halts and changes' compact forms, the changes without its
-/// disk size, the caption's key-only form, then the changes, the halts and
-/// `Context: N%` dropping, and nothing on a row too narrow for the caption.
+/// disk size, the caption's key-only form, the spending rate (step 7), then
+/// the changes, the halts, the cost (step 11) and `N% ctx` dropping, and
+/// nothing on a row too narrow for the caption.
 #[test]
 fn native_live_row_narrows_in_the_specified_order() {
     let mut log = TestLog::new("native_live_row_narrows_in_the_specified_order");
+    let row_of = |left: String, right: &str| words(&format!("{left} {CONTEXT} {right}"));
     let with_snapshots: Vec<(u16, u16, String)> = vec![
+        (113, 202, row_of(with_cost(&sep(HALTS, CHANGES)), CAPTION)),
         (
-            100,
-            202,
-            words(&format!("{} {CONTEXT} {CAPTION}", sep(HALTS, CHANGES))),
+            102,
+            112,
+            row_of(with_cost(&sep(HALTS, CHANGES)), CAPTION_SHORT),
         ),
         (
-            89,
-            99,
-            words(&format!(
-                "{} {CONTEXT} {CAPTION_SHORT}",
-                sep(HALTS, CHANGES)
-            )),
+            69,
+            101,
+            row_of(
+                with_cost(&sep(HALTS_COMPACT, CHANGES_COMPACT)),
+                CAPTION_SHORT,
+            ),
         ),
         (
-            56,
-            88,
-            words(&format!(
-                "{} {CONTEXT} {CAPTION_SHORT}",
-                sep(HALTS_COMPACT, CHANGES_COMPACT)
-            )),
+            60,
+            68,
+            row_of(
+                with_cost(&sep(HALTS_COMPACT, CHANGES_NO_DISK)),
+                CAPTION_SHORT,
+            ),
         ),
         (
+            48,
+            59,
+            row_of(with_cost(&sep(HALTS_COMPACT, CHANGES_NO_DISK)), CAPTION_KEY),
+        ),
+        // 7. The spending rate.
+        (
+            38,
             47,
-            55,
-            words(&format!(
-                "{} {CONTEXT} {CAPTION_SHORT}",
-                sep(HALTS_COMPACT, CHANGES_NO_DISK)
-            )),
+            row_of(sep(&sep(HALTS_COMPACT, CHANGES_NO_DISK), COST), CAPTION_KEY),
         ),
-        (
-            35,
-            46,
-            words(&format!(
-                "{} {CONTEXT} {CAPTION_KEY}",
-                sep(HALTS_COMPACT, CHANGES_NO_DISK)
-            )),
-        ),
-        (
-            29,
-            34,
-            words(&format!("{HALTS_COMPACT} {CONTEXT} {CAPTION_KEY}")),
-        ),
-        (24, 28, words(&format!("{CONTEXT} {CAPTION_KEY}"))),
-        (10, 23, CAPTION_KEY.to_string()),
+        // 10. The changes, then the halts.
+        (32, 37, row_of(sep(HALTS_COMPACT, COST), CAPTION_KEY)),
+        (26, 31, row_of(COST.to_string(), CAPTION_KEY)),
+        // 11. The cost; 12. `N% ctx`.
+        (19, 25, words(&format!("{CONTEXT} {CAPTION_KEY}"))),
+        (10, 18, CAPTION_KEY.to_string()),
         (1, 9, String::new()),
     ];
     let without_snapshots: Vec<(u16, u16, String)> = vec![
-        (68, 202, words(&format!("{HALTS} {CONTEXT} {CAPTION}"))),
-        (57, 67, words(&format!("{HALTS} {CONTEXT} {CAPTION_SHORT}"))),
-        (
-            41,
-            56,
-            words(&format!("{HALTS_COMPACT} {CONTEXT} {CAPTION_SHORT}")),
-        ),
-        (
-            29,
-            40,
-            words(&format!("{HALTS_COMPACT} {CONTEXT} {CAPTION_KEY}")),
-        ),
-        (24, 28, words(&format!("{CONTEXT} {CAPTION_KEY}"))),
-        (10, 23, CAPTION_KEY.to_string()),
+        (81, 202, row_of(with_cost(HALTS), CAPTION)),
+        (70, 80, row_of(with_cost(HALTS), CAPTION_SHORT)),
+        (54, 69, row_of(with_cost(HALTS_COMPACT), CAPTION_SHORT)),
+        (42, 53, row_of(with_cost(HALTS_COMPACT), CAPTION_KEY)),
+        (32, 41, row_of(sep(HALTS_COMPACT, COST), CAPTION_KEY)),
+        (26, 31, row_of(COST.to_string(), CAPTION_KEY)),
+        (19, 25, words(&format!("{CONTEXT} {CAPTION_KEY}"))),
+        (10, 18, CAPTION_KEY.to_string()),
         (1, 9, String::new()),
     ];
     for (snapshots, ranges) in [
@@ -443,9 +467,9 @@ fn native_live_row_narrows_in_the_specified_order() {
                 // The gutters hold at every width: two blank columns after
                 // the last glyph and, when the left group is shown, before
                 // its first.
-                if expected.starts_with('\u{26E8}') {
+                if expected.starts_with('\u{26E8}') || expected.starts_with('$') {
                     assert!(
-                        row.starts_with("  \u{26E8}"),
+                        row.starts_with("  \u{26E8}") || row.starts_with("  $"),
                         "{snapshots:?}, {width}: the left gutter is two columns: {row:?}"
                     );
                 }
@@ -467,7 +491,7 @@ fn native_live_row_narrows_in_the_specified_order() {
 // ---------------------------------------------------------------------------
 
 /// The post-record viewer keeps its switch affordance (SVSB-AREQ4), docked
-/// after `Context: N%` by two spaces, in the gutter of the session's agent
+/// after `N% ctx` by two spaces, in the gutter of the session's agent
 /// (§ Gutters); its changes segment follows the snapshot mode too.
 #[test]
 fn post_record_viewer_row_keeps_the_switch_affordance() {
@@ -483,7 +507,7 @@ fn post_record_viewer_row_keeps_the_switch_affordance() {
                 expected_row(
                     width,
                     inset,
-                    &sep(HALTS, CHANGES),
+                    &with_cost(&sep(HALTS, CHANGES)),
                     &format!("{CONTEXT}  F4 Switch to AH TUI")
                 ),
                 "{agent:?}, {width} columns"
@@ -495,7 +519,12 @@ fn post_record_viewer_row_keeps_the_switch_affordance() {
         log.line(format!("{agent:?} 80, no snapshots: {row:?}"));
         assert_eq!(
             row,
-            expected_row(80, inset, HALTS, &format!("{CONTEXT}  F4 Switch to AH TUI")),
+            expected_row(
+                80,
+                inset,
+                &with_cost(HALTS),
+                &format!("{CONTEXT}  F4 Switch to AH TUI")
+            ),
             "{agent:?}, without snapshots"
         );
     }
@@ -520,7 +549,7 @@ fn activity_view_row_keeps_the_switch_affordance_and_the_default_gutter() {
         expected_row(
             120,
             1,
-            &sep(HALTS, CHANGES),
+            &with_cost(&sep(HALTS, CHANGES)),
             &format!("{CONTEXT}  F4 Switch to Claude TUI")
         )
     );

@@ -48,6 +48,7 @@
 
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 use std::collections::HashMap;
 use std::io::{BufRead as _, Write as _};
 use std::net::SocketAddr;
@@ -707,7 +708,7 @@ fn pinned_claude_binary(version: &str) -> PathBuf {
         if !candidate.is_file() {
             continue;
         }
-        let Ok(output) = Command::new(&candidate).arg("--version").output() else {
+        let Ok(output) = Command::new(&candidate).arg("--version").reliable_output() else {
             continue;
         };
         let reported = String::from_utf8_lossy(&output.stdout).into_owned();

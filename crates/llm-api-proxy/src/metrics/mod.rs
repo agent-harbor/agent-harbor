@@ -800,6 +800,8 @@ mod tests {
             max_export_batch_size: 64,
             scheduled_delay: std::time::Duration::from_millis(50),
             export_timeout: std::time::Duration::from_secs(5),
+            vendor: ah_otel::VendorProfile::Generic,
+            status: None,
         })
         .unwrap()
     }
@@ -1870,5 +1872,273 @@ mod tests {
             model_wait as u64 + 1_000 <= total + 1,
             "the model's share excludes the hold"
         );
+    }
+
+    /// OpenTelemetry M4 verification: an OTLP collector that blackholes
+    /// connections, or answers `503`, never slows the proxy's requests or the
+    /// recorder's span bridge; the exporter drops the oldest spans and counts
+    /// them, `ah telemetry status --json` reports them, and once the
+    /// collector accepts again the same exporter exports normally.
+    ///
+    /// Mocks, and why (the ones the milestone allows, plus the M2 ones this
+    /// test reuses): a local TCP listener that accepts and never answers (the
+    /// blackholed collector — a real one cannot be made to hang on demand);
+    /// `OtlpHttpReceiver` switched to `503` and back (a collector outage and
+    /// recovery, on demand); the M2 provider-shaped upstream (a real provider
+    /// is not reachable from tests). The proxy request path, the recorder's
+    /// `RecorderTelemetry`, the exporter, its status file and the status
+    /// document are the real ones.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_otel_exporter_backpressure_never_blocks_llm_proxy_or_pty_recorder() {
+        use std::time::{Duration, Instant};
+
+        const QUEUE: usize = 64;
+        const REQUESTS: usize = 12;
+        // One emit or recorder call, on a loaded test host. A call that
+        // waited on the exporter would wait out its 2 s export timeout; the
+        // spec's 20 ms bound is on the proxy's request overhead, asserted on
+        // the medians below.
+        const PER_CALL_BOUND: Duration = Duration::from_millis(250);
+        let mut log = TestLog::new("otel-backpressure");
+        let status_dir = tempfile::tempdir().unwrap();
+        let status_lookup = {
+            let dir = status_dir.path().to_string_lossy().into_owned();
+            move |name: &str| {
+                (name == ah_otel::status::TELEMETRY_STATUS_DIR_ENV).then(|| dir.clone())
+            }
+        };
+        let table = |endpoint: &str| -> ah_config_types::telemetry::OtelConfig {
+            serde_json::from_value(serde_json::json!({
+                "enabled": true,
+                "endpoint": endpoint,
+                "max_queue_size": QUEUE,
+                "max_export_batch_size": 16,
+                "scheduled_delay_ms": 50,
+                "export_timeout_ms": 2000,
+            }))
+            .unwrap()
+        };
+        let start = |endpoint: &str| {
+            ah_otel::launch::start_pipeline(&table(endpoint), "llm-api-proxy", &status_lookup)
+                .unwrap()
+                .unwrap()
+        };
+        // The dropped items of this process's proxy exporter on `endpoint`,
+        // as `ah telemetry status --json` prints them.
+        let reported_drops = |endpoint: &str| -> (u64, serde_json::Value) {
+            let document = ah_otel::status::status_document(None, &status_lookup).unwrap();
+            let json = serde_json::to_value(&document).unwrap();
+            let dropped = json["processes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|p| {
+                    p["component"] == "llm-api-proxy"
+                        && p["pid"] == std::process::id()
+                        && p["endpoint"] == endpoint
+                })
+                .map(|p| p["dropped_items"].as_u64().unwrap())
+                .max()
+                .unwrap_or(0);
+            (dropped, json)
+        };
+        let upstream = spawn_anthropic_upstream().await;
+        let session = ah_otel::SessionTraceIds::derive("campaign-m4", "backpressure").session;
+
+        // Proxy request latencies against `pipeline`'s collector.
+        async fn latencies(proxy: &LlmApiProxy, key: &str) -> Vec<Duration> {
+            let mut out = Vec::new();
+            for turn in 0..REQUESTS {
+                let started = Instant::now();
+                let response = proxy
+                    .proxy_request(base_url_request(
+                        key,
+                        messages_request(PRICED_MODEL, 1 + turn % 2, false),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status, 200);
+                out.push(started.elapsed());
+            }
+            out
+        }
+        fn median(mut values: Vec<Duration>) -> Duration {
+            values.sort();
+            values[values.len() / 2]
+        }
+        // Flood `n` spans into a full queue: (slowest emit, total).
+        fn flood(emitter: &TelemetryEmitter, n: usize) -> (Duration, Duration) {
+            let started = Instant::now();
+            let mut slowest = Duration::ZERO;
+            for i in 0..n {
+                let call = Instant::now();
+                emitter.emit(ah_otel::SpanRecord::root(
+                    format!("flood-{i}"),
+                    ah_otel::SpanKind::Internal,
+                ));
+                slowest = slowest.max(call.elapsed());
+            }
+            (slowest, started.elapsed())
+        }
+
+        // Baseline: a healthy collector.
+        let healthy = OtlpHttpReceiver::start().await;
+        let healthy_pipeline = start(healthy.endpoint());
+        let (proxy, key) =
+            base_url_proxy(upstream.clone(), telemetry(&healthy_pipeline, &session)).await;
+        latencies(&proxy, &key).await; // warm-up: connections, classifiers
+        let baseline = median(latencies(&proxy, &key).await);
+        log.record("baseline median", baseline);
+
+        // 1. A blackholed collector: accepts TCP connections, never answers.
+        let blackhole = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let blackhole_endpoint = format!("http://{}", blackhole.local_addr().unwrap());
+        let _hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = blackhole.accept().await {
+                held.push(stream);
+            }
+        });
+        let pipeline = start(&blackhole_endpoint);
+        let emitter = telemetry(&pipeline, &session).emitter().clone();
+        let (slowest, total) = flood(&emitter, QUEUE + 500);
+        log.record("blackhole flood", (slowest, total));
+        assert!(slowest < PER_CALL_BOUND, "an emit waited {slowest:?}");
+        // The recorder's bridge on the same blackholed exporter: the calls
+        // the PTY loop and the command-trace bridge make.
+        let recorder = ah_recorder::RecorderTelemetry::new(
+            Some(TelemetryEmitter::new(
+                Arc::clone(&pipeline),
+                ah_recorder::telemetry::recorder_telemetry_shield(),
+                ContentPolicy::default(),
+            )),
+            ah_recorder::trace_context::SessionTrace::new(session.clone()),
+            ah_recorder::telemetry::SessionAttributes::from_recorder(
+                Some("backpressure"),
+                Some("claude"),
+                None,
+            ),
+        );
+        let mut recorder_slowest = Duration::ZERO;
+        for i in 0..200_u32 {
+            let call = Instant::now();
+            recorder.observe_command_event(&ah_domain_types::SessionEvent::CommandStart {
+                execution_id: format!("e{i}"),
+                executable: "/bin/true".into(),
+                args: vec!["true".into()],
+                pid: 20_000 + i,
+                parent_pid: Some(1),
+                cwd: None,
+                ts: chrono::Utc::now(),
+            });
+            recorder.observe_command_event(&ah_domain_types::SessionEvent::CommandEnd {
+                execution_id: format!("e{i}"),
+                exit_code: Some(0),
+                signal: None,
+                ts: chrono::Utc::now(),
+            });
+            recorder.snapshot_registered(u64::from(i) + 1);
+            recorder_slowest = recorder_slowest.max(call.elapsed());
+        }
+        log.record("recorder slowest call", recorder_slowest);
+        assert!(
+            recorder_slowest < PER_CALL_BOUND,
+            "a recorder call waited {recorder_slowest:?}"
+        );
+        // Proxy requests with every span going to the blackholed exporter.
+        let (proxy, key) = base_url_proxy(upstream.clone(), telemetry(&pipeline, &session)).await;
+        latencies(&proxy, &key).await;
+        let blackholed = latencies(&proxy, &key).await;
+        log.record("blackholed latencies", &blackholed);
+        let blackholed_median = median(blackholed.clone());
+        assert!(
+            blackholed_median < baseline + Duration::from_millis(20),
+            "median {blackholed_median:?} vs baseline {baseline:?}"
+        );
+        // A request that waited on the exporter would wait out its 2 s
+        // export timeout at least once.
+        let worst = blackholed.iter().max().copied().unwrap();
+        assert!(
+            worst < Duration::from_secs(1),
+            "a request took {worst:?} against the blackholed collector"
+        );
+        // `ah telemetry status --json` reports the drops.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let (dropped, json) = loop {
+            let (dropped, json) = reported_drops(&blackhole_endpoint);
+            if dropped >= 500 || Instant::now() > deadline {
+                break (dropped, json);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        log.record("status (blackhole)", &json);
+        assert!(dropped >= 500, "status reports {dropped} dropped items");
+        assert!(pipeline.stats().queue_depth <= QUEUE);
+
+        // 2. A collector answering 503, then recovering.
+        let outage = OtlpHttpReceiver::start().await;
+        outage.fail_with(Some(axum::http::StatusCode::SERVICE_UNAVAILABLE));
+        let pipeline = start(outage.endpoint());
+        let emitter = telemetry(&pipeline, &session).emitter().clone();
+        let (slowest, _) = flood(&emitter, QUEUE + 500);
+        assert!(slowest < PER_CALL_BOUND, "an emit waited {slowest:?}");
+        let (proxy, key) = base_url_proxy(upstream.clone(), telemetry(&pipeline, &session)).await;
+        let refused = latencies(&proxy, &key).await;
+        log.record("503 latencies", &refused);
+        let refused_median = median(refused);
+        assert!(
+            refused_median < baseline + Duration::from_millis(20),
+            "median {refused_median:?} vs baseline {baseline:?}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let stats = pipeline.stats();
+            let refused_drops = stats
+                .dropped
+                .get(&(ah_otel::Signal::Spans, ah_otel::DropReason::UpstreamError))
+                .copied()
+                .unwrap_or(0);
+            let (reported, _) = reported_drops(outage.endpoint());
+            if (refused_drops > 0 && reported >= 500) || Instant::now() > deadline {
+                assert!(refused_drops > 0, "no upstream_error drops: {stats:?}");
+                assert!(reported >= 500, "status reports {reported} dropped items");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Recovery: the same exporter (no restart) exports new spans once
+        // the collector accepts again, after its back-off.
+        outage.fail_with(None);
+        let exported_before = pipeline.stats().exported_spans;
+        let marker = ah_otel::SpanRecord::root("after-recovery", ah_otel::SpanKind::Internal);
+        emitter.emit(marker);
+        let response = proxy
+            .proxy_request(base_url_request(
+                &key,
+                messages_request(PRICED_MODEL, 1, false),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while Instant::now() < deadline
+            && !outage.spans().iter().any(|span| span.name == "after-recovery")
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let spans = outage.spans();
+        log.record(
+            "after recovery",
+            spans.iter().map(|s| &s.name).collect::<Vec<_>>(),
+        );
+        assert!(
+            spans.iter().any(|span| span.name == "after-recovery"),
+            "the recovered collector received nothing"
+        );
+        assert!(
+            spans.iter().any(|span| span.name.starts_with("chat ")),
+            "the proxy's LLM span exported after recovery"
+        );
+        assert!(pipeline.stats().exported_spans > exported_before);
     }
 }

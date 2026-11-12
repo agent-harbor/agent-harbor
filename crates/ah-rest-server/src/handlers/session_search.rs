@@ -296,7 +296,8 @@ pub async fn search_sessions(
 
 /// The hit ids the caller may address: sessions of its tenant (and team,
 /// where teams scope sessions), and on a single-user server also the
-/// recordings it holds without a session row.
+/// recordings it holds without a session row — except a deleted session's
+/// (`crate::session_deletion`), which is in no channel.
 async fn addressable_sessions(
     state: &AppState,
     team: &TeamContext,
@@ -326,7 +327,7 @@ async fn addressable_sessions(
                 .await
                 .map_err(|error| ServerError::Internal(format!("looking up a session: {error}")))?
                 .is_some();
-            if !has_row {
+            if !has_row && !crate::session_deletion::deleted_on(state, id) {
                 visible.insert(id.clone());
             }
         }
@@ -473,11 +474,13 @@ pub async fn session_excerpt(
         .await
         .map_err(|error| ServerError::Internal(format!("looking up the session: {error}")))?
         .is_some();
+    // A deleted session's recording stays on disk; it is not a session.
     let has_recording = state
         .config
         .recordings_dir
         .as_ref()
-        .is_some_and(|dir| crate::ahr_events::events_ahr_path(dir, &session_id).exists());
+        .is_some_and(|dir| crate::ahr_events::events_ahr_path(dir, &session_id).exists())
+        && !crate::session_deletion::deleted_on(&state, &session_id);
     if !(has_row || (allow_unscoped && has_recording)) {
         return Err(ServerError::SessionNotFound(session_id));
     }

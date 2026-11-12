@@ -7,6 +7,7 @@
 //! including event emission, feedback generation, and detector integration.
 
 use super::*;
+use ah_process_output::ReliableOutput;
 use std::fs::File;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -1199,7 +1200,7 @@ fn isolated_git(log: &mut TestLog, dir: &std::path::Path, args: &[&str]) -> (Str
         .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
-        .output()
+        .reliable_output()
         .expect("run git");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     log.line(format!(
@@ -2821,7 +2822,7 @@ async fn test_auto_background_block_and_containment_without_a_transport() {
         loop {
             let alive = std::process::Command::new("/bin/ps")
                 .args(["-o", "stat=", "-p", &pid.to_string()])
-                .output()
+                .reliable_output()
                 .map(|o| {
                     let s = String::from_utf8_lossy(&o.stdout);
                     let s = s.trim();

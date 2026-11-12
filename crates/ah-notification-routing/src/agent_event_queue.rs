@@ -59,6 +59,18 @@
 //!     retraction, which *is* a new event with a new id, and so does reach
 //!     a reader that already acted (next section).
 //!
+//! ## A deletion notice is final
+//!
+//! One source is exempt from the in-place refresh: an entry published under
+//! [`SESSION_DELETION_SOURCE`] — a deleted sub-session's `session.finished` —
+//! is kept against a later append of the same kind and correlation from any
+//! other source, which then changes nothing and returns the kept entry. The
+//! deletion ended the sub-session; whatever its own launch reports as it
+//! settles afterwards is older news than the deletion, and would otherwise
+//! overwrite the reason the parent was given
+//! (`specs/Session-Activity-States.md` § "Abandoning a session is deleting
+//! it").
+//!
 //! ## Retraction reaches a reader that already acted
 //!
 //! Flipping `retracted` on the original row only helps a reader that has
@@ -224,6 +236,19 @@ pub const RETRACTED_REPLACED: i64 = 2;
 /// what makes a row carrying `supersedes` a retraction rather than a
 /// replacement (`supersession_of`).
 pub const RETRACTION_SOURCE: &str = "agent_harbor:notification_channel";
+
+/// `source` of the `session.finished` the server publishes for a deleted
+/// sub-session (`specs/Session-Activity-States.md` § "Abandoning a session is
+/// deleting it"; re-exported as
+/// `agent_session_producers::OPERATOR_DELETION_SOURCE`).
+///
+/// An entry from this source is the last word on its correlation: an
+/// [`AgentEventQueue::append`] from any other source under the same kind and
+/// correlation leaves it as it is (module docs, "A deletion notice is final").
+/// A deletion cancels the sub-session, whose own launch settles afterwards and
+/// publishes its `session.finished` under the same correlation; without this,
+/// that in-place refresh would overwrite the deletion and its reason.
+pub const SESSION_DELETION_SOURCE: &str = "agent_harbor:session_deletion";
 
 /// How a row that supersedes another does it (module docs, "Retraction or
 /// replacement"): a row under [`RETRACTION_SOURCE`] is a retraction, any other
@@ -460,6 +485,7 @@ impl AgentEventQueue {
                  SET ts = ?, severity = ?, source = ?, summary = ?, follow_up = ?, \
                      trust = ?, retracted = 0 \
                  WHERE org_id = ? AND session_id = ? AND kind = ? AND correlation_id = ? \
+                   AND (source <> ? OR ? = ?) \
                  RETURNING id, supersedes",
             )
             .bind(ts.to_rfc3339())
@@ -472,6 +498,11 @@ impl AgentEventQueue {
             .bind(session_id)
             .bind(event.kind.as_str())
             .bind(correlation_id)
+            // A deletion notice is final (module docs): only another one
+            // refreshes it.
+            .bind(SESSION_DELETION_SOURCE)
+            .bind(&event.source)
+            .bind(SESSION_DELETION_SOURCE)
             // `fetch_all`, not `fetch_optional`: a `RETURNING` statement
             // only applies its writes as it is stepped, so abandoning it
             // after the first row can leave the update half-done.  There is
@@ -481,6 +512,30 @@ impl AgentEventQueue {
             .await?
             .into_iter()
             .next();
+            // Nothing refreshed: either no entry holds the correlation, or a
+            // deletion notice does, which this append leaves as it is and
+            // hands back. The update above already took the write lock, so no
+            // deletion notice can land between it and this read.
+            if assigned.is_none() && event.source != SESSION_DELETION_SOURCE {
+                let kept = sqlx::query(
+                    "SELECT id, ts, kind, severity, source, summary, follow_up, trust, \
+                            correlation_id, retracted, supersedes \
+                     FROM agent_session_events \
+                     WHERE org_id = ? AND session_id = ? AND kind = ? AND correlation_id = ? \
+                       AND source = ?",
+                )
+                .bind(org_id)
+                .bind(session_id)
+                .bind(event.kind.as_str())
+                .bind(correlation_id)
+                .bind(SESSION_DELETION_SOURCE)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some(kept) = kept {
+                    tx.commit().await?;
+                    return row_to_event(&kept);
+                }
+            }
         }
 
         let (id, supersedes) = match assigned {

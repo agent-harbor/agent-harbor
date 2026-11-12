@@ -28,6 +28,7 @@ const STATUS_OPTIONS = [
   { value: 'resuming', label: 'Resuming' },
   { value: 'stopping', label: 'Stopping' },
   { value: 'stopped', label: 'Stopped' },
+  { value: 'interrupted', label: 'Interrupted' },
   { value: 'completed', label: 'Completed' },
   { value: 'failed', label: 'Failed' },
   { value: 'cancelled', label: 'Cancelled' },

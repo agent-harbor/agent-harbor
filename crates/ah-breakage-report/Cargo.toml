@@ -70,6 +70,7 @@ required-features = ["client"]
 # plain strings cross between the two crates, so the cycle that AL22 will
 # create (ah-account-limits depending on this crate) stays harmless.
 ah-account-limits = { workspace = true }
+ah-process-output = { workspace = true }
 # The client tests (`client_gate.rs`, `client_sender.rs`): a loopback fixture
 # server standing in for the ingest service (each file's header justifies it),
 # the real configuration loader, and temporary state directories.

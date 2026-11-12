@@ -623,6 +623,7 @@ async fn run_from_status_file(
         sandbox_config: args.build_sandbox_config(),
         snapshot_provider: args.fs_snapshots.into(),
         snapshot_min_interval_ms: args.snapshot_min_interval_ms,
+        telemetry: ah_otel::LaunchSessionAttributes::default(),
     };
 
     // Create session runner
@@ -922,6 +923,8 @@ fn print_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use ah_process_output::ReliableOutput;
     use clap::Parser;
 
     /// Test: Verify that basic CLI parsing works without sandbox flags.
@@ -1134,7 +1137,7 @@ mod tests {
         use std::process::Command;
 
         // Skip if `ah` binary is not available
-        let which_result = Command::new("which").arg("ah").output();
+        let which_result = Command::new("which").arg("ah").reliable_output();
         if which_result.is_err() || !which_result.unwrap().status.success() {
             println!("Skipping test: `ah` binary not found in PATH");
             return;

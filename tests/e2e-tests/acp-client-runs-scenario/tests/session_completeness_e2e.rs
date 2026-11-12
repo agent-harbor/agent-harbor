@@ -24,6 +24,7 @@ use acp_client_runs_scenario::orchestrator::TestOrchestrator;
 use ah_agents::session_watchers::{
     IncrementalJsonlParser, OpenCodeSessionWatcher, SessionEntryType, SessionFileEvent,
 };
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -620,15 +621,15 @@ async fn session_completeness_claude_code() -> Result<()> {
     std::process::Command::new("git")
         .args(["init"])
         .current_dir(working_dir)
-        .output()?;
+        .reliable_output()?;
     std::process::Command::new("git")
         .args(["config", "user.email", "test@test.com"])
         .current_dir(working_dir)
-        .output()?;
+        .reliable_output()?;
     std::process::Command::new("git")
         .args(["config", "user.name", "Test"])
         .current_dir(working_dir)
-        .output()?;
+        .reliable_output()?;
 
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(working_dir)
@@ -779,15 +780,15 @@ async fn session_completeness_codex() -> Result<()> {
     std::process::Command::new("git")
         .args(["init"])
         .current_dir(working_dir)
-        .output()?;
+        .reliable_output()?;
     std::process::Command::new("git")
         .args(["config", "user.email", "test@test.com"])
         .current_dir(working_dir)
-        .output()?;
+        .reliable_output()?;
     std::process::Command::new("git")
         .args(["config", "user.name", "Test"])
         .current_dir(working_dir)
-        .output()?;
+        .reliable_output()?;
 
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(working_dir)
@@ -919,15 +920,15 @@ async fn session_completeness_opencode() -> Result<()> {
     std::process::Command::new("git")
         .args(["init"])
         .current_dir(working_dir)
-        .output()?;
+        .reliable_output()?;
     std::process::Command::new("git")
         .args(["config", "user.email", "test@test.com"])
         .current_dir(working_dir)
-        .output()?;
+        .reliable_output()?;
     std::process::Command::new("git")
         .args(["config", "user.name", "Test"])
         .current_dir(working_dir)
-        .output()?;
+        .reliable_output()?;
 
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(working_dir)

@@ -356,6 +356,7 @@ pub fn format_human(report: &SessionRootReport) -> String {
 
 #[cfg(unix)]
 mod platform {
+    use ah_process_output::ReliableWaitWithOutput;
     use std::process::{Command, Stdio};
     use std::time::Duration;
 
@@ -444,7 +445,7 @@ mod platform {
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        let output = child.wait_with_output()?;
+        let output = child.reliable_wait_with_output()?;
         Ok((
             output.status.success(),
             String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -617,6 +618,8 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use ah_process_output::ReliableOutput;
 
     /// The listing the executor images produce for the `agent` account
     /// (`agent ALL=(ALL) NOPASSWD: ALL`) is a path to root.
@@ -828,7 +831,7 @@ mod tests {
         let runs_as_root = std::process::Command::new(sudo)
             .args(["-n", "true"])
             .stdin(std::process::Stdio::null())
-            .output()
+            .reliable_output()
             .is_ok_and(|output| output.status.success());
         if report.via.as_deref() == Some("sudo") {
             assert!(
@@ -840,7 +843,7 @@ mod tests {
             .args(["-n", "-l"])
             .env("LC_ALL", "C")
             .stdin(std::process::Stdio::null())
-            .output()
+            .reliable_output()
             .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
             .unwrap_or_default();
         if listing.lines().any(|line| {
@@ -864,6 +867,7 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn the_windows_probe_matches_the_administrators_membership() {
+        use ah_process_output::ReliableOutput;
         let report = probe_session_root();
         let Some(account) = report.account.clone() else {
             // A service test runner: the account is decided per request.
@@ -876,7 +880,7 @@ mod tests {
             .unwrap_or_else(|_| std::path::PathBuf::from("whoami.exe"));
         let groups = std::process::Command::new(whoami)
             .args(["/groups", "/fo", "csv", "/nh"])
-            .output()
+            .reliable_output()
             .expect("run whoami /groups");
         let groups = String::from_utf8_lossy(&groups.stdout);
         let member = groups.contains("S-1-5-32-544");

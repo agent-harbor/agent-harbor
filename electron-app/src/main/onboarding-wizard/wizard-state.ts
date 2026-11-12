@@ -10,22 +10,37 @@
  */
 
 import Store from 'electron-store';
+import { nextStepIn, planWizardSteps, previousStepIn, stepNumberIn } from './step-plan';
 
+/**
+ * The wizard's steps. They run in `STEP_ORDER` (`step-plan.ts`): login-first,
+ * so the account's vault is pulled before anything asks about agent or
+ * browser credentials (User-Onboarding.md § GUI Onboarding, "Wizard Flow").
+ */
 export type WizardStep =
   | 'welcome'
+  | 'connect-account'
+  | 'run-modes'
   | 'system-setup'
   | 'fskit-activation'
   | 'agent-setup'
-  // Fleet-Connect M6: the two remaining decisions, in the order the TUI wizard
-  // asks them — connect first, because whether this machine is signed in is
-  // what decides if the second step's remote-tasks toggle can be used at all.
-  | 'connect-account'
-  | 'run-modes'
+  | 'browser-migration'
   | 'completion';
 
 export interface WizardState {
   currentStep: WizardStep;
+  /**
+   * The steps this run takes, in order. The one source of "Step X of Y": the
+   * main process navigates by it and the renderer's header numbers by it.
+   */
+  steps: WizardStep[];
+  /** `steps.length`, kept for readers of the persisted state. */
   totalSteps: number;
+  /**
+   * Whether this run asks the connect step, decided when the run starts and
+   * carried, so the step keeps its number after its own sign-in.
+   */
+  askConnect: boolean;
   completed: boolean;
   completedAt?: string;
 
@@ -52,6 +67,12 @@ export interface WizardState {
   /// true for someone who tried and failed: only a skip suppresses the step on
   /// the next run.
   signInSkipped: boolean;
+  /** The post-sign-in vault pull ran and materialized what it pulled. */
+  vaultSynced: boolean;
+  /** Onboarding agent ids the pull materialized. */
+  syncedAgents: string[];
+  /** AI services with a session in a materialized browser profile. */
+  syncedServices: string[];
 
   // Fleet-Connect M6 — run-modes step.
   autostartEnabled: boolean;
@@ -107,6 +128,59 @@ export interface PlatformConnectionBody {
   reason?: string;
   /** The one sentence the completion screen shows, when there is one. */
   summary?: string;
+  /**
+   * What the post-sign-in vault pull brought onto this machine. Absent until
+   * that pull finishes, so a `signedIn` status without it is still syncing.
+   */
+  vaultSync?: VaultSyncBody;
+}
+
+/** The post-sign-in vault pull, as `platformConnection.vaultSync` reports it. */
+export interface VaultSyncBody {
+  /** The pull and the materialization both ran. */
+  synced: boolean;
+  syncedAgents: string[];
+  syncedBrowserProfiles: string[];
+  syncedServices: string[];
+  /** Why the sync was incomplete. Never fatal: sign-in still succeeded. */
+  error?: string;
+}
+
+/** What `POST /api/onboard/sign-in` answers while the grant is pending. */
+export interface SignInPromptBody {
+  verificationUri?: string;
+  verificationUriComplete?: string;
+  userCode?: string;
+}
+
+/** How an agent's credential was satisfied (`CredentialSource` in ah-core). */
+export type CredentialSource = 'vault-synced' | 'local-registry' | 'system-importable' | 'none';
+
+/** One agent as `GET /api/onboard/status` reports it. */
+export interface AgentStatusBody {
+  name: string;
+  installed: boolean;
+  authenticated: boolean;
+  /** Agent Harbor already holds the credential (vault or registry). */
+  already_synced?: boolean;
+  credential_source?: CredentialSource;
+  config_path?: string;
+}
+
+/** One AI service's session in a local browser profile. */
+export interface BrowserServiceBody {
+  service: string;
+  has_cookies: boolean;
+  /** The managed profile already holds a session for it (e.g. vault-synced). */
+  already_synced: boolean;
+}
+
+/** One local browser profile, as `GET /api/onboard/browser-profiles` reports it. */
+export interface BrowserProfileBody {
+  browser_name: string;
+  profile_name: string;
+  profile_path: string;
+  services: BrowserServiceBody[];
 }
 
 export interface OnboardingStatus {
@@ -136,12 +210,7 @@ export interface OnboardingStatus {
     path: string;
     version?: string;
   }>;
-  agents: Array<{
-    name: string;
-    installed: boolean;
-    authenticated: boolean;
-    config_path?: string;
-  }>;
+  agents: AgentStatusBody[];
   current_config?: {
     multiplexer?: string;
     agents: string[];
@@ -163,9 +232,18 @@ export class WizardStateManager {
   }
 
   /**
-   * Initialize wizard state from system status
+   * Initialize (or refresh) wizard state from the system status.
+   *
+   * Called when the wizard opens and again whenever a screen refreshes — most
+   * importantly after the connect step's sign-in, whose vault pull changes
+   * which later steps have anything to ask. The step plan is recomputed and
+   * folded into the run's (`planWizardSteps`), so only steps still ahead of
+   * the current one appear or disappear.
    */
-  async initialize(status: OnboardingStatus): Promise<WizardState> {
+  async initialize(
+    status: OnboardingStatus,
+    browserProfiles: BrowserProfileBody[] = [],
+  ): Promise<WizardState> {
     const platform = status.platform;
     let existingState = this.getState();
 
@@ -181,37 +259,26 @@ export class WizardStateManager {
       existingState = null;
     }
 
-    // Calculate which steps are needed
-    const needsDaemon =
-      platform === 'darwin' && (!status.daemon?.installed || !status.cli_symlink?.exists);
-    const needsFskit = platform === 'darwin' && !status.fskit_extension?.activated;
-
-    // Fleet-Connect M6: the two remaining decisions, included on the same terms
-    // as the TUI wizard's. Connect is skipped for a machine already signed in
-    // or one whose owner declined before — asking again is the nag the recorded
-    // skip exists to prevent. Run-modes is skipped only when BOTH of its
-    // toggles would be unavailable, never because one of them is.
-    const needsConnect = !status.platformConnection?.signedIn && !existingState?.signInSkipped;
-    const needsRunModes =
-      (status.modes?.autostart.available ?? false) ||
-      (status.modes?.acceptRemoteTasks.available ?? false);
-
-    // Calculate total steps (welcome + agent-setup + completion are always included)
-    let totalSteps = 3; // welcome, agent-setup, completion
-    if (needsDaemon) totalSteps++;
-    if (needsFskit) totalSteps++;
-    if (needsConnect) totalSteps++;
-    if (needsRunModes) totalSteps++;
-
-    // Determine starting step
-    let currentStep: WizardStep = 'welcome';
-    if (existingState && !existingState.completed) {
-      currentStep = existingState.currentStep;
-    }
+    const currentStep: WizardStep = existingState?.currentStep ?? 'welcome';
+    const { steps, askConnect } = planWizardSteps(
+      status,
+      browserProfiles,
+      existingState
+        ? {
+            steps: existingState.steps,
+            askConnect: existingState.askConnect,
+            currentStep,
+            signInSkipped: existingState.signInSkipped,
+          }
+        : null,
+    );
+    const vaultSync = status.platformConnection?.vaultSync;
 
     const initialState: WizardState = {
       currentStep,
-      totalSteps,
+      steps,
+      totalSteps: steps.length,
+      askConnect,
       completed: false,
       daemonInstallAttempted: existingState?.daemonInstallAttempted || false,
       daemonInstallSucceeded: status.daemon?.installed || false,
@@ -219,12 +286,17 @@ export class WizardStateManager {
       cliSymlinkSucceeded: status.cli_symlink?.exists || false,
       fskitActivationAttempted: existingState?.fskitActivationAttempted || false,
       fskitActivated: status.fskit_extension?.activated || false,
-      selectedAgents: status.current_config?.agents || [],
-      selectedMultiplexer: status.current_config?.multiplexer,
-      agentSetupComplete: false,
+      selectedAgents: existingState?.agentSetupComplete
+        ? existingState.selectedAgents
+        : status.current_config?.agents || [],
+      selectedMultiplexer: existingState?.selectedMultiplexer ?? status.current_config?.multiplexer,
+      agentSetupComplete: existingState?.agentSetupComplete || false,
       signInAttempted: existingState?.signInAttempted || false,
       signedIn: status.platformConnection?.signedIn || false,
       signInSkipped: existingState?.signInSkipped || false,
+      vaultSynced: vaultSync?.synced ?? existingState?.vaultSynced ?? false,
+      syncedAgents: vaultSync?.syncedAgents ?? existingState?.syncedAgents ?? [],
+      syncedServices: vaultSync?.syncedServices ?? existingState?.syncedServices ?? [],
       // Both toggles default ON, and an unavailable mode is never defaulted on
       // because it cannot be acted on.
       autostartEnabled:
@@ -279,163 +351,22 @@ export class WizardStateManager {
     this.saveState(newState);
   }
 
-  /**
-   * Get next step based on current state and platform
-   */
+  /** The step after `currentStep` in this run's plan, or `null` after the last. */
   getNextStep(currentStep: WizardStep, state: WizardState): WizardStep | null {
-    const { platform, daemonInstallSucceeded, cliSymlinkSucceeded, fskitActivated } = state;
-
-    switch (currentStep) {
-      case 'welcome':
-        // After welcome, check if system setup is needed (macOS only)
-        if (platform === 'darwin' && (!daemonInstallSucceeded || !cliSymlinkSucceeded)) {
-          return 'system-setup';
-        }
-        // Check if FSKit activation is needed (macOS only)
-        if (platform === 'darwin' && !fskitActivated) {
-          return 'fskit-activation';
-        }
-        // Otherwise go to agent setup
-        return 'agent-setup';
-
-      case 'system-setup':
-        // After system setup, check if FSKit activation is needed
-        if (platform === 'darwin' && !fskitActivated) {
-          return 'fskit-activation';
-        }
-        return 'agent-setup';
-
-      case 'fskit-activation':
-        return 'agent-setup';
-
-      case 'agent-setup':
-        return this.firstFleetStep(state) ?? 'completion';
-
-      case 'connect-account':
-        // Whether the run-modes step follows is re-decided here rather than
-        // read off the plan: the user may have just signed in, which is
-        // exactly what makes the remote-tasks toggle usable.
-        return this.needsRunModes(state) ? 'run-modes' : 'completion';
-
-      case 'run-modes':
-        return 'completion';
-
-      case 'completion':
-        return null; // No more steps
-
-      default:
-        return null;
-    }
+    return nextStepIn(state.steps ?? [], currentStep);
   }
 
   /**
-   * Whether this machine still has a sign-in question to answer.
-   *
-   * A machine that is signed in has nothing to ask, and one whose owner
-   * already declined must not be asked again — that is the nag the recorded
-   * skip exists to prevent.
-   */
-  private needsConnect(state: WizardState): boolean {
-    return !state.signedIn && !state.signInSkipped;
-  }
-
-  /**
-   * Whether the run-modes step has anything to ask about.
-   *
-   * Skipped only when BOTH toggles would be unavailable, never because one of
-   * them is: a single disabled toggle still renders, with its reason.
-   */
-  private needsRunModes(state: WizardState): boolean {
-    return state.autostartAvailable || state.acceptRemoteTasksAvailable;
-  }
-
-  /** The first fleet step that runs, if any. */
-  private firstFleetStep(state: WizardState): WizardStep | null {
-    if (this.needsConnect(state)) return 'connect-account';
-    if (this.needsRunModes(state)) return 'run-modes';
-    return null;
-  }
-
-  /**
-   * Get previous step
+   * The step before `currentStep`, or `null` on the first. A connect step
+   * whose sign-in succeeded is passed over (see `previousStepIn`).
    */
   getPreviousStep(currentStep: WizardStep, state: WizardState): WizardStep | null {
-    const { platform, daemonInstallSucceeded, cliSymlinkSucceeded, fskitActivated } = state;
-
-    switch (currentStep) {
-      case 'welcome':
-        return null; // First step
-
-      case 'system-setup':
-        return 'welcome';
-
-      case 'fskit-activation':
-        // Go back to system-setup if it was shown
-        if (platform === 'darwin' && (!daemonInstallSucceeded || !cliSymlinkSucceeded)) {
-          return 'system-setup';
-        }
-        return 'welcome';
-
-      case 'agent-setup':
-        // Go back to FSKit if it was shown
-        if (platform === 'darwin' && !fskitActivated) {
-          return 'fskit-activation';
-        }
-        // Go back to system-setup if it was shown
-        if (platform === 'darwin' && (!daemonInstallSucceeded || !cliSymlinkSucceeded)) {
-          return 'system-setup';
-        }
-        return 'welcome';
-
-      case 'connect-account':
-        return 'agent-setup';
-
-      case 'run-modes':
-        return this.needsConnect(state) ? 'connect-account' : 'agent-setup';
-
-      case 'completion':
-        if (this.needsRunModes(state)) return 'run-modes';
-        if (this.needsConnect(state)) return 'connect-account';
-        return 'agent-setup';
-
-      default:
-        return null;
-    }
+    return previousStepIn(state.steps ?? [], currentStep, state.signedIn);
   }
 
-  /**
-   * Calculate current step number for display (1-indexed)
-   */
+  /** The 1-based number "Step X of Y" shows for `currentStep`. */
   getCurrentStepNumber(currentStep: WizardStep, state: WizardState): number {
-    let stepNumber = 1;
-
-    // Welcome is always step 1
-    if (currentStep === 'welcome') return 1;
-    stepNumber++;
-
-    // System setup (macOS only, if needed)
-    const needsSystemSetup =
-      state.platform === 'darwin' && (!state.daemonInstallSucceeded || !state.cliSymlinkSucceeded);
-    if (needsSystemSetup) {
-      if (currentStep === 'system-setup') return stepNumber;
-      stepNumber++;
-    }
-
-    // FSKit activation (macOS only, if needed)
-    const needsFskit = state.platform === 'darwin' && !state.fskitActivated;
-    if (needsFskit) {
-      if (currentStep === 'fskit-activation') return stepNumber;
-      stepNumber++;
-    }
-
-    // Agent setup
-    if (currentStep === 'agent-setup') return stepNumber;
-    stepNumber++;
-
-    // Completion
-    if (currentStep === 'completion') return stepNumber;
-
-    return stepNumber;
+    return stepNumberIn(state.steps ?? [], currentStep);
   }
 
   /**

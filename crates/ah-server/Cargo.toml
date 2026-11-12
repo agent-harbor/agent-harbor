@@ -76,6 +76,7 @@ url = { workspace = true }
 # it, proving the cross-machine leg of `--remote-via-daemon`.
 ah-connectivity = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
+ah-process-output = { workspace = true }
 # Self dev-dependency so `cargo test -p ah-server` compiles (and therefore runs)
 # the unit tests inside the optional `test_support` module. Without it the
 # module is cfg'd out of the test build and its regression coverage silently

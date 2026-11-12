@@ -6,6 +6,7 @@
 //! teardown could conceal survivors.
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -336,7 +337,7 @@ fn command_supervisor_reexec_survives_unlinked_image() {
     std::fs::copy(env!("CARGO_BIN_EXE_ah-plugin-host-fixture"), &executable).unwrap();
     let output = Command::new(&executable)
         .arg("--test-deleted-supervisor-image")
-        .output()
+        .reliable_output()
         .unwrap();
     let (mut log, path) = tempfile::Builder::new()
         .prefix("upgrade-")
@@ -445,7 +446,7 @@ finally:
 "#;
     let output = Command::new("python3")
         .args(["-c", script, env!("CARGO_BIN_EXE_ah-plugin-host-fixture")])
-        .output()
+        .reliable_output()
         .unwrap();
     let logs = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-supervisor");
     std::fs::create_dir_all(&logs).unwrap();
@@ -532,7 +533,7 @@ finally:
     let output = Command::new("python3")
         .args(["-c", script, env!("CARGO_BIN_EXE_ah-plugin-host-fixture")])
         .arg(temp.path().join("pids"))
-        .output()
+        .reliable_output()
         .unwrap();
     let logs = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-supervisor");
     std::fs::create_dir_all(&logs).unwrap();
@@ -567,7 +568,7 @@ fn command_supervisor_names_a_command_it_cannot_start() {
             .arg(&program)
             .arg("argument")
             .stdin(Stdio::null())
-            .output()
+            .reliable_output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(

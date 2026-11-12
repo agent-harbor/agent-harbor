@@ -449,7 +449,7 @@ async fn try_record_local_snapshot(
     let db = ah_local_db::Database::open_sqlite_path_with_migration_lock_wait(
         &db_path,
         &Default::default(),
-        ah_local_db::MigrationLockWait::AtMost(crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT),
+        ah_local_db::MigrationLockWait::AtMost(crate::run_sessions::launch_database_lock_wait()),
     )
     .await?;
     let Some(org_id) =

@@ -701,6 +701,136 @@ fn the_viewer_draws_a_character_with_vs16_two_columns_wide() {
         [" ", "Z", "X"].map(String::from),
         "the character written into the second column is shown: {row:?}"
     );
+    // In the agent's last column the character has no second column: the
+    // recorder keeps it one column wide, and the viewer draws it there
+    // without its selector, inside the pane, and the row is otherwise
+    // unchanged.
+    rig.agent_writes("\x1b[4;1Habc\x1b[4;40H\u{26a0}\u{fe0f}".as_bytes());
+    rig.frame();
+    let row = rig.buffer_symbols(3, 37, 3);
+    assert_eq!(
+        row,
+        [" ", " ", "\u{26a0}"].map(String::from),
+        "the sign in the last column is drawn one column wide: {row:?}"
+    );
+    assert_eq!(
+        rig.outer.screen().cell(3, 39).map(|c| c.contents().to_string()).as_deref(),
+        Some("\u{26a0}"),
+        "the outer pane shows the sign in its last column"
+    );
+}
+
+/// An emoji ZWJ sequence, an emoji with a skin-tone modifier and a flag are
+/// each one wide cell in the recorder's model (`specs/ah-agent-record.md`
+/// § 7.2, "Where the parser follows xterm"), and the viewer draws each whole
+/// in that cell, which ratatui lays out two columns wide as one grapheme, so
+/// the text after it is where tmux (two columns) puts it. Drawing only the
+/// cell's first character drew the heart one column wide, and the rest of
+/// the line one column left.
+#[test]
+fn the_viewer_draws_an_emoji_cluster_two_columns_wide() {
+    let mut rig = Rig::new(
+        "the_viewer_draws_an_emoji_cluster_two_columns_wide",
+        40,
+        6,
+        100,
+    );
+    let clusters = [
+        ("\u{2764}\u{fe0f}\u{200d}\u{1f525}", "Hot"),
+        ("\u{1f44d}\u{1f3fd}", "Yes"),
+        ("\u{1f1e7}\u{1f1ec}", "Bul"),
+        ("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", "Fam"),
+    ];
+    let text: Vec<String> =
+        clusters.iter().map(|(cluster, word)| format!("  {cluster} {word}")).collect();
+    rig.agent_writes(format!("\x1b[H{}", text.join("\r\n")).as_bytes());
+    rig.assert_pane_shows_agent_screen("emoji clusters");
+    for (row, (cluster, word)) in clusters.iter().enumerate() {
+        let row = u16::try_from(row).unwrap();
+        // Cells 2-3 are the cluster (ratatui leaves the second one blank),
+        // 4 the space after it.
+        let symbols = rig.buffer_symbols(row, 2, 6);
+        let letters: Vec<String> = word.chars().map(String::from).collect();
+        assert_eq!(
+            (symbols[0].as_str(), symbols[2].as_str(), &symbols[3..]),
+            (*cluster, " ", &letters[..]),
+            "the cluster covers two cells, the text follows after: {symbols:?}"
+        );
+        assert_eq!(
+            rig.outer.screen().cell(row, 5).map(|c| c.contents().to_string()),
+            Some(letters[0].clone()),
+            "the outer pane has the word two columns after the cluster"
+        );
+    }
+    // A flag from the agent's last column: the recorder keeps it one column
+    // wide, and the viewer draws its first regional indicator there, one
+    // column wide, inside the pane.
+    rig.agent_writes("\x1b[5;1Habc\x1b[5;40H\u{1f1e7}\u{1f1ec}".as_bytes());
+    rig.frame();
+    let row = rig.buffer_symbols(4, 37, 3);
+    assert_eq!(
+        row,
+        [" ", " ", "\u{1f1e7}"].map(String::from),
+        "the flag in the last column is drawn one column wide: {row:?}"
+    );
+}
+
+/// The viewer draws a line of any width the agent's terminal has. It
+/// re-parses each formatted line in a parser one row high, which was 1000
+/// columns wide whatever the agent's width: a line past column 999 wrapped
+/// in it, and the wrap panicked, in release builds too
+/// (`issues/2026-11-09-the-session-viewers-line-parser-panics-on-a-row-wider-than-1000-columns.org`).
+#[test]
+fn the_viewer_draws_a_line_wider_than_1000_columns() {
+    let mut rig = Rig::new(
+        "the_viewer_draws_a_line_wider_than_1000_columns",
+        1200,
+        4,
+        100,
+    );
+    let line: String = (0..1150).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+    rig.agent_writes(format!("\x1b[H{line}\r\nnext").as_bytes());
+    rig.assert_pane_shows_agent_screen("a line 1150 columns wide");
+    let tail: Vec<String> = line[1100..1105].chars().map(String::from).collect();
+    assert_eq!(
+        rig.buffer_symbols(0, 1100, 5),
+        tail,
+        "the line's columns past 1000 are drawn where the agent wrote them"
+    );
+}
+
+/// A line of the frame scrollback keeps the width the agent's terminal had
+/// when it was captured, and the viewer draws it from its start after the
+/// terminal has narrowed. A full reset (`ESC c`) keeps the screen's lines
+/// above the new one, formatted 1500 columns wide; after a resize to 1200
+/// columns, a parser as wide as the terminal (and no narrower than 1000)
+/// wrapped the 1400-column line and drew its last 200 columns from column 0.
+#[test]
+fn the_viewer_draws_a_frame_scrollback_line_wider_than_the_terminal_now() {
+    let mut rig = Rig::new(
+        "the_viewer_draws_a_frame_scrollback_line_wider_than_the_terminal_now",
+        1500,
+        4,
+        100,
+    );
+    let line: String = (0..1400).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+    rig.agent_writes(format!("\x1b[H{line}\x1bc").as_bytes());
+    let (cols, rows) = rig.outer_resized(1200, 4);
+    rig.pty_resized(cols, rows);
+    rig.session.native_mut().scroll_up(100);
+    rig.frame();
+    let start: Vec<String> = line[..5].chars().map(String::from).collect();
+    assert_eq!(
+        rig.buffer_symbols(0, 0, 5),
+        start,
+        "the line is drawn from its start"
+    );
+    let end: Vec<String> = line[1195..1200].chars().map(String::from).collect();
+    assert_eq!(
+        rig.buffer_symbols(0, 1195, 5),
+        end,
+        "the line's columns up to the viewer's width are where the agent wrote them"
+    );
 }
 
 // ---------------------------------------------------------------------------

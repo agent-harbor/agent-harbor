@@ -280,6 +280,28 @@ impl vt100::Callbacks for TermCallbacks {
     }
 }
 
+/// A line of the frame scrollback as the vt100 formatter wrote it, with the
+/// column count of the screen it was formatted from. The terminal can be
+/// resized after the line was captured, and the line keeps its own width: a
+/// consumer that parses it again needs a parser at least that wide, or the
+/// line wraps there and its start is lost
+/// (`issues/2026-11-09-the-session-viewers-line-parser-panics-on-a-row-wider-than-1000-columns.org`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FormattedLine {
+    bytes: Vec<u8>,
+    cols: u16,
+}
+
+impl FormattedLine {
+    /// Row `row` (a global index: scrollback, then visible rows) of `screen`.
+    fn of_row(screen: &vt100::Screen, row: usize) -> Self {
+        Self {
+            bytes: screen.row_by_global_index_formatted(row),
+            cols: screen.size().1,
+        }
+    }
+}
+
 /// TerminalState maintains accurate terminal state by processing events chronologically
 ///
 /// This state machine processes PTY data and snapshot events in the exact order they
@@ -323,7 +345,7 @@ pub struct TerminalState {
     /// precede the parser's scrollback, in the absolute numbering as in time, and count
     /// toward the same cap ([`Self::scrollback_cap`]): the oldest frame lines are
     /// discarded first (`specs/ah-agent-record.md` section 7.7).
-    frame_scrollback_formatted: Vec<Vec<u8>>,
+    frame_scrollback_formatted: Vec<FormattedLine>,
     /// Plain-text version of frame_scrollback for text-mode callers.
     frame_scrollback_plain: Vec<String>,
     /// Last captured (trimmed) screen frame, stored for overlap detection.
@@ -334,7 +356,7 @@ pub struct TerminalState {
     /// append the non-overlapping "new" lines to avoid massive duplication.
     last_captured_frame_plain: Option<Vec<String>>,
     /// Formatted (ANSI) version of `last_captured_frame_plain`.
-    last_captured_frame_formatted: Option<Vec<Vec<u8>>>,
+    last_captured_frame_formatted: Option<Vec<FormattedLine>>,
     /// The main screen as it was when the program switched to the alternate
     /// screen, as bytes that redraw it (its visible contents, then its cursor
     /// position), or `None` while the program is on the main screen.
@@ -362,9 +384,6 @@ pub struct TerminalState {
     /// Finds each full reset (`ESC c`) in the bytes the parser is fed, so the
     /// held lines can be kept across it ([`Self::keep_held_lines_across_full_reset`]).
     full_reset_scan: FullResetScan,
-    /// Finds where the parser's model of the cursor differs from xterm's
-    /// and tmux's, in the bytes the parser is fed ([`Self::feed_parser`]).
-    divergence_scan: DivergenceScan,
     /// The start of an alternate-screen switch at the end of the last PTY
     /// read, held back until the next read completes it or shows it is
     /// something else ([`Self::process_data`]).
@@ -415,144 +434,6 @@ impl FullResetScan {
                 false
             }
         }
-    }
-}
-
-/// Finds, in the bytes the parser is fed, the two places where the vt100
-/// parser's model of the cursor differs from xterm and tmux
-/// (`specs/ah-agent-record.md` § 7.2, "Where the parser follows xterm"), so
-/// [`TerminalState::feed_parser`] can correct the parser right after them:
-///
-/// - the end of a plain cursor up or down (`CSI Ps A`, `CSI Ps B`, with only
-///   digits and `;` as parameters), which in the parser keeps a pending wrap;
-/// - a VARIATION SELECTOR-16 (U+FE0F, UTF-8 `EF B8 8F`) printed as text,
-///   which the parser appends to the character before it without widening it.
-///
-/// It follows the parser's states closely enough to tell text from the
-/// contents of escape sequences and strings (OSC, DCS, APC, PM, SOS), across
-/// the PTY reads that split them (<https://vt100.net/emu/dec_ansi_parser>).
-#[derive(Debug, Clone, Default)]
-struct DivergenceScan {
-    state: DivergenceScanState,
-    /// The CSI sequence being scanned has no private marker and no
-    /// intermediate bytes.
-    plain_csi: bool,
-    /// How many bytes of U+FE0F's UTF-8 encoding have been seen as text.
-    selector_bytes: u8,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum DivergenceScanState {
-    #[default]
-    Ground,
-    Escape,
-    EscapeIntermediate,
-    Csi,
-    /// An OSC, DCS, APC, PM or SOS string.
-    String,
-    /// An `ESC` in a string: `ESC \\` ends it, anything else ends it and
-    /// starts an escape sequence.
-    StringEscape,
-}
-
-/// Where [`DivergenceScan`] asks for a correction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Divergence {
-    /// A plain `CSI A` or `CSI B` ended.
-    VerticalMove,
-    /// A U+FE0F was printed.
-    VariationSelector16,
-}
-
-impl DivergenceScan {
-    /// Scan one byte the parser is about to be fed; `Some` when the parser
-    /// needs a correction once it has processed this byte.
-    fn scan(&mut self, byte: u8) -> Option<Divergence> {
-        use DivergenceScanState as S;
-        match self.state {
-            S::Ground => {
-                if byte == 0x1b {
-                    self.selector_bytes = 0;
-                    self.state = S::Escape;
-                    return None;
-                }
-                self.selector_bytes = match (self.selector_bytes, byte) {
-                    (_, 0xef) => 1,
-                    (1, 0xb8) => 2,
-                    (2, 0x8f) => {
-                        self.selector_bytes = 0;
-                        return Some(Divergence::VariationSelector16);
-                    }
-                    _ => 0,
-                };
-                None
-            }
-            S::Escape => {
-                self.escape(byte);
-                None
-            }
-            S::EscapeIntermediate => {
-                match byte {
-                    0x1b => self.state = S::Escape,
-                    0x18 | 0x1a | 0x30..=0x7e => self.state = S::Ground,
-                    _ => {}
-                }
-                None
-            }
-            S::Csi => match byte {
-                b'0'..=b'9' | b';' => None,
-                0x3a..=0x3f | 0x20..=0x2f => {
-                    self.plain_csi = false;
-                    None
-                }
-                0x40..=0x7e => {
-                    self.state = S::Ground;
-                    (self.plain_csi && matches!(byte, b'A' | b'B'))
-                        .then_some(Divergence::VerticalMove)
-                }
-                0x1b => {
-                    self.state = S::Escape;
-                    None
-                }
-                0x18 | 0x1a => {
-                    self.state = S::Ground;
-                    None
-                }
-                _ => None,
-            },
-            S::String => {
-                match byte {
-                    0x07 | 0x18 | 0x1a => self.state = S::Ground,
-                    0x1b => self.state = S::StringEscape,
-                    _ => {}
-                }
-                None
-            }
-            S::StringEscape => {
-                if byte == b'\\' {
-                    self.state = S::Ground;
-                } else {
-                    self.escape(byte);
-                }
-                None
-            }
-        }
-    }
-
-    /// The byte after an `ESC`.
-    fn escape(&mut self, byte: u8) {
-        use DivergenceScanState as S;
-        self.state = match byte {
-            b'[' => {
-                self.plain_csi = true;
-                S::Csi
-            }
-            b']' | b'P' | b'_' | b'^' | b'X' => S::String,
-            0x1b => S::Escape,
-            0x20..=0x2f => S::EscapeIntermediate,
-            0x00..=0x1f | 0x7f..=0xff if byte != 0x18 && byte != 0x1a => S::Escape,
-            _ => S::Ground,
-        };
     }
 }
 
@@ -727,7 +608,6 @@ impl TerminalState {
             scrollback_cap: scrollback,
             frame_lines_dropped: 0,
             full_reset_scan: FullResetScan::default(),
-            divergence_scan: DivergenceScan::default(),
             alternate_screen_pending: Vec::new(),
         }
     }
@@ -861,7 +741,7 @@ impl TerminalState {
         let parser_lines = screen.used_scrollback_lines() + screen.size().0 as usize;
         for row in 0..parser_lines {
             self.frame_scrollback_plain.push(screen.row_by_global_index(row));
-            self.frame_scrollback_formatted.push(screen.row_by_global_index_formatted(row));
+            self.frame_scrollback_formatted.push(FormattedLine::of_row(screen, row));
         }
         self.frame_lines_dropped += screen.dropped_off_scrollback_lines();
         self.last_captured_frame_plain = None;
@@ -901,13 +781,10 @@ impl TerminalState {
             self.capture_frame_to_scrollback();
         }
         let redraw = saved.redraw(self.parser.screen());
-        // The redraw draws cells already corrected, so it bypasses
-        // `feed_parser`.
         self.parser.process(&redraw);
         // The redraw ends with a complete sequence, so whatever escape the
         // program's last bytes left open is over: a `c` next is printed.
         self.full_reset_scan = FullResetScan::default();
-        self.divergence_scan = DivergenceScan::default();
         self.indicator_lines_computed = false;
         for snapshot in &mut self.snapshots {
             snapshot.indicator_line = None;
@@ -945,7 +822,7 @@ impl TerminalState {
                 // Process any data before the first boundary (e.g. trailing bytes
                 // from a previous incomplete write).
                 if positions[0] > 0 {
-                    self.feed_parser(&filtered[..positions[0]]);
+                    self.parser.process(&filtered[..positions[0]]);
                 }
 
                 for (i, &pos) in positions.iter().enumerate() {
@@ -960,7 +837,7 @@ impl TerminalState {
                     }
 
                     let segment_end = positions.get(i + 1).copied().unwrap_or(filtered.len());
-                    self.feed_parser(&filtered[pos..segment_end]);
+                    self.parser.process(&filtered[pos..segment_end]);
                 }
                 return;
             }
@@ -971,75 +848,7 @@ impl TerminalState {
             }
         }
 
-        self.feed_parser(filtered);
-    }
-
-    /// Feed the program's bytes to the parser, correcting it where it
-    /// differs from xterm and tmux ([`DivergenceScan`];
-    /// `specs/ah-agent-record.md` § 7.2, "Where the parser follows xterm").
-    /// A cell-diff renderer (Claude Code's fullscreen one) writes only the
-    /// cells that changed since its last frame, so every cell the parser
-    /// places differently from the agent's terminal would stay wrong on the
-    /// viewer's screen until that cell changed again.
-    fn feed_parser(&mut self, data: &[u8]) {
-        let mut start = 0;
-        for (i, &byte) in data.iter().enumerate() {
-            if let Some(divergence) = self.divergence_scan.scan(byte) {
-                self.parser.process(&data[start..=i]);
-                start = i + 1;
-                self.correct_divergence(divergence);
-            }
-        }
-        if start < data.len() {
-            self.parser.process(&data[start..]);
-        }
-    }
-
-    /// Correct the parser right after `divergence`.
-    fn correct_divergence(&mut self, divergence: Divergence) {
-        let screen = self.parser.screen();
-        let (_, cols) = screen.size();
-        let (row, col) = screen.cursor_position();
-        match divergence {
-            // A character in the last column leaves the cursor past it, a
-            // pending wrap, and the parser's cursor up and down keep it
-            // there. xterm and tmux end the wait in the last column of the
-            // row moved to (CHA to the last column).
-            Divergence::VerticalMove => {
-                if col >= cols {
-                    self.parser.process(format!("\x1b[{cols}G").as_bytes());
-                }
-            }
-            // The parser appends U+FE0F to the character before it and
-            // keeps that character's width; `unicode-width`, tmux and the
-            // agents count an emoji base with it two columns. Print a space
-            // into its second column, over whatever was there, with the
-            // character's attributes, so the next character goes where the
-            // agent's terminal puts it. A character in the last column has
-            // no second column: it stays one column wide and, as in tmux,
-            // the pending wrap ends with the cursor on it (CHA to the last
-            // column), so the next character is printed over it.
-            Divergence::VariationSelector16 => {
-                if col == 0 {
-                    return;
-                }
-                let Some(cell) = screen.cell(row, col.min(cols) - 1) else {
-                    return;
-                };
-                let widened = !cell.is_wide()
-                    && !cell.is_wide_continuation()
-                    && cell.contents().ends_with('\u{fe0f}')
-                    && unicode_width::UnicodeWidthStr::width(cell.contents()) == 2;
-                if !widened {
-                    return;
-                }
-                if col >= cols {
-                    self.parser.process(format!("\x1b[{cols}G").as_bytes());
-                } else {
-                    self.parser.process(b" ");
-                }
-            }
-        }
+        self.parser.process(filtered);
     }
 
     /// Set callbacks with a write_reply function for PTY interaction
@@ -1191,10 +1000,10 @@ impl TerminalState {
         // This is reasonably small (<= terminal rows), so O(n^2) overlap checks
         // are fine and keep the logic simple and robust.
         let mut new_plain: Vec<String> = Vec::with_capacity(rows);
-        let mut new_formatted: Vec<Vec<u8>> = Vec::with_capacity(rows);
+        let mut new_formatted: Vec<FormattedLine> = Vec::with_capacity(rows);
         for r in 0..rows {
             new_plain.push(screen.row_by_global_index(r));
-            new_formatted.push(screen.row_by_global_index_formatted(r));
+            new_formatted.push(FormattedLine::of_row(screen, r));
         }
 
         // Trim trailing blank rows — cursor-addressed TUI apps often leave the
@@ -1327,9 +1136,8 @@ impl TerminalState {
                                     for (idx, line) in new_plain.iter().enumerate() {
                                         self.frame_scrollback_plain[start + idx] = line.clone();
                                     }
-                                    for (idx, bytes) in new_formatted.iter().enumerate() {
-                                        self.frame_scrollback_formatted[start + idx] =
-                                            bytes.clone();
+                                    for (idx, line) in new_formatted.iter().enumerate() {
+                                        self.frame_scrollback_formatted[start + idx] = line.clone();
                                     }
                                 } else {
                                     // Defensive fallback: if the doc is shorter than the frame,
@@ -1434,9 +1242,75 @@ impl TerminalState {
         let idx = line_idx.as_usize();
         let fs_len = self.frame_scrollback_formatted.len();
         if idx < fs_len {
-            return self.frame_scrollback_formatted[idx].clone();
+            return self.frame_scrollback_formatted[idx].bytes.clone();
         }
         self.parser.screen().row_by_global_index_formatted(idx - fs_len)
+    }
+
+    /// The column count [`Self::line_content_formatted`] wrote the line at.
+    ///
+    /// A line of the frame scrollback keeps the width the terminal had when
+    /// it was captured, which can differ from the width now; every other
+    /// line has the terminal's current width (the parser cuts its own
+    /// scrollback to it on a resize).
+    pub fn line_formatted_cols(&self, line_idx: InMemoryLineIndex) -> u16 {
+        self.frame_scrollback_formatted
+            .get(line_idx.as_usize())
+            .map_or_else(|| self.parser.screen().size().1, |line| line.cols)
+    }
+
+    /// Every line held in memory (the frame scrollback, the parser's
+    /// scrollback and the screen), formatted and joined with `CR LF`.
+    /// Replayed into a fresh parser as wide as the terminal is now, it
+    /// rebuilds one row per held line, each as the session viewer draws it.
+    ///
+    /// A line of the frame scrollback keeps the width the terminal had when
+    /// it was captured ([`Self::line_formatted_cols`]), which can be wider
+    /// than now. Printed whole, such a line would wrap into an extra row and
+    /// move every row after it down one. Instead it is parsed again in a
+    /// parser one row high at its own width, and only its first columns, as
+    /// many as the terminal has now, are formatted. The viewer draws it cut
+    /// there too. A wide character whose second column falls past the cut is
+    /// left out: printed in the last column it would not fit, and the parser
+    /// would move it to the next row
+    /// (`issues/2026-11-09-the-terminal-snapshot-replays-wrap-a-frame-scrollback-line-wider-than-the-terminal-now.org`).
+    ///
+    /// The formatter writes a line's attributes as changes from the defaults
+    /// and leaves its last ones set, so each line is followed by an SGR reset:
+    /// otherwise the next line's cells with the default attributes, and the
+    /// blank cells it erases, would take the colours a line ended in (a line
+    /// cut inside coloured text, or as wide as the terminal with coloured
+    /// last cells).
+    pub fn snapshot_formatted(&self) -> Vec<u8> {
+        // SGR 0: every attribute back to its default (ECMA-48 8.3.117).
+        const SGR_RESET: &[u8] = b"\x1b[m";
+        let cols = self.parser.screen().size().1;
+        let mut out = Vec::new();
+        for i in 0..self.total_output_lines_in_memory() {
+            if i > 0 {
+                out.extend_from_slice(b"\r\n");
+            }
+            let idx = InMemoryLineIndex(i);
+            let formatted = self.line_content_formatted(idx);
+            let line_cols = self.line_formatted_cols(idx);
+            if line_cols <= cols {
+                out.extend_from_slice(&formatted);
+                out.extend_from_slice(SGR_RESET);
+                continue;
+            }
+            let mut line = vt100::Parser::new(1, line_cols, 0);
+            line.process(&formatted);
+            let screen = line.screen();
+            // A wide cell starting in the last column kept has its second
+            // column past the cut.
+            let last = cols.saturating_sub(1);
+            let straddles = screen.cell(0, last).is_some_and(vt100::Cell::is_wide);
+            let width = if straddles { last } else { cols };
+            let row = screen.rows_formatted(0, width).next().unwrap_or_default();
+            out.extend_from_slice(&row);
+            out.extend_from_slice(SGR_RESET);
+        }
+        out
     }
 
     /// Convert an absolute LineIndex to an InMemoryLineIndex if the line is still in memory
@@ -1476,6 +1350,13 @@ impl TerminalState {
     pub fn line_content_by_line_index_formatted(&self, line_idx: LineIndex) -> Option<Vec<u8>> {
         self.line_index_to_in_memory(line_idx)
             .map(|in_memory_idx| self.line_content_formatted(in_memory_idx))
+    }
+
+    /// [`Self::line_formatted_cols`] by absolute LineIndex. Returns None if
+    /// the line is no longer in memory.
+    pub fn line_formatted_cols_by_line_index(&self, line_idx: LineIndex) -> Option<u16> {
+        self.line_index_to_in_memory(line_idx)
+            .map(|in_memory_idx| self.line_formatted_cols(in_memory_idx))
     }
 
     /// Add a snapshot associated with a specific position (for live recording)
@@ -8454,11 +8335,65 @@ mod tests {
     }
 
     /// `specs/ah-agent-record.md` § 7.2, "Where the parser follows xterm":
+    /// IND (`ESC D`) moves the cursor down one row and keeps its column, and
+    /// NEL (`ESC E`) also returns it to column 1, as tmux 3.6a does with
+    /// these bytes on an 8x20 screen. After a character in the last column
+    /// IND, like LF, keeps the cursor waiting to wrap, so the next character
+    /// wraps one row further; NEL's carriage return ends the wait. The fork
+    /// ignored both, so the next character was printed on the same row, or
+    /// wrapped onto the row right below a last-column character.
+    #[test]
+    fn ind_and_nel_move_down_as_in_tmux() {
+        let mut log = TestLog::new("ind_and_nel_move_down_as_in_tmux");
+        let full = "abcdefghijklmnopqrst";
+        for (name, bytes, expected_rows, cursor) in [
+            (
+                "IND, middle",
+                "\x1b[3;5Hab\x1bDX".to_string(),
+                vec![(2, "    ab".to_string()), (3, "      X".to_string())],
+                (3u16, 7u16),
+            ),
+            (
+                "IND, after a last-column character",
+                format!("\x1b[3;1H{full}\x1bDX"),
+                vec![(2, full.to_string()), (4, "X".to_string())],
+                (4, 1),
+            ),
+            (
+                "NEL, middle",
+                "\x1b[3;5Hab\x1bEX".to_string(),
+                vec![(2, "    ab".to_string()), (3, "X".to_string())],
+                (3, 1),
+            ),
+            (
+                "NEL, after a last-column character",
+                format!("\x1b[3;1H{full}\x1bEX"),
+                vec![(2, full.to_string()), (3, "X".to_string())],
+                (3, 1),
+            ),
+        ] {
+            let mut state = TerminalState::new_with_scrollback(8, 20, 100);
+            state.process_data(bytes.as_bytes());
+            let rows = visible_rows(&state);
+            let position = state.parser().screen().cursor_position();
+            log.record(&format!("{name}: {rows:?}, cursor {position:?}"));
+            let mut expected = vec![String::new(); 8];
+            for (row, text) in expected_rows {
+                expected[row] = text;
+            }
+            assert_eq!(rows, expected, "{name}: the screen tmux shows");
+            assert_eq!(position, cursor, "{name}: the cursor where tmux has it");
+        }
+    }
+
+    /// `specs/ah-agent-record.md` § 7.2, "Where the parser follows xterm":
     /// an emoji base with VARIATION SELECTOR-16 is two columns wide, as in
     /// tmux 3.6, Claude Code and `unicode-width`: the text after it starts
-    /// two columns on. A character that is already wide, or one without an
-    /// emoji presentation, keeps its width, and so does a character in the
-    /// last column.
+    /// two columns on. The parser makes it a wide cell, so text taken from
+    /// the screen has it once, with no blank after it. A character that is
+    /// already wide, or one that with the selector is not an emoji
+    /// presentation sequence (`a` U+FE0F), keeps its width, and so does a
+    /// character in the last column.
     #[test]
     fn a_character_with_vs16_takes_two_columns() {
         let mut log = TestLog::new("a_character_with_vs16_takes_two_columns");
@@ -8468,8 +8403,10 @@ mod tests {
         state.process_data("\u{26a0}\u{fe0f}X".as_bytes());
         let row = cells(&state, 0, 4);
         log.record(&format!("warning sign: {row:?}"));
-        assert_eq!(row, ["\u{26a0}\u{fe0f}", " ", "X", "Z"]);
+        assert_eq!(row, ["\u{26a0}\u{fe0f}", "<wide>", "X", "Z"]);
+        assert!(state.parser().screen().cell(0, 0).expect("cell").is_wide());
         assert_eq!(state.parser().screen().cursor_position(), (0, 3));
+        assert_eq!(visible_rows(&state)[0], "\u{26a0}\u{fe0f}XZZZ");
 
         // The selector cut from its base between two reads, and cut inside
         // its own UTF-8 bytes.
@@ -8480,14 +8417,17 @@ mod tests {
         state.process_data(&bytes[5..]);
         let row = cells(&state, 0, 3);
         log.record(&format!("check mark, cut: {row:?}"));
-        assert_eq!(row, ["\u{2714}\u{fe0f}", " ", "X"]);
+        assert_eq!(row, ["\u{2714}\u{fe0f}", "<wide>", "X"]);
 
         // Already wide: no extra column.
         let mut state = TerminalState::new_with_scrollback(6, 20, 100);
         state.process_data("\u{1f600}\u{fe0f}X".as_bytes());
         assert_eq!(cells(&state, 0, 3), ["\u{1f600}\u{fe0f}", "<wide>", "X"]);
 
-        // No emoji presentation: one column, as unicode-width counts it.
+        // Not an emoji presentation sequence: one column, as unicode-width
+        // counts it. tmux 3.6 makes it two columns; the recorder keeps one
+        // on purpose, so the viewer's line is not shifted
+        // (`specs/ah-agent-record.md` § 7.2).
         let mut state = TerminalState::new_with_scrollback(6, 20, 100);
         state.process_data("a\u{fe0f}X".as_bytes());
         assert_eq!(cells(&state, 0, 2), ["a\u{fe0f}", "X"]);
@@ -8515,7 +8455,79 @@ mod tests {
         // In an OSC string (a window title), the selector draws nothing.
         let mut state = TerminalState::new_with_scrollback(6, 20, 100);
         state.process_data("\u{26a0}\u{fe0f}\x1b]0;t\u{26a0}\u{fe0f}\x07X".as_bytes());
-        assert_eq!(cells(&state, 0, 3), ["\u{26a0}\u{fe0f}", " ", "X"]);
+        assert_eq!(cells(&state, 0, 3), ["\u{26a0}\u{fe0f}", "<wide>", "X"]);
+    }
+
+    /// `specs/ah-agent-record.md` § 7.2, "Where the parser follows xterm":
+    /// an emoji ZWJ sequence, an emoji with a skin-tone modifier and a flag
+    /// are each one extended grapheme cluster, two columns wide as a whole
+    /// in tmux 3.6a and in `unicode-width`, by which the viewer lays the
+    /// line out. The parser puts each in one wide cell, so the text after
+    /// it starts two columns on; it gave every emoji in them a cell of its
+    /// own (four or six columns). A flag in the last column stays one
+    /// column wide there, as a character with VS16 does. Characters that
+    /// UAX #29 does not join, or whose cluster `unicode-width` measures
+    /// wider than two columns, keep their cells.
+    #[test]
+    fn an_emoji_cluster_takes_two_columns() {
+        let mut log = TestLog::new("an_emoji_cluster_takes_two_columns");
+        for cluster in [
+            "\u{2764}\u{fe0f}\u{200d}\u{1f525}",
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}",
+            "\u{1f44d}\u{1f3fd}",
+            "\u{1f1e7}\u{1f1ec}",
+        ] {
+            let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+            // Stale text under the second column must not survive.
+            state.process_data(b"\x1b[1;1HZZZZZZ\x1b[1;1H");
+            // Cut between two reads, inside the cluster's UTF-8 bytes.
+            let bytes = format!("{cluster}X").into_bytes();
+            let cut = bytes.len() / 2;
+            state.process_data(&bytes[..cut]);
+            state.process_data(&bytes[cut..]);
+            let row = cells(&state, 0, 4);
+            log.record(&format!("{cluster:?}: {row:?}"));
+            assert_eq!(row, [cluster, "<wide>", "X", "Z"], "{cluster:?}");
+            assert_eq!(
+                state.parser().screen().cursor_position(),
+                (0, 3),
+                "{cluster:?}"
+            );
+            assert_eq!(visible_rows(&state)[0], format!("{cluster}XZZZ"));
+        }
+
+        // Second-to-last column: the cursor waits after the second column.
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data("\x1b[1;19H\u{2764}\u{fe0f}\u{200d}\u{1f525}X".as_bytes());
+        let rows = visible_rows(&state);
+        log.record(&format!("second-to-last column: {rows:?}"));
+        assert_eq!(rows[1], "X", "X wraps to the next row");
+
+        // A flag from the last column: one column wide, and the next
+        // character is printed over it, as tmux 3.6a does.
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data("\x1b[1;20H\u{1f1e7}\u{1f1ec}".as_bytes());
+        assert_eq!(cells(&state, 0, 20)[19], "\u{1f1e7}\u{1f1ec}");
+        assert_eq!(state.parser().screen().cursor_position(), (0, 19));
+        state.process_data(b"X");
+        let rows = visible_rows(&state);
+        log.record(&format!("flag in the last column: {rows:?}"));
+        assert_eq!(cells(&state, 0, 20)[19], "X");
+        assert_eq!(rows[1], "", "nothing wraps to the next row");
+
+        // Not joined: a ZWJ between two characters that are not emoji, and
+        // a heart without VS16 before the ZWJ (three columns in
+        // unicode-width, more than a cell holds).
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data("a\u{200d}bX".as_bytes());
+        assert_eq!(cells(&state, 0, 3), ["a\u{200d}", "b", "X"]);
+        let mut state = TerminalState::new_with_scrollback(6, 20, 100);
+        state.process_data("\u{2764}\u{200d}\u{1f525}X".as_bytes());
+        assert_eq!(
+            cells(&state, 0, 4),
+            ["\u{2764}\u{200d}", "\u{1f525}", "<wide>", "X"]
+        );
     }
 
     /// `specs/ah-agent-record.md` § 7.2, "Alternate screen": a switch is
@@ -8557,5 +8569,280 @@ mod tests {
         state.process_data(b"ab\x1b[");
         state.process_data(b"Kc");
         assert_eq!(visible_rows(&state)[0], "abc");
+    }
+
+    /// An agent's terminal can be one row high (a tmux pane shrunk to its
+    /// last row). A line that wraps there scrolls the row it wrapped from
+    /// into the scrollback, as tmux 3.6a does, and the next character is
+    /// printed in the first column. The vt100 fork panicked on that wrap, in
+    /// release builds too (`issues/2026-11-09-the-session-viewers-line-parser-panics-on-a-row-wider-than-1000-columns.org`).
+    #[test]
+    fn a_line_wraps_in_a_terminal_one_row_high() {
+        let mut log = TestLog::new("a_line_wraps_in_a_terminal_one_row_high");
+        let mut state = TerminalState::new_with_scrollback(1, 10, 100);
+        state.process_data(b"abcdefghijKLMNOPQRSTuv");
+        let rows = visible_rows(&state);
+        log.record(&format!("rows: {rows:?}"));
+        assert_eq!(rows, ["uv"]);
+        assert_eq!(state.parser().screen().cursor_position(), (0, 2));
+        let lines: Vec<String> = (0..3).map(|i| state.line_content(InMemoryLineIndex(i))).collect();
+        log.record(&format!("lines: {lines:?}"));
+        assert_eq!(lines, ["abcdefghij", "KLMNOPQRST", "uv"]);
+    }
+
+    /// A line of the frame scrollback keeps the width the terminal had when
+    /// it was captured: a consumer that parses it again (the session viewer)
+    /// needs a parser that wide, or the line wraps and its start is lost.
+    /// After a full reset (`ESC c`) keeps a 1400-column line formatted 1500
+    /// columns wide, and the terminal narrows to 1200, the line is still
+    /// 1500 columns wide, and the parser rebuilds it whole.
+    #[test]
+    fn a_frame_scrollback_line_keeps_the_width_it_was_formatted_at() {
+        let mut log = TestLog::new("a_frame_scrollback_line_keeps_the_width_it_was_formatted_at");
+        let mut state = TerminalState::new_with_scrollback(3, 1500, 100);
+        let line: String = (0..1400).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        state.process_data(line.as_bytes());
+        state.process_data(b"\x1bc");
+        state.resize(1200, 3);
+        let held = InMemoryLineIndex(0);
+        assert_eq!(state.line_content(held), line);
+        assert_eq!(state.line_formatted_cols(held), 1500);
+        let formatted = state.line_content_formatted(held);
+        let mut parser = vt100::Parser::new(1, state.line_formatted_cols(held), 0);
+        parser.process(&formatted);
+        let rebuilt = parser.screen().contents();
+        log.record(&format!("rebuilt {} chars", rebuilt.len()));
+        assert_eq!(rebuilt, line);
+        // A line on the screen has the terminal's width now.
+        let first_on_screen = InMemoryLineIndex(state.total_output_lines_in_memory() - 3);
+        assert_eq!(state.line_formatted_cols(first_on_screen), 1200);
+    }
+
+    /// A snapshot replayed into a parser as wide as the terminal is now has
+    /// one row per held line, although lines of the frame scrollback were
+    /// captured wider: each is cut to the width now, as the viewer draws it,
+    /// and the rows after it stay in place. A wide character whose second
+    /// column falls past the cut is left out; one that ends at the cut is
+    /// kept. Before, the snapshot printed each line whole, so a wider line
+    /// wrapped into an extra row
+    /// (`issues/2026-11-09-the-terminal-snapshot-replays-wrap-a-frame-scrollback-line-wider-than-the-terminal-now.org`).
+    #[test]
+    fn a_snapshot_cuts_a_frame_line_wider_than_the_terminal_now() {
+        let mut log = TestLog::new("a_snapshot_cuts_a_frame_line_wider_than_the_terminal_now");
+        let mut state = TerminalState::new_with_scrollback(3, 40, 100);
+        // In 40 columns: `中` in columns 19 and 20, across the cut at 20, and
+        // in columns 18 and 19, ending at it.
+        let across = format!("{}\u{4e2d}{}", "a".repeat(19), "b".repeat(19));
+        let ending = format!("{}\u{4e2d}{}", "c".repeat(18), "d".repeat(20));
+        state.process_data(format!("{across}\r\n{ending}\r\nshort").as_bytes());
+        // A full reset keeps the frame in the frame scrollback, at 40 columns.
+        state.process_data(b"\x1bc");
+        state.resize(20, 3);
+        state.process_data(b"after");
+        let total = state.total_output_lines_in_memory();
+        let held: Vec<(String, u16)> = (0..total)
+            .map(|i| {
+                let idx = InMemoryLineIndex(i);
+                (state.line_content(idx), state.line_formatted_cols(idx))
+            })
+            .collect();
+        log.record(&format!("held lines: {held:?}"));
+        assert_eq!(
+            held[..3],
+            [
+                (across.clone(), 40),
+                (ending.clone(), 40),
+                ("short".to_string(), 40)
+            ],
+            "the frame is held at the width it was captured at; log {}",
+            log.path.display()
+        );
+        let snapshot = state.snapshot_formatted();
+        log.record(&format!(
+            "snapshot: {:?}",
+            String::from_utf8_lossy(&snapshot)
+        ));
+        let mut parser = vt100::Parser::new(u16::try_from(total).unwrap(), 20, 0);
+        parser.process(&snapshot);
+        let rows: Vec<String> = parser.screen().rows(0, 20).collect();
+        log.record(&format!("replayed rows: {rows:?}"));
+        let mut expected = vec![
+            "a".repeat(19),
+            format!("{}\u{4e2d}", "c".repeat(18)),
+            "short".to_string(),
+        ];
+        // The lines after the frame are 20 columns wide already.
+        expected.extend(held[3..].iter().map(|(line, _)| line.clone()));
+        assert_eq!(
+            rows,
+            expected,
+            "one row per held line; log {}",
+            log.path.display()
+        );
+        assert_eq!(rows[3], "after", "the screen starts right after the frame");
+    }
+
+    /// The formatter writes a line's attributes as changes from the defaults
+    /// and leaves the last ones set, so a snapshot resets them after each
+    /// line: otherwise the next line's cells with the default attributes
+    /// would be replayed in the colours a line ended in. A line of the frame
+    /// scrollback cut inside coloured text ends in them, and so does a line
+    /// as wide as the terminal whose last cells are coloured.
+    #[test]
+    fn a_snapshot_resets_the_attributes_after_each_line() {
+        let mut log = TestLog::new("a_snapshot_resets_the_attributes_after_each_line");
+        let mut state = TerminalState::new_with_scrollback(3, 40, 100);
+        // A 40-column frame of three lines: red on blue, cut at 20 below,
+        // then two plain lines.
+        state.process_data(
+            format!("\x1b[31;44m{}\x1b[m\r\nplain\r\nend", "r".repeat(40)).as_bytes(),
+        );
+        state.process_data(b"\x1bc");
+        state.resize(20, 3);
+        // A line of the screen 20 columns wide ending on blue, then a plain line.
+        state.process_data(format!("\x1b[44m{}\x1b[m\r\nafter", "b".repeat(20)).as_bytes());
+        let total = state.total_output_lines_in_memory();
+        let held: Vec<String> =
+            (0..total).map(|i| state.line_content(InMemoryLineIndex(i))).collect();
+        log.record(&format!("held lines: {held:?}"));
+        assert_eq!(
+            held[..5],
+            [
+                "r".repeat(40),
+                "plain".to_string(),
+                "end".to_string(),
+                "b".repeat(20),
+                "after".to_string()
+            ]
+        );
+        let snapshot = state.snapshot_formatted();
+        log.record(&format!(
+            "snapshot: {:?}",
+            String::from_utf8_lossy(&snapshot)
+        ));
+        let mut parser = vt100::Parser::new(u16::try_from(total).unwrap(), 20, 0);
+        parser.process(&snapshot);
+        let screen = parser.screen();
+        let rows: Vec<String> = screen.rows(0, 20).collect();
+        log.record(&format!("replayed rows: {rows:?}"));
+        assert_eq!(
+            rows[..5],
+            held[..5]
+                .iter()
+                .map(|l| l.chars().take(20).collect::<String>())
+                .collect::<Vec<_>>()
+        );
+        for (row, colours) in [
+            (0, (vt100::Color::Idx(1), vt100::Color::Idx(4))),
+            (3, (vt100::Color::Default, vt100::Color::Idx(4))),
+        ] {
+            for col in [0, 19] {
+                let cell = screen.cell(row, col).unwrap();
+                assert_eq!(
+                    (cell.fgcolor(), cell.bgcolor()),
+                    colours,
+                    "row {row} col {col} keeps its colours; log {}",
+                    log.path.display()
+                );
+            }
+        }
+        // The plain lines after them: their text and the blank cells past it.
+        for row in [1, 4] {
+            for col in [0, 10, 19] {
+                let cell = screen.cell(row, col).unwrap();
+                log.record(&format!(
+                    "row {row} col {col}: fg {:?} bg {:?}",
+                    cell.fgcolor(),
+                    cell.bgcolor()
+                ));
+                assert_eq!(
+                    (cell.fgcolor(), cell.bgcolor()),
+                    (vt100::Color::Default, vt100::Color::Default),
+                    "row {row} col {col} has the default colours; log {}",
+                    log.path.display()
+                );
+            }
+        }
+    }
+
+    /// At one column the cut keeps a frame line's first character, and
+    /// leaves out a wide one, which does not fit: the snapshot still has one
+    /// row per held line.
+    #[test]
+    fn a_snapshot_cut_to_one_column_leaves_out_a_wide_character() {
+        let mut log = TestLog::new("a_snapshot_cut_to_one_column_leaves_out_a_wide_character");
+        let mut state = TerminalState::new_with_scrollback(3, 10, 100);
+        state.process_data("\u{4e2d}abc\r\nxyz".as_bytes());
+        state.process_data(b"\x1bc");
+        state.resize(1, 3);
+        let total = state.total_output_lines_in_memory();
+        let snapshot = state.snapshot_formatted();
+        log.record(&format!(
+            "snapshot: {:?}",
+            String::from_utf8_lossy(&snapshot)
+        ));
+        let mut parser = vt100::Parser::new(u16::try_from(total).unwrap(), 1, 0);
+        parser.process(&snapshot);
+        let rows: Vec<String> = parser.screen().rows(0, 1).collect();
+        log.record(&format!("replayed rows: {rows:?}"));
+        let mut expected = vec![String::new(), "x".to_string()];
+        expected.extend((2..total).map(|_| String::new()));
+        assert_eq!(
+            rows,
+            expected,
+            "one row per held line; log {}",
+            log.path.display()
+        );
+    }
+
+    /// A line holding an emoji cell the program kept apart from the cell
+    /// before it (a skin-tone modifier written before its base) is formatted
+    /// as a row on its own, and the formatter prints the base by moving back
+    /// along the row. That move named the row's own index (row 1), so in the
+    /// snapshot, replayed many rows high, the rest of the line was drawn
+    /// over the first row and its own row was left short. Each line now
+    /// stays on its row
+    /// (`issues/2026-11-10-a-terminal-snapshot-replays-an-emoji-cell-kept-apart-onto-its-first-row.org`).
+    #[test]
+    fn a_snapshot_keeps_an_emoji_cell_kept_apart_on_its_own_row() {
+        let mut log = TestLog::new("a_snapshot_keeps_an_emoji_cell_kept_apart_on_its_own_row");
+        let mut state = TerminalState::new_with_scrollback(3, 20, 100);
+        state.process_data("first\r\nsecond\r\n\x1b[3G\u{1f3fd}\x1b[1G\u{1f44d}".as_bytes());
+        let total = state.total_output_lines_in_memory();
+        let held: Vec<String> =
+            (0..total).map(|i| state.line_content(InMemoryLineIndex(i))).collect();
+        log.record(&format!("held lines: {held:?}"));
+        assert_eq!(held, ["first", "second", "\u{1f44d}\u{1f3fd}"]);
+        let snapshot = state.snapshot_formatted();
+        log.record(&format!(
+            "snapshot: {:?}",
+            String::from_utf8_lossy(&snapshot)
+        ));
+        let mut parser = vt100::Parser::new(u16::try_from(total).unwrap(), 20, 0);
+        parser.process(&snapshot);
+        let rows: Vec<String> = parser.screen().rows(0, 20).collect();
+        log.record(&format!("replayed rows: {rows:?}"));
+        assert_eq!(
+            rows,
+            held,
+            "one row per held line; log {}",
+            log.path.display()
+        );
+        // The two cells stay apart on the replayed row, as on the screen.
+        let cells: Vec<(String, bool)> = (0..4)
+            .filter_map(|col| parser.screen().cell(2, col))
+            .map(|cell| (cell.contents().to_string(), cell.is_wide()))
+            .collect();
+        assert_eq!(
+            cells,
+            [
+                ("\u{1f44d}".to_string(), true),
+                (String::new(), false),
+                ("\u{1f3fd}".to_string(), true),
+                (String::new(), false),
+            ],
+            "the base and the modifier apart; log {}",
+            log.path.display()
+        );
     }
 }

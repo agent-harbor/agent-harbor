@@ -34,6 +34,7 @@
 //! the AH test suite skip the smoke test with a log line; full validation
 //! happens on the Windows-host fleet members of M27.
 
+use ah_process_output::ReliableOutput;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -143,7 +144,7 @@ impl WslOrchestrator {
         if !cfg!(target_os = "windows") {
             return Vec::new();
         }
-        let out = match Command::new("wsl.exe").args(["--list", "--quiet"]).output() {
+        let out = match Command::new("wsl.exe").args(["--list", "--quiet"]).reliable_output() {
             Ok(o) if o.status.success() => o,
             _ => return Vec::new(),
         };
@@ -155,7 +156,7 @@ impl WslOrchestrator {
         if !cfg!(target_os = "windows") {
             return;
         }
-        let _ = Command::new("wsl.exe").args(["--terminate", distro]).output();
+        let _ = Command::new("wsl.exe").args(["--terminate", distro]).reliable_output();
     }
 
     /// `wsl --unregister <distro>`. Best-effort.
@@ -163,7 +164,7 @@ impl WslOrchestrator {
         if !cfg!(target_os = "windows") {
             return;
         }
-        let _ = Command::new("wsl.exe").args(["--unregister", distro]).output();
+        let _ = Command::new("wsl.exe").args(["--unregister", distro]).reliable_output();
     }
 
     /// `wsl --import <name> <install-dir> <rootfs-tarball> --version 2`.
@@ -176,7 +177,7 @@ impl WslOrchestrator {
         let tarball = self.rootfs_tarball();
         let out = Command::new("wsl.exe")
             .args(["--import", distro, &install_dir, &tarball, "--version", "2"])
-            .output()
+            .reliable_output()
             .map_err(VmError::Io)?;
         if out.status.success() {
             if let Ok(mut active) = self.active_distros.lock() {
@@ -216,7 +217,7 @@ impl VmOrchestrator for WslOrchestrator {
         }
         Command::new("wsl.exe")
             .arg("--status")
-            .output()
+            .reliable_output()
             .map(|o| o.status.success())
             .unwrap_or(false)
     }
@@ -324,7 +325,7 @@ impl VmOrchestrator for WslOrchestrator {
         let user = opts.user.unwrap_or(self.default_user.as_str());
         let out = Command::new("wsl.exe")
             .args(["-d", vm, "--user", user, "--exec", "/bin/bash", "-c", &line])
-            .output()
+            .reliable_output()
             .map_err(VmError::Io)?;
         Ok(ExecResult {
             exit_code: out.status.code().unwrap_or(-1),
@@ -350,7 +351,7 @@ impl VmOrchestrator for WslOrchestrator {
         let cmd = format!("{mkdir}cp -a \"{mounted}\" \"{guest_path}\"");
         let out = Command::new("wsl.exe")
             .args(["-d", vm, "--exec", "/bin/sh", "-c", &cmd])
-            .output()
+            .reliable_output()
             .map_err(VmError::Io)?;
         if out.status.success() {
             Ok(())
@@ -384,7 +385,7 @@ impl VmOrchestrator for WslOrchestrator {
         let cmd = format!("{mkdir}cp -a \"{guest_path}\" \"{mounted}\"");
         let out = Command::new("wsl.exe")
             .args(["-d", vm, "--exec", "/bin/sh", "-c", &cmd])
-            .output()
+            .reliable_output()
             .map_err(VmError::Io)?;
         if out.status.success() {
             Ok(())
@@ -477,7 +478,7 @@ impl VmOrchestrator for WslOrchestrator {
         self.terminate_distro(vm);
         let out = Command::new("wsl.exe")
             .args(["--export", vm, &snap_path.to_string_lossy()])
-            .output()
+            .reliable_output()
             .map_err(VmError::Io)?;
         if !out.status.success() {
             let _ = std::fs::remove_file(&snap_path);
@@ -515,7 +516,7 @@ impl VmOrchestrator for WslOrchestrator {
                 "--version",
                 "2",
             ])
-            .output()
+            .reliable_output()
             .map_err(VmError::Io)?;
         if out.status.success() {
             if let Ok(mut active) = self.active_distros.lock() {

@@ -138,6 +138,7 @@ timeline:
         ahr: &Path,
         extra_env: &[(String, String)],
     ) -> String {
+        use ah_process_output::ReliableOutput;
         let ah = ah_bin();
         let mock = mock_agent_bin();
 
@@ -167,7 +168,7 @@ timeline:
             cmd.env(k, v);
         }
 
-        let output = cmd.output().expect("run ah agent record");
+        let output = cmd.reliable_output().expect("run ah agent record");
         assert!(
             output.status.success(),
             "ah agent record failed\nstatus: {:?}\nstdout:\n{}\nstderr:\n{}",

@@ -15,6 +15,7 @@ use ah_domain_types::AutoAnswerCategory;
 use serde::{Deserialize, Serialize};
 
 use crate::decision::action::{ManagerAction, ManagerActionKind};
+use crate::decision::context::QuestionGate;
 
 /// Compile a resolved set of [`AutoAnswerCategory`] values (the `--auto-answer`
 /// knob) into a [`ConsentBoundary`] fed into
@@ -23,7 +24,10 @@ use crate::decision::action::{ManagerAction, ManagerActionKind};
 /// Mapping (per `specs/Agent-Question-Automation.md` §"Mapping onto
 /// `ConsentBoundary`"):
 ///
-/// - `questions` **or** `permissions` → `allow_answer_blocking = true`
+/// - `questions` → `allow_answer_blocking = true` (answering a question)
+/// - `permissions` → `allow_answer_permission = true` (answering a
+///   permission gate; `questions` alone never permits it, operator decision
+///   2026-11-11)
 /// - `feedback` → `allow_async_feedback = true`
 /// - `product-decisions` → `allow_product_decision = true`
 /// - `allow_continue` is **always** `true` (a bare "please continue" is the
@@ -45,18 +49,19 @@ pub fn consent_boundary_from_categories(categories: &[AutoAnswerCategory]) -> Co
         allow_continue: true,
         allow_async_feedback: false,
         allow_answer_blocking: false,
+        allow_answer_permission: false,
         allow_product_decision: false,
     };
     for category in categories {
         match category {
-            AutoAnswerCategory::Questions | AutoAnswerCategory::Permissions => {
-                boundary.allow_answer_blocking = true;
-            }
+            AutoAnswerCategory::Questions => boundary.allow_answer_blocking = true,
+            AutoAnswerCategory::Permissions => boundary.allow_answer_permission = true,
             AutoAnswerCategory::Feedback => boundary.allow_async_feedback = true,
             AutoAnswerCategory::ProductDecisions => boundary.allow_product_decision = true,
             AutoAnswerCategory::All => {
                 boundary.allow_async_feedback = true;
                 boundary.allow_answer_blocking = true;
+                boundary.allow_answer_permission = true;
                 boundary.allow_product_decision = true;
             }
             // The empty-set shorthand contributes nothing (all gated flags stay
@@ -73,7 +78,9 @@ pub fn consent_boundary_from_categories(categories: &[AutoAnswerCategory]) -> Co
 
 /// The consent/safety boundary the Manager operates within.
 ///
-/// The four flags mirror the four action kinds; a `false` flag means the
+/// The flags mirror the four action kinds, the answer to a blocking wait
+/// having two: one for a question, one for a permission gate. A `false` flag
+/// means the
 /// Manager must **defer to the human** for that action even if it chose it.
 /// The framework clamps the chosen action against this boundary
 /// ([`ConsentBoundary::evaluate`]), so the boundary is enforced in code, not
@@ -89,6 +96,14 @@ pub struct ConsentBoundary {
     /// May the Manager answer a question the agent is blocked on, on the user's
     /// behalf?
     pub allow_answer_blocking: bool,
+    /// May the Manager answer a permission gate the agent is blocked on (and
+    /// so decide whether the gated operation runs)? Separate from
+    /// [`allow_answer_blocking`](Self::allow_answer_blocking): answering a
+    /// gate needs the `permissions` category (`specs/Agent-Question-Automation.md`
+    /// § "Mapping onto `ConsentBoundary`"). Absent in a serialized boundary
+    /// from before the split, where it reads as not permitted.
+    #[serde(default)]
+    pub allow_answer_permission: bool,
     /// May the Manager make a product decision itself?
     pub allow_product_decision: bool,
 }
@@ -103,6 +118,7 @@ impl ConsentBoundary {
             allow_continue: true,
             allow_async_feedback: true,
             allow_answer_blocking: false,
+            allow_answer_permission: false,
             allow_product_decision: false,
         }
     }
@@ -115,7 +131,24 @@ impl ConsentBoundary {
             allow_continue: true,
             allow_async_feedback: true,
             allow_answer_blocking: true,
+            allow_answer_permission: true,
             allow_product_decision: true,
+        }
+    }
+
+    /// The boundary for answering `gate`: the answer to a blocking wait is
+    /// permitted by the flag of the wait it answers. At a permission gate
+    /// [`allow_answer_blocking`](Self::allow_answer_blocking) takes the value
+    /// of [`allow_answer_permission`](Self::allow_answer_permission), so the
+    /// framework's clamp and the boundary the Manager is shown both read the
+    /// gate's flag. At a question, or at no wait, the boundary is unchanged.
+    pub const fn for_gate(self, gate: Option<QuestionGate>) -> Self {
+        match gate {
+            Some(QuestionGate::Permission) => Self {
+                allow_answer_blocking: self.allow_answer_permission,
+                ..self
+            },
+            Some(QuestionGate::Question) | None => self,
         }
     }
 

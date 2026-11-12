@@ -14,6 +14,7 @@ repository.workspace = true
 # The session's secret shielding: the same detector the outbound path uses,
 # so the capture is redacted by the rule the rest of the system applies.
 ah-credentials = { workspace = true }
+ah-process-output = { workspace = true }
 # The keyword-assignment rule of `redact_text`, which runs before the detector.
 regex = "1.10"
 serde = { workspace = true }

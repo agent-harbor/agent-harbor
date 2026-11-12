@@ -775,6 +775,16 @@ pub trait LocalServices: Send + Sync {
             "resume_agent not implemented in this LocalServices",
         ))
     }
+
+    /// The server says `session_id` ended
+    /// ([`PullRpcRequest::EndSession`], `specs/Executor-Enrollment.md`
+    /// §3.1.1, D8): release what this executor holds for it. Idempotent. The
+    /// default holds nothing per session and releases nothing; a wrapper must
+    /// pass it on to what it wraps.
+    async fn end_session(&self, session_id: &str) -> Result<(), PullRpcError> {
+        let _ = session_id;
+        Ok(())
+    }
 }
 
 /// LR3: borrowed view of the [`PullRpcRequest::ExecuteAgent`] payload
@@ -1262,6 +1272,12 @@ pub async fn dispatch(services: &dyn LocalServices, request: PullRpcRequest) -> 
             Ok(p) => PullRpcResponse::AgentResumed(p),
             Err(e) => PullRpcResponse::Error(e),
         },
+        PullRpcRequest::EndSession { session_id } => {
+            match services.end_session(&session_id).await {
+                Ok(()) => PullRpcResponse::Ack,
+                Err(e) => PullRpcResponse::Error(e),
+            }
+        }
     }
 }
 

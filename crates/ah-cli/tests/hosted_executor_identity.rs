@@ -657,6 +657,7 @@ impl Hosted {
                 sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
                 executor_credential_key: ExecutorCredentialKey::from_bytes(&CREDENTIAL_KEY),
                 max_session_lifetime_secs: None,
+                executor_svid_lifetime_secs: None,
             },
             hosted_pg_names: Some(names.clone()),
             ..Default::default()
@@ -2141,4 +2142,220 @@ async fn hosted_a_dedicated_gateway_issues_recording_tokens_only_for_live_placem
         "the gateway login must not read the placement rows directly: {direct:?}"
     );
     hosted.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// Identity-Lifetimes.md: an expired identity is renewed, a revoked one is not
+// ---------------------------------------------------------------------------
+
+/// The identity directory a daemon's bootstrap redemption writes for `svid`,
+/// and the production renewal over it (`ah_cli::server::svid_renewal`).
+fn identity_on_disk(
+    hosted: &Hosted,
+    org: &Org,
+    svid: &Svid,
+) -> (
+    tempfile::TempDir,
+    ah_cli::server::svid_renewal::RenewableIdentity,
+) {
+    let dir = tempfile::tempdir().expect("identity dir");
+    std::fs::write(dir.path().join("cert.pem"), cert_pem(&svid.cert_der))
+        .expect("write the certificate");
+    std::fs::write(dir.path().join("key.pem"), key_pem(&svid.key_der)).expect("write the key");
+    std::fs::write(dir.path().join("ca.pem"), hosted.ca.cert.pem()).expect("write the CA");
+    let identity = ah_cli::server::svid_renewal::RenewableIdentity::in_identity_dir(
+        dir.path(),
+        hosted.base.clone(),
+        org.org_id.clone(),
+    );
+    (dir, identity)
+}
+
+/// The SVID an identity directory holds now.
+fn svid_on_disk(dir: &Path) -> Svid {
+    let cert = std::fs::read_to_string(dir.join("cert.pem")).expect("read the certificate");
+    let key = std::fs::read_to_string(dir.join("key.pem")).expect("read the key");
+    let cert_der = rustls_pemfile::certs(&mut cert.as_bytes())
+        .next()
+        .expect("a certificate")
+        .expect("decode the certificate")
+        .as_ref()
+        .to_vec();
+    let serial_hex = {
+        use x509_parser::prelude::FromDer as _;
+        let (_, parsed) =
+            x509_parser::certificate::X509Certificate::from_der(&cert_der).expect("parse");
+        parsed.raw_serial_as_string().to_ascii_lowercase().replace(':', "")
+    };
+    let key_der = rustls_pemfile::private_key(&mut key.as_bytes())
+        .expect("decode the key")
+        .expect("a private key")
+        .secret_der()
+        .to_vec();
+    Svid {
+        cert_der,
+        key_der,
+        serial_hex,
+    }
+}
+
+/// Mark the issuance of `serial_hex` expired, as if the executor stayed away
+/// past its SVID's lifetime.
+async fn expire_issuance(hosted: &Hosted, serial_hex: &str) {
+    sqlx::query("UPDATE issued_svids SET expires_at = $1 WHERE serial_hex = $2")
+        .bind(chrono::Utc::now().timestamp() - 1)
+        .bind(serial_hex)
+        .execute(&hosted.admin)
+        .await
+        .expect("expire the SVID");
+}
+
+/// Whether the gateway admits `svid` as `executor_id` of `org_id`: the mTLS
+/// handshake completes and the `Hello` is answered with an authorized
+/// `HelloAck`. Any failure on the way is a refusal.
+async fn admitted(hosted: &Hosted, executor_id: &str, org_id: &str, svid: &Svid) -> bool {
+    let mut endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("client endpoint");
+    endpoint.set_default_client_config(executor_client_config(&hosted.ca, svid));
+    let attempt = async {
+        let connection = endpoint.connect(hosted.gateway_addr, "localhost").ok()?.await.ok()?;
+        let (mut send, mut recv) = connection.open_bi().await.ok()?;
+        let hello = Hello::new(executor_id, AuthzContext::new(org_id.to_string()));
+        send.write_all(&serde_json::to_vec(&ControlMessage::Hello(hello)).ok()?)
+            .await
+            .ok()?;
+        send.finish().ok()?;
+        let ack = recv.read_to_end(1024 * 1024).await.ok()?;
+        let authorized = matches!(
+            serde_json::from_slice::<ControlMessage>(&ack).ok()?,
+            ControlMessage::HelloAck(ack) if ack.authorized
+        );
+        connection.close(0u32.into(), b"done");
+        Some(authorized)
+    };
+    timeout(STEP_TIMEOUT, attempt).await.ok().flatten().unwrap_or(false)
+}
+
+/// Identity-Lifetimes.md §2: an executor that stayed disconnected past its
+/// SVID's lifetime is not stranded. Its SVID expired while no connection
+/// existed to renew it over (the 2026-11-10 incident), and was not revoked:
+/// the daemon renews it over REST, proving possession of the expired key, and
+/// the gateway admits the renewed certificate as the same executor. The
+/// expired certificate itself is still refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn hosted_an_executor_disconnected_past_its_svid_lifetime_reconnects_as_itself() {
+    let hosted = Hosted::new("expired-renews-on-reconnect").await;
+    let org = hosted.seed_org().await;
+    let (executor_id, svid) = hosted.seed_pool_executor(&org, "away").await;
+    let link = hosted.connect(&executor_id, &org.org_id, &svid).await;
+    link.connection.close(0u32.into(), b"the hub dropped us");
+    drop(link);
+
+    // It stays away past its SVID's lifetime.
+    expire_issuance(&hosted, &svid.serial_hex).await;
+    let expired_admitted = admitted(&hosted, &executor_id, &org.org_id, &svid).await;
+
+    let (dir, identity) = identity_on_disk(&hosted, &org, &svid);
+    let renewed = identity.renew().await;
+    hosted.record(format!("renewal of the expired SVID: {renewed:?}"));
+    let renewed = renewed.expect("an expired, unrevoked SVID is renewed on reconnect");
+    let current = svid_on_disk(dir.path());
+    let row = ah_local_db::IssuedSvidStore::new(&hosted.admin)
+        .get_by_serial(&renewed.serial_hex)
+        .await
+        .expect("read the renewed issuance")
+        .expect("the renewal is recorded");
+    let renewed_admitted = admitted(&hosted, &executor_id, &org.org_id, &current).await;
+
+    assert!(
+        !expired_admitted,
+        "the expired SVID itself is still refused at the gateway"
+    );
+    assert_ne!(
+        renewed.serial_hex, svid.serial_hex,
+        "a renewal issues a new serial"
+    );
+    assert_eq!(
+        current.serial_hex, renewed.serial_hex,
+        "the daemon holds the renewal"
+    );
+    assert_eq!(row.vm_id, executor_id, "the renewal is the same executor");
+    assert_eq!(row.spiffe_id, executor_spiffe_id(&executor_id));
+    assert_eq!(row.tenant, org.org_id, "the renewal keeps its organization");
+    assert_eq!(row.team_id.as_deref(), Some(org.team_id.as_str()));
+    assert!(
+        renewed_admitted,
+        "the renewed SVID reconnects as the same executor"
+    );
+}
+
+/// Identity-Lifetimes.md §2: revocation, not expiry, ends an identity. A
+/// revoked executor's SVID is refused renewal, whether or not it has also
+/// expired, and the gateway refuses it on reconnect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn hosted_a_revoked_identity_is_refused_renewal_and_reconnect() {
+    let hosted = Hosted::new("revoked-stays-revoked").await;
+    let org = hosted.seed_org().await;
+    let (executor_id, svid) = hosted.seed_pool_executor(&org, "revoked").await;
+    let link = hosted.connect(&executor_id, &org.org_id, &svid).await;
+    revoke(&hosted, &org, &executor_id).await;
+    let closed = link.closed_within(PAST_ONE_RECHECK).await;
+    drop(link);
+
+    let (dir, identity) = identity_on_disk(&hosted, &org, &svid);
+    let unexpired = identity.renew().await;
+    expire_issuance(&hosted, &svid.serial_hex).await;
+    let expired = identity.renew().await;
+    hosted.record(format!(
+        "revoked renewals: unexpired={unexpired:?} expired={expired:?}"
+    ));
+    let reconnect = admitted(&hosted, &executor_id, &org.org_id, &svid).await;
+
+    assert!(closed, "the revoked SVID's live connection is closed");
+    assert!(unexpired.is_err(), "a revoked SVID is refused renewal");
+    assert!(
+        expired.is_err(),
+        "a revoked SVID is refused renewal after it expired too"
+    );
+    assert_eq!(
+        svid_on_disk(dir.path()).serial_hex,
+        svid.serial_hex,
+        "a refused renewal leaves the identity directory alone"
+    );
+    assert!(
+        !reconnect,
+        "the gateway refuses a revoked SVID on reconnect"
+    );
+}
+
+/// Identity-Lifetimes.md §2 rule 4: only an identity's newest issuance is
+/// renewed once it has expired. A superseded certificate's key renews
+/// nothing, so an old key that leaked cannot mint a new identity, while the
+/// executor's current one still renews.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn hosted_an_expired_superseded_svid_renews_nothing() {
+    let hosted = Hosted::new("superseded-renews-nothing").await;
+    let org = hosted.seed_org().await;
+    let (_executor_id, svid) = hosted.seed_pool_executor(&org, "superseded").await;
+
+    let (_old_dir, old_identity) = identity_on_disk(&hosted, &org, &svid);
+    // A copy of the first identity, kept after the daemon renewed.
+    let (_stale_dir, stale_identity) = identity_on_disk(&hosted, &org, &svid);
+    let renewed = old_identity.renew().await.expect("the live SVID renews");
+
+    expire_issuance(&hosted, &svid.serial_hex).await;
+    expire_issuance(&hosted, &renewed.serial_hex).await;
+    // A second apart: a renewal proof is spent by its signing second.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let stale = stale_identity.renew().await;
+    let current = old_identity.renew().await;
+    hosted.record(format!("superseded={stale:?} current={current:?}"));
+
+    assert!(
+        stale.is_err(),
+        "an expired, superseded SVID renews nothing: {stale:?}"
+    );
+    assert!(
+        current.is_ok(),
+        "the identity's newest issuance renews after it expired: {current:?}"
+    );
 }

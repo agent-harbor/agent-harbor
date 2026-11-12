@@ -11,6 +11,7 @@ use crate::types::{
     AgentHarborFsInterposeMountRequest, Response, ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
     ZfsExactResourcePolicy, ZfsLeaseRenewalRequest, ZfsResourceIdentity, ZfsResourcePolicy,
 };
+use ah_process_output::ReliableOutput;
 use libc::geteuid;
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -2048,7 +2049,7 @@ pub async fn handle_zfs_list_snapshot(snapshot_id: String) -> Response {
         ])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .output();
+        .reliable_output();
 
     match output {
         Ok(out) if out.status.success() => {

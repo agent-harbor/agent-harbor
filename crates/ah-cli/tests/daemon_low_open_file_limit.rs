@@ -26,6 +26,7 @@
 //! The macOS ceiling (`OPEN_MAX`, 10240) is not exercised here: this test runs
 //! on Linux only.
 
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use std::process::Command;
 use std::str::FromStr;
@@ -101,7 +102,7 @@ async fn the_daemon_started_under_a_soft_limit_of_256_raises_it_and_keeps_servin
         .env("TMPDIR", &home)
         .env("NO_COLOR", "1");
     daemon.configure(&mut start);
-    let output = start.output().expect("run ah session list");
+    let output = start.reliable_output().expect("run ah session list");
     log.output("start", &output);
 
     let pid_file = ah_cli::daemon::read_pid_file_opt(&daemon.pid_file())

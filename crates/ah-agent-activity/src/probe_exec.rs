@@ -291,11 +291,15 @@ pub struct ScenarioObservation {
     pub watcher_seen: bool,
     pub quit_exits: bool,
     pub resume_restores_history: bool,
+    /// The checks this driver could not exercise for this agent (see
+    /// [`ProbeObservation::unavailable`]). The readings above for them mean
+    /// nothing.
+    pub unavailable: Vec<ProbeUnavailable>,
 }
 
-/// Runs the new executable through the scenario files against the scenario
-/// mock, in a scratch home and workspace, and reports what the declared signals
-/// showed. The lab implements it (a terminal, the mock, the agent's hooks, its
+/// Runs the new executable (which reports `version`) through the scenario files
+/// against the scenario mock, in a scratch home and workspace, and reports what
+/// the declared signals showed. The lab implements it (a terminal, the mock, the agent's hooks, its
 /// process tree); an implementation that cannot run answers
 /// [`ProbeUnavailable`].
 pub trait ScenarioDriver {
@@ -303,6 +307,7 @@ pub trait ScenarioDriver {
         &self,
         executable: &Path,
         declaration: &LiveUpgradeDeclaration,
+        version: &str,
     ) -> Result<ScenarioObservation, ProbeUnavailable>;
 }
 
@@ -360,6 +365,7 @@ impl<D: ScenarioDriver> ProbeRunner for ExecutableProbeRunner<D> {
                     watcher_seen: false,
                     quit_exits: false,
                     resume_restores_history: false,
+                    unavailable: Vec::new(),
                 });
             }
         }
@@ -367,7 +373,7 @@ impl<D: ScenarioDriver> ProbeRunner for ExecutableProbeRunner<D> {
             check: ProbeCheck::ScenarioRun,
             reason: "this host has no scenario driver to run the executable through".into(),
         })?;
-        let shown = driver.run(executable, declaration)?;
+        let shown = driver.run(executable, declaration, version)?;
         Ok(ProbeObservation {
             version_answers: true,
             turn_end_fired: shown.turn_end_fired,
@@ -377,6 +383,7 @@ impl<D: ScenarioDriver> ProbeRunner for ExecutableProbeRunner<D> {
             watcher_seen: shown.watcher_seen,
             quit_exits: shown.quit_exits,
             resume_restores_history: shown.resume_restores_history,
+            unavailable: shown.unavailable,
         })
     }
 }

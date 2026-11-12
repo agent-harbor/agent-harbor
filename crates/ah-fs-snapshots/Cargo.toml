@@ -16,6 +16,7 @@ zfs = []
 btrfs = []
 
 [dependencies]
+ah-process-output = { workspace = true }
 
 agentharborfs-core = { workspace = true }
 agentharborfs-daemon = { workspace = true }

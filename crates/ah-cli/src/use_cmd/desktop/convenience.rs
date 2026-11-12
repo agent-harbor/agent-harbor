@@ -6,6 +6,10 @@
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr
 
 use ah_core::desktop_input::DesktopOp;
+#[cfg(target_os = "linux")]
+use ah_process_output::ReliableOutput;
+#[cfg(target_os = "linux")]
+use ah_process_output::ReliableWaitWithOutput;
 use anyhow::{Context, Result};
 use clap::Args;
 
@@ -408,7 +412,7 @@ fn spawn_app_via_sway(
         .env("SWAYSOCK", sway_socket)
         .arg("exec")
         .arg(&command_line)
-        .output()
+        .reliable_output()
         .with_context(|| {
             format!(
                 "launch '{command}' through sway IPC {}",
@@ -785,7 +789,9 @@ fn query_at_spi_bus_address(dbus_session_bus_address: &str) -> Result<String> {
             }
         }
 
-        let output = child.wait_with_output().context("collect org.a11y.Bus.GetAddress output")?;
+        let output = child
+            .reliable_wait_with_output()
+            .context("collect org.a11y.Bus.GetAddress output")?;
         if !timed_out && output.status.success() {
             return parse_at_spi_bus_address(&output.stdout);
         }
@@ -1011,7 +1017,7 @@ fn list_apps_from_sway(target: &super::session::DesktopTargetSession) -> Result<
     let output = std::process::Command::new("swaymsg")
         .env("SWAYSOCK", &socket)
         .args(["-t", "get_tree"])
-        .output()
+        .reliable_output()
         .with_context(|| format!("query sway tree through {}", socket.display()))?;
     if !output.status.success() {
         anyhow::bail!(

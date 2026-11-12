@@ -147,7 +147,8 @@ impl SessionAttributes {
 /// What a launcher hands the recorder (`ah agent record`) so it exports its
 /// spans and metrics: the exporter's emitter, built with
 /// [`recorder_telemetry_shield`], and the session dimensions only the
-/// launcher knows. Installing it from layered configuration is milestone M4.
+/// launcher knows. The launchers install it from layered configuration
+/// (`ah_cli::telemetry::recorder_otel_setup`).
 #[derive(Debug, Clone)]
 pub struct RecorderOtelSetup {
     /// The session's emitter.
@@ -158,6 +159,27 @@ pub struct RecorderOtelSetup {
 }
 
 impl SessionAttributes {
+    /// The dimensions a launcher handed over in `AH_TELEMETRY_SESSION`
+    /// ([`ah_otel::LaunchSessionAttributes`]); the recorder's own
+    /// (`session_id`, `agent_harness`, `snapshot_provider`) stay unset, for
+    /// [`Self::or`] to fill from [`Self::from_recorder`].
+    pub fn from_launcher(launch: &ah_otel::LaunchSessionAttributes) -> Self {
+        let clean = |value: &Option<String>| {
+            value.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string)
+        };
+        Self {
+            org_id: clean(&launch.org_id),
+            team_id: clean(&launch.team_id),
+            campaign_id: clean(&launch.campaign_id),
+            milestone_id: clean(&launch.milestone_id),
+            role: clean(&launch.role),
+            parent_session_id: clean(&launch.parent_session_id),
+            sandbox_type: clean(&launch.sandbox_type),
+            campaign_key: clean(&launch.campaign_key),
+            ..Self::default()
+        }
+    }
+
     /// `self`, with every unset field taken from `fallback`.
     pub fn or(self, fallback: SessionAttributes) -> Self {
         Self {
@@ -472,7 +494,12 @@ impl RecorderTelemetry {
         if state.finished {
             return;
         }
-        if let Some(source) = state.metrics.as_ref().and_then(|metrics| metrics.observe(event)) {
+        let turn = state.trace.turn(state.turn.index);
+        if let Some(source) = state
+            .metrics
+            .as_ref()
+            .and_then(|metrics| metrics.observe_in(event, Some(&turn)))
+        {
             if let Some(span) = state.turn.span.as_mut() {
                 span.add_event(
                     EVENT_RECOVERY_CONFIRMED,
@@ -598,6 +625,17 @@ impl RecorderTelemetry {
             }
             _ => {}
         }
+    }
+
+    /// Drop the open command `execution_id` without a span: the process was
+    /// taken for one of the agent's commands and turned out to launch the
+    /// agent (`specs/OpenTelemetry-Observability-Export.md`, `ah.command_exec`),
+    /// so no end will close it.
+    pub fn forget_command(&self, execution_id: &str) {
+        let mut state = self.lock();
+        state.commands.retain(|command| {
+            command.ended_at.is_some() || command.execution.execution_id != execution_id
+        });
     }
 
     /// Record the reclaimable bytes of the recorder's snapshot `snapshot_id`,
@@ -803,5 +841,123 @@ mod shield_tests {
         ] {
             assert_eq!(CommandSecretScanner.scrub(text), None, "{text:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod backpressure_tests {
+    //! OpenTelemetry-Observability-Export M4: the recorder adds no blocking
+    //! latency when its collector hangs. The recorder side is real
+    //! ([`RecorderTelemetry`] over the real scrubbing emitter and exporter, the
+    //! calls the PTY loop and the command-trace bridge make); the status is
+    //! read from the status file the real export worker writes, as
+    //! `ah telemetry status` reads it.
+    //!
+    //! Mocks, and why: the one stand-in is a local TCP listener that accepts
+    //! connections and never answers — the "blackholed collector" the
+    //! milestone's backpressure test names. A real collector cannot be made to
+    //! hang on demand, and tests have no network.
+
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::trace_context::SessionTrace;
+
+    #[tokio::test]
+    async fn recorder_telemetry_never_blocks_on_a_blackholed_collector() {
+        let blackhole = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = blackhole.local_addr().expect("address");
+        let _hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = blackhole.accept().await {
+                held.push(stream);
+            }
+        });
+        let status_dir = tempfile::tempdir().expect("status dir");
+        const QUEUE: usize = 64;
+        // One call on a loaded test host; a call that waited on the exporter
+        // would wait out its 2 s export timeout.
+        const PER_CALL_BOUND: Duration = Duration::from_millis(250);
+        let config: ah_config_types::telemetry::OtelConfig =
+            serde_json::from_value(serde_json::json!({
+                "enabled": true,
+                "endpoint": format!("http://{address}"),
+                "max_queue_size": QUEUE,
+                "max_export_batch_size": 16,
+                "scheduled_delay_ms": 50,
+                "export_timeout_ms": 2000,
+            }))
+            .expect("valid table");
+        let status_path = status_dir.path().to_path_buf();
+        let pipeline = ah_otel::launch::start_pipeline(&config, "ah-recorder", &|name| {
+            (name == ah_otel::status::TELEMETRY_STATUS_DIR_ENV)
+                .then(|| status_path.to_string_lossy().into_owned())
+        })
+        .expect("start")
+        .expect("enabled");
+        let emitter = TelemetryEmitter::new(
+            pipeline.clone(),
+            recorder_telemetry_shield(),
+            ah_otel::ContentPolicy::from_config(&config),
+        );
+        let ids = ah_otel::SessionTraceIds::derive("root", "sess-backpressure");
+        let telemetry = RecorderTelemetry::new(
+            Some(emitter),
+            SessionTrace::new(ids.session.clone()),
+            SessionAttributes::from_recorder(Some("sess-backpressure"), Some("claude"), None),
+        );
+
+        // `QUEUE + 500` command spans, each closed by a snapshot: the calls
+        // the command-trace bridge and the snapshot registration make.
+        let mut slowest = Duration::ZERO;
+        let started = Instant::now();
+        for i in 0..(QUEUE + 500) as u32 {
+            let call = Instant::now();
+            telemetry.observe_command_event(&ah_domain_types::SessionEvent::CommandStart {
+                execution_id: format!("e{i}"),
+                executable: "/bin/true".into(),
+                args: vec!["true".into()],
+                pid: 10_000 + i,
+                parent_pid: Some(1),
+                cwd: None,
+                ts: chrono::Utc::now(),
+            });
+            telemetry.observe_command_event(&ah_domain_types::SessionEvent::CommandEnd {
+                execution_id: format!("e{i}"),
+                exit_code: Some(0),
+                signal: None,
+                ts: chrono::Utc::now(),
+            });
+            telemetry.snapshot_registered(u64::from(i) + 1);
+            slowest = slowest.max(call.elapsed());
+        }
+        let total = started.elapsed();
+        // A blocking enqueue would wait out the 2 s export timeout at least
+        // once per batch; a non-blocking one never comes close.
+        assert!(
+            slowest < PER_CALL_BOUND,
+            "slowest recorder call took {slowest:?}"
+        );
+        assert!(total < Duration::from_secs(2), "{total:?} for the flood");
+
+        // The worker reports the drops in its status file.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let dropped = loop {
+            let report =
+                ah_otel::status::read_status_dir(status_dir.path(), ah_otel::status::now_unix_ms())
+                    .expect("read status");
+            let dropped = report
+                .processes
+                .iter()
+                .find(|p| p.status.component == "ah-recorder" && p.status.pid == std::process::id())
+                .map(|p| p.status.dropped_items)
+                .unwrap_or(0);
+            if dropped >= 500 || Instant::now() > deadline {
+                break dropped;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert!(dropped >= 500, "status reports {dropped} dropped items");
+        assert!(pipeline.stats().dropped_total(ah_otel::Signal::Spans) >= 500);
     }
 }

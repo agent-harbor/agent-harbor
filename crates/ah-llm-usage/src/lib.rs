@@ -24,25 +24,11 @@ use ah_domain_types::TokenUsage;
 use ah_rest_api_contract::SessionLlmUsageEvent;
 use serde_json::Value;
 
-/// The typed record of a wire event.
+/// The typed record of a wire event, through its in-process form
+/// ([`ah_domain_types::LlmUsageRecord`]), the one conversion every ledger is
+/// fed through.
 pub fn usage_record(event: &SessionLlmUsageEvent) -> UsageRecord {
-    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-    UsageRecord {
-        request_id: text(&event.request_id),
-        role: RequestRole::from_wire(&text(&event.role)),
-        model: text(&event.model),
-        usage: event.usage.as_deref().map(TokenUsage::from),
-        estimated: event.estimated,
-        source: UsageSource::from_wire(&text(&event.source)),
-        account: event.account.as_deref().map(text),
-        window_headers: event
-            .window_headers
-            .as_deref()
-            .and_then(|json| serde_json::from_slice::<serde_json::Map<String, Value>>(json).ok()),
-        provider_host: event.provider_host.as_deref().map(text),
-        started_at_ms: event.started_at_ms,
-        completed_at_ms: event.completed_at_ms,
-    }
+    UsageRecord::from(&ah_domain_types::LlmUsageRecord::from(event))
 }
 
 /// [`UsageLedger::ingest`] for wire events.
@@ -132,6 +118,9 @@ pub struct CapturedUsage<'a> {
     pub started_at_ns: u64,
     /// When its response completed, ns since the Unix epoch.
     pub completed_at_ns: u64,
+    /// When its response's first usage event arrived, ns since the Unix
+    /// epoch (0: unknown).
+    pub first_usage_at_ns: u64,
 }
 
 /// The record's request id: the provider's, else one the capture derives
@@ -183,6 +172,7 @@ pub fn usage_event(captured: &CapturedUsage<'_>, source: UsageSource) -> Session
         started_at_ms: captured.started_at_ns / 1_000_000,
         completed_at_ms,
         timestamp: completed_at_ms / 1_000,
+        first_usage_at_ms: captured.first_usage_at_ns / 1_000_000,
     }
 }
 
@@ -491,6 +481,7 @@ mod tests {
                 provider_host: b"api.anthropic.com",
                 started_at_ns: 1_000_000_000,
                 completed_at_ns: 3_500_000_000,
+                first_usage_at_ns: 2_250_000_000,
             },
             UsageSource::LocalProxy,
         );
@@ -507,6 +498,8 @@ mod tests {
             (event.started_at_ms, event.completed_at_ms, event.timestamp),
             (1_000, 3_500, 3)
         );
+        // The first usage event's time, for the spending rate (LRC-AREQ2).
+        assert_eq!(event.first_usage_at_ms, 2_250);
         let usage = event.usage.as_deref().expect("usage");
         assert_eq!(usage.cache_read_input_tokens, Some(70));
         assert_eq!(usage.total_tokens, Some(14));

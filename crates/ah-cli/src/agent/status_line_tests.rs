@@ -15,7 +15,15 @@ use super::*;
 const INPUT: &str = r#"{
   "hook_event_name": "Status",
   "session_id": "abc123",
+  "transcript_path": "/home/user/.claude/projects/work/abc123.jsonl",
   "model": {"id": "claude-opus-4-1", "display_name": "Opus"},
+  "cost": {
+    "total_cost_usd": 0.01234,
+    "total_duration_ms": 45000,
+    "total_api_duration_ms": 2300,
+    "total_lines_added": 156,
+    "total_lines_removed": 23
+  },
   "workspace": {"current_dir": "/work", "project_dir": "/work"},
   "prompt_cache": {
     "warm": true,
@@ -29,11 +37,13 @@ const INPUT: &str = r#"{
   }
 }"#;
 
-/// A recorder IPC server that answers every cache report and hands it over.
+/// A recorder IPC server that answers every cache report and agent session
+/// report and hands them over.
 async fn recorder() -> (
     tempfile::TempDir,
     std::path::PathBuf,
     tokio::sync::mpsc::UnboundedReceiver<SessionAgentCacheReportEvent>,
+    tokio::sync::mpsc::UnboundedReceiver<SessionAgentSessionReportEvent>,
 ) {
     let dir = tempfile::tempdir().expect("tempdir");
     let socket = dir.path().join("recorder.sock");
@@ -47,6 +57,7 @@ async fn recorder() -> (
     .await
     .expect("start the recorder IPC server");
     let (reports_tx, reports) = tokio::sync::mpsc::unbounded_channel();
+    let (sessions_tx, sessions) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         // Keep the server alive with its command loop.
         let _server = _server;
@@ -59,11 +70,18 @@ async fn recorder() -> (
                     let _ = reports_tx.send(report);
                     let _ = response_tx.send(ah_recorder::ipc::Response::success(0, 0, 0));
                 }
-                other => panic!("only cache reports are sent: {other:?}"),
+                ah_recorder::ipc::IpcCommand::AgentSessionReport {
+                    report,
+                    response_tx,
+                } => {
+                    let _ = sessions_tx.send(report);
+                    let _ = response_tx.send(ah_recorder::ipc::Response::success(0, 0, 0));
+                }
+                other => panic!("only cache and session reports are sent: {other:?}"),
             }
         }
     });
-    (dir, socket, reports)
+    (dir, socket, reports, sessions)
 }
 
 /// Given the status-line JSON Claude Code documents, the command forwards
@@ -76,7 +94,7 @@ async fn recorder() -> (
 /// @spec specs/Inbox-Prioritization.md#sources-in-order-of-precedence
 #[tokio::test]
 async fn test_status_line_command_forwards_prompt_cache_fields() {
-    let (_dir, socket, mut reports) = recorder().await;
+    let (_dir, socket, mut reports, _sessions) = recorder().await;
     let now_ms = 1_738_425_600_123;
 
     let output = status_line(
@@ -213,4 +231,35 @@ async fn test_status_line_stops_everything_the_users_line_started() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// LRC-AREQ2: the status-line input's `session_id` and `cost.total_cost_usd`
+/// (Claude Code's own running total, the cost popup's cross-check) reach the
+/// recorder as the session's agent session report, the total in millionths
+/// of a dollar. Input without a session forwards none; a missing total is
+/// absent, not zero.
+#[tokio::test]
+async fn test_status_line_command_forwards_the_agent_session_and_its_total() {
+    let (_dir, socket, _reports, mut sessions) = recorder().await;
+    let now_ms = 1_738_425_600_123;
+    status_line(INPUT.as_bytes(), Some(&socket), None, now_ms).await;
+    let report = sessions.try_recv().expect("the session report reached the recorder");
+    assert_eq!(
+        report,
+        SessionAgentSessionReportEvent {
+            agent: b"claude".to_vec(),
+            native_session_id: b"abc123".to_vec(),
+            total_cost_micro_usd: Some(12_340),
+            resumed: false,
+            timestamp: now_ms,
+            source: b"status-line".to_vec(),
+        }
+    );
+    status_line(br#"{"session_id": "s2"}"#, Some(&socket), None, now_ms).await;
+    let report = sessions.try_recv().expect("a report without a total");
+    assert_eq!(report.total_cost_micro_usd, None);
+    for input in [&b"not json"[..], br#"{"cost": {"total_cost_usd": 1.0}}"#] {
+        status_line(input, Some(&socket), None, now_ms).await;
+    }
+    assert!(sessions.try_recv().is_err(), "nothing without a session id");
 }

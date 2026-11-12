@@ -55,6 +55,7 @@
 //! Each test writes its own log under `target/test-logs/ah-cli/<suite>/` and
 //! names it (with its size) in every failure message.
 
+use ah_process_output::ReliableOutput;
 #[path = "common/fleet_connect_harness.rs"]
 mod fleet_connect_harness;
 #[path = "common/oss_hub_harness.rs"]
@@ -257,7 +258,7 @@ impl UnattendedHost {
             .args(["--enrollment", "hub", "--default", "--unless-enrolled"])
             .arg("--bootstrap-token-file")
             .arg(token_file)
-            .output()
+            .reliable_output()
             .context("run ah login --bootstrap-token-file")?;
         log.record(format!(
             "$ ah login --bootstrap-token-file …\nstatus={:?}\nstdout={}\nstderr={}",
@@ -289,7 +290,7 @@ impl UnattendedHost {
             .arg("--api-key-file")
             .arg(key_file)
             .env_remove("AH_API_KEY")
-            .output()
+            .reliable_output()
             .context("run ah login --api-key-file")?;
         log.record(format!(
             "$ ah login --api-key-file …\nstatus={:?}\nstdout={}\nstderr={}",
@@ -307,7 +308,7 @@ impl UnattendedHost {
             .arg(&self.host.state_dir)
             .arg("--control-socket")
             .arg(&self.host.control_sock)
-            .output()
+            .reliable_output()
             .context("run ah login status --json")?;
         log.record(format!(
             "$ ah login status --json\nstatus={:?}\nstdout={}\nstderr={}",
@@ -957,7 +958,7 @@ fn test_login_m6_status_reports_identity_and_dial_target_offline() -> Result<()>
             .env("AH_DAEMON_PID_FILE", tmp.path().join("no-daemon.pid"))
             .env_remove("AH_EXECUTOR_BOOTSTRAP_TOKEN")
             .stdin(Stdio::null())
-            .output()
+            .reliable_output()
             .context("run ah")?;
         log.record(format!(
             "$ ah {}\nstatus={:?}\nstdout={}\nstderr={}",
@@ -1121,7 +1122,7 @@ fn test_login_m6_ah_enroll_is_unknown() -> Result<()> {
             .env("AH_DAEMON_PID_FILE", tmp.path().join("no-daemon.pid"))
             .env_remove("AH_EXECUTOR_BOOTSTRAP_TOKEN")
             .stdin(Stdio::null())
-            .output()
+            .reliable_output()
             .context("run ah")?;
         log.record(format!(
             "$ ah {}\nstatus={:?}\nstdout={}\nstderr={}",

@@ -559,7 +559,9 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         // `LlmRequest` is absent (remote proxy, transcript). Counting it here
         // would count the local requests twice; the live usage ledger, which
         // de-duplicates by request id, is where usage records are summed.
-        | SessionEvent::LlmUsage(_) => 0,
+        | SessionEvent::LlmUsage(_)
+        | SessionEvent::AgentSessionReport(_)
+        | SessionEvent::LlmUsageTiming(_) => 0,
     }
 }
 

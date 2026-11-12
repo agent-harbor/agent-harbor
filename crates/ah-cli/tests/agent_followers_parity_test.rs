@@ -24,6 +24,7 @@ use ah_cli::agent::followers::{FollowersCommands, FollowersRunArgs, SelectorArgs
 use ah_cli::{AgentCommands, Cli, Commands, Parser};
 use ah_domain_types::{Tag, TransportMethod};
 use ah_fleetctl::{Cli as FleetctlCli, Commands as FleetctlCommands, ExecArgs as FleetctlExecArgs};
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -657,7 +658,7 @@ fn test_parity_help_output_available() {
     // Test ah-fleetctl exec --help
     let fleetctl_output = Command::new(bin("ah-fleetctl"))
         .args(["exec", "--help"])
-        .output()
+        .reliable_output()
         .expect("failed to execute ah-fleetctl exec --help");
 
     assert!(
@@ -669,7 +670,7 @@ fn test_parity_help_output_available() {
     // Test ah agent followers run --help
     let ah_output = Command::new(bin("ah"))
         .args(["agent", "followers", "run", "--help"])
-        .output()
+        .reliable_output()
         .expect("failed to execute ah agent followers run --help");
 
     assert!(
@@ -702,7 +703,7 @@ fn test_parity_help_output_available() {
 fn test_followers_run_has_json_in_help() {
     let ah_output = Command::new(bin("ah"))
         .args(["agent", "followers", "run", "--help"])
-        .output()
+        .reliable_output()
         .expect("failed to execute ah agent followers run --help");
 
     assert!(ah_output.status.success());

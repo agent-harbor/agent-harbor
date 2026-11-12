@@ -49,6 +49,7 @@ use ah_config_types::sandbox::{SandboxConfig, stable_test_sandbox_config};
 use ah_core::rest_task_manager::GenericRestTaskManager;
 use ah_core::task_manager::TaskManager;
 use ah_domain_types::{AcpLaunchCommand, AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_process_output::ReliableOutput;
 use ah_rest_api_contract::{
     CreateTaskRequest, LlmProviderConfig, OutputConfig, RepoConfig, RepoMode, RuntimeConfig,
     RuntimeType, WorkspaceConfig,
@@ -1708,6 +1709,10 @@ impl RestTaskHarness {
             SessionEvent::SessionAccount { .. } => None,
             // A user-set priority change is not agent activity.
             SessionEvent::PriorityChanged { .. } => None,
+            // A usage record (LRC-AREQ1) is not a scenario event.
+            SessionEvent::LlmUsage { .. }
+            | SessionEvent::AgentSessionReport { .. }
+            | SessionEvent::CostLineage { .. } => None,
         }
     }
 }
@@ -1774,7 +1779,7 @@ impl TestHarness for RestTaskHarness {
                     .args(["worktree", "remove", "--force"])
                     .arg(worktree_path)
                     .current_dir(source_path)
-                    .output();
+                    .reliable_output();
 
                 match output {
                     Ok(output) if output.status.success() => {
@@ -1801,7 +1806,7 @@ impl TestHarness for RestTaskHarness {
                 let _ = std::process::Command::new("git")
                     .args(["worktree", "prune"])
                     .current_dir(source_path)
-                    .output();
+                    .reliable_output();
             }
         }
 

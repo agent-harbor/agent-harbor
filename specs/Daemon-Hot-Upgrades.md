@@ -203,6 +203,39 @@ socket ownership, or the ACP prompt side channel. Hot upgrade needs a broader
 runner uplink that generalizes this reconnect model to every observable session
 frame.
 
+**As implemented (M5 of the status-row campaign, 2026-11-11): the
+usage-timing carrier.** A usage record's first-usage time
+(`SessionLlmUsageEvent::first_usage_at_ms`, LLM-Request-Capture.md LRC-AREQ2
+"Spending rate") is a JSON-only field: the record's SSZ layout shipped
+without it. On this connection the runner sends it in a carrier, the
+`SessionEvent::LlmUsageTiming` variant (request id, time), inside a
+`SessionEventSeq` frame numbered 0 (`USAGE_TIMING_CARRIER_SEQ`), written
+immediately before the record's own frame and re-sent with it on a replay
+(`DaemonSessionClient`, and the passthrough recorder's direct route).
+
+- No event is numbered 0 (a producer's numbering starts at 1), and the
+  aggregator drops a frame numbered at or below the last it accepted before
+  decoding it (the de-duplication above). A daemon that predates the carrier
+  therefore drops it unread: it is not written, not uploaded, and consumes no
+  number, so the session's upload numbering, which the hub requires to run
+  on within a batch, has no gap.
+- This daemon takes a frame numbered 0 as a carrier: it keeps it for the
+  record that follows (`UsageTimingFold`) and never writes, uploads or counts
+  it. The record is stored and uploaded under its own number with
+  `firstUsageAtMs` in its JSON.
+- A runner that predates the carrier sends none; its records are stored
+  without the time.
+- The REST executor's direct socket takes the carrier the same way; one that
+  predates it cannot decode the frame's event and skips it, numbering its own
+  appends as before. The local task manager's socket ignores
+  `SessionEventSeq` frames, so it never sees one.
+
+No capability is negotiated: the runner reads nothing on this connection,
+and a daemon frame sent to it would reach other `RegisterRunner` producers
+that do read (the ACP runner waiting for `TerminalStatusPublished`), whose
+older builds end their wait on a frame they cannot decode. The numbering
+rule above makes the carrier safe for every combination without one.
+
 ### Local Task-Manager Socket
 
 `GenericLocalTaskManager` in `crates/ah-core/src/local_task_manager.rs` also has
@@ -1358,6 +1391,78 @@ DEB/RPM/APK/Arch package hooks must activate the new package source into
 They must not stop `ah-fs-snapshots-daemon`, the user daemon, or session
 runners during an upgrade. Stopping services belongs only to final removal or
 an explicit service-upgrade command.
+
+### Privileged Snapshot Daemon Replacement
+
+<!-- Design chosen by Zahary Karadjov on 2026-11-12 ("idle exit"), over an
+upgrade-time restart unit and over both combined. -->
+
+`ah-fs-snapshots-daemon` is not part of the per-user handoff above
+([Packaging.md](Packaging.md#packaged-component-upgrade-stance)). Package
+upgrades never stop it, because it holds live work in memory: AgentHarborFS
+FUSE mount hosts and interpose supervisors, the sandbox and elevated child
+processes it spawned, and single-use elevation decision tokens. ZFS leases are
+not in that list; they live in ZFS user properties and survive any restart.
+
+The daemon is replaced by **idle exit**. When it runs under socket activation,
+it exits on its own once it has been idle for a configured period. The service
+manager keeps listening on the socket, and the next client connection starts
+whatever `ExecStart` the unit names at that moment. An upgrade therefore swaps
+the binary at the first idle period after the package switch, on every host,
+without a separate restart step and without interrupting live work.
+
+Rules:
+
+- **Opt-in by flag, socket activation only.** `--idle-exit-after <duration>`
+  enables it. The daemon ignores the flag (and logs that it did) when it bound
+  its socket itself: exiting would leave clients with nothing to connect to.
+  Packaged systemd units (Nix and native Linux) pass it, with a default of 10
+  minutes. The macOS LaunchDaemon gets it once launchd socket check-in exists
+  (M6).
+- **Idle predicate.** The daemon is idle only while all of these hold:
+  - no client connection is open;
+  - no sandbox or elevated child process it spawned is still registered;
+  - no AgentHarborFS FUSE mount host or interpose supervisor is live;
+  - no decision token is registered and unconsumed;
+  - the daemon is not already shutting down.
+
+  Any change that breaks the predicate restarts the idle clock.
+
+- **No lost connections.** To exit, the daemon stops polling the inherited
+  listener without accepting from it. It re-checks the predicate after it has
+  stopped accepting, and the only path to a new in-process client is the
+  accept loop it just stopped, so the predicate cannot change. It then sends
+  `STOPPING=1` and exits with status 0. Connections that arrive meanwhile wait
+  in the kernel backlog of the socket the service manager owns. When the
+  daemon has exited, the service manager starts a new instance, which accepts
+  them.
+- **Exit status.** Idle exit is a clean exit. Units keep `Restart=on-failure`,
+  so the service manager does not restart the daemon merely because it went
+  idle; socket activation does.
+- **Units still opt out of restart-on-change.** The NixOS module keeps
+  `restartIfChanged = false`, and native package hooks keep not stopping the
+  service. Both reload unit metadata, so the next activation uses the new
+  `ExecStart`.
+- **Payload retention.** A running daemon keeps its store path alive: Nix
+  treats the executable and open files of a running process as runtime roots.
+  On native packages the old activation payload is retained while a process
+  executes from it, as for every other payload in this section.
+- **Observability.** The daemon logs `operation="idle_exit"` with its version,
+  the idle period and the time it ran. A successor logs its version at start,
+  so an operator can see when each host converged.
+
+Tests:
+
+- unit-test the idle predicate, one case for each condition that keeps the
+  daemon alive;
+- integration-test a daemon started with an inherited listener: it exits with
+  status 0 after the idle period; it does not exit while a client connection,
+  a registered child, a live mount host or an unconsumed token exists; and a
+  connection queued while it exits is served by the next instance;
+- integration-test that a self-bound daemon ignores the flag;
+- NixOS VM test: switch the package while a client holds a connection, check
+  that the old binary keeps serving it, then check that after the idle period
+  the next request is served by the new binary.
 
 ### macOS
 

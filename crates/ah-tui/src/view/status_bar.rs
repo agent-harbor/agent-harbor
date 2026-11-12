@@ -15,7 +15,7 @@
 //! mid-word. Native live recorder of a Claude Code session:
 //!
 //! ```text
-//!   ⛨ 0 halts prevented • ◳ 5 changes recorded · 412 MB      Context: 34%  Ctrl+^ to execute AH commands
+//!   ⛨ 0 halts prevented • ◳ 5 changes recorded · 412 MB      34% ctx  Ctrl+^ to execute AH commands
 //! ```
 //!
 //! View-specific overlays that replace the row (the native exit-confirmation
@@ -36,6 +36,7 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use crate::theme::Theme;
+use crate::view_model::context_breakdown::CostSegment;
 use crate::view_model::session_indicators::SessionIndicatorsViewModel;
 
 /// The gutter of a session whose agent is not in [`STATUS_ROW_INSETS`], and
@@ -64,8 +65,8 @@ pub fn status_row_inset(agent: Option<AgentSoftware>) -> u16 {
         .unwrap_or(DEFAULT_STATUS_ROW_INSET)
 }
 
-/// Threshold-based color for the `Context: N%` figure, shared with the context
-/// sidebar's usage line:
+/// Threshold-based color for the `N% ctx` figure, shared with the context
+/// breakdown's occupancy row:
 /// - `< 80%` → normal text; `80–94%` → warning; `>= 95%` → error.
 pub fn context_color(pct: u8, theme: &Theme) -> Color {
     if pct >= 95 {
@@ -95,7 +96,11 @@ pub enum WidgetKind {
     Halts,
     /// `◳ N changes recorded · S MB` (SVSB-AREQ1).
     Changes,
-    /// `Context: N%`.
+    /// `$12.34` / `~$12.34` (SVSB-AREQ6).
+    Cost,
+    /// `$4.20/h` / `~$4.20/h` (SVSB-AREQ10).
+    CostRate,
+    /// `N% ctx` (SVSB-AREQ3).
     Context,
     /// `<key> Switch to <destination> TUI` (SVSB-AREQ4).
     Switch,
@@ -199,14 +204,51 @@ impl<K> StatusWidget<K> {
         })
     }
 
-    /// `Context: N%`, colored by [`context_color`].
-    pub fn context(percent: u8, theme: &Theme) -> Self {
+    /// The session cost `$12.34` (SVSB-AREQ6), or `~$12.34` when it is the
+    /// API-equivalent figure standing in for a real cost the account does
+    /// not have yet; the value in the text color, the `~` muted (§ Colors).
+    /// A click on it opens the cost popup.
+    pub fn cost(segment: &CostSegment, theme: &Theme, hit: K) -> Self
+    where
+        K: Clone,
+    {
+        Self {
+            kind: WidgetKind::Cost,
+            forms: vec![approximate_pieces(
+                segment.approximate,
+                &segment.total,
+                theme,
+                hit,
+            )],
+        }
+    }
+
+    /// The spending rate `$4.20/h` (SVSB-AREQ10), styled as the cost; a
+    /// click on it opens the cost popup.
+    pub fn cost_rate(segment: &CostSegment, theme: &Theme, hit: K) -> Self
+    where
+        K: Clone,
+    {
+        Self {
+            kind: WidgetKind::CostRate,
+            forms: vec![approximate_pieces(
+                segment.approximate,
+                &segment.rate,
+                theme,
+                hit,
+            )],
+        }
+    }
+
+    /// `N% ctx`, colored by [`context_color`]; a click on it opens the
+    /// context breakdown (SVSB-AREQ3).
+    pub fn context(percent: u8, theme: &Theme, hit: K) -> Self {
         Self {
             kind: WidgetKind::Context,
             forms: vec![vec![Piece::new(
-                format!("Context: {percent}%"),
+                format!("{percent}% ctx"),
                 Style::default().fg(context_color(percent, theme)),
-                None,
+                Some(hit),
             )]],
         }
     }
@@ -284,6 +326,30 @@ impl<K> StatusWidget<K> {
     }
 }
 
+/// A figure with the muted `~` of an approximate one before it, both in the
+/// figure's hit zone.
+fn approximate_pieces<K: Clone>(
+    approximate: bool,
+    value: &str,
+    theme: &Theme,
+    hit: K,
+) -> Vec<Piece<K>> {
+    let mut pieces = Vec::with_capacity(2);
+    if approximate {
+        pieces.push(Piece::new(
+            "~",
+            Style::default().fg(theme.muted),
+            Some(hit.clone()),
+        ));
+    }
+    pieces.push(Piece::new(
+        value,
+        Style::default().fg(theme.text),
+        Some(hit),
+    ));
+    pieces
+}
+
 /// A view's status row: its widgets in template order, the first `spacer`
 /// of them forming the left group and the rest the right-aligned group
 /// (§ Layout), with `inset` blank columns at both ends (§ Gutters).
@@ -326,9 +392,8 @@ enum Level {
 /// The order in which a row too narrow for everything gives its widgets up,
 /// one step at a time, each step keeping every earlier one
 /// (`specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow",
-/// steps 1 to 12). Steps 6 to 9 and 11 (contributed widgets, the spending
-/// rate, the runway, the shared badge and the cost) belong to widgets the
-/// row does not have yet.
+/// steps 1 to 12). Steps 6, 8 and 9 (contributed widgets, the runway and
+/// the shared badge) belong to widgets the row does not have yet.
 const NARROWING_STEPS: &[&[(WidgetKind, Level)]] = &[
     // 1. The leader caption shortens to `<leader> AH commands`.
     &[(WidgetKind::Leader, Level::Form(1))],
@@ -343,10 +408,14 @@ const NARROWING_STEPS: &[&[(WidgetKind, Level)]] = &[
     &[(WidgetKind::Changes, Level::Form(2))],
     // 5. The leader caption shortens to `<leader>`.
     &[(WidgetKind::Leader, Level::Form(2))],
+    // 7. The spending rate.
+    &[(WidgetKind::CostRate, Level::Dropped)],
     // 10. The changes segment, then the halts segment.
     &[(WidgetKind::Changes, Level::Dropped)],
     &[(WidgetKind::Halts, Level::Dropped)],
-    // 12. `Context: N%`, last of all.
+    // 11. The cost.
+    &[(WidgetKind::Cost, Level::Dropped)],
+    // 12. `N% ctx`, last of all.
     &[(WidgetKind::Context, Level::Dropped)],
 ];
 
@@ -623,7 +692,7 @@ mod tests {
     }
 
     /// A row of every widget the views use: inbox (optional), halts, changes,
-    /// then `Context: 45%`, the switch affordance and the leader caption.
+    /// then `45% ctx`, the switch affordance and the leader caption.
     fn full_row(inset: u16, inbox: bool, snapshots: FsSnapshotMode) -> StatusRow<&'static str> {
         let theme = Theme::default();
         let vm = indicators(snapshots);
@@ -635,7 +704,7 @@ mod tests {
                 StatusWidget::changes(&vm, &theme),
             ],
             [
-                Some(StatusWidget::context(45, &theme)),
+                Some(StatusWidget::context(45, &theme, "context")),
                 StatusWidget::switch(SWITCH, SWITCH_SHORT, &theme, "switch"),
                 StatusWidget::leader(&[CAPTION, CAPTION_SHORT, CAPTION_KEY], &theme, "leader"),
             ],
@@ -676,7 +745,7 @@ mod tests {
     fn vocabulary() -> Vec<String> {
         let vm = indicators(FsSnapshotMode::Enabled);
         let all = format!(
-            "{} {} Context: 45% {SWITCH} {CAPTION} \u{2022} \u{2039} 3 \u{203a}",
+            "{} {} 45% ctx {SWITCH} {CAPTION} \u{2022} \u{2039} 3 \u{203a}",
             vm.halts_label(),
             vm.changes_label(),
         );
@@ -715,6 +784,7 @@ mod tests {
                                 "leader" => &[CAPTION, CAPTION_SHORT, CAPTION_KEY],
                                 "prev" => &["\u{2039}"],
                                 "next" => &["\u{203a}"],
+                                "context" => &["45% ctx"],
                                 other => panic!("unexpected hit zone {other}"),
                             };
                             assert!(
@@ -734,7 +804,7 @@ mod tests {
     /// shortens, then the switch affordance, then the halts and changes take
     /// their compact forms, the changes its disk size off, the caption its
     /// key-only form; then the changes and halts segments drop and
-    /// `Context: N%` last. A row too narrow for that gives up the switch
+    /// `N% ctx` last. A row too narrow for that gives up the switch
     /// affordance and lays the rest out afresh, then the caption.
     #[test]
     fn status_row_narrows_in_the_specified_order() {
@@ -744,36 +814,34 @@ mod tests {
         let compact = "\u{26E8} 3 \u{2022} \u{25F3} 5 \u{00B7} 412 MB";
         let cases: &[(u16, String)] = &[
             (
-                130,
-                format!("{halts} \u{2022} {changes} Context: 45% {SWITCH} {CAPTION}"),
+                125,
+                format!("{halts} \u{2022} {changes} 45% ctx {SWITCH} {CAPTION}"),
             ),
             (
-                115,
-                format!("{halts} \u{2022} {changes} Context: 45% {SWITCH} {CAPTION_SHORT}"),
+                110,
+                format!("{halts} \u{2022} {changes} 45% ctx {SWITCH} {CAPTION_SHORT}"),
             ),
             (
-                102,
-                format!("{halts} \u{2022} {changes} Context: 45% {SWITCH_SHORT} {CAPTION_SHORT}"),
+                97,
+                format!("{halts} \u{2022} {changes} 45% ctx {SWITCH_SHORT} {CAPTION_SHORT}"),
             ),
             (
-                70,
-                format!("{compact} Context: 45% {SWITCH_SHORT} {CAPTION_SHORT}"),
+                65,
+                format!("{compact} 45% ctx {SWITCH_SHORT} {CAPTION_SHORT}"),
             ),
             (
-                60,
-                format!(
-                    "\u{26E8} 3 \u{2022} \u{25F3} 5 Context: 45% {SWITCH_SHORT} {CAPTION_SHORT}"
-                ),
+                55,
+                format!("\u{26E8} 3 \u{2022} \u{25F3} 5 45% ctx {SWITCH_SHORT} {CAPTION_SHORT}"),
             ),
             (
-                45,
-                format!("\u{26E8} 3 \u{2022} \u{25F3} 5 Context: 45% {SWITCH_SHORT} {CAPTION_KEY}"),
+                40,
+                format!("\u{26E8} 3 \u{2022} \u{25F3} 5 45% ctx {SWITCH_SHORT} {CAPTION_KEY}"),
             ),
             (
-                38,
-                format!("\u{26E8} 3 Context: 45% {SWITCH_SHORT} {CAPTION_KEY}"),
+                33,
+                format!("\u{26E8} 3 45% ctx {SWITCH_SHORT} {CAPTION_KEY}"),
             ),
-            (32, format!("Context: 45% {SWITCH_SHORT} {CAPTION_KEY}")),
+            (27, format!("45% ctx {SWITCH_SHORT} {CAPTION_KEY}")),
             (16, format!("{SWITCH_SHORT} {CAPTION_KEY}")),
             // Too narrow for the switch affordance: it is given up and the
             // rest lays out afresh in the room left.
@@ -805,7 +873,7 @@ mod tests {
         let (cells, _) = render(130, &row);
         assert_eq!(
             words(&cells),
-            format!("\u{26E8} 3 halts prevented Context: 45% {SWITCH} {CAPTION}")
+            format!("\u{26E8} 3 halts prevented 45% ctx {SWITCH} {CAPTION}")
         );
     }
 
@@ -822,7 +890,7 @@ mod tests {
                 "{pad}\u{2039} 3 \u{203a} \u{2022} \u{26E8} 3 halts prevented \u{2022} \
                  \u{25F3} 5 changes recorded \u{00B7} 412 MB"
             );
-            let right = format!("Context: 45%  {SWITCH}  {CAPTION}{pad}");
+            let right = format!("45% ctx  {SWITCH}  {CAPTION}{pad}");
             let spacer = 160 - left.width() - right.width();
             assert_eq!(
                 text(&cells),
@@ -886,9 +954,146 @@ mod tests {
         }
     }
 
+    /// The native live recorder's default template with the cost segments
+    /// (`{halts} {changes} {cost} {cost-rate} {spacer} {context} {leader}`),
+    /// Claude Code's gutter of 2.
+    fn cost_row(approximate: bool) -> StatusRow<&'static str> {
+        let theme = Theme::default();
+        let vm = indicators(FsSnapshotMode::Enabled);
+        let segment = CostSegment {
+            approximate,
+            total: "$3.12".to_string(),
+            rate: "$4.20/h".to_string(),
+        };
+        StatusRow::new(
+            2,
+            [
+                Some(StatusWidget::halts(&vm, &theme)),
+                StatusWidget::changes(&vm, &theme),
+                Some(StatusWidget::cost(&segment, &theme, "cost")),
+                Some(StatusWidget::cost_rate(&segment, &theme, "cost")),
+            ],
+            [
+                Some(StatusWidget::context(45, &theme, "context")),
+                StatusWidget::leader(&[CAPTION, CAPTION_SHORT, CAPTION_KEY], &theme, "leader"),
+            ],
+        )
+    }
+
+    /// SVSB-AREQ6, SVSB-AREQ10, § Layout: the cost and the spending rate
+    /// follow the changes segment, separated by `•`, at 202 and 120 columns
+    /// in full; at 80 the halts and changes take their compact forms first
+    /// (steps 1 to 3). Below that the steps of § "When the row is too
+    /// narrow" give the cost segments up in their places: the spending rate
+    /// at step 7 (after the leader's key-only form, before the changes and
+    /// halts), the cost at step 11 (after the halts, before `N% ctx`).
+    #[test]
+    fn the_cost_segments_render_and_drop_in_their_order() {
+        let row = cost_row(false);
+        let halts = "\u{26E8} 3 halts prevented";
+        let changes = "\u{25F3} 5 changes recorded \u{00B7} 412 MB";
+        let cases: &[(u16, String)] = &[
+            (
+                202,
+                format!(
+                    "{halts} \u{2022} {changes} \u{2022} $3.12 \u{2022} $4.20/h 45% ctx {CAPTION}"
+                ),
+            ),
+            (
+                120,
+                format!(
+                    "{halts} \u{2022} {changes} \u{2022} $3.12 \u{2022} $4.20/h 45% ctx {CAPTION}"
+                ),
+            ),
+            (
+                80,
+                format!(
+                    "\u{26E8} 3 \u{2022} \u{25F3} 5 \u{00B7} 412 MB \u{2022} $3.12 \u{2022} $4.20/h \
+                     45% ctx {CAPTION_SHORT}"
+                ),
+            ),
+            (
+                48,
+                format!(
+                    "\u{26E8} 3 \u{2022} \u{25F3} 5 \u{2022} $3.12 \u{2022} $4.20/h 45% ctx {CAPTION_KEY}"
+                ),
+            ),
+            // 7. The spending rate.
+            (
+                47,
+                format!("\u{26E8} 3 \u{2022} \u{25F3} 5 \u{2022} $3.12 45% ctx {CAPTION_KEY}"),
+            ),
+            // 10. The changes, then the halts.
+            (
+                37,
+                format!("\u{26E8} 3 \u{2022} $3.12 45% ctx {CAPTION_KEY}"),
+            ),
+            (31, format!("$3.12 45% ctx {CAPTION_KEY}")),
+            // 11. The cost; 12. `N% ctx` last.
+            (25, format!("45% ctx {CAPTION_KEY}")),
+            (18, CAPTION_KEY.to_string()),
+        ];
+        for (width, expected) in cases {
+            let (cells, hits) = render(*width, &row);
+            assert_eq!(&words(&cells), expected, "width {width}");
+            // Both segments are the cost popup's click targets, exactly
+            // their cells.
+            for (hit, rect) in &hits {
+                if *hit == "cost" {
+                    let text = text_at(&cells, *rect);
+                    assert!(
+                        text == "$3.12" || text == "$4.20/h",
+                        "width {width}: {text:?}"
+                    );
+                }
+            }
+        }
+        // Each widget, once given up, stays given up at every narrower width,
+        // and they go in the order of the steps.
+        let gone_below = |needle: &str| -> u16 {
+            (1..=202u16)
+                .rev()
+                .find(|&width| !words(&render(width, &row).0).contains(needle))
+                .expect("dropped at some width")
+        };
+        let order = [
+            gone_below("$4.20/h"),
+            gone_below("\u{25F3}"),
+            gone_below("\u{26E8}"),
+            gone_below("$3.12"),
+            gone_below("45% ctx"),
+        ];
+        assert!(order.windows(2).all(|pair| pair[0] > pair[1]), "{order:?}");
+    }
+
+    /// § Segments, § Colors: an approximate figure reads `~$3.12` and
+    /// `~$4.20/h`, the `~` muted and inside the hit zone.
+    #[test]
+    fn an_approximate_cost_has_a_muted_tilde() {
+        let row = cost_row(true);
+        let mut terminal = Terminal::new(TestBackend::new(202, 1)).expect("terminal");
+        let mut hits = Vec::new();
+        terminal
+            .draw(|f| hits = render_status_row(f, f.area(), &Theme::default(), &row))
+            .expect("render");
+        let buffer = terminal.backend().buffer();
+        let cells: Vec<String> = (0..202).map(|x| buffer[(x, 0)].symbol().to_string()).collect();
+        let text = text(&cells);
+        assert!(text.contains("~$3.12 \u{2022} ~$4.20/h"), "{text}");
+        let tilde = text.chars().position(|c| c == '~').expect("tilde") as u16;
+        assert_eq!(buffer[(tilde, 0)].fg, Theme::default().muted);
+        assert_eq!(buffer[(tilde + 1, 0)].fg, Theme::default().text);
+        let zones: Vec<String> = hits
+            .iter()
+            .filter(|(hit, _)| *hit == "cost")
+            .map(|(_, rect)| text_at(&cells, *rect))
+            .collect();
+        assert_eq!(zones, ["~", "$3.12", "~", "$4.20/h"]);
+    }
+
     /// The live recorder's relay notice takes the left edge after the gutter
     /// and leaves the rest of the row to the widgets, which still show
-    /// `Context: N%`.
+    /// `N% ctx`.
     #[test]
     fn the_relay_notice_takes_the_left_edge_and_keeps_the_row() {
         let row = full_row(2, false, FsSnapshotMode::Enabled);
@@ -909,6 +1114,6 @@ mod tests {
             text.starts_with("  \u{26a0} terminal not draining "),
             "{text}"
         );
-        assert!(words(&cells).contains("Context: 45%"), "{text}");
+        assert!(words(&cells).contains("45% ctx"), "{text}");
     }
 }

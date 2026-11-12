@@ -79,6 +79,10 @@ pub enum Signal {
     },
     /// What the screen shows now.
     Screen(Ui),
+    /// The input line as the screen shows it now, read with the declaration's
+    /// `draft` method. It is the person's own text: the record keeps it for
+    /// the runner's checkpoint and never serializes it (OD-4).
+    Draft(Draft),
     QueuedInput {
         text: String,
     },
@@ -128,6 +132,14 @@ pub enum Signal {
     },
     /// The agent process exited: none of its tasks survives it (T6).
     AgentExited,
+    /// The runner now observes these classes: each one that was unobservable
+    /// becomes known and empty, and one already known keeps its items. A
+    /// class named as not observed is left as it is. The recorder sends it
+    /// for the task ledger's classes once its session watcher follows the
+    /// agent's current main transcript and has read it to its end: until
+    /// then they are unobservable, never empty (OD-19 (c);
+    /// Session-Activity-States.md T0).
+    ClassesObserved(Observability),
 }
 
 /// How long an item may stay queued after a turn end before it counts as
@@ -325,6 +337,7 @@ impl ActivityTracker {
             }
             Signal::WatcherEnded { id } => remove_id(&mut self.record.watchers, &id),
             Signal::Screen(ui) => self.record.ui = ui,
+            Signal::Draft(draft) => self.record.draft = draft,
             Signal::QueuedInput { text } => {
                 self.queued_count += 1;
                 // Input queued while the turn has ended gets the T9 bound
@@ -419,6 +432,20 @@ impl ActivityTracker {
                     .collect();
                 for id in expired {
                     self.end_task(&id);
+                }
+            }
+            Signal::ClassesObserved(observed) => {
+                for (class, now_observed) in [
+                    (&mut self.record.tool_executions, observed.tool_executions),
+                    (&mut self.record.sub_agents, observed.sub_agents),
+                    (&mut self.record.watchers, observed.watchers),
+                    (&mut self.record.background, observed.background),
+                    (&mut self.record.schedules, observed.schedules),
+                    (&mut self.record.queued_input, observed.queued_input),
+                ] {
+                    if now_observed {
+                        class.items_mut();
+                    }
                 }
             }
             Signal::AgentExited => {

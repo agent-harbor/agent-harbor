@@ -47,6 +47,7 @@
 //! namespace may use threads freely. Stated because the obvious "simplification"
 //! is to call `libc::unshare` from Rust, and it does not work.
 
+use ah_process_output::ReliableOutput;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
@@ -101,7 +102,7 @@ pub fn uid_isolation_capability() -> Result<PathBuf, MissingCapability> {
                 .to_string(),
         });
     }
-    let probe = Command::new(&unshare).args(UNSHARE_ARGS).arg("true").output();
+    let probe = Command::new(&unshare).args(UNSHARE_ARGS).arg("true").reliable_output();
     match probe {
         Ok(out) if out.status.success() => Ok(unshare),
         Ok(out) => Err(MissingCapability {

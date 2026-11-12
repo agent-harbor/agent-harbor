@@ -43,6 +43,25 @@ repos:
   - repo: local
     hooks:
       # ========================================================================
+      # A push the remote will reject
+      # ========================================================================
+      # git runs the pre-push hooks before it sends anything, also when the
+      # remote branch moved since the last fetch, and rejects the push only
+      # after them: the whole-workspace clippy lint ran to completion for a
+      # push that was already lost (issue #688). This fails such a push in
+      # seconds, and `fail_fast` skips every pre-push hook after it, so it
+      # comes first. scripts/hooks/clippy-push-gate.py (`remote_moved`) says
+      # how it tells, and how a deliberate force-push skips it.
+      - id: remote-tip-current
+        name: fail a push the remote branch has moved past
+        entry: python3 scripts/hooks/clippy-push-gate.py remote-tip
+        language: system
+        always_run: true
+        pass_filenames: false
+        fail_fast: true
+        stages: [pre-push]
+
+      # ========================================================================
       # Cargo dependency ordering
       # ========================================================================
       - id: cargo-sort
@@ -459,6 +478,19 @@ repos:
         files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/run-rustfmt|test_run_rustfmt)\.py)$
         pass_filenames: false
 
+      - id: verify-hook-file-batching
+        name: verify the node hook wrappers check every batch
+        # run-eslint.py and run-node-tool.py split prek's file list into
+        # command-line-sized batches for Windows' CreateProcess cap. A batch
+        # boundary is arithmetic over path lengths, not a unit of meaning, so a
+        # run that stops at the first failing batch reports an arbitrary prefix
+        # of the repository and leaves everything behind it unchecked and
+        # unfixed -- under `--all-files` that is one CI round trip per batch.
+        entry: python3 -m unittest scripts/test_hook_file_batching.py
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/run-(?:eslint|node-tool)|test_hook_file_batching)\.py)$
+        pass_filenames: false
+
       - id: verify-cargo-subcommand-resolution
         name: verify cargo subcommands resolve to the dev environment toolchain
         # `cargo clippy` / `cargo fmt` / `cargo nextest` must run the tools the
@@ -621,11 +653,14 @@ repos:
           case "$MODE" in
             workspace)
               # The pre-push run. scripts/hooks/clippy-push-gate.py skips a
-              # tree that already passed with the same lint inputs, narrows a
-              # clean merge of a passed commit with the remote tip to what the
-              # merge changed, and otherwise lints the whole workspace. It
-              # prints `skip`, or a record token (`-`: do not record) and the
-              # package arguments. It keys passes on this entry text too.
+              # tree that already passed with the same lint inputs, and a
+              # clean merge of a passed commit with the remote tip when the
+              # merge changed nothing a crate compiles, and otherwise lints
+              # the whole workspace, which on a warm target directory
+              # re-checks only what changed. It prints `skip`, or a record
+              # token (`-`: do not record) and the cargo package arguments
+              # (`--workspace` and the exclusions). It keys passes on this
+              # entry text too.
               PLAN="$(CLIPPY_HOOK_ENTRY="$BASH_EXECUTION_STRING" python3 scripts/hooks/clippy-push-gate.py plan "--features=$FEATURES" $EXCLUDES -- "$MODE" "$@")" || PLAN="- --workspace $EXCLUDES"
               if [ "$PLAN" = skip ]; then exit 0; fi
               RECORD="${PLAN%% *}"
@@ -655,7 +690,15 @@ repos:
           # CARGO_TARGET_DIR is inherited from the dev shell (one per checkout,
           # nix/devshell.nix), so these runs share artefacts with each other and
           # with the clippy runs a developer starts by hand.
-          cargo clippy --locked $SCOPE --tests --all-targets $FEATURES --no-deps -- -D warnings || exit $?
+          STARTED=$SECONDS
+          cargo clippy --locked $SCOPE --tests --all-targets $FEATURES --no-deps -- -D warnings
+          STATUS=$?
+          # The pre-push run adds the result and its duration to the report of
+          # the push, which the verbose clippy-push-gate-report hook prints.
+          if [ "$MODE" = workspace ]; then
+            python3 scripts/hooks/clippy-push-gate.py outcome "--status=$STATUS" "--seconds=$((SECONDS - STARTED))" -- $SCOPE
+          fi
+          if [ "$STATUS" != 0 ]; then exit "$STATUS"; fi
           # Only a passing pre-push run is recorded.
           if [ -n "${RECORD:-}" ] && [ "$RECORD" != - ]; then
             CLIPPY_HOOK_ENTRY="$BASH_EXECUTION_STRING" exec python3 scripts/hooks/clippy-push-gate.py record "--token=$RECORD" "--features=$FEATURES" $EXCLUDES -- "$MODE" "$@"
@@ -707,6 +750,20 @@ repos:
         always_run: true
         pass_filenames: false
         stages: [pre-push, manual]
+
+      # prek shows a passing hook's output only when the hook is verbose, and
+      # a verbose clippy-workspace would print every crate cargo checks. So
+      # the gate keeps a report of the push (its decision, and how long clippy
+      # took on what), and this hook, after it, prints the report on every
+      # push, passing or not. It never fails the push.
+      - id: clippy-push-gate-report
+        name: show what the pre-push clippy gate decided
+        entry: python3 scripts/hooks/clippy-push-gate.py report
+        language: system
+        always_run: true
+        pass_filenames: false
+        verbose: true
+        stages: [pre-push]
 
       - id: verify-ah-lint-gate
         name: verify the milestone hooks' docs-only skip and disk floor

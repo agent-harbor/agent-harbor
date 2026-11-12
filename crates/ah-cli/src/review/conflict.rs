@@ -46,6 +46,7 @@
 //! is strictly better than landing a merge that does not build, and it is the
 //! only fallback with a property worth having.
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -781,7 +782,9 @@ async fn resolve_review_conflict_inner(
         .env("GIT_AUTHOR_EMAIL", RESOLVER_AUTHOR_EMAIL)
         .env("GIT_COMMITTER_NAME", RESOLVER_AUTHOR_NAME)
         .env("GIT_COMMITTER_EMAIL", RESOLVER_AUTHOR_EMAIL);
-    let output = command.output().context("failed to run git commit for the resolution")?;
+    let output = command
+        .reliable_output()
+        .context("failed to run git commit for the resolution")?;
     if !output.status.success() {
         return Ok(ReviewConflictResolution::Refused {
             reason: format!(
@@ -809,7 +812,7 @@ fn merge_in_progress(worktree: &Path) -> bool {
         .arg("-C")
         .arg(worktree)
         .args(["rev-parse", "-q", "--verify", "MERGE_HEAD"])
-        .output()
+        .reliable_output()
         .map(|out| out.status.success())
         .unwrap_or(false)
 }
@@ -820,7 +823,7 @@ fn git(dir: &Path, args: &[&str], extra: &[String]) -> anyhow::Result<()> {
         .arg(dir)
         .args(args)
         .args(extra)
-        .output()
+        .reliable_output()
         .with_context(|| format!("failed to run git {args:?} in {}", dir.display()))?;
     if !output.status.success() {
         anyhow::bail!(
@@ -838,7 +841,7 @@ fn git_stdout(dir: &Path, args: &[&str], extra: &[String]) -> anyhow::Result<Str
         .arg(dir)
         .args(args)
         .args(extra)
-        .output()
+        .reliable_output()
         .with_context(|| format!("failed to run git {args:?} in {}", dir.display()))?;
     if !output.status.success() {
         anyhow::bail!(

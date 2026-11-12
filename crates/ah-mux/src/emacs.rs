@@ -5,6 +5,7 @@
 //!
 //! Emacs integration using vterm for terminal emulation and Elisp for automation.
 
+use ah_process_output::ReliableOutput;
 use std::process::Command;
 
 use ah_mux_core::{
@@ -55,7 +56,7 @@ impl EmacsMultiplexer {
     fn run_emacsclient_command(&self, args: &[&str]) -> Result<String, MuxError> {
         let output = Command::new("emacsclient")
             .args(args)
-            .output()
+            .reliable_output()
             .map_err(|e| MuxError::Other(format!("Failed to execute emacsclient: {}", e)))?;
 
         if output.status.success() {
@@ -241,6 +242,7 @@ impl Multiplexer for EmacsMultiplexer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
 
     /// Verifies that version() returns a valid version string when Emacs is available.
     #[test]
@@ -254,7 +256,7 @@ mod tests {
         // If emacs is installed and working, we should get a version
         let emacs_works = std::process::Command::new("emacs")
             .arg("--version")
-            .output()
+            .reliable_output()
             .map(|o| o.status.success())
             .unwrap_or(false);
         if emacs_works {

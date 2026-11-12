@@ -107,6 +107,7 @@ mod task_names {
     pub(super) const BRANCH_MAINTENANCE: &str = "branch maintenance worker";
     pub(super) const FEEDBACK_DELIVERY_RECOVERY: &str = "feedback delivery recovery";
     pub(super) const INBOX_CACHE_EXPIRY_NOTIFIER: &str = "inbox cache-expiry notifier";
+    pub(super) const MANAGER_EVALUATION_SCHEDULER: &str = "manager evaluation scheduler";
 }
 
 /// Prefix used when announcing the server's listening port.
@@ -428,6 +429,16 @@ impl Server {
             dependency_tasks.push(
                 task_names::INBOX_CACHE_EXPIRY_NOTIFIER,
                 notifier.abort_handle(),
+            );
+        }
+
+        // Inbox Prioritization M6: the Manager's evaluation scheduler
+        // (`specs/Manager-Agent.md` § The evaluation scheduler). Started only
+        // when the server was given a Manager LLM.
+        if let Some(scheduler) = crate::evaluation_scheduler::start_evaluation_scheduler(&state) {
+            dependency_tasks.push(
+                task_names::MANAGER_EVALUATION_SCHEDULER,
+                scheduler.abort_handle(),
             );
         }
 
@@ -1589,6 +1600,13 @@ impl Server {
             // GET /inbox - the waiting items in the next-item selector's order
             // (specs/Inbox-Prioritization.md § "Next-Item Selector")
             .route("/inbox", get(handlers::inbox::get_inbox))
+            // POST/DELETE /inbox/items/:itemId/claim - a Manager's claim on
+            // a waiting item (specs/REST-Service/API.md § Claim an inbox item)
+            .route(
+                "/inbox/items/:item_id/claim",
+                post(handlers::inbox::claim_inbox_item)
+                    .delete(handlers::inbox::release_inbox_item_claim),
+            )
             // Federated-Remote-Daemon M2: the coarse lifecycle feed a local
             // daemon follows for its index of this server's sessions.
             .route(
@@ -1655,6 +1673,17 @@ impl Server {
             )
             // Session-Analytics M5 — Analytics screen rollups
             .route("/analytics", get(handlers::analytics::get_analytics))
+            // OpenTelemetry export health (OpenTelemetry-Observability-Export
+            // M5): the host's exporter status and the canary self-test, both
+            // host-administrator only. See handlers/telemetry_otel.rs.
+            .route(
+                "/telemetry/otel/status",
+                get(handlers::telemetry_otel::get_otel_status),
+            )
+            .route(
+                "/telemetry/otel/test-export",
+                post(handlers::telemetry_otel::post_otel_test_export),
+            )
             .route(
                 "/sessions/:id/moments",
                 post(handlers::sessions::create_session_moment),
@@ -1726,6 +1755,11 @@ impl Server {
             )
             // Session control
             .route("/sessions/:id/stop", post(handlers::sessions::stop_session))
+            // The operator is looking at the session: hold its waiting item.
+            .route(
+                "/sessions/:id/viewing",
+                put(handlers::inbox::put_session_viewing),
+            )
             .route(
                 "/sessions/:id/pause",
                 post(handlers::sessions::pause_session),

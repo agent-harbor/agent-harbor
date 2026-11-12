@@ -155,10 +155,10 @@ impl BackoffPolicy {
 
 /// SplitMix64 (<https://prng.di.unimi.it/splitmix64.c>): a tiny, well-mixed
 /// generator for backoff jitter. Not cryptographic, and it need not be.
-struct Jitter(u64);
+pub(crate) struct Jitter(u64);
 
 impl Jitter {
-    fn seeded(name: &str, generation: u64) -> Self {
+    pub(crate) fn seeded(name: &str, generation: u64) -> Self {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         name.hash(&mut hasher);
@@ -171,7 +171,7 @@ impl Jitter {
     }
 
     /// A sample of `[0, 1)`.
-    fn next_unit(&mut self) -> f64 {
+    pub(crate) fn next_unit(&mut self) -> f64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
