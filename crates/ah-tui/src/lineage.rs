@@ -43,8 +43,8 @@ const LLM_USAGE_KIND: &str = "llm_usage";
 /// Whether an agent launch resumes an earlier conversation: Claude Code's
 /// `--resume` / `-r` (with or without an id) and `--continue` / `-c`
 /// (<https://code.claude.com/docs/en/cli-reference>), Codex's `resume`
-/// subcommand, OpenCode's `--continue` / `-c` and `--session` / `-s`.
-/// `command` is the agent program, `args` its arguments.
+/// subcommand (also under `exec`), OpenCode's `--continue` / `-c` and
+/// `--session` / `-s`. `command` is the agent program, `args` its arguments.
 pub fn launch_resumes_a_session(command: &str, args: &[String]) -> bool {
     let program = std::path::Path::new(command)
         .file_stem()
@@ -54,7 +54,12 @@ pub fn launch_resumes_a_session(command: &str, args: &[String]) -> bool {
         matches!(arg, "--resume" | "-r" | "--continue" | "-c") || arg.starts_with("--resume=")
     };
     match program {
-        "codex" => args.first().is_some_and(|arg| arg == "resume"),
+        // `codex resume` and `codex exec resume`.
+        "codex" => match args.first().map(String::as_str) {
+            Some("resume") => true,
+            Some("exec") => args.get(1).is_some_and(|arg| arg == "resume"),
+            _ => false,
+        },
         // OpenCode's `--continue` / `-c` ("continue the last session") and
         // `--session` / `-s <id>` ("session id to continue"), on the TUI and
         // on `opencode run` / `attach` alike (OpenCode 1.14.31's CLI;
@@ -69,64 +74,38 @@ pub fn launch_resumes_a_session(command: &str, args: &[String]) -> bool {
 }
 
 /// The native session a launch's own arguments name as the one it continues,
-/// with the agent: `codex resume <uuid>` and `codex exec resume <uuid>`
-/// (Codex's `ResumeCommand`, `third-party/codex/codex-rs/cli/src/main.rs`:
-/// "Session id (UUID) or session name. UUIDs take precedence"; a session
-/// name is not the thread id, so it is not taken), and `opencode --session`
-/// / `-s <id>` / `--session=<id>` ("session id to continue", OpenCode
-/// 1.14.31's CLI; with `--fork` the launch continues into a new session, so
-/// nothing is named). `None` for every other launch, `codex resume --last`
-/// and `opencode --continue` included: which session those continue is
-/// decided by the agent's native home, which the recorder does not read for
-/// it (issues/2026-11-10-the-recorder-cannot-name-the-session-a-codex-last-or-opencode-continue-launch-continues.org).
+/// with the agent: `codex resume <uuid>`, `codex exec resume <uuid>` and
+/// `opencode --session` / `-s <id>` / `--session=<id>`, as
+/// [`ah_agents::launch_resume`] reads them (the recorder's watcher reads the
+/// launch through the same function, so it follows the session reported
+/// here). `None` for every other launch. A launch that continues "the most
+/// recent session" (`codex resume --last`, `opencode --continue` / `-c`)
+/// names no id in its arguments: the recorder names the session from the
+/// agent's native home before spawn, and its id is reported from the
+/// session's header once the agent writes to it
+/// ([`agent_session_report_from_header`], `source: session-file`).
 pub fn launch_named_session(command: &str, args: &[String]) -> Option<(&'static str, String)> {
     let program = std::path::Path::new(command)
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or(command);
-    match program {
-        "codex" => {
-            let at = match (
-                args.first().map(String::as_str),
-                args.get(1).map(String::as_str),
-            ) {
-                (Some("resume"), _) => 1,
-                (Some("exec"), Some("resume")) => 2,
-                _ => return None,
-            };
-            let rest = &args[at..];
-            if rest.iter().any(|arg| arg == "--last") {
-                return None;
-            }
-            let named = rest.iter().find(|arg| !arg.starts_with('-'))?;
-            uuid::Uuid::parse_str(named).ok().map(|_| ("codex", named.clone()))
-        }
-        "opencode" => {
-            if args.iter().any(|arg| arg == "--fork") {
-                return None;
-            }
-            let mut named = None;
-            let mut args = args.iter();
-            while let Some(arg) = args.next() {
-                if let Some(id) = arg.strip_prefix("--session=") {
-                    named = Some(id.to_owned());
-                } else if arg == "--session" || arg == "-s" {
-                    named = args.next().filter(|id| !id.starts_with('-')).cloned();
-                }
-            }
-            named.filter(|id| !id.trim().is_empty()).map(|id| ("opencode", id))
-        }
-        _ => None,
+    let (agent, name) = match program {
+        "codex" => (ah_core::observed_events::AgentType::Codex, "codex"),
+        "opencode" => (ah_core::observed_events::AgentType::OpenCode, "opencode"),
+        _ => return None,
+    };
+    match ah_agents::launch_resume(&agent, args)? {
+        ah_agents::LaunchResume::Named(session_id) => Some((name, session_id)),
+        ah_agents::LaunchResume::MostRecent(_) => None,
     }
 }
 
 /// The agent's session report a launch's own arguments make
 /// ([`launch_named_session`]): the native session id they name, stamped
 /// resumed and marked as coming from the launch arguments. The recorder
-/// records it when the launch starts. No native session file is read for it,
-/// so nothing of another process's session enters the recording; the
-/// lineage only matches the id against the earlier Agent Harbor sessions
-/// that reported it (`specs/LLM-Request-Capture.md` LRC-AREQ2).
+/// records it when the launch starts, before the agent writes to the
+/// session; the lineage matches the id against the earlier Agent Harbor
+/// sessions that reported it (`specs/LLM-Request-Capture.md` LRC-AREQ2).
 pub fn agent_session_report_from_launch(
     command: &str,
     args: &[String],
@@ -563,10 +542,11 @@ mod tests {
             "claude",
             &args(&["--model", "opus"])
         ));
-        assert!(!launch_resumes_a_session(
+        assert!(launch_resumes_a_session(
             "codex",
-            &args(&["exec", "resume"])
+            &args(&["exec", "resume", "--last"])
         ));
+        assert!(!launch_resumes_a_session("codex", &args(&["exec", "hi"])));
         // OpenCode, its TUI and `opencode run` alike.
         assert!(launch_resumes_a_session(
             "opencode",

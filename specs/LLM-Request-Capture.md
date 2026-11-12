@@ -2460,8 +2460,8 @@ rate history is kept in 1-minute buckets over the session's life, for the
   becomes the session's `agent_session_report` event
   (`SessionAgentSessionReportEvent`, appended to the `SessionEvent` union),
   stamped with whether the launch resumed a conversation (`--resume`, `-r`,
-  `--continue`, `-c`, `codex resume`, OpenCode's `--continue`, `-c`,
-  `--session` and `-s`). The viewer
+  `--continue`, `-c`, `codex resume`, `codex exec resume`, OpenCode's
+  `--continue`, `-c`, `--session` and `-s`). The viewer
   (`ah_tui::lineage`) searches the local daemon's durable session events for
   the earlier sessions that reported one of the session's native ids,
   follows the native ids those reported in turn (a `/clear` starts a new
@@ -2477,22 +2477,29 @@ rate history is kept in 1-minute buckets over the session's life, for the
   a session watcher report no native id yet
   (issues/2026-11-10-grok-and-unwatched-agents-report-no-native-session-id-for-the-lineage-total.org).
   A continued Codex rollout or OpenCode session predates the launch, so the
-  recorder's watcher never reads it
+  recorder's watcher reads it only under rule 4's exception for a session
+  the launch's own arguments continue
   ([AHR-Event-Fusion.md § Native Session Ownership Invariant](AHR-Event-Fusion.md#native-session-ownership-invariant),
-  rule 4). When the launch's own arguments name it (`codex resume <uuid>`,
-  `codex exec resume <uuid>`, `opencode --session <id>` / `-s <id>` /
-  `--session=<id>`), the recorder reports that id when the launch starts,
-  with `source: launch-arguments` (`SessionAgentSessionReportEvent::source`;
-  the others are `status-line` and `session-file`), stamped resumed. No
-  native session file is read for it: the lineage only matches the id
-  against the earlier Agent Harbor sessions that reported it, so nothing of
-  another process's session enters the recording. A launch that continues
-  "the most recent session" (`codex resume --last`, `opencode --continue` /
-  `-c`) names no id, and which session it continues is decided by the
-  agent's native home, which rule 4 keeps the recorder from reading for it;
-  such a launch reports no native id
-  (issues/2026-11-10-the-recorder-cannot-name-the-session-a-codex-last-or-opencode-continue-launch-continues.org,
-  blocked on the operator).
+  rule 4, approved 2026-11-11). When the arguments name it
+  (`codex resume <uuid>`, `codex exec resume <uuid>`,
+  `opencode --session <id>` / `-s <id>` / `--session=<id>`), the recorder
+  reports that id when the launch starts, with `source: launch-arguments`
+  (`SessionAgentSessionReportEvent::source`; the others are `status-line`
+  and `session-file`), stamped resumed. A launch that continues "the most
+  recent session" (`codex resume --last`, `codex exec resume --last`,
+  `opencode --continue` / `-c`) names no id in its arguments: the recorder
+  names the session before spawn, as the agent picks it, from the sessions
+  its native home held before the launch (none on a tie). Both kinds are
+  then followed from their state at launch once the agent writes to them,
+  so only the turns of this launch are ingested, and the followed session's
+  header reports its id with `source: session-file`, stamped resumed. That
+  is the only report of a `--last` / `--continue` launch, and it is made
+  only once the named session is written to after the launch started: when
+  the recorder's pick is not the session the agent continues (Codex also
+  filters by account and model provider, which the recorder does not read),
+  nothing is reported unless another process continues the named session
+  during the recording, the trade-off rule 4 states. For an explicit id, it repeats the launch's report of
+  the same id and is not recorded again.
 - **The agent's own total** (Claude Code's `cost.total_cost_usd`, from the same
   report) is shown in the cost popup as the cross-check, never as a figure.
 - **Spending rate**: a request's span is from its response's first usage

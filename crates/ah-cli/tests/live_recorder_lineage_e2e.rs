@@ -37,10 +37,18 @@
 //! appends to the existing rollout on `codex resume`
 //! (`RolloutRecorderParams::Resume`, `third-party/codex/codex-rs/rollout/src/
 //! recorder.rs`), and OpenCode adds the turn's message to the existing
-//! session and rewrites its session file. The recorder does not read that
-//! pre-existing file (`specs/AHR-Event-Fusion.md` § Native Session Ownership
-//! Invariant, rule 4): the native id comes from the launch's own arguments,
-//! which name the session (`codex resume <uuid>`, `opencode --session <id>`).
+//! session and rewrites its session file. The recorder follows that
+//! pre-existing session only because the launch's own arguments continue it
+//! (`specs/AHR-Event-Fusion.md` § Native Session Ownership Invariant, rule
+//! 4's exception, approved 2026-11-11): the ones that name it
+//! (`codex resume <uuid>`, `opencode --session <id>`) report its id from the
+//! arguments, and for those that continue "the most recent session"
+//! (`codex resume --last`, `opencode --continue`; the
+//! `..._reports_the_thread_it_continues` / `..._the_session_it_continues`
+//! cases) the recorder names the session the agent picks before spawn, with
+//! a more recent session the agent does not pick beside it, and reports it
+//! from its header once the agent writes to it. Every case checks that the
+//! recording holds the new turn and none of the session's history.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -254,11 +262,12 @@ async fn the_live_recorder_resolves_the_lineage_of_a_status_line_report() {
 /// A Codex rollout as Codex 0.130 writes it: the first line a `session_meta`
 /// whose payload is `SessionMetaLine` (`third-party/codex/codex-rs/protocol/
 /// src/protocol.rs`: `SessionMeta` flattened beside `git`, its `id` the
-/// thread `codex resume <id>` keeps), then the conversation lines of the
-/// recorder's Codex fixture (`ah-tui/tests/fixtures/dual_ui/codex.rollout.jsonl`).
-/// Stamped a day ago and in `cwd`: the earlier launch's rollout, which the
-/// resumed launch continues.
-fn codex_rollout(thread: &str, cwd: &Path) -> String {
+/// thread `codex resume <id>` keeps, its `source` the kind of session), then
+/// the conversation lines of the recorder's Codex fixture
+/// (`ah-tui/tests/fixtures/dual_ui/codex.rollout.jsonl`, whose user turn is
+/// [`CODEX_HISTORY`]). Stamped a day ago and in `cwd`: the earlier launch's
+/// rollout, which the resumed launch continues.
+fn codex_rollout(thread: &str, cwd: &Path, source: &str) -> String {
     let header = serde_json::json!({
         "timestamp": (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339(),
         "type": "session_meta",
@@ -269,13 +278,19 @@ fn codex_rollout(thread: &str, cwd: &Path) -> String {
             "cwd": cwd,
             "originator": "codex_cli_rs",
             "cli_version": "0.130.0",
-            "source": "cli",
+            "source": source,
         },
     });
     let fixture = include_str!("../../ah-tui/tests/fixtures/dual_ui/codex.rollout.jsonl");
     let body = fixture.lines().skip(1).collect::<Vec<_>>().join("\n");
     format!("{header}\n{body}\n")
 }
+
+/// The user turn of the Codex fixture's history.
+const CODEX_HISTORY: &str = "Run echo command to print hello";
+
+/// The turn every resumed agent adds, as its text.
+const NEW_TURN: &str = "M5B-NEW-TURN";
 
 /// The agent's session reports a recording holds.
 fn recorded_reports(recording: &Path) -> Vec<ah_domain_types::AgentSessionReport> {
@@ -291,18 +306,223 @@ fn recorded_reports(recording: &Path) -> Vec<ah_domain_types::AgentSessionReport
         .collect()
 }
 
+/// The payloads of the agent events a recording holds (what the recorder's
+/// watcher forwarded from the agent's native session), joined.
+fn recorded_agent_events(recording: &Path) -> String {
+    let events = ah_recorder::AhrReader::new(recording)
+        .and_then(|mut reader| reader.read_all_events())
+        .unwrap_or_else(|error| panic!("read {}: {error}", recording.display()));
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ah_recorder::AhrEvent::AgentEvent { payload, .. } => {
+                Some(String::from_utf8_lossy(payload).into_owned())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Run `ah agent record --headless` (with `--passthrough` for the
+/// passthrough recorder's loop) as `agent_software`, recording `agent` with
+/// `args` in `work` into `out`, with `env` given to the agent and the
+/// recorder. Returns the diagnostics a failed assertion prints; the
+/// recorder's success is asserted here.
+async fn record_headless(
+    agent_software: &str,
+    passthrough: bool,
+    (agent, args): (&Path, &[&str]),
+    env: (&str, &Path),
+    (work, ah_home, out): (&Path, &Path, &Path),
+) -> String {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ah"));
+    command.args([
+        "agent",
+        "record",
+        "--agent-software",
+        agent_software,
+        "--headless",
+    ]);
+    if passthrough {
+        command.arg("--passthrough");
+    }
+    command
+        .args([
+            "--session-id",
+            &format!("session-{agent_software}-now"),
+            "--out-file",
+        ])
+        .arg(out)
+        .arg("--env")
+        .arg(format!("{}={}", env.0, env.1.display()))
+        .arg("--")
+        .arg(agent)
+        .args(args);
+    for name in [
+        "AH_RECORDER_IPC_SOCKET",
+        "AH_SESSION_ID",
+        "AH_DAEMON_SOCKET",
+        "LD_PRELOAD",
+    ] {
+        command.env_remove(name);
+    }
+    let output = tokio::time::timeout(
+        DEADLINE,
+        command
+            .env("AH_HOME", ah_home)
+            .env(env.0, env.1)
+            .current_dir(work)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("the recorder finishes")
+    .expect("run the recorder");
+    let diagnostics = format!(
+        "passthrough={passthrough} args={args:?} status={}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .rev()
+            .take(60)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(output.status.success(), "{diagnostics}");
+    diagnostics
+}
+
+/// Write `script` as the executable `name` in `dir`.
+fn agent_script(dir: &Path, name: &str, script: &str) -> std::path::PathBuf {
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let path = bin.join(name);
+    std::fs::write(&path, script).expect("write the agent");
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("make the agent executable");
+    path
+}
+
+/// Assert that the resolver finds, for the reports a recording of
+/// `agent`'s session `native_id` holds, the earlier Agent Harbor session that
+/// reported the same id (written to a fresh daemon database in `dir` as the
+/// daemon stores it), and that the lineage total is that session's cost.
+async fn assert_lineage_covers_the_earlier_session(
+    dir: &Path,
+    agent: &str,
+    native_id: &str,
+    reports: &[ah_domain_types::AgentSessionReport],
+) {
+    let resumed = reports
+        .iter()
+        .find(|report| report.native_session_id == native_id)
+        .unwrap_or_else(|| panic!("no report of {native_id}: {reports:?}"))
+        .resumed;
+    let db = dir.join("daemon.sqlite");
+    let database = ah_local_db::Database::open_sqlite_path(&db, &Default::default())
+        .await
+        .expect("migrate the daemon database");
+    let store = ah_local_db::session_events::SessionEventStore::new(database.pool());
+    let mut earlier = earlier_session_events();
+    earlier[0] = SessionEvent::AgentSessionReport(SessionAgentSessionReportEvent {
+        agent: agent.as_bytes().to_vec(),
+        native_session_id: native_id.as_bytes().to_vec(),
+        total_cost_micro_usd: None,
+        resumed: false,
+        timestamp: 1_794_300_000_000,
+        source: b"session-file".to_vec(),
+    });
+    let earlier_session = format!("session-{agent}-earlier");
+    for event in earlier {
+        let (kind, payload) = ah_rest_api_contract::durable_session_event(&event).expect("json");
+        store.append(&earlier_session, &kind, Some(&payload)).await.expect("append");
+    }
+    let lineage = ah_tui::lineage::resolve_lineage(
+        database.pool(),
+        &format!("session-{agent}-now"),
+        &reports.iter().map(|report| report.native_session_id.clone()).collect(),
+        resumed,
+    )
+    .await
+    .expect("resolve")
+    .expect("a lineage");
+    assert_eq!(lineage.sessions, 1, "{lineage:?}");
+    let expected = 0.4 * opus_input_rate();
+    assert!(
+        (lineage.api_equivalent_usd - expected).abs() < 1e-9,
+        "{lineage:?}"
+    );
+}
+
 /// The thread every Codex case continues (a UUID, as Codex names threads).
 const CODEX_THREAD: &str = "019a3f2e-1111-7222-8333-444455556666";
 
+/// A non-interactive Codex thread of the same workspace, more recent than
+/// [`CODEX_THREAD`]: `codex resume --last` does not list it.
+const CODEX_EXEC_THREAD: &str = "019a3f2e-1111-7222-8333-777788889999";
+
+/// A Codex home whose sessions hold the rollout of [`CODEX_THREAD`] (an
+/// interactive `cli` session of `work`, with its earlier turns), then, more
+/// recent, that of [`CODEX_EXEC_THREAD`] (an `exec` one), and a script
+/// standing in for Codex that appends the new turn to [`CODEX_THREAD`]'s
+/// rollout as Codex does on a resume. Returns the Codex home and the script.
+fn codex_resume_fixture(dir: &Path, work: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let codex_home = dir.join("codex-home");
+    std::fs::create_dir_all(codex_home.join("sessions")).expect("Codex sessions");
+    let rollout = |thread: &str| {
+        codex_home
+            .join("sessions")
+            .join(format!("rollout-2026-11-09T09-00-00-{thread}.jsonl"))
+    };
+    std::fs::write(
+        rollout(CODEX_THREAD),
+        codex_rollout(CODEX_THREAD, work, "cli"),
+    )
+    .expect("rollout");
+    let exec = rollout(CODEX_EXEC_THREAD);
+    std::fs::write(&exec, codex_rollout(CODEX_EXEC_THREAD, work, "exec")).expect("rollout");
+    std::fs::File::options()
+        .write(true)
+        .open(&exec)
+        .and_then(|file| file.set_modified(std::time::SystemTime::now()))
+        .expect("the exec thread is the most recent");
+    let turn = dir.join("turn.jsonl");
+    std::fs::write(
+        &turn,
+        serde_json::json!({
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "type": "response_item",
+            "payload": {"type": "message", "role": "user",
+                        "content": [{"type": "input_text", "text": NEW_TURN}]},
+        })
+        .to_string()
+            + "\n",
+    )
+    .expect("the new turn");
+    let codex = agent_script(
+        dir,
+        "codex",
+        &format!(
+            "#!/bin/sh\nsleep 0.3\ncat '{}' >> \"$CODEX_HOME\"/sessions/rollout-2026-11-09T09-00-00-{CODEX_THREAD}.jsonl\nsleep 2\n",
+            turn.display()
+        ),
+    );
+    (codex_home, codex)
+}
+
 /// LRC-AREQ2 for Codex, through both recorder loops (`--headless`, the
 /// recorder's own loop, and `--passthrough --headless`, the passthrough
-/// recorder's), for `codex resume <thread>` and `codex exec resume <thread>`:
-/// the thread's rollout exists before the launch with its earlier turns, the
-/// agent (a script named `codex`) appends the new turn to it as Codex does,
-/// and the launch is recorded with the thread as its native session id,
-/// from the launch arguments, stamped resumed; the resolver finds the
-/// earlier session that ran the same thread, and the lineage total is that
-/// session's cost.
+/// recorder's), for `codex resume <thread>` and `codex exec resume
+/// <thread>`: the thread's rollout exists before the launch with its earlier
+/// turns, the agent (a script named `codex`) appends the new turn to it as
+/// Codex does, and the launch is recorded with the thread as its native
+/// session id, from the launch arguments, stamped resumed; the resolver
+/// finds the earlier session that ran the same thread, and the lineage total
+/// is that session's cost. The recorder follows the thread from its length
+/// at launch (rule 4's exception for a session the launch continues), so the
+/// new turn is recorded and none of the history.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_codex_resume_reports_its_thread() {
     for (passthrough, resume) in [
@@ -312,92 +532,18 @@ async fn a_recorded_codex_resume_reports_its_thread() {
         (true, vec!["exec", "resume", CODEX_THREAD]),
     ] {
         let dir = tempfile::tempdir().expect("tempdir");
-        let codex_home = dir.path().join("codex-home");
-        std::fs::create_dir_all(codex_home.join("sessions")).expect("Codex sessions");
         let work = dir.path().join("work");
         std::fs::create_dir_all(&work).expect("workspace");
-        // The thread's rollout, with its earlier turns, before the launch.
-        std::fs::write(
-            codex_home
-                .join("sessions")
-                .join(format!("rollout-2026-11-09T09-00-00-{CODEX_THREAD}.jsonl")),
-            codex_rollout(CODEX_THREAD, &work),
-        )
-        .expect("rollout");
-        let turn = dir.path().join("turn.jsonl");
-        std::fs::write(
-            &turn,
-            serde_json::json!({
-                "timestamp": chrono::Utc::now().to_rfc3339(),
-                "type": "response_item",
-                "payload": {"type": "message", "role": "user",
-                            "content": [{"type": "input_text", "text": "Continue"}]},
-            })
-            .to_string()
-                + "\n",
-        )
-        .expect("the new turn");
-        let bin = dir.path().join("bin");
-        std::fs::create_dir_all(&bin).expect("bin");
-        let codex = bin.join("codex");
-        std::fs::write(
-            &codex,
-            format!(
-                "#!/bin/sh\nsleep 0.3\ncat '{}' >> \"$CODEX_HOME\"/sessions/rollout-2026-11-09T09-00-00-{CODEX_THREAD}.jsonl\nsleep 2\n",
-                turn.display()
-            ),
-        )
-        .expect("write the agent");
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755))
-                .expect("make the agent executable");
-        }
+        let (codex_home, codex) = codex_resume_fixture(dir.path(), &work);
         let out = dir.path().join("codex.ahr");
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ah"));
-        command.args(["agent", "record", "--agent-software", "codex", "--headless"]);
-        if passthrough {
-            command.arg("--passthrough");
-        }
-        command
-            .args(["--session-id", "session-codex-now", "--out-file"])
-            .arg(&out)
-            .arg("--env")
-            .arg(format!("CODEX_HOME={}", codex_home.display()))
-            .arg("--")
-            .arg(&codex)
-            .args(&resume);
-        for name in [
-            "AH_RECORDER_IPC_SOCKET",
-            "AH_SESSION_ID",
-            "AH_DAEMON_SOCKET",
-            "LD_PRELOAD",
-        ] {
-            command.env_remove(name);
-        }
-        let output = tokio::time::timeout(
-            DEADLINE,
-            command
-                .env("AH_HOME", dir.path().join("ah-home"))
-                .env("CODEX_HOME", &codex_home)
-                .current_dir(&work)
-                .kill_on_drop(true)
-                .output(),
+        let diagnostics = record_headless(
+            "codex",
+            passthrough,
+            (&codex, &resume),
+            ("CODEX_HOME", &codex_home),
+            (&work, &dir.path().join("ah-home"), &out),
         )
-        .await
-        .expect("the recorder finishes")
-        .expect("run the recorder");
-        let diagnostics = format!(
-            "passthrough={passthrough} resume={resume:?} status={}\nstderr:\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-                .lines()
-                .rev()
-                .take(60)
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
-        assert!(output.status.success(), "{diagnostics}");
+        .await;
         let reports = recorded_reports(&out);
         let report = reports
             .iter()
@@ -406,45 +552,95 @@ async fn a_recorded_codex_resume_reports_its_thread() {
         assert_eq!(report.agent, "codex", "{diagnostics}");
         assert!(report.resumed, "`codex resume` resumes: {reports:?}");
         assert_eq!(report.source, "launch-arguments", "{reports:?}");
-
-        // The earlier session that ran the same thread, as the daemon stores it.
-        let db = dir.path().join("daemon.sqlite");
-        let database = ah_local_db::Database::open_sqlite_path(&db, &Default::default())
-            .await
-            .expect("migrate the daemon database");
-        let store = ah_local_db::session_events::SessionEventStore::new(database.pool());
-        let mut earlier = earlier_session_events();
-        earlier[0] = SessionEvent::AgentSessionReport(SessionAgentSessionReportEvent {
-            agent: b"codex".to_vec(),
-            native_session_id: CODEX_THREAD.as_bytes().to_vec(),
-            total_cost_micro_usd: None,
-            resumed: false,
-            timestamp: 1_794_300_000_000,
-            source: b"session-file".to_vec(),
-        });
-        for event in earlier {
-            let (kind, payload) =
-                ah_rest_api_contract::durable_session_event(&event).expect("json");
-            store
-                .append("session-codex-earlier", &kind, Some(&payload))
-                .await
-                .expect("append");
-        }
-        let lineage = ah_tui::lineage::resolve_lineage(
-            database.pool(),
-            "session-codex-now",
-            &reports.iter().map(|report| report.native_session_id.clone()).collect(),
-            report.resumed,
-        )
-        .await
-        .expect("resolve")
-        .expect("a lineage");
-        assert_eq!(lineage.sessions, 1, "{lineage:?}");
-        let expected = 0.4 * opus_input_rate();
-        assert!(
-            (lineage.api_equivalent_usd - expected).abs() < 1e-9,
-            "{lineage:?}"
+        assert_eq!(
+            reports.len(),
+            1,
+            "the followed thread's header does not report it again: {reports:?}"
         );
+        assert_only_the_new_turn_was_recorded(&out, CODEX_HISTORY, &diagnostics);
+        assert_lineage_covers_the_earlier_session(dir.path(), "codex", CODEX_THREAD, &reports)
+            .await;
+    }
+}
+
+/// The recording `out` holds the agent's new turn and nothing of the
+/// session's history (`history`, a text only the history holds).
+fn assert_only_the_new_turn_was_recorded(out: &Path, history: &str, diagnostics: &str) {
+    let recorded = recorded_agent_events(out);
+    assert!(
+        recorded.contains(NEW_TURN),
+        "the new turn was not recorded:\n{recorded}\n{diagnostics}"
+    );
+    assert!(
+        !recorded.contains(history),
+        "the session's history was recorded:\n{recorded}\n{diagnostics}"
+    );
+}
+
+/// LRC-AREQ2 for `codex resume --last` and `codex exec resume --last`,
+/// through both recorder loops: the arguments name no thread, so the
+/// recorder names the one Codex picks before spawn (rule 4's approved
+/// exception, AHR-Event-Fusion.md § Native Session Ownership Invariant): the
+/// workspace's most recently updated interactive thread for `codex resume
+/// --last`, not the more recent `exec` thread, which it does not list;
+/// `codex exec resume --last` lists every source, so the fixture's `exec`
+/// thread is the one it continues, and the script appends to that one
+/// instead. The thread is followed from its length at launch once the agent
+/// appends to it, so only the new turn is recorded, and its header reports
+/// the thread (`source: session-file`, stamped resumed); the lineage total
+/// is the earlier session's cost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_codex_last_resume_reports_the_thread_it_continues() {
+    for (passthrough, resume, thread) in [
+        (false, vec!["resume", "--last"], CODEX_THREAD),
+        (true, vec!["resume", "--last"], CODEX_THREAD),
+        (
+            false,
+            vec!["exec", "resume", "--last", "go on"],
+            CODEX_EXEC_THREAD,
+        ),
+        (
+            true,
+            vec!["exec", "resume", "--last", "go on"],
+            CODEX_EXEC_THREAD,
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).expect("workspace");
+        let (codex_home, codex) = codex_resume_fixture(dir.path(), &work);
+        if thread == CODEX_EXEC_THREAD {
+            // The script appends to the thread `codex exec resume --last`
+            // continues.
+            let script = std::fs::read_to_string(&codex)
+                .expect("the script")
+                .replace(CODEX_THREAD, CODEX_EXEC_THREAD);
+            std::fs::write(&codex, script).expect("rewrite the script");
+        }
+        let out = dir.path().join("codex.ahr");
+        let diagnostics = record_headless(
+            "codex",
+            passthrough,
+            (&codex, &resume),
+            ("CODEX_HOME", &codex_home),
+            (&work, &dir.path().join("ah-home"), &out),
+        )
+        .await;
+        let reports = recorded_reports(&out);
+        let report = reports
+            .iter()
+            .find(|report| report.native_session_id == thread)
+            .unwrap_or_else(|| panic!("no report of {thread}: {reports:?}\n{diagnostics}"));
+        assert_eq!(report.agent, "codex", "{diagnostics}");
+        assert!(report.resumed, "`--last` resumes: {reports:?}");
+        assert_eq!(report.source, "session-file", "{reports:?}");
+        assert_eq!(
+            reports.len(),
+            1,
+            "only the continued thread is reported: {reports:?}"
+        );
+        assert_only_the_new_turn_was_recorded(&out, CODEX_HISTORY, &diagnostics);
+        assert_lineage_covers_the_earlier_session(dir.path(), "codex", thread, &reports).await;
     }
 }
 
@@ -452,11 +648,17 @@ async fn a_recorded_codex_resume_reports_its_thread() {
 /// (`storage/session/<projectID>/<id>.json`, `storage/message/<id>/msg_*.json`,
 /// `storage/part/<messageID>/prt_*.json`; the shapes the watcher's module
 /// documentation gives, `crates/ah-agents/src/session_watchers/opencode.rs`),
-/// with one turn (`message`, its text part) created at `created` ms, laid out
-/// under `root` (`$XDG_DATA_HOME/opencode`, or a staging copy a script merges
-/// into it). `third-party/opencode` is the archived Go project of the same
-/// name, not the TypeScript OpenCode whose store this is.
-fn opencode_store(root: &Path, session: &str, cwd: &Path, message: &str, created: i64) {
+/// with one turn (`message`, its text part `text`) created at `created` ms,
+/// laid out under `root` (`$XDG_DATA_HOME/opencode`, or a staging copy a
+/// script merges into it). `third-party/opencode` is the archived Go project
+/// of the same name, not the TypeScript OpenCode whose store this is.
+fn opencode_store(
+    root: &Path,
+    session: &str,
+    cwd: &Path,
+    (message, text): (&str, &str),
+    created: i64,
+) {
     let write = |relative: &str, value: serde_json::Value| {
         let path = root.join(relative);
         std::fs::create_dir_all(path.parent().expect("a parent")).expect("store dir");
@@ -492,9 +694,67 @@ fn opencode_store(root: &Path, session: &str, cwd: &Path, message: &str, created
             "sessionID": session,
             "messageID": message,
             "type": "text",
-            "text": "Continue the refactor",
+            "text": text,
         }),
     );
+}
+
+/// The earlier turn of every OpenCode session the cases continue.
+const OPENCODE_HISTORY: &str = "Continue the refactor";
+
+/// An OpenCode data home whose JSON store holds `ses_resumed`, a session of
+/// `work` with its earlier turn (a day old), and, more recent, a sub-agent's
+/// session of it (`parentID`) and a session of another directory; and a
+/// script standing in for OpenCode that adds the new turn to `ses_resumed`
+/// and rewrites its session file, as OpenCode does. Returns the data home
+/// and the script.
+fn opencode_resume_fixture(dir: &Path, work: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let data_home = dir.join("data");
+    let root = data_home.join("opencode");
+    std::fs::create_dir_all(&root).expect("OpenCode's data dir");
+    let day_ago = (chrono::Utc::now() - chrono::Duration::days(1)).timestamp_millis();
+    opencode_store(
+        &root,
+        "ses_resumed",
+        work,
+        ("msg_001", OPENCODE_HISTORY),
+        day_ago,
+    );
+    let hour_ago = (chrono::Utc::now() - chrono::Duration::hours(1)).timestamp_millis();
+    opencode_store(
+        &root,
+        "ses_child",
+        work,
+        ("msg_101", "CHILD-HISTORY"),
+        hour_ago,
+    );
+    let child = root.join("storage/session/global/ses_child.json");
+    let mut value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&child).expect("child")).expect("json");
+    value["parentID"] = "ses_resumed".into();
+    std::fs::write(&child, value.to_string()).expect("the child's parent");
+    let elsewhere = dir.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("another directory");
+    opencode_store(
+        &root,
+        "ses_elsewhere",
+        &elsewhere,
+        ("msg_201", "ELSEWHERE"),
+        hour_ago,
+    );
+    // The new turn the agent writes, staged for the script to merge in.
+    let store = dir.join("store");
+    let now = (chrono::Utc::now() + chrono::Duration::seconds(30)).timestamp_millis();
+    opencode_store(&store, "ses_resumed", work, ("msg_002", NEW_TURN), now);
+    let opencode = agent_script(
+        dir,
+        "opencode",
+        &format!(
+            "#!/bin/sh\nsleep 0.3\ncp -R '{}/storage' \"$XDG_DATA_HOME/opencode/\"\nsleep 2\n",
+            store.display()
+        ),
+    );
+    (data_home, opencode)
 }
 
 /// LRC-AREQ2 for OpenCode, through both recorder loops, for `opencode
@@ -505,7 +765,7 @@ fn opencode_store(root: &Path, session: &str, cwd: &Path, message: &str, created
 /// rewrites the session file, and the launch is recorded with the session's
 /// id as its native session id, from the launch arguments, stamped resumed;
 /// the resolver finds the earlier session that reported the same id, and
-/// the lineage total is that session's cost.
+/// the lineage total is that session's cost. Only the new turn is recorded.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_opencode_session_reports_its_id() {
     for (passthrough, resume) in [
@@ -515,91 +775,19 @@ async fn a_recorded_opencode_session_reports_its_id() {
         (true, vec!["--session=ses_resumed"]),
     ] {
         let dir = tempfile::tempdir().expect("tempdir");
-        let data_home = dir.path().join("data");
-        std::fs::create_dir_all(data_home.join("opencode")).expect("OpenCode's data dir");
         let work = dir.path().join("work");
         std::fs::create_dir_all(&work).expect("workspace");
         let work = work.canonicalize().expect("canonical workspace");
-        // The session and its earlier turn, before the launch.
-        let day_ago = (chrono::Utc::now() - chrono::Duration::days(1)).timestamp_millis();
-        opencode_store(
-            &data_home.join("opencode"),
-            "ses_resumed",
-            &work,
-            "msg_001",
-            day_ago,
-        );
-        // The new turn the agent writes, staged for the script to merge in.
-        let store = dir.path().join("store");
-        let now = (chrono::Utc::now() + chrono::Duration::seconds(30)).timestamp_millis();
-        opencode_store(&store, "ses_resumed", &work, "msg_002", now);
-        let bin = dir.path().join("bin");
-        std::fs::create_dir_all(&bin).expect("bin");
-        let opencode = bin.join("opencode");
-        std::fs::write(
-            &opencode,
-            format!(
-                "#!/bin/sh\nsleep 0.3\ncp -R '{}/storage' \"$XDG_DATA_HOME/opencode/\"\nsleep 2\n",
-                store.display()
-            ),
-        )
-        .expect("write the agent");
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755))
-                .expect("make the agent executable");
-        }
+        let (data_home, opencode) = opencode_resume_fixture(dir.path(), &work);
         let out = dir.path().join("opencode.ahr");
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ah"));
-        command.args([
-            "agent",
-            "record",
-            "--agent-software",
+        let diagnostics = record_headless(
             "opencode",
-            "--headless",
-        ]);
-        if passthrough {
-            command.arg("--passthrough");
-        }
-        command
-            .args(["--session-id", "session-opencode-now", "--out-file"])
-            .arg(&out)
-            .arg("--env")
-            .arg(format!("XDG_DATA_HOME={}", data_home.display()))
-            .arg("--")
-            .arg(&opencode)
-            .args(&resume);
-        for name in [
-            "AH_RECORDER_IPC_SOCKET",
-            "AH_SESSION_ID",
-            "AH_DAEMON_SOCKET",
-            "LD_PRELOAD",
-        ] {
-            command.env_remove(name);
-        }
-        let output = tokio::time::timeout(
-            DEADLINE,
-            command
-                .env("AH_HOME", dir.path().join("ah-home"))
-                .env("XDG_DATA_HOME", &data_home)
-                .current_dir(&work)
-                .kill_on_drop(true)
-                .output(),
+            passthrough,
+            (&opencode, &resume),
+            ("XDG_DATA_HOME", &data_home),
+            (&work, &dir.path().join("ah-home"), &out),
         )
-        .await
-        .expect("the recorder finishes")
-        .expect("run the recorder");
-        let diagnostics = format!(
-            "passthrough={passthrough} resume={resume:?} status={}\nstderr:\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-                .lines()
-                .rev()
-                .take(60)
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
-        assert!(output.status.success(), "{diagnostics}");
+        .await;
         let reports = recorded_reports(&out);
         let report = reports
             .iter()
@@ -611,45 +799,63 @@ async fn a_recorded_opencode_session_reports_its_id() {
             report.resumed,
             "`opencode --session` continues: {reports:?}"
         );
-
-        // The earlier session that ran the same OpenCode session, as the
-        // daemon stores it.
-        let db = dir.path().join("daemon.sqlite");
-        let database = ah_local_db::Database::open_sqlite_path(&db, &Default::default())
-            .await
-            .expect("migrate the daemon database");
-        let store = ah_local_db::session_events::SessionEventStore::new(database.pool());
-        let mut earlier = earlier_session_events();
-        earlier[0] = SessionEvent::AgentSessionReport(SessionAgentSessionReportEvent {
-            agent: b"opencode".to_vec(),
-            native_session_id: b"ses_resumed".to_vec(),
-            total_cost_micro_usd: None,
-            resumed: false,
-            timestamp: 1_794_300_000_000,
-            source: b"session-file".to_vec(),
-        });
-        for event in earlier {
-            let (kind, payload) =
-                ah_rest_api_contract::durable_session_event(&event).expect("json");
-            store
-                .append("session-opencode-earlier", &kind, Some(&payload))
-                .await
-                .expect("append");
-        }
-        let lineage = ah_tui::lineage::resolve_lineage(
-            database.pool(),
-            "session-opencode-now",
-            &reports.iter().map(|report| report.native_session_id.clone()).collect(),
-            report.resumed,
-        )
-        .await
-        .expect("resolve")
-        .expect("a lineage");
-        assert_eq!(lineage.sessions, 1, "{lineage:?}");
-        let expected = 0.4 * opus_input_rate();
-        assert!(
-            (lineage.api_equivalent_usd - expected).abs() < 1e-9,
-            "{lineage:?}"
+        assert_eq!(
+            reports.len(),
+            1,
+            "the followed session's header does not report it again: {reports:?}"
         );
+        assert_only_the_new_turn_was_recorded(&out, OPENCODE_HISTORY, &diagnostics);
+        assert_lineage_covers_the_earlier_session(dir.path(), "opencode", "ses_resumed", &reports)
+            .await;
+    }
+}
+
+/// LRC-AREQ2 for `opencode --continue` and `-c` ("continue the last
+/// session"), through both recorder loops: the arguments name no session,
+/// so the recorder names the one OpenCode picks before spawn (rule 4's
+/// approved exception): the workspace's most recently updated session
+/// without a parent, not the more recent sub-agent's session nor another
+/// directory's. Once the agent adds the new turn, the session is followed
+/// with only the messages created since the launch, and its header reports
+/// it (`source: session-file`, stamped resumed); the lineage total is the
+/// earlier session's cost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_opencode_continue_reports_the_session_it_continues() {
+    for (passthrough, resume) in [
+        (false, vec!["--continue"]),
+        (true, vec!["--continue"]),
+        (false, vec!["-c"]),
+        (true, vec!["-c"]),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).expect("workspace");
+        let work = work.canonicalize().expect("canonical workspace");
+        let (data_home, opencode) = opencode_resume_fixture(dir.path(), &work);
+        let out = dir.path().join("opencode.ahr");
+        let diagnostics = record_headless(
+            "opencode",
+            passthrough,
+            (&opencode, &resume),
+            ("XDG_DATA_HOME", &data_home),
+            (&work, &dir.path().join("ah-home"), &out),
+        )
+        .await;
+        let reports = recorded_reports(&out);
+        let report = reports
+            .iter()
+            .find(|report| report.native_session_id == "ses_resumed")
+            .unwrap_or_else(|| panic!("no report of the session: {reports:?}\n{diagnostics}"));
+        assert_eq!(report.agent, "opencode", "{diagnostics}");
+        assert_eq!(report.source, "session-file", "{reports:?}");
+        assert!(report.resumed, "`--continue` continues: {reports:?}");
+        assert_eq!(
+            reports.len(),
+            1,
+            "only the continued session is reported: {reports:?}"
+        );
+        assert_only_the_new_turn_was_recorded(&out, OPENCODE_HISTORY, &diagnostics);
+        assert_lineage_covers_the_earlier_session(dir.path(), "opencode", "ses_resumed", &reports)
+            .await;
     }
 }

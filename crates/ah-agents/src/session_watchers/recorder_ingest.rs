@@ -130,6 +130,9 @@ struct NativeSessionWatchBaseline {
     /// Missing identity or session IDs means the pre-spawn store could not be
     /// proved stable, so that path remains ineligible for the entire launch.
     shared_stores: HashMap<PathBuf, NativeSessionSharedStoreBaseline>,
+    /// Each file's length before launch: where a session the launch continues
+    /// ([`LaunchResume`]) is followed from when it grows.
+    lengths: HashMap<PathBuf, u64>,
 }
 
 impl NativeSessionWatchBaseline {
@@ -174,6 +177,8 @@ struct NativeSessionSharedStoreBaseline {
 /// independent, including when they launch against the same workspace.
 #[derive(Debug)]
 pub struct NativeSessionWatchPlan {
+    /// The agent whose native homes the plan watches.
+    agent: AgentType,
     roots: Vec<PathBuf>,
     /// Each root's pinned identity; `None` for a root that did not exist when
     /// its lease was taken, which discovery pins when it first appears.
@@ -193,6 +198,9 @@ pub struct NativeSessionWatchPlan {
     /// history before the resume this recording does not hold: it is not
     /// listed.
     resumed_in_place: bool,
+    /// The id of the earlier session of the agent the launch continues, as
+    /// the recorder named it before spawn ([`Self::continuing_launch`]).
+    continued_session_id: Option<String>,
 }
 
 impl NativeSessionWatchPlan {
@@ -213,6 +221,42 @@ impl NativeSessionWatchPlan {
         self.ledger = Some(ledger);
         self.resumed_in_place = resumed_in_place;
         self
+    }
+
+    /// Say that the launch continues an earlier session of the agent
+    /// ([`launch_resume`], from the launch's arguments). The session's file,
+    /// or its row in a shared store, existed before the launch, so the
+    /// pre-spawn baseline holds it; discovery then also follows that session
+    /// once the agent writes to it after the launch started, from its
+    /// pre-launch state, and sends its header ([`resumed_session_of_launch`]).
+    ///
+    /// The recorder names the session here, before the child starts
+    /// (`specs/AHR-Event-Fusion.md` § Native Session Ownership Invariant,
+    /// rule 4): the one the arguments name, or, for a launch that continues
+    /// the most recent session, the one the agent picks among the sessions
+    /// the baseline holds ([`most_recent_baseline_session`]). When that
+    /// cannot be told (a tie, or the agent's pick is a session the recorder
+    /// does not follow), none is named and nothing pre-launch is followed.
+    #[must_use]
+    pub fn continuing_launch(mut self, resume: Option<LaunchResume>) -> Self {
+        self.continued_session_id = match resume {
+            Some(LaunchResume::Named(session_id)) => Some(session_id),
+            Some(LaunchResume::MostRecent(sessions)) => most_recent_baseline_session(
+                &self.agent,
+                &self.baseline,
+                &self.expected_cwd,
+                sessions,
+            ),
+            None => None,
+        };
+        self
+    }
+
+    /// The id of the earlier session the launch continues, as
+    /// [`Self::continuing_launch`] named it; `None` when it named none.
+    #[must_use]
+    pub fn continued_session_id(&self) -> Option<&str> {
+        self.continued_session_id.as_deref()
     }
 }
 
@@ -313,6 +357,12 @@ struct NativeSessionSourceProof {
     /// not the launch time boundary, and nothing before `offset` is ever
     /// forwarded.
     resumed_from: Option<u64>,
+    /// An OpenCode session the launch continues ([`LaunchResume`]): its
+    /// store (session file or shared database) predates the launch, so
+    /// ownership is the launch's naming and the workspace, revalidated by
+    /// [`resumed_store_still_matches`]; its history is kept out by the
+    /// watcher (`OpenCodeSessionWatcher::with_history_before`).
+    resumed_store: bool,
 }
 
 /// Two proofs are equal when they name the same session in the same file; the
@@ -324,6 +374,7 @@ impl PartialEq for NativeSessionSourceProof {
             && self.identity == other.identity
             && self.created == other.created
             && self.resumed_from == other.resumed_from
+            && self.resumed_store == other.resumed_store
     }
 }
 
@@ -358,6 +409,15 @@ impl NativeSessionSourceProof {
         expected_cwd: &Path,
         launch_started_at: SystemTime,
     ) -> bool {
+        if self.resumed_store {
+            return resumed_store_still_matches(
+                path,
+                agent,
+                expected_cwd,
+                &self.session_id,
+                self.identity,
+            );
+        }
         if let Some(start_offset) = self.resumed_from {
             return resumed_native_source_still_matches(
                 path,
@@ -1002,11 +1062,16 @@ fn capture_native_session_watch_baseline(
             identity.is_available().then(|| (identity, metadata.created().ok()))
         })
         .collect();
+    let lengths = found
+        .iter()
+        .filter_map(|path| Some((path.clone(), std::fs::symlink_metadata(path).ok()?.len())))
+        .collect();
     let files = found.into_iter().collect();
     Ok(NativeSessionWatchBaseline {
         files,
         identities,
         shared_stores,
+        lengths,
     })
 }
 
@@ -1639,6 +1704,7 @@ pub fn prepare_recorder_session_watcher_resuming(
         .map(|path| resumed_native_source(path, agent, &baseline, &expected_cwd))
         .transpose()?;
     Ok(NativeSessionWatchPlan {
+        agent: agent.clone(),
         roots,
         root_identities,
         baseline,
@@ -1648,6 +1714,7 @@ pub fn prepare_recorder_session_watcher_resuming(
         resumed,
         ledger: None,
         resumed_in_place: false,
+        continued_session_id: None,
     })
 }
 
@@ -1833,6 +1900,634 @@ fn resumed_native_source_still_matches(
             .cwd
             .as_deref()
             .is_some_and(|cwd| native_session_cwd_matches(cwd, expected_cwd))
+}
+
+/// A launch that continues one of the agent's earlier sessions, as its
+/// arguments say ([`launch_resume`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchResume {
+    /// The session the arguments name by its id (`codex resume <uuid>`,
+    /// `opencode --session <id>`).
+    Named(String),
+    /// The most recently updated session of the launch's workspace among
+    /// those the agent considers (`codex resume --last`, `opencode
+    /// --continue`), which the recorder names before spawn
+    /// ([`NativeSessionWatchPlan::continuing_launch`]).
+    MostRecent(MostRecentSessions),
+}
+
+/// Which sessions a launch that continues "the most recent session" picks
+/// from, as the agent itself picks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MostRecentSessions {
+    /// `codex resume --last`: the interactive sources `cli` and `vscode`
+    /// only (`resume_source_kinds(false)` in
+    /// `third-party/codex/codex-rs/tui/src/lib.rs`, which the app server's
+    /// `compute_source_filters` turns into exactly those two sources).
+    CodexInteractive,
+    /// `codex resume --last --include-non-interactive`: also `exec` and
+    /// `mcp` (`resume_source_kinds(true)`).
+    CodexInteractiveAndNonInteractive,
+    /// `codex exec resume --last`: every source, sub-agent threads included
+    /// (`all_thread_source_kinds` in `third-party/codex/codex-rs/exec/src/
+    /// lib.rs`).
+    CodexAnySource,
+    /// `opencode --continue`: the most recently updated session that has no
+    /// parent (OpenCode 1.14.31's TUI sorts its sessions by `time.updated`
+    /// and takes the first without a `parentID`; `opencode run --continue`
+    /// takes the first without one of its session list).
+    OpenCodeTopLevel,
+}
+
+/// The session a launch of `agent` continues, read from its arguments
+/// (`args`, after the agent program):
+///
+/// - Codex: `resume <SESSION_ID>` and `exec resume <SESSION_ID>`, and
+///   `--last` for the most recent session (`ResumeCommand` in
+///   `third-party/codex/codex-rs/cli/src/main.rs`, `ResumeArgs` in
+///   `.../exec/src/cli.rs`: "Session id (UUID) or session name. UUIDs take
+///   precedence"). Only a UUID is taken as the id: a session name is not
+///   what the rollout records. Without an id or `--last` the TUI opens its
+///   picker, and with `--all` `--last` is not limited to the working
+///   directory: neither names a session the recorder can tell. A resume
+///   appends to the session's existing rollout
+///   (`RolloutRecorderParams::Resume` opens it with
+///   `open_rollout_for_append`, `third-party/codex/codex-rs/rollout/src/
+///   recorder.rs`), writing no new `session_meta`.
+/// - OpenCode: `--session` / `-s <id>` / `--session=<id>` ("session id to
+///   continue") and `--continue` / `-c` ("continue the last session"),
+///   OpenCode 1.14.31's CLI. With `--fork` the launch continues into a new
+///   session, which ordinary discovery finds; with both `--continue` and
+///   `--session` the TUI and `opencode run` disagree on which wins. Neither
+///   is a continuation here.
+///
+/// `None` for any other launch or agent. Both the recorder's watcher and
+/// the lineage's launch report (`ah_tui::lineage::launch_named_session`)
+/// read a launch through this one function, so they agree on the session.
+pub fn launch_resume(agent: &AgentType, args: &[String]) -> Option<LaunchResume> {
+    match agent {
+        AgentType::Codex => {
+            let (at, exec) = match (
+                args.first().map(String::as_str),
+                args.get(1).map(String::as_str),
+            ) {
+                (Some("resume"), _) => (1, false),
+                (Some("exec"), Some("resume")) => (2, true),
+                _ => return None,
+            };
+            let rest = &args[at..];
+            let flag = |name: &str| rest.iter().any(|arg| arg == name);
+            if flag("--last") {
+                if flag("--all") {
+                    return None;
+                }
+                return Some(LaunchResume::MostRecent(if exec {
+                    MostRecentSessions::CodexAnySource
+                } else if flag("--include-non-interactive") {
+                    MostRecentSessions::CodexInteractiveAndNonInteractive
+                } else {
+                    MostRecentSessions::CodexInteractive
+                }));
+            }
+            let named = rest.iter().find(|arg| !arg.starts_with('-'))?;
+            uuid::Uuid::parse_str(named).ok()?;
+            Some(LaunchResume::Named(named.clone()))
+        }
+        AgentType::OpenCode => {
+            if args.iter().any(|arg| arg == "--fork") {
+                return None;
+            }
+            // `Some(None)`: a `--session` without a usable id.
+            let mut session: Option<Option<String>> = None;
+            let mut continues = false;
+            let mut args = args.iter();
+            while let Some(arg) = args.next() {
+                if let Some(id) = arg.strip_prefix("--session=") {
+                    session = Some(Some(id.to_owned()));
+                } else if arg == "--session" || arg == "-s" {
+                    session = Some(args.next().filter(|id| !id.starts_with('-')).cloned());
+                } else if arg == "--continue" || arg == "-c" {
+                    continues = true;
+                }
+            }
+            match (session, continues) {
+                (Some(_), true) => None,
+                (Some(id), false) => id.filter(|id| !id.trim().is_empty()).map(LaunchResume::Named),
+                (None, true) => Some(LaunchResume::MostRecent(
+                    MostRecentSessions::OpenCodeTopLevel,
+                )),
+                (None, false) => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The session a launch that continues "the most recent session" continues,
+/// as the agent picks it before it starts, among the sessions the pre-spawn
+/// baseline holds: the most recently updated one of the launch's workspace
+/// whose kind `sessions` admits (Codex: by its rollout's modification time,
+/// the thread's `updated_at`; OpenCode: by its `time.updated`, top-level
+/// sessions only).
+///
+/// `None` when there is none, when two tie (which one the agent takes is
+/// then unknown), or when the agent's pick is not a top-level session (a
+/// Codex sub-agent or forked thread, which `codex exec resume --last` may
+/// pick): the recorder follows only a session's own conversation, and
+/// naming another one in its place would follow the wrong session.
+fn most_recent_baseline_session(
+    agent: &AgentType,
+    baseline: &NativeSessionWatchBaseline,
+    expected_cwd: &Path,
+    sessions: MostRecentSessions,
+) -> Option<String> {
+    // (updated, session id, whether the recorder follows it)
+    let mut candidates: Vec<(SystemTime, String, bool)> = Vec::new();
+    for path in &baseline.files {
+        match agent {
+            AgentType::OpenCode if is_opencode_sqlite_store(path, agent) => {
+                candidates.extend(
+                    opencode_rows_by_update(path, expected_cwd)
+                        .into_iter()
+                        .map(|(updated, id)| (updated, id, true)),
+                );
+            }
+            AgentType::OpenCode => {
+                let Some(session) = opencode_json_session(path) else {
+                    continue;
+                };
+                let Some(updated) = session.updated else {
+                    continue;
+                };
+                if session.parent_id.is_none()
+                    && native_session_cwd_matches(&session.cwd, expected_cwd)
+                {
+                    candidates.push((updated, session.id, true));
+                }
+            }
+            AgentType::Codex => {
+                let declared = native_session_file_declared_metadata(path, agent);
+                let Some(session_id) = declared.session_id.filter(|id| !id.trim().is_empty())
+                else {
+                    continue;
+                };
+                let Ok(modified) = std::fs::metadata(path).and_then(|metadata| metadata.modified())
+                else {
+                    continue;
+                };
+                if !declared
+                    .cwd
+                    .as_deref()
+                    .is_some_and(|cwd| native_session_cwd_matches(cwd, expected_cwd))
+                    || !codex_rollout_source(path).is_some_and(|source| source.admitted(sessions))
+                {
+                    continue;
+                }
+                let top_level = !declared.is_subagent && declared.parent_session_id.is_none();
+                candidates.push((modified, session_id, top_level));
+            }
+            _ => {}
+        }
+    }
+    candidates.sort();
+    let (latest, session_id, top_level) = candidates.pop()?;
+    match candidates.last() {
+        Some((runner_up, _, _)) if *runner_up == latest => None,
+        _ => top_level.then_some(session_id),
+    }
+}
+
+/// The `source` a Codex rollout's `session_meta` declares
+/// (`SessionSource`, `third-party/codex/codex-rs/protocol/src/protocol.rs`,
+/// serialized lowercase; a rollout without one is `vscode`, its default).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CodexSessionSource {
+    Cli,
+    VsCode,
+    Exec,
+    Mcp,
+    /// `custom`, `internal`, `subagent` or one Codex does not know.
+    Other,
+}
+
+impl CodexSessionSource {
+    /// Whether `codex resume --last` in the form `sessions` lists it.
+    fn admitted(self, sessions: MostRecentSessions) -> bool {
+        match sessions {
+            MostRecentSessions::CodexInteractive => matches!(self, Self::Cli | Self::VsCode),
+            MostRecentSessions::CodexInteractiveAndNonInteractive => {
+                matches!(self, Self::Cli | Self::VsCode | Self::Exec | Self::Mcp)
+            }
+            MostRecentSessions::CodexAnySource => true,
+            MostRecentSessions::OpenCodeTopLevel => false,
+        }
+    }
+}
+
+/// The source a Codex rollout's first record (its `session_meta`) declares;
+/// `None` when that record cannot be read.
+fn codex_rollout_source(path: &Path) -> Option<CodexSessionSource> {
+    let record = read_first_stable_native_jsonl_record(path)?;
+    let payload = &record["payload"];
+    // Older rollouts nest the meta (`payload.meta`), as the Codex watcher's
+    // fixtures do.
+    let source = payload
+        .get("source")
+        .or_else(|| payload.get("meta").and_then(|meta| meta.get("source")));
+    Some(match source {
+        None | Some(serde_json::Value::Null) => CodexSessionSource::VsCode,
+        Some(source) => match source.as_str() {
+            Some("cli") => CodexSessionSource::Cli,
+            Some("vscode") => CodexSessionSource::VsCode,
+            Some("exec") => CodexSessionSource::Exec,
+            Some("mcp") => CodexSessionSource::Mcp,
+            _ => CodexSessionSource::Other,
+        },
+    })
+}
+
+/// The top-level sessions of the OpenCode store `path` that declare
+/// `expected_cwd`, with their `time_updated`.
+fn opencode_rows_by_update(path: &Path, expected_cwd: &Path) -> Vec<(SystemTime, String)> {
+    use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
+    let Ok(conn) = open_foreign_sqlite(
+        path,
+        ForeignOpenOptions::new().without_side_files().polling(),
+    ) else {
+        return Vec::new();
+    };
+    let has_column = |column: &str| {
+        conn.prepare("SELECT 1 FROM pragma_table_info('session') WHERE name = ?1")
+            .and_then(|mut statement| statement.exists([column]))
+            .unwrap_or(false)
+    };
+    if !has_column("directory") {
+        return Vec::new();
+    }
+    let parent = if has_column("parent_id") {
+        "parent_id"
+    } else {
+        "NULL"
+    };
+    let Ok(mut statement) = conn.prepare(&format!(
+        "SELECT id, directory, time_updated FROM session WHERE {parent} IS NULL"
+    )) else {
+        return Vec::new();
+    };
+    let Ok(rows) = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<i64>>(2)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+    rows.flatten()
+        .take(NATIVE_SESSION_SHARED_STORE_ROW_LIMIT)
+        .filter(|(_, cwd, _)| {
+            cwd.as_deref()
+                .is_some_and(|cwd| native_session_cwd_matches(Path::new(cwd), expected_cwd))
+        })
+        .filter_map(|(id, _, updated)| {
+            let updated = SystemTime::UNIX_EPOCH
+                .checked_add(Duration::from_millis(u64::try_from(updated?).ok()?))?;
+            Some((updated, id))
+        })
+        .collect()
+}
+
+/// The session a continuing launch follows, once the agent has written to
+/// it after the launch started ([`resumed_session_of_launch`]).
+#[derive(Debug)]
+enum ResumedSession {
+    /// A Codex rollout, followed from its pre-launch length.
+    Rollout {
+        path: PathBuf,
+        session_id: String,
+        identity: NativeSessionFileIdentity,
+        created: Option<SystemTime>,
+        start_offset: u64,
+        inode_pin: Option<Arc<File>>,
+    },
+    /// An OpenCode session (its JSON session file, or the shared database
+    /// that holds its row), followed from the launch's start
+    /// (`OpenCodeSessionWatcher::with_history_before`).
+    OpenCode {
+        path: PathBuf,
+        session_id: String,
+        identity: NativeSessionFileIdentity,
+    },
+}
+
+/// What [`resumed_session_of_launch`] found.
+#[derive(Debug)]
+enum ResumedFind {
+    /// No pre-launch session was written to since the launch started.
+    None,
+    /// More than one was: which one the launch continues is unknown.
+    Ambiguous(Vec<String>),
+    One(ResumedSession),
+}
+
+/// The pre-launch session a continuing launch ([`LaunchResume`]) writes to:
+/// among the files the pre-spawn baseline holds (and the rows a shared store
+/// held before launch), the top-level session `continued_session_id` (the
+/// one the recorder named before spawn,
+/// [`NativeSessionWatchPlan::continuing_launch`]) that declares the
+/// launch's workspace and that the agent has written to since the launch
+/// started. The naming says which session is continued; the store
+/// corroborates it, by the session's own id and workspace and by the
+/// agent's write after launch. Any other pre-launch session, however
+/// recently written, stays ineligible. The exclusive lease on the
+/// `(home, workspace)` pair keeps every other recorder out of it.
+fn resumed_session_of_launch(
+    agent: &AgentType,
+    baseline: &NativeSessionWatchBaseline,
+    expected_cwd: &Path,
+    launch_started_at: SystemTime,
+    continued_session_id: &str,
+    found: &[PathBuf],
+) -> ResumedFind {
+    let wanted = |id: &str| id == continued_session_id;
+    let mut sessions = Vec::new();
+    for path in found {
+        if !baseline.files.contains(path) {
+            continue;
+        }
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            continue;
+        };
+        if !metadata.file_type().is_file() {
+            continue;
+        }
+        let identity = native_session_file_identity(path, &metadata);
+        if !identity.is_available() {
+            continue;
+        }
+        match agent {
+            AgentType::Codex => {
+                let Some(&before) = baseline.lengths.get(path) else {
+                    continue;
+                };
+                if metadata.len() <= before
+                    || !baseline.holds_object(identity, metadata.created().ok())
+                    || has_other_hard_links(&metadata)
+                {
+                    continue;
+                }
+                let declared = native_session_file_declared_metadata(path, agent);
+                let Some(session_id) = declared.session_id.filter(|id| !id.trim().is_empty())
+                else {
+                    continue;
+                };
+                if declared.is_subagent
+                    || declared.parent_session_id.is_some()
+                    || !wanted(&session_id)
+                    || !declared
+                        .cwd
+                        .as_deref()
+                        .is_some_and(|cwd| native_session_cwd_matches(cwd, expected_cwd))
+                {
+                    continue;
+                }
+                let inode_pin = if cfg!(unix) {
+                    match open_native_session_inode(path, identity) {
+                        Some(file) => Some(Arc::new(file)),
+                        None => continue,
+                    }
+                } else {
+                    None
+                };
+                sessions.push(ResumedSession::Rollout {
+                    path: path.clone(),
+                    session_id,
+                    identity,
+                    created: metadata.created().ok(),
+                    start_offset: before,
+                    inode_pin,
+                });
+            }
+            AgentType::OpenCode if is_opencode_sqlite_store(path, agent) => {
+                let Some(store) = baseline.shared_stores.get(path) else {
+                    continue;
+                };
+                let Some(before_ids) = store.session_ids.as_ref() else {
+                    continue;
+                };
+                if store.identity != identity {
+                    continue;
+                }
+                for session_id in opencode_rows_written_since(path, expected_cwd, launch_started_at)
+                {
+                    if before_ids.contains(&session_id) && wanted(&session_id) {
+                        sessions.push(ResumedSession::OpenCode {
+                            path: path.clone(),
+                            session_id,
+                            identity,
+                        });
+                    }
+                }
+            }
+            AgentType::OpenCode => {
+                if !baseline.holds_object(identity, metadata.created().ok()) {
+                    continue;
+                }
+                let Some(session) = opencode_json_session(path) else {
+                    continue;
+                };
+                if session.parent_id.is_some()
+                    || !wanted(&session.id)
+                    || !native_session_cwd_matches(&session.cwd, expected_cwd)
+                    || !opencode_json_session_written_since(path, &session.id, launch_started_at)
+                {
+                    continue;
+                }
+                sessions.push(ResumedSession::OpenCode {
+                    path: path.clone(),
+                    session_id: session.id,
+                    identity,
+                });
+            }
+            _ => {}
+        }
+    }
+    match sessions.len() {
+        0 => ResumedFind::None,
+        1 => ResumedFind::One(sessions.remove(0)),
+        _ => ResumedFind::Ambiguous(
+            sessions
+                .iter()
+                .map(|session| match session {
+                    ResumedSession::Rollout { session_id, .. }
+                    | ResumedSession::OpenCode { session_id, .. } => session_id.clone(),
+                })
+                .collect(),
+        ),
+    }
+}
+
+/// An OpenCode 1.1.x session file's identity: `id`, `directory`,
+/// `parentID` (a sub-agent's session), and `time.updated` (Unix ms), by
+/// which `opencode --continue` picks the most recent session.
+struct OpenCodeJsonSession {
+    id: String,
+    cwd: PathBuf,
+    parent_id: Option<String>,
+    updated: Option<SystemTime>,
+}
+
+fn opencode_json_session(path: &Path) -> Option<OpenCodeJsonSession> {
+    let bytes = read_stable_bounded_native_file(path)?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let id = value.get("id")?.as_str()?.trim().to_owned();
+    let cwd = value.get("directory")?.as_str()?.trim().to_owned();
+    (!id.is_empty() && !cwd.is_empty()).then(|| OpenCodeJsonSession {
+        id,
+        cwd: PathBuf::from(cwd),
+        parent_id: value.get("parentID").and_then(serde_json::Value::as_str).map(str::to_owned),
+        updated: value["time"]["updated"]
+            .as_u64()
+            .and_then(|ms| SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(ms))),
+    })
+}
+
+/// Whether OpenCode wrote to the JSON-stored session `session_id` (session
+/// file `path`, `storage/session/<projectID>/<id>.json`) since `since`: the
+/// session file rewritten (OpenCode updates its `time.updated`), or a message
+/// file of it (`storage/message/<id>/msg_*.json`) written.
+fn opencode_json_session_written_since(path: &Path, session_id: &str, since: SystemTime) -> bool {
+    let written_since = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| modified >= since)
+    };
+    if written_since(path) {
+        return true;
+    }
+    let Some(storage) = path.parent().and_then(Path::parent).and_then(Path::parent) else {
+        return false;
+    };
+    std::fs::read_dir(storage.join("message").join(session_id)).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .take(NATIVE_SESSION_SCAN_ENTRY_LIMIT)
+            .any(|entry| written_since(&entry.path()))
+    })
+}
+
+/// The top-level sessions of the OpenCode store `path` that declare
+/// `expected_cwd` and that OpenCode wrote to since `since`: the row's
+/// `time_updated`, or a `message` row created since (OpenCode 1.14.31's
+/// `session` and `message` tables).
+fn opencode_rows_written_since(path: &Path, expected_cwd: &Path, since: SystemTime) -> Vec<String> {
+    use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
+    let Some(since_ms) = since
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .and_then(|since| i64::try_from(since.as_millis()).ok())
+    else {
+        return Vec::new();
+    };
+    let Ok(conn) = open_foreign_sqlite(
+        path,
+        ForeignOpenOptions::new().without_side_files().polling(),
+    ) else {
+        return Vec::new();
+    };
+    let has_column = |column: &str| {
+        conn.prepare("SELECT 1 FROM pragma_table_info('session') WHERE name = ?1")
+            .and_then(|mut statement| statement.exists([column]))
+            .unwrap_or(false)
+    };
+    if !has_column("directory") {
+        return Vec::new();
+    }
+    let parent = if has_column("parent_id") {
+        "parent_id"
+    } else {
+        "NULL"
+    };
+    let query = format!(
+        "SELECT id, directory FROM session \
+         WHERE {parent} IS NULL AND (time_updated >= ?1 OR EXISTS \
+         (SELECT 1 FROM message WHERE message.session_id = session.id \
+          AND message.time_created >= ?1))"
+    );
+    let Ok(mut statement) = conn.prepare(&query) else {
+        return Vec::new();
+    };
+    let Ok(rows) = statement.query_map([since_ms], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    }) else {
+        return Vec::new();
+    };
+    rows.flatten()
+        .take(NATIVE_SESSION_SHARED_STORE_ROW_LIMIT)
+        .filter(|(_, cwd)| {
+            cwd.as_deref()
+                .is_some_and(|cwd| native_session_cwd_matches(Path::new(cwd), expected_cwd))
+        })
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// Revalidate an OpenCode session a launch continues before forwarding one
+/// of its events: the same store (identity), still holding the session as a
+/// top-level session of the launch's workspace.
+fn resumed_store_still_matches(
+    path: &Path,
+    agent: &AgentType,
+    expected_cwd: &Path,
+    expected_session_id: &str,
+    expected_identity: NativeSessionFileIdentity,
+) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !metadata.file_type().is_file()
+        || !expected_identity.is_available()
+        || native_session_file_identity(path, &metadata) != expected_identity
+    {
+        return false;
+    }
+    if is_opencode_sqlite_store(path, agent) {
+        return opencode_rows_written_since(path, expected_cwd, SystemTime::UNIX_EPOCH)
+            .iter()
+            .any(|id| id == expected_session_id);
+    }
+    opencode_json_session(path).is_some_and(|session| {
+        session.id == expected_session_id
+            && session.parent_id.is_none()
+            && native_session_cwd_matches(&session.cwd, expected_cwd)
+    })
+}
+
+/// The `SessionHeader` of a Codex rollout's first record (its
+/// `session_meta`), as the Codex watcher parses it: a rollout followed from
+/// its pre-launch length never reaches it, and it is what names the
+/// session (`payload.id`).
+fn codex_rollout_header(path: &Path) -> Option<SessionFileEvent> {
+    let (file, _) = open_native_regular_file(path)?;
+    let mut limited =
+        std::io::BufReader::new(file).take(NATIVE_SESSION_METADATA_BYTE_LIMIT.saturating_add(1));
+    let mut line = Vec::new();
+    limited.read_until(b'\n', &mut line).ok()?;
+    if line.last() != Some(&b'\n') {
+        return None;
+    }
+    let mut parser = crate::session_watchers::codex::CodexSessionEventParser::new(0);
+    parser
+        .parse_new_content(&line)
+        .into_iter()
+        .flat_map(|events| events.unwrap_or_default())
+        .chain(parser.release_held_header())
+        .find(|event| {
+            matches!(
+                event.entry_type,
+                crate::session_watchers::SessionEntryType::SessionHeader { .. }
+            )
+        })
 }
 
 /// Workspace and start metadata declared by a native agent session file.
@@ -3394,6 +4089,7 @@ fn native_session_file_source_proof(
         created: file_metadata.created().ok(),
         _inode_pin: inode_pin,
         resumed_from: None,
+        resumed_store: false,
     })
 }
 
@@ -3613,6 +4309,7 @@ async fn run_watch_loop(
             created: resumed.created,
             _inode_pin: resumed.inode_pin,
             resumed_from: Some(resumed.start_offset),
+            resumed_store: false,
         };
         if !plan.resumed_in_place {
             list_pinned_session(
@@ -3732,6 +4429,70 @@ async fn run_watch_loop(
                 fail_closed.store(true, Ordering::Relaxed);
                 stop.store(true, Ordering::Relaxed);
                 break 'discovery;
+            }
+        }
+
+        // A launch that continues an earlier session (`codex resume`,
+        // `opencode --session` / `--continue`): that session's file or row
+        // predates the launch, so the baseline excludes it below. The one
+        // the recorder named before spawn is followed instead once the
+        // agent writes to it, from its pre-launch state.
+        if pinned_session_id.is_none() {
+            if let Some(continued_session_id) = plan.continued_session_id.clone() {
+                match resumed_session_of_launch(
+                    &agent,
+                    &plan.baseline,
+                    &plan.expected_cwd,
+                    plan.launch_started_at,
+                    &continued_session_id,
+                    &found,
+                ) {
+                    ResumedFind::One(session) => {
+                        if let Some((session_file, source_proof, watcher, rx)) =
+                            start_resumed_session(&agent, session, plan.launch_started_at, &tx)
+                                .await
+                        {
+                            info!(
+                                ?agent,
+                                session_file = %session_file.display(),
+                                session_id = source_proof.session_id(),
+                                "recorder session watcher: following the session the launch continues"
+                            );
+                            list_pinned_session(
+                                plan.ledger.as_ref(),
+                                &agent,
+                                source_proof.session_id(),
+                                &session_file,
+                            );
+                            pinned_session_id = Some(source_proof.session_id.clone());
+                            watched_sources.insert(session_file.clone(), source_proof.clone());
+                            forwarders.push(tokio::spawn(forward_events(
+                                watcher,
+                                rx,
+                                tx.clone(),
+                                NativeSessionForwardContext {
+                                    stop: stop.clone(),
+                                    session_file,
+                                    agent: agent.clone(),
+                                    expected_cwd: plan.expected_cwd.clone(),
+                                    launch_started_at: plan.launch_started_at,
+                                    source_proof,
+                                    ownership_locks: Arc::clone(&plan.ownership_locks),
+                                    fail_closed: Arc::clone(&fail_closed),
+                                },
+                            )));
+                        }
+                    }
+                    ResumedFind::Ambiguous(session_ids) => {
+                        debug!(
+                            ?agent,
+                            ?session_ids,
+                            "recorder session watcher: several earlier sessions were written to \
+                             since the launch; waiting without following one"
+                        );
+                    }
+                    ResumedFind::None => {}
+                }
             }
         }
 
@@ -3963,6 +4724,104 @@ async fn run_watch_loop(
     for forwarder in forwarders {
         if let Err(error) = forwarder.await {
             warn!(?agent, %error, "recorder session watcher forwarder task failed");
+        }
+    }
+}
+
+/// Start following the session a launch continues
+/// ([`resumed_session_of_launch`]): a Codex rollout from its pre-launch
+/// length, its header (which that length skips) sent first; an OpenCode
+/// session from the launch's start, the watcher sending its header. `None`
+/// when the watcher cannot start or the header cannot be sent.
+async fn start_resumed_session(
+    agent: &AgentType,
+    session: ResumedSession,
+    launch_started_at: SystemTime,
+    tx: &mpsc::Sender<SessionFileEvent>,
+) -> Option<(
+    PathBuf,
+    NativeSessionSourceProof,
+    Box<dyn SessionFileWatcher>,
+    mpsc::Receiver<SessionFileEvent>,
+)> {
+    match session {
+        ResumedSession::Rollout {
+            path,
+            session_id,
+            identity,
+            created,
+            start_offset,
+            inode_pin,
+        } => {
+            let mut watcher = make_watcher(agent, path.clone(), &session_id)?;
+            let rx = match watcher
+                .start_at(crate::session_watchers::WatchStart::Offset(start_offset))
+                .await
+            {
+                Ok(rx) => rx,
+                Err(error) => {
+                    warn!(
+                        ?agent,
+                        %error,
+                        session_file = %path.display(),
+                        "recorder session watcher: failed to follow the continued session"
+                    );
+                    return None;
+                }
+            };
+            if let Some(header) = codex_rollout_header(&path) {
+                tx.send(header).await.ok()?;
+            }
+            Some((
+                path,
+                NativeSessionSourceProof {
+                    session_id,
+                    parent_session_id: None,
+                    identity,
+                    created,
+                    _inode_pin: inode_pin,
+                    resumed_from: Some(start_offset),
+                    resumed_store: false,
+                },
+                watcher,
+                rx,
+            ))
+        }
+        ResumedSession::OpenCode {
+            path,
+            session_id,
+            identity,
+        } => {
+            let mut watcher: Box<dyn SessionFileWatcher> = Box::new(
+                OpenCodeSessionWatcher::new_pinned(path.clone(), session_id.clone())
+                    .with_history_before(launch_started_at),
+            );
+            let rx = match watcher.start(false).await {
+                Ok(rx) => rx,
+                Err(error) => {
+                    warn!(
+                        ?agent,
+                        %error,
+                        session_file = %path.display(),
+                        "recorder session watcher: failed to follow the continued session"
+                    );
+                    return None;
+                }
+            };
+            Some((
+                path,
+                NativeSessionSourceProof {
+                    session_id,
+                    parent_session_id: None,
+                    identity,
+                    created: None,
+                    _inode_pin: None,
+                    resumed_from: None,
+                    resumed_store: true,
+                },
+                watcher,
+                rx,
+            ))
         }
     }
 }
@@ -6200,6 +7059,7 @@ mod tests {
             created: None,
             _inode_pin: None,
             resumed_from: None,
+            resumed_store: false,
         };
         let none_watched = HashMap::new();
         let no_baseline = HashSet::new();
@@ -7881,6 +8741,7 @@ mod tests {
                 created: resumed.created,
                 _inode_pin: resumed.inode_pin.clone(),
                 resumed_from: Some(start_offset),
+                resumed_store: false,
             },
             ownership_locks: Arc::clone(&plan.ownership_locks),
             fail_closed: Arc::new(AtomicBool::new(false)),
@@ -9420,6 +10281,774 @@ mod tests {
             log.failure_hint()
         );
         log.append("result=ok")?;
+        Ok(())
+    }
+
+    // ========================================================================
+    // A launch that continues an earlier session (`LaunchResume`): the
+    // session's file or row predates the launch, as it does when a user runs
+    // `codex resume` or `opencode --session` (specs/LLM-Request-Capture.md
+    // LRC-AREQ2, the lineage of a resumed conversation).
+    // ========================================================================
+
+    fn strings(list: &[&str]) -> Vec<String> {
+        list.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    /// The forms of Codex's and OpenCode's CLIs that continue a session.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn launch_resume_reads_codex_and_opencode_arguments() {
+        let id = "019a3f2e-1111-7222-8333-444455556666";
+        let codex = |list: &[&str]| launch_resume(&AgentType::Codex, &strings(list));
+        let opencode = |list: &[&str]| launch_resume(&AgentType::OpenCode, &strings(list));
+        let named = |id: &str| Some(LaunchResume::Named(id.to_owned()));
+        let latest = |sessions| Some(LaunchResume::MostRecent(sessions));
+        assert_eq!(codex(&["resume", id]), named(id));
+        assert_eq!(codex(&["exec", "resume", id, "go on"]), named(id));
+        assert_eq!(
+            codex(&["resume", "--last"]),
+            latest(MostRecentSessions::CodexInteractive)
+        );
+        assert_eq!(
+            codex(&["resume", "--last", "--include-non-interactive"]),
+            latest(MostRecentSessions::CodexInteractiveAndNonInteractive)
+        );
+        // `codex exec resume --last` lists every source; its positional is
+        // the prompt.
+        assert_eq!(
+            codex(&["exec", "resume", "--last", "go on"]),
+            latest(MostRecentSessions::CodexAnySource)
+        );
+        // `--all` lifts the working-directory filter: not the workspace's.
+        assert_eq!(codex(&["resume", "--last", "--all"]), None);
+        assert_eq!(codex(&["exec", "resume", "--all", "--last"]), None);
+        // A session name is not what the rollout records; no id and no
+        // `--last` opens the picker.
+        assert_eq!(codex(&["resume", "my-name"]), None);
+        assert_eq!(codex(&["resume"]), None);
+        assert_eq!(codex(&["exec", "resume"]), None);
+        assert_eq!(codex(&["exec", "hi"]), None);
+        assert_eq!(opencode(&["--session", "ses_1"]), named("ses_1"));
+        assert_eq!(opencode(&["run", "-s", "ses_1"]), named("ses_1"));
+        assert_eq!(opencode(&["--session=ses_1"]), named("ses_1"));
+        assert_eq!(opencode(&["--session="]), None);
+        assert_eq!(opencode(&["--session", "--continue"]), None);
+        assert_eq!(
+            opencode(&["--continue"]),
+            latest(MostRecentSessions::OpenCodeTopLevel)
+        );
+        assert_eq!(
+            opencode(&["run", "-c", "hi"]),
+            latest(MostRecentSessions::OpenCodeTopLevel)
+        );
+        assert_eq!(
+            opencode(&["--continue", "--fork"]),
+            None,
+            "a fork continues into a new session"
+        );
+        assert_eq!(opencode(&["-s", "ses_1", "--fork"]), None);
+        // The TUI and `opencode run` resolve both together differently.
+        assert_eq!(opencode(&["-c", "-s", "ses_1"]), None);
+        assert_eq!(opencode(&["run", "hi"]), None);
+        assert_eq!(
+            launch_resume(&AgentType::ClaudeCode, &strings(&["--resume", "x"])),
+            None
+        );
+    }
+
+    /// Drain a recorder watcher's events until it closes after `stop`.
+    async fn drain_after_stop(
+        events: &mut mpsc::Receiver<SessionFileEvent>,
+        stop: &AtomicBool,
+        first: SessionFileEvent,
+    ) -> Vec<SessionFileEvent> {
+        stop.store(true, Ordering::Relaxed);
+        let mut forwarded = vec![first];
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_secs(15), events.recv()).await
+        {
+            forwarded.push(event);
+        }
+        forwarded
+    }
+
+    /// The header and user messages among `events`, in order.
+    fn headers_and_messages(events: &[SessionFileEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match &event.entry_type {
+                SessionEntryType::SessionHeader { session_id, .. } => {
+                    Some(format!("header:{session_id}"))
+                }
+                SessionEntryType::UserMessage { content } => Some(format!("user:{content}")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `codex resume <id>` and `codex resume --last` append to the session's
+    /// existing rollout (`RolloutRecorderParams::Resume`, which opens it for
+    /// append and writes no new `session_meta`). The recorder follows it from
+    /// its pre-launch length, sends its header first (the session's id, for
+    /// the lineage), forwards only what the resumed agent appends, and
+    /// leaves another rollout of the same workspace alone. A launch that does
+    /// not continue a session still forwards nothing of a pre-launch rollout.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_continued_codex_rollout_is_followed_from_its_pre_launch_length_with_its_header()
+    -> Result<()> {
+        let log = RecorderIngestTestLog::new("continued-codex-rollout")?;
+        let session_id = "019a3f2e-1111-7222-8333-444455556666";
+        for args in [vec!["resume", session_id], vec!["resume", "--last"], vec![]] {
+            let fixture = ResumedRolloutFixture::new()?;
+            // An interactive session (`source: cli`), the kind `--last`
+            // continues.
+            std::fs::write(
+                &fixture.resumed,
+                codex_session_with_lineage(&fixture.workspace, session_id, None, "HISTORY")
+                    .replace("\"source\":\"exec\"", "\"source\":\"cli\""),
+            )
+            .context("write the continued rollout")?;
+            let start_offset = std::fs::metadata(&fixture.resumed)?.len();
+            let plan = prepare_recorder_session_watcher(
+                &AgentType::Codex,
+                &fixture.env()?,
+                &fixture.workspace,
+            )?
+            .continuing_launch(launch_resume(&AgentType::Codex, &strings(&args)));
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut events = spawn_recorder_session_watcher(AgentType::Codex, plan, stop.clone())
+                .context("Codex recorder watcher unavailable")?;
+            append(&fixture.resumed, &codex_user_message("RESUMED-NEW-TURN"))?;
+            if args.len() == 2 && args[1] == session_id {
+                // Another session of the workspace written meanwhile is not
+                // the one the arguments name.
+                append(&fixture.other, &codex_user_message("OTHER-MUTATION"))?;
+            }
+            let first = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
+            if args.is_empty() {
+                stop.store(true, Ordering::Relaxed);
+                anyhow::ensure!(
+                    !matches!(first, Ok(Some(_))),
+                    "a launch that continues no session forwarded a pre-launch rollout: \
+                     {first:?}; {}",
+                    log.failure_hint()
+                );
+                continue;
+            }
+            let first = first
+                .with_context(|| format!("{args:?}: wait for the header; {}", log.failure_hint()))?
+                .with_context(|| format!("{args:?}: the watcher closed; {}", log.failure_hint()))?;
+            let forwarded = drain_after_stop(&mut events, &stop, first).await;
+            let seen = headers_and_messages(&forwarded);
+            log.append(format!("args={args:?} forwarded={seen:?}"))?;
+            anyhow::ensure!(
+                seen == vec![
+                    format!("header:{session_id}"),
+                    "user:RESUMED-NEW-TURN".to_string()
+                ],
+                "{args:?}: the header, then the appended turn only: {seen:?}; {}",
+                log.failure_hint()
+            );
+            anyhow::ensure!(
+                forwarded
+                    .iter()
+                    .filter(|event| !matches!(
+                        event.entry_type,
+                        SessionEntryType::SessionHeader { .. }
+                    ))
+                    .all(|event| event.file_offset >= start_offset),
+                "{args:?}: an event of the history was forwarded; {}",
+                log.failure_hint()
+            );
+        }
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// An OpenCode JSON store as OpenCode 1.1.x writes it: the session file,
+    /// one message and its text part.
+    fn write_opencode_json_turn(
+        storage: &Path,
+        session_id: &str,
+        workspace: &Path,
+        message_id: &str,
+        text: &str,
+        created_ms: i64,
+    ) -> Result<()> {
+        let session_dir = storage.join("session").join("global");
+        std::fs::create_dir_all(&session_dir)?;
+        std::fs::write(
+            session_dir.join(format!("{session_id}.json")),
+            serde_json::json!({
+                "id": session_id, "slug": "quick-canyon", "version": "1.1.23",
+                "projectID": "global", "directory": workspace, "title": "Session",
+                "time": {"created": created_ms, "updated": created_ms},
+            })
+            .to_string(),
+        )?;
+        let message_dir = storage.join("message").join(session_id);
+        std::fs::create_dir_all(&message_dir)?;
+        std::fs::write(
+            message_dir.join(format!("{message_id}.json")),
+            serde_json::json!({
+                "id": message_id, "sessionID": session_id, "role": "user",
+                "time": {"created": created_ms},
+            })
+            .to_string(),
+        )?;
+        let part_dir = storage.join("part").join(message_id);
+        std::fs::create_dir_all(&part_dir)?;
+        std::fs::write(
+            part_dir.join(format!("prt_{message_id}.json")),
+            serde_json::json!({
+                "id": format!("prt_{message_id}"), "sessionID": session_id,
+                "messageID": message_id, "type": "text", "text": text,
+            })
+            .to_string(),
+        )?;
+        Ok(())
+    }
+
+    /// `opencode --session <id>` and `opencode --continue` on OpenCode's JSON
+    /// store: the session file and its earlier messages exist before the
+    /// launch; OpenCode writes the new turn's message and rewrites the
+    /// session file. The recorder follows that session: its header, then
+    /// only the messages created since the launch started.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_continued_opencode_json_session_forwards_its_header_and_new_messages_only()
+    -> Result<()> {
+        let log = RecorderIngestTestLog::new("continued-opencode-json")?;
+        for args in [vec!["--session", "ses_old"], vec!["--continue"]] {
+            let temp = tempfile::TempDir::new()?;
+            let workspace = temp.path().join("workspace");
+            std::fs::create_dir_all(&workspace)?;
+            let workspace = workspace.canonicalize()?;
+            let data_home = temp.path().join("data");
+            let storage = data_home.join("opencode").join("storage");
+            let before = chrono::Utc::now().timestamp_millis() - 60_000;
+            write_opencode_json_turn(&storage, "ses_old", &workspace, "msg_1", "HISTORY", before)?;
+            let plan = prepare_recorder_session_watcher(
+                &AgentType::OpenCode,
+                &env(&[("XDG_DATA_HOME", data_home.to_str().context("UTF-8")?)]),
+                &workspace,
+            )?
+            .continuing_launch(launch_resume(&AgentType::OpenCode, &strings(&args)));
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut events =
+                spawn_recorder_session_watcher(AgentType::OpenCode, plan, stop.clone())
+                    .context("OpenCode recorder watcher unavailable")?;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let now = chrono::Utc::now().timestamp_millis() + 1;
+            write_opencode_json_turn(&storage, "ses_old", &workspace, "msg_2", "NEW-TURN", now)?;
+            let first = tokio::time::timeout(Duration::from_secs(10), events.recv())
+                .await
+                .with_context(|| format!("{args:?}: wait; {}", log.failure_hint()))?
+                .with_context(|| format!("{args:?}: closed; {}", log.failure_hint()))?;
+            let forwarded = drain_after_stop(&mut events, &stop, first).await;
+            let seen = headers_and_messages(&forwarded);
+            log.append(format!("args={args:?} forwarded={seen:?}"))?;
+            anyhow::ensure!(
+                seen == vec!["header:ses_old".to_string(), "user:NEW-TURN".to_string()],
+                "{args:?}: the header, then the new turn only: {seen:?}; {}",
+                log.failure_hint()
+            );
+        }
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// An OpenCode SQLite store laid out as OpenCode 1.14.31's `session`,
+    /// `message` and `part` tables, in a temporary `XDG_DATA_HOME`, with the
+    /// launch's workspace beside it.
+    struct OpenCodeSqliteFixture {
+        temp: tempfile::TempDir,
+        workspace: PathBuf,
+        conn: rusqlite::Connection,
+    }
+
+    impl OpenCodeSqliteFixture {
+        fn new() -> Result<Self> {
+            let temp = tempfile::TempDir::new()?;
+            let workspace = temp.path().join("workspace");
+            std::fs::create_dir_all(&workspace)?;
+            let workspace = workspace.canonicalize()?;
+            let root = temp.path().join("data").join("opencode");
+            std::fs::create_dir_all(&root)?;
+            let conn = rusqlite::Connection::open(root.join("opencode.db"))?;
+            conn.execute_batch(
+                "CREATE TABLE session (\
+                    id TEXT PRIMARY KEY, directory TEXT NOT NULL, version TEXT, \
+                    parent_id TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL\
+                 );\
+                 CREATE TABLE message (\
+                    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data TEXT NOT NULL, \
+                    time_created INTEGER NOT NULL\
+                 );\
+                 CREATE TABLE part (\
+                    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, message_id TEXT NOT NULL, \
+                    data TEXT NOT NULL, time_created INTEGER NOT NULL\
+                 );",
+            )?;
+            Ok(Self {
+                temp,
+                workspace,
+                conn,
+            })
+        }
+
+        fn env(&self) -> Result<Vec<(String, String)>> {
+            let data_home = self.temp.path().join("data");
+            Ok(env(&[(
+                "XDG_DATA_HOME",
+                data_home.to_str().context("UTF-8")?,
+            )]))
+        }
+
+        /// A session of `directory` (the workspace when `None`), last
+        /// updated at `updated` ms.
+        fn session(
+            &self,
+            id: &str,
+            directory: Option<&Path>,
+            parent: Option<&str>,
+            updated: i64,
+        ) -> Result<()> {
+            let directory = directory.unwrap_or(&self.workspace);
+            self.conn.execute(
+                "INSERT INTO session (id, directory, version, parent_id, time_created, \
+                 time_updated) VALUES (?1, ?2, '1.14.31', ?3, ?4, ?4)",
+                rusqlite::params![id, directory.display().to_string(), parent, updated],
+            )?;
+            Ok(())
+        }
+
+        /// One user turn of `session` created at `at` ms, as OpenCode writes
+        /// it: the message, its text part, and the session's `time_updated`.
+        fn turn(&self, session: &str, message_id: &str, text: &str, at: i64) -> Result<()> {
+            self.conn.execute(
+                "INSERT INTO message (id, session_id, data, time_created) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![
+                    message_id,
+                    session,
+                    serde_json::json!({"id": message_id, "role": "user"}).to_string(),
+                    at
+                ],
+            )?;
+            self.conn.execute(
+                "INSERT INTO part (id, session_id, message_id, data, time_created) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    format!("prt_{message_id}"),
+                    session,
+                    message_id,
+                    serde_json::json!({"id": format!("prt_{message_id}"), "type": "text",
+                                       "text": text, "time": {"start": at, "end": at}})
+                    .to_string(),
+                    at
+                ],
+            )?;
+            self.conn.execute(
+                "UPDATE session SET time_updated = ?1 WHERE id = ?2",
+                rusqlite::params![at, session],
+            )?;
+            Ok(())
+        }
+
+        fn plan(&self, args: &[&str]) -> Result<NativeSessionWatchPlan> {
+            Ok(prepare_recorder_session_watcher(
+                &AgentType::OpenCode,
+                &self.env()?,
+                &self.workspace,
+            )?
+            .continuing_launch(launch_resume(&AgentType::OpenCode, &strings(args))))
+        }
+    }
+
+    /// The same on OpenCode's SQLite store (OpenCode 1.14.31's `session`,
+    /// `message` and `part` tables): the session's row and earlier messages
+    /// exist before the launch; the new turn's rows are created after it and
+    /// the session's `time_updated` moves. Sessions the launch does not
+    /// continue are written meanwhile by other processes and are not
+    /// followed: another directory's session and a sub-agent's (`parent_id`)
+    /// session, both more recent than the continued one before the launch,
+    /// which `--continue` therefore must not pick either.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_continued_opencode_sqlite_session_forwards_its_header_and_new_messages_only()
+    -> Result<()> {
+        let log = RecorderIngestTestLog::new("continued-opencode-sqlite")?;
+        for args in [vec!["--session", "ses_old"], vec!["--continue"], vec!["-c"]] {
+            let fixture = OpenCodeSqliteFixture::new()?;
+            let elsewhere = fixture.temp.path().join("elsewhere");
+            std::fs::create_dir_all(&elsewhere)?;
+            let before = chrono::Utc::now().timestamp_millis() - 60_000;
+            fixture.session("ses_old", None, None, before)?;
+            fixture.session("ses_idle", None, None, before - 60_000)?;
+            fixture.session("ses_child", None, Some("ses_old"), before + 1_000)?;
+            fixture.session("ses_elsewhere", Some(&elsewhere), None, before + 2_000)?;
+            fixture.turn("ses_old", "msg_1", "HISTORY", before)?;
+            let plan = fixture.plan(&args)?;
+            anyhow::ensure!(
+                plan.continued_session_id() == Some("ses_old"),
+                "{args:?}: named {:?}",
+                plan.continued_session_id()
+            );
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut events =
+                spawn_recorder_session_watcher(AgentType::OpenCode, plan, stop.clone())
+                    .context("OpenCode recorder watcher unavailable")?;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let now = chrono::Utc::now().timestamp_millis() + 1;
+            fixture.turn("ses_elsewhere", "msg_e", "ELSEWHERE-MUTATION", now)?;
+            fixture.turn("ses_idle", "msg_i", "IDLE-MUTATION", now)?;
+            // Nothing is forwarded until the agent writes to the named
+            // session, not even its header.
+            let early = tokio::time::timeout(Duration::from_secs(3), events.recv()).await;
+            anyhow::ensure!(
+                early.is_err(),
+                "{args:?}: forwarded before the agent wrote to the named session: {early:?}; {}",
+                log.failure_hint()
+            );
+            fixture.turn("ses_old", "msg_2", "NEW-TURN", now + 1)?;
+            let first = tokio::time::timeout(Duration::from_secs(10), events.recv())
+                .await
+                .with_context(|| format!("{args:?}: wait; {}", log.failure_hint()))?
+                .with_context(|| format!("{args:?}: closed; {}", log.failure_hint()))?;
+            let forwarded = drain_after_stop(&mut events, &stop, first).await;
+            let seen = headers_and_messages(&forwarded);
+            log.append(format!("args={args:?} forwarded={seen:?}"))?;
+            anyhow::ensure!(
+                seen == vec!["header:ses_old".to_string(), "user:NEW-TURN".to_string()],
+                "{args:?}: the header, then the new turn only: {seen:?}; {}",
+                log.failure_hint()
+            );
+        }
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Wait `window` for any event a watcher forwards.
+    async fn nothing_forwarded_within(
+        events: &mut mpsc::Receiver<SessionFileEvent>,
+        stop: &AtomicBool,
+        window: Duration,
+    ) -> Result<()> {
+        let first = tokio::time::timeout(window, events.recv()).await;
+        stop.store(true, Ordering::Relaxed);
+        match first {
+            Ok(Some(event)) => anyhow::bail!("an event was forwarded: {event:?}"),
+            _ => Ok(()),
+        }
+    }
+
+    /// `opencode --continue` with two top-level sessions of the workspace
+    /// updated at the same time: which one OpenCode takes is unknown, so the
+    /// recorder names none and forwards nothing, even when the agent then
+    /// writes to one of them.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_opencode_continue_with_tied_sessions_names_and_forwards_nothing() -> Result<()> {
+        let fixture = OpenCodeSqliteFixture::new()?;
+        let before = chrono::Utc::now().timestamp_millis() - 60_000;
+        fixture.session("ses_a", None, None, before)?;
+        fixture.session("ses_b", None, None, before)?;
+        let plan = fixture.plan(&["--continue"])?;
+        anyhow::ensure!(
+            plan.continued_session_id().is_none(),
+            "a tie named {:?}",
+            plan.continued_session_id()
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events = spawn_recorder_session_watcher(AgentType::OpenCode, plan, stop.clone())
+            .context("OpenCode recorder watcher unavailable")?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        fixture.turn(
+            "ses_a",
+            "msg_1",
+            "NEW-TURN",
+            chrono::Utc::now().timestamp_millis() + 1,
+        )?;
+        nothing_forwarded_within(&mut events, &stop, Duration::from_secs(5)).await
+    }
+
+    /// A Codex rollout of `cwd` named `name` in `sessions`, its
+    /// `session_meta` declaring `session_id` and `source`, modified at
+    /// `modified` (Codex's thread `updated_at`, by which `--last` picks).
+    fn codex_rollout_at(
+        sessions: &Path,
+        name: &str,
+        cwd: &Path,
+        session_id: &str,
+        source: serde_json::Value,
+        modified: SystemTime,
+    ) -> Result<PathBuf> {
+        let path = sessions.join(format!("rollout-{name}.jsonl"));
+        let header = serde_json::json!({
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "type": "session_meta",
+            "payload": {"id": session_id, "cwd": cwd, "originator": "codex_cli_rs",
+                        "source": source},
+        });
+        std::fs::write(
+            &path,
+            format!("{header}\n{}", codex_user_message("HISTORY")),
+        )?;
+        std::fs::File::options().write(true).open(&path)?.set_modified(modified)?;
+        Ok(path)
+    }
+
+    /// Which session each `codex resume --last` form names, as Codex picks
+    /// it: the most recently updated rollout of the workspace among the
+    /// sources the form lists (`cli` and `vscode`; with
+    /// `--include-non-interactive` also `exec` and `mcp`; every source for
+    /// `codex exec resume --last`). Another workspace's more recent session
+    /// is never named; a pick that is a sub-agent's thread, or a tie, names
+    /// none.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_codex_last_launch_names_the_session_codex_picks() -> Result<()> {
+        let temp = tempfile::TempDir::new()?;
+        let codex_home = temp.path().join(".codex");
+        let sessions = codex_home.join("sessions/2026/11/10");
+        std::fs::create_dir_all(&sessions)?;
+        let workspace = temp.path().join("workspace");
+        let elsewhere = temp.path().join("elsewhere");
+        std::fs::create_dir_all(&workspace)?;
+        std::fs::create_dir_all(&elsewhere)?;
+        let codex_env = env(&[("CODEX_HOME", codex_home.to_str().context("UTF-8")?)]);
+        let at =
+            |seconds: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_794_000_000 + seconds);
+        let cli = serde_json::json!("cli");
+        let (interactive, exec, other_workspace, child, tied) = (
+            "019a0000-0000-7000-8000-00000000000a",
+            "019a0000-0000-7000-8000-00000000000b",
+            "019a0000-0000-7000-8000-00000000000c",
+            "019a0000-0000-7000-8000-00000000000d",
+            "019a0000-0000-7000-8000-00000000000e",
+        );
+        codex_rollout_at(
+            &sessions,
+            "a",
+            &workspace,
+            interactive,
+            cli.clone(),
+            at(100),
+        )?;
+        codex_rollout_at(&sessions, "b", &workspace, exec, "exec".into(), at(200))?;
+        codex_rollout_at(
+            &sessions,
+            "c",
+            &elsewhere,
+            other_workspace,
+            cli.clone(),
+            at(300),
+        )?;
+        let child_path = codex_rollout_at(
+            &sessions,
+            "d",
+            &workspace,
+            child,
+            serde_json::json!({"subagent": {"thread_spawn":
+                {"parent_thread_id": interactive, "depth": 1}}}),
+            at(400),
+        )?;
+        let named = |args: &[&str]| -> Result<Option<String>> {
+            let plan = prepare_recorder_session_watcher(&AgentType::Codex, &codex_env, &workspace)?
+                .continuing_launch(launch_resume(&AgentType::Codex, &strings(args)));
+            Ok(plan.continued_session_id().map(str::to_owned))
+        };
+        assert_eq!(named(&["resume", "--last"])?.as_deref(), Some(interactive));
+        assert_eq!(
+            named(&["resume", "--last", "--include-non-interactive"])?.as_deref(),
+            Some(exec)
+        );
+        // `codex exec resume --last` picks the sub-agent's thread: not a
+        // session the recorder follows, so none is named in its place.
+        assert_eq!(named(&["exec", "resume", "--last"])?, None);
+        std::fs::remove_file(child_path)?;
+        assert_eq!(named(&["exec", "resume", "--last"])?.as_deref(), Some(exec));
+        // An explicit id is named as given.
+        assert_eq!(
+            named(&["resume", other_workspace])?.as_deref(),
+            Some(other_workspace)
+        );
+        // Two interactive sessions updated at the same time.
+        codex_rollout_at(&sessions, "e", &workspace, tied, cli, at(100))?;
+        assert_eq!(named(&["resume", "--last"])?, None);
+        Ok(())
+    }
+
+    /// `codex resume --last` follows only the session it named, once Codex
+    /// appends to it: a more recent non-interactive (`exec`) session of the
+    /// workspace and a more recent session of another workspace, both
+    /// appended to by other processes during the launch, are not forwarded.
+    /// With two tied candidates nothing is named, and nothing is forwarded
+    /// when one of them is appended to.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_codex_last_launch_follows_only_the_session_it_named() -> Result<()> {
+        let log = RecorderIngestTestLog::new("codex-last-follows-its-session")?;
+        for tie in [false, true] {
+            let temp = tempfile::TempDir::new()?;
+            let codex_home = temp.path().join(".codex");
+            let sessions = codex_home.join("sessions/2026/11/10");
+            std::fs::create_dir_all(&sessions)?;
+            let workspace = temp.path().join("workspace");
+            let elsewhere = temp.path().join("elsewhere");
+            std::fs::create_dir_all(&workspace)?;
+            std::fs::create_dir_all(&elsewhere)?;
+            let hour_ago = SystemTime::now() - Duration::from_secs(3_600);
+            let continued = "019a0000-0000-7000-8000-0000000000a1";
+            let path = codex_rollout_at(
+                &sessions,
+                "continued",
+                &workspace,
+                continued,
+                "cli".into(),
+                hour_ago,
+            )?;
+            let exec = codex_rollout_at(
+                &sessions,
+                "exec",
+                &workspace,
+                "019a0000-0000-7000-8000-0000000000a2",
+                "exec".into(),
+                hour_ago + Duration::from_secs(60),
+            )?;
+            let other = codex_rollout_at(
+                &sessions,
+                "elsewhere",
+                &elsewhere,
+                "019a0000-0000-7000-8000-0000000000a3",
+                "cli".into(),
+                hour_ago + Duration::from_secs(120),
+            )?;
+            if tie {
+                codex_rollout_at(
+                    &sessions,
+                    "tied",
+                    &workspace,
+                    "019a0000-0000-7000-8000-0000000000a4",
+                    "cli".into(),
+                    hour_ago,
+                )?;
+            }
+            let start_offset = std::fs::metadata(&path)?.len();
+            let plan = prepare_recorder_session_watcher(
+                &AgentType::Codex,
+                &env(&[("CODEX_HOME", codex_home.to_str().context("UTF-8")?)]),
+                &workspace,
+            )?
+            .continuing_launch(launch_resume(
+                &AgentType::Codex,
+                &strings(&["resume", "--last"]),
+            ));
+            anyhow::ensure!(
+                plan.continued_session_id() == (!tie).then_some(continued),
+                "tie={tie}: named {:?}",
+                plan.continued_session_id()
+            );
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut events = spawn_recorder_session_watcher(AgentType::Codex, plan, stop.clone())
+                .context("Codex recorder watcher unavailable")?;
+            append(&exec, &codex_user_message("EXEC-MUTATION"))?;
+            append(&other, &codex_user_message("ELSEWHERE-MUTATION"))?;
+            if !tie {
+                // The named session is followed only once the agent writes
+                // to it: until then nothing is forwarded, not even its
+                // header, so a pick the agent did not continue is never
+                // reported.
+                let early = tokio::time::timeout(Duration::from_secs(3), events.recv()).await;
+                anyhow::ensure!(
+                    early.is_err(),
+                    "forwarded before the agent wrote to the named session: {early:?}; {}",
+                    log.failure_hint()
+                );
+            }
+            append(&path, &codex_user_message("RESUMED-NEW-TURN"))?;
+            if tie {
+                nothing_forwarded_within(&mut events, &stop, Duration::from_secs(5)).await?;
+                log.append("tie=true forwarded=[]")?;
+                continue;
+            }
+            let first = tokio::time::timeout(Duration::from_secs(10), events.recv())
+                .await
+                .with_context(|| format!("wait; {}", log.failure_hint()))?
+                .with_context(|| format!("closed; {}", log.failure_hint()))?;
+            let forwarded = drain_after_stop(&mut events, &stop, first).await;
+            let seen = headers_and_messages(&forwarded);
+            log.append(format!("tie=false forwarded={seen:?}"))?;
+            anyhow::ensure!(
+                seen == vec![
+                    format!("header:{continued}"),
+                    "user:RESUMED-NEW-TURN".to_string()
+                ],
+                "the header, then the appended turn only: {seen:?}; {}",
+                log.failure_hint()
+            );
+            anyhow::ensure!(
+                forwarded
+                    .iter()
+                    .filter(|event| !matches!(
+                        event.entry_type,
+                        SessionEntryType::SessionHeader { .. }
+                    ))
+                    .all(|event| event.file_offset >= start_offset),
+                "an event of the history was forwarded; {}",
+                log.failure_hint()
+            );
+        }
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Which session `opencode --continue` names on OpenCode's JSON store
+    /// (OpenCode 1.1.x, `storage/session/<projectID>/<id>.json`): the
+    /// workspace's most recently updated (`time.updated`) session without a
+    /// `parentID`; another directory's or a sub-agent's more recent session
+    /// is not it, and a tie names none.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_opencode_continue_on_the_json_store_names_the_session_opencode_picks() -> Result<()> {
+        let temp = tempfile::TempDir::new()?;
+        let workspace = temp.path().join("workspace");
+        let elsewhere = temp.path().join("elsewhere");
+        std::fs::create_dir_all(&workspace)?;
+        std::fs::create_dir_all(&elsewhere)?;
+        let workspace = workspace.canonicalize()?;
+        let data_home = temp.path().join("data");
+        let sessions = data_home.join("opencode/storage/session/global");
+        std::fs::create_dir_all(&sessions)?;
+        let session = |id: &str, directory: &Path, parent: Option<&str>, updated: i64| {
+            std::fs::write(
+                sessions.join(format!("{id}.json")),
+                serde_json::json!({
+                    "id": id, "version": "1.1.23", "projectID": "global",
+                    "directory": directory, "parentID": parent, "title": "Session",
+                    "time": {"created": updated, "updated": updated},
+                })
+                .to_string(),
+            )
+        };
+        session("ses_main", &workspace, None, 1_000)?;
+        session("ses_child", &workspace, Some("ses_main"), 3_000)?;
+        session("ses_elsewhere", &elsewhere, None, 4_000)?;
+        let opencode_env = env(&[("XDG_DATA_HOME", data_home.to_str().context("UTF-8")?)]);
+        let named = || -> Result<Option<String>> {
+            let plan =
+                prepare_recorder_session_watcher(&AgentType::OpenCode, &opencode_env, &workspace)?
+                    .continuing_launch(launch_resume(
+                        &AgentType::OpenCode,
+                        &strings(&["--continue"]),
+                    ));
+            Ok(plan.continued_session_id().map(str::to_owned))
+        };
+        assert_eq!(named()?.as_deref(), Some("ses_main"));
+        session("ses_tied", &workspace, None, 1_000)?;
+        assert_eq!(named()?, None);
         Ok(())
     }
 }
