@@ -1632,14 +1632,38 @@ was given, and so it does not schedule evaluations.
         the question, the fork, the measure and the threshold in force, and
         the answer delivered. The operator's reason: so that the policy's
         performance can be judged over real tasks.
-      - ☐ Proposed, for the operator: **the boundary and timing of a
-        self-answer.** A Manager fork has no stored `--auto-answer` set, so
-        under "Which boundary" below it could only be told to continue. A
-        self-answer is evaluated under the boundary `questions` (it may
-        answer the question, and nothing else: no permission gate, no
-        product decision) and is evaluated at once, under `earliest`
-        timing with no autonomy curve, since the fork waits within a
-        running evaluation.
+      - **The boundary and timing of a self-answer are open.** The operator
+        did not approve inbox5's proposal, that a self-answer may only
+        answer the question and runs at once (2026-11-12), and asked for
+        alternatives. Until the operator chooses, no self-answer is built.
+        A Manager fork has no stored `--auto-answer` set, so under "Which
+        boundary" below it could only be told to continue.
+        - ☐ Open, for the operator: **what a self-answer may do.**
+          1. Act within the boundary of the item the fork is evaluating:
+             the original session's stored `--auto-answer` set. The fork
+             asks while working on that item, so the baseline answers with
+             the authority the operator gave for it.
+          2. Do anything an evaluation may do, including reframing the
+             question for the operator or asking further questions
+             (§ An evaluation that asks the operator): the baseline treats
+             the fork as it treats any session under `all`.
+          3. Act within a set of its own, `manager.self-answer-boundary`,
+             in the `--auto-answer` syntax.
+        - ☐ Open, for the operator: **when it runs.**
+          1. On the timing mode and acting point of the item the fork is
+             evaluating.
+          2. On a timing mode of its own, `manager.self-answer-timing`.
+          3. When the fork's question is raised.
+        - Two constraints apply to every choice. A fork waits for the
+          answer inside its own evaluation, which the scheduler cancels when
+          the claim lifetime runs out (§ How long it waits for the
+          Manager's reply), so an answer planned later than that never
+          reaches it: options 1 and 2 of "when it runs" need either the
+          fork to end as a deferral while it waits, or the wait to be
+          planned no later than the claim's expiry. And a fork that is not
+          evaluating an item, such as a draft answer or a distillation,
+          has no original item, so options 1 of both lists need a fallback
+          for it.
 - **What holds an item: viewer heartbeats** (operator decision, 2026-11-10).
   Every surface that shows an item to the operator sends the server a short-lived
   "viewing" heartbeat for the item's session while it shows it: the WebUI task
