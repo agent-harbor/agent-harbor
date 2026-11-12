@@ -681,6 +681,10 @@ fn describe_backstore(backstore: &AgentHarborFsFuseBackstore) -> String {
             opts.prefer_native_snapshots
         ),
         AgentHarborFsFuseBackstore::RamDisk(opts) => format!("RamDisk({}MiB)", opts.size_mb),
+        AgentHarborFsFuseBackstore::Overlay(opts) => format!(
+            "Overlay(lower_root={})",
+            String::from_utf8_lossy(&opts.root)
+        ),
     }
 }
 
@@ -693,7 +697,26 @@ fn build_fs_config(
     request: &AgentHarborFsFuseMountRequest,
     tmpfs_root: Option<&Path>,
 ) -> Result<FsConfig, FuseError> {
-    let mut config = FsConfig::default();
+    // An `Overlay` backstore means on-demand branch-create over an arbitrary
+    // path: the daemon owns a per-workspace copy-up backstore and overlays the
+    // requested path as the read-through lower layer, rather than storing
+    // branches in a caller-named backstore with no lower layer
+    // (`specs/AgentHarborFS/AgentHarborFS.md:23`). `FsConfig::for_workspace`
+    // wires both — `overlay.lower_root = <workspace>` and a backstore under
+    // `config::default_backstore_root(<workspace>)`, which is deliberately
+    // outside the workspace. Every other backstore keeps the prior
+    // no-overlay, backstore-from-request behaviour unchanged.
+    let mut config = match &request.backstore {
+        AgentHarborFsFuseBackstore::Overlay(opts) => {
+            let lower_root = path_from_bytes(&opts.root)
+                .map_err(|e| FuseError::runtime(format!("invalid overlay lower root: {e}")))?;
+            FsConfig::for_workspace(lower_root)
+        }
+        _ => FsConfig {
+            backstore: backstore_from_request(&request.backstore, tmpfs_root)?,
+            ..FsConfig::default()
+        },
+    };
     config.cache.writeback_cache = request.writeback_cache;
     // Default `direct_io = true` for daemon-managed mounts.  These are
     // always branch-path mounts under `/branches/<id>/...` used by
@@ -714,7 +737,7 @@ fn build_fs_config(
     // BackingId-sharing fix in commit `087411533` closed the
     // cross-process EIO race).  Use `AGENTHARBORFS_FUSE_PASSTHROUGH=0` on
     // the adapter's environment as a kill switch for ad-hoc opt-outs.
-    config.backstore = backstore_from_request(&request.backstore, tmpfs_root)?;
+    // (`config.backstore` was set above, per backstore variant.)
     // Set default ownership to the requesting user so files are accessible
     config.security.enforce_posix_permissions = true;
     config.security.default_uid = request.uid;
@@ -754,6 +777,16 @@ fn backstore_from_request(
                     size_mb: _opts.size_mb,
                 })
             }
+        }
+        AgentHarborFsFuseBackstore::Overlay(_) => {
+            // `Overlay` is resolved earlier in `build_fs_config` via
+            // `FsConfig::for_workspace`, which sets both the overlay lower
+            // layer and a separate copy-up backstore. It must never reach the
+            // backstore-only resolver.
+            Err(FuseError::runtime(
+                "Overlay backstore is resolved by build_fs_config, not backstore_from_request"
+                    .to_string(),
+            ))
         }
     }
 }

@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-06
+  :resolved: 2026-11-12
   :observed_in: agent-harbor on =gpu-server-002= (NixOS), ah built at tip (carries FSS-AREQ-WARM5); =~/= is on ZFS. Non-dev-mode.
   :area: AgentHarborFS FUSE provider on Linux (=crates/ah-fs-snapshots/src/agentharborfs.rs= — the control-file probe in =prepare_writable_workspace=), vs the ZFS/Btrfs providers which clone the enclosing dataset in place
   :END:
@@ -69,6 +70,42 @@
   layer, rather than probing for a pre-existing mount and bailing. Trace the
   control-file probe in =crates/ah-fs-snapshots/src/agentharborfs.rs= and route the
   no-mount case into the on-demand host launch instead of the error.
+
+* Resolution (2026-11-12, on =agents= at commit 1b11388a9a5)
+
+  Fixed on the =agents= branch. The no-mount case now launches the user-mode
+  FUSE host on demand and overlays the requested path as the read-through lower
+  layer (per AgentHarborFS.md:23), mirroring the Windows
+  =ensure_process_winfsp_host= path.
+
+  The core gap was daemon-side, not just the provider probe: a daemon-managed
+  mount set a backstore but never an overlay lower layer, so the workspace's
+  files were invisible in the branch (and branch state would have been written
+  into the workspace). The fix adds an =Overlay= backstore variant to the mount
+  protocol (=AgentHarborFsFuseBackstore::Overlay=); the daemon routes it through
+  =FsConfig::for_workspace=, which establishes a *separate* per-workspace
+  copy-up backstore (=default_backstore_root=, outside the workspace) and sets
+  =overlay.lower_root= to the workspace. The provider sends that variant,
+  surfaces an honest "the ah-fs-snapshots daemon is not running" error when no
+  daemon can serve the mount, and scores AgentHarborFs the preferred 80 in
+  =ah health= when the daemon is reachable (was 5).
+
+  Verified on =gpu-server-002=:
+  - =tests/agentharborfs_fuse_on_demand.rs= — a deterministic test (the
+    daemon-lifecycle error replaces the retired mount-probe message) and an
+    end-to-end test that drives a real on-demand FUSE mount over an arbitrary
+    path and asserts lower-layer read-through at the branch root. Both pass.
+  - Real CLI dogfood: =ah branch create --fs-snapshots agentharborfs
+    --working-copy cow-overlay= over a git repo outside any mount succeeds, the
+    branch is presented under =<mount>/branches/<id>/= with the repo's files
+    readable through the overlay, and =ah health= reports =AgentHarborFs (score:
+    80, CoW overlay: yes)=.
+  - Agentharborfs provider suite 32/32 and daemon config/fuse tests 10/10 pass;
+    fmt + clippy clean.
+
+  (ZFS stays the proven Linux default at score 90; this closes the AgentHarborFS
+  gap on Linux and for any host without ZFS/Btrfs. The macOS sibling below —
+  a daemon-lifecycle/launchd blocker — remains open and infra-owned.)
 
 * Cross-references
   - =issues/2026-11-06-ah-branch-create-agentharborfs-fails-on-macos-because-the-fs-snapshots-daemon-is-not-running-and-cannot-be-spawned-on-demand.org= (the macOS sibling: a daemon-lifecycle blocker).

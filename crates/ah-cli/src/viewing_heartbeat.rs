@@ -15,9 +15,7 @@
 
 use std::time::Duration;
 
-/// How often a surface showing a session sends its heartbeat (operator
-/// decision, 2026-11-11: every 20 s, against the server's 60 s hold).
-pub const VIEWING_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
+pub use ah_rest_api_contract::VIEWING_HEARTBEAT_INTERVAL;
 
 /// Keeps a session's viewing heartbeat going; dropping it stops it.
 #[derive(Debug)]

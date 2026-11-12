@@ -3691,6 +3691,11 @@ pub struct InboxResponse {
     pub degraded: Vec<InboxDegradedServer>,
 }
 
+/// How often a surface showing a session sends its viewing heartbeat
+/// (`PUT /api/v1/sessions/{id}/viewing`), against the server's 60 s hold
+/// (operator decision, 2026-11-11). Every surface sends at this cadence.
+pub const VIEWING_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// `POST /api/v1/inbox/items/{itemId}/claim`: the Manager about to decide
 /// the item (`specs/REST-Service/API.md` § Claim an inbox item).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
