@@ -3497,6 +3497,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-recovery-capability"
+version = "0.6.17"
+dependencies = [
+ "ah-domain-types",
+ "semver 1.0.28",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ah-remote-build"
 version = "0.6.17"
 dependencies = [
