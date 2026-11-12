@@ -1680,8 +1680,8 @@ These points the decisions above leave to the implementation:
   retries the item as an evaluation that does not decide (above), so a stalled
   fork neither holds the item past its claim nor delivers a decision after
   the claim lapsed.
-- ☐ Proposed, for the operator: **an evaluation that asks the operator.**
-  The evaluation prompt lets the Manager reframe the question for the
+- **An evaluation that asks the operator** (operator decision, 2026-11-12,
+  approving this proposal). The evaluation prompt lets the Manager reframe the question for the
   operator or ask further questions, and then answer the original session
   with the operator's input
   ([Manager-Agent-Invocations.md → The evaluation prompt](Manager-Agent-Invocations.md#the-evaluation-prompt)).
