@@ -1499,6 +1499,13 @@ was given, and so it does not schedule evaluations.
     scheduled; the server logs why. The proposed `[fleet_manager] agent` and
     `model` keys are these two keys: the fleet manager is the Manager session
     the scheduler uses when one runs.
+  - **`manager.agent` names an agent that is not installed** (operator
+    decision, 2026-11-12). It is the case above: there is no Manager and
+    nothing is scheduled. The server neither refuses to start nor falls back
+    to another agent. In both cases the server logs why **and shows the
+    reason in its status**, not only in the log: `GET /api/v1/manager/status`
+    reports that nothing is evaluated and why
+    ([REST-Service/API.md → Manager Status](REST-Service/API.md#manager-status)).
   - **Where it runs, and what it may touch** (operator decision,
     2026-11-11). The Manager session runs in the **workspace root**, the
     directory that holds the workspace's `.ah/`, and it is **read-mostly**:

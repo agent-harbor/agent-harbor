@@ -4180,9 +4180,33 @@ Response `200 OK`:
 {
   "online": true,
   "uptime": 3600,
-  "version": "0.5.0"
+  "version": "0.5.0",
+  "evaluation": {
+    "running": false,
+    "reason": {
+      "code": "manager_agent_not_installed",
+      "agent": "codex",
+      "message": "manager.agent names codex, whose CLI is not installed on this host; no item is evaluated"
+    }
+  }
 }
 ```
+
+`evaluation` says whether the evaluation scheduler runs
+([Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler)).
+When it does not, `reason` says why, the same reason the server logs
+(operator decision, 2026-11-12): the operator sees it in the status, not
+only in the log. `reason` is absent while `running` is `true`. `code` is one
+of:
+
+- `no_manager_agent`: neither `manager.agent` nor `manager.model` is set and
+  no `default-agents` entry is installed;
+- `manager_agent_invalid`: `manager.agent` is not a spelling `--agent`
+  accepts;
+- `manager_agent_not_installed`: `manager.agent` names an agent whose CLI is
+  not installed on this host (`agent` names it).
+
+`message` is the human-readable text the log carries.
 
 ##### List Channels
 

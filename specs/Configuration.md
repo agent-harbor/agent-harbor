@@ -1566,7 +1566,10 @@ model = "opus"     # default: that default-agents entry's model, else the agent'
   that same `default-agents` entry; when it names none, the agent's own default.
 - **Precedence**: the standard chain. The server and the daemon read both from the host's layers.
   With neither key set and no installed `default-agents` entry there is no Manager session, and
-  the scheduler does not run; the server logs why.
+  the scheduler does not run; the server logs why. The same holds when `manager.agent` names an agent whose CLI is
+  not installed: no fallback to another agent, and the server still starts (operator decision,
+  2026-11-12). In both cases the reason is also shown by `GET /api/v1/manager/status`
+  ([REST-Service/API.md → Manager Status](REST-Service/API.md#manager-status)).
 
 The Manager acts in time to use the warm cache (operator decision, 2026-11-10;
 [Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler)): an
