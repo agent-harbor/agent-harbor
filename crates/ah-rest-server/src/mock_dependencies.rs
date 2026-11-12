@@ -298,6 +298,15 @@ impl MockServerDependencies {
                         as Arc<dyn crate::credentials_provider::CredentialsProvider>,
                 )
             });
+        // A server with a recordings directory writes it through a registry,
+        // which keeps the recording summaries the session list reads
+        // (`crate::recording_summaries`), as `dependencies.rs` wires it.
+        let ahr_event_writers = config.recordings_dir.as_ref().map(|recordings_dir| {
+            Arc::new(crate::ahr_events::AhrEventWriterRegistry::new(
+                recordings_dir.clone(),
+                config.event_storage_policy,
+            ))
+        });
         let state = AppState {
             db,
             background_db: Arc::clone(&db_for_m2),
@@ -333,7 +342,7 @@ impl MockServerDependencies {
                 crate::sandbox_defaults::SystemSandboxHostCapacityProvider,
             ),
             server_port: None,
-            ahr_event_writers: None,
+            ahr_event_writers,
             tray_metrics: None,
             multi_server_tray: None,
             servers_catalog_observer: None,
@@ -551,6 +560,9 @@ impl MockServerDependencies {
             domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
             grantee_resolver,
         };
+        // The recording summaries the session list reads, kept as a server
+        // keeps them; the backfill task ends with the test's runtime.
+        crate::recording_summaries::start(&state);
 
         Ok(Self {
             state,
@@ -2425,6 +2437,9 @@ impl RealAgentDependencies {
             domain_approvals: crate::domain_approvals::DomainApprovalBridge::new(),
             grantee_resolver,
         };
+        // The recording summaries the session list reads, kept as a server
+        // keeps them; the backfill task ends with the test's runtime.
+        crate::recording_summaries::start(&state);
 
         Ok(Self {
             state,

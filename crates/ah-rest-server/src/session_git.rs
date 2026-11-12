@@ -479,20 +479,19 @@ fn index_matches(entry: &IndexEntry, metadata: &fs::Metadata, written: (i64, i64
     }
 }
 
-/// The earliest time the user's index, or any shared index a split index may
-/// point at, was written: entries are racy relative to the oldest of them.
+/// When the user's index was written, the stamp Git's own racy check compares
+/// entries with (https://git-scm.com/docs/racy-git). A split index's shared
+/// parts say nothing here: every read of one resets its mtime to keep it from
+/// expiring (`freshen_shared_index` in Git's read-cache.c), and an older
+/// generation left behind would make every newer file look racy. When Git
+/// writes a split index it smudges a racy entry whose content changed, so an
+/// entry that came from the shared part is as safe as any other.
 fn index_written(index: &Path) -> Option<(i64, i64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let stamp = |metadata: fs::Metadata| (metadata.mtime(), metadata.mtime_nsec());
-        let mut written = stamp(fs::metadata(index).ok()?);
-        for entry in fs::read_dir(index.parent()?).ok()?.flatten() {
-            if entry.file_name().to_string_lossy().starts_with("sharedindex.") {
-                written = written.min(stamp(entry.metadata().ok()?));
-            }
-        }
-        Some(written)
+        let metadata = fs::metadata(index).ok()?;
+        Some((metadata.mtime(), metadata.mtime_nsec()))
     }
     #[cfg(not(unix))]
     {
@@ -591,6 +590,16 @@ fn valid_lfs_pointer(bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 thread_local! { static GIT_COMMANDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; static HASHED_FILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+/// How many progress reports the launch's reporter thread has logged, so a
+/// test can hold a capture open until one arrives.
+#[cfg(test)]
+static BASELINE_REPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+thread_local! {
+    /// Runs right after the launch read the index listing, where a concurrent
+    /// Git command could rewrite the index.
+    static INDEX_LISTED: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+}
 
 fn command(repo: &Path) -> Command {
     #[cfg(test)]
@@ -863,6 +872,8 @@ fn capture_baseline(
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     "still capturing the session's Git baseline"
                 );
+                #[cfg(test)]
+                BASELINE_REPORTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         });
         let mut valid = Vec::new();
@@ -1172,6 +1183,10 @@ impl Inspection {
         } else {
             text(&repo, &["ls-tree", "-r", "-z", "HEAD"]).unwrap_or_default()
         };
+        #[cfg(test)]
+        if let Some(hook) = INDEX_LISTED.with(std::cell::Cell::get) {
+            hook(&real_index);
+        }
         let (index_modes, index_entries) = if index_exists {
             parse_index_listing(&listing)
         } else {
@@ -2076,6 +2091,7 @@ mod tests {
     /// costs plus hashing the files that differ from the index, not a read of
     /// every file. Index flags still cannot hide a change, the user's index is
     /// left alone, and the launch says that it is capturing.
+    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::parallel(env)]
     #[tracing_test::traced_test]
@@ -2146,9 +2162,23 @@ mod tests {
             retained: false,
             started_at: 0,
         };
-        // One repository's capture runs several Git processes, which takes far
-        // longer than a millisecond, so the reporter must speak during it.
+        // Hold the capture open until the reporter has spoken: on a loaded host
+        // the reporter thread can first run after a short capture has ended, so
+        // no interval, however small, makes a free-running capture long enough.
+        // The deadline only turns a silent reporter into a failure, not a hang.
+        fn wait_for_a_report(_: &Path) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while BASELINE_REPORTS.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the reporter stayed silent during the capture"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        INDEX_LISTED.with(|hook| hook.set(Some(wait_for_a_report)));
         let saved = capture_baseline(inspection, std::time::Duration::from_millis(1)).unwrap();
+        INDEX_LISTED.with(|hook| hook.set(None));
         assert_eq!(saved.repositories.len(), 1);
         assert!(logs_contain("still capturing the session's Git baseline"));
         assert!(logs_contain("captured=0 repositories=1"));
@@ -2157,6 +2187,7 @@ mod tests {
     /// The end capture runs in another process than the launch and must not
     /// trust the agent-writable index; the fingerprints recorded with the
     /// launch baseline let it re-read only what changed since the launch.
+    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn session_git_end_capture_rereads_only_files_changed_since_launch() {
@@ -2248,6 +2279,7 @@ mod tests {
     /// The index records a file's blob after Git's checkin conversion, but
     /// capture records the unconverted bytes. A launch must not take an
     /// index blob that differs from the file's bytes.
+    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn session_git_launch_records_unconverted_bytes_of_converted_files() {
@@ -2274,6 +2306,224 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    /// Age a file so that it, or an index stamp compared with it, is
+    /// deterministically older or newer than the rest of a test's repository.
+    #[cfg(unix)]
+    fn set_mtime(path: &Path, time: std::time::SystemTime) {
+        fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn years_after_epoch(years: u64) -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(years * 365 * 24 * 3600)
+    }
+
+    /// A repository whose `old` file predates its index and whose `file` was
+    /// modified after the index's recorded write time, so `file` is racy.
+    #[cfg(unix)]
+    async fn racy_repository(f: &Fixture) -> PathBuf {
+        let repo = f.repo("repo");
+        fs::write(repo.join("old"), "old\n").unwrap();
+        git(&repo, &["add", "old"]).unwrap();
+        git(&repo, &["commit", "-qm", "old"]).unwrap();
+        set_mtime(&repo.join("old"), years_after_epoch(30));
+        git(&repo, &["update-index", "--refresh"]).unwrap();
+        // Setting the mtime changed the ctime, and a fingerprint refuses a
+        // file whose ctime is this recent.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        repo
+    }
+
+    /// Git's racy-clean rule (https://git-scm.com/docs/racy-git): an entry
+    /// whose file is not older than the index may have changed unseen, so the
+    /// launch re-reads it even though its stat data matches.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_git_launch_rereads_files_not_older_than_the_index() {
+        let f = Fixture::new().await;
+        let repo = racy_repository(&f).await;
+        set_mtime(&repo.join(".git/index"), years_after_epoch(35));
+        new_process();
+        capture_start(f.directory.path(), &f.session).unwrap();
+        assert_eq!(hashed_files(), 1, "only the racy file is re-read");
+    }
+
+    /// A split index is judged by its main file alone. A shared part left
+    /// behind by an older generation must not make every newer file look
+    /// racy, and a racy entry must still be re-read.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_git_launch_judges_a_split_index_by_its_main_file() {
+        let f = Fixture::new().await;
+        let repo = racy_repository(&f).await;
+        git(&repo, &["update-index", "--split-index"]).unwrap();
+        let stale = repo.join(format!(".git/sharedindex.{}", "0".repeat(40)));
+        fs::write(&stale, "older generation").unwrap();
+        set_mtime(&stale, years_after_epoch(35));
+        new_process();
+        capture_start(f.directory.path(), &f.session).unwrap();
+        assert_eq!(
+            hashed_files(),
+            0,
+            "an old shared index must not cost a re-read"
+        );
+        set_mtime(&repo.join(".git/index"), years_after_epoch(35));
+        new_process();
+        capture_start(f.directory.path(), &f.session).unwrap();
+        assert_eq!(hashed_files(), 1, "only the racy file is re-read");
+    }
+
+    /// A concurrent `git status` may rewrite the index after the listing was
+    /// read. The new write time says nothing about the listed entries, so the
+    /// racy check must use the time stamped before the listing.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_git_launch_stamps_the_index_before_listing_it() {
+        let f = Fixture::new().await;
+        let repo = racy_repository(&f).await;
+        set_mtime(&repo.join(".git/index"), years_after_epoch(35));
+        fn concurrent_rewrite(index: &Path) {
+            set_mtime(
+                index,
+                std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+            );
+        }
+        INDEX_LISTED.with(|hook| hook.set(Some(concurrent_rewrite)));
+        new_process();
+        capture_start(f.directory.path(), &f.session).unwrap();
+        INDEX_LISTED.with(|hook| hook.set(None));
+        assert_eq!(
+            hashed_files(),
+            1,
+            "a rewrite after the listing must not vouch for it"
+        );
+    }
+
+    /// Entries that carry no usable blob for a regular file's bytes: an
+    /// unmerged path, an intent-to-add path, a symlink and a gitlink. Each
+    /// must be recorded from the working tree (or skipped, for the gitlink's
+    /// directory) and must not disturb reuse of the entries after it.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_git_launch_handles_entries_without_a_reusable_blob() {
+        use std::io::Write as _;
+        use std::process::Stdio;
+        let f = Fixture::new().await;
+        let repo = f.repo("repo");
+        let head = text(&repo, &["rev-parse", "HEAD"]).unwrap();
+        let head = head.trim();
+        let blob = text(&repo, &["rev-parse", "HEAD:file"]).unwrap();
+        let blob = blob.trim();
+        std::os::unix::fs::symlink("file", repo.join("link")).unwrap();
+        fs::write(repo.join("zz-reused"), "reused\n").unwrap();
+        git(&repo, &["add", "link", "zz-reused"]).unwrap();
+        git(&repo, &["commit", "-qm", "link"]).unwrap();
+        fs::write(repo.join("intent"), "intended\n").unwrap();
+        git(&repo, &["add", "--intent-to-add", "intent"]).unwrap();
+        fs::write(repo.join("conflicted"), "<<<<<<< ours\n").unwrap();
+        fs::create_dir(repo.join("submodule")).unwrap();
+        let mut update = command(&repo)
+            .current_dir(&repo)
+            .args(["update-index", "--index-info"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(
+            update.stdin.as_mut().unwrap(),
+            "100644 {blob} 1\tconflicted\n100644 {blob} 2\tconflicted\n100644 {blob} 3\tconflicted\n160000 {head} 0\tsubmodule\n"
+        )
+        .unwrap();
+        assert!(update.wait().unwrap().success());
+        set_mtime(&repo.join("file"), years_after_epoch(30));
+        set_mtime(&repo.join("zz-reused"), years_after_epoch(30));
+        git(&repo, &["update-index", "--refresh"]).ok();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        // The index was just written, so only entries older than it can be
+        // reused; `file` and `zz-reused` are, and the rest have no usable blob.
+        new_process();
+        let saved = capture_start(f.directory.path(), &f.session).unwrap();
+        assert_eq!(hashed_files(), 3, "the link, the intent and the conflict");
+        let start = &saved.repositories[0].start;
+        for (path, content) in [
+            ("intent", "intended\n"),
+            ("conflicted", "<<<<<<< ours\n"),
+            ("file", "baseline\n"),
+            ("zz-reused", "reused\n"),
+        ] {
+            assert_eq!(
+                text(&repo, &["show", &format!("{start}:{path}")]).unwrap(),
+                content,
+                "{path}"
+            );
+        }
+        assert!(
+            text(&repo, &["ls-tree", start, "link"]).unwrap().starts_with("120000 "),
+            "a symlink stays a symlink"
+        );
+    }
+
+    /// An entry's blob can be absent from this repository (a partial clone, a
+    /// pruned object) while its stat data still matches. The launch must read
+    /// the file instead: recording an object that does not exist would fail the
+    /// tree and lose this repository's baseline.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_git_launch_hashes_a_file_whose_index_blob_is_missing() {
+        let f = Fixture::new().await;
+        let repo = f.repo("repo");
+        fs::write(repo.join("absent"), "absent\n").unwrap();
+        git(&repo, &["add", "absent"]).unwrap();
+        git(&repo, &["commit", "-qm", "absent"]).unwrap();
+        let blob = text(&repo, &["rev-parse", "HEAD:absent"]).unwrap();
+        let blob = blob.trim();
+        fs::remove_file(repo.join(".git/objects").join(&blob[..2]).join(&blob[2..])).unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        new_process();
+        let saved = capture_start(f.directory.path(), &f.session).unwrap();
+        assert_eq!(hashed_files(), 1, "only the file without its blob is read");
+        assert_eq!(saved.repositories.len(), 1, "the baseline survives");
+        assert_eq!(
+            text(
+                &repo,
+                &["show", &format!("{}:absent", saved.repositories[0].start)]
+            )
+            .unwrap(),
+            "absent\n"
+        );
+    }
+
+    /// A checkout with no index file has nothing to reuse: every tracked file
+    /// is read from the working tree, and no index is created for it.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_git_launch_without_an_index_hashes_the_tracked_files() {
+        let f = Fixture::new().await;
+        let repo = f.repo("repo");
+        committed_files(&repo, 5).await;
+        fs::write(repo.join("tracked-1"), "edited\n").unwrap();
+        fs::remove_file(repo.join(".git/index")).unwrap();
+        new_process();
+        let saved = capture_start(f.directory.path(), &f.session).unwrap();
+        assert_eq!(hashed_files(), 6, "five tracked files and the original");
+        assert_eq!(
+            text(
+                &repo,
+                &[
+                    "show",
+                    &format!("{}:tracked-1", saved.repositories[0].start)
+                ]
+            )
+            .unwrap(),
+            "edited\n"
+        );
+        assert!(!repo.join(".git/index").exists());
     }
 
     #[tokio::test]
@@ -3007,6 +3257,8 @@ mod tests {
             &["for-each-ref", "--format=%(refname)", "refs/ah/session-git"],
         )
         .unwrap();
+        // Only Unix has the stat fingerprint a launch records.
+        #[cfg(unix)]
         assert!(
             pinned.lines().any(|name| name.ends_with("/stat")),
             "the launch fingerprints are pinned: {pinned}"

@@ -55,6 +55,76 @@ const DISCOVERY_POLL_INTERVAL: Duration = Duration::from_millis(150);
 /// a stable filesystem identity. Some native agents create a session file and
 /// immediately replace that initial inode before appending the real transcript.
 const SOURCE_STABILITY_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a new top-level transcript may wait, once a session is pinned, for
+/// the agent's registration to name it as the session the agent goes on in
+/// (`/clear`) before it is taken for another session. Claude Code writes the
+/// new transcript and its registry entry at about the same moment.
+const SUCCESSOR_PROOF_GRACE: Duration = Duration::from_secs(5);
+
+/// The Claude Code config directory a transcript at
+/// `<config dir>/projects/<project>/<id>.jsonl` belongs to.
+fn claude_config_dir_of(session_file: &Path) -> Option<PathBuf> {
+    session_file.ancestors().nth(3).map(Path::to_path_buf)
+}
+
+/// How often the watcher looks for the registration of the process that runs
+/// the pinned session while it has none.
+const REGISTRATION_LOOKUP_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The registration of the Claude Code process that runs `pinned`, read from
+/// the store its main transcript is in, when that process is the recorded
+/// agent (`agent_pid`) or one it started.
+fn pinned_session_registration(
+    agent: &AgentType,
+    agent_pid: Option<u32>,
+    watched_sources: &HashMap<PathBuf, NativeSessionSourceProof>,
+    pinned: &str,
+    next_lookup: &mut tokio::time::Instant,
+) -> Option<crate::native_session_owner::ClaudeRegistration> {
+    if *agent != AgentType::ClaudeCode {
+        return None;
+    }
+    let agent_pid = agent_pid?;
+    let now = tokio::time::Instant::now();
+    if now < *next_lookup {
+        return None;
+    }
+    *next_lookup = now + REGISTRATION_LOOKUP_INTERVAL;
+    watched_sources
+        .iter()
+        .find(|(_, proof)| proof.session_id == pinned && proof.parent_session_id.is_none())
+        .and_then(|(session_file, _)| claude_config_dir_of(session_file))
+        .and_then(|config_dir| {
+            crate::native_session_owner::ClaudeRegistration::of_session(
+                &config_dir,
+                pinned,
+                |pid| descends_from(pid, agent_pid),
+            )
+        })
+}
+
+/// Whether `pid` is `ancestor` or a process it started, through at most 64
+/// generations of parents.
+fn descends_from(pid: u32, ancestor: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let mut current = pid;
+        for _ in 0..64 {
+            if current == ancestor {
+                return true;
+            }
+            match ah_command_relay::server::parent_of(current) {
+                Some(parent) if parent != current && parent != 0 => current = parent,
+                _ => return false,
+            }
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        pid == ancestor
+    }
+}
 
 /// Maximum time to let a watcher consume source data flushed at child exit
 /// before it is stopped. Stopping then still drains whatever it has read
@@ -193,9 +263,21 @@ pub struct NativeSessionWatchPlan {
     /// history before the resume this recording does not hold: it is not
     /// listed.
     resumed_in_place: bool,
+    /// The recorded agent's process ([`Self::with_agent_pid`]).
+    agent_pid: Option<u32>,
 }
 
 impl NativeSessionWatchPlan {
+    /// The process the recorder started the agent as (the PTY child). The
+    /// watcher follows the session a Claude Code agent goes on in after
+    /// `/clear` only for a registration of this process or one it started
+    /// (#682); without it, a second session fails closed as for every agent.
+    #[must_use]
+    pub fn with_agent_pid(mut self, agent_pid: Option<u32>) -> Self {
+        self.agent_pid = agent_pid;
+        self
+    }
+
     /// List every native session file the watcher pins in `ledger`
     /// (`specs/Fleet-Session-Archive.md` §3 "Exclusions"): each discovered
     /// file, and the resumed transcript unless `resumed_in_place`.
@@ -1648,6 +1730,7 @@ pub fn prepare_recorder_session_watcher_resuming(
         resumed,
         ledger: None,
         resumed_in_place: false,
+        agent_pid: None,
     })
 }
 
@@ -3669,6 +3752,12 @@ async fn run_watch_loop(
     let mut watched_sources: HashMap<PathBuf, NativeSessionSourceProof> = HashMap::new();
     let mut pending_sources: HashMap<PathBuf, NativeSessionSourceProof> = HashMap::new();
     let mut pinned_session_id: Option<String> = None;
+    // The Claude Code process that runs the pinned session, as its registry
+    // names it, and when each new top-level transcript it does not (yet) name
+    // was first seen: after `/clear` it names the session it goes on in.
+    let mut registration: Option<crate::native_session_owner::ClaudeRegistration> = None;
+    let mut next_registration_lookup = tokio::time::Instant::now();
+    let mut unproven_roots: HashMap<PathBuf, tokio::time::Instant> = HashMap::new();
     // Roots absent at launch are pinned here when they first appear.
     let mut root_identities = plan.root_identities.clone();
     let mut leases_refreshed_at = tokio::time::Instant::now();
@@ -3916,12 +4005,57 @@ async fn run_watch_loop(
             .map(|proof| proof.session_id.clone())
             .collect::<HashSet<_>>();
 
-        if let Some(pinned) = pinned_session_id.as_deref() {
+        if let Some(pinned) = pinned_session_id.clone() {
             // A new lineage root is a second independent native session even
             // when it copies the pinned session ID. Only an ownership-proven
             // child whose declared parent is already in the accepted family
-            // may add another source file after pinning.
-            if remaining.iter().any(|(_, _, proof)| proof.parent_session_id.is_none()) {
+            // may add another source file after pinning, and the session the
+            // agent goes on in after `/clear` (#682): a new root the registry
+            // entry of the Claude Code process that runs the pinned session
+            // (the recorded agent or one it started) now names, that process
+            // still live. While such a registration is known, a new root it
+            // does not name waits up to SUCCESSOR_PROOF_GRACE, never
+            // forwarded, and then fails closed; without one, and once the
+            // agent has exited, a new root fails closed at once, as before.
+            if registration.is_none() {
+                registration = pinned_session_registration(
+                    &agent,
+                    plan.agent_pid,
+                    &watched_sources,
+                    &pinned,
+                    &mut next_registration_lookup,
+                );
+            }
+            let current = registration
+                .as_ref()
+                .and_then(crate::native_session_owner::ClaudeRegistration::current_session_id);
+            let mut successor = None;
+            let mut unproven = Vec::new();
+            for (index, (session_file, session_id, proof)) in remaining.iter().enumerate() {
+                if proof.parent_session_id.is_some() {
+                    continue;
+                }
+                if successor.is_none()
+                    && current.as_deref() == Some(session_id.as_str())
+                    && !accepted_session_ids.contains(session_id)
+                {
+                    successor = Some(index);
+                } else {
+                    unproven.push(session_file.clone());
+                }
+            }
+            unproven_roots.retain(|session_file, _| unproven.contains(session_file));
+            let now = tokio::time::Instant::now();
+            for session_file in &unproven {
+                unproven_roots.entry(session_file.clone()).or_insert(now);
+            }
+            let expired = !unproven.is_empty()
+                && (registration.is_none()
+                    || drain_requested
+                    || unproven_roots.values().any(|first_seen| {
+                        now.duration_since(*first_seen) >= SUCCESSOR_PROOF_GRACE
+                    }));
+            if expired {
                 warn!(
                     ?agent,
                     pinned_session_id = pinned,
@@ -3931,6 +4065,20 @@ async fn run_watch_loop(
                 fail_closed.store(true, Ordering::Relaxed);
                 stop.store(true, Ordering::Relaxed);
                 break;
+            }
+            if let Some(index) = successor {
+                if !unstable_candidate_paths.contains(&remaining[index].0) {
+                    let root = remaining.remove(index);
+                    info!(
+                        ?agent,
+                        previous_session_id = pinned,
+                        session_id = root.1,
+                        "recorder session watcher: the agent goes on in a new session (its registration names it); following it"
+                    );
+                    accepted_session_ids.insert(root.1.clone());
+                    pinned_session_id = Some(root.1.clone());
+                    selected.push(root);
+                }
             }
         } else if !remaining.is_empty() {
             let root_indices = remaining
@@ -4051,6 +4199,20 @@ async fn run_watch_loop(
                 )
                 .await;
             }));
+        }
+
+        // The process that runs the session just pinned, read now: its entry
+        // names another session once the agent goes on in one (`/clear`).
+        if registration.is_none() {
+            if let Some(pinned) = pinned_session_id.as_deref() {
+                registration = pinned_session_registration(
+                    &agent,
+                    plan.agent_pid,
+                    &watched_sources,
+                    pinned,
+                    &mut next_registration_lookup,
+                );
+            }
         }
 
         // The recorded child has exited. The scan above is deliberately still
@@ -8493,6 +8655,206 @@ mod tests {
         );
         stop.store(true, Ordering::Relaxed);
         drop(events);
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// After `/clear` a Claude Code process runs a new session in a new
+    /// top-level transcript, and its registry entry names that session (Claude
+    /// Code 2.1.312): the watcher follows it as the session the agent goes on
+    /// in. A new top-level transcript the agent's registration does not name
+    /// is another session, and native ingestion still fails closed (#682).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn claude_clear_goes_on_in_the_session_its_registration_names() -> Result<()> {
+        let log = RecorderIngestTestLog::new("claude-clear-successor")?;
+        let temp = tempfile::TempDir::new().context("create Claude fixture")?;
+        let workspace = temp.path().join("workspace");
+        let config = temp.path().join("claude-config");
+        let project = config.join("projects/project");
+        let registry = config.join("sessions");
+        for dir in [&workspace, &project, &registry] {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+        let watcher_env = env(&[(
+            "CLAUDE_CONFIG_DIR",
+            config.to_str().context("UTF-8 Claude config path")?,
+        )]);
+        // This test's process stands in for the recorded agent: a live pid.
+        let plan =
+            prepare_recorder_session_watcher(&AgentType::ClaudeCode, &watcher_env, &workspace)?
+                .with_agent_pid(Some(std::process::id()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events = spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, stop.clone())
+            .context("Claude recorder watcher unavailable")?;
+        let register = |session_id: &str| -> Result<()> {
+            std::fs::write(
+                registry.join(format!("{}.json", std::process::id())),
+                serde_json::json!({ "pid": std::process::id(), "sessionId": session_id })
+                    .to_string(),
+            )
+            .context("write the registry entry")
+        };
+        let transcript = |session_id: &str, content: &str| -> Result<()> {
+            std::fs::write(
+                project.join(format!("{session_id}.jsonl")),
+                claude_user_message_with_lineage(&workspace, session_id, false, None, content),
+            )
+            .context("write a transcript")
+        };
+        // Until `content` has been forwarded, or nothing more comes for 10 s.
+        async fn wait_for(
+            events: &mut mpsc::Receiver<SessionFileEvent>,
+            seen: &mut Vec<String>,
+            content: &str,
+        ) -> bool {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while !seen.iter().any(|message| message == content) {
+                match tokio::time::timeout_at(deadline, events.recv()).await {
+                    Ok(Some(event)) => {
+                        if let SessionEntryType::UserMessage { content } = &event.entry_type {
+                            seen.push(content.clone());
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            true
+        }
+        let mut seen = Vec::new();
+
+        // Claude Code registers when it starts, before it writes, and runs a
+        // while before anyone types `/clear`.
+        let first = uuid::Uuid::new_v4().to_string();
+        register(&first)?;
+        transcript(&first, "BEFORE-CLEAR")?;
+        let before = wait_for(&mut events, &mut seen, "BEFORE-CLEAR").await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // `/clear`: the same process now runs a new session.
+        let second = uuid::Uuid::new_v4().to_string();
+        register(&second)?;
+        transcript(&second, "AFTER-CLEAR")?;
+        let after = wait_for(&mut events, &mut seen, "AFTER-CLEAR").await;
+        // A session the agent's registration does not name: never forwarded,
+        // and native ingestion ends.
+        transcript(&uuid::Uuid::new_v4().to_string(), "ANOTHER-SESSION")?;
+        let another = wait_for(&mut events, &mut seen, "ANOTHER-SESSION").await;
+        let closed = matches!(
+            tokio::time::timeout(Duration::from_secs(10), events.recv()).await,
+            Ok(None)
+        );
+        stop.store(true, Ordering::Relaxed);
+        log.append(format!(
+            "before={before} after={after} another={another} closed={closed} seen={seen:?}"
+        ))?;
+        anyhow::ensure!(
+            before && after,
+            "the session the agent's registration names after /clear must be followed: {seen:?}; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            !another && closed,
+            "a session the agent's registration does not name must end native ingestion \
+             unforwarded (forwarded: {another}, ended: {closed}): {seen:?}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// A Claude Code process outside the recorded agent's process tree that
+    /// names the pinned session (a `claude --resume` started by hand), and
+    /// then a new one, is not the agent: its new session is not followed, and
+    /// native ingestion ends as for any second session (#682).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn claude_clear_follows_only_the_recorded_agents_registration() -> Result<()> {
+        let log = RecorderIngestTestLog::new("claude-clear-foreign-registration")?;
+        let temp = tempfile::TempDir::new().context("create Claude fixture")?;
+        let workspace = temp.path().join("workspace");
+        let config = temp.path().join("claude-config");
+        let project = config.join("projects/project");
+        let registry = config.join("sessions");
+        for dir in [&workspace, &project, &registry] {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+        let watcher_env = env(&[(
+            "CLAUDE_CONFIG_DIR",
+            config.to_str().context("UTF-8 Claude config path")?,
+        )]);
+        // The recorded agent and a foreign Claude Code process: two live
+        // siblings, neither started by the other.
+        let mut agent = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .context("start the stand-in for the recorded agent")?;
+        let mut foreign = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .context("start a process outside the agent's tree")?;
+        let plan =
+            prepare_recorder_session_watcher(&AgentType::ClaudeCode, &watcher_env, &workspace)?
+                .with_agent_pid(Some(agent.id()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events = spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, stop.clone())
+            .context("Claude recorder watcher unavailable")?;
+        let register = |session_id: &str| -> Result<()> {
+            std::fs::write(
+                registry.join(format!("{}.json", foreign.id())),
+                serde_json::json!({ "pid": foreign.id(), "sessionId": session_id }).to_string(),
+            )
+            .context("write the foreign registry entry")
+        };
+        let transcript = |session_id: &str, content: &str| -> Result<()> {
+            std::fs::write(
+                project.join(format!("{session_id}.jsonl")),
+                claude_user_message_with_lineage(&workspace, session_id, false, None, content),
+            )
+            .context("write a transcript")
+        };
+        let first = uuid::Uuid::new_v4().to_string();
+        register(&first)?;
+        transcript(&first, "PINNED")?;
+        let mut forwarded = Vec::new();
+        let mut closed = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut switched = false;
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), events.recv()).await {
+                Ok(Some(event)) => {
+                    if let SessionEntryType::UserMessage { content } = &event.entry_type {
+                        forwarded.push(content.clone());
+                    }
+                }
+                Ok(None) => {
+                    closed = true;
+                    break;
+                }
+                Err(_) => {}
+            }
+            if !switched && forwarded.iter().any(|message| message == "PINNED") {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let second = uuid::Uuid::new_v4().to_string();
+                register(&second)?;
+                transcript(&second, "FOREIGN-CLEAR")?;
+                switched = true;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for child in [&mut agent, &mut foreign] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        log.append(format!(
+            "switched={switched} closed={closed} forwarded={forwarded:?}"
+        ))?;
+        anyhow::ensure!(
+            switched && closed && !forwarded.iter().any(|message| message == "FOREIGN-CLEAR"),
+            "a registration outside the agent's process tree must not be followed: \
+             switched={switched} closed={closed} forwarded={forwarded:?}; {}",
+            log.failure_hint()
+        );
         log.append("result=ok")?;
         Ok(())
     }

@@ -440,12 +440,15 @@ impl AdoptedRunEnd {
     /// How a run the launch ended on stop signal `signal` reads: a hangup is
     /// a lost terminal (`interrupted`), any other stop signal a deliberate
     /// stop (`stopped`).
-    pub fn of_stop_signal(signal: libc::c_int) -> Self {
+    ///
+    /// `signal` is a C `int` (`std::ffi::c_int`, what `libc::c_int` names on
+    /// Unix): `libc` is a dependency on Unix only.
+    pub fn of_stop_signal(signal: std::ffi::c_int) -> Self {
         // Windows has no hangup signal: every stop there is deliberate.
         #[cfg(unix)]
-        const HANGUP: Option<libc::c_int> = Some(libc::SIGHUP);
+        const HANGUP: Option<std::ffi::c_int> = Some(libc::SIGHUP);
         #[cfg(not(unix))]
-        const HANGUP: Option<libc::c_int> = None;
+        const HANGUP: Option<std::ffi::c_int> = None;
         if HANGUP == Some(signal) {
             Self::Interrupted
         } else {

@@ -262,7 +262,7 @@ pub struct InVmLocalServices {
     /// session being uploaded, instead of a REST credential from the
     /// environment (`AH_REST_TOKEN` / `AH_REST_BEARER`).
     pub recording_credentials:
-        Option<crate::server::recording_credentials::FleetRecordingCredentials>,
+        Option<Arc<dyn crate::server::recording_credentials::RecordingCredentialSource>>,
     /// The hosted workspace verb's state: per-file write locks and this
     /// executor's AgentHarborFS snapshot service
     /// ([`crate::server::executor_workspace`]). Shared by every clone, so the
@@ -436,9 +436,9 @@ impl InVmLocalServices {
     /// ([`Self::recording_credentials`]).
     pub fn with_recording_credentials(
         mut self,
-        credentials: crate::server::recording_credentials::FleetRecordingCredentials,
+        credentials: impl crate::server::recording_credentials::RecordingCredentialSource + 'static,
     ) -> Self {
-        self.recording_credentials = Some(credentials);
+        self.recording_credentials = Some(Arc::new(credentials));
         self
     }
 
@@ -2896,6 +2896,23 @@ fn is_safe_session_id_component(session_id: &str) -> bool {
     matches!(first, Some(std::path::Component::Normal(_)))
 }
 
+/// The recordings root a guest runner set for this process
+/// ([`set_recordings_root_override`]).
+static RECORDINGS_ROOT_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Keep every session recording of this process below `root` (Batch K2c): a
+/// guest runner (`ah server guest-runner serve`) keeps its session's recording
+/// on the guest's own disk, never where a host daemon would. Only the first
+/// call takes effect; a host daemon never makes one.
+pub fn set_recordings_root_override(root: PathBuf) {
+    let _ = RECORDINGS_ROOT_OVERRIDE.set(root);
+}
+
+/// The recordings root a guest runner set ([`set_recordings_root_override`]).
+pub fn recordings_root_override() -> Option<&'static std::path::Path> {
+    RECORDINGS_ROOT_OVERRIDE.get().map(PathBuf::as_path)
+}
+
 /// SC8: best-effort recordings directory inside the VM.
 ///
 /// Prefers `/var/lib/ah/recordings/<session_id>` so the recordings
@@ -2910,12 +2927,20 @@ fn is_safe_session_id_component(session_id: &str) -> bool {
 /// [`is_safe_session_id_component`]; this fallback exists so a bug or
 /// misrouted RPC that reaches this helper still cannot cause the daemon to
 /// create directories or read files outside the recordings root.
+///
+/// A guest runner's override ([`set_recordings_root_override`]) replaces
+/// both roots.
 fn pick_recordings_dir(session_id: &str) -> PathBuf {
     let safe_component: &str = if is_safe_session_id_component(session_id) {
         session_id
     } else {
         INVALID_SESSION_ID_PLACEHOLDER
     };
+    if let Some(root) = recordings_root_override() {
+        let dir = root.join(safe_component);
+        let _ = std::fs::create_dir_all(&dir);
+        return dir;
+    }
     let canonical = PathBuf::from("/var/lib/ah/recordings").join(safe_component);
     if std::fs::create_dir_all(&canonical).is_ok() {
         return canonical;
@@ -4892,7 +4917,7 @@ impl LocalServices for InVmLocalServices {
         let context = crate::server::archived_resume_executor::ExecutorResumeContext {
             executor: &executor,
             server_url: self.server_url.as_deref(),
-            credentials: self.recording_credentials.as_ref(),
+            credentials: self.recording_credentials.as_deref(),
             check_cwd: &check_cwd,
             runs_as_daemon: &runs_as_daemon,
         };
@@ -4921,6 +4946,21 @@ impl LocalServices for InVmLocalServices {
                 "cancel_operation: this executor does not run operation programs",
             )),
         }
+    }
+
+    /// Host mode's answer to `EndSession` (D8): nothing on disk is released.
+    /// The session's per-run state (its working-directory registration, its
+    /// AgentHarborFS branch handle, its recorder) is released when its agent
+    /// exits, and a run still going keeps it. Its workspace, its snapshots and
+    /// its recording are kept exactly as before `EndSession` existed: a host
+    /// that runs sessions itself never deletes a user's workspace when the
+    /// server says the session ended.
+    async fn end_session(&self, session_id: &str) -> Result<(), PullRpcError> {
+        debug!(
+            component = "in-vm-local-services",
+            session_id, "the server ended the session; host mode keeps its workspace"
+        );
+        Ok(())
     }
 
     async fn get_session_diff(&self, session_id: &str) -> Result<SessionDiffPayload, PullRpcError> {
@@ -5620,7 +5660,8 @@ impl LocalServices for InVmLocalServices {
                     Some(credentials) => {
                         let credential = credentials.for_session(&session_id);
                         let initial = credential.initial().await;
-                        AhrUploader::new_with_renewal(url, recordings_root, initial, credential)
+                        let renewal: Arc<dyn ah_rest_client::CredentialRenewal> = credential;
+                        AhrUploader::new_with_renewal(url, recordings_root, initial, renewal)
                     }
                     None => AhrUploader::new(url, recordings_root),
                 };

@@ -405,12 +405,13 @@ pub use terminal_interceptor::{
 
 // Re-export command trace bridge types
 pub use command_trace_bridge::{
-    AgentActivity, AgentActivityReader, AgentBackgroundLaunches, AgentFileWrites, BackgroundLaunch,
-    BadgeAttributionSetup, CommandTakeover, CommandTraceBridge, CommandTraceBridgeConfig,
-    EnvScriptLaunch, LiveAntiHalting, LiveAntiHaltingInput, LiveAntiHaltingSetup,
-    OpenStallIncident, OpenStallIncidents, agent_shim_incompatibility, convert_command_end,
-    convert_request_to_session_event, env_script_launch, recorded_image_blocker,
-    recorded_image_blocker_in, shim_environment_vars,
+    AgentActivity, AgentActivityReader, AgentBackgroundLaunches, AgentCommandEvent, AgentCommands,
+    AgentCommandsSetup, AgentFileWrites, BackgroundLaunch, BadgeAttributionSetup, CommandTakeover,
+    CommandTraceBridge, CommandTraceBridgeConfig, EnvScriptLaunch, LiveAntiHalting,
+    LiveAntiHaltingInput, LiveAntiHaltingSetup, OpenStallIncident, OpenStallIncidents,
+    agent_shim_incompatibility, convert_command_end, convert_request_to_session_event,
+    env_script_launch, recorded_image_blocker, recorded_image_blocker_in, shim_environment_vars,
+    sip_replacement_env, sip_replacement_launch,
 };
 #[cfg(unix)]
 pub use command_trace_bridge::{RelayTakeover, find_relay_binary};

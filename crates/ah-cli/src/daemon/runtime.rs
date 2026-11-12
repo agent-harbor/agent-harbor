@@ -3069,6 +3069,16 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             Some(state) => aggregator.with_reconnect_window(state.reconnect_window.clone()),
             None => aggregator,
         };
+        // The recordings the aggregator writes are listed from the REST
+        // server's recording summaries, which that server's registry keeps
+        // current; this registry writes the same files, so it tells the
+        // same maintainer.
+        let aggregator = aggregator.with_recording_summaries(
+            direct_upstream_state
+                .as_ref()
+                .and_then(|state| state.ahr_event_writers.as_ref())
+                .and_then(|registry| registry.recording_summaries().cloned()),
+        );
         // A recorded launch's events land in its recording, not in the REST
         // session store whose writes the cache-warmth and inbox trackers
         // observe; the aggregator tells them directly, so an estimate or an

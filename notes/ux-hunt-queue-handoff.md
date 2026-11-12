@@ -1,4 +1,4 @@
-# UX-hunt queue: hand-off (2026-11-08, updated 2026-11-10 twice)
+# UX-hunt queue: hand-off (2026-11-08, updated 2026-11-10 twice and 2026-11-12)
 
 State of the UX-hunt queue when its session stopped at its context limit,
 for the session that picks it up. Each item is an open issue under
@@ -248,3 +248,43 @@ Sixth session (ux-hunt7, 2026-11-10):
 - **Getting the proxy's own log for one run:** add
   `--log-file <path> --log-level debug` to the harness's proxy spawn, in a
   script that restores the file. The proxy's stderr is discarded.
+
+Seventh session (ux-hunt8, 2026-11-11 to 2026-11-12):
+
+| Item                                                                                           | Commits on `agents`                                         |
+| ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| Goose: snapshots and spans follow the anti-halting definition of a command (operator decision) | 43aa1523c (spec), 06e0339e7 (fix), 73ccf53f6 (issue closed) |
+| #684: a takeover keeps a command inside its cgroup's caps (GitHub issue closed)                | 2a243a7d8                                                   |
+| four crash-recovery tests expect orphans at pid 1 (filed, not fixed)                           | f4505e530                                                   |
+| snapshot-indicator issue: the Cursor TUI cause re-examined                                     | this commit                                                 |
+
+- **The queue's state.** Next: the Cursor TUI's intermittent never-submitted
+  prompt (2026-11-09 issue, section "Cursor TUI on 2026-11-12"), then the
+  macOS capture-wrapper stop signals, then the 2026-10-21 macOS
+  `ah agent start` stop. g37 stays parked. The orphan-at-pid-1 issue
+  (f4505e530) is new and not in the queue's order yet.
+- **Cursor TUI:** the BidiAppend parse failure no longer reproduces on the
+  same cursor-agent. One run in three fails because the prompt is never
+  submitted; the proxy log of that run has no BidiAppend at all.
+- **Goose fix's shape:** the placement the anti-halting monitor did
+  (`LiveCommands`) is now `command_trace_bridge::command_placement`,
+  shared by the monitor and the recorder's `AgentCommands` feed. A fork
+  is recognised by its argv fingerprint only (all of a pid's reports are
+  kept), because a process's reports spell its image differently.
+- **#684's shape:** `AdoptedCgroup::adopt` nests the takeover's cgroup
+  under the root's own cgroup and moves only processes in that cgroup; a
+  root already inside an earlier takeover's cgroup gets none.
+- **`systemd-run` expands `$` in its command line**: a test that runs
+  `perl -e '<script>'` under it gets a rewritten script. Pass a script
+  file.
+- **Under a `systemd-run --user` unit, four ah-background-proc tests
+  fail on unchanged code** (orphans go to the user manager, not pid 1):
+  f4505e530.
+- **`crates/ah-tui/src/record.rs` is close to the 1 MiB
+  `check-added-large-files` limit.** Move a test module into `record/`
+  when it grows (the OTel tests are in `record/passthrough_otel_tests.rs`).
+- **The pre-push gate takes about ten minutes**, and `agents` moves in
+  that time: push from a script that fetches, rebases and retries.
+- **`fleet-campaign send` to agent-upgrades failed all session** with "a
+  dialog or menu is open on agent-upgrades"; reports were left in the
+  session's own pane.

@@ -4467,23 +4467,18 @@ impl Redirector {
 }
 
 fn native_connect_redirect_env(redirect_rule: &str) -> Vec<(&'static str, String)> {
-    // On macOS the launcher must restrict propagation: propagating the
-    // Rust-built arm64 dylib into system arm64e tools (e.g. /bin/sh) makes
-    // dyld reject those child commands, breaking agent wrappers that exec
-    // through `/bin/sh`. The launcher therefore disables auto-propagation and
-    // sets HIDE_PRELOAD so the preload variable disappears once the bounded
-    // wrapper chain reaches the real agent.
-    //
-    // On Linux/Windows there is no equivalent system-binary mix and we
-    // *want* the shim to propagate into every subprocess the agent spawns,
-    // so AHR event fusion (specs/AHR-Event-Fusion.md) can correlate
-    // file writes and tool executions with LLM requests.
-    let mut env = vec![("AH_CMDTRACE_CONNECT_REDIRECTS", redirect_rule.to_string())];
-    if cfg!(target_os = "macos") {
-        env.push(("AH_CMDTRACE_DISABLE_AUTO_PROPAGATION", "1".to_string()));
-        env.push(("AH_CMDTRACE_HIDE_PRELOAD_ENV", "1".to_string()));
-    }
-    env
+    // The shim propagates into every subprocess the agent spawns, on every
+    // platform, so AHR event fusion (specs/AHR-Event-Fusion.md) can correlate
+    // file writes and tool executions with LLM requests and the live
+    // Anti-Halting Monitor sees what the agent's shells run. On macOS this
+    // once stopped at the agent (`AH_CMDTRACE_DISABLE_AUTO_PROPAGATION` and
+    // `AH_CMDTRACE_HIDE_PRELOAD_ENV`), because the arm64 dylib propagated into
+    // Apple's arm64e tools (e.g. `/bin/sh`) made dyld kill them. The
+    // propagation hooks now withhold the shim from any image that cannot take
+    // it (`exec_image_compat`) and execute stackable-hooks' drop-in
+    // replacement for a protected system binary (`AH_SANDBOX_TOOLS_DIR`,
+    // specs/Command-Execution-Tracing.md § 7), so nothing is scoped.
+    vec![("AH_CMDTRACE_CONNECT_REDIRECTS", redirect_rule.to_string())]
 }
 
 /// SBI-M4b: decide whether to wrap the agent launch in the `ah agent
@@ -11967,17 +11962,9 @@ timeline:
             by_key["AH_CMDTRACE_CONNECT_REDIRECTS"],
             "93.184.216.34:443=127.0.0.1:5555"
         );
-        // macOS restricts the shim to the immediate child (see
-        // native_connect_redirect_env for the arm64/arm64e rationale); Linux
-        // and Windows want full propagation so AHR event fusion can attribute
-        // every descendant syscall.
-        if cfg!(target_os = "macos") {
-            assert_eq!(by_key["AH_CMDTRACE_DISABLE_AUTO_PROPAGATION"], "1");
-            assert_eq!(by_key["AH_CMDTRACE_HIDE_PRELOAD_ENV"], "1");
-        } else {
-            assert!(!by_key.contains_key("AH_CMDTRACE_DISABLE_AUTO_PROPAGATION"));
-            assert!(!by_key.contains_key("AH_CMDTRACE_HIDE_PRELOAD_ENV"));
-        }
+        // Full propagation on every platform (see native_connect_redirect_env).
+        assert!(!by_key.contains_key("AH_CMDTRACE_DISABLE_AUTO_PROPAGATION"));
+        assert!(!by_key.contains_key("AH_CMDTRACE_HIDE_PRELOAD_ENV"));
     }
 
     #[test]

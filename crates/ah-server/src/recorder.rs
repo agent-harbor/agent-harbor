@@ -473,6 +473,24 @@ impl RecordingAggregator {
         )
     }
 
+    /// Tell the REST server's recording summary maintainer of every change
+    /// this aggregator makes to a recording: its registry is a separate
+    /// writer of the same recordings directory, so without this a session
+    /// it records gets its summary only from the maintainer's periodic
+    /// backfill (`specs/Session-Activity-States.md` § "Recording summaries
+    /// are kept as recordings are written"). `None` (a server that keeps no
+    /// summaries) changes nothing.
+    #[must_use]
+    pub fn with_recording_summaries(
+        self,
+        maintainer: Option<Arc<ah_rest_server::recording_summaries::RecordingSummaryMaintainer>>,
+    ) -> Self {
+        if let Some(maintainer) = maintainer {
+            self.inner.registry.set_recording_summaries(maintainer);
+        }
+        self
+    }
+
     /// Borrow the underlying registry. Useful for callers that want to
     /// finalize sessions explicitly; not used by `handle_connection`.
     pub fn registry(&self) -> &AhrEventWriterRegistry {
@@ -4892,6 +4910,38 @@ mod tests {
                 "{session_id}'s events.ahr is still held open after its recorder left"
             );
         }
+    }
+
+    /// The aggregator's registry is a second writer of the recordings
+    /// directory: a session it records must get its summary row when the event
+    /// is written, not at the maintainer's next ten-minute backfill (#673).
+    #[tokio::test]
+    async fn recorded_events_update_the_recording_summary_when_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session_id = "sess-summary-on-write";
+        let db = ah_local_db::Database::open_in_memory().await.unwrap();
+        let maintainer = Arc::new(
+            ah_rest_server::recording_summaries::RecordingSummaryMaintainer::new(
+                db.pool().clone(),
+                tmp.path().to_path_buf(),
+                tokio::runtime::Handle::current(),
+            ),
+        );
+        let aggregator = RecordingAggregator::new(tmp.path().to_path_buf())
+            .with_recording_summaries(Some(Arc::clone(&maintainer)));
+
+        aggregator.write_event(session_id, &SessionEvent::status(SessionStatus::Running, 1));
+        aggregator.registry().flush_session(session_id);
+        maintainer.settle().await;
+
+        let row = ah_local_db::RecordingSummaries::get(db.pool(), session_id)
+            .await
+            .unwrap()
+            .expect("writing an event through the aggregator keeps the session's summary row");
+        assert!(
+            row.is_listable(),
+            "a recording with an agent event is listable"
+        );
     }
 
     #[tokio::test]

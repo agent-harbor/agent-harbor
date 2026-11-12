@@ -18,13 +18,15 @@
 //! * **Linux**: a cgroup v2 directory of the tree's own
 //!   ([`ah_proc_contain::linux::AdoptedCgroup`]) **and** the identity-pinned
 //!   [`ah_proc_contain::walk`] tree termination. The cgroup is created under
-//!   this process's own cgroup and every process of the tree is moved into
-//!   it, so everything they fork afterwards is born inside it and
+//!   the one the tree's root is in, so the limits the command was started
+//!   under (an agent's `systemd-run --scope -p TasksMax=…`) still apply, and
+//!   every process of the tree in that cgroup is moved into it, so
+//!   everything they fork afterwards is born inside it and
 //!   `cgroup.kill` ends all of them atomically; the walk terminates by
 //!   `(pid, start_time)`-checked PPID walk, which already reaches `setsid()`
 //!   grandchildren and needs nothing of the host. The cgroup tier is best
-//!   effort — a host without cgroup v2, without delegation of the session's
-//!   own cgroup, or with a read-only `/sys/fs/cgroup` has only the walk —
+//!   effort — a host without cgroup v2, without delegation of the root's
+//!   cgroup, or with a read-only `/sys/fs/cgroup` has only the walk —
 //!   and the two cover each other's gaps where both exist.
 //! * **Other platforms**: unsupported; [`TreeContainment::attach`] reports it
 //!   rather than silently pretending to contain anything.
@@ -298,6 +300,9 @@ mod imp {
 mod imp {
     use super::ContainmentError;
     use ah_proc_contain::linux::AdoptedCgroup;
+
+    /// The name every takeover's cgroup starts with.
+    const TAKEOVER_CGROUP_PREFIX: &str = "ah-takeover-";
     use ah_proc_contain::walk::{self, Guard, Walker};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -319,7 +324,7 @@ mod imp {
     ///   links and re-checks `(pid, start_time)` before every signal.
     ///
     /// The cgroup tier is best effort: a host with no cgroup v2, no
-    /// delegation of the session's own cgroup, or a read-only
+    /// delegation of the root's cgroup, or a read-only
     /// `/sys/fs/cgroup` has none, and the walk alone contains the tree there
     /// exactly as it did before. Where both exist the walk still runs — the
     /// cgroup cannot hold a descendant that was already gone from the walk's
@@ -394,14 +399,35 @@ mod imp {
     }
 
     /// Move the tree rooted at `root` into a cgroup v2 directory of its own,
-    /// where the host allows it.
+    /// nested under the cgroup the root is in, where the host allows it
+    /// ([`AdoptedCgroup::adopt`]: a process in another cgroup stays there).
     ///
     /// Failure is not an error: it is the ordinary state of a host with no
     /// cgroup v2 (a container with the hierarchy hidden), no delegation of
-    /// the session's own cgroup, or a `/sys/fs/cgroup` this user may not
-    /// write. The caller is contained by the PPID walk either way, so this
-    /// records what happened and returns `None`.
+    /// the root's cgroup, or a `/sys/fs/cgroup` this user may not write.
+    /// The caller is contained by the PPID walk either way, so this records
+    /// what happened and returns `None`.
+    ///
+    /// A root already inside another takeover's cgroup (the tree of a
+    /// command taken over earlier) gets none either: that cgroup's limits
+    /// and its `cgroup.kill` already cover it, and a directory nested in it
+    /// would keep the earlier takeover from removing its own.
     fn adopt_into_cgroup(root: u32, state: &mut State) -> Option<AdoptedCgroup> {
+        let inside_a_takeover =
+            ah_proc_contain::linux::process_cgroup_dir(root).is_some_and(|dir| {
+                dir.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(TAKEOVER_CGROUP_PREFIX))
+            });
+        if inside_a_takeover {
+            tracing::debug!(
+                component = "ah-background-proc",
+                operation = "take_over",
+                root,
+                "the taken-over tree is inside an earlier takeover's cgroup; it gets no cgroup \
+                 of its own and is contained by that cgroup and the identity-pinned PPID walk"
+            );
+            return None;
+        }
         // Unique per adoption, not merely per (owner, root): a pid is a
         // reused number on both counts — this `ah`'s own and the tree's —
         // so a name built from the two alone can collide with a cgroup a
@@ -410,7 +436,7 @@ mod imp {
         // a collision would cost this tree its cgroup tier; the stamp means
         // there is nothing to collide with in the first place.
         let name = format!(
-            "ah-takeover-{}-{root}-{}",
+            "{TAKEOVER_CGROUP_PREFIX}{}-{root}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

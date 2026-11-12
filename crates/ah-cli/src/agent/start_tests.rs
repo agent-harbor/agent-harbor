@@ -8079,29 +8079,12 @@ fn raw_connect_redirect_env_reinjects_preload_for_agent_exec() {
         env_map.get("AH_CMDTRACE_CONNECT_REDIRECTS"),
         Some(&"93.184.216.34:443=127.0.0.1:5555".to_string())
     );
-    // macOS scopes connect-redirect interposition to the immediate child to
-    // avoid loading the Rust-built arm64 shim into arm64e system binaries
-    // (see propagate_raw_connect_redirect_env). Linux/Windows keep
-    // auto-propagation enabled so AHR can attribute syscalls in every
-    // descendant.
-    if cfg!(target_os = "macos") {
-        assert_eq!(
-            env_map.get("AH_CMDTRACE_DISABLE_AUTO_PROPAGATION"),
-            Some(&"1".to_string())
-        );
-        assert_eq!(
-            env_map.get("AH_CMDTRACE_HIDE_PRELOAD_ENV"),
-            Some(&"1".to_string())
-        );
-        assert_eq!(
-            env_map.get(RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV),
-            Some(&"1".to_string())
-        );
-    } else {
-        assert_eq!(env_map.get("AH_CMDTRACE_DISABLE_AUTO_PROPAGATION"), None);
-        assert_eq!(env_map.get("AH_CMDTRACE_HIDE_PRELOAD_ENV"), None);
-        assert_eq!(env_map.get(RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV), None);
-    }
+    // Propagation is never scoped to the immediate child, on any platform:
+    // the propagation hooks protect the images that cannot take the shim
+    // (specs/Command-Execution-Tracing.md § 7).
+    assert_eq!(env_map.get("AH_CMDTRACE_DISABLE_AUTO_PROPAGATION"), None);
+    assert_eq!(env_map.get("AH_CMDTRACE_HIDE_PRELOAD_ENV"), None);
+    assert_eq!(env_map.get(RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV), None);
     assert_eq!(
         env_map.get(native_preload_var()),
         Some(&shim.to_string_lossy().into_owned())

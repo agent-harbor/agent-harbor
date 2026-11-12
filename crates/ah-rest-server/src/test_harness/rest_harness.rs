@@ -438,6 +438,7 @@ impl RestHarness {
             daemon_channels: Default::default(),
             session_presence: Default::default(),
         };
+        crate::recording_summaries::start(&app_state);
 
         let server = Server::with_state(config, app_state).await.expect("server");
         let bound = server.bind().await.expect("server bind");
