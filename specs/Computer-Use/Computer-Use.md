@@ -1179,6 +1179,42 @@ Every milestone must be testable with fully automated integration tests. No mile
 
 Managed executor images and fixture apps are part of the test substrate and must be created, versioned, and selected by code.
 
+#### CU-AREQ1: The m3 desktop setup for `desktop_macos_current_user` is not done `[status:approved]`
+
+<!-- cspell:ignore appkit automationmodetool automationmode -->
+
+Operator decision of 2026-11-11, stated literally: the m3 desktop setup for
+the `desktop_macos_current_user` test cell is not done, and will not be.
+`m3` is the macOS development host (macOS 26, Apple silicon) on which the
+recent macOS test runs in `issues/` were made. Namespace `CU`.
+
+The cell is `crates/ah-cli/tests/desktop_macos_current_user.rs`, the three
+M3.a end-to-end tests (`e2e_macos_current_user_tree_query_against_appkit_fixture`,
+`e2e_macos_current_user_form_fill_and_shortcut`,
+`e2e_macos_current_user_driver_restart_recovers_cleanly`). Each asserts its
+host preconditions up front (`require_macos_ui_automation_preconditions`): a
+GUI console login owned by the test user, macOS Automation Mode enabled without
+authentication (`automationmodetool`), a working `xcodebuild`, and `appium` on
+`PATH`; the tests also need the Accessibility grant. A missing precondition
+fails the test with the remedy named; it is not skipped, because a skipped
+macOS UI test would read as a pass. Nobody configures these preconditions on
+m3: no one runs `automationmodetool enable-automationmode-without-authentication`
+or grants Accessibility there for this cell.
+
+Rationale: this section's policy. A host prepared by hand is "unscripted
+runner preparation", and the M3.a milestone already records that re-enabling
+Automation Mode on a workstation is not an acceptable fix; the preconditions
+belong on a managed macOS runner image, an outstanding M3.a task in
+[Computer-Use.milestones.org](../../milestones/Computer-Use/Computer-Use.milestones.org).
+
+Observed when it holds: on m3 the three tests fail at the precondition
+assertion (Automation Mode still requires authentication) and report nothing
+about the behaviour they test. Those three failures are known and
+environmental: a macOS run on m3 reads "three known environmental failures,
+and nothing else", never "zero failures" and never a regression. The tests
+are neither skipped nor weakened to pass on m3; they show the M3.a contract
+only on a host whose image provides the preconditions.
+
 ### Resolved Questions
 
 The following questions from earlier drafts have been resolved:
