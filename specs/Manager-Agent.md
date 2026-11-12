@@ -1604,18 +1604,30 @@ was given, and so it does not schedule evaluations.
       it evaluates any other session's item. It never applies to a question
       the canonical session raises itself, which has no baseline to answer
       it. It is gated by how far the fork has diverged from the baseline; a
-      fork past the threshold has its question go to the operator as above.
-      - ☐ Proposed, for the operator: **the divergence measure** is the
-        context the fork has added since its fork point (its own turns and
-        tool output, in tokens), as a share of the baseline's context at
-        that point. The scheduler reads both from the sessions' token
-        counts, which every supported agent reports.
-      - ☐ Proposed, for the operator: **the threshold** is **10%**. A fork
-        at or below it may be answered by the baseline; above it the
-        question goes to the operator. An evaluation fork answers within
-        a turn or two, so a fork within 10% has done about one exchange;
-        one that has worked through several has context the baseline cannot
-        see, and its question is better put to the operator.
+      question the gate does not admit goes to the operator as above.
+      - **The divergence measure is a count of journal entries** (operator
+        decision, 2026-11-12, replacing inbox5's proposed share of tokens):
+        the number of
+        [Manager Journal](#fm-areq22-unified-three-part-manager-context-workspace-index-manager-behavior-files-manager-journal)
+        entries written since the fork was made. The threshold is a
+        setting, `manager.self-answer-journal-entries`
+        ([Configuration.md → `[manager]` Section](Configuration.md#manager-section)).
+        The value `0` answers every fork question, even when no entry has
+        been written since the fork; it is the value of the operator's own
+        experiment, which the recorded task in the operator's dotfiles that
+        enables `manager.self-answer` also sets.
+        - ☐ Open, for the operator: **what a value above `0` means.** The
+          ruling fixes `0` as "always answer, even with no new entries",
+          which reads the threshold as a minimum: the baseline answers once
+          at least that many entries have been written since the fork, and
+          a question asked before that goes to the operator. The opposite
+          reading, a maximum past which the fork has drifted too far, would
+          need `0` to mean "no limit". The gate is not built until the
+          operator rules on this and on the self-answer's boundary and
+          timing (below).
+        - ☐ Proposed, for the operator: the default is `0`, the one value
+          the operator has chosen. It matters only once
+          `manager.self-answer` is enabled.
       - **Every self-answer is recorded with its divergence measure**:
         the question, the fork, the measure and the threshold in force, and
         the answer delivered. The operator's reason: so that the policy's
