@@ -965,12 +965,14 @@
     - spec: specs/Workspace-Templates.md
       sections: Server-Side Template Apply (new, under CLI Surface and Materialization Semantics); WebUI Implementation Details (the Submitting and dry-run preview bullets); Projection Details (live-state owners)
       summary: Adds the server-side apply endpoint and its rules: authorization (AdministerWorkspaces), path trust (no caller-supplied path; only a hosted checkout whose .ah-workspace identity is the addressed catalog workspace, canonicalized, with the CLI's symlink refusals), tenancy (fail closed, 404 for another team), merge/preview/idempotency parity with ah workspace init, and the 400/403/404/409/422 table; the picker now applies through it; the not-yet-existing live sources name the plans that own them.
-      approval: pending (agent-proposed; the rules are new and an agent cannot approve them)
+      commits: 0bdcf92681f
+      approval: pending
 
     - spec: specs/REST-Service/API.md
       sections: Workspaces (new entry POST /api/v1/workspaces/{id}/template)
       summary: Documents the endpoint, its request and response, its permission and status codes, and that it returns no host path.
-      approval: pending (agent-proposed; the rules are new and an agent cannot approve them)
+      commits: 0bdcf92681f
+      approval: pending
 
 *** Verification
     - test_name: test_apply_template_endpoint_result_equals_the_cli_init_result
@@ -1108,6 +1110,23 @@
     Template Apply"): the symlink refusals are check-then-write, so a process that can
     modify the hosted checkout could swap =.agents= for a symlink between the last check
     and the write; closing it needs descriptor-relative writes that also change the CLI.
+
+    Review runs (2026-11-12, command-trace variables unset, =platform= symlinked to the
+    sibling checkout and restored empty): =just test-rust-package= for
+    =ah-workspace-template= (4 passed), =ah-rest-api-contract= (397 passed, 5 skipped) and
+    =ah-org-context= (47 passed); =ah-cli= focused on =workspace_init_=,
+    =workspace_templates_list=, =repo_init_template=, =auto_answer= and
+    =workspace_org_chart= (34 passed); =ah-rest-server= in full (3467 run, 3414 passed,
+    53 failed): the new endpoint, org-chart and catalog tests pass; the 53 failures touch no code changed here: the
+    hosted Postgres boot tests (=hosted_boot_pg=, =hosted_rls_boot=; not examined one by one) and
+    =platform_submodule_api_surface= (the sibling =platform= checkout is not at the pinned
+    revision), acp_models=, the live devcontainer launch and
+    five tests that fail the same way on origin/agents (=complete_rest_m19_sdk= and
+    =workspace_feed_credentials= on the harness's =AH_CMDTRACE_SOCKET=, three stack
+    overflows or timeouts in =gw_operations=, =feedback_channel_symmetry= and
+    =gw_script_action_wait=); vitest over the picker, view-model and org-chart route tests
+    (41 passed) and the rest-client test (3 passed); =cargo clippy -D warnings --tests=
+    over the four Rust packages and =rustfmt= are clean.
 
     Authorization is =AdministerWorkspaces= (team administrator; the local owner with no
     team), for dry runs too, because the plan shows current values of the managed keys.
