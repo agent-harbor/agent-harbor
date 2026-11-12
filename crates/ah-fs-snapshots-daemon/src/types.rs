@@ -441,6 +441,16 @@ pub enum AgentHarborFsFuseBackstore {
     InMemory(Vec<u8>),
     HostFs(AgentHarborFsHostFsBackstore),
     RamDisk(AgentHarborFsRamDiskBackstore),
+    /// Overlay an existing host path as the read-through lower layer, with the
+    /// daemon choosing a separate per-workspace backstore for copy-up
+    /// (`FsConfig::for_workspace`). `root` is the lower-layer path (the
+    /// workspace), NOT the backstore — the two must differ
+    /// (`config::default_backstore_root`). This is the on-demand branch-create
+    /// shape: the source repo does not live inside a pre-existing mount
+    /// (`specs/AgentHarborFS/AgentHarborFS.md:23`), so the host is launched
+    /// with the workspace overlaid as the lower layer and branch divergence
+    /// materialized into the daemon-owned backstore.
+    Overlay(AgentHarborFsHostFsBackstore),
 }
 
 impl Default for AgentHarborFsFuseBackstore {
