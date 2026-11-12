@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! A session whose state comes from Claude Code's task ledger knows the
-//! ledger's classes only once the ledger has read the agent's main transcript
-//! (`specs/Session-Activity-States.md` § Where the state is computed and how
-//! it travels; OD-19 (c)). Until then they are unobservable, never zero.
+//! ledger's classes only once the recorder's watcher follows the agent's main
+//! transcript and has read it to its end, when the recorder sends
+//! [`Signal::ClassesObserved`] (`specs/Session-Activity-States.md` T0;
+//! OD-19 (c)). Until then they are unobservable, never zero.
 //!
 //! The defect this pins (issue 2026-11-11, ledger-sourced sessions report no
 //! background work their screens show): fleet sessions resumed with
@@ -36,7 +37,10 @@ const ALL_CLASSES: [&str; 6] = [
 /// line's `timestamp`.
 fn stamp(at_ms: u64) -> String {
     let seconds = (at_ms - T0) / 1_000;
-    assert!(seconds < 60 && at_ms % 1_000 == 0, "a whole second of T0's minute");
+    assert!(
+        seconds < 60 && at_ms.is_multiple_of(1_000),
+        "a whole second of T0's minute"
+    );
     let text = format!("2026-11-11T20:00:{seconds:02}.000Z");
     assert_eq!(parse_rfc3339_ms(&text), Some(at_ms));
     text
@@ -84,10 +88,11 @@ fn sorted(names: &[&'static str]) -> Vec<&'static str> {
 
 /// A ledger-fed recording starts with the ledger's classes unobservable; its
 /// hooks alone (a turn and its `Stop`) leave them so, and so does a
-/// sub-agent's transcript. The first line of the main transcript makes them
-/// known, and the work it names is counted.
+/// sub-agent's transcript. Work the ledger reads is counted in its class, and
+/// the recorder's `ClassesObserved` (its watcher follows the main transcript)
+/// makes the rest known, keeping what was counted.
 #[test]
-fn the_ledger_classes_stay_unobservable_until_the_main_transcript_is_read() {
+fn the_ledger_classes_stay_unobservable_until_the_main_transcript_is_followed() {
     let mut tracker = ActivityTracker::new(Observability::none());
     let mut ledger = ClaudeTaskLedger::default();
     let mut publisher = StatePublisher::new(StateSource::ClaudeTaskLedger);
@@ -121,23 +126,20 @@ fn the_ledger_classes_stay_unobservable_until_the_main_transcript_is_read() {
         tracker.apply(signal);
     }
     assert_eq!(
-        unobservable(
-            &publisher
-                .observe(&tracker, T0 + 11_000)
-                .payload
-                .unwrap_or(unread.clone())
-        ),
+        unobservable(&publisher.observe(&tracker, T0 + 11_000).payload.unwrap_or(unread.clone())),
         sorted(&ALL_CLASSES),
         "a sub-agent's line does not stand for the main transcript"
     );
 
     // The main transcript, read late: the Monitor the agent started before
-    // its `Stop` holds the session in background work.
+    // its `Stop` holds the session in background work. Then the watcher has
+    // read the transcript to its end.
     for line in monitor_launch(T0 + 2_000) {
         for signal in ledger.raw_line_signals(&line, T0 + 12_000) {
             tracker.apply(signal);
         }
     }
+    tracker.apply(Signal::ClassesObserved(ClaudeTaskLedger::observability()));
     let read = publisher
         .observe(&tracker, T0 + 12_000)
         .payload
@@ -146,25 +148,40 @@ fn the_ledger_classes_stay_unobservable_until_the_main_transcript_is_read() {
     assert_eq!(read["counts"]["watchers"], 1, "{read}");
     assert!(
         unobservable(&read).is_empty(),
-        "the ledger has read the main transcript: every class it observes is known: {read}"
+        "the watcher follows the main transcript: every class the ledger observes is known: {read}"
     );
 }
 
-/// A ledger that reads the main transcript makes its classes known even when
-/// the line names no work, so an idle session read from its transcript
-/// publishes zero counts, not unobservable ones.
+/// Before the watcher follows the main transcript, the ledger's lines alone
+/// make known only the class of the work they name: the others stay
+/// unobservable, not zero.
 #[test]
-fn a_main_transcript_line_without_work_makes_the_classes_known_and_empty() {
+fn work_read_before_the_transcript_is_followed_makes_known_only_its_class() {
     let mut tracker = ActivityTracker::new(Observability::none());
     let mut ledger = ClaudeTaskLedger::default();
-    let prompt = json!({
-        "type": "user", "isSidechain": false, "timestamp": stamp(T0),
-        "message": {"role": "user", "content": "hello"},
-    })
-    .to_string();
-    for signal in ledger.raw_line_signals(&prompt, T0) {
-        tracker.apply(signal);
+    for line in monitor_launch(T0) {
+        for signal in ledger.raw_line_signals(&line, T0) {
+            tracker.apply(signal);
+        }
     }
+    let payload = StatePublisher::new(StateSource::ClaudeTaskLedger)
+        .observe(&tracker, T0)
+        .payload
+        .expect("published");
+    assert_eq!(payload["counts"]["watchers"], 1, "{payload}");
+    let unobservable = unobservable(&payload);
+    for class in ["sub_agents", "background", "schedules", "queued_input"] {
+        assert!(unobservable.contains(&class), "{class}: {payload}");
+    }
+}
+
+/// A followed transcript the agent writes nothing to (an idle resumed
+/// Claude Code: its earlier process's background work died with it) is
+/// observable with zero counts, so the resumed agent can be confirmed.
+#[test]
+fn a_followed_transcript_with_nothing_written_is_known_and_empty() {
+    let mut tracker = ActivityTracker::new(Observability::none());
+    tracker.apply(Signal::ClassesObserved(ClaudeTaskLedger::observability()));
     let payload = StatePublisher::new(StateSource::ClaudeTaskLedger)
         .observe(&tracker, T0)
         .payload

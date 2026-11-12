@@ -1863,15 +1863,17 @@ const RESUMED_MONITOR: &str = "bm20resumed";
 /// in place (`-- --resume <id>`, how the fleet restores its sessions after a
 /// restart). The session's transcript exists before the launch, in the store
 /// of the host's own home (`--home-isolation host`), ends with an earlier
-/// answer, and its first record declares the session `declared`. The resumed
-/// agent appends a turn of `RESUMED_MODEL` that starts a Monitor
-/// (`RESUMED_MONITOR`).
+/// answer, and its first record declares the session `declared`. When
+/// `writes`, the resumed agent appends a turn of `RESUMED_MODEL` that starts a
+/// Monitor (`RESUMED_MONITOR`); otherwise it stays idle and writes nothing.
 struct ResumedLaunch {
     hub: Hub,
     hub_process: ChildGuard,
     host: Machine,
     id: String,
     log: TestLog,
+    /// The transcript the agent resumes.
+    transcript: PathBuf,
 }
 
 const NATIVE_ID: &str = "3f0b6c2e-8d4a-4e7b-9c1d-2a5e6f7a8b9c";
@@ -1882,6 +1884,7 @@ async fn resumed_launch(
     label: &str,
     hub_name: &str,
     declared: &str,
+    writes: bool,
 ) -> Result<ResumedLaunch> {
     const EARLIER_MODEL: &str = "claude-m20-earlier-model";
     let mut log = TestLog::create(SUITE, label)?;
@@ -1918,8 +1921,9 @@ async fn resumed_launch(
         })
         .to_string()
     };
+    let transcript = store.join(format!("{NATIVE_ID}.jsonl"));
     std::fs::write(
-        store.join(format!("{NATIVE_ID}.jsonl")),
+        &transcript,
         format!(
             "{}\n{}\n",
             record(
@@ -1943,20 +1947,16 @@ async fn resumed_launch(
         ),
     )?;
 
-    let (id, _) = host.launch_detached_with(
-        &[
-            "--home-isolation",
-            "host",
-            "--",
-            "--resume",
-            NATIVE_ID,
+    let mut args = vec!["--home-isolation", "host", "--", "--resume", NATIVE_ID];
+    if writes {
+        args.extend([
             "--fixture-transcript-model",
             RESUMED_MODEL,
             "--fixture-transcript-monitor",
             RESUMED_MONITOR,
-        ],
-        &mut log,
-    )?;
+        ]);
+    }
+    let (id, _) = host.launch_detached_with(&args, &mut log)?;
     wait_for_hub(
         &hub,
         &format!("/api/v1/sessions/{id}"),
@@ -1972,6 +1972,7 @@ async fn resumed_launch(
         host,
         id,
         log,
+        transcript,
     })
 }
 
@@ -1998,6 +1999,16 @@ impl ResumedLaunch {
     }
 }
 
+/// Every class a session's state counts or names as unobservable.
+const STATE_CLASSES: [&str; 6] = [
+    "sub_agents",
+    "tool_executions",
+    "background",
+    "watchers",
+    "schedules",
+    "queued_input",
+];
+
 /// The classes a session's state names as unobservable on the hub.
 fn hub_unobservable(body: &serde_json::Value) -> Vec<&str> {
     body["state_unobservable"]
@@ -2020,7 +2031,7 @@ fn hub_unobservable(body: &serde_json::Value) -> Vec<&str> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_resumed_launch_reaches_the_hub_with_the_model_its_agent_runs() -> Result<()> {
     let tmp = tempfile::Builder::new().prefix("ah-m20-").tempdir_in("/tmp")?;
-    let mut launch = resumed_launch(tmp.path(), "resumed_model", "m20r", NATIVE_ID).await?;
+    let mut launch = resumed_launch(tmp.path(), "resumed_model", "m20r", NATIVE_ID, true).await?;
     let path = format!("/api/v1/sessions/{}", launch.id);
     let named = wait_for_hub(
         &launch.hub,
@@ -2047,47 +2058,91 @@ async fn a_resumed_launch_reaches_the_hub_with_the_model_its_agent_runs() -> Res
     launch.end(vec![named, counted]).await
 }
 
+/// A resumed launch that writes nothing (the agent idle at its prompt) but
+/// whose transcript the recorder follows is observable with zero background
+/// work: the earlier process's tasks died with it
+/// (`specs/Session-Activity-States.md` T0). A live upgrade confirms such a
+/// resumed agent on this record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_resumed_launch_reports_zero_background_work() -> Result<()> {
+    let tmp = tempfile::Builder::new().prefix("ah-m20-").tempdir_in("/tmp")?;
+    let mut launch = resumed_launch(tmp.path(), "resumed_idle", "m20i", NATIVE_ID, false).await?;
+    let path = format!("/api/v1/sessions/{}", launch.id);
+    let observable = wait_for_hub(
+        &launch.hub,
+        &path,
+        "the hub counts every class of the idle resumed session as zero",
+        Duration::from_secs(60),
+        &mut launch.log,
+        |body| {
+            body["state_source"].as_str() == Some("claude-task-ledger")
+                && hub_unobservable(body).is_empty()
+                && STATE_CLASSES
+                    .iter()
+                    .all(|class| body["state_counts"][class].as_u64() == Some(0))
+        },
+    )
+    .await;
+    launch.end(vec![observable]).await
+}
+
 /// A resumed launch whose transcript the recorder does not follow (here, its
 /// first record declares another session, so the recorder records as one
 /// that resumes nothing and the transcript stays in the watcher's pre-spawn
-/// baseline) never has the task ledger read the agent's main transcript. Its
+/// baseline) never has its watcher follow the agent's main transcript. Its
 /// state names the ledger's classes as unobservable, so the hub never shows
 /// the Monitor the agent starts as zero background work
-/// (`specs/Session-Activity-States.md` § Where the state is computed and how
-/// it travels, OD-19 (c)).
+/// (`specs/Session-Activity-States.md` T0, OD-19 (c)).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_resumed_transcript_the_recorder_does_not_follow_reports_its_classes_unobservable()
 -> Result<()> {
     const OTHER_SESSION: &str = "9e8d7c6b-5a49-4382-a1b0-c9d8e7f6a5b4";
     let tmp = tempfile::Builder::new().prefix("ah-m20-").tempdir_in("/tmp")?;
-    let mut launch = resumed_launch(tmp.path(), "resumed_unfollowed", "m20u", OTHER_SESSION).await?;
+    let mut launch = resumed_launch(
+        tmp.path(),
+        "resumed_unfollowed",
+        "m20u",
+        OTHER_SESSION,
+        true,
+    )
+    .await?;
     let path = format!("/api/v1/sessions/{}", launch.id);
-    let published = wait_for_hub(
-        &launch.hub,
-        &path,
-        "the hub has the session's state from its recorder",
-        Duration::from_secs(60),
-        &mut launch.log,
-        |body| body["state_source"].as_str() == Some("claude-task-ledger"),
-    )
-    .await;
-    // The agent has written its Monitor by now (3 s after its start); give
-    // the recorder time to publish whatever it would.
+    // The agent has started its Monitor, in the transcript it resumes.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !std::fs::read_to_string(&launch.transcript)
+        .unwrap_or_default()
+        .contains("toolu_m20_monitor")
+    {
+        ensure!(
+            Instant::now() < deadline,
+            "the agent never wrote its Monitor; {}",
+            launch.log.context()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    // Longer than the recorder's one-second state tick and the watcher's
+    // latency: anything it would publish for the Monitor is on the hub.
     tokio::time::sleep(Duration::from_secs(8)).await;
-    let reported = wait_for_hub(
-        &launch.hub,
-        &path,
-        "the hub names the ledger's classes unobservable, not zero",
-        Duration::from_secs(30),
-        &mut launch.log,
-        |body| {
-            let unobservable = hub_unobservable(body);
-            ["watchers", "background", "sub_agents", "schedules"]
+    let reported = match hub_get(&launch.hub, &path).await {
+        Some(body) => {
+            launch.log.record(format!("after the Monitor: {body}"));
+            let unobservable = hub_unobservable(&body);
+            let missing: Vec<&str> = STATE_CLASSES
                 .iter()
-                .all(|class| unobservable.contains(class))
-                && body["state_counts"]["watchers"].is_null()
-        },
-    )
-    .await;
-    launch.end(vec![published, reported]).await
+                .copied()
+                .filter(|class| !unobservable.contains(class))
+                .collect();
+            if body["state_source"].as_str() == Some("claude-task-ledger") && missing.is_empty() {
+                Ok(body)
+            } else {
+                Err(anyhow::anyhow!(
+                    "the hub must name every class unobservable, not zero; not named: \
+                     {missing:?}; {body}; {}",
+                    launch.log.context()
+                ))
+            }
+        }
+        None => Err(anyhow::anyhow!("the hub has no session {}", launch.id)),
+    };
+    launch.end(vec![reported]).await
 }
