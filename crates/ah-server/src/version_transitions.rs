@@ -90,13 +90,21 @@ pub enum Phase {
     Closed,
     /// A fence is open.
     Open(OpenFence),
+    /// The resume of an open fence was not confirmed
+    /// (`session.upgrade.failed`): nothing is adopted any more, but the
+    /// runner's rollback (`session.upgrade.rolled_back`) still follows and
+    /// needs the fence it undoes.
+    Failed(OpenFence),
     /// The recording holds no fence at all.
     NeverFenced,
 }
 
 /// The phase `events`, a session's recording, say it is in. Used by a daemon
 /// that has no memory of the session (it restarted): the last
-/// `session.upgrade.fenced` that no later record closed is open.
+/// `session.upgrade.fenced` that no later record closed is open. What closes
+/// one is `session.upgrade.aborted`, `session.upgrade.rolled_back` or the
+/// daemon's own `session.execution_profile_changed`; `session.upgrade.failed`
+/// leaves it [`Phase::Failed`], open for the rollback that follows.
 ///
 /// `session.upgrade.completed` closes nothing by itself: the daemon's own
 /// `session.execution_profile_changed` is what records the adoption, so a
@@ -115,13 +123,13 @@ pub fn phase_from_recording(events: &[SessionEvent]) -> Phase {
                     phase = Phase::Open(fence);
                 }
             }
-            ABORTED_EVENT | FAILED_EVENT | ROLLED_BACK_EVENT => {
-                if matches!(phase, Phase::Open(_)) {
-                    phase = Phase::Closed;
+            FAILED_EVENT => {
+                if let Phase::Open(fence) = phase {
+                    phase = Phase::Failed(fence);
                 }
             }
-            SESSION_EXECUTION_PROFILE_CHANGED_EVENT => {
-                if matches!(phase, Phase::Open(_)) {
+            ABORTED_EVENT | ROLLED_BACK_EVENT | SESSION_EXECUTION_PROFILE_CHANGED_EVENT => {
+                if matches!(phase, Phase::Open(_) | Phase::Failed(_)) {
                     phase = Phase::Closed;
                 }
             }
@@ -216,46 +224,85 @@ impl VersionTransitions {
     }
 
     /// The runner of `session_id` announced its fence (`RunnerReplacing`):
-    /// advance the epoch and record the fence. A fence that is already open
-    /// (the frame came twice) changes nothing. Returns the records to write.
+    /// record the fence, then advance the epoch. A fence that is already open
+    /// (the frame came twice) changes nothing.
+    ///
+    /// The record goes through `record` **before** the epoch advances and names
+    /// the epoch it is about to take, so a crash between the two leaves a
+    /// recording that says what the epoch should be and a durable epoch one
+    /// behind it, which [`Self::ensure_epoch`] makes good at the adoption: the
+    /// recovery is idempotent, and no second advance follows.
     pub async fn on_replacing(
         &self,
         session_id: &str,
         payload: &RunnerReplacingPayload,
-    ) -> Vec<SessionEvent> {
+        record: impl FnOnce(&[SessionEvent]),
+    ) {
         let Some(pool) = self.inner.pool.as_ref() else {
-            return Vec::new();
+            return;
         };
         let _serial = self.inner.serial.lock().await;
-        let request = {
+        let epochs = SessionEpochStore::new(pool);
+        let (open, request) = {
             let sessions = self.sessions();
             let held = sessions.get(session_id);
-            if let Some(Phase::Open(open)) = held.and_then(|session| session.phase.as_ref()) {
-                if open.generation == payload.generation {
-                    debug!(%session_id, generation = payload.generation, "the fence is already open");
-                    return Vec::new();
+            let open = match held.and_then(|session| session.phase.as_ref()) {
+                Some(Phase::Open(open)) if open.generation == payload.generation => {
+                    Some(open.clone())
                 }
-            }
-            held.and_then(|session| session.request.clone())
+                _ => None,
+            };
+            (open, held.and_then(|session| session.request.clone()))
         };
-        let epoch = match SessionEpochStore::new(pool).bump(session_id).await {
-            Ok(epoch) => epoch,
+        if let Some(open) = open {
+            debug!(%session_id, generation = payload.generation, "the fence is already open");
+            self.ensure_epoch(&epochs, session_id, open.epoch).await;
+            return;
+        }
+        let next = match epochs.current(session_id).await {
+            Ok(current) => current.next(),
             Err(error) => {
-                warn!(%session_id, %error, "could not advance the session epoch at the fence");
-                return Vec::new();
+                warn!(%session_id, %error, "could not read the session epoch at the fence");
+                return;
             }
         };
         let fence = OpenFence {
             generation: payload.generation,
-            epoch: epoch_value(epoch),
+            epoch: epoch_value(next),
             from: payload.from_text(),
             to: payload.to_text(),
             request,
         };
-        info!(%session_id, epoch = fence.epoch, generation = fence.generation, "the fence advanced the session epoch");
-        let record = observation(FENCED_EVENT, &fence);
+        record(&[observation(FENCED_EVENT, &fence)]);
+        match epochs.bump(session_id).await {
+            Ok(epoch) if epoch == next => {
+                info!(%session_id, epoch = fence.epoch, generation = fence.generation, "the fence advanced the session epoch");
+            }
+            Ok(epoch) => {
+                warn!(%session_id, recorded = fence.epoch, durable = epoch.value(), "the epoch moved while the fence was recorded");
+            }
+            // The record stands; the adoption advances the epoch to it.
+            Err(error) => {
+                warn!(%session_id, %error, "could not advance the session epoch at the fence");
+            }
+        }
         self.sessions().entry(session_id.to_string()).or_default().phase = Some(Phase::Open(fence));
-        vec![record]
+    }
+
+    /// Advance the durable epoch up to `target` when it is behind (a fence was
+    /// recorded and the daemon went away before the advance). Never lowers it.
+    async fn ensure_epoch(&self, epochs: &SessionEpochStore<'_>, session_id: &str, target: u64) {
+        for _ in 0..16 {
+            match epochs.current(session_id).await {
+                Ok(current) if epoch_value(current) < target => {
+                    if let Err(error) = epochs.bump(session_id).await {
+                        warn!(%session_id, %error, "could not bring the session epoch up to the recorded fence");
+                        return;
+                    }
+                }
+                _ => return,
+            }
+        }
     }
 
     /// The runner answered `PrepareUpgrade` with `aborted`: a fence that was
@@ -305,8 +352,11 @@ impl VersionTransitions {
         match name.as_ref() {
             COMPLETED_EVENT => {
                 let (fence, bumped) = match phase {
-                    Phase::Open(fence) => (fence, false),
-                    Phase::Closed => {
+                    Phase::Open(fence) => {
+                        self.ensure_epoch(&epochs, session_id, fence.epoch).await;
+                        (fence, false)
+                    }
+                    Phase::Closed | Phase::Failed(_) => {
                         debug!(%session_id, "an adoption for a fence that is closed appends nothing");
                         return Vec::new();
                     }
@@ -364,10 +414,13 @@ impl VersionTransitions {
                 events
             }
             ROLLED_BACK_EVENT => {
-                let Phase::Open(fence) = phase else {
+                // After a resume that was not confirmed too: the rollback
+                // follows `session.upgrade.failed`.
+                let (Phase::Open(fence) | Phase::Failed(fence)) = phase else {
                     warn!(%session_id, "a rollback with no open fence appends nothing");
                     return Vec::new();
                 };
+                self.ensure_epoch(&epochs, session_id, fence.epoch).await;
                 let epoch = match epochs.bump(session_id).await {
                     Ok(epoch) => epoch_value(epoch),
                     Err(error) => {
@@ -384,10 +437,18 @@ impl VersionTransitions {
                     .map(|change| profile_changed(&change))
                     .collect()
             }
-            // The resume was not confirmed, or the transition aborted: the
-            // version did not change and the fence is over.
+            // The resume was not confirmed: nothing is adopted any more, and
+            // the rollback may follow.
+            FAILED_EVENT => {
+                if let Phase::Open(fence) = phase {
+                    self.set_phase(session_id, Phase::Failed(fence));
+                }
+                Vec::new()
+            }
+            // The transition aborted: the version did not change and the fence
+            // is over.
             _ => {
-                if matches!(phase, Phase::Open(_)) {
+                if matches!(phase, Phase::Open(_) | Phase::Failed(_)) {
                     self.set_phase(session_id, Phase::Closed);
                 }
                 Vec::new()
@@ -492,9 +553,19 @@ mod tests {
         // does, and the one being handled is already in the recording.
         let adopting = phase_from_recording(&[fenced(1, 1), named(COMPLETED_EVENT)]);
         assert!(matches!(adopting, Phase::Open(_)), "{adopting:?}");
+        // A failed resume leaves the fence open for the rollback; the rollback
+        // and the abort close it.
+        let failed = phase_from_recording(&[fenced(1, 1), named(FAILED_EVENT)]);
+        assert!(
+            matches!(failed, Phase::Failed(ref f) if f.epoch == 1),
+            "{failed:?}"
+        );
+        assert_eq!(
+            phase_from_recording(&[fenced(1, 1), named(FAILED_EVENT), named(ROLLED_BACK_EVENT)]),
+            Phase::Closed
+        );
         for closer in [
             ABORTED_EVENT,
-            FAILED_EVENT,
             ROLLED_BACK_EVENT,
             SESSION_EXECUTION_PROFILE_CHANGED_EVENT,
         ] {

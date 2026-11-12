@@ -1737,7 +1737,10 @@ records are written into the same recording, between them.
 - **The fence advances the epoch, once.** On `RunnerReplacing` from runner
   generation `g` the daemon advances the durable epoch by one, `e` to `e+1`,
   and records `session.upgrade.fenced { generation, epoch, from, to }` in the
-  session's recording. A `RunnerReplacing` for a generation whose fence is
+  session's recording. The record is written **before** the advance and names
+  the epoch the advance will give, so a daemon that goes away between the two
+  leaves a record the next one makes good (below): the epoch is brought up to the
+  record at the adoption, never past it. A `RunnerReplacing` for a generation whose fence is
   still open (a frame delivered twice) changes nothing. The epoch is not the
   runner generation: `runner_generation` counts runner processes (a hand-over
   adds one, a rollback's runner adds two), the epoch counts fences (each fence
@@ -1782,9 +1785,12 @@ records are written into the same recording, between them.
   `UPGRADE` column and `ah upgrade status` print `failed (<reason>)` over
   `pending agent …`. `input` is not a failure: the runner waits for its next
   checkpoint and answers again, so the session reads `pending` as before. The
-  mark is cleared by a new `PrepareUpgrade` (the eager trigger sends one only
-  when the pending change changed, and `ah upgrade <agent>` always will), by a
-  fence, and when the session ends. The eager trigger already asks once per
+  mark is cleared by a new `PrepareUpgrade`, by a fence, and when the session
+  ends. The clearing is done where the daemon sends the request
+  (`VersionTransitions::note_requested`), so every sender clears it: the eager
+  trigger, which sends only when the pending change changed, and `ah upgrade
+<agent>` when it is built (it is not yet: it must send through that path, and
+  it is not held back by the trigger's once-per-change rule). The eager trigger already asks once per
   pending change, so an aborted change is not asked again; nothing else needs
   de-duplicating. The mark lives in the daemon's memory: after a daemon restart
   it is rebuilt by the single request the trigger sends again for each pending
@@ -1793,14 +1799,22 @@ records are written into the same recording, between them.
   durable and the fence is recorded in the recording, so the new daemon needs no
   memory of the old one: when `completed` arrives and the daemon holds no fence
   for the session it reads the last `session.upgrade.fenced` of the recording
-  that no later `completed`, `aborted`, `failed` or `rolled_back` closed, and
-  appends the profile change under its epoch, without advancing it. When there
-  is none (the `RunnerReplacing` frame went while no daemon was there, and is
+  that no later record closed, and appends the profile change under its epoch,
+  advancing the durable epoch only if it is behind the record. What closes a
+  fence is `session.upgrade.aborted`, `session.upgrade.rolled_back` or the
+  daemon's own `session.execution_profile_changed`; the runner's
+  `session.upgrade.completed` closes nothing by itself (it is what the daemon
+  adopts on), and `session.upgrade.failed` leaves the fence open for the rollback
+  that follows it. A recording the daemon cannot read leaves the session's fence
+  unknown: it decides nothing about it until the recording reads, and does not
+  read it as "never fenced". When there is none (the `RunnerReplacing` frame went while no daemon was there, and is
   not resent), the `completed` itself fences and adopts: one advance and one
   event.
-- **A resume that is not confirmed** (`session.upgrade.failed`, until the
-  rollback is built) closes the fence and appends no profile change: the version
-  did not change. The epoch stays advanced.
+- **A resume that is not confirmed** (`session.upgrade.failed`) appends no
+  profile change, and nothing is adopted under that fence any more (a later
+  `completed` of the failed successor appends nothing); the fence stays open only
+  for the rollback that follows it (`session.upgrade.rolled_back`: § Failure and
+  rollback), which is accepted once. The epoch stays advanced.
 
 **Known behaviour: concurrent resumes of one conversation.** Because the
 resume goes through the inner launch with the agent's own resume option

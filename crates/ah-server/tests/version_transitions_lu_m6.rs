@@ -625,6 +625,122 @@ async fn a_failed_resume_closes_the_fence_without_a_profile_change() {
     assert_eq!(daemon.epoch().await, 1);
 }
 
+/// The rollback follows a resume that was not confirmed (`session.upgrade.failed`
+/// first, `session.upgrade.rolled_back` after it): it is accepted, once, with its
+/// epoch and event, and a late `completed` of the failed successor adopts nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rollback_after_a_failed_resume_is_accepted_once() {
+    let daemon = Daemon::start().await;
+    daemon.aggregator.version_transitions().note_requested(SESSION, request());
+    let mut old_runner = daemon.runner().await;
+    send(&mut old_runner, replacing(1)).await;
+    daemon.wait_epoch(1).await;
+    send(
+        &mut old_runner,
+        observation(
+            "session.upgrade.failed",
+            serde_json::json!({ "reason": "resume-not-confirmed" }),
+        ),
+    )
+    .await;
+    let rolled_back = || {
+        observation(
+            "session.upgrade.rolled_back",
+            serde_json::json!({ "reason": "resume-not-confirmed" }),
+        )
+    };
+    send(&mut old_runner, rolled_back()).await;
+    daemon.wait_epoch(2).await;
+    daemon.wait_observations(SESSION_EXECUTION_PROFILE_CHANGED_EVENT, 1).await;
+    // The same rollback again, and the failed successor's adoption.
+    send(&mut old_runner, rolled_back()).await;
+    let mut zombie = daemon.runner().await;
+    send(&mut zombie, completed()).await;
+    daemon.settle().await;
+    let changes = profile_changes(&daemon);
+    assert!(
+        !changes.is_empty() && changes.iter().all(|c| c.rollback),
+        "{changes:?}"
+    );
+    assert_eq!(
+        changes
+            .iter()
+            .filter(|c| c.subject == ah_domain_types::ProfileSubject::Agent)
+            .count(),
+        1
+    );
+    assert!(changes.iter().all(|c| c.epoch == 2));
+    assert_eq!(daemon.epoch().await, 2, "one rollback, one advance");
+}
+
+/// A daemon that went away between recording the fence and advancing the epoch
+/// (the record is written first) finds the record at the adoption and brings the
+/// epoch up to it: one advance in all, not a second for a fence it did not see.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fence_recorded_before_the_epoch_advanced_is_recovered_without_a_second_advance() {
+    let first = Daemon::start().await;
+    let mut old_runner = first.runner().await;
+    // What the crash window leaves: the record, and no advance.
+    send(
+        &mut old_runner,
+        observation(
+            "session.upgrade.fenced",
+            serde_json::json!({ "generation": 1, "epoch": 1, "from": "2.1.312", "to": "?" }),
+        ),
+    )
+    .await;
+    first.wait_observations("session.upgrade.fenced", 1).await;
+    assert_eq!(first.epoch().await, 0, "the advance did not happen");
+    drop(old_runner);
+    let (dir, db) = first.stop();
+
+    let second = Daemon::start_over(dir, db, "agg2.sock").await;
+    let mut new_runner = second.runner().await;
+    send(&mut new_runner, completed()).await;
+    second.wait_observations(SESSION_EXECUTION_PROFILE_CHANGED_EVENT, 1).await;
+    second.settle().await;
+    let changes = profile_changes(&second);
+    assert!(changes.iter().all(|c| c.epoch == 1), "{changes:?}");
+    assert_eq!(
+        second.epoch().await,
+        1,
+        "brought up to the record, not past it"
+    );
+}
+
+/// A recording the daemon cannot read leaves a session's fence unknown, not
+/// "never fenced": the adoption decides nothing (it would fence again and
+/// advance the epoch a second time), and decides once the recording reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_recording_does_not_read_as_never_fenced() {
+    use std::os::unix::fs::PermissionsExt;
+    let first = Daemon::start().await;
+    let mut old_runner = first.runner().await;
+    send(&mut old_runner, replacing(1)).await;
+    first.wait_epoch(1).await;
+    first.wait_observations("session.upgrade.fenced", 1).await;
+    drop(old_runner);
+    let (dir, db) = first.stop();
+    let recording = events_ahr_path(dir.path(), SESSION);
+    std::fs::set_permissions(&recording, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let second = Daemon::start_over(dir, db, "agg2.sock").await;
+    let mut new_runner = second.runner().await;
+    send(&mut new_runner, completed()).await;
+    second.settle().await;
+    assert_eq!(
+        second.epoch().await,
+        1,
+        "an unreadable recording advanced the epoch"
+    );
+
+    std::fs::set_permissions(&recording, std::fs::Permissions::from_mode(0o644)).unwrap();
+    send(&mut new_runner, completed()).await;
+    second.wait_observations(SESSION_EXECUTION_PROFILE_CHANGED_EVENT, 1).await;
+    assert!(profile_changes(&second).iter().all(|c| c.epoch == 1));
+    assert_eq!(second.epoch().await, 1);
+}
+
 /// The events of a session continue across runner generations: the new
 /// runner's sequence starts after the old one's last emitted frame sequence
 /// (the final manifest's `last_emitted_frame_seq`), so the daemon, which drops

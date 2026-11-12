@@ -133,6 +133,9 @@ impl UpgradeMarks {
             } else {
                 session.activity.runner_behind &= running;
                 session.activity.agent_upgrade_pending &= running;
+                if !running {
+                    session.activity.agent_upgrade_failed = None;
+                }
             }
         }
     }
@@ -442,5 +445,19 @@ mod tests {
         let mut ended = vec![session("failed", SessionStatus::Completed)];
         marks.attach(&mut ended).await;
         assert_eq!(ended[0].activity.agent_upgrade_failed, None);
+    }
+
+    /// A session another machine's daemon registered carries no abort reason
+    /// once it is not running, like the other marks.
+    #[tokio::test]
+    async fn a_session_another_daemon_registered_loses_the_abort_reason_when_it_ends() {
+        let marks = UpgradeMarks::default();
+        marks.install(|_| UpgradeMarkSets::default());
+        let mut ended = session("far", SessionStatus::Completed);
+        ended.withheld = vec![ah_rest_api_contract::SESSION_WITHHELD_WORKSPACE.to_string()];
+        ended.activity.agent_upgrade_failed = Some("quit-unknown".to_string());
+        let mut sessions = vec![ended];
+        marks.attach(&mut sessions).await;
+        assert_eq!(sessions[0].activity.agent_upgrade_failed, None);
     }
 }

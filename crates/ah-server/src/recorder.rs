@@ -1845,10 +1845,15 @@ impl RecordingAggregator {
                     to = %payload.to_text(),
                     "runner is replacing the agent"
                 );
-                self.seed_version_transitions(session_id).await;
-                let records = self.inner.version_transitions.on_replacing(session_id, &payload).await;
+                if self.seed_version_transitions(session_id).await {
+                    self.inner
+                        .version_transitions
+                        .on_replacing(session_id, &payload, |records| {
+                            self.write_events(session_id, records)
+                        })
+                        .await;
+                }
                 self.inner.upgrade_frames.note_replacing(session_id, payload);
-                self.write_events(session_id, &records);
             }
             TaskManagerMessage::UpgradePrepared(payload) => {
                 info!(
@@ -1862,8 +1867,9 @@ impl RecordingAggregator {
                 if aborted {
                     // A fence the runner announced is withdrawn: it stays the
                     // session's runner, under the epoch the fence granted.
-                    self.seed_version_transitions(session_id).await;
-                    self.inner.version_transitions.on_prepare_aborted(session_id).await;
+                    if self.seed_version_transitions(session_id).await {
+                        self.inner.version_transitions.on_prepare_aborted(session_id).await;
+                    }
                 }
             }
             TaskManagerMessage::RegisterSession(_) => {
@@ -1904,22 +1910,45 @@ impl RecordingAggregator {
 
     /// Read a session's open-fence state from its recording when this daemon
     /// holds none: a daemon that restarted between a fence and the resume.
-    async fn seed_version_transitions(&self, session_id: &str) {
+    ///
+    /// Answers whether the daemon now knows the state. A recording that cannot
+    /// be read (retried a few times) leaves it unknown and the caller decides
+    /// nothing: reading it as "never fenced" would fence again and advance the
+    /// epoch a second time for one transition.
+    async fn seed_version_transitions(&self, session_id: &str) -> bool {
+        const ATTEMPTS: usize = 3;
         let transitions = &self.inner.version_transitions;
         if transitions.knows_phase(session_id) {
-            return;
+            return true;
         }
         let path = events_ahr_path(&self.inner.recordings_dir, session_id);
-        let recorded = tokio::task::spawn_blocking(move || {
-            if path.exists() {
-                ah_rest_server::ahr_events::reconstruct_session_events(&path).unwrap_or_default()
-            } else {
-                Vec::new()
+        for attempt in 1..=ATTEMPTS {
+            let reading = path.clone();
+            let read = tokio::task::spawn_blocking(move || {
+                if reading.exists() {
+                    ah_rest_server::ahr_events::reconstruct_session_events(&reading)
+                } else {
+                    Ok(Vec::new())
+                }
+            })
+            .await;
+            match read {
+                Ok(Ok(recorded)) => {
+                    transitions.seed(session_id, &recorded);
+                    return true;
+                }
+                Ok(Err(error)) => {
+                    warn!(session_id = %session_id, attempt, %error, "could not read the recording for the session's upgrade state");
+                }
+                Err(error) => {
+                    warn!(session_id = %session_id, attempt, %error, "the recording read for the session's upgrade state failed");
+                }
             }
-        })
-        .await
-        .unwrap_or_default();
-        transitions.seed(session_id, &recorded);
+            if attempt < ATTEMPTS {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        false
     }
 
     /// [`Self::write_event`], then what the daemon decides on a runner's
@@ -1936,11 +1965,12 @@ impl RecordingAggregator {
             }
             _ => None,
         };
-        if upgrade.is_some() {
-            self.seed_version_transitions(session_id).await;
-        }
+        let known = match upgrade {
+            Some(_) => self.seed_version_transitions(session_id).await,
+            None => false,
+        };
         self.write_event(session_id, event);
-        if let Some(observation) = upgrade {
+        if let Some(observation) = upgrade.filter(|_| known) {
             let records = self
                 .inner
                 .version_transitions
@@ -2518,6 +2548,14 @@ impl DaemonSessionClient {
     pub async fn send(&mut self, event: SessionEvent) -> Result<()> {
         self.enqueue(event);
         self.flush_pending().await
+    }
+
+    /// Queue `event` under the number `seq`, which the caller assigned (a
+    /// forwarder that numbers events as it accepts them, ahead of the worker
+    /// that sends them). The client's own counter moves up to it.
+    pub fn enqueue_numbered(&mut self, seq: u64, event: SessionEvent) {
+        self.next_seq = self.next_seq.max(seq);
+        self.pending.push_back((seq, event));
     }
 
     /// Number `event` and queue it for [`Self::flush_pending`], sending
