@@ -43,6 +43,25 @@ repos:
   - repo: local
     hooks:
       # ========================================================================
+      # A push the remote will reject
+      # ========================================================================
+      # git runs the pre-push hooks before it sends anything, also when the
+      # remote branch moved since the last fetch, and rejects the push only
+      # after them: the whole-workspace clippy lint ran to completion for a
+      # push that was already lost (issue #688). This fails such a push in
+      # seconds, and `fail_fast` skips every pre-push hook after it, so it
+      # comes first. scripts/hooks/clippy-push-gate.py (`remote_moved`) says
+      # how it tells, and how a deliberate force-push skips it.
+      - id: remote-tip-current
+        name: fail a push the remote branch has moved past
+        entry: python3 scripts/hooks/clippy-push-gate.py remote-tip
+        language: system
+        always_run: true
+        pass_filenames: false
+        fail_fast: true
+        stages: [pre-push]
+
+      # ========================================================================
       # Cargo dependency ordering
       # ========================================================================
       - id: cargo-sort
@@ -634,11 +653,14 @@ repos:
           case "$MODE" in
             workspace)
               # The pre-push run. scripts/hooks/clippy-push-gate.py skips a
-              # tree that already passed with the same lint inputs, narrows a
-              # clean merge of a passed commit with the remote tip to what the
-              # merge changed, and otherwise lints the whole workspace. It
-              # prints `skip`, or a record token (`-`: do not record) and the
-              # package arguments. It keys passes on this entry text too.
+              # tree that already passed with the same lint inputs, and a
+              # clean merge of a passed commit with the remote tip when the
+              # merge changed nothing a crate compiles, and otherwise lints
+              # the whole workspace, which on a warm target directory
+              # re-checks only what changed. It prints `skip`, or a record
+              # token (`-`: do not record) and the cargo package arguments
+              # (`--workspace` and the exclusions). It keys passes on this
+              # entry text too.
               PLAN="$(CLIPPY_HOOK_ENTRY="$BASH_EXECUTION_STRING" python3 scripts/hooks/clippy-push-gate.py plan "--features=$FEATURES" $EXCLUDES -- "$MODE" "$@")" || PLAN="- --workspace $EXCLUDES"
               if [ "$PLAN" = skip ]; then exit 0; fi
               RECORD="${PLAN%% *}"
