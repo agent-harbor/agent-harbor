@@ -74,7 +74,6 @@ use std::path::{Path as FsPath, PathBuf};
 #[cfg(not(target_os = "linux"))]
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 #[cfg(test)]
 use std::time::UNIX_EPOCH;
 use std::time::{Duration, SystemTime};
@@ -1821,28 +1820,31 @@ struct LegacySessionMetadataPayload {
     workspace_provider: Option<String>,
 }
 
+/// What a session's events say of it: the fold the session view and list
+/// project. A recording's is kept in its recording summary
+/// ([`crate::recording_summaries`]), which the list and the inbox read.
 #[derive(Debug, Clone, Default)]
-struct LegacySessionEventSummary {
-    event_count: usize,
-    started_at: Option<DateTime<Utc>>,
-    latest_event_at: Option<DateTime<Utc>>,
-    status: Option<SessionStatus>,
-    status_at: Option<DateTime<Utc>>,
-    agent: Option<AgentChoice>,
-    task_prompt: Option<String>,
-    workspace_path: Option<String>,
-    workspace_provider: Option<String>,
-    activity: ah_rest_api_contract::types::SessionActivity,
-    first_prompt_title: Option<String>,
-    selected_model: Option<String>,
+pub(crate) struct LegacySessionEventSummary {
+    pub(crate) event_count: usize,
+    pub(crate) started_at: Option<DateTime<Utc>>,
+    pub(crate) latest_event_at: Option<DateTime<Utc>>,
+    pub(crate) status: Option<SessionStatus>,
+    pub(crate) status_at: Option<DateTime<Utc>>,
+    pub(crate) agent: Option<AgentChoice>,
+    pub(crate) task_prompt: Option<String>,
+    pub(crate) workspace_path: Option<String>,
+    pub(crate) workspace_provider: Option<String>,
+    pub(crate) activity: ah_rest_api_contract::types::SessionActivity,
+    pub(crate) first_prompt_title: Option<String>,
+    pub(crate) selected_model: Option<String>,
     /// The inbox's fold over the same events, from which `activity`'s
     /// `awaiting_input` and `state` are projected, so the session view and
     /// the inbox read one rule (`crate::inbox::WaitFold`).
-    wait: crate::inbox::WaitFold,
+    pub(crate) wait: crate::inbox::WaitFold,
 }
 
 impl LegacySessionEventSummary {
-    fn observe(&mut self, event: &SessionEvent) {
+    pub(crate) fn observe(&mut self, event: &SessionEvent) {
         self.observe_event(event);
         // After the event's status is taken: the status decides whether a
         // wait outlives it.
@@ -4859,17 +4861,11 @@ async fn reconcile_listed_sessions_with_legacy_recordings(
     live_recorder_session_ids: &HashSet<String>,
     sessions: &mut [Session],
 ) {
-    if !allow_unscoped_sessions(state) {
+    if !allow_unscoped_sessions(state) || state.config.recordings_dir.is_none() {
         return;
     }
-    let Some(recordings_dir) = state.config.recordings_dir.as_ref() else {
-        return;
-    };
-    let summaries = ListedRecordingSummaries::read(
-        recordings_dir,
-        sessions.iter().map(|session| session.id.clone()).collect(),
-    )
-    .await;
+    let session_ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
+    let summaries = crate::recording_summaries::listed_summaries(state, &session_ids).await;
 
     for session in sessions {
         let agent_config_authority =
@@ -4910,22 +4906,19 @@ async fn append_legacy_recording_sessions(
     {
         return 0;
     }
-    let Some(recordings_dir) = state.config.recordings_dir.as_ref() else {
+    if state.config.recordings_dir.is_none() {
         return 0;
-    };
+    }
     let mut existing_ids =
         sessions.iter().map(|session| session.id.clone()).collect::<HashSet<_>>();
     existing_ids.extend(persisted_ids.iter().cloned());
     let initial_len = sessions.len();
-    let mut summaries = ListedRecordingSummaries::read(
-        recordings_dir,
-        candidates
-            .iter()
-            .filter(|session_id| !existing_ids.contains(*session_id))
-            .cloned()
-            .collect(),
-    )
-    .await;
+    let unlisted = candidates
+        .iter()
+        .filter(|session_id| !existing_ids.contains(*session_id))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut summaries = crate::recording_summaries::listed_summaries(state, &unlisted).await;
 
     for session_id in candidates {
         if existing_ids.contains(session_id) {
@@ -4980,115 +4973,6 @@ fn recording_only_session(
     (!excluded).then_some(session)
 }
 
-/// The summaries of every recording in a recordings directory, each read
-/// again only when its `events.ahr` changes (its length or modification
-/// time). The inbox reads every recording on each of its reads, and the
-/// cache-expiry notifier reads the inbox on every park and release, so
-/// without it each of those would parse every recording on the host.
-#[derive(Debug, Default)]
-pub(crate) struct RecordingSummaries {
-    entries: std::sync::Mutex<HashMap<String, CachedRecordingSummary>>,
-}
-
-#[derive(Debug)]
-struct CachedRecordingSummary {
-    len: u64,
-    modified: SystemTime,
-    /// `None` for a recording with no session-info events.
-    summary: Option<LegacySessionEventSummary>,
-}
-
-impl RecordingSummaries {
-    /// The session ids whose summaries are cached, for tests that check
-    /// which recordings were read.
-    #[cfg(test)]
-    pub(crate) fn cached_session_ids(&self) -> HashSet<String> {
-        self.entries
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .keys()
-            .cloned()
-            .collect()
-    }
-
-    /// The session ids of every recording with an `events.ahr`. Blocking IO,
-    /// but no recording is read: it costs one directory listing and one
-    /// `stat` per recording.
-    fn recorded_session_ids(recordings_dir: &FsPath) -> Vec<String> {
-        let Ok(entries) = std::fs::read_dir(recordings_dir) else {
-            return Vec::new();
-        };
-        entries
-            .flatten()
-            .filter(|entry| entry.path().is_dir())
-            .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
-            .filter(|session_id| {
-                legacy_recording_events_metadata(&ahr_events::events_ahr_path(
-                    recordings_dir,
-                    session_id,
-                ))
-                .is_some()
-            })
-            // A deleted session's recording is not a session (NI-OD6).
-            .filter(|session_id| {
-                !crate::session_deletion::recording_marked_deleted(recordings_dir, session_id)
-            })
-            .collect()
-    }
-
-    /// The session id and summary of each recording in `session_ids`.
-    /// Blocking IO: call it on a blocking thread. A recording that changes
-    /// while it is read is read again next time, because its length or time
-    /// no longer matches. The cache keeps only the recordings asked for, so a
-    /// removed recording, or one whose session the store now holds, is
-    /// forgotten.
-    fn scan(
-        &self,
-        recordings_dir: &FsPath,
-        session_ids: &[String],
-    ) -> Vec<(String, LegacySessionEventSummary)> {
-        let mut seen = HashSet::new();
-        let mut summaries = Vec::new();
-        for session_id in session_ids {
-            let session_id = session_id.as_str();
-            let events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
-            let Some(metadata) = legacy_recording_events_metadata(&events_path) else {
-                continue;
-            };
-            let len = metadata.len();
-            let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            seen.insert(session_id.to_string());
-            let cached = self
-                .entries
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .get(session_id)
-                .filter(|cached| cached.len == len && cached.modified == modified)
-                .map(|cached| cached.summary.clone());
-            let summary = cached.unwrap_or_else(|| {
-                let summary = legacy_recording_summary(recordings_dir, session_id);
-                self.entries.lock().unwrap_or_else(|poison| poison.into_inner()).insert(
-                    session_id.to_string(),
-                    CachedRecordingSummary {
-                        len,
-                        modified,
-                        summary: summary.clone(),
-                    },
-                );
-                summary
-            });
-            if let Some(summary) = summary {
-                summaries.push((session_id.to_string(), summary));
-            }
-        }
-        self.entries
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .retain(|session_id, _| seen.contains(session_id));
-        summaries
-    }
-}
-
 /// The sessions `GET /api/v1/sessions` lists from their recording alone (no
 /// store row for the caller's organization and team), for the inbox: the
 /// list's tenant and filter rules (only for a caller that may see unscoped
@@ -5099,18 +4983,16 @@ impl RecordingSummaries {
 /// session stops writing to its recording, so a window would drop it.
 ///
 /// `listed` are the sessions the caller already has from the store; they are
-/// not repeated. Only recordings whose session neither `listed` nor the store
-/// holds are read, so the inbox does not parse the growing recordings of the
-/// sessions it already has; only sessions `candidate` accepts are kept. The
-/// recordings are read on a blocking thread, through `summaries`, which
-/// re-reads only recordings that changed.
+/// not repeated, and neither are the sessions the store holds; only sessions
+/// `candidate` accepts are kept. Each is read from its recording summary
+/// ([`crate::recording_summaries`]), never from its recording, so a read of
+/// the inbox (each park and release wakes the cache-expiry notifier into
+/// one) decodes nothing.
 ///
 /// See `specs/Inbox-Prioritization.md` § How the server serves it and
 /// `issues/2026-11-08-the-inbox-misses-sessions-that-exist-only-as-a-recording.org`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn recording_only_inbox_sessions(
     state: &AppState,
-    summaries: &Arc<RecordingSummaries>,
     org_id: &str,
     team: Option<&str>,
     allow_unscoped: bool,
@@ -5118,26 +5000,19 @@ pub(crate) async fn recording_only_inbox_sessions(
     listed: &[Session],
     candidate: impl Fn(&SessionStatus) -> bool,
 ) -> anyhow::Result<Vec<Session>> {
-    if !allow_unscoped || !recording_only_sessions_admitted(filters, org_id) {
+    if !allow_unscoped
+        || !recording_only_sessions_admitted(filters, org_id)
+        || state.config.recordings_dir.is_none()
+    {
         return Ok(Vec::new());
     }
-    let Some(recordings_dir) = state.config.recordings_dir.clone() else {
-        return Ok(Vec::new());
-    };
     // Built only here, where the caller may see unscoped sessions, so an
     // organization id that is no tenant id never fails the whole inbox.
     let tenant_ctx = TenantContext::new(
         TenantId::new(org_id)
             .map_err(|error| anyhow::anyhow!("the inbox's organization {org_id:?}: {error}"))?,
     );
-    // Which recordings have no store row, before any is read: the daemon
-    // writes a recording for every recorded session, so most recordings
-    // belong to sessions the store holds, and theirs are the ones that grow
-    // (their cache entries would miss on every read).
-    let recordings = recordings_dir.clone();
-    let recorded_ids =
-        tokio::task::spawn_blocking(move || RecordingSummaries::recorded_session_ids(&recordings))
-            .await?;
+    let recorded_ids = crate::recording_summaries::listable_session_ids(state, None, None).await;
     let listed = listed.iter().map(|session| session.id.as_str()).collect::<HashSet<_>>();
     let unlisted = recorded_ids
         .into_iter()
@@ -5154,26 +5029,23 @@ pub(crate) async fn recording_only_inbox_sessions(
         .into_iter()
         .filter(|session_id| !persisted.contains(session_id))
         .collect::<Vec<_>>();
-    let summaries = Arc::clone(summaries);
-    let (recorded, live) = tokio::task::spawn_blocking(move || {
-        let recorded = summaries.scan(&recordings_dir, &unrecorded_in_store);
-        // A running recorder revives a recording whose status is final (or
-        // missing, which reads as completed); read the process table only
-        // when such a recording exists.
-        let may_be_revived = recorded
-            .iter()
-            .any(|(_, summary)| summary.status.as_ref().is_none_or(SessionStatus::is_terminal));
-        let live = if may_be_revived {
-            live_agent_record_session_ids()
-        } else {
-            HashSet::new()
-        };
-        (recorded, live)
-    })
-    .await?;
-    Ok(recorded
+    let mut summaries =
+        crate::recording_summaries::listed_summaries(state, &unrecorded_in_store).await;
+    // A running recorder revives a recording whose status is final (or
+    // missing, which reads as completed); read the process table only when
+    // such a recording exists.
+    let may_be_revived = summaries
+        .values()
+        .any(|summary| summary.status.as_ref().is_none_or(SessionStatus::is_terminal));
+    let live = if may_be_revived {
+        tokio::task::spawn_blocking(live_agent_record_session_ids).await?
+    } else {
+        HashSet::new()
+    };
+    Ok(unrecorded_in_store
         .into_iter()
-        .filter_map(|(session_id, summary)| {
+        .filter_map(|session_id| {
+            let summary = summaries.remove(&session_id)?;
             recording_only_session(&tenant_ctx, &session_id, summary, filters, |id| {
                 live.contains(id)
             })
@@ -5182,8 +5054,10 @@ pub(crate) async fn recording_only_inbox_sessions(
         .collect())
 }
 
-/// Blocking IO (a listing and a `stat` per recording), done on the blocking
-/// pool.
+/// The sessions a list may show from their recording alone, newest recording
+/// first, read from the recording summaries: only those whose recording
+/// changed within [`ACTIVE_LEGACY_RECORDING_SCAN_WINDOW`] under an active
+/// status filter, and at most [`legacy_recording_scan_limit`].
 async fn legacy_recording_candidates_for_list(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -5191,68 +5065,16 @@ async fn legacy_recording_candidates_for_list(
 ) -> Vec<String> {
     if !allow_unscoped_sessions(state)
         || !recording_only_sessions_admitted(filters, &tenant_id_string(tenant_ctx))
+        || state.config.recordings_dir.is_none()
     {
         return Vec::new();
     }
-    let Some(recordings_dir) = state.config.recordings_dir.clone() else {
-        return Vec::new();
-    };
-    let filters = filters.clone();
-    tokio::task::spawn_blocking(move || legacy_recording_candidates(&recordings_dir, &filters))
-        .await
-        .unwrap_or_else(|error| {
-            warn!(error = %error, "listing the recordings failed");
-            Vec::new()
-        })
-}
-
-#[derive(Debug)]
-struct LegacyRecordingCandidate {
-    session_id: String,
-    modified: SystemTime,
-}
-
-fn legacy_recording_candidates(recordings_dir: &FsPath, filters: &FilterQuery) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(recordings_dir) else {
-        return Vec::new();
-    };
-    let now = SystemTime::now();
-    let active_status_filter =
-        filters.status.as_deref().is_some_and(active_legacy_recording_status_filter);
-    let mut candidates = Vec::new();
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Some(session_id) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        // A deleted session's recording is not a session (NI-OD6).
-        if crate::session_deletion::recording_marked_deleted(recordings_dir, session_id) {
-            continue;
-        }
-        let events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
-        let Some(metadata) = legacy_recording_events_metadata(&events_path) else {
-            continue;
-        };
-        let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        if active_status_filter && !legacy_recording_recent_enough_for_active_filter(modified, now)
-        {
-            continue;
-        }
-        candidates.push(LegacyRecordingCandidate {
-            session_id: session_id.to_string(),
-            modified,
-        });
-    }
-
-    candidates.sort_by(|left, right| right.modified.cmp(&left.modified));
-    if let Some(limit) = legacy_recording_scan_limit(filters) {
-        candidates.truncate(limit);
-    }
-    candidates.into_iter().map(|candidate| candidate.session_id).collect()
+    crate::recording_summaries::listable_session_ids(
+        state,
+        legacy_recording_modified_since(filters, SystemTime::now()),
+        legacy_recording_scan_limit(filters),
+    )
+    .await
 }
 
 fn legacy_recording_scan_limit(filters: &FilterQuery) -> Option<usize> {
@@ -5272,6 +5094,7 @@ fn legacy_recording_scan_limit(filters: &FilterQuery) -> Option<usize> {
     Some(desired.clamp(LEGACY_RECORDING_SCAN_MIN, LEGACY_RECORDING_SCAN_MAX))
 }
 
+#[cfg(test)]
 fn legacy_recording_events_metadata(events_path: &FsPath) -> Option<std::fs::Metadata> {
     let metadata = std::fs::symlink_metadata(events_path).ok()?;
     if metadata.is_file() {
@@ -5291,12 +5114,21 @@ fn active_legacy_recording_status_filter(status: &str) -> bool {
     )
 }
 
-fn legacy_recording_recent_enough_for_active_filter(modified: SystemTime, now: SystemTime) -> bool {
-    now.duration_since(modified)
-        .map(|age| age <= ACTIVE_LEGACY_RECORDING_SCAN_WINDOW)
-        .unwrap_or(true)
+/// The oldest modification time of a recording a list under `filters` shows
+/// at `now`: under an active status filter, the start of
+/// [`ACTIVE_LEGACY_RECORDING_SCAN_WINDOW`]; otherwise any.
+fn legacy_recording_modified_since(filters: &FilterQuery, now: SystemTime) -> Option<SystemTime> {
+    filters
+        .status
+        .as_deref()
+        .is_some_and(active_legacy_recording_status_filter)
+        .then(|| now.checked_sub(ACTIVE_LEGACY_RECORDING_SCAN_WINDOW))
+        .flatten()
 }
 
+/// The summary of a recording decoded whole: what its recording summary
+/// must equal ([`crate::recording_summaries`]), for the tests that check it.
+#[cfg(test)]
 fn legacy_recording_summary(
     recordings_dir: &FsPath,
     session_id: &str,
@@ -5319,200 +5151,6 @@ fn legacy_recording_summary(
             );
             None
         }
-    }
-}
-
-/// The recording summaries `GET /api/v1/sessions` reconciles its sessions
-/// with and lists recording-only sessions from, each kept up to date by
-/// decoding only the blocks appended since it was last read
-/// ([`ahr_events::SessionEventsTail`]). Each list read up to a thousand whole
-/// recordings on an async worker, which kept every worker of a fleet hub
-/// busy (agent-harbor#673); now an unchanged recording costs a `stat` and an
-/// open, and a grown one its new blocks.
-///
-/// One per process, keyed by the recording's path, like the recordings it
-/// follows. The files are closed between reads, so the descriptors it holds
-/// do not grow with the recordings listed.
-struct ListedRecordingSummaries {
-    entries: std::sync::Mutex<HashMap<PathBuf, Arc<ListedRecordingEntry>>>,
-    /// Counts reads, for [`ListedRecordingEntry::last_used`].
-    reads: AtomicU64,
-}
-
-struct ListedRecordingEntry {
-    /// [`ListedRecordingSummaries::reads`] when it was last read.
-    last_used: AtomicU64,
-    state: std::sync::Mutex<ListedRecordingState>,
-}
-
-struct ListedRecordingState {
-    tail: ahr_events::SessionEventsTail,
-    summary: LegacySessionEventSummary,
-    /// The agent events of every kind in the blocks read.
-    agent_events: usize,
-}
-
-impl ListedRecordingState {
-    /// The state of a recording nothing has been read of.
-    fn new(events_path: &FsPath) -> Self {
-        Self {
-            tail: ahr_events::SessionEventsTail::new(events_path.to_path_buf()),
-            summary: LegacySessionEventSummary::default(),
-            agent_events: 0,
-        }
-    }
-}
-
-/// How many recordings [`ListedRecordingSummaries`] keeps a summary of; the
-/// least recently listed are dropped beyond it (and read again in full if
-/// they are listed again).
-const LISTED_RECORDING_SUMMARIES_MAX: usize = 8_192;
-
-/// How many list requests read recordings at once. A burst of lists waits
-/// here instead of occupying the blocking pool, where the session event
-/// streams and the history loads decode too.
-const LISTED_RECORDING_READERS_MAX: usize = 2;
-
-static LISTED_RECORDING_READERS: tokio::sync::Semaphore =
-    tokio::sync::Semaphore::const_new(LISTED_RECORDING_READERS_MAX);
-
-static LISTED_RECORDING_SUMMARIES: std::sync::LazyLock<ListedRecordingSummaries> =
-    std::sync::LazyLock::new(|| ListedRecordingSummaries {
-        entries: std::sync::Mutex::new(HashMap::new()),
-        reads: AtomicU64::new(0),
-    });
-
-impl ListedRecordingSummaries {
-    /// The summary of the recording of each of `session_ids` that has one,
-    /// read on the blocking pool.
-    async fn read(
-        recordings_dir: &FsPath,
-        session_ids: Vec<String>,
-    ) -> HashMap<String, LegacySessionEventSummary> {
-        if session_ids.is_empty() {
-            return HashMap::new();
-        }
-        let Ok(permit) = LISTED_RECORDING_READERS.acquire().await else {
-            return HashMap::new();
-        };
-        let recordings_dir = recordings_dir.to_path_buf();
-        let read = tokio::task::spawn_blocking(move || {
-            // Held by the read, not the request: a request dropped while
-            // its recordings are read does not let another read start.
-            let _permit = permit;
-            session_ids
-                .into_iter()
-                .filter_map(|session_id| {
-                    let summary =
-                        LISTED_RECORDING_SUMMARIES.summary(&recordings_dir, &session_id)?;
-                    Some((session_id, summary))
-                })
-                .collect()
-        })
-        .await;
-        read.unwrap_or_else(|error| {
-            warn!(error = %error, "reading the listed sessions' recordings failed");
-            HashMap::new()
-        })
-    }
-
-    /// [`legacy_recording_summary`], from what was read of the recording
-    /// before and the blocks appended since. Blocking IO.
-    fn summary(
-        &self,
-        recordings_dir: &FsPath,
-        session_id: &str,
-    ) -> Option<LegacySessionEventSummary> {
-        let events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
-        if legacy_recording_events_metadata(&events_path).is_none() {
-            // Gone (or not a recording): what was read of it is forgotten,
-            // so a recording written there later is read from its start.
-            self.entries
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .remove(&events_path);
-            return None;
-        }
-        let entry = self.entry(&events_path);
-        let mut state = entry.state.lock().unwrap_or_else(|poison| {
-            // A read that panicked may have folded part of a block: start
-            // over.
-            let mut state = poison.into_inner();
-            *state = ListedRecordingState::new(&events_path);
-            state
-        });
-        let ListedRecordingState {
-            tail,
-            summary,
-            agent_events,
-        } = &mut *state;
-        let read = tail.read_new_blocks(|block| match block {
-            ahr_events::TailBlock::Restart => {
-                *summary = LegacySessionEventSummary::default();
-                *agent_events = 0;
-            }
-            ahr_events::TailBlock::Block(block_events) => {
-                *agent_events += ahr_events::visit_block_session_info_events(
-                    &events_path,
-                    block_events,
-                    |event| summary.observe(&event),
-                );
-            }
-        });
-        tail.release_file();
-        if let Err(err) = read {
-            warn!(
-                session_id = %session_id,
-                path = %events_path.display(),
-                error = %err,
-                "failed to read legacy recording session-info events while listing sessions"
-            );
-            return None;
-        }
-        if tail.is_stalled() {
-            // A block that cannot be decoded: the recording has no summary,
-            // as when it is decoded whole.
-            tracing::debug!(
-                session_id = %session_id,
-                path = %events_path.display(),
-                "legacy recording has an undecodable block; not listing its summary"
-            );
-            return None;
-        }
-        if *agent_events == 0 {
-            return None;
-        }
-        let mut listed = summary.clone();
-        listed.event_count = *agent_events;
-        Some(listed)
-    }
-
-    /// The entry of the recording at `events_path`, made if there is none.
-    fn entry(&self, events_path: &FsPath) -> Arc<ListedRecordingEntry> {
-        let now = self.reads.fetch_add(1, AtomicOrdering::Relaxed);
-        let mut entries = self.entries.lock().unwrap_or_else(|poison| poison.into_inner());
-        if let Some(entry) = entries.get(events_path) {
-            entry.last_used.store(now, AtomicOrdering::Relaxed);
-            return Arc::clone(entry);
-        }
-        if entries.len() >= LISTED_RECORDING_SUMMARIES_MAX {
-            // Drop the least recently listed eighth at once, so that a list
-            // over more recordings than are kept does not sort on each read.
-            let mut by_use = entries
-                .iter()
-                .map(|(path, entry)| (entry.last_used.load(AtomicOrdering::Relaxed), path.clone()))
-                .collect::<Vec<_>>();
-            by_use.sort_unstable();
-            for (_, path) in by_use.into_iter().take(LISTED_RECORDING_SUMMARIES_MAX / 8) {
-                entries.remove(&path);
-            }
-        }
-        let entry = Arc::new(ListedRecordingEntry {
-            last_used: AtomicU64::new(now),
-            state: std::sync::Mutex::new(ListedRecordingState::new(events_path)),
-        });
-        entries.insert(events_path.to_path_buf(), Arc::clone(&entry));
-        entry
     }
 }
 
@@ -9515,9 +9153,20 @@ async fn load_git_inspection(
             "inspect files or diffs",
         ));
     }
-    crate::session_git::load(store, &session.id).await
+    let inspection = crate::session_git::load(store, &session.id).await
         .map_err(|error| ServerError::Internal(error.to_string()))?
-        .ok_or_else(|| ServerError::NotFound(format!("session '{}' has no recorded Git launch baseline; its changes cannot be reconstructed from the current HEAD", session.id)))
+        .ok_or_else(|| ServerError::NotFound(format!("session '{}' has no recorded Git launch baseline; its changes cannot be reconstructed from the current HEAD", session.id)))?;
+    // A launch that started its agent before its baseline was captured
+    // publishes a pending marker first (`specs/CLI/session.md` § "Launch wait").
+    match inspection.status() {
+        crate::session_git::BaselineStatus::Ready => Ok(inspection),
+        crate::session_git::BaselineStatus::Capturing => Err(ServerError::InspectionInProgress {
+            retry_after_secs: 5,
+        }),
+        crate::session_git::BaselineStatus::Interrupted(reason) => {
+            Err(ServerError::SessionInspectionIncomplete(reason))
+        }
+    }
 }
 
 fn git_worktree_session_diff(
@@ -10309,6 +9958,8 @@ pub async fn delete_session(
                  deleted: {error}"
             ))
         })?;
+        // Nor does its recording summary list it.
+        crate::recording_summaries::forget(&state, &session_id).await;
     }
 
     // Delete from database. The session-store write IS the OLTP control write;
@@ -13011,15 +12662,23 @@ mod session_logs_tests {
     #[serial_test::parallel(env)]
     fn legacy_recording_active_filter_ignores_stale_files() {
         let now = UNIX_EPOCH + Duration::from_secs(10 * 24 * 60 * 60);
-        let recent = now - Duration::from_secs(60 * 60);
-        let stale = now - ACTIVE_LEGACY_RECORDING_SCAN_WINDOW - Duration::from_secs(1);
+        let status = |status: &str| FilterQuery {
+            status: Some(status.to_string()),
+            ..FilterQuery::default()
+        };
 
-        assert!(legacy_recording_recent_enough_for_active_filter(
-            recent, now
-        ));
-        assert!(!legacy_recording_recent_enough_for_active_filter(
-            stale, now
-        ));
+        assert_eq!(
+            legacy_recording_modified_since(&status("running"), now),
+            Some(now - ACTIVE_LEGACY_RECORDING_SCAN_WINDOW)
+        );
+        assert_eq!(
+            legacy_recording_modified_since(&status("completed"), now),
+            None
+        );
+        assert_eq!(
+            legacy_recording_modified_since(&FilterQuery::default(), now),
+            None
+        );
         assert!(active_legacy_recording_status_filter("running"));
         assert!(active_legacy_recording_status_filter("Queued"));
         assert!(!active_legacy_recording_status_filter("completed"));
@@ -17526,6 +17185,7 @@ mod tests {
             .await
             .expect("mock dependencies")
             .into_state();
+        crate::recording_summaries::catch_up(&state).await.expect("recording summaries");
         let live = HashSet::from(["recording-only-03".to_string()]);
         let mut sessions = Vec::new();
 
@@ -17594,6 +17254,7 @@ mod tests {
             .await
             .expect("mock dependencies")
             .into_state();
+        crate::recording_summaries::catch_up(&state).await.expect("recording summaries");
         let start = Utc::now();
         let mut sessions: Vec<Session> = (0..20)
             .map(|index| {
@@ -17653,17 +17314,19 @@ mod tests {
     }
 
     /// The single-user state of a server whose recordings are in
-    /// `recordings_dir`.
+    /// `recordings_dir`, its recording summaries caught up with them.
     async fn recordings_state(recordings_dir: &FsPath) -> AppState {
         let config = crate::ServerConfig {
             recordings_dir: Some(recordings_dir.to_path_buf()),
             deployment_mode: DeploymentMode::SingleUser,
             ..Default::default()
         };
-        crate::mock_dependencies::MockServerDependencies::new(config)
+        let state = crate::mock_dependencies::MockServerDependencies::new(config)
             .await
             .expect("mock dependencies")
-            .into_state()
+            .into_state();
+        crate::recording_summaries::catch_up(&state).await.expect("recording summaries");
+        state
     }
 
     /// The recording-only sessions one list finds among `candidates`.
@@ -17682,75 +17345,235 @@ mod tests {
         sessions
     }
 
-    /// A list does not decode a recording again while it is unchanged, and
-    /// decodes only the block appended to one that grew, whose session it
-    /// shows as that block left it (agent-harbor#673: each list decoded every
-    /// listed recording in full).
+    /// The state's own writer registry, through which every write notifies
+    /// its recording summary maintainer.
+    fn state_registry(state: &AppState) -> Arc<crate::ahr_events::AhrEventWriterRegistry> {
+        state.ahr_event_writers.clone().expect("the server's AHR writer")
+    }
+
+    /// The state's recording summary maintainer.
+    fn summary_maintainer(
+        state: &AppState,
+    ) -> Arc<crate::recording_summaries::RecordingSummaryMaintainer> {
+        Arc::clone(
+            state
+                .ahr_event_writers
+                .as_ref()
+                .and_then(|registry| registry.recording_summaries())
+                .expect("a single-user server keeps recording summaries"),
+        )
+    }
+
+    /// How often each of `paths` had a block decoded for its session info.
+    fn session_info_decodes(paths: &[PathBuf]) -> Vec<usize> {
+        paths
+            .iter()
+            .map(|path| crate::ahr_events::session_info_decodes::count(path))
+            .collect()
+    }
+
+    /// The session list and the inbox read the recording summaries, never the
+    /// recordings: once the rows are folded, the recordings can be gone and
+    /// the list still reconciles its store sessions, picks and orders its
+    /// recording-only sessions, and the inbox finds them, all from the rows
+    /// (agent-harbor#673: each list decoded every listed recording).
     #[tokio::test]
     #[serial_test::parallel(env)]
-    async fn listed_recordings_are_decoded_only_where_they_grew() {
+    async fn lists_and_the_inbox_read_recording_summaries_never_recordings() {
         let temp = tempfile::TempDir::new().expect("recordings tempdir");
         let recordings_dir = temp.path().join("recordings");
-        let registry = crate::ahr_events::AhrEventWriterRegistry::new(
-            recordings_dir.clone(),
-            ah_core::EventStoragePolicy::AhrOnly,
-        );
-        let ids: Vec<String> = (0..5).map(|index| format!("listed-unchanged-{index}")).collect();
-        for id in &ids {
-            record_status(&registry, id, SessionStatus::Completed, 0);
+        let state = recordings_state(&recordings_dir).await;
+        let registry = state_registry(&state);
+        let ids: Vec<String> = (0..3).map(|index| format!("rows-only-{index}")).collect();
+        for (index, id) in ids.iter().enumerate() {
+            record_status(&registry, id, SessionStatus::Running, 0);
+            // A later recording is newer: the list's order.
+            let modified = SystemTime::now() + Duration::from_secs(index as u64 + 1);
+            std::fs::File::options()
+                .write(true)
+                .open(crate::ahr_events::events_ahr_path(&recordings_dir, id))
+                .and_then(|file| file.set_modified(modified))
+                .expect("order the recordings");
+            summary_maintainer(&state).notify(id);
         }
+        let stored = "rows-only-store";
+        record_status(&registry, stored, SessionStatus::Completed, 0);
+        summary_maintainer(&state).settle().await;
+        let paths: Vec<PathBuf> = ids
+            .iter()
+            .chain([&stored.to_string()])
+            .map(|id| crate::ahr_events::events_ahr_path(&recordings_dir, id))
+            .collect();
+        let decoded = session_info_decodes(&paths);
+        for path in &paths {
+            std::fs::remove_file(path).expect("remove the recording");
+        }
+
+        let candidates = legacy_recording_candidates_for_list(
+            &state,
+            &TenantContext::default(),
+            &FilterQuery::default(),
+        )
+        .await;
+        assert_eq!(
+            candidates,
+            [
+                "rows-only-2",
+                "rows-only-1",
+                "rows-only-0",
+                "rows-only-store"
+            ],
+            "the recording-only candidates, newest recording first"
+        );
+        let listed = list_recording_only(&state, &ids).await;
+        assert_eq!(
+            listed
+                .iter()
+                .map(|session| (session.id.as_str(), &session.status))
+                .collect::<Vec<_>>(),
+            ids.iter().map(|id| (id.as_str(), &SessionStatus::Running)).collect::<Vec<_>>()
+        );
+
+        let mut sessions = vec![test_session(stored, SessionStatus::Running, Utc::now())];
+        reconcile_listed_sessions_with_legacy_recordings(
+            &state,
+            &HashMap::new(),
+            &HashSet::new(),
+            &mut sessions,
+        )
+        .await;
+        assert_eq!(
+            sessions[0].status,
+            SessionStatus::Completed,
+            "a store session reconciled with its recording's summary"
+        );
+
+        let inbox = recording_only_inbox_sessions(
+            &state,
+            ah_local_db::DEFAULT_TENANT_ID,
+            None,
+            true,
+            &FilterQuery::default(),
+            &[],
+            |_| true,
+        )
+        .await
+        .expect("the inbox's recording-only sessions");
+        let mut inbox_ids = inbox.iter().map(|session| session.id.as_str()).collect::<Vec<_>>();
+        inbox_ids.sort_unstable();
+        assert_eq!(
+            inbox_ids,
+            [
+                "rows-only-0",
+                "rows-only-1",
+                "rows-only-2",
+                "rows-only-store"
+            ]
+        );
+        assert_eq!(
+            session_info_decodes(&paths),
+            decoded,
+            "neither the list nor the inbox decodes a recording"
+        );
+    }
+
+    /// The maintainer folds only the blocks a write appended, and nothing of a
+    /// recording whose lock was released without a write.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn recording_summaries_fold_only_the_blocks_appended() {
+        let temp = tempfile::TempDir::new().expect("recordings tempdir");
+        let recordings_dir = temp.path().join("recordings");
+        let state = recordings_state(&recordings_dir).await;
+        let registry = state_registry(&state);
+        let maintainer = summary_maintainer(&state);
+        let ids: Vec<String> = (0..5).map(|index| format!("folded-{index}")).collect();
+        for id in &ids {
+            record_status(&registry, id, SessionStatus::Running, 0);
+        }
+        maintainer.settle().await;
         let paths: Vec<PathBuf> = ids
             .iter()
             .map(|id| crate::ahr_events::events_ahr_path(&recordings_dir, id))
             .collect();
-        let decodes = || {
-            paths
-                .iter()
-                .map(|path| crate::ahr_events::session_info_decodes::count(path))
-                .collect::<Vec<_>>()
-        };
-        let state = recordings_state(&recordings_dir).await;
+        let first = session_info_decodes(&paths);
+        assert!(first.iter().all(|count| *count == 1), "{first:?}");
 
-        assert_eq!(list_recording_only(&state, &ids).await.len(), 5);
-        let first = decodes();
-        assert!(first.iter().all(|count| *count >= 1), "{first:?}");
-
-        for _ in 0..3 {
-            assert_eq!(list_recording_only(&state, &ids).await.len(), 5);
+        for id in &ids {
+            registry.flush_session(id);
         }
+        maintainer.catch_up().await.expect("catch up");
         assert_eq!(
-            decodes(),
+            session_info_decodes(&paths),
             first,
-            "a list must not decode recordings that have not changed"
+            "an unchanged recording is not decoded again"
         );
 
         record_status(&registry, &ids[2], SessionStatus::Failed, 1);
-        let listed = list_recording_only(&state, &ids).await;
+        maintainer.settle().await;
         let mut expected = first.clone();
         expected[2] += 1;
         assert_eq!(
-            decodes(),
+            session_info_decodes(&paths),
             expected,
             "a grown recording has only its appended block decoded"
         );
+        let listed = list_recording_only(&state, &ids).await;
         let grown = listed.iter().find(|session| session.id == ids[2]).expect("listed");
         assert_eq!(grown.status, SessionStatus::Failed);
     }
 
-    /// A list decodes recordings on the blocking pool: on a current-thread
-    /// runtime, another task runs while one is being decoded.
-    #[tokio::test(flavor = "current_thread")]
+    /// A summary resumes where its row says the fold stopped, in another
+    /// maintainer of the same database (a restarted server): it decodes only
+    /// what was appended since, here by a writer it was not told about.
+    #[tokio::test]
     #[serial_test::parallel(env)]
-    async fn listing_recordings_decodes_off_the_async_runtime() {
+    async fn recording_summaries_resume_where_the_stored_fold_stopped() {
         let temp = tempfile::TempDir::new().expect("recordings tempdir");
         let recordings_dir = temp.path().join("recordings");
-        let registry = crate::ahr_events::AhrEventWriterRegistry::new(
+        let state = recordings_state(&recordings_dir).await;
+        let id = "resumed".to_string();
+        record_status(&state_registry(&state), &id, SessionStatus::Running, 0);
+        summary_maintainer(&state).settle().await;
+        let path = crate::ahr_events::events_ahr_path(&recordings_dir, &id);
+        assert_eq!(crate::ahr_events::session_info_decodes::count(&path), 1);
+
+        let elsewhere = crate::ahr_events::AhrEventWriterRegistry::new(
             recordings_dir.clone(),
             ah_core::EventStoragePolicy::AhrOnly,
         );
-        let id = "listed-off-runtime".to_string();
-        record_status(&registry, &id, SessionStatus::Completed, 0);
+        record_status(&elsewhere, &id, SessionStatus::Paused, 1);
+        record_status(&elsewhere, &id, SessionStatus::Completed, 2);
+        let restarted = Arc::new(crate::recording_summaries::RecordingSummaryMaintainer::new(
+            state.db.pool().clone(),
+            recordings_dir.clone(),
+            tokio::runtime::Handle::current(),
+        ));
+        restarted.catch_up().await.expect("catch up");
+        assert_eq!(
+            crate::ahr_events::session_info_decodes::count(&path),
+            3,
+            "only the two appended blocks are decoded"
+        );
+        let summary =
+            crate::recording_summaries::listed_summaries(&state, std::slice::from_ref(&id))
+                .await
+                .remove(&id)
+                .expect("a summary");
+        let whole = legacy_recording_summary(&recordings_dir, &id).expect("a whole summary");
+        assert_eq!(format!("{summary:?}"), format!("{whole:?}"));
+        assert_eq!(summary.status, Some(SessionStatus::Completed));
+    }
+
+    /// The maintainer decodes recordings on the blocking pool: on a
+    /// current-thread runtime, another task runs while one is being folded.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::parallel(env)]
+    async fn recording_summaries_fold_off_the_async_runtime() {
+        let temp = tempfile::TempDir::new().expect("recordings tempdir");
+        let recordings_dir = temp.path().join("recordings");
         let state = recordings_state(&recordings_dir).await;
+        let id = "folded-off-runtime".to_string();
 
         let (decode_started_tx, decode_started_rx) = tokio::sync::oneshot::channel::<()>();
         let (runtime_ran_tx, runtime_ran_rx) = std::sync::mpsc::channel::<()>();
@@ -17779,32 +17602,30 @@ mod tests {
             }
         });
 
-        let listed = list_recording_only(&state, std::slice::from_ref(&id)).await;
+        record_status(&state_registry(&state), &id, SessionStatus::Completed, 0);
+        summary_maintainer(&state).settle().await;
         runtime_task.await.expect("runtime task");
-        assert_eq!(listed.len(), 1);
         assert!(
             runtime_ran_during_decode.load(std::sync::atomic::Ordering::SeqCst),
-            "a task of the runtime must run while a list decodes a recording"
+            "a task of the runtime must run while a recording is folded"
         );
+        assert_eq!(list_recording_only(&state, &[id]).await.len(), 1);
     }
 
-    /// A burst of lists decodes at most [`LISTED_RECORDING_READERS_MAX`]
-    /// recordings at once, so it cannot occupy every blocking
-    /// thread either.
+    /// A burst of changes folds at most
+    /// [`crate::recording_summaries::FOLDS_AT_ONCE`] recordings at once, so it
+    /// cannot occupy every blocking thread either.
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     #[serial_test::parallel(env)]
-    async fn concurrent_lists_decode_a_bounded_number_of_recordings_at_once() {
+    async fn a_burst_of_changes_folds_a_bounded_number_of_recordings_at_once() {
         let temp = tempfile::TempDir::new().expect("recordings tempdir");
         let recordings_dir = temp.path().join("recordings");
-        let registry = crate::ahr_events::AhrEventWriterRegistry::new(
-            recordings_dir.clone(),
-            ah_core::EventStoragePolicy::AhrOnly,
-        );
+        let state = recordings_state(&recordings_dir).await;
+        let registry = state_registry(&state);
         let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let ids: Vec<String> = (0..8).map(|index| format!("listed-burst-{index}")).collect();
+        let ids: Vec<String> = (0..8).map(|index| format!("folded-burst-{index}")).collect();
         for id in &ids {
-            record_status(&registry, id, SessionStatus::Completed, 0);
             let in_flight = Arc::clone(&in_flight);
             let most = Arc::clone(&most);
             crate::ahr_events::session_info_decodes::on_decode(
@@ -17817,19 +17638,16 @@ mod tests {
                 },
             );
         }
-        let state = recordings_state(&recordings_dir).await;
-
-        let lists = ids.into_iter().map(|id| {
-            let state = state.clone();
-            tokio::spawn(async move { list_recording_only(&state, &[id]).await.len() })
-        });
-        for listed in futures::future::join_all(lists).await {
-            assert_eq!(listed.expect("list task"), 1);
+        for id in &ids {
+            record_status(&registry, id, SessionStatus::Completed, 0);
         }
+        summary_maintainer(&state).settle().await;
+        assert_eq!(list_recording_only(&state, &ids).await.len(), 8);
         let most = most.load(std::sync::atomic::Ordering::SeqCst);
         assert!(
-            (1..=LISTED_RECORDING_READERS_MAX).contains(&most),
-            "at most {LISTED_RECORDING_READERS_MAX} recordings decoded at once, saw {most}"
+            (1..=crate::recording_summaries::FOLDS_AT_ONCE).contains(&most),
+            "at most {} recordings folded at once, saw {most}",
+            crate::recording_summaries::FOLDS_AT_ONCE
         );
     }
 
@@ -17852,36 +17670,53 @@ mod tests {
         corrupt
     }
 
-    /// What a list makes of each state a recording goes through is what
+    /// Rewrite the recording at `path` in place with `bytes`, as a writer
+    /// outside the registry would (a later modification time), and tell the
+    /// maintainer, as the backfill would.
+    async fn rewrite_in_place(state: &AppState, session_id: &str, path: &FsPath, bytes: &[u8]) {
+        std::fs::write(path, bytes).expect("rewrite in place");
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_modified(SystemTime::now() + Duration::from_secs(60)))
+            .expect("a later modification time");
+        let maintainer = summary_maintainer(state);
+        maintainer.notify(session_id);
+        maintainer.settle().await;
+    }
+
+    /// What the rows make of each state a recording goes through is what
     /// decoding it whole makes of it ([`legacy_recording_summary`]): grown,
-    /// replaced by a re-import, rewritten in place at the same length, and
-    /// with a block that cannot be decoded (no summary).
+    /// truncated and written again by a re-import, rewritten in place at the
+    /// same length, and with a block that cannot be decoded (no summary).
     #[tokio::test]
     #[serial_test::parallel(env)]
-    async fn listed_recording_summaries_match_whole_recording_summaries() {
+    async fn recording_summaries_match_whole_recording_summaries() {
         let temp = tempfile::TempDir::new().expect("recordings tempdir");
         let recordings_dir = temp.path().join("recordings");
-        let registry = crate::ahr_events::AhrEventWriterRegistry::new(
-            recordings_dir.clone(),
-            ah_core::EventStoragePolicy::AhrOnly,
-        );
-        let id = "listed-equivalent".to_string();
+        let state = recordings_state(&recordings_dir).await;
+        let registry = state_registry(&state);
+        let maintainer = summary_maintainer(&state);
+        let id = "summary-equivalent".to_string();
         let path = crate::ahr_events::events_ahr_path(&recordings_dir, &id);
         let check = |stage: &str| {
+            let state = state.clone();
             let recordings_dir = recordings_dir.clone();
             let id = id.clone();
             let stage = stage.to_string();
             async move {
-                let listed = ListedRecordingSummaries::read(&recordings_dir, vec![id.clone()])
-                    .await
-                    .remove(&id);
+                summary_maintainer(&state).settle().await;
+                let stored =
+                    crate::recording_summaries::listed_summaries(&state, std::slice::from_ref(&id))
+                        .await
+                        .remove(&id);
                 let whole = legacy_recording_summary(&recordings_dir, &id);
                 assert_eq!(
-                    format!("{listed:?}"),
+                    format!("{stored:?}"),
                     format!("{whole:?}"),
-                    "the listed summary after {stage}"
+                    "the stored summary after {stage}"
                 );
-                listed
+                stored
             }
         };
 
@@ -17892,6 +17727,13 @@ mod tests {
         check("two appended blocks").await;
 
         registry.truncate_session(&id).expect("truncate for a re-import");
+        assert!(check("the truncation").await.is_none());
+        maintainer.settle().await;
+        assert_eq!(
+            ah_local_db::RecordingSummaries::get(state.db.pool(), &id).await.expect("get"),
+            None,
+            "a truncated recording has no row"
+        );
         record_status(&registry, &id, SessionStatus::Completed, 0);
         let reimported = check("a re-import").await.expect("a summary");
 
@@ -17911,18 +17753,107 @@ mod tests {
                 (bytes.len() as u64 == len).then_some(bytes)
             })
             .expect("a recording of the same length");
-        std::fs::write(&path, &rewritten).expect("rewrite in place");
-        let listed = check("a same-length rewrite").await.expect("a summary");
+        rewrite_in_place(&state, &id, &path, &rewritten).await;
+        let stored = check("a same-length rewrite").await.expect("a summary");
         assert_ne!(
-            listed.status_at, reimported.status_at,
+            stored.status_at, reimported.status_at,
             "the rewritten recording's summary, not the one before"
         );
 
         record_status(&registry, &id, SessionStatus::Running, 1);
         record_status(&registry, &id, SessionStatus::Completed, 2);
         let corrupt = with_corrupt_second_block(&std::fs::read(&path).expect("read"));
-        std::fs::write(&path, &corrupt).expect("corrupt a block");
+        rewrite_in_place(&state, &id, &path, &corrupt).await;
         assert!(check("a corrupt block").await.is_none());
+    }
+
+    /// The backfill builds the rows of recordings written before the server
+    /// kept any, skips a deleted session's, folds a row of an older fold
+    /// version again from its recording's start, and removes the row of a
+    /// recording that is gone.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_backfill_builds_refolds_and_removes_recording_summaries() {
+        let temp = tempfile::TempDir::new().expect("recordings tempdir");
+        let recordings_dir = temp.path().join("recordings");
+        let before = crate::ahr_events::AhrEventWriterRegistry::new(
+            recordings_dir.clone(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        for id in ["backfilled-0", "backfilled-1", "backfilled-deleted"] {
+            record_status(&before, id, SessionStatus::Running, 0);
+            record_status(&before, id, SessionStatus::Completed, 1);
+        }
+        crate::session_deletion::mark_recording_deleted(
+            &recordings_dir,
+            "backfilled-deleted",
+            None,
+        )
+        .await
+        .expect("mark deleted");
+        let state = recordings_state(&recordings_dir).await;
+        let pool = state.db.pool();
+        let row = |id: &'static str| async move {
+            ah_local_db::RecordingSummaries::get(pool, id).await.expect("get")
+        };
+        assert!(row("backfilled-0").await.is_some());
+        assert!(row("backfilled-1").await.is_some());
+        assert_eq!(row("backfilled-deleted").await, None, "a deleted session's");
+
+        let path = crate::ahr_events::events_ahr_path(&recordings_dir, "backfilled-0");
+        let decoded = crate::ahr_events::session_info_decodes::count(&path);
+        sqlx::query("UPDATE recording_summaries SET fold_version = 0 WHERE session_id = ?")
+            .bind("backfilled-0")
+            .execute(pool)
+            .await
+            .expect("age the row's fold version");
+        crate::recording_summaries::catch_up(&state).await.expect("catch up");
+        assert_eq!(
+            crate::ahr_events::session_info_decodes::count(&path),
+            decoded + 2,
+            "an older fold version is folded again from the start"
+        );
+        assert_eq!(
+            row("backfilled-0").await.map(|row| row.fold_version),
+            Some(crate::recording_summaries::FOLD_VERSION)
+        );
+
+        std::fs::remove_file(crate::ahr_events::events_ahr_path(
+            &recordings_dir,
+            "backfilled-1",
+        ))
+        .expect("remove a recording");
+        crate::recording_summaries::catch_up(&state).await.expect("catch up");
+        assert_eq!(row("backfilled-1").await, None, "a gone recording's");
+    }
+
+    /// Deleting a session removes its recording summary at once, so neither
+    /// the list nor the inbox shows it, and the fold that follows keeps it
+    /// removed.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_deleted_sessions_recording_summary_is_removed() {
+        let temp = tempfile::TempDir::new().expect("recordings tempdir");
+        let recordings_dir = temp.path().join("recordings");
+        let state = recordings_state(&recordings_dir).await;
+        let id = "deleted-with-summary".to_string();
+        record_status(&state_registry(&state), &id, SessionStatus::Running, 0);
+        summary_maintainer(&state).settle().await;
+        assert_eq!(
+            list_recording_only(&state, std::slice::from_ref(&id)).await.len(),
+            1
+        );
+
+        crate::session_deletion::mark_recording_deleted(&recordings_dir, &id, None)
+            .await
+            .expect("mark deleted");
+        crate::recording_summaries::forget(&state, &id).await;
+        assert!(list_recording_only(&state, std::slice::from_ref(&id)).await.is_empty());
+        summary_maintainer(&state).settle().await;
+        assert_eq!(
+            ah_local_db::RecordingSummaries::get(state.db.pool(), &id).await.expect("get"),
+            None
+        );
     }
 
     /// A recording with a block that cannot be decoded is not decoded again

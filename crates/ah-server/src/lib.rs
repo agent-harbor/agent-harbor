@@ -37,6 +37,7 @@ pub mod upgrade_frames;
 pub mod uploader;
 pub mod upstream;
 pub mod vault_sync;
+pub mod version_transitions;
 
 pub use client::{EnsureDaemonOptions, ensure_daemon_running};
 pub use port::{CurrentPortOptions, current_port, current_port_with_options};

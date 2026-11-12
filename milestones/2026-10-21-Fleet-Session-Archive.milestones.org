@@ -6557,6 +6557,26 @@ changed one thing.
   files): ah-local-db's =session_index=, =read_pool=, =llm_proxy= and
   =connection= tests 56 of 56, the same ah-rest-server selection 305 of 305,
   the same ah-cli selection 44 of 44, and clippy clean.
+*Merged with #676 (2026-11-12).* =origin/agents= rebuilt a session's blind
+index by difference in one transaction (=2e508201fbe=, #676). Both sides
+wrote only the difference; the merge keeps FSA13's protocol (entry row
+first and pending, batches of at most 1,000 rows with the SQLite yield, the
+covered sequence last, one rebuild at a time) and takes #676's statements
+for it: one helper, =token_difference=, reads the session's rows through
+=idx_chat_blind_index_session= (=session_id= alone, the tenant filtered in
+Rust) for both =replace_session_index= and
+=replace_session_index_in_batches=, and =delete_tokens= deletes a stale row
+by its full key with =delete_tokens_sql=. FSA13's own =session_tokens= query
+(=session_id = ? AND org_id = ?=, which SQLite plans on the tenant's range
+without =sqlite_stat1=) is gone, and =delete_session_index= writes =+org_id=
+on SQLite. New test =a_rebuild_in_batches_writes_only_the_tokens_that_changed=
+carries #676's write bound to the batched path; Fleet-Session-Archive.md §4
+"How a rebuild writes" now names the read by session and the delete by key.
+Tests after the merge: =just test-rust-package ah-local-db= 785 of 785;
+the ah-rest-server selection of the review, PostgreSQL included, 319 of 319;
+ah-cli =session_search_server=, =session_import_upload= and
+=session_import_load= 23 of 23 (the load test passes its bound); clippy
+=-D warnings= on the three crates with tests; =cargo fmt --check=.
 
 ** FSA12: Tenant-scoped personal chat history
 :PROPERTIES:

@@ -323,6 +323,15 @@ impl GrokSessionWatcher {
             }
         };
 
+        // The header names the conversation whether or not the file's
+        // existing lines are skipped.
+        if let Some(header) = session_header_event(&session_path) {
+            if event_tx.send(header).await.is_err() {
+                running.store(false, Ordering::Relaxed);
+                return;
+            }
+        }
+
         if start_from_end {
             if let Ok(pos) = file.seek(SeekFrom::End(0)).await {
                 offset.store(pos, Ordering::Relaxed);
@@ -420,6 +429,29 @@ impl GrokSessionWatcher {
             }
         }
     }
+}
+
+/// The `SessionHeader` for the session a `chat_history.jsonl` path names
+/// (`.../<session-uuid>/chat_history.jsonl`): Grok writes no header line, and
+/// `grok --resume <id>` / `--continue` reopen the same `<session-uuid>`
+/// directory (only `--fork-session` copies the history to a new id;
+/// `docs/research/Grok-Session-File-Format.md` § "Resume Semantics"), so the
+/// directory name identifies the conversation across launches, for the cost
+/// lineage of `specs/LLM-Request-Capture.md` LRC-AREQ2. `None` when the
+/// directory name is not a UUID.
+fn session_header_event(session_path: &Path) -> Option<SessionFileEvent> {
+    let session_id = session_path.parent()?.file_name()?.to_str()?;
+    Uuid::parse_str(session_id).ok()?;
+    Some(SessionFileEvent::new(
+        format!("grok-session-{session_id}-{}", Uuid::new_v4()),
+        SessionEntryType::SessionHeader {
+            session_id: session_id.to_string(),
+            cwd: String::new(),
+            metadata: serde_json::json!({}),
+        },
+        0,
+        AgentType::Grok,
+    ))
 }
 
 /// Extract joined text from Grok content blocks (`[{type, text}, ...]`).
@@ -554,6 +586,19 @@ mod tests {
     use tokio::time::{Duration, timeout};
 
     const FIXTURE: &str = include_str!("../../tests/fixtures/grok/chat_history.jsonl");
+
+    #[test]
+    fn session_header_is_named_by_the_session_uuid_directory() {
+        let path = Path::new(
+            "/h/.grok/sessions/%2Fp/019f139d-fb6a-7000-9a7e-c72159670611/chat_history.jsonl",
+        );
+        let event = session_header_event(path).expect("a header");
+        let SessionEntryType::SessionHeader { session_id, .. } = event.entry_type else {
+            panic!("not a session header");
+        };
+        assert_eq!(session_id, "019f139d-fb6a-7000-9a7e-c72159670611");
+        assert!(session_header_event(Path::new("/h/not-a-uuid/chat_history.jsonl")).is_none());
+    }
 
     fn fixture_line(index: usize) -> String {
         FIXTURE.lines().nth(index).expect("fixture line").to_string()

@@ -833,6 +833,49 @@ the recorder attached, which is the evidence the
 headless passthrough recorder, whose start profile cannot claim a capture
 nobody has seen yet, records the captured profile when the capture attaches.
 
+<a id="lrc-areq6"></a>
+
+#### LRC-AREQ6: Under the macOS sandbox the capture wrapper uses the socket-free notification sink `[status:approved]`
+
+<!-- cspell:ignore MACSB -->
+
+☐ Not implemented yet. Operator decision of 2026-11-11, settling item 3 of
+"Decision needed (2026-11-08)" in
+`issues/2026-10-22-on-macos-a-default-sandboxed-ah-claude-fails-with-eperm-and-the-event-monitor-cannot-read-its-session.org`.
+
+A capture wrapper (`llm-api-proxy raw-tls-mitm-launch`) that the macOS
+default sandbox runs delivers its notifications only through the recorder's
+sink: it connects to `AH_NOTIFICATION_SINK_SOCKET` before it starts the agent
+and sends there the stream described above. It binds no notification socket
+of its own, in the sandbox's private temporary directory (MACSB-AREQ1 of
+[Local-Sandboxing-on-macOS.md](Sandboxing/Local-Sandboxing-on-macOS.md)) or
+anywhere else, so the launch hands it no `--notification-socket` to bind. The
+launcher treats the macOS sandbox arm as "inside the local sandbox" for this
+purpose, as it does the Linux one. Everything else about the sink holds
+unchanged: the recorder is the listener, the sink takes one connection, and a
+wrapper that cannot reach it within its connect budget still launches the
+agent and the recorder records the degraded profile.
+
+Rationale: under Seatbelt the wrapper's `bind(2)` of its notification socket
+is refused (`deny(1) network-bind`, the profile's `(deny network*)`), and
+that refusal failed the whole default sandboxed, captured `ah <agent>` launch
+with a bare `EPERM` before the agent ran. Allowing a sandboxed process to bind
+Unix sockets would let it put a listener where an unsandboxed client
+connects, which [Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)
+§5.4.1 forbids; a wrapper that only connects out needs no bind allowance at
+all. The profile must still let the wrapper `connect(2)` to the sink, which
+depends on the Unix-socket allowances not being overridden by the later
+network deny
+(`issues/2026-10-26-seatbelt-unix-socket-allowances-are-overridden-by-the-later-network-deny.org`).
+This requirement covers the notification channel only, not the wrapper's
+loopback TCP listener for the agent's provider traffic.
+
+Observed when it holds: a default sandboxed, captured `ah claude` launch on
+macOS starts the agent; the kernel's sandbox log has no `network-bind` denial
+for `llm-api-proxy`; the wrapper's command line carries
+`--notification-sink` and no `--notification-socket`; and the recording
+holds the agent's `LlmRequest` events with the captured capability profile.
+
 ### Versioned ProviderObservation
 
 Provider parsing emits a **versioned `ProviderObservation`** rather than an
@@ -2460,8 +2503,8 @@ rate history is kept in 1-minute buckets over the session's life, for the
   becomes the session's `agent_session_report` event
   (`SessionAgentSessionReportEvent`, appended to the `SessionEvent` union),
   stamped with whether the launch resumed a conversation (`--resume`, `-r`,
-  `--continue`, `-c`, `codex resume`, OpenCode's `--continue`, `-c`,
-  `--session` and `-s`). The viewer
+  `--continue`, `-c`, `codex resume`, `codex exec resume`, OpenCode's
+  `--continue`, `-c`, `--session` and `-s`). The viewer
   (`ah_tui::lineage`) searches the local daemon's durable session events for
   the earlier sessions that reported one of the session's native ids,
   follows the native ids those reported in turn (a `/clear` starts a new
@@ -2477,22 +2520,29 @@ rate history is kept in 1-minute buckets over the session's life, for the
   a session watcher report no native id yet
   (issues/2026-11-10-grok-and-unwatched-agents-report-no-native-session-id-for-the-lineage-total.org).
   A continued Codex rollout or OpenCode session predates the launch, so the
-  recorder's watcher never reads it
+  recorder's watcher reads it only under rule 4's exception for a session
+  the launch's own arguments continue
   ([AHR-Event-Fusion.md § Native Session Ownership Invariant](AHR-Event-Fusion.md#native-session-ownership-invariant),
-  rule 4). When the launch's own arguments name it (`codex resume <uuid>`,
-  `codex exec resume <uuid>`, `opencode --session <id>` / `-s <id>` /
-  `--session=<id>`), the recorder reports that id when the launch starts,
-  with `source: launch-arguments` (`SessionAgentSessionReportEvent::source`;
-  the others are `status-line` and `session-file`), stamped resumed. No
-  native session file is read for it: the lineage only matches the id
-  against the earlier Agent Harbor sessions that reported it, so nothing of
-  another process's session enters the recording. A launch that continues
-  "the most recent session" (`codex resume --last`, `opencode --continue` /
-  `-c`) names no id, and which session it continues is decided by the
-  agent's native home, which rule 4 keeps the recorder from reading for it;
-  such a launch reports no native id
-  (issues/2026-11-10-the-recorder-cannot-name-the-session-a-codex-last-or-opencode-continue-launch-continues.org,
-  blocked on the operator).
+  rule 4, approved 2026-11-11). When the arguments name it
+  (`codex resume <uuid>`, `codex exec resume <uuid>`,
+  `opencode --session <id>` / `-s <id>` / `--session=<id>`), the recorder
+  reports that id when the launch starts, with `source: launch-arguments`
+  (`SessionAgentSessionReportEvent::source`; the others are `status-line`
+  and `session-file`), stamped resumed. A launch that continues "the most
+  recent session" (`codex resume --last`, `codex exec resume --last`,
+  `opencode --continue` / `-c`) names no id in its arguments: the recorder
+  names the session before spawn, as the agent picks it, from the sessions
+  its native home held before the launch (none on a tie). Both kinds are
+  then followed from their state at launch once the agent writes to them,
+  so only the turns of this launch are ingested, and the followed session's
+  header reports its id with `source: session-file`, stamped resumed. That
+  is the only report of a `--last` / `--continue` launch, and it is made
+  only once the named session is written to after the launch started: when
+  the recorder's pick is not the session the agent continues (Codex also
+  filters by account and model provider, which the recorder does not read),
+  nothing is reported unless another process continues the named session
+  during the recording, the trade-off rule 4 states. For an explicit id, it repeats the launch's report of
+  the same id and is not recorded again.
 - **The agent's own total** (Claude Code's `cost.total_cost_usd`, from the same
   report) is shown in the cost popup as the cross-check, never as a figure.
 - **Spending rate**: a request's span is from its response's first usage
@@ -2585,13 +2635,12 @@ request differ shows the last request.
 
 #### LRC-AREQ4: The context breakdown is computed on demand where the plaintext is
 
-(Operator, 2026-11-05; amended 2026-11-11, approved by the operator on
-2026-11-11. The amendment replaces the 2026-11-05 text, which emitted a
-breakdown beside each usage record. The operator decided that the breakdown
-is **not an event**, that its primary content is **which files are still in
-the context, with their line ranges**, and that its counts come from
-**real tokenizers run offline** (never a provider endpoint). The endpoint, the format and the error cases below were
-delegated to the specification.)
+(Operator, 2026-11-05; approved by the operator on 2026-11-11.) The operator
+decided that the breakdown is **not an event**, that its primary content is
+**which files are still in the context, with their line ranges**, and that its
+counts come from **real tokenizers run offline** (never a provider endpoint).
+The endpoint, the format and the error cases below were delegated to the
+specification.
 
 When the viewer asks for it (the operator clicks `N% ctx` or opens the Agent
 Activity view's `F2` sidebar), the component that holds the plaintext of the

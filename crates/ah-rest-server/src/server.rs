@@ -1712,6 +1712,11 @@ impl Server {
             )
             // Session control
             .route("/sessions/:id/stop", post(handlers::sessions::stop_session))
+            // The operator is looking at the session: hold its waiting item.
+            .route(
+                "/sessions/:id/viewing",
+                put(handlers::inbox::put_session_viewing),
+            )
             .route(
                 "/sessions/:id/pause",
                 post(handlers::sessions::pause_session),

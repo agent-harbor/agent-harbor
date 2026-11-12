@@ -986,6 +986,20 @@ A line carrying `supersedes` without `supersession` (written by a binary that
 predates replacements, when a retraction was the only such line) reads as a
 retraction.
 
+Two more fields are present only on `session.finished` (operator decision,
+2026-11-12, [Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
+decision 3):
+
+- `status` — the session's `SessionStatus` word as it ended: `completed`,
+  `failed`, `cancelled`, `stopped` or `interrupted`.
+- `resumable` — `true` when the session can be resumed (`stopped` or
+  `interrupted`), else `false`. A deleted session's notice is never resumable.
+
+The summary says both in words, so a reader that does not know the fields
+loses nothing. A line written before them carries neither. Like
+`supersession`, a drain-endpoint notice carries neither field, for the hooks
+that refuse unknown keys.
+
 The drain endpoint's notices (§ "The drain endpoint") lean on that rule: a notice
 carries `supersession` only for a replacement, and a retraction keeps the shape it
 had before the field existed. A notice refuses unknown keys, so a hook that

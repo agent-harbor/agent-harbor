@@ -985,7 +985,12 @@ stores, searches and excerpts entries).
     each committed on its own: first the tokens the session's index does not
     hold yet, then the removal of those the new entry lacks; and last the
     recording sequence the entry covers, unless a live append changed the
-    entry meanwhile (`replace_session_index_in_batches`). A live append to a
+    entry meanwhile (`replace_session_index_in_batches`). The rows the
+    session holds are read by session id alone (`idx_chat_blind_index_session`)
+    and a stale row is deleted by its full key, so no statement plans on the
+    tenant's whole range of `idx_chat_blind_index_org_token`, which SQLite
+    would choose without `sqlite_stat1` (#676); a rebuild that changes
+    nothing writes only its entry row. A live append to a
     marked entry keeps it marked: its rows are incomplete until a rebuild
     ends, so the next search's catch-up rebuilds it. On SQLite a rebuild
     leaves the writer free for 100 ms before each batch: SQLite's busy

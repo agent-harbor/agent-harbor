@@ -1292,11 +1292,47 @@ impl DetachableWork {
 /// When starting it fails, the returned [`LaunchRegistration`] says how long
 /// the attempt took, so a recorder about to dial the same daemon can be told
 /// not to repeat it ([`LaunchRegistration::daemon_unreachable_after`]).
+///
+/// The session's Git launch baseline is waited for in full: the process that
+/// registers the row is not always the one that ends it (a detached launcher
+/// exits once its child runs). [`register_foreground_launch_session`] bounds
+/// that wait for a launch that settles through the returned handle itself.
 pub async fn register_launch_session(
     launch: &LaunchSession,
     session_id: &str,
     role: &'static str,
     start_daemon: bool,
+) -> Result<LaunchRegistration> {
+    register_launch_session_with(launch, session_id, role, start_daemon, None).await
+}
+
+/// [`register_launch_session`] for a foreground launch that ends its session
+/// through the returned handle: the agent starts after the session's Git
+/// baseline has been waited for at most the launch wait
+/// ([`crate::run_sessions::RunSessions::wait_for_launch_baselines_at_most`],
+/// `specs/CLI/session.md` § "Launch wait", #672).
+pub async fn register_foreground_launch_session(
+    launch: &LaunchSession,
+    session_id: &str,
+    role: &'static str,
+    start_daemon: bool,
+) -> Result<LaunchRegistration> {
+    register_launch_session_with(
+        launch,
+        session_id,
+        role,
+        start_daemon,
+        Some(ah_rest_server::session_git::launch_baseline_wait()),
+    )
+    .await
+}
+
+async fn register_launch_session_with(
+    launch: &LaunchSession,
+    session_id: &str,
+    role: &'static str,
+    start_daemon: bool,
+    baseline_wait: Option<std::time::Duration>,
 ) -> Result<LaunchRegistration> {
     // A `--branch` launch runs in the branch's working copy, so that — and the
     // provider that made it — is what the session records. A branch this host
@@ -1350,7 +1386,10 @@ pub async fn register_launch_session(
         }
     }
 
-    let sessions = crate::run_sessions::RunSessions::open(session_id).await;
+    let mut sessions = crate::run_sessions::RunSessions::open(session_id).await;
+    if let (Some(sessions), Some(wait)) = (sessions.as_mut(), baseline_wait) {
+        sessions.wait_for_launch_baselines_at_most(wait);
+    }
     if sessions.is_none() {
         // The launch goes on without its row, as it does for every other fact
         // the row records; the name is the one a caller is about to quote.
@@ -1517,6 +1556,9 @@ async fn settle_dormant_launch_session(
         return;
     };
     if operator_stopped(Some(sessions)).await {
+        // The stop kept its status; the launch's Git end is still this
+        // handle's to record (`specs/CLI/session.md` § "Launch wait").
+        sessions.finish_launch_baseline(session_id).await;
         sessions.reconcile_parent_task(session_id).await;
     } else {
         sessions.end_run_dormant(end).await;
@@ -1534,6 +1576,9 @@ async fn settle_session_row(
         return;
     };
     if operator_stopped(Some(sessions)).await {
+        // The stop kept its status; the launch's Git end is still this
+        // handle's to record (`specs/CLI/session.md` § "Launch wait").
+        sessions.finish_launch_baseline(session_id).await;
         sessions.reconcile_parent_task(session_id).await;
     } else {
         // Children before parents, enforced inside `finish_run`

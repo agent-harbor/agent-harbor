@@ -129,6 +129,16 @@ pub struct RunSessions {
     /// busy for a few seconds does not cost the run its owner pid, workspace
     /// record and status for the rest of its life.
     lock_timed_out_at: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Launch baselines still being captured after the launch stopped waiting
+    /// for them (`specs/CLI/session.md` § "Capture cost"), by session id. The
+    /// session's end finishes its capture before it records the end.
+    pending_baselines:
+        std::sync::Mutex<HashMap<String, ah_rest_server::session_git::PendingBaseline>>,
+    /// How long a launch registered through this handle waits for its Git
+    /// baseline before its agent starts; `None` (the default) waits for all of
+    /// it. Set only by a launch that also ends its session through this
+    /// handle ([`Self::wait_for_launch_baselines_at_most`]).
+    launch_baseline_wait: Option<Duration>,
 }
 
 /// What a run's session row records about the work the run is.
@@ -342,6 +352,8 @@ impl RunSessions {
                 run_id: run_id.to_string(),
                 reviewers: std::sync::Mutex::new(Vec::new()),
                 lock_timed_out_at: std::sync::Mutex::new(None),
+                pending_baselines: std::sync::Mutex::default(),
+                launch_baseline_wait: None,
             }),
             Err(error) => {
                 Self::complain(format_args!(
@@ -376,6 +388,8 @@ impl RunSessions {
                 run_id: run_id.to_string(),
                 reviewers: std::sync::Mutex::new(Vec::new()),
                 lock_timed_out_at: std::sync::Mutex::new(None),
+                pending_baselines: std::sync::Mutex::default(),
+                launch_baseline_wait: None,
             }),
             Err(error) => {
                 Self::complain(format_args!(
@@ -558,7 +572,8 @@ impl RunSessions {
             priority: descriptor.priority,
             ..blank_record(&self.run_id)
         };
-        if let Err(error) = self.write_session(&record, "the run's parent session").await {
+        if let Err(error) = self.write_session_with(&record, "the run's parent session", true).await
+        {
             // The name was taken between the check above and this write. The
             // store wrote no session row; the task row this registration
             // created for it goes too, so a refused launch leaves nothing.
@@ -1224,6 +1239,15 @@ impl RunSessions {
         }
     }
 
+    /// Wait at most `wait` for the Git baseline of the launch row this handle
+    /// registers (not its reviewer rows); the rest is captured while the agent
+    /// runs, and this handle's end of the session finishes it first (`specs/CLI/session.md` § "Launch
+    /// wait"). Only for a launch that ends its session through this handle:
+    /// one ended by another process would find its baseline still capturing.
+    pub fn wait_for_launch_baselines_at_most(&mut self, wait: Duration) {
+        self.launch_baseline_wait = Some(wait);
+    }
+
     async fn upsert(&self, record: &SessionRecord, what: &str) {
         if let Err(error) = self.write_session(record, what).await {
             Self::complain(format_args!("{error:#}"));
@@ -1236,6 +1260,18 @@ impl RunSessions {
     /// `specs/Session-Handles.md` SH-AREQ5). Every other failure is reported
     /// and the registration goes on, as it always has.
     async fn write_session(&self, record: &SessionRecord, what: &str) -> anyhow::Result<()> {
+        self.write_session_with(record, what, false).await
+    }
+
+    /// [`Self::write_session`]; `launch` is whether the row is the launch's
+    /// own, the one row whose Git baseline wait
+    /// [`Self::wait_for_launch_baselines_at_most`] bounds.
+    async fn write_session_with(
+        &self,
+        record: &SessionRecord,
+        what: &str,
+        launch: bool,
+    ) -> anyhow::Result<()> {
         if self.writes_suspended(what) {
             return Ok(());
         }
@@ -1266,16 +1302,43 @@ impl RunSessions {
             }
         };
         if let Some(workspace) = record.workspace_path.as_deref() {
-            if let Err(error) = ah_rest_server::session_git::record_start(
-                &ah_local_db::SessionStore::new(self.db.database().pool(), &tenant),
+            let store = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant);
+            // The agent starts after this returns. A launch that ends its
+            // session through this handle waits only up to the launch wait,
+            // so a workspace of hundreds of repositories is captured while
+            // its agent runs (#672); every other launch waits for all of it.
+            let Some(wait) = self.launch_baseline_wait.filter(|_| launch) else {
+                if let Err(error) = ah_rest_server::session_git::record_start(
+                    &store,
+                    Path::new(workspace),
+                    &record.id,
+                )
+                .await
+                {
+                    Self::complain(format_args!(
+                        "could not record the session's Git baseline: {error:#}"
+                    ));
+                }
+                return Ok(());
+            };
+            match ah_rest_server::session_git::record_start_for_launch(
+                store,
                 Path::new(workspace),
                 &record.id,
+                wait,
             )
             .await
             {
-                Self::complain(format_args!(
+                Ok(None) => {}
+                Ok(Some(pending)) => {
+                    self.pending_baselines
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(record.id.clone(), pending);
+                }
+                Err(error) => Self::complain(format_args!(
                     "could not record the session's Git baseline: {error:#}"
-                ));
+                )),
             }
         }
         Ok(())
@@ -1412,6 +1475,82 @@ impl RunSessions {
         }
     }
 
+    /// Record the session's Git end (`session_git::record_end`) and its badge
+    /// attribution, after finishing a launch baseline this handle stopped
+    /// waiting for: the end is diffed against that baseline.
+    async fn freeze_git_inspection(
+        &self,
+        tenant: &TenantContext,
+        store: &ah_local_db::SessionStore,
+        session_id: &str,
+    ) {
+        let pending = self
+            .pending_baselines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id);
+        if let Some(pending) = pending {
+            tracing::info!(
+                session_id,
+                "waiting for the session's Git launch baseline before recording its end"
+            );
+            // The agent has exited; say why the command has not returned yet.
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!(
+                    "ah: finishing this session's Git baseline before recording its changes \
+                     (a workspace of many repositories can take minutes)\n"
+                ),
+            );
+            if let Err(error) = pending.finish().await {
+                Self::complain(format_args!(
+                    "could not record the session's Git baseline: {error:#}"
+                ));
+            }
+        }
+        if let Ok(Some(record)) = store.get(session_id).await {
+            if let Some(workspace) = record.workspace_path.as_deref() {
+                match ah_rest_server::session_git::record_end(
+                    store,
+                    Path::new(workspace),
+                    session_id,
+                )
+                .await
+                {
+                    Ok(events) => self.record_badge_attribution(tenant, session_id, events).await,
+                    Err(error) => Self::complain(format_args!(
+                        "could not freeze the session's Git diff: {error:#}"
+                    )),
+                }
+            }
+        }
+    }
+
+    /// For a session whose terminal status someone else wrote (an operator's
+    /// `ah session stop`), which this handle therefore leaves as it is: finish
+    /// the launch baseline this handle is still capturing, if any, and record
+    /// the end against it. The daemon's own attempt at the end found the
+    /// baseline still capturing and recorded nothing.
+    pub async fn finish_launch_baseline(&self, session_id: &str) {
+        let pending = self
+            .pending_baselines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(session_id);
+        if !pending {
+            return;
+        }
+        let tenant = match self.session_tenant(session_id).await {
+            Ok(tenant) => tenant,
+            Err(error) => {
+                Self::complain(format_args!("could not resolve session tenant: {error:#}"));
+                return;
+            }
+        };
+        let store = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant);
+        self.freeze_git_inspection(&tenant, &store, session_id).await;
+    }
+
     async fn set_status(&self, session_id: &str, status: &str, ended: bool) {
         if !ended && self.writes_suspended("a session status update") {
             return;
@@ -1425,24 +1564,7 @@ impl RunSessions {
         };
         let store = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant);
         if ended {
-            if let Ok(Some(record)) = store.get(session_id).await {
-                if let Some(workspace) = record.workspace_path.as_deref() {
-                    match ah_rest_server::session_git::record_end(
-                        &store,
-                        Path::new(workspace),
-                        session_id,
-                    )
-                    .await
-                    {
-                        Ok(events) => {
-                            self.record_badge_attribution(&tenant, session_id, events).await
-                        }
-                        Err(error) => Self::complain(format_args!(
-                            "could not freeze the session's Git diff: {error:#}"
-                        )),
-                    }
-                }
-            }
+            self.freeze_git_inspection(&tenant, &store, session_id).await;
         }
         let ended_at = ended.then(|| chrono::Utc::now().to_rfc3339());
         let mut written = store.update_status(session_id, status, ended_at.as_deref()).await;
@@ -2144,6 +2266,241 @@ mod tests {
         assert!(state["repositories"][0]["end"].is_string());
     }
 
+    /// #672 (`ah claude` took 26 minutes to start its agent), at the launch
+    /// boundary `ah claude --working-copy in-place` goes through: in a
+    /// workspace whose Git baseline takes longer than the launch wait,
+    /// registering the launch returns with the baseline still being captured,
+    /// instead of holding the agent back until every repository is captured.
+    /// The session's end then finishes that baseline and records the agent's
+    /// work against it, and the repositories captured while the agent could
+    /// already run are recorded as captured after launch.
+    ///
+    /// Real SQLite, Git and logging; nothing is mocked. The workspace is many
+    /// repositories with untracked files, like the campaign roots that took
+    /// minutes (`~/ah` with 158 repositories, `~/m/dev` with 965): no host
+    /// captures it within the 100 ms launch wait the test sets.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
+    async fn in_place_launch_does_not_wait_for_a_long_git_baseline() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("launch-baseline-wait.log");
+        let writer = std::sync::Mutex::new(std::fs::File::create(&log).unwrap());
+        tracing_subscriber::fmt()
+            .with_writer(writer)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .try_init()
+            .unwrap();
+        // Not a repository itself: a campaign root holding many checkouts.
+        let workspace = directory.path().join("workspace");
+        const REPOSITORIES: usize = 24;
+        for index in 0..REPOSITORIES {
+            let repo = workspace.join(format!("repo-{index:02}"));
+            std::fs::create_dir_all(&repo).unwrap();
+            let git = |args: &[&str]| {
+                let output = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(["-c", "user.email=test@example.org", "-c", "user.name=Test"])
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "git {args:?}: {output:?}");
+            };
+            git(&["init", "-q"]);
+            std::fs::write(repo.join("tracked"), "tracked\n").unwrap();
+            git(&["add", "tracked"]);
+            git(&["commit", "-qm", "tracked"]);
+            // Untracked, unignored files have no index entry to reuse, so the
+            // baseline reads and hashes every one of them.
+            for file in 0..1500 {
+                std::fs::write(
+                    repo.join(format!("untracked-{file}")),
+                    format!("{index}-{file}\n"),
+                )
+                .unwrap();
+            }
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut runs = RunSessions::with_database_path(&directory.path().join("db.sqlite"), &id)
+            .await
+            .unwrap();
+        // As the foreground `ah <agent>` launch does (it ends the session
+        // through this same handle).
+        runs.wait_for_launch_baselines_at_most(std::time::Duration::from_millis(100));
+        let started = std::time::Instant::now();
+        runs.register_launch(&LaunchRunDescriptor {
+            unit: "claude",
+            role: "agent",
+            worker_noun: "workers",
+            prompt: "in-place launch in a large workspace".to_string(),
+            workspace_path: &workspace,
+            workspace_provider: None,
+            agent: Some(AgentSoftware::Claude),
+            workers: &[],
+            priority: ah_domain_types::SessionPriority::default(),
+            description: None,
+            name: None,
+        })
+        .await;
+        let registered_in = started.elapsed();
+        use ah_local_db::session_git_state::Store;
+        let store =
+            ah_local_db::SessionStore::new(runs.db.database().pool(), &TenantContext::default());
+        let marker = store.inspection_load(&id).await.unwrap().unwrap_or_default();
+        assert!(
+            marker.contains("\"pending_owner\""),
+            "the launch waited {registered_in:?} for the whole Git baseline; log: {}",
+            log.display()
+        );
+        assert!(
+            registered_in < std::time::Duration::from_secs(10),
+            "registering the launch took {registered_in:?}; log: {}",
+            log.display()
+        );
+        // The agent's work, after it started.
+        std::fs::write(workspace.join("repo-00/tracked"), "agent work\n").unwrap();
+        runs.set_status(&id, "completed", true).await;
+        let saved = store
+            .inspection_load(&id)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("the end recorded no baseline; log: {}", log.display()));
+        let state: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(state["finalized"], true, "log: {}", log.display());
+        let repositories = state["repositories"].as_array().unwrap();
+        assert_eq!(repositories.len(), REPOSITORIES, "log: {}", log.display());
+        // Which repositories finish within the wait depends on the host; the
+        // ones finished after it are marked.
+        assert!(
+            repositories.iter().any(|repository| repository["after_launch"] == true),
+            "no repository captured after the launch stopped waiting is marked; log: {}",
+            log.display()
+        );
+        assert!(
+            repositories.iter().all(|repository| repository.get("pending_owner").is_none()),
+            "log: {}",
+            log.display()
+        );
+        assert!(
+            state.get("pending_owner").is_none(),
+            "log: {}",
+            log.display()
+        );
+        let first = repositories.iter().find(|repository| repository["path"] == "repo-00").unwrap();
+        let end = first["end"].as_str().unwrap();
+        let shown = std::process::Command::new("git")
+            .arg("-C")
+            .arg(workspace.join("repo-00"))
+            .args(["show", &format!("{end}:tracked")])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&shown.stdout), "agent work\n");
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.contains(
+                "the agent starts while the session's Git baseline is still being captured"
+            ),
+            "{}",
+            log.display()
+        );
+    }
+
+    /// #672, the operator's stop: `ah session stop` writes `stopped` while the
+    /// launch's Git baseline is still being captured in the background, so the
+    /// launch's settlement leaves the status as it is and does not reach
+    /// `set_status`. It must still finish the baseline and record the end
+    /// against it ([`RunSessions::finish_launch_baseline`]); otherwise the
+    /// session's diff is lost and its process waits on an orphaned capture.
+    ///
+    /// Real SQLite, Git and logging; nothing is mocked.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
+    async fn a_stopped_in_place_launch_still_records_its_end_against_its_baseline() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        for index in 0..12 {
+            let repo = workspace.join(format!("repo-{index:02}"));
+            std::fs::create_dir_all(&repo).unwrap();
+            let git = |args: &[&str]| {
+                let output = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(["-c", "user.email=test@example.org", "-c", "user.name=Test"])
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "git {args:?}: {output:?}");
+            };
+            git(&["init", "-q"]);
+            std::fs::write(repo.join("tracked"), "tracked\n").unwrap();
+            git(&["add", "tracked"]);
+            git(&["commit", "-qm", "tracked"]);
+            for file in 0..1500 {
+                std::fs::write(repo.join(format!("untracked-{file}")), format!("{file}\n"))
+                    .unwrap();
+            }
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut runs = RunSessions::with_database_path(&directory.path().join("db.sqlite"), &id)
+            .await
+            .unwrap();
+        runs.wait_for_launch_baselines_at_most(std::time::Duration::from_millis(50));
+        runs.register_launch(&LaunchRunDescriptor {
+            unit: "claude",
+            role: "agent",
+            worker_noun: "workers",
+            prompt: "stopped in-place launch".to_string(),
+            workspace_path: &workspace,
+            workspace_provider: None,
+            agent: Some(AgentSoftware::Claude),
+            workers: &[],
+            priority: ah_domain_types::SessionPriority::default(),
+            description: None,
+            name: None,
+        })
+        .await;
+        use ah_local_db::session_git_state::Store;
+        let store =
+            ah_local_db::SessionStore::new(runs.db.database().pool(), &TenantContext::default());
+        let marker = store.inspection_load(&id).await.unwrap().unwrap_or_default();
+        assert!(
+            marker.contains("\"pending_owner\""),
+            "the launch waited for its baseline"
+        );
+        std::fs::write(workspace.join("repo-00/tracked"), "agent work\n").unwrap();
+        // The operator's stop, written by another process.
+        store
+            .update_status(&id, "stopped", Some(&chrono::Utc::now().to_rfc3339()))
+            .await
+            .unwrap();
+        runs.finish_launch_baseline(&id).await;
+        let saved = store.inspection_load(&id).await.unwrap().unwrap();
+        let state: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(state["finalized"], true, "{saved}");
+        assert!(state.get("pending_owner").is_none(), "{saved}");
+        let first = state["repositories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|repository| repository["path"] == "repo-00")
+            .unwrap();
+        let shown = std::process::Command::new("git")
+            .arg("-C")
+            .arg(workspace.join("repo-00"))
+            .args([
+                "show",
+                &format!("{}:tracked", first["end"].as_str().unwrap()),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&shown.stdout), "agent work\n");
+        let status = store.get(&id).await.unwrap().unwrap().status;
+        assert_eq!(status, "stopped", "the operator's status was overwritten");
+    }
+
     /// Issue 2026-11-04 (an in-place launch's Git baseline re-hashes every
     /// file), at the launch boundary `ah claude --working-copy in-place`
     /// goes through: registering the launch logs that it captures the
@@ -2151,6 +2508,7 @@ mod tests {
     /// capture still records the agent's work.
     ///
     /// Real SQLite, Git and logging; nothing is mocked.
+    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn in_place_launch_baseline_hashes_only_changed_files_and_logs_it() {

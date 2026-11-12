@@ -83,6 +83,7 @@ use utoipa::OpenApi;
         crate::handlers::inbox::get_inbox,
         crate::handlers::inbox::claim_inbox_item,
         crate::handlers::inbox::release_inbox_item_claim,
+        crate::handlers::inbox::put_session_viewing,
         crate::handlers::switch_os::switch_os_session,
         crate::handlers::workspaces::list_workspaces,
         crate::handlers::workspaces::get_workspace,

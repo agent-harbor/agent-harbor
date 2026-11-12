@@ -49,6 +49,7 @@ pub mod inbound_login_mailbox_owners;
 pub mod inbound_login_mailboxes;
 pub mod instance_leases;
 pub mod llm_proxy;
+pub mod manager_item_evaluations;
 pub mod migrations;
 pub mod models;
 pub mod operations;
@@ -60,6 +61,7 @@ pub mod prompt_snapshots;
 pub mod quarantine;
 pub mod rate_limit_parking;
 pub mod recording_generations;
+pub mod recording_summaries;
 pub mod resource_intents;
 pub mod safety_action_store;
 pub mod scheduled_tasks;
@@ -330,7 +332,11 @@ pub use imported_sessions::{
     IMPORT_PARENT_RELATIONS, ImportKey, ImportProvenanceFields, ImportedSessionRecord,
     ImportedSessions, NativeFileState, NewImportedSession,
 };
+pub use manager_item_evaluations::{ManagerItemEvaluationRecord, ManagerItemEvaluations};
 pub use recording_generations::RecordingGenerations;
+pub use recording_summaries::{
+    RecordingSummaries, RecordingSummaryPosition, RecordingSummaryRecord,
+};
 pub use session_delivery_operations::{
     NewSessionDelivery, SessionDeliveryAuditEvent, SessionDeliveryClaim, SessionDeliveryCompletion,
     SessionDeliveryEvent, SessionDeliveryFinalization, SessionDeliveryOperation,

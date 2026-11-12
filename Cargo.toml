@@ -269,6 +269,9 @@ members = [
   "crates/ah-proxy-ca-custody",
   # Recording and replay
   "crates/ah-recorder",
+  # Agent Session Supervision §6: the versioned recovery capability registry
+  # and structured resume recipes, a leaf crate every launch surface can share.
+  "crates/ah-recovery-capability",
   "crates/ah-remote-build",
   "crates/ah-remote-exec",
   # SDS20 Remote key holders: client/holder pairing, split read keys, the
@@ -610,6 +613,7 @@ ah-project-materializer = { path = "./crates/ah-project-materializer" }
 ah-prompt-assembly = { path = "./crates/ah-prompt-assembly" }
 ah-proxy-ca-custody = { path = "./crates/ah-proxy-ca-custody" }
 ah-recorder = { path = "./crates/ah-recorder" }
+ah-recovery-capability = { path = "./crates/ah-recovery-capability" }
 ah-remote-build = { path = "./crates/ah-remote-build" }
 ah-remote-exec = { path = "./crates/ah-remote-exec" }
 ah-remote-holder = { path = "./crates/ah-remote-holder" }

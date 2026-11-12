@@ -160,11 +160,16 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 19] = [
 /// origins (`20261029000100_direct_sessions`), whose registration route
 /// single-user servers alone serve, and the session handles
 /// (`20261107000300_session_handles`), which only SQLite stores claim until
-/// Session-Handles milestone M7. The feed log itself has hosted
+/// Session-Handles milestone M7, and the recording summaries
+/// (`20261111000100_recording_summaries`), which only a single-user server
+/// keeps, and the Manager's evaluation records
+/// (`20261112000100_manager_item_evaluations`), which only a server with a
+/// Manager installed keeps (no real-hosted server installs one yet). The
+/// feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 22] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 24] = [
     "agents",
     "runtimes",
     "operations",
@@ -187,6 +192,8 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 22] = [
     "cache_gap_samples",
     "direct_sessions",
     "session_handles",
+    "recording_summaries",
+    "manager_item_evaluations",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -5532,6 +5539,11 @@ impl DefaultServerDependencies {
         if let Err(e) = state.ampa_manifest_store.load_from_env() {
             tracing::warn!(error = %e, "AMPA manifest discovery (env) failed");
         }
+
+        // The recording summaries the session list and the inbox read
+        // (Session-Activity-States.md § "Recording summaries are kept as
+        // recordings are written"): kept from here on, and backfilled now.
+        crate::recording_summaries::start(&state);
 
         if state.config.platform.byo_executor_enabled {
             let recovery_state = state.clone();

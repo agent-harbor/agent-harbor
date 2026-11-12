@@ -1404,6 +1404,16 @@ export class ApiClient {
   }
 
   /**
+   * Tells the server the operator is looking at the session now
+   * (`PUT /api/v1/sessions/{id}/viewing`, no body; specs/REST-Service/API.md
+   * § Viewing heartbeat): its Manager holds the session's waiting item for 60 s
+   * after the last one. A surface sends it every 20 s while the item is visible.
+   */
+  async putSessionViewing(id: string): Promise<void> {
+    await this.request<unknown>(`/sessions/${encodeURIComponent(id)}/viewing`, { method: 'PUT' });
+  }
+
+  /**
    * Gets tracked branch maintenance status for image-backed starting points.
    *
    * This exposes configured tracked refs plus any in-flight refresh and last

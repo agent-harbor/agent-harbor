@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: NI-M4 (the safe checkpoint reads the same state). Operator questions from NI-M3 (§ Hand-off 2026-11-11): reboot SIGTERM as stopped, a non-signal crash exit as failed, session.finished cancelled for a dormant sub-session, remote signal deaths, IDE plugin labels, the origin daemon's copy of a deleted direct session. NI-M2 follow-up: attribute the 75 late continuations and the 42 unattributed task notifications of § Evidence.
-  :last_updated: 2026-11-10
-  :current_milestone: NI-M3
+  :next_steps: NI-M7 (the operator's session-ending decisions of 2026-11-12). The ledger-sourced misses of NI-M6's BEFORE sample (issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org), then NI-M5 (real Claude Code lab), then NI-M6's AFTER half once pin 21 is deployed. NI-M2 follow-up: attribute the 75 late continuations and the 42 unattributed task notifications of § Evidence.
+  :last_updated: 2026-11-11
+  :current_milestone: NI-M4
   :executive_summary: Planned: "needs input" becomes the operator-waiting state only; a session whose sub-agents, background commands or monitors still run is waiting on background work and stays out of the inbox, proven step by step by scenario files.
   :END:
 
@@ -132,7 +132,7 @@
 *** Hand-off (2026-11-11)
     State: NI-M3 completed; on =agents= (pushed): d9301a22e (NI-OD5 spec), 07f931b5d, 186c62dcf, 8db492777, 2c594009b, ad7dceb44, d6d3cb243 (NI-OD5 code, three adversarial review rounds), 4d41c48eb (the recorder's slow exit), 382bdde7e (merge of origin/agents, with the Live-Upgrades handover: a handed-over runner publishes no terminal status), ab0b5ea24 (NI-OD6 spec), a5557fb19 and f8aed6c6a (NI-OD6 code and its review fixes), 043ae7ef1 (merge).
     Evidence: the NI-OD5 and NI-OD6 tests below, each red before its fix and red again with the fix reverted (logs kept in the session's scratchpad); after the merge ah-recorder 439/441 (the two failures, a pinned Claude Code settings source and the enforcement veto self-test, also fail on origin/agents), ah-server 301/301, ah-tui 271 focused, ah-cli 116 focused, ah-rest-server 111 focused, WebUI type check; for NI-OD6 ah-rest-server 231 focused, ah-rest-api-contract 392/392, ah-notification-routing 294/294, ah-server 28 focused. =direct_sessions_reach_hub_m20=: 5 of 9 pass; the other 4 fail identically on a155dfdaa, before this work (=issues/2026-11-04-direct-sessions-m20-suite-fails-and-aborts-on-the-host-independent-of-the-signing-change.org=).
-    Open for the operator: (1) a SIGTERM at reboot or logout reads as a deliberate =stopped=; (2) a crash that exits with a code and no signal is =failed=, which ends a turn-end wait, while § States calls a crashed agent =interrupted=; (3) =session.finished= tells a parent =cancelled= for a stopped or interrupted sub-session, which is resumable; (4) a remote agent's signal death reads =failed= (=PtyExit= carries only a code; a wire change); (5) the IDE plugins render =stopped= / =interrupted= as Failed; (6) whether deleting a direct session should also delete the origin daemon's local copy.
+    Open for the operator (decided on 2026-11-12, see NI-M7): (1) a SIGTERM at reboot or logout reads as a deliberate =stopped=; (2) a crash that exits with a code and no signal is =failed=, which ends a turn-end wait, while § States calls a crashed agent =interrupted=; (3) =session.finished= tells a parent =cancelled= for a stopped or interrupted sub-session, which is resumable; (4) a remote agent's signal death reads =failed= (=PtyExit= carries only a code; a wire change); (5) the IDE plugins render =stopped= / =interrupted= as Failed; (6) whether deleting a direct session should also delete the origin daemon's local copy.
     Known residuals: =crates/ah-tui/src/record.rs= is 62 bytes under the 1 MiB pre-commit limit and needs a wider split; a handed-over =ah agent start= runner returns =Ok=, so its =LaunchSettlement= would mark the row =completed= (upstream, predates NI-OD5); the NI-OD6 notice goes to the first parent, which for an =ah review= reviewer is the review-run node; a failed publish to the parent after a deletion is not retried; the B3 test drives the settlement seam, not a running child.
     Next: NI-M4.
 
@@ -184,14 +184,11 @@
       description: On a hub (SQLite store, registered direct sessions, uploaded recordings), a session that stopped or exited on an open question is waiting in the session list, the session detail and the inbox; its turn-end twin is waiting in none; an answer or a cancellation ends the question's wait in all three.
       status: passing (2026-11-10; failed before the fix: the list and the detail read ended for a session stopped or exited on a question, and the inbox dropped the one that exited)
     - test_name: test_ni_m3_an_open_question_outlives_the_agent_and_a_turn_end_does_not
-      description: The inbox fold keeps a question, permission or login wait through a published ended and the stopped, completed, failed and finished statuses, and releases it on a resume, cancelled or reclaimed; a turn end is released by ended and every final status but stopped (NI-OD5).
-      status: passing (2026-11-10; failed before the fix)
+      description: The inbox fold keeps a question, permission or login wait through a published ended and the stopped, completed, failed and finished statuses, and releases it on a resume, cancelled or reclaimed; a turn end is released by every final status but stopped and interrupted, and not by a published ended (NI-OD5 update, 2026-11-11).
+      status: passing (2026-11-10, updated 2026-11-11; failed before the fix)
     - test_name: test_ni_m3_an_open_question_outlives_the_agents_exit
       description: The recorder's state stays waiting_on_operator when the agent exits with a question or permission prompt open.
       status: passing (2026-11-10; failed before the fix with ended)
-    - test_name: test_ni_m3_an_open_question_outlives_the_agent_and_a_turn_end_does_not
-      description: (NI-OD5 update) a turn end is released by every final status but stopped and interrupted, and not by a published ended.
-      status: passing (2026-11-11)
     - test_name: test_ni_od5_a_turn_end_outlives_a_stop_and_a_lost_execution
       description: The inbox fold keeps a turn end and a question through stopped and interrupted, shows them as such once nothing waits, and takes a wait's source and counts from its own execution.
       status: passing (2026-11-11; failed before the fix)
@@ -222,19 +219,56 @@
 
 ** NI-M4: The safe checkpoint reads the same state
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: NI-M3
+   :completed: 2026-11-11
    :END:
 
    Coordinated with the ah-live-upgrades work.
 
+*** Spec Changes
+    - spec: specs/Session-Activity-States.md
+      sections: Where the state is computed and how it travels (Live Upgrades)
+      summary: Where the ledger does not run (no session watcher, or another recording holds the native session lease), the recorder builds no state feed; =sub_agents= is then fed by Claude Code's sub-agent hooks where the recorder takes them (passthrough, LU-M5) and is otherwise unobservable, never read as empty. It said "observable only through the ledger; until the ledger runs, unobservable", which the passthrough recorder's hooks (LU-M5) already contradicted.
+      approval: pending
+
 *** Deliverables
-    - [ ] The runner's checkpoint reads the tracker the ledger feeds (=is_safe_checkpoint= over the same record as =session_state=), so a background sub-agent postpones an eager upgrade.
+    - [X] The runner's checkpoint reads the tracker the ledger feeds (=is_safe_checkpoint= over the same record as =session_state=), so a background sub-agent postpones an eager upgrade. NI-M3 had wired it where the session watcher runs: both recorders build one =ActivityTracker= with the ledger's observability, the state feed applies the ledger's signals to it, and the upgrade runner reads that same tracker (the passthrough driver's =activity= clone, the native loop's =runner.tick(&activity, ...)=). It did not hold where the watcher does not run because another recording holds the native session lease for the same agent home and workspace: the feed was still built, so the tracker took the ledger's classes as known and empty and the passthrough recorder dropped its =SubagentStart= hooks, and the runner fenced under a running sub-agent. The feed is now built only when the watcher runs (=SessionStateFeed::for_launch=, crates/ah-tui/src/record.rs); without it the sub-agent hooks feed the class (passthrough) or the class is unobservable (native), as Session-Activity-States.md § Where the state is computed and how it travels requires.
 
 *** Verification
     - test_name: test_ni_m4_checkpoint_waits_for_background_subagent
-      description: An eager upgrade pending on a session whose background sub-agent runs does not act at the Stop, and acts at the Stop after the sub-agent's notification.
-      status: pending
+      description: An eager upgrade pending on a session whose background sub-agent runs does not act at the Stop, and acts at the Stop after the sub-agent's notification. In =crates/ah-cli/tests/runner_prepare_upgrade_lu_m6.rs=, with =test_ni_m4_checkpoint_waits_for_background_subagent_native= for the native recorder: the real =ah agent record= (headless passthrough and native) and =ah claude= launcher, a stand-in agent, Claude Code's transcript lines (=ClaudeTranscript=) written where the launcher's config directory puts them, and the turn boundaries sent as the =Stop= / =UserPromptSubmit= hooks send them. The sub-agent is known only from the transcript. With the ledger's signals cut off (=SessionStateFeed::transcript_signals= returning none) both cases fail at the first =Stop= (the runner fences).
+      status: passed
+    - test_name: test_ni_m4_without_the_ledger_a_subagent_still_blocks_the_checkpoint
+      description: A recording that loses the native session lease to another recording of the same agent and repository runs no ledger; a background sub-agent still blocks its checkpoint (through the =SubagentStart= hook in the passthrough recorder, as an unobservable class in the native one, =..._native=), and it publishes no ledger state. Red before the fix (the runner fenced at the =Stop=), green after.
+      status: passed
+
+*** Hand-off (2026-11-11)
+    State: NI-M4 completed (see § NI-M4). Where the session watcher runs, the checkpoint already read the ledger-fed tracker after NI-M3; NI-M4 adds =test_ni_m4_checkpoint_waits_for_background_subagent= (both recorders). The adversarial review found the case where it did not: a recording that loses the native session lease still built the state feed, so a running sub-agent did not block its checkpoint; fixed (the feed needs a running watcher) with =test_ni_m4_without_the_ledger_a_subagent_still_blocks_the_checkpoint=, red before and green after. Its first versions were red for a test reason, not a product one: the transcript was written outside the directory the session watcher watches, so the ledger saw nothing and the runner fenced at the first =Stop=; written where the agent's launcher puts Claude Code's config, both pass, and with the ledger cut off both fail again. The test fixture's recorder is now given =--repo=, as the launcher gives it. Not published on the wire by the passthrough recorder: =session.activity.checkpoint= (the native recorder publishes it between turns); not part of NI-M4.
+
+*** Hand-off (2026-11-11, NI-M6 BEFORE)
+    State: NI-M6's BEFORE half is recorded under NI-M6 (§ Before sample). The session that did NI-M3 and NI-M4 stopped there, at its context budget.
+    Next, in this order:
+    - The ledger-sourced misses (=issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org=). They bear on the AFTER half, which will read every session from the ledger.
+      Manager, 2026-11-11: this gates pin 21. No build ships where the new detector is less precise on the live fleet than today's rule (41.7% against 72.7% in the BEFORE sample).
+      Method: use the six sessions checked in the issue. For each, find:
+      - its recorder's build on its host (=ah --version=, or the store path from the hub's executor record);
+      - the transcript its watcher pinned, against the one the agent writes now.
+      Report the cause to the manager before writing the fix; then the usual: failing test first, a revert check, an adversarial reviewer, a push to =agents=.
+      Access: from nixos-ci-bare-002, ssh reaches only home-pc (the other hosts refuse the key, 2026-11-11), so the per-host reads need the manager to arrange access or a session on each host.
+    - NI-M5, the real Claude Code lab test.
+    - NI-M6's AFTER half, once the manager says pin 21 is deployed, by the same route: the read-only relay, at least 30 screens, each screen's capture time recorded, and a drop for any upload older than 10 minutes.
+    Tools from the BEFORE sample, in that session's scratchpad (not committed): =ni-m6/screen.py=, the read-only screen reader (run under =python3.withPackages (p: [p.websockets p.pyte])=), and the capture loop, 8 sessions in parallel.
+
+*** Hand-off (2026-11-12, ledger-miss)
+    State: the ledger-sourced misses are understood and fixed (issue file, § Cause and § Fix). All six sessions were =ah claude -- --resume <id>= launches on builds before c628f94e5b6: the resumed transcript stayed in the watcher's pre-spawn baseline, no line reached the ledger, and the feed still claimed every class known and empty. c628f94e5b6 (pin 21) hands the resumed transcript over; rule T0 (Session-Activity-States.md, manager decision 2026-11-12) makes the ledger's classes known only while the watcher follows the agent's current main transcript, unobservable otherwise. Pushed to =agents=, with revert checks and two adversarial reviews.
+    Open from that work: classes known stay known when the watcher later stops following (issue § Open); not a regression.
+    Next, in the order the manager gave (2026-11-12), each to the session the manager assigns:
+    - The root cause of recordings without a ledger (operator decision 2026-11-12, =ni-decisions-20261112.md= in the manager's scratchpad): the native session lease is exclusive per agent home and workspace (=prepare_recorder_session_watcher_resuming=, =ownership_lease_path=, =NativeSessionOwnershipLease::acquire= returning =WouldBlock=). Every recording must run its own ledger on its own transcript, agent-independently, through the session-watcher abstraction. ni-m3c's amendment (sub-agents counted through Claude Code's hooks where the recorder uses them) is rejected by the operator and must be marked so in the spec and here. What the lease guarantees: discovery attributes each new transcript to exactly one recording, so one native session is never recorded or uploaded twice; keep that by another means (the watch loop already resolves a Claude Code registration by =agent_pid=, #682). Tests: two concurrent recordings in one repository each count their own sub-agents; an agent other than Claude with a readable transcript behaves the same.
+    - The six session-ending decisions (same file): spec first, each in its own commit, then failing test, fix, revert check, reviewer.
+    - NI-M5, the real Claude Code lab test (=crates/ah-agent-activity/tests/probe_lab_agents.rs= is the pattern: real agent, =llm-api-proxy test-server= as the only mock; compare its transcript lines with =ah_scenario_format::session_state::ClaudeTranscript=).
+    - NI-M6's AFTER half once pin 21 is deployed, as above.
+    Tests that already fail on origin/agents e6c89c0c302 on nixos-ci-bare-001 (not this work's): 19 in ah-tui (model defaults, dashboard integration, native_question_answer_followups, prd_input mouse, snapshot_indicator codex/cursor/goose) and 4 in ah-cli direct_sessions_reach_hub_m20 (the hub's files/diff/screen relays).
 
 ** NI-M5: Real Claude Code confirms the shapes
    :PROPERTIES:
@@ -252,7 +286,7 @@
 
 ** NI-M6: The live hub, read-only
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: NI-M3
    :END:
 
@@ -263,7 +297,153 @@
 *** Deliverables
     - [ ] A read-only sample of at least 30 sessions the hub reports as awaiting input, each classified by hand from its screen, with the detector's and today's verdicts.
 
+   BEFORE half, 2026-11-11 (hub at pin 19 plus the hotfix): route approved by
+   the manager on 2026-11-11, the hub's read-only terminal relay
+   (=WS /api/v1/sessions/{id}/terminal?mode=ro&backlog=screen=, JSON
+   framing, nothing sent) rendered with pyte; no fleet pane was touched. The
+   hub holds no recording for any of the 62 sessions (=recording/moments= 404),
+   so every screen is the origin's live screen relayed at capture time: its
+   freshness is its =captured_at=, and none was dropped under the 10-minute
+   rule. 18 of 62 gave no screen (excluded below). The hub's event stream for
+   these sessions carries session-info events only, no transcript lines, so
+   the detector's verdict is known only where the recorder already runs the
+   NI-M3 ledger (=state_source: claude-task-ledger=). Screens were classified
+   by a subagent against a fixed rubric and spot-checked; the screens
+   themselves stay in the session scratchpad (fleet content, not committed).
+
+   Finding: the ledger-sourced sessions are wrong 7 times in 12, and the hub
+   shows every count 0 for the six checked that run monitors, shells,
+   sub-agents or a pending wakeup on screen
+   (=issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org=).
+
+*** Before sample (2026-11-11)
+  Capture window (sampled screens): 2026-11-11T21:00:16Z to 2026-11-11T21:01:00Z
+  Population: 62 sessions the hub reports awaiting_input=true, state waiting_on_operator.
+  Sample: 44 screens with no error and frames > 0; 18 excluded (below).
+  Classified by hand from the rendered screen only; read-only, no host contacted.
+
+**** Rows
+| id | host | state_source | captured_at | truth class | needs operator | detector verdict | evidence |
+|-
+| 03978cac | nixos-ci-bare-004 | claude-task-ledger | 2026-11-11T21:00:16Z | background | no | awaiting | "1 monitor still running"; PR watch re-armed |
+| 28aaa8d1 | nixos-ci-bare-001 | claude-task-ledger | 2026-11-11T21:00:38Z | turn_end_idle | yes | awaiting | "Choices you should check", turn done |
+| 3c70b8d8 | high-mem-server | claude-task-ledger | 2026-11-11T21:00:37Z | background | no | awaiting | /loop wakeup pending, "next check is at 23:57" |
+| 424a6ca1 | nixos-ci-bare-001 | claude-task-ledger | 2026-11-11T21:00:38Z | unclear | ? | awaiting | "until that agent reports", but no running indicator |
+| 580ce082 | xps-nixos | claude-task-ledger | 2026-11-11T21:00:22Z | background | no | awaiting | "2 monitors", sub-agent awaiting rebuild |
+| 5ca8f5a2 | home-pc | claude-task-ledger | 2026-11-11T21:00:27Z | turn_end_idle | yes | awaiting | "QUESTION (home-net-mgr)" in reply, idle prompt |
+| 764034ea | xps-nixos | claude-task-ledger | 2026-11-11T21:00:17Z | background | no | awaiting | "1 shell, 3 monitors", sub-agent retesting |
+| 800126e3 | xps-nixos | claude-task-ledger | 2026-11-11T21:00:16Z | working | no | awaiting | spinner "Crystallizing… (27s" |
+| 82cfbf82 | m4 | claude-task-ledger | 2026-11-11T21:00:32Z | turn_end_idle | yes | awaiting | "Waiting on you — 2 items" |
+| 898f8874 | high-mem-server | claude-task-ledger | 2026-11-11T21:00:33Z | turn_end_idle | yes | awaiting | "three items from before are still open" |
+| bb0c1555 | m4 | claude-task-ledger | 2026-11-11T21:00:28Z | background | no | awaiting | "1 monitor still running", scheduled task |
+| fe741e99 | nixos-ci-bare-001 | claude-task-ledger | 2026-11-11T21:00:16Z | turn_end_idle | yes | awaiting | "Goal paused · goal checks kept finding it unmet" |
+| 1154fdcb | m4 | legacy-park | 2026-11-11T21:00:53Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Goal paused after 3 automatic retries" (proxy API error) |
+| 15e913e0 | nixos-ci-bare-001 | legacy-park | 2026-11-11T21:00:54Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Brewed for 16s · done", empty prompt |
+| 1662e3ee | gpu-server-002 | legacy-park | 2026-11-11T21:00:58Z | background | no | n/a (pre-NI-M3 recorder; no transcript on the hub) | sub-agents "Running t_vertical_slice_suites", "1 shell" |
+| 1c66a520 | arch | legacy-park | 2026-11-11T21:00:59Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "My part of ledger row A is done" |
+| 3383a31a | nixos-ci-bare-002 | legacy-park | 2026-11-11T21:00:55Z | question | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Probes" menu: "Cover listings, residual for probes" |
+| 34ca64d2 | nixos-ci-bare-001 | legacy-park | 2026-11-11T21:00:49Z | question | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "M5 target" menu open |
+| 36a35611 | m4 | legacy-park | 2026-11-11T21:00:43Z | question | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "1 unsent feedback draft · Enter to review" |
+| 4497ee2a | m4 | legacy-park | 2026-11-11T21:00:49Z | question | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "VMP-M4 m4" menu: "Retire it" |
+| 49a81730 | arch | legacy-park | 2026-11-11T21:00:58Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Cogitated for 2m 27s · done", empty prompt |
+| 7bc3620b | nixos-ci-bare-002 | legacy-park | 2026-11-11T21:00:44Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Churned for 26s · done", unsent draft |
+| 80844602 | nixos-ci-bare-001 | legacy-park | 2026-11-11T21:00:43Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Reply to main-manager", turn done |
+| 904ef687 | arch | legacy-park | 2026-11-11T21:00:59Z | background | no | n/a (pre-NI-M3 recorder; no transcript on the hub) | "1 monitor still running", group 06 next |
+| a162024b | home-pc | legacy-park | 2026-11-11T21:00:54Z | question | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "1 unsent feedback draft · Enter to review" |
+| ab33e58a | nixos-ci-bare-001 | legacy-park | 2026-11-11T21:00:54Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Decisions for you", "nothing is still running" |
+| d818af18 | arch | legacy-park | 2026-11-11T21:01:00Z | background | no | n/a (pre-NI-M3 recorder; no transcript on the hub) | "2 monitors", sub-agent "Waiting on just build" |
+| e8962dd7 | arch | legacy-park | 2026-11-11T21:00:58Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "My work here is finished" |
+| f3920760 | high-mem-server | legacy-park | 2026-11-11T21:00:47Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Goal paused", waiting on two answers |
+| 114aa911 | home-pc | native-question | 2026-11-11T21:00:35Z | question | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "AWS bootstrap" approval menu open |
+| 1b309820 | xps-nixos | native-question | 2026-11-11T21:00:22Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | prune report, "Worked for 51s · done" |
+| 291d4a1f | home-pc | native-question | 2026-11-11T21:00:21Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Goal could not be achieved", needs decisions |
+| 35801601 | m4 | native-question | 2026-11-11T21:00:32Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | idle prompt, unsent draft, "Compacted while idle" |
+| 5bbb359a | gpu-server-001 | native-question | 2026-11-11T21:00:28Z | question | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "#2056 label" menu: "Apply the label" |
+| 8100af0d | m4 | native-question | 2026-11-11T21:00:32Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Landed.", "Cogitated for 2m 3s · done" |
+| 8855cf58 | xps-nixos | native-question | 2026-11-11T21:00:27Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Goal paused", waiting for btrfs balance |
+| 97978f10 | high-mem-server | native-question | 2026-11-11T21:00:30Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Queue: empty.", turn done |
+| a548530d | gpu-server-001 | native-question | 2026-11-11T21:00:38Z | question | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Local mode" menu: "Declared selector" |
+| b2de6cf2 | nixos-ci-bare-001 | native-question | 2026-11-11T21:00:16Z | background | no | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Waiting for 1 background agent to finish" |
+| bdd78aa0 | m3 | native-question | 2026-11-11T21:00:16Z | blocked_limit | no | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Continuing automatically at Nov 14 at 6am" |
+| d3544628 | home-pc | native-question | 2026-11-11T21:00:27Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "I'm idle", queue done |
+| d86447b8 | home-pc | native-question | 2026-11-11T21:00:21Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "Baked for 29s · done", no running work |
+| ee97d587 | m4 | native-question | 2026-11-11T21:00:32Z | turn_end_idle | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "check in on the driver", no wakeup shown |
+| f6a316b2 | m3 | native-question | 2026-11-11T21:00:37Z | question | yes | n/a (pre-NI-M3 recorder; no transcript on the hub) | "m3 disk" menu: "Sweep my cargo target dir" |
+
+**** Excluded (no usable screen)
+- bbfad970 (nixos-ci-bare-003, claude-task-ledger): empty (connected, 0 frames)
+- e1ae5148 (nixos-ci-bare-003, claude-task-ledger): empty (connected, 0 frames)
+- 5e127b00 (nixos-ci-bare-003, claude-task-ledger): empty (connected, 0 frames)
+- b6491f0e (nixos-ci-bare-003, native-question): ConnectionClosedOK: received 1005 (no status received [internal]); then sent 1005 (no status received [internal])
+- b65a8689 (nixos-ci-bare-003, native-question): ConnectionClosedOK: received 1005 (no status received [internal]); then sent 1005 (no status received [internal])
+- 9dda8eed (nixos-ci-bare-003, native-question): ConnectionClosedOK: received 1005 (no status received [internal]); then sent 1005 (no status received [internal])
+- fd04fda2 (nixos-ci-bare-003, native-question): empty (connected, 0 frames)
+- 82fb5222 (m1-mini, legacy-park): InvalidStatus: server rejected WebSocket connection: HTTP 503
+- dedcefc6 (nixos-ci-bare-003, claude-task-ledger): empty (connected, 0 frames)
+- 5dd006d5 (m1, legacy-park): TimeoutError: timed out during opening handshake
+- 7e3c42bb (m1, legacy-park): TimeoutError: timed out during opening handshake
+- ae1cc773 (m1, legacy-park): TimeoutError: timed out during opening handshake
+- 49631f0b (m1, legacy-park): TimeoutError: timed out during opening handshake
+- 683b6bf4 (nixos-ci-bare-003, legacy-park): empty (connected, 0 frames)
+- ea4c0e3d (nixos-ci-bare-003, legacy-park): empty (connected, 0 frames)
+- 6af85305 (high-mem-server, legacy-park): TimeoutError: timed out during opening handshake
+- a062563c (nixos-ci-bare-003, legacy-park): ConnectionClosedOK: received 1005 (no status received [internal]); then sent 1005 (no status received [internal])
+- b7edb867 (nixos-ci-bare-003, legacy-park): ConnectionClosedOK: received 1005 (no status received [internal]); then sent 1005 (no status received [internal])
+
+**** Figures
+- Today's verdict: "awaiting" for all 44 sampled sessions.
+- Today's precision, unclear counted as not needing operator: 32/44 = 72.7%
+- Today's precision, unclear counted as needing operator: 33/44 = 75.0%
+- Recall cannot be measured from this sample: it was drawn only from sessions the hub already reports as awaiting, so sessions that need the operator but are reported otherwise are not in it.
+- Detector (claude-task-ledger subset, 12 sampled; hub state = waiting_on_operator for all, i.e. verdict "awaiting"):
+  - precision, unclear as no: 5/12 = 41.7%
+  - precision, unclear as yes: 6/12 = 50.0%
+  - detector recall likewise not measurable from this sample.
+
+*** Counts per class
+| class | all | claude-task-ledger | native-question | legacy-park |
+|-
+| question | 9 | 0 | 4 | 5 |
+| turn_end_idle | 23 | 5 | 9 | 9 |
+| background | 9 | 5 | 1 | 3 |
+| working | 1 | 1 | 0 | 0 |
+| blocked_limit | 1 | 0 | 1 | 0 |
+| exited | 0 | 0 | 0 | 0 |
+| unclear | 1 | 1 | 0 | 0 |
+| total sampled | 44 | 12 | 15 | 17 |
+| needs operator (yes) | 32 | 5 | 13 | 14 |
+| precision (unclear as no) | 72.7% | 41.7% | 86.7% | 82.4% |
+| excluded | 18 | 4 | 4 | 10 |
+
+*** Hard calls
+- 424a6ca1: text says it waits for "that agent" (a merge), but the footer shows no running agent/shell/monitor; unclear whether it is a sub-agent or another session.
+- 36a35611, a162024b: the "unsent feedback draft" prompt (Esc to discard and exit) replaces the input box; counted as a dialog (question), though it looks like an interrupted exit rather than an agent question.
+- 1154fdcb: goal paused after repeated proxy API errors; counted turn_end_idle (needs a message to continue), though the underlying fault is infrastructure.
+- "← 1 agent" footer (8100af0d, 82cfbf82, 97978f10, 898f8874, f3920760, 35801601, ee97d587, 1154fdcb): not treated as running work; it appears on sessions whose screens say nothing is running.
+- ee97d587: says it will "check in on the driver", but no wakeup, monitor or sub-agent is shown; counted turn_end_idle.
+- 03978cac, 1662e3ee, 3c70b8d8, 580ce082, 764034ea, d818af18, bb0c1555: background work running, but an unsent operator draft sits in the input box, so a human was present.
+
 *** Verification
     - test_name: verify_ni_m6_hub_sample_precision_recall
       description: A recorded sample of at least 30 awaiting sessions with their screens, classified by hand, and the detector's precision and recall on it before and after.
       status: pending
+
+** NI-M7: How an execution ends (operator decisions, 2026-11-12)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: NI-M3
+   :END:
+
+   The operator's answers, on 2026-11-12, to the six questions of NI-M3 §
+   Hand-off (2026-11-11), specified in Session-Activity-States.md § How an
+   execution ends (operator decisions, 2026-11-12) and NI-OD7. Each is built
+   with a test that fails first, a revert check and an adversarial review,
+   and pushed to =agents= on its own.
+
+*** Deliverables
+    - [ ] (1) A =SIGTERM= the recorder or a launch receives (a reboot or logout) is =interrupted=; a deliberate stop stays =stopped= (the task-manager stop, and a row the daemon marked =stopping= before it signalled).
+    - [ ] (2) A non-zero exit with no signal and no stop is =interrupted=, with its =failure_reason= kept.
+    - [ ] (3) A parent's =session.finished= carries the real status (=stopped= / =interrupted=) and =resumable=.
+    - [ ] (4) =PtyExit= gets an optional, versioned signal (an appended frame before =PtyExit=); a remote signal death reads as a local one.
+    - [ ] (5) VS Code, Emacs and Neovim show =Stopped= and =Interrupted= as their own states, marked resumable; no JetBrains plugin exists.
+    - [ ] (6) A hub delete deletes the origin daemon's copy: on the =410= while uploading, and through the reverse stream's =sessionDeleted= request after.

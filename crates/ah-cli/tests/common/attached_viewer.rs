@@ -27,6 +27,18 @@ impl Viewer {
     /// `runtime_dir` (`XDG_RUNTIME_DIR`), with a reconnect window of
     /// `window_ms` (the `attach-tui-seam` build's seam).
     pub fn start(world: &ScratchWorld, runtime_dir: &Path, session: &str, window_ms: u64) -> Self {
+        Self::start_as(world, runtime_dir, session, window_ms, true)
+    }
+
+    /// [`Self::start`] for `ah session attach <id>` when `launched` is false:
+    /// an attach that is not the viewer of a launch.
+    pub fn start_as(
+        world: &ScratchWorld,
+        runtime_dir: &Path,
+        session: &str,
+        window_ms: u64,
+        launched: bool,
+    ) -> Self {
         let pty = nix::pty::openpty(
             Some(&nix::pty::Winsize {
                 ws_row: 24,
@@ -40,7 +52,9 @@ impl Viewer {
         let slave = std::fs::File::from(pty.slave);
         let mut command = world.command(env!("CARGO_BIN_EXE_ah"));
         command
-            .args(["session", "attach", "--launched", session])
+            .args(["session", "attach"])
+            .args(launched.then_some("--launched"))
+            .arg(session)
             .env("XDG_RUNTIME_DIR", runtime_dir)
             .env("AH_ATTACH_RECONNECT_WINDOW_MS", window_ms.to_string())
             .env("AH_LOG_LEVEL", "error")

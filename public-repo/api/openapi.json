@@ -16392,6 +16392,13 @@
         "type": "object",
         "description": "Event-derived session metadata shared by show, list and REST clients.",
         "properties": {
+          "agent_upgrade_failed": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session is `running` and its runner aborted the preparation of an\nagent upgrade for this reason (a code such as `quit-unknown` or\n`composer-not-cleared`; never `input`, which the runner retries by\nitself). Clients show it as `failed (<reason>)`. The daemon clears it\nwhen it asks the runner again, which it does only when the pending\nchange changed or someone ran `ah upgrade`. Absent otherwise and from\nservers that predate it."
+          },
           "agent_upgrade_pending": {
             "type": "boolean",
             "description": "The session is `running`, and a new launch of its agent would run\nanother executable than the one it runs (usually a newer build): an\nagent upgrade is pending.\nThe new version is not carried (the daemon judges this without\nrunning anything the session recorded); clients show it as `pending\nagent <reported version>→?`. Absent (false) otherwise, when nothing\ntells what the session's agent runs, and from servers that predate it."

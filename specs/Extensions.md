@@ -973,8 +973,8 @@ written at the scope the admin manages (typically org/team):
 
 The `[[options]]` schema drives the first **schema-driven form** in the
 product. Each option declares `key`, `type` (`string` | `bool` | `int` |
-`enum` | `secret-ref` | `duration`), `label`, `description`, `default`, `enum`
-(for the enum type), and `required`. Option **values** are user-settable and stored as
+`enum` | `secret-ref` | `duration` | `json`), `label`, `description`, `default`, `enum`
+(for the enum type), `schema` (for the json type), and `required`. Option **values** are user-settable and stored as
 `extensions.<name>.options.<key>` keys in the `extensions` config fragment at the chosen
 scope, and interpolated into skills and MCP servers via `${options.<key>}`. The
 schema itself (the FORM) stays extensions-specific UI; only the stored VALUES are
@@ -1020,6 +1020,29 @@ writes nothing); `${options.<key>}` interpolates the string as written. Only the
 syntax is checked: a consumer that needs a floor (a schedule's one-minute
 precision) applies it. The schema-driven forms validate it as they validate
 `int`.
+
+☐ **`json`** (2026-11-11, operator decision recorded as
+[Plugin-Framework PF-AREQ2](Plugin-Framework.md#pf-areq2)) is the type for a
+structured value, such as the promotion monitor's campaign map (a table from a
+session description to its repositories). Its value is any JSON value, a TOML
+table or array in a configuration file, validated against the option's
+`schema` (a JSON Schema, draft 2020-12; absent, any value) when it is written
+(`ah extensions options <name> --set key=<JSON>`, which writes nothing when it
+does not validate) and at install time for its `default`. A `json` option has
+no string form, so an Extension that interpolates it with `${options.<key>}`
+fails install-time validation, naming the option. The schema-driven forms edit
+it as text and validate it against `schema`.
+
+☐ **Options of UI plugins** (2026-11-11, the same decision). A
+[Plugin-Framework](Plugin-Framework.md) plugin declares its own options in its
+`ah-plugin.json` (`options`, with these fields and types except `secret-ref`)
+and the plugin host passes the resolved values to it
+([Plugin-Framework → Plugin Options](Plugin-Framework.md#plugin-options)). For
+a plugin an Extension lists under `[[ui_plugins]]`, the Extension's option
+schema is its `[[options]]` plus its UI plugins' `options`, stored under the
+Extension's `extensions.<name>.options.<key>`; a key declared twice must agree
+in `type`, `enum` and `schema`, or install-time validation fails naming it.
+These values are read by the plugin host, not interpolated into pieces.
 
 ## Per-Role & Sub-Agent Extensions
 

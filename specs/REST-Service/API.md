@@ -1346,7 +1346,7 @@ Field semantics:
 
 - `role`: one of `manager`, `implementation`, `coordinator`, `reviewer`, `supervisor`, `research`, `planning`, or `null` for sessions whose role is not assigned by the loop driver. (Older drafts also listed `startup` as a distinct role; it has been collapsed into `manager` per [Manager-Agent.md §Relationship to the Start-Up Agent](../Manager-Agent.md#relationship-to-the-start-up-agent).)
 - `iteration`: loop iteration number this session belongs to (1-based). `null` for sessions created outside the iteration loop.
-- `status`: `SessionStatus` enum — `queued`, `provisioning`, `running`, `pausing`, `paused`, `resuming`, `stopping`, `stopped`, `completed`, `failed`, `cancelled`, `finished`, `reclaimed`. The last two are the resource axis: `finished` means the work ended while this session's resources are still held, and `reclaimed` means they were released with no outcome recorded. Both are terminal — a client that waits for a terminal status must leave on either — and only `finished` still holds its substrate. See [Agent-Session-Supervision.md § 2.1](../Agent-Session-Supervision.md) for the taxonomy.
+- `status`: `SessionStatus` enum — `queued`, `provisioning`, `running`, `pausing`, `paused`, `resuming`, `stopping`, `stopped`, `completed`, `failed`, `cancelled`, `finished`, `reclaimed`, `interrupted`. `stopped` is a deliberate stop and `interrupted` an execution lost without anyone deciding it (a crash, a lost host or recorder, a reboot's or logout's `SIGTERM`); both are dormant and resumable ([Session-Activity-States.md § A stop or a lost execution does not end a session](../Session-Activity-States.md#a-stop-or-a-lost-execution-does-not-end-a-session), [§ How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12)). `finished` and `reclaimed` are the resource axis: `finished` means the work ended while this session's resources are still held, and `reclaimed` means they were released with no outcome recorded. Both are terminal — a client that waits for a terminal status must leave on either — and only `finished` still holds its substrate. See [Agent-Session-Supervision.md § 2.1](../Agent-Session-Supervision.md) for the taxonomy.
 - `parentSessionIds`: array of parent session ids in the DAG. Empty for roots; multiple entries for merge nodes (e.g., a supervisor merging implementation + parallel reviewers).
 - `continuesFrom`: id of the session this one continues from after a context-window compaction. Distinct from `parentSessionIds` — continuations are the _same logical session_ in a fresh context window, not a fork.
 - `prompt`: original launch prompt for this session if available. `null` for sessions whose prompt was derived from another session's output.
@@ -1376,7 +1376,7 @@ Each session object includes:
 - `description`: (optional) The one-line label the operator gave the launch (`--description`), shown by `ah session list` and `show`. Absent when the launch had none.
 - `handle`: (optional) The session's handle, the name it is quoted by ([Session-Handles.md](../Session-Handles.md) SH-AREQ1, SH-AREQ6): `{ "scope", "qualifier", "name", "display" }`, where `scope` is `host`, `workspace`, `project` or `org`, `qualifier` names the scope's instance (the device name for `host`), and `display` is always the full form `<qualifier>:<name>` (`nixos-ci-bare-002:webui-term-links@agent-upgrades`). A client that shows sessions of one scope only may shorten it to `@<name>`. A child session (`<parent>.<suffix>`, such as an `ah review` reviewer, whose parent is a session of the store) has no handle of its own and is shown with its parent's followed by `.<suffix>`. A session that holds a handle of its own is shown with it, so a dotted id whose head names no session (an imported `foo.bar`) shows its own handle. `"superseded": true` is present when the session no longer holds the handle (it moved to another session with `--replace`, or was claimed after the session ended), which the session keeps in its record. Absent for a session written before handles existed. Inbox items carry the same `handle` on their `session`, and the inbox `label` names a session with a handle by it (`<display> · <title>`).
 - `withheld`: (optional) The fields this server does not know because the machine running the session withholds them — `workspace` (its path), `prompt`, `vcs` — for a session registered by another machine's daemon (`PUT /api/v1/sessions/{id}/direct`). A withheld field is empty or `null`, never a placeholder. Absent when nothing is withheld.
-- `failure_reason`: (optional) Why a `failed` session failed, in words for a person: what `ah session show` prints as `Failure:`. Absent for every other status, and cleared when a later `running` or `paused` status shows the session recovered. It is the first error the session recorded: a task refused before it started ([its Extensions](#create-task--session), for one), an error the agent reported (a turn its model rejected), or the agent's exit. An agent whose recorder reports a non-zero exit status `N` fails its session with `agent exited with status N`. When `N` is `128 + S` for one of the standard signals `S` that end a process on the host running the agent (`SIGTERM`, `SIGKILL`, `SIGSEGV`, `SIGINT`, ...), the signal is named, as in `agent exited with status 143 (SIGTERM)`: that is the shell's report of a process the signal ended. It is a convention, not proof, because an agent can also exit with such a status itself, so the number is always kept. An agent whose recorder saw no exit status at all (its terminal closed first) reads `agent ended without reporting an exit status`. The exit is also logged as `[exit] status=N`. An earlier error stays the reason, because it is the more specific one.
+- `failure_reason`: (optional) Why a `failed` session failed, or why an `interrupted` session's agent exited with a non-zero code no stop explains (operator decision, 2026-11-12: such an exit is `interrupted`, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 2), in words for a person: what `ah session show` prints as `Failure:`. Absent for every other status, and cleared when a later `running` or `paused` status shows the session recovered. It is the first error the session recorded: a task refused before it started ([its Extensions](#create-task--session), for one), an error the agent reported (a turn its model rejected), or the agent's exit. An agent whose recorder reports a non-zero exit status `N` fails its session with `agent exited with status N`. When `N` is `128 + S` for one of the standard signals `S` that end a process on the host running the agent (`SIGTERM`, `SIGKILL`, `SIGSEGV`, `SIGINT`, ...), the signal is named, as in `agent exited with status 143 (SIGTERM)`: that is the shell's report of a process the signal ended. It is a convention, not proof, because an agent can also exit with such a status itself, so the number is always kept. An agent whose recorder saw no exit status at all (its terminal closed first) reads `agent ended without reporting an exit status`. The exit is also logged as `[exit] status=N`. An earlier error stays the reason, because it is the more specific one.
 - `recent_events`: Array of the last 3 events for active sessions (for SSR pre-population)
   - Only included for active sessions (`running`, `queued`, `provisioning`, `paused`)
   - Empty array `[]` for completed/failed/cancelled sessions
@@ -1584,13 +1584,120 @@ the machine and its last-seen time).
 
 #### Switch Session Account
 
-Approved 2026-11-05 (operator).
+Approved 2026-11-05 (operator); the strategy field approved by the operator on
+2026-11-12. The switch can name an automatic strategy, because the account
+picker offers one **Auto** entry per strategy
+([ASTR-AREQ1](../Remote-LLM-Proxy-Account-Selection.md#astr-areq1)).
 
-- `POST /api/v1/sessions/{id}/account-switch` with `{ "target_account"?: string }`
-  → `200 { "previous_account", "account" }`. Switches the session's LLM
-  account now; `409 { "reason": "pinned" | "no_alternate" | "target_not_permitted" }`.
+- `POST /api/v1/sessions/{id}/account-switch` with
+  `{ "target_account"?: string, "strategy"?: string }`
+  → `200 { "previous_account", "account", "strategy"? }`. Switches the session's
+  LLM account now. `target_account` names the account; `strategy` names the
+  automatic strategy that chooses it (`strategy` is echoed when the choice was
+  automatic); with neither, the strategy is `balanced`, the default. `auto` is
+  accepted as an alias of `balanced` and echoed as `balanced`. Both together,
+  or a `strategy` the proxy host does not serve, is `400` (`unknown_strategy`
+  lists the names it serves, `balanced`, `highest-limit` and `round-robin`).
+  `409 { "reason": "pinned" | "no_alternate" | "target_not_permitted" }`.
   Semantics in
   [Remote-LLM-Proxy-Account-Selection.md § Operator-initiated switch](../Remote-LLM-Proxy-Account-Selection.md#operator-initiated-switch).
+
+#### Account Picker Items
+
+Approved 2026-11-12 (operator), for the account picker of the TUI and the
+WebUI ([Credentials-Management.md § Account picker](../Credentials-Management.md#account-picker)).
+
+- `GET /api/v1/account-picker?agent=<agent>[&sessionId=<id>][&repo=<url>]`
+  → `200` `AccountPickerItems`. It answers what the picker lists, so every
+  client shows the same items and the same reasons.
+  - `agent` (required) is the agent type whose accounts are listed.
+  - `sessionId` (optional) is the session being switched: the repository LLM
+    policy that applies is the session's, `current` marks its account and
+    `pinned` says whether it was launched with a named account. The caller
+    needs what `POST .../account-switch` needs for that session.
+  - `repo` (optional, for a launch with no session yet) is the repository whose
+    LLM policy applies. With neither, only the agent's own limits and status
+    count.
+- Shape (camelCase):
+
+```json
+{
+  "agent": "claude",
+  "pinned": false,
+  "strategies": [
+    {
+      "name": "balanced",
+      "title": "Balanced (default)",
+      "description": "Prefers preferred accounts, then weighs load, health and usage windows",
+      "default": true
+    },
+    {
+      "name": "highest-limit",
+      "title": "Highest limit",
+      "description": "The account with the most headroom first",
+      "default": false
+    },
+    {
+      "name": "round-robin",
+      "title": "Round robin",
+      "description": "The least recently used account first",
+      "default": false
+    }
+  ],
+  "accounts": [
+    {
+      "account": "work",
+      "plan": "Claude Max 20x",
+      "authMode": "subscription",
+      "current": true,
+      "headroom": { "window": "5h", "remainingFraction": 0.64 },
+      "resetsAtMs": 1762503600000,
+      "disabled": null
+    },
+    {
+      "account": "personal",
+      "plan": "Claude Pro",
+      "authMode": "subscription",
+      "current": false,
+      "headroom": { "window": "5h", "remainingFraction": 0.0 },
+      "resetsAtMs": 1762504320000,
+      "disabled": {
+        "reason": "limited",
+        "message": "5-hour limit, resets in 12m",
+        "untilMs": 1762504320000
+      }
+    }
+  ]
+}
+```
+
+- `strategies` lists the strategies the serving component offers, the default
+  first, then `highest-limit` and `round-robin`. `accounts` lists every account of the agent the caller may
+  see, in the order of the account limits page
+  ([Account-Limits-Dashboard.md](../Account-Limits-Dashboard.md)).
+- `headroom` is the account's binding window (the one with the least remaining
+  share) and `resetsAtMs` that window's reset; both are `null` when the account
+  has no reading. They come from the account-limits data and are never
+  invented.
+- `disabled` is `null` for an account the operator can choose, and otherwise
+  `{ "reason", "message", "untilMs"? }` with `reason` one of `limited` (a window
+  at its limit, with `untilMs` its reset), `policy` (the repository LLM policy
+  does not permit it), `current` (it is the session's account now) or
+  `unavailable` (signed out, inactive or encrypted; `message` says which). A
+  client shows `message` and may not offer the account for choosing.
+- Errors: `401` without credentials; `404` for a session the caller may not see
+  or that does not exist; `400` without `agent`.
+
+#### Create Task / Session: the account of a launch
+
+Approved 2026-11-12 (operator). An entry of `agents[]` may carry the launch's
+account choice in its `settings` map: `account` (an account name, the REST
+counterpart of `--account NAME`, which pins the launch to it) or
+`accountsStrategy` (a strategy name, the counterpart of `--accounts-strategy`);
+at most one of them. Neither means `balanced`; `accountsStrategy: "auto"` is
+accepted as an alias of `balanced`. The choice is per entry, so a task
+with several agents can name several accounts. How the choice binds is
+[Credentials-Management.md § Account Selection in `ah agent start`](../Credentials-Management.md#account-selection-in-ah-agent-start).
 
 #### Context Breakdown
 
@@ -2038,7 +2145,8 @@ loop's decision point and an agentic campaign manager all claim here.
   decision is delivered or it defers. It is idempotent: releasing a claim the
   claimant does not hold (it lapsed, was released, or another Manager holds
   it) changes nothing and still answers `204`. A claim lapses on its own after
-  10 minutes (operator decision, 2026-11-11).
+  `manager.claim-lifetime`, 10 minutes by default (operator decisions,
+  2026-11-11 and 2026-11-12).
 - The item ids are the ones `GET /api/v1/inbox` lists for this server's own
   items; claims are kept in memory, so a server restart, which ends every
   evaluation in flight, ends every claim too.
@@ -2564,7 +2672,7 @@ them identically:
 
   The server's `Session` of a direct session names its origin's host in `workspace.host` and carries the operator's `description` as the label that identifies it in place of the withheld working directory. What is withheld is listed in the session's `withheld` array (`workspace`, `prompt`, `vcs`) and is never filled in with a placeholder: `workspace.mountPath` and `task.prompt` are empty strings, `vcs` is all `null`, and `workspace.snapshotProvider` is empty until the session's own `session_metadata` event names the kind of workspace. Clients show a withheld field as withheld (`ah session show` prints `Workspace: not disclosed by its host (runs on <host>)`).
 
-  Response `201 Created` for a new registration, `200 OK` for an update, both `{ "sessionId": "…", "origin": "…", "handle": { "scope", "qualifier", "name", "display" } }`: `handle` is the one the server gave the session (SH-AREQ5), and is absent from a server that claims no handles. The daemon adopts its `name` as the session's name on its machine (SH-AREQ3) when all of these hold: the registration sent a `name`; the answered `name` differs from it; the answered `qualifier` folds (lowercase, the device-name rule of SH-AREQ1) to the same qualifier as the registration's `host`, so a handle given in another scope, such as this server's own for a registration with no `host`, is never adopted; and the session has not changed its name before, that is, its handle history on the daemon's machine has no binding released as `renamed`. The last rule makes the adoption happen at most once per session: a daemon registering one session with several servers that answer different names follows the first and keeps that name. When the answered name is held by another live session on the daemon's machine, or the rename fails, the daemon logs a warning and keeps its name; the registration and the upload go on. The next registration carries the adopted name, which the server keeps (it gives a session its handle once). Response `409 Conflict` (`{"code": "session_conflict"}`) when `{id}` is a session this server holds that was not registered by this origin — a session it placed itself, an imported one, or one another machine registered — and nothing changes. A registration the server fails to write for any other reason is `500`, never `409`. `400` for a missing device id or a malformed body. Response `410 Gone` (`{"code": "session_deleted"}`) when `{id}` is a session deleted on this server (`DELETE /api/v1/sessions/{id}`): nothing is created, and the same `410` answers the session's `recording/append` and `recording/finalize`. The daemon reads it as "stop": it never registers or uploads that session to this server again, and keeps its own copy ([Session-Activity-States.md § Abandoning a session is deleting it](../Session-Activity-States.md#abandoning-a-session-is-deleting-it)). A `404` is different: the server lost the session, and the daemon registers it again.
+  Response `201 Created` for a new registration, `200 OK` for an update, both `{ "sessionId": "…", "origin": "…", "handle": { "scope", "qualifier", "name", "display" } }`: `handle` is the one the server gave the session (SH-AREQ5), and is absent from a server that claims no handles. The daemon adopts its `name` as the session's name on its machine (SH-AREQ3) when all of these hold: the registration sent a `name`; the answered `name` differs from it; the answered `qualifier` folds (lowercase, the device-name rule of SH-AREQ1) to the same qualifier as the registration's `host`, so a handle given in another scope, such as this server's own for a registration with no `host`, is never adopted; and the session has not changed its name before, that is, its handle history on the daemon's machine has no binding released as `renamed`. The last rule makes the adoption happen at most once per session: a daemon registering one session with several servers that answer different names follows the first and keeps that name. When the answered name is held by another live session on the daemon's machine, or the rename fails, the daemon logs a warning and keeps its name; the registration and the upload go on. The next registration carries the adopted name, which the server keeps (it gives a session its handle once). Response `409 Conflict` (`{"code": "session_conflict"}`) when `{id}` is a session this server holds that was not registered by this origin — a session it placed itself, an imported one, or one another machine registered — and nothing changes. A registration the server fails to write for any other reason is `500`, never `409`. `400` for a missing device id or a malformed body. Response `410 Gone` (`{"code": "session_deleted"}`) when `{id}` is a session deleted on this server (`DELETE /api/v1/sessions/{id}`): nothing is created, and the same `410` answers the session's `recording/append` and `recording/finalize`. The daemon reads it as "stop": it never registers or uploads that session to this server again, and deletes its own copy of the session (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6; before it the daemon kept its copy). A daemon whose upload of the session already ended learns of the deletion from the `sessionDeleted` request of its reverse stream instead (`GET /api/v1/daemon-channel` below). A `404` is different: the server lost the session, and the daemon registers it again.
 
   The session's status is its origin's: the server records what a registration names and writes no event of its own into the session's recording (a server-written record would take the sequence number of the origin's next one), not on a status change and not when it restarts with the session still running.
 
@@ -2584,6 +2692,7 @@ them identically:
   - `fileMetadata`: `{"id", "kind": "fileMetadata", "sessionId", "path", "query": {"snapshotId"?}}` — one file's metadata, as `GET /api/v1/sessions/{id}/files/{path}` would answer it there.
   - `fileContent`: `{"id", "kind": "fileContent", "sessionId", "path", "query": {"snapshotId"?}}` — one file's raw content, as `GET /api/v1/sessions/{id}/files/content/{path}` (with no `Range`) would serve it there.
   - `fileDiff`: `{"id", "kind": "fileDiff", "sessionId", "path", "query": {"snapshotId"?, "context"?}}` — one file's diff, as `GET /api/v1/sessions/{id}/diff/{path}` would answer it there.
+  - `sessionDeleted`: `{"id", "kind": "sessionDeleted", "sessionId"}` — this server deleted the session (`DELETE /api/v1/sessions/{id}`), and the origin deletes its own copy (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6). The server sends one for every session of this origin it deleted and the origin has not acknowledged: at the deletion when the origin's stream is live, and again on every new stream of the origin until it is acknowledged. The origin deletes its copy as a local `DELETE` would (no `session.finished` is published again) and acknowledges with `{"status": 204}` once it holds no copy, its copy having been deleted or never held; the server then forgets the request. Any other answer, or none, is not an acknowledgement, so a daemon that predates this kind (and answers it as unknown, or not at all) keeps being sent it on its later streams. The server keeps the unacknowledged deletions across its own restarts.
 
   One stream per origin is live; a newer one replaces the older. The server sends a keep-alive comment at least every 15 s. Served by a single-user server. The daemon opens one such stream per server, and reopens a stream that ends soon after it opened only after a backoff (Auto-Daemonization.md § Daemon as local proxy, item 6).
 
@@ -4089,9 +4198,34 @@ Response `200 OK`:
 {
   "online": true,
   "uptime": 3600,
-  "version": "0.5.0"
+  "version": "0.5.0",
+  "evaluation": {
+    "running": false,
+    "reason": {
+      "code": "manager_agent_not_installed",
+      "agent": "codex",
+      "message": "manager.agent names codex, whose CLI is not installed on this host; no item is evaluated"
+    }
+  }
 }
 ```
+
+☐ `evaluation` (not built yet) says whether the evaluation scheduler runs
+([Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler)).
+When it does not, `reason` says why, the same reason the server logs
+(operator decision, 2026-11-12): the operator sees it in the status, not
+only in the log. `reason` is absent while `running` is `true`. `code` is one
+of:
+
+- `no_manager_agent`: neither `manager.agent` nor `manager.model` is set and
+  no `default-agents` entry is installed;
+- ☐ Proposed: `manager_agent_invalid`: `manager.agent` is not a spelling
+  `--agent` accepts (the server already resolves this case separately; the
+  operator's decision does not name it);
+- `manager_agent_not_installed`: `manager.agent` names an agent whose CLI is
+  not installed on this host (`agent` names it).
+
+`message` is the human-readable text the log carries.
 
 ##### List Channels
 

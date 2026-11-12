@@ -3746,7 +3746,10 @@ impl AgentLaunch {
         // (`specs/CLI/session.md` § `ah session report`). A detached child's
         // report is its launcher's, settled by `run_detachable`.
         let settlement = if foreground {
-            let registration = crate::detach::register_launch_session(
+            // This launch settles its row through the registration's own
+            // handle, so it starts its agent without waiting out the whole
+            // Git baseline of a large workspace (#672).
+            let registration = crate::detach::register_foreground_launch_session(
                 &launch_session,
                 &session_id,
                 crate::detach::FOREGROUND_LAUNCH_ROLE,

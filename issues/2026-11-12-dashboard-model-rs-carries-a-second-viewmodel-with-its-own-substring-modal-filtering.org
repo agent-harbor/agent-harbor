@@ -1,0 +1,41 @@
+#+TITLE: dashboard_model.rs carries a second ViewModel with its own substring modal filtering
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor @ 2aee5b1ab
+  :area: crates/ah-tui/src/view_model/dashboard_model.rs, specs/TUI-PRD.md (TPK-AREQ1, TPK-AREQ2)
+  :END:
+
+* Observed
+
+  =crates/ah-tui/src/view_model/dashboard_model.rs= (about 8,000 lines) defines a
+  =ViewModel= of its own, parallel to the one in =agents_selector_model.rs= that
+  the dashboard runs (=dashboard_loop.rs= and every dashboard test use the
+  latter). The only user of the former is
+  =tests/settings_dialog_integration_tests.rs= (=build_dashboard_model_view_model=);
+  the rest of the file is used for =DashboardSessionLauncher=. The copy filters its
+  repository, branch and model dialogs by substring only
+  (=option.to_lowercase().contains(&query)=, at several places) and has no
+  picker.
+
+* Expected
+
+  TPK-AREQ1 says every selection dialog is an instance of the picker and
+  TPK-AREQ2 that there is one matcher; TUI-PRD.md § Picker Dialog, table "How
+  the existing dialogs map onto the picker", says there is "no fallback with
+  different matching". A second ViewModel with substring dialogs contradicts
+  that, whether or not it is reachable. Not specified whether it is to be kept.
+  Proposed: delete the unused =ViewModel= (keeping =DashboardSessionLauncher=)
+  and port the one test that builds it to the running =ViewModel=.
+
+* Evidence
+
+  - =grep -rn "dashboard_model::ViewModel" crates= finds only
+    =tests/settings_dialog_integration_tests.rs=.
+  - =grep -n "contains(&query)" crates/ah-tui/src/view_model/dashboard_model.rs=.
+
+* Related
+
+  - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (M13, deliverable 2)

@@ -2,6 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Modal navigation and ESC dismissal behaviour tests for the ViewModel
+//!
+//! Changed for M13 (the picker, TPK-AREQ1): the repository dialog's state is
+//! now a `PickerViewModel`, so the tests that read it use its accessors
+//! (`rows()`, `highlight()`, `filter()`, `visible_items()`) where they read the
+//! old selector's `filtered_repositories`, `selected_index` and `search_query`.
+//! Every assertion is otherwise the same: wrap-around navigation, selection by
+//! Enter, typing and Backspace.
 
 mod common;
 
@@ -37,9 +44,9 @@ impl PathFixture {
 
 /// Verifies modal navigation wraps from last to first and vice versa.
 ///
-/// RepositorySearch modals use the specialized `RepositorySelectorViewModel`
-/// for navigation, which has its own `filtered_repositories` list and
-/// `selected_index`. The `active_modal.selected_index` is synced for
+/// RepositorySearch modals use the repository dialog's picker
+/// (`PickerViewModel`, TPK-AREQ1) for navigation, which has its own visible
+/// `rows()` and `highlight()`. The `active_modal.selected_index` is synced for
 /// backwards compatibility but the selector is the authoritative source.
 #[test]
 fn modal_navigation_wraps_with_keyboard_operations() {
@@ -56,7 +63,7 @@ fn modal_navigation_wraps_with_keyboard_operations() {
     // entry from build_modal_options). Use the selector's count.
     let repo_selector =
         vm.repository_selector.as_ref().expect("repository_selector should be created");
-    let total_options = repo_selector.filtered_repositories.len();
+    let total_options = repo_selector.rows().len();
     assert!(
         total_options >= 2,
         "need at least 2 repos for navigation test (log: {log_hint})"
@@ -74,19 +81,20 @@ fn modal_navigation_wraps_with_keyboard_operations() {
             "MoveToNextLine should be handled inside modal (log: {log_hint})"
         );
         let sel = vm.repository_selector.as_ref().expect("selector still open");
-        writeln!(log, "Step {} -> selected {}", step, sel.selected_index).expect("write log");
+        writeln!(log, "Step {} -> selected {}", step, sel.highlight()).expect("write log");
     }
 
     let sel = vm.repository_selector.as_ref().expect("selector still open");
     assert_eq!(
-        sel.selected_index,
+        sel.highlight(),
         total_options.saturating_sub(1),
         "selection should reach last option before wrapping (log: {log_hint})"
     );
     // Verify active_modal.selected_index is kept in sync
     let modal = vm.active_modal.as_ref().expect("modal still open");
     assert_eq!(
-        modal.selected_index, sel.selected_index,
+        modal.selected_index,
+        sel.highlight(),
         "active_modal.selected_index should be synced with selector (log: {log_hint})"
     );
 
@@ -96,7 +104,8 @@ fn modal_navigation_wraps_with_keyboard_operations() {
     );
     let sel = vm.repository_selector.as_ref().expect("selector still open");
     assert_eq!(
-        sel.selected_index, 0,
+        sel.highlight(),
+        0,
         "selection should wrap to start (log: {log_hint})"
     );
 
@@ -106,7 +115,7 @@ fn modal_navigation_wraps_with_keyboard_operations() {
     );
     let sel = vm.repository_selector.as_ref().expect("selector still open");
     assert_eq!(
-        sel.selected_index,
+        sel.highlight(),
         total_options - 1,
         "previous field wraps to last option (log: {log_hint})"
     );
@@ -415,7 +424,7 @@ fn repository_selection_applies_correct_repo() {
     // Check that repository_selector was created
     let repo_selector =
         vm.repository_selector.as_ref().expect("repository_selector should be created");
-    let initial_repos_count = repo_selector.filtered_repositories.len();
+    let initial_repos_count = repo_selector.rows().len();
     writeln!(log, "Repository selector has {} repos", initial_repos_count).expect("write log");
     assert!(
         initial_repos_count >= 2,
@@ -423,17 +432,15 @@ fn repository_selection_applies_correct_repo() {
     );
 
     // Log initial state
-    writeln!(
-        log,
-        "Initial selected_index: {}",
-        repo_selector.selected_index
-    )
-    .expect("write log");
-    for (i, item) in repo_selector.filtered_repositories.iter().enumerate() {
+    writeln!(log, "Initial selected_index: {}", repo_selector.highlight()).expect("write log");
+    for (i, item) in repo_selector.visible_items().enumerate() {
         writeln!(
             log,
-            "Repo[{}]: id={}, path={}, is_selected={}",
-            i, item.id, item.full_path, item.is_selected
+            "Repo[{}]: id={}, match_fields={:?}, highlighted={}",
+            i,
+            item.id,
+            item.match_fields,
+            i == repo_selector.highlight()
         )
         .expect("write log");
     }
@@ -445,8 +452,14 @@ fn repository_selection_applies_correct_repo() {
     }
 
     // Get the second repository's info before navigating
-    let second_repo_id = repo_selector.filtered_repositories[1].id.clone();
-    let second_repo_path = repo_selector.filtered_repositories[1].full_path.clone();
+    let second_repo_id = repo_selector.row_item(1).expect("second row").id.clone();
+    let second_repo_path = vm
+        .raw_repositories
+        .iter()
+        .find(|repo| repo.id == second_repo_id)
+        .expect("the second row's repository is in the catalog")
+        .path
+        .clone();
     writeln!(
         log,
         "Second repo: id={}, path={}",
@@ -466,11 +479,12 @@ fn repository_selection_applies_correct_repo() {
     writeln!(
         log,
         "After Down: selected_index={}",
-        repo_selector.selected_index
+        repo_selector.highlight()
     )
     .expect("write log");
     assert_eq!(
-        repo_selector.selected_index, 1,
+        repo_selector.highlight(),
+        1,
         "selected_index should be 1 after pressing Down (log: {log_hint})"
     );
 
@@ -525,14 +539,15 @@ fn repository_search_filters_with_typing_and_backspace() {
     // Check initial state
     let repo_selector =
         vm.repository_selector.as_ref().expect("repository_selector should be created");
-    let initial_repos_count = repo_selector.filtered_repositories.len();
+    let initial_repos_count = repo_selector.rows().len();
     writeln!(log, "Initial repos count: {}", initial_repos_count).expect("write log");
     assert!(
         initial_repos_count >= 2,
         "Need at least 2 repos for this test (log: {log_hint})"
     );
     assert_eq!(
-        repo_selector.search_query, "",
+        repo_selector.filter(),
+        "",
         "Search query should start empty (log: {log_hint})"
     );
 
@@ -548,17 +563,13 @@ fn repository_search_filters_with_typing_and_backspace() {
     writeln!(
         log,
         "After typing 's': search_query='{}'",
-        repo_selector.search_query
+        repo_selector.filter()
     )
     .expect("write log");
-    writeln!(
-        log,
-        "Filtered repos count: {}",
-        repo_selector.filtered_repositories.len()
-    )
-    .expect("write log");
+    writeln!(log, "Filtered repos count: {}", repo_selector.rows().len()).expect("write log");
     assert_eq!(
-        repo_selector.search_query, "s",
+        repo_selector.filter(),
+        "s",
         "Search query should be 's' after typing (log: {log_hint})"
     );
 
@@ -573,11 +584,12 @@ fn repository_search_filters_with_typing_and_backspace() {
     writeln!(
         log,
         "After typing 'e': search_query='{}'",
-        repo_selector.search_query
+        repo_selector.filter()
     )
     .expect("write log");
     assert_eq!(
-        repo_selector.search_query, "se",
+        repo_selector.filter(),
+        "se",
         "Search query should be 'se' after typing (log: {log_hint})"
     );
 
@@ -592,11 +604,12 @@ fn repository_search_filters_with_typing_and_backspace() {
     writeln!(
         log,
         "After backspace: search_query='{}'",
-        repo_selector.search_query
+        repo_selector.filter()
     )
     .expect("write log");
     assert_eq!(
-        repo_selector.search_query, "s",
+        repo_selector.filter(),
+        "s",
         "Search query should be 's' after backspace (log: {log_hint})"
     );
 
@@ -610,21 +623,22 @@ fn repository_search_filters_with_typing_and_backspace() {
     writeln!(
         log,
         "After second backspace: search_query='{}'",
-        repo_selector.search_query
+        repo_selector.filter()
     )
     .expect("write log");
     writeln!(
         log,
         "Final filtered repos count: {}",
-        repo_selector.filtered_repositories.len()
+        repo_selector.rows().len()
     )
     .expect("write log");
     assert_eq!(
-        repo_selector.search_query, "",
+        repo_selector.filter(),
+        "",
         "Search query should be empty after clearing (log: {log_hint})"
     );
     assert_eq!(
-        repo_selector.filtered_repositories.len(),
+        repo_selector.rows().len(),
         initial_repos_count,
         "All repos should be visible when search is cleared (log: {log_hint})"
     );

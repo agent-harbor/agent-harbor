@@ -34,8 +34,8 @@ row for secondary chips and actions. The row of controls, left to right:
 
 The info row (`task-details-header-info`) holds the agent badge, the health
 chips, the pending-feedback badge, the starting-point, maintenance and image
-cleanup chips, the session and branch selectors, Share, Open in IDE, export
-and the LLM traffic link. It is a separate wrapping row, so a chip can never be
+cleanup chips, the session and branch selectors, Share, Open in IDE, export,
+the LLM traffic link and the status-row chips of [WebUI-PRD.md § WebUI parity with the status row](WebUI-PRD.md#webui-status-row-parity) (cost, spending rate, runway and context, each opening its popup). It is a separate wrapping row, so a chip can never be
 painted over the breadcrumb, whatever the width.
 
 The app layout (`routes/(app).tsx`) renders the global `Navbar` on every route

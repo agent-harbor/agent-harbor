@@ -182,3 +182,32 @@ pub async fn release_inbox_item_claim(
     }
     Ok(StatusCode::NO_CONTENT)
 }
+
+#[utoipa::path(
+    put,
+    path = "/api/v1/sessions/{id}/viewing",
+    params(("id" = String, Path, description = "The session the operator is looking at")),
+    responses(
+        (status = 204, description = "The session's waiting item is held for 60 s more"),
+        (status = 404, description = "No session the caller can see")
+    ),
+    tag = "sessions"
+)]
+/// The operator is looking at the session now (`specs/REST-Service/API.md` §
+/// Viewing heartbeat): the evaluation scheduler holds the item the session
+/// waits on until 60 s after the last heartbeat. It records nothing on the
+/// session and is not an answer. Without a Manager there is nothing to hold,
+/// and the heartbeat still answers `204`.
+pub async fn put_session_viewing(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ServerResult<StatusCode> {
+    // The scoping every other per-session endpoint applies (`GET
+    // /api/v1/sessions/{id}`): another tenant's session is not found.
+    crate::handlers::sessions::require_tenant_session_row(&state, &tenant_ctx, &session_id).await?;
+    if let Some(setup) = state.config.manager_evaluation.get() {
+        setup.holds.viewing(&session_id, now_ms(&state));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}

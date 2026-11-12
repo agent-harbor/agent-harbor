@@ -1,0 +1,43 @@
+#+TITLE: The release-build-recipes unit test lost its subject when the release recipes moved to =yarn build:dev=, and now fails on every run
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor 1909ba6abc9 (clean tree, everything stashed) and unchanged on agents @ 17398286e6f; Linux x86_64, Node 24.14.1 from =./scripts/nix-env.sh=
+  :area: electron-app/src/main/__tests__/release-build-recipes.test.ts, Justfile (build-electron-* recipes)
+  :END:
+
+* Observed
+
+  =yarn workspace agent-harbor-gui playwright test --project=unit
+  src/main/__tests__/release-build-recipes.test.ts= fails "every recipe that
+  bundles the main process builds the bundled libraries first" on all three
+  attempts:
+
+  #+begin_example
+  Error: log: /tmp/nix-shell.vWg36h/ah-electron-unit-logs/release-build-recipes-3899647-1794485239353.log
+  expect(received).toBeGreaterThanOrEqual(expected)
+  Expected: >= 2
+  Received:    0
+    > 77 |     expect(checked, `log: ${log}`).toBeGreaterThanOrEqual(2);
+  #+end_example
+
+  The test (added in a4a1f48d4a7) checks every Justfile line that contains
+  both =cd electron-app= and =yarn vite build=, and fails when it finds fewer
+  than two, because then "the check has silently lost its subject". Since
+  01b9de71fea (2026-11-05) no recipe runs =yarn vite build=: every Electron
+  release target runs =cd electron-app && ... yarn build:dev= (Justfile lines
+  8155 and 8178 for =build-electron-linux-x64= / =-arm64=, and the macOS and
+  Windows targets), and =build:dev= is =yarn run build:libs && yarn run
+  build:electron= (=electron-app/package.json=). So the recipes are correct,
+  and the test fails on its own guard on every run of the =unit= project.
+
+* Expected
+
+  =specs/Packaging.md= § Electron Build Outputs: "Every Electron release
+  target ... builds with =yarn build:dev= in =electron-app/=: the shared
+  libraries, the main process, ...". The test should check that rule (each
+  release recipe that builds in =electron-app/= runs =build:dev= or =build=, or
+  =build:libs= before any bare =vite build=) rather than look for a command
+  the recipes no longer run, so the =unit= project can pass on the mainline.
