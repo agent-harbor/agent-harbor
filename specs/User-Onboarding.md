@@ -1414,7 +1414,7 @@ skips directly to Step 3.
    sign-in page (the same primitive and profile rules as
    §_Provider Auth Windows and Browser Profiles_); in `device-code` mode the
    wizard displays the verification URL and user code with a copy button.
-3. Renderer polls `GET /api/onboard/sign-in/status` until `signed_in` or the
+3. Renderer polls `GET /api/onboard/sign-in/status` until `signedIn` or the
    flow expires, showing a spinner and a "Cancel" affordance.
 4. As soon as sign-in completes, the backend unlocks the vault (using OS keystore / passkey /
    passphrase) and executes `sync_account_vault_after_sign_in()`, pulling and materializing all
