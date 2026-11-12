@@ -475,30 +475,33 @@ surface **transports** are kept; their ownership/lifetime moves to the request.
   login-surface engine is pinned to a real system Chromium, so this is always a
   cross-store carry, never an in-place read.
 
-## Approval requests (APR-AREQ1–APR-AREQ4)
+## Approval requests and session capabilities (APR-AREQ1–APR-AREQ5)
 
 Stated by the operator on 2026-11-12. The motivating case: an agent that
 acquires compute for an organization searches markets, writes to sellers and
-hosting providers, and prepares orders, transfers and payments; the person
-only decides, pays and signs. Every such step that cannot be undone needs one
-kind of request the person answers in the inbox. The login request above and
-the Fleet Balance purchase request (`specs/Fleet-Balance/Inference-Remedies.md`
-§ The purchase request) are two cases of it.
+hosting providers, and prepares orders, transfers and payments. What the agent
+may do on its own is the operator's decision, made per session: from nothing
+(every step waits for a person) up to paying. Steps the session may not take
+alone wait on one kind of request the person answers in the inbox. The login
+request above and the Fleet Balance purchase request
+(`specs/Fleet-Balance/Inference-Remedies.md` § The purchase request) are two
+cases of it.
 
-### APR-AREQ1: An irreversible outward step an agent prepared waits on a person's approval `[status:approved]`
+### APR-AREQ1: An irreversible outward step needs a capability or a person's approval `[status:approved]`
 
 Before an agent takes a step whose effect outside Agent Harbor cannot be
-undone, it raises an **approval request** and waits for the decision. Such
-steps include sending a message to a counterparty the person has not
-approved, accepting an offer, committing to a seller, accepting a hosting
-provider's server-transfer token, and making a payment the agent prepared.
-The request shows exactly what will happen: the message and its recipient,
-the offer and its terms, the transfer and its price, or the payee, amount and
-reference of the payment. It also shows the evidence the agent gathered
-(captured pages, the thread so far), the session that raised it, and when it
-expires. The person approves, edits and approves (where the step is text), or
-rejects with a reason. Every decision is audited, and the agent resumes with
-it.
+undone, Agent Harbor checks whether the session holds the capability for it
+(APR-AREQ4). If it does not, the agent raises an **approval request** and waits
+for the decision. Such steps include solving a site's captcha through a solver
+service, sending a message to a counterparty, accepting an offer, committing to
+a seller, accepting a hosting provider's server-transfer token, signing, and
+making a payment. The request shows exactly what will happen: the message and
+its recipient, the offer and its terms, the transfer and its price, or the
+payee, amount and reference of the payment. It also shows the evidence the
+agent gathered (captured pages, the thread so far), the session that raised it,
+and when it expires. The person approves, edits and approves (where the step is
+text), or rejects with a reason. Every decision is audited, and the agent
+resumes with it.
 
 ### APR-AREQ2: One request substrate for logins, purchases and approvals `[status:approved]`
 
@@ -512,24 +515,45 @@ for an offer or a payment, `legal.approve` for a contract). Only a person
 holding that grant may approve it, and no agent approves a request it or
 another agent raised.
 
-### APR-AREQ3: The person performs the steps that must be theirs, on a prepared surface `[status:approved]`
+### APR-AREQ3: Without the capability, the person performs the step on a prepared surface `[status:approved]`
 
-Paying, entering payment, identity or address details, accepting a transfer
-token in a provider's console, and signing are done by the person. The
-request then carries a live surface prepared up to that step, as the purchase
-request does: Agent Harbor navigates and fills in what it prepared, never
-types into payment, identity or address fields, and does not record the
-surface. Completion is the person's confirmation or a confirmation Agent
-Harbor can verify. Payment details, bank account and card numbers, and
-identity documents never enter an agent's context.
+When the session does not hold the capability for paying, entering identity or
+address details, accepting a transfer token in a provider's console, or
+signing, the approval request carries a live surface prepared up to that step,
+as the purchase request does: Agent Harbor navigates and fills in what it
+prepared, does not type into payment, identity or address fields, and does not
+record the surface. Completion is the person's confirmation or a confirmation
+Agent Harbor can verify.
 
-### APR-AREQ4: Standing approvals are narrow, visible and revocable `[status:approved]`
+### APR-AREQ4: The operator grants a session capabilities, within limits, at two layers `[status:approved]`
 
-A person can approve a message template for a set of counterparties once, so
-the agent sends further messages from that template to those counterparties
-without a request each time. A standing approval names its template,
-counterparties and expiry, is listed where the person can revoke it, and each
-use of it is audited. Anything outside it raises a request.
+Agent Harbor defines a list of capabilities that may be granted to a session,
+each covering one kind of step of APR-AREQ1 (for example: solve captchas,
+message approved counterparties, message new counterparties, accept offers,
+accept transfer tokens, make payments). A grant carries its limits: amount
+caps per step and per period, counterparties or payees, sites, message
+templates, and an expiry. Nothing is granted by default. Two layers decide
+what a session holds: a workspace policy sets the ceiling and the defaults for
+its sessions, and each session can be narrowed, or raised up to the ceiling,
+when it is launched or later, usually by naming a capability profile the
+operator defined (for example a procurement profile). Organization policy can
+cap what may be granted at all ([Organizational-Context](Organizational-Context.md)).
+Grants are listed where the person can revoke them, and each use is audited.
+
+A granted step is announced in the inbox and waits a cancel window before it
+happens; the person can cancel it there. The window is configurable per
+capability. A window of `0` is a valid setting, never the default: the step
+happens at once and is not announced in the inbox (it is still audited).
+
+### APR-AREQ5: Payments use a vault payment method the agent never sees `[status:approved]`
+
+A session granted the payment capability pays with a payment method stored in
+the Agent Harbor vault (preferably a virtual card with its own limits, or a
+bank-transfer template). When the agent asks to pay, Agent Harbor fills the
+payment fields from the vault itself; card numbers, bank account numbers and
+identity documents never enter the agent's context, transcripts or recordings.
+The grant's caps and payee list apply to every payment, and each payment is
+audited.
 
 ## Cross-References
 

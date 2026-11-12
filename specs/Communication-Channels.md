@@ -832,8 +832,8 @@ binding, such as a dealer's sales address. The message goes out from the
 organization's own domain: an organization can use a mailbox it already runs
 (the IMAP/SMTP install of Email Channel M2) for this, so counterparties see a
 sender they can verify. The first message to a counterparty the person has
-not approved, and any message not covered by a standing approval, waits on an
-approval request ([Interactive-Login-Requests.md § Approval requests](Interactive-Login-Requests.md#approval-requests-apr-areq1apr-areq4)).
+not approved, and any message the session holds no capability for, waits on an
+approval request ([Interactive-Login-Requests.md § Approval requests and session capabilities](Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-areq1apr-areq5)).
 Bounces and complaints suppress further sends to that address as they do for
 bound users.
 
