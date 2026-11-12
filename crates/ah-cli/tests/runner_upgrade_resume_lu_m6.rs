@@ -118,7 +118,10 @@ printf '%s' "$AH_RECORDER_IPC_SOCKET" > "$D/ipc.txt"
 resumed=0; prev=""; id=""
 for a in "$@"; do [ "$prev" = "--resume" ] && {{ resumed=1; id="$a"; }}; prev="$a"; done
 # Claude Code names its native session itself unless it resumes one.
-[ -z "$id" ] && id=$(cat /proc/sys/kernel/random/uuid)
+# `read` is a builtin: a native recorder that injects its command tracing into
+# the agent's shell intercepts an external `cat` (and answers with terminal
+# sequences), which made the name garbage on a host where the injection works.
+[ -z "$id" ] && read -r id < /proc/sys/kernel/random/uuid
 echo "native:$id" >> "$D/agent.log"
 # The resumed conversation is named on the composer's own footer, so a screen
 # drawn later still shows it (a clear would erase a line printed before it).

@@ -12,7 +12,12 @@
 //!   the session socket the old runner released, and it appends to the
 //!   session's `.ahr` as the next generation instead of starting a new one;
 //! * it writes its own manifest as `{session}.{generation}.json`, in the state
-//!   `running`, and removes it when it exits;
+//!   `running`, and removes it when the session ends (a Stop); an agent that
+//!   exits before the resume is confirmed (nothing here confirms it: the
+//!   stand-in agent draws no idle prompt) is a failed resume, so the runner
+//!   stands down instead (`specs/Live-Upgrades.md` § Failure and rollback): its
+//!   manifest stays, `final`, with its claim, for the runner that takes the
+//!   session back;
 //! * it refuses to start (and starts nothing) while the runner it replaces is
 //!   alive and has not written its final manifest, when it is not the next
 //!   generation, and when the hand-off file is readable by other users: the
@@ -187,9 +192,13 @@ fn the_new_runner_adopts_the_workspace_socket_and_recording() {
         status.success(),
         "the adopting runner exits cleanly: {status:?}"
     );
-    assert!(
-        !left.runners.join(format!("{SESSION}.2.json")).exists(),
-        "its manifest goes when it exits"
+    // The stand-in agent ended before any resume was confirmed: the runner
+    // stood down, leaving its final manifest for the runner that takes the
+    // session back.
+    assert_eq!(
+        read_json(&left.runners.join(format!("{SESSION}.2.json")))["state"],
+        "final",
+        "a runner that stands down writes its manifest final"
     );
     tree.teardown();
 
@@ -301,7 +310,36 @@ fn a_second_adopter_of_the_same_generation_is_refused_and_disturbs_nothing() {
     );
     assert!(first.wait().unwrap().success());
     assert!(
-        !left.runners.join(format!("{SESSION}.2.claim")).exists(),
-        "the claim goes with the runner"
+        left.runners.join(format!("{SESSION}.2.claim")).exists(),
+        "a runner that stands down keeps its claim for the runner that takes the session back"
     );
+}
+
+/// A request to end the session reaches an adopting runner before its resume is
+/// confirmed (a Stop, here `SIGTERM`): the session ends normally and the runner
+/// does not stand down, so nothing is left for a rollback that will not come.
+#[test]
+fn a_stop_ends_an_unconfirmed_adopter_normally_and_leaves_its_files_to_no_one() {
+    let left = Left::new(
+        "ah-adopt-",
+        serde_json::json!({"pid": 1, "runner_generation": 1, "state": "final"}),
+    );
+    let marker = left.world.path().join("child.out");
+    let script = format!("echo ran > '{}'; sleep 60", marker.display());
+    let mut command = left.adopt_command(&left.handoff(2, &script), 0o600);
+    let mut tree = ah_test_process_tree::ProcessTree::new("runner_adopt_stop");
+    let child = tree.spawn(&mut command).expect("start the adopting runner");
+    wait_for("the adopted child to run", || marker.exists());
+    wait_for("the adopter's manifest", || {
+        left.runners.join(format!("{SESSION}.2.json")).exists()
+    });
+    // SAFETY: signals the runner this test started.
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    let _ = child.wait();
+    assert!(
+        !left.runners.join(format!("{SESSION}.2.json")).exists(),
+        "a stopped session's manifest goes with its runner, as it did before the rollback existed"
+    );
+    assert!(!left.runners.join(format!("{SESSION}.2.claim")).exists());
+    tree.teardown();
 }
