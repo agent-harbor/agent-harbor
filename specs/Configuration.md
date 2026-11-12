@@ -1602,7 +1602,7 @@ claim-lifetime = "10m"
 
 - **Flag**: `--manager-claim-lifetime`. **ENV**: `AH_MANAGER_CLAIM_LIFETIME`.
 - **Precedence**: the standard chain; the server and the daemon read it from the host's layers.
-- **Validation**: a duration above zero. A zero lifetime would lapse every claim as it is taken
+- ☐ Proposed, for the operator. **Validation**: a duration above zero. A zero lifetime would lapse every claim as it is taken
   and cancel every evaluation before the Manager could reply. A zero or malformed value is
   logged, naming its layer, and the 10-minute default applies; like an `[inbox]` preference, it
   never keeps the server from starting.
@@ -1621,8 +1621,8 @@ self-answer = false   # true: the baseline Manager may answer its forks' questio
 
 The Manager's own questions, from the canonical session and from its forks, go to the
 operator's inbox and are not auto-answered. With `self-answer = true` the canonical session
-(the baseline) may answer a question raised by one of its forks when the fork's divergence
-passes the threshold below. Every such answer is recorded with the fork's divergence.
+(the baseline) may answer a question raised by one of its forks when the count of journal
+entries written since the fork meets the threshold below (☐ Open: as a minimum or a maximum). Every such answer is recorded with the fork's divergence.
 
 `manager.self-answer-journal-entries` is that threshold (operator decision, 2026-11-12): a
 count of the Manager Journal entries written since the fork was made. `0` answers every fork
@@ -1630,7 +1630,7 @@ question, even when no entry has been written since the fork, and is the value o
 operator's own experiment. ☐ Open: whether a value above `0` is a minimum or a maximum
 ([Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler),
 "The Manager's own waits"); the gate is not built until the operator rules.
-☐ Proposed: the default is `0`.
+☐ Proposed: the key's name, its flag and environment variable, and the default `0`.
 
 ```toml
 [manager]
