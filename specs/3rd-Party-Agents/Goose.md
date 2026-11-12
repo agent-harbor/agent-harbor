@@ -51,6 +51,12 @@ Goose documents sessions that primarily track conversation and basic context. Th
 
 - **Session creation**: Sessions may be created automatically when running commands
 - **Resume capability**: `goose session --resume` to continue the most recent session
+- **Resume by id**: `goose session --resume --session-id <id>` continues that
+  session; `--session-id` requires `--resume`, and `goose run` takes the same
+  pair (`crates/goose-cli/src/cli.rs` in the goose source). The id is the
+  session's row id in `sessions.db`. This is the recipe of Goose's entry in the
+  recovery capability registry (`crates/ah-recovery-capability`), where the
+  `ah goose` launcher supplies `session` or `run` itself.
 - **Named sessions**: `--name <NAME>` to create/resume identifiable sessions
 - **Path-based sessions**: `--path <PATH>` to scope session location
 - **Export/list/remove**: `goose session export|list|remove`

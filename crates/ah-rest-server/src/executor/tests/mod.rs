@@ -468,7 +468,7 @@ fn resumed_runtime_uses_exact_native_resume_args_without_nested_workspace_creati
     .with_resume_identifier(thread_id)
     .with_extra_args(["--model", "gpt-test"]);
 
-    let args = resumed_agent_cli_args(&config);
+    let args = resumed_agent_cli_args(&config).expect("codex resumes by thread id");
     std::fs::write(&log, format!("agent=codex args={args:?}\n")).expect("write test log");
     assert_eq!(resumed_agent_cli_name(&config.agent_type).unwrap(), "codex");
     // The seeded rollout, for the launcher to carry into the CODEX_HOME
@@ -503,22 +503,33 @@ fn resumed_runtime_uses_exact_native_resume_args_without_nested_workspace_creati
     );
 }
 
-/// A dormant session resumes under the agent CLI it was launched with:
-/// the resume machinery's name-to-type mapping and the relaunch's
-/// type-to-name mapping agree for every agent with a session writer.
+/// A dormant session resumes under the agent CLI it was launched with: the
+/// canonical software-to-type conversion and the relaunch's launcher word
+/// (the registry recipe's program) agree for every agent with a session
+/// writer.
 #[test]
 #[serial_test::parallel(env)]
 fn resumed_agent_cli_name_round_trips_the_resume_mapping() {
-    for name in [
-        "claude", "codex", "goose", "opencode", "gemini", "qwen", "grok", "agy",
+    use ah_domain_types::AgentSoftware;
+    for software in [
+        AgentSoftware::Claude,
+        AgentSoftware::Codex,
+        AgentSoftware::Goose,
+        AgentSoftware::Opencode,
+        AgentSoftware::Gemini,
+        AgentSoftware::Qwen,
+        AgentSoftware::Grok,
+        AgentSoftware::AntiGravity,
     ] {
-        let agent_type = crate::resume_machinery::agent_type_for_name(name);
+        let agent_type = AgentType::for_software(software);
         assert_eq!(
             resumed_agent_cli_name(&agent_type).unwrap(),
-            name,
+            software.cli_arg(),
             "{agent_type:?}"
         );
     }
+    assert!(resumed_agent_cli_name(&AgentType::Unknown("custom".into())).is_err());
+    assert!(resumed_agent_cli_name(&AgentType::MockAgent).is_err());
 }
 
 /// A provisioned workspace is handed over to exactly one continuation.
@@ -4488,11 +4499,13 @@ async fn a_resumed_session_relaunches_under_its_tasks_stored_launch_envelope() -
     let plain_session = insert(&plain, None).await?;
 
     let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    // Gemini resumes by its native session id (the registry's recipe).
     let config = ah_core::AgentLaunchConfig::new_for_fork(
         AgentType::Gemini,
         "/workspace/resumed".into(),
         "/workspace/resumed/.gemini/session.json".into(),
-    );
+    )
+    .with_resume_identifier("gemini-session-1");
 
     let inputs = executor.resumed_launch_inputs(&reviewer, &config).await?;
     log.record(format!("{inputs:?}"));
@@ -4539,7 +4552,10 @@ async fn a_resumed_session_relaunches_under_its_tasks_stored_launch_envelope() -
     // No envelope: the relaunch is exactly what it always was, except that
     // no session inherits the daemon's own telemetry variables.
     let inputs = executor.resumed_launch_inputs(&plain_session, &config).await?;
-    assert_eq!(inputs.extra_cli_args, resumed_agent_cli_args(&config));
+    assert_eq!(
+        inputs.extra_cli_args,
+        resumed_agent_cli_args(&config).unwrap()
+    );
     assert_eq!(
         inputs.env_remove,
         ah_otel::LAUNCHER_SCOPED_VARIABLES.to_vec()
@@ -5308,7 +5324,7 @@ async fn a_relaunch_delivers_the_pending_turn_in_the_sessions_output_mode() -> a
         );
         assert_eq!(
             inputs.extra_cli_args,
-            resumed_agent_cli_args(&resumed(None))
+            resumed_agent_cli_args(&resumed(None)).unwrap()
         );
     }
 
@@ -5360,7 +5376,7 @@ fn a_branch_child_launch_resumes_its_seeded_session() -> anyhow::Result<()> {
         "disable".to_string(),
     ];
 
-    append_branch_resume_launch(&mut env_vars, &mut extra_cli_args, &resume);
+    append_branch_resume_launch(&mut env_vars, &mut extra_cli_args, &resume)?;
 
     assert_eq!(
         env_vars, operator_env,
@@ -5407,8 +5423,9 @@ fn resumed_launches_keep_home_and_name_the_seeded_session() {
         ),
         (
             AgentType::Grok,
-            "/ws/.grok/sessions/%2Fws/0199f1c2/chat_history.jsonl",
-            Some("0199f1c2"),
+            "/ws/.grok/sessions/%2Fws/0199f1c2-0000-7000-8000-000000000003/chat_history.jsonl",
+            // Grok resumes by its session UUID (the registry's id format).
+            Some("0199f1c2-0000-7000-8000-000000000003"),
         ),
         (
             AgentType::OpenCode,
@@ -5429,7 +5446,7 @@ fn resumed_launches_keep_home_and_name_the_seeded_session() {
         );
         let mut env_vars = vec![("HOME".to_string(), "/home/operator".to_string())];
         let mut extra_cli_args = Vec::new();
-        append_branch_resume_launch(&mut env_vars, &mut extra_cli_args, &resume);
+        append_branch_resume_launch(&mut env_vars, &mut extra_cli_args, &resume).unwrap();
         assert_eq!(
             env_vars,
             [("HOME".to_string(), "/home/operator".to_string())],
@@ -5446,7 +5463,7 @@ fn resumed_launches_keep_home_and_name_the_seeded_session() {
         );
         assert_eq!(
             extra_cli_args[separator + 1..],
-            resume.to_cli_args()[..extra_cli_args.len() - separator - 1],
+            resume.to_cli_args().unwrap()[..extra_cli_args.len() - separator - 1],
             "{agent:?}: the native resume arguments follow"
         );
     }
@@ -15050,6 +15067,7 @@ async fn a_session_never_inherits_the_daemons_telemetry_table() -> anyhow::Resul
             workspace.to_path_buf(),
             workspace.join(".gemini/session.json"),
         )
+        .with_resume_identifier("gemini-session-1")
     };
 
     // Repository B: no table anywhere in its configuration.

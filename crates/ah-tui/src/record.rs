@@ -1265,23 +1265,15 @@ fn agent_reported_model_event(
 // any tool/thought/message RecAgentEvents.
 
 /// Map the recorder's `--agent-software` value onto the [`AgentType`] used by the
-/// native session-file watchers. Returns `None` for agents without a watcher.
+/// native session-file watchers: the canonical conversion
+/// (`AgentType::from_software`), for the agents that have a watcher. Muse and
+/// the Cursor store have none yet, so they get no watcher.
 fn agent_software_to_watcher_agent_type(
     software: AgentSoftware,
 ) -> Option<ah_core::observed_events::AgentType> {
     use ah_core::observed_events::AgentType;
-    Some(match software {
-        AgentSoftware::Claude => AgentType::ClaudeCode,
-        AgentSoftware::Codex => AgentType::Codex,
-        AgentSoftware::Goose => AgentType::Goose,
-        AgentSoftware::Opencode => AgentType::OpenCode,
-        AgentSoftware::Grok => AgentType::Grok,
-        AgentSoftware::Gemini => AgentType::Gemini,
-        AgentSoftware::Qwen => AgentType::Qwen,
-        AgentSoftware::Copilot => AgentType::Copilot,
-        AgentSoftware::AntiGravity => AgentType::AntiGravity,
-        _ => return None,
-    })
+    AgentType::from_software(software)
+        .filter(|agent_type| !matches!(agent_type, AgentType::Muse | AgentType::Cursor))
 }
 
 fn remote_command_exec_socket() -> Option<std::ffi::OsString> {

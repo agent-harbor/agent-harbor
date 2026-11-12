@@ -185,7 +185,7 @@ async fn e2e_claude_code_fork_conversation_history() {
     );
 
     // Verify the CLI args include --resume
-    let cli_args = forked.launch_config.to_cli_args();
+    let cli_args = forked.launch_config.to_cli_args().expect("the resume renders");
     assert!(
         cli_args.contains(&"--resume".to_string()),
         "CLI args should contain --resume"
@@ -323,9 +323,14 @@ async fn e2e_claude_code_fork_at_different_indices() {
     // found", so a fork with no history is launched fresh with the prompt.
     assert!(!forked_0.launch_config.resume_mode);
     assert!(
-        !forked_0.launch_config.to_cli_args().iter().any(|arg| arg == "--resume"),
+        !forked_0
+            .launch_config
+            .to_cli_args()
+            .expect("the resume renders")
+            .iter()
+            .any(|arg| arg == "--resume"),
         "{:?}",
-        forked_0.launch_config.to_cli_args()
+        forked_0.launch_config.to_cli_args().expect("the resume renders")
     );
 
     // Test forking at index 2 (first two events: agent message + Write)

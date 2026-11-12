@@ -10,6 +10,7 @@ pub mod inventory;
 pub mod launch;
 pub mod model_check;
 pub mod production_inventory;
+pub mod recovery_registry_report;
 pub mod requirements;
 pub mod runtime;
 
@@ -33,6 +34,10 @@ pub use model_check::{
 pub use production_inventory::{
     PRODUCTION_LAUNCH_INVENTORY, ProductionLaunchClassification, ProductionLaunchInventoryEntry,
     ProductionLaunchSurface, validate_production_launch_inventory,
+};
+pub use recovery_registry_report::{
+    RegistryCapabilityRow, registry_capability_rows, render_registry_capability_report_markdown,
+    validate_inventory_against_registry,
 };
 pub use requirements::{
     REQUIREMENT_TEST_MANIFEST, RequirementOwner, RequirementOwnerStatus, RequirementTestMapping,

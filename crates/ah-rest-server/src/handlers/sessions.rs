@@ -789,20 +789,16 @@ impl MaterializedBranchSnapshotProvider {
     }
 }
 
+/// The agent type a branched session's history is forked for: the canonical
+/// agent type of `choice`'s software ([`CoreAgentType::from_software`]), when
+/// the production forker has a session writer for it
+/// (`ah_agents::register_production_session_writers`). Whether the child then
+/// resumes or replays is the recovery capability registry's answer
+/// (`ah_core::agent_restore_support`): `agy`, for one, has a writer for its
+/// transcript and is restored by prompt replay.
 pub(crate) fn native_fork_agent_type(choice: &AgentChoice) -> Option<CoreAgentType> {
-    match choice.agent.software {
-        AgentSoftware::Claude => Some(CoreAgentType::ClaudeCode),
-        AgentSoftware::Codex => Some(CoreAgentType::Codex),
-        AgentSoftware::Goose => Some(CoreAgentType::Goose),
-        AgentSoftware::Opencode => Some(CoreAgentType::OpenCode),
-        AgentSoftware::Grok => Some(CoreAgentType::Grok),
-        AgentSoftware::Gemini => Some(CoreAgentType::Gemini),
-        AgentSoftware::Qwen => Some(CoreAgentType::Qwen),
-        // `agy` cannot resume a fork; the forker writes its transcript and
-        // restores it by prompt replay (`ah_core::agent_restore_support`).
-        AgentSoftware::AntiGravity => Some(CoreAgentType::AntiGravity),
-        _ => None,
-    }
+    CoreAgentType::from_software(choice.agent.software)
+        .filter(ah_agents::session_writer_registry::has_production_session_writer)
 }
 
 /// The native session the forker seeded for a branched session.

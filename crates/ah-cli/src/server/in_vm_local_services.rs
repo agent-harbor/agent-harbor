@@ -4303,15 +4303,22 @@ fn native_session_file_matches_launch_filters(
     expected_cwd: Option<&Path>,
     session_start_cutoff: Option<std::time::SystemTime>,
 ) -> bool {
-    let agent_type = match agent {
-        AgentSoftware::Claude => ah_core::observed_events::AgentType::ClaudeCode,
-        AgentSoftware::Codex => ah_core::observed_events::AgentType::Codex,
-        AgentSoftware::Goose => ah_core::observed_events::AgentType::Goose,
-        AgentSoftware::Opencode => ah_core::observed_events::AgentType::OpenCode,
-        AgentSoftware::Grok => ah_core::observed_events::AgentType::Grok,
-        AgentSoftware::Copilot => ah_core::observed_events::AgentType::Copilot,
-        AgentSoftware::AntiGravity => ah_core::observed_events::AgentType::AntiGravity,
-        _ => return expected_cwd.is_none() && session_start_cutoff.is_none(),
+    // The canonical conversion, for the agents whose native session files
+    // this upload discovers (`native_session_file_belongs_to_agent`).
+    use ah_core::observed_events::AgentType;
+    let Some(agent_type) = AgentType::from_software(agent).filter(|agent_type| {
+        matches!(
+            agent_type,
+            AgentType::ClaudeCode
+                | AgentType::Codex
+                | AgentType::Goose
+                | AgentType::OpenCode
+                | AgentType::Grok
+                | AgentType::Copilot
+                | AgentType::AntiGravity
+        )
+    }) else {
+        return expected_cwd.is_none() && session_start_cutoff.is_none();
     };
     match (expected_cwd, session_start_cutoff) {
         (Some(expected_cwd), Some(cutoff)) => {

@@ -228,11 +228,14 @@ impl InstallTarget {
         rearm_prompt: Option<&str>,
     ) -> Result<String> {
         match self {
-            Self::ClaudeCode(_) => Ok(session_store::claude_resume_command(
+            Self::ClaudeCode(_) => session_store::claude_resume_command(
                 required_cwd(identity)?,
                 &identity.session_id,
                 rearm_prompt,
-            )),
+            )
+            .map_err(|error| {
+                anyhow::anyhow!("cannot print the Claude Code resume command: {error}")
+            }),
         }
     }
 }

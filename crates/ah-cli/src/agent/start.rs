@@ -523,22 +523,16 @@ pub(crate) fn launch_config_is_one_shot(agent: AgentSoftware, config: &AgentLaun
 
 pub(crate) fn notification_agent_type(agent: AgentSoftware) -> Option<ah_core::AgentType> {
     use ah_core::AgentType;
-    Some(match agent {
-        AgentSoftware::Claude => AgentType::ClaudeCode,
-        AgentSoftware::Codex | AgentSoftware::CloudCodex => AgentType::Codex,
-        AgentSoftware::Gemini => AgentType::Gemini,
-        AgentSoftware::Qwen => AgentType::Qwen,
-        AgentSoftware::Opencode => AgentType::OpenCode,
-        AgentSoftware::Goose => AgentType::Goose,
-        AgentSoftware::Grok => AgentType::Grok,
-        AgentSoftware::Copilot => AgentType::Copilot,
-        AgentSoftware::AntiGravity => AgentType::AntiGravity,
-        // No capability row verifies Muse yet (its question and stream
-        // tiers are campaign M8/M9 work), so every lookup degrades to
-        // "unverified"; the arm keys those lookups by the agent's own name.
-        AgentSoftware::Muse => AgentType::Muse,
-        _ => return None,
-    })
+    // Cloud Codex runs the Codex agent, whose capability rows it shares.
+    let software = match agent {
+        AgentSoftware::CloudCodex => AgentSoftware::Codex,
+        other => other,
+    };
+    // The canonical conversion. No capability row verifies Muse yet (its
+    // question and stream tiers are campaign M8/M9 work), so every lookup
+    // degrades to "unverified"; the arm keys those lookups by the agent's own
+    // name. The Cursor store has no capability rows.
+    AgentType::from_software(software).filter(|agent_type| *agent_type != AgentType::Cursor)
 }
 
 /// The first-response `ah agent monitor` bootstrap for this launch (Agent
