@@ -232,6 +232,27 @@ mod tests {
         assert!(ledger.sub_agents, "the ledger reads them");
     }
 
+    /// Where the ledger runs, a recording starts with its classes
+    /// unobservable, with or without the sub-agent hooks: they become known
+    /// only once the ledger has read the agent's main transcript, never
+    /// because the ledger is running. A launch whose transcript the watcher
+    /// never forwards (a resumed one left in its pre-spawn baseline) must not
+    /// publish zero background work (issue 2026-11-11, ledger-sourced
+    /// sessions report no background work their screens show).
+    #[test]
+    fn the_ledger_classes_start_unobservable() {
+        for hook_sub_agents in [false, true] {
+            let (claude, classes) =
+                activity_observability(Some("claude"), &with_relay(), true, hook_sub_agents);
+            assert_eq!(
+                claude,
+                ah_agent_activity::Observability::none(),
+                "hooks {hook_sub_agents}: nothing is known before the ledger reads"
+            );
+            assert_eq!(classes, TreeClasses::default(), "the tree feeds neither");
+        }
+    }
+
     /// Claude Code's ledger owns both classes: the tree feeds neither, even with
     /// relays, and the ledger observes them. The tree adds no `background` an
     /// agent's declaration does not observe (agy's stays its own child).
