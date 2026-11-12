@@ -1588,7 +1588,7 @@ cap on an estimate's lifetime when it has one: a longer estimate acts at `acting
 (operator decision, 2026-11-11). The cap holds under every `auto-answer-timing`: under
 `cache-deadline` a deadline later than the acting point is not waited for (operator decision,
 2026-11-12). `acting-bias` applies only to re-planning an item after an evaluation that deferred; the
-first evaluation is always at the acting point.
+first evaluation is always planned no later than the acting point.
 
 `manager.claim-lifetime` is how long a Manager's claim on an inbox item lasts, and how long the
 evaluation scheduler waits for the Manager's reply before it cancels the evaluation and retries

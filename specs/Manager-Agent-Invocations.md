@@ -149,7 +149,7 @@ system fills with the situation's context. Conventions:
 
 ### The evaluation prompt
 
-The evaluation scheduler
+☐ Not built yet. The evaluation scheduler
 ([Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler))
 evaluates a waiting item with the two invocations above: a heartbeat decision for an ended turn,
 and an implementer question for a question. Its prompt tells the Manager the following

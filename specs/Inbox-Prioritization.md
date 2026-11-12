@@ -792,14 +792,15 @@ evaluated by the server's
 [evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler) (operator
 decision, 2026-11-10):
 
-| Value            | Evaluated                                                                                                                                                                                       |
-| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `elapsed`        | At `time-to-answer` after the item entered the inbox, or when an explicit autonomy curve schedules it ([answering timeline](Agent-Question-Automation.md#the-answering-timeline)). The default. |
-| `cache-deadline` | At `deadline − fire margin` if the user has not answered by then and that is no later than the acting point; otherwise as `elapsed`.                                                            |
-| `earliest`       | At whichever of the two comes first.                                                                                                                                                            |
+| Value            | Evaluated                                                                                                                                                                                                                                       |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `elapsed`        | First at the acting point ([Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler)); after an evaluation that defers, where the autonomy curve reaches the acting bias, and at its later changes. The default. |
+| `cache-deadline` | At `deadline − fire margin` if the user has not answered by then and that is no later than the acting point; otherwise as `elapsed`, and a later deadline is still evaluated if the item still waits.                                           |
+| `earliest`       | At whichever of the two comes first.                                                                                                                                                                                                            |
 
-In every mode the item's first evaluation comes no later than its acting point,
-within `manager.acting-lifetime` of its entry (operator decision, 2026-11-12;
+In every mode the item's first evaluation is planned no later than its acting
+point, within `manager.acting-lifetime` of its entry on the elapsed schedule (time
+held excluded) (operator decision, 2026-11-12;
 [Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler)):
 a cache deadline later than that is not waited for.
 
