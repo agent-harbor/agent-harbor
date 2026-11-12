@@ -4210,7 +4210,7 @@ Response `200 OK`:
 }
 ```
 
-☐ `evaluation` (not built yet) says whether the evaluation scheduler runs
+`evaluation` says whether the evaluation scheduler runs
 ([Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler)).
 When it does not, `reason` says why, the same reason the server logs
 (operator decision, 2026-11-12): the operator sees it in the status, not

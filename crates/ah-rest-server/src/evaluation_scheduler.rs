@@ -1109,11 +1109,122 @@ impl Drop for FinishedReport {
     }
 }
 
-/// Start the scheduler when the server was given a Manager LLM; `None`
-/// otherwise.
+/// Whether the evaluation scheduler runs, and when it does not, why: the
+/// `evaluation` field of `GET /api/v1/manager/status`
+/// (`specs/REST-Service/API.md` § Manager Status; operator decision,
+/// 2026-11-12: the operator sees the reason in the status, not only in the
+/// log).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct EvaluationStatus {
+    /// Whether the scheduler runs.
+    pub running: bool,
+    /// Why it does not; absent while it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<EvaluationStatusReason>,
+}
+
+/// Why the evaluation scheduler does not run.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct EvaluationStatusReason {
+    /// `no_manager_agent`, `manager_agent_invalid`,
+    /// `manager_agent_not_installed` or `manager_session_unavailable`.
+    pub code: String,
+    /// The agent the reason is about, as `--agent` spells it, when there is
+    /// one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// The text the server logs.
+    pub message: String,
+}
+
+impl EvaluationStatusReason {
+    fn new(code: &str, agent: Option<String>, message: String) -> Self {
+        Self {
+            code: code.to_string(),
+            agent,
+            message: format!("{message}; no item is evaluated"),
+        }
+    }
+}
+
+/// Why the server's configuration gives it no Manager agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManagerAgentUnresolved {
+    /// The configuration was read, and resolves to no usable agent.
+    NoAgent(ah_core::agent_selection::NoManagerAgent),
+    /// The configuration could not be read: a layer did not load, or set
+    /// `manager.agent` or `manager.model` to a value of the wrong type.
+    /// Reported as `manager_agent_invalid`, with the loader's message.
+    Unreadable(String),
+}
+
+/// Whether this server's evaluation scheduler runs: it does when a Manager
+/// is installed ([`ManagerEvaluationSlot`]). Otherwise the reason is what the
+/// server's configuration resolved `manager.agent` to
+/// ([`ServerConfig::manager_agent`](crate::config::ServerConfig::manager_agent)):
+/// no agent, an agent `--agent` does not accept, or one whose CLI is not
+/// installed. An agent that resolves is still no Manager while the server
+/// does not start a Manager session for it.
+pub fn evaluation_status(state: &AppState) -> EvaluationStatus {
+    use ah_core::agent_selection::NoManagerAgent;
+    if state.config.manager_evaluation.get().is_some() {
+        return EvaluationStatus {
+            running: true,
+            reason: None,
+        };
+    }
+    let reason = match &state.config.manager_agent {
+        Some(Err(ManagerAgentUnresolved::Unreadable(error))) => EvaluationStatusReason::new(
+            "manager_agent_invalid",
+            None,
+            format!("the `[manager]` configuration could not be read: {error}"),
+        ),
+        Some(Err(ManagerAgentUnresolved::NoAgent(
+            no_agent @ NoManagerAgent::NoDefaultAgent(_),
+        ))) => EvaluationStatusReason::new("no_manager_agent", None, no_agent.to_string()),
+        Some(Err(ManagerAgentUnresolved::NoAgent(no_agent @ NoManagerAgent::Invalid(_)))) => {
+            EvaluationStatusReason::new("manager_agent_invalid", None, no_agent.to_string())
+        }
+        Some(Err(ManagerAgentUnresolved::NoAgent(
+            no_agent @ NoManagerAgent::NotInstalled { agent },
+        ))) => EvaluationStatusReason::new(
+            "manager_agent_not_installed",
+            Some(agent.cli_arg().to_string()),
+            no_agent.to_string(),
+        ),
+        Some(Ok(choice)) => EvaluationStatusReason::new(
+            "manager_session_unavailable",
+            Some(choice.agent.cli_arg().to_string()),
+            format!(
+                "`manager.agent` resolves to {}, but this server does not start a Manager \
+                 session yet",
+                choice.agent.cli_arg()
+            ),
+        ),
+        None => EvaluationStatusReason::new(
+            "manager_session_unavailable",
+            None,
+            "this server was started without a Manager configuration".to_string(),
+        ),
+    };
+    EvaluationStatus {
+        running: false,
+        reason: Some(reason),
+    }
+}
+
+/// Start the scheduler when the server was given a Manager; `None`
+/// otherwise, after logging why ([`evaluation_status`]).
 pub fn start_evaluation_scheduler(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
     let Some(setup) = state.config.manager_evaluation.get() else {
-        tracing::info!("no Manager LLM is configured: the evaluation scheduler does not run");
+        if let Some(reason) = evaluation_status(state).reason {
+            tracing::warn!(
+                code = %reason.code,
+                agent = reason.agent.as_deref().unwrap_or(""),
+                "the evaluation scheduler does not run: {}",
+                reason.message
+            );
+        }
         return None;
     };
     let evaluator = Arc::new(ManagerItemEvaluator::new(state.clone(), &setup));

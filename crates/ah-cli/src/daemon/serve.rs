@@ -319,6 +319,52 @@ pub(super) fn configured_inbox_settings() -> ah_rest_server::inbox::InboxSetting
     })
 }
 
+/// The Manager agent and model the server's Manager session would run
+/// (`manager.agent`, `manager.model`; `specs/Configuration.md` → `[manager]`
+/// Section), resolved from the host's layers against the agents installed
+/// here, or why there is none. The server reports the reason in
+/// `GET /api/v1/manager/status` and logs it; it starts either way (operator
+/// decision, 2026-11-12).
+pub(super) fn configured_manager_agent() -> Result<
+    ah_core::agent_selection::ManagerAgentChoice,
+    ah_rest_server::evaluation_scheduler::ManagerAgentUnresolved,
+> {
+    use ah_rest_server::evaluation_scheduler::ManagerAgentUnresolved;
+    let config = crate::config::load_config(None, None, None)
+        .map_err(|err| ManagerAgentUnresolved::Unreadable(format!("{err:#}")))?;
+    crate::manager_session_agent::resolve_manager_agent(
+        None,
+        None,
+        &config,
+        &ah_core::agent_selection::agent_cli_is_installed,
+    )
+    .map_err(|err| ManagerAgentUnresolved::Unreadable(format!("{err:#}")))?
+    .map_err(ManagerAgentUnresolved::NoAgent)
+}
+
+/// The Managers' claims, lasting `manager.claim-lifetime` (default 10
+/// minutes; `specs/Configuration.md` → `[manager]` Section). A value that is
+/// not a duration, or is zero, is logged naming its layer, and the default
+/// applies: like an `[inbox]` preference, it never keeps the server from
+/// starting.
+pub(super) fn configured_inbox_claims() -> ah_rest_server::inbox_claims::InboxClaims {
+    use ah_rest_server::inbox_claims::InboxClaims;
+    let lifetime = crate::config::load_config(None, None, None).and_then(|config| {
+        crate::manager_session_agent::layered_claim_lifetime(&config.provenance)
+    });
+    match lifetime {
+        Ok(Some(lifetime)) => InboxClaims::with_lifetime(lifetime),
+        Ok(None) => InboxClaims::default(),
+        Err(err) => {
+            warn!(
+                error = %format!("{err:#}"),
+                "manager.claim-lifetime: the 10-minute default applies"
+            );
+            InboxClaims::default()
+        }
+    }
+}
+
 pub(super) fn load_daemon_rendezvous_url() -> Option<String> {
     let paths = config_core::paths::discover_paths(None);
     match config_core::load_all(&paths, None) {
