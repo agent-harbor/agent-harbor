@@ -437,6 +437,9 @@ pub struct OpenCodeSessionWatcher {
     /// ([`SessionFileWatcher::prepare_complete_read`]): a SQLite scan that
     /// fails then ends the read instead of being retried on the next poll.
     complete_read: bool,
+    /// Messages created before this time (Unix ms) are the session's history
+    /// ([`Self::with_history_before`]): their parts are never emitted.
+    history_before_ms: Option<u64>,
     /// Shutdown signal sender
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
@@ -518,6 +521,14 @@ impl WatchProgress {
     }
 }
 
+/// How the 1.1.x JSON store's watch loop starts: from the end, and where the
+/// session's history ends ([`OpenCodeSessionWatcher::with_history_before`]).
+#[derive(Debug, Clone, Copy)]
+struct JsonWatchMode {
+    start_from_end: bool,
+    history_before_ms: Option<u64>,
+}
+
 /// How the SQLite watch loop reads the store: whether it skips what is
 /// already there, and whether the store is complete
 /// ([`OpenCodeSessionWatcher::complete_read`]).
@@ -525,6 +536,8 @@ impl WatchProgress {
 struct SqliteWatchMode {
     start_from_end: bool,
     complete_read: bool,
+    /// [`OpenCodeSessionWatcher::with_history_before`], Unix ms.
+    history_before_ms: Option<u64>,
 }
 
 /// The outcome of one scan of the OpenCode SQLite store.
@@ -704,6 +717,24 @@ impl OpenCodeSessionWatcher {
         Self::new_with_session_id(session_path, None)
     }
 
+    /// Treat every message created before `boundary` as the session's
+    /// history: its parts are never emitted, whenever the watcher reads them,
+    /// and only messages created since are. A recorder that follows a
+    /// session a launch continues (`opencode --session <id>`, `--continue`)
+    /// sets it to the launch's start, so the conversation the session already
+    /// held is not this launch's, and nothing the resumed agent writes is
+    /// lost however late the watcher starts (`start(true)` would drop what it
+    /// wrote before the watcher's first scan). The session's header is still
+    /// emitted.
+    #[must_use]
+    pub fn with_history_before(mut self, boundary: std::time::SystemTime) -> Self {
+        self.history_before_ms = boundary
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|since| u64::try_from(since.as_millis()).ok());
+        self
+    }
+
     /// Create a watcher pinned to one session in a shared SQLite store.
     ///
     /// OpenCode's stable format keeps all sessions in `opencode.db`. Callers
@@ -740,6 +771,7 @@ impl OpenCodeSessionWatcher {
             running: Arc::new(AtomicBool::new(false)),
             progress: WatchProgress::default(),
             complete_read: false,
+            history_before_ms: None,
             shutdown_tx: None,
         }
     }
@@ -836,8 +868,12 @@ impl OpenCodeSessionWatcher {
         progress: WatchProgress,
         event_tx: mpsc::Sender<SessionFileEvent>,
         mut shutdown_rx: mpsc::Receiver<()>,
-        start_from_end: bool,
+        mode: JsonWatchMode,
     ) {
+        let JsonWatchMode {
+            start_from_end,
+            history_before_ms,
+        } = mode;
         // Wait for session file to exist and read session ID
         let session = loop {
             if !running.load(Ordering::Relaxed) {
@@ -982,6 +1018,9 @@ impl OpenCodeSessionWatcher {
 
             // Process each message
             for message in &messages {
+                // A message of the session's history (`with_history_before`)
+                // has its parts read only to be marked seen.
+                let history = history_before_ms.is_some_and(|before| message.time.created < before);
                 // Read parts for this message
                 let part_dir = part_base.join(&message.id);
                 let mut parts = Vec::new();
@@ -1003,6 +1042,13 @@ impl OpenCodeSessionWatcher {
 
                 // Process new parts, and tool parts that moved on
                 for part in parts {
+                    if history {
+                        seen_parts.entry(part.id.clone()).or_insert(SeenJsonPart {
+                            tool_lifecycle: Self::json_tool_lifecycle(&part),
+                            tool_use_emitted: true,
+                        });
+                        continue;
+                    }
                     let events =
                         Self::json_part_events(message, &part, &mut seen_parts, event_index);
                     for event in events {
@@ -1582,6 +1628,7 @@ impl OpenCodeSessionWatcher {
         start_from_end: bool,
         event_index: &mut u64,
         header_for: &mut Option<String>,
+        history_before_ms: Option<u64>,
     ) -> SessionWatcherResult<SqliteScan> {
         // Reopened on every poll: the untrusted-database hardening applies,
         // without the whole-file `quick_check` an every-poll reopen cannot
@@ -1657,7 +1704,7 @@ impl OpenCodeSessionWatcher {
 
         let mut message_stmt = conn
             .prepare(
-                "SELECT id, data FROM message \
+                "SELECT id, data, time_created FROM message \
                  WHERE session_id = ?1 \
                  ORDER BY time_created, id",
             )
@@ -1685,6 +1732,13 @@ impl OpenCodeSessionWatcher {
                     }
                 })?;
             let role = message_json["role"].as_str().unwrap_or("assistant");
+            // A message of the session's history (`with_history_before`):
+            // its parts are recorded as seen, never projected.
+            let message_created_ms = message_row.get::<_, Option<i64>>(2).ok().flatten();
+            let history = history_before_ms.is_some_and(|before| {
+                message_created_ms
+                    .is_some_and(|created| u64::try_from(created).unwrap_or(0) < before)
+            });
 
             let mut part_stmt = conn
                 .prepare(
@@ -1741,7 +1795,7 @@ impl OpenCodeSessionWatcher {
                 let previous_tool_use_emitted =
                     seen_parts.get(&identity).is_some_and(|seen| seen.tool_use_emitted);
 
-                if start_from_end {
+                if start_from_end || history {
                     // Baseline pass: remember both the bytes and the logical
                     // lifecycle stage we are choosing to ignore. A pending
                     // baseline call may still advance to a result later.
@@ -1833,6 +1887,7 @@ impl OpenCodeSessionWatcher {
         let SqliteWatchMode {
             start_from_end,
             complete_read,
+            history_before_ms,
         } = mode;
         // Logical row/call identity -> the exact payload, highest lifecycle,
         // and whether this watcher actually emitted the call's ToolUse.
@@ -1880,6 +1935,7 @@ impl OpenCodeSessionWatcher {
                 skip_existing,
                 &mut event_index,
                 &mut header_for,
+                history_before_ms,
             ) {
                 Ok(scan) => {
                     first_read = false;
@@ -2230,6 +2286,7 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
         let running = self.running.clone();
         let progress = self.progress.clone();
         let complete_read = self.complete_read;
+        let history_before_ms = self.history_before_ms;
 
         // Detect format: 1.2.x uses SQLite DBs; 1.1.x uses
         // storage/session/{projectID}/ses_*.json path structure.
@@ -2254,6 +2311,7 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
                     SqliteWatchMode {
                         start_from_end,
                         complete_read,
+                        history_before_ms,
                     },
                 )
                 .await;
@@ -2271,7 +2329,10 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
                     progress,
                     event_tx,
                     shutdown_rx,
-                    start_from_end,
+                    JsonWatchMode {
+                        start_from_end,
+                        history_before_ms,
+                    },
                 )
                 .await;
             });
@@ -3397,6 +3458,7 @@ mod tests {
                 // These scans follow tool parts; the session's header is
                 // covered by `the_sqlite_watcher_emits_the_session_header_once`.
                 &mut Some("ses_tools".to_string()),
+                None,
             )
             .unwrap_or_else(|error| {
                 panic!(
@@ -4071,6 +4133,7 @@ mod tests {
                     false,
                     &mut 0,
                     &mut None,
+                    None,
                 )
                 .expect("poll the store");
                 assert!(!scan.events.is_empty(), "the poll read the session");
@@ -4139,7 +4202,7 @@ mod tests {
         let mut seen = HashMap::new();
         let mut index = 0;
         let Err(scan_error) = OpenCodeSessionWatcher::read_latest_sqlite_events(
-            &db_path, None, &mut seen, false, &mut index, &mut None,
+            &db_path, None, &mut seen, false, &mut index, &mut None, None,
         ) else {
             panic!("the polling read must refuse the planted view");
         };
@@ -4609,6 +4672,7 @@ mod tests {
             false,
             &mut index,
             &mut header_for,
+            None,
         )
         .expect("first scan");
         assert!(
@@ -4635,6 +4699,7 @@ mod tests {
             false,
             &mut index,
             &mut header_for,
+            None,
         )
         .expect("second scan");
         assert!(
@@ -4658,6 +4723,7 @@ mod tests {
             true,
             &mut index,
             &mut header_for,
+            None,
         )
         .expect("third scan");
         assert_eq!(
@@ -4684,6 +4750,7 @@ mod tests {
             false,
             &mut 0,
             &mut None,
+            None,
         )
         .expect("scan");
         let SessionEntryType::SessionHeader {

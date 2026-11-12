@@ -125,6 +125,10 @@ ah-cred-test-server = { path = "../ah-cred-test-server" }
 ah-credentials = { path = ".", features = ["test-support"] }
 config-core = { path = "../config-core" }
 proptest = "1.6"
+# CRED-AREQ10's guard tests mutate process-global env vars (NEXTEST,
+# AH_TEST_HARNESS, AH_DEV_MODE, the override sentinel); `#[serial]` keeps them
+# from interleaving with each other under a plain (non-nextest) test runner.
+serial_test = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
 # Captures the credential shim's log lines in its tests (no secret may reach them).

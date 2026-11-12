@@ -15,7 +15,12 @@ the crate our change touches, `gamma` depends on it, `beta` is unrelated. The
 remote rejects a push on demand, which stands in for losing the race to
 another pusher; a second clone plays that other pusher. Every push compiles
 into a fresh target directory, so cargo's `Checking <crate>` lines name
-exactly the crates the gate asked clippy to lint.
+exactly the crates the gate asked clippy to lint. `RetryNarrowingTests` push
+the same way in a fixture shaped like the repository where it once defeated
+the narrowing (a run-time `..` path, a dev-dependency chain), and
+`DecisionReportTests` with the repository's own hook configuration, whose
+report shows the gate's decision on a passing push too.
+`CompileTimeReaderTests` pin which `..` literals count as compile-time reads.
 """
 
 from __future__ import annotations
@@ -287,6 +292,82 @@ class HookInputTests(unittest.TestCase):
         self.assertIn(".pre-commit-config.yaml", gate.HOOK_INPUTS)
 
 
+class CompileTimeReaderTests(unittest.TestCase):
+    """Which `..` literals in a member's sources count as reads at compile time.
+
+    A literal counts when it is an argument of a macro that may read a file,
+    or of an attribute. One that only builds a path at run time does not: the
+    repository's `Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")` once
+    made 13 members, ah-cli among them, read every file under `crates/`, so
+    every incoming Rust change selected them all (issue #688).
+    """
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="clippy-push-gate-readers-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        patcher = mock.patch.dict(os.environ, scrubbed_git_env(), clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.gate = load_gate()
+        self.scope = self.gate._load_scope()
+        # The gate runs git in its own checkout; here that is the fixture.
+        root_patch = mock.patch.object(self.gate, "ROOT", self.tmp)
+        root_patch.start()
+        self.addCleanup(root_patch.stop)
+        from scripts.test_clippy_scope import fixture_metadata
+
+        self.metadata = fixture_metadata(self.tmp, {"user": {"dir": "crates/user"}})
+        self.packages = self.scope.packages_from_metadata(self.metadata)
+
+    def reads(self, line: str) -> set[str]:
+        """What `user` reads at compile time when its source holds ``line``."""
+
+        source = self.tmp / "crates" / "user" / "src" / "lib.rs"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text(f"pub fn f() {{\n    {line}\n}}\n")
+        git = ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"]
+        subprocess.run([*git, "init", "-q"], cwd=self.tmp, check=True)
+        subprocess.run([*git, "add", "-A"], cwd=self.tmp, check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "fixture"], cwd=self.tmp, check=True)
+        tree = subprocess.run(
+            ["git", "rev-parse", "HEAD^{tree}"], cwd=self.tmp, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        readers = self.gate.compile_time_readers(self.tmp, self.metadata, self.packages, tree)
+        return {target for reader in readers if reader.package == "user" for target in reader.targets}
+
+    def test_a_path_built_at_run_time_next_to_env_is_not_a_read(self) -> None:
+        self.assertEqual(self.reads('let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");'), set())
+
+    def test_a_dotdot_in_a_printed_message_is_not_a_read(self) -> None:
+        self.assertEqual(self.reads('println!("Test 2: \\".\\" and \\"..\\" resolve correctly");'), set())
+
+    def test_a_dotdot_in_an_assertion_is_not_a_read(self) -> None:
+        self.assertEqual(self.reads('assert_eq!(sanitize("../.."), "buffer");'), set())
+
+    def test_a_dotdot_in_a_trailing_comment_is_not_a_read(self) -> None:
+        self.assertEqual(self.reads('let x = 1; // include_str!("../../shared/x.txt")'), set())
+
+    def test_an_include_through_concat_and_env_is_still_a_read(self) -> None:
+        line = 'let _ = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../shared/x.txt"));'
+        self.assertIn("crates/shared/x.txt", self.reads(line))
+
+    def test_a_macro_not_known_to_only_format_is_still_a_read(self) -> None:
+        self.assertIn("assets", self.reads('let _ = embed_dir!("../../../assets");'))
+
+    def test_an_attribute_is_still_a_read(self) -> None:
+        self.assertIn("web/dist", self.reads('#[folder = "../../../web/dist"] struct Assets;'))
+
+    def test_an_include_split_over_lines_is_a_read(self) -> None:
+        # rustfmt puts a long path on its own line; a line-by-line scan, which
+        # wanted a macro on the literal's line, never saw these reads.
+        self.assertIn("crates/shared/multi.txt", self.reads('let _ = include_str!(\n        "../../shared/multi.txt"\n    );'))
+        line = 'let _ = include_str!(\n        concat!(env!("CARGO_MANIFEST_DIR"), "/../shared/y.json"));'
+        self.assertIn("crates/shared/y.json", self.reads(line))
+
+    def test_a_path_built_at_run_time_over_lines_is_not_a_read(self) -> None:
+        self.assertEqual(self.reads('let root = Path::new(env!("CARGO_MANIFEST_DIR"))\n        .join("../..");'), set())
+
+
 class MetadataFailureTests(unittest.TestCase):
     """What the gate tells the user when `cargo metadata` fails."""
 
@@ -391,8 +472,13 @@ class MetadataFailureTests(unittest.TestCase):
         self.assertEqual(self.hint(""), "cargo metadata failed with no error output")
 
 
-class PushGateTests(unittest.TestCase):
-    """The real pre-push hook, through `git push`, in a seven-crate workspace."""
+class PushGateFixture:
+    """The real pre-push hook, through `git push`, in a seven-crate workspace.
+
+    A mixin: each test class built on it adds its tests, and may change the
+    seeded files (``seed_overrides``) and the hook configuration
+    (``hook_config``).
+    """
 
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="clippy-push-gate-e2e-"))
@@ -475,6 +561,7 @@ class PushGateTests(unittest.TestCase):
             },
             ".gitignore": "/target/\n",
             ".pre-commit-config.yaml": self.hook_config(),
+            **self.seed_overrides(),
         }
         for relative, text in files.items():
             self.write(seed, relative, text)
@@ -493,6 +580,11 @@ class PushGateTests(unittest.TestCase):
         self.other = self.clone("other")
 
     # -- fixture helpers ---------------------------------------------------
+
+    def seed_overrides(self) -> dict[str, str]:
+        """Seeded files that replace or add to the default fixture's."""
+
+        return {}
 
     def hook_config(self) -> str:
         """The repository's `clippy-workspace` hook, alone, verbose so a pass shows its output."""
@@ -563,6 +655,9 @@ class PushGateTests(unittest.TestCase):
     def cache_dir(self) -> Path:
         common = self.git(self.us, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
         return Path(common) / "ah-clippy-push-gate"
+
+class PushGateTests(PushGateFixture, unittest.TestCase):
+    """The gate's rules, through `git push`, in the default fixture."""
 
     # -- the gate ----------------------------------------------------------
 
@@ -847,9 +942,10 @@ class PushGateTests(unittest.TestCase):
         self.assertEqual(status, 0, output)
         self.assertEqual(linted, set(), output)
         self.assertIn("nothing to lint", output)
-        # Nothing was checked, so nothing is recorded as passed.
+        # Nothing was checked, so nothing is recorded as passed (the push's
+        # report, which this fixture has no hook to print, is not a pass).
         cache = self.cache_dir()
-        self.assertEqual(sorted(cache.iterdir()) if cache.exists() else [], [], output)
+        self.assertEqual(sorted(cache.glob("*.json")) if cache.exists() else [], [], output)
 
     def test_a_push_of_a_ref_other_than_head_is_not_read_as_reaching_nothing(self) -> None:
         # The pushed `beta` includes shared/extra.in; the checked-out one does
@@ -1078,6 +1174,121 @@ def repository_hook(config_text: str, hook_id: str) -> dict:
     if len(hooks) != 1:
         raise AssertionError(f"exactly one `{hook_id}` hook is expected, found {len(hooks)}")
     return hooks[0]
+
+
+#: A member that builds a path at run time next to a macro, as dozens of the
+#: repository's sources do: not a compile-time read of anything.
+RUNTIME_PATH = (
+    "pub fn repository() -> std::path::PathBuf {\n"
+    '    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")\n'
+    "}\n"
+)
+
+
+class RetryNarrowingTests(PushGateFixture, unittest.TestCase):
+    """A retry after a clean rebase or merge lints only the incoming change, in the repository's shape.
+
+    The default fixture lacks two things the repository has, and each made
+    every retry lint about as much as the whole workspace (issue #688):
+    `epsilon` builds a path at run time with a `..` literal next to `env!`,
+    which was read as compiling every file under `crates/`, and `zeta`
+    dev-depends on `beta` while `eta` depends on `zeta`, an edge the closure
+    followed on to `eta`. An incoming change to `beta` selects `beta` and
+    `zeta`, whose tests compile it; it selected four of the seven members,
+    which the promotion share turns into the whole workspace.
+    """
+
+    def seed_overrides(self) -> dict[str, str]:
+        return {
+            "crates/epsilon/src/lib.rs": RUNTIME_PATH,
+            "crates/zeta/Cargo.toml": (
+                '[package]\nname = "zeta"\nversion = "0.1.0"\nedition = "2021"\n\n'
+                '[dev-dependencies]\nbeta = { path = "../beta" }\n'
+            ),
+            "crates/eta/Cargo.toml": (
+                '[package]\nname = "eta"\nversion = "0.1.0"\nedition = "2021"\n\n'
+                '[dependencies]\nzeta = { path = "../zeta" }\n'
+            ),
+        }
+
+    INCOMING = {"crates/beta/src/body.in": "pub fn value() -> i32 {\n    3\n}\n"}
+
+    def test_a_clean_rebase_retry_lints_only_the_incoming_crate_and_its_test_users(self) -> None:
+        self.change_ours_and_lose_the_race()
+        self.other_pushes(self.INCOMING)
+        self.rebase_onto_remote()
+        status, output, linted = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertEqual(linted, {"beta", "zeta"}, output)
+
+    def test_a_clean_merge_retry_lints_only_the_incoming_crate_and_its_test_users(self) -> None:
+        self.change_ours_and_lose_the_race()
+        self.other_pushes(self.INCOMING)
+        self.git(self.us, "pull", "-q", "--no-rebase", "--no-edit")
+        status, output, linted = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertEqual(linted, {"beta", "zeta"}, output)
+
+    def test_a_merge_retry_narrows_when_the_remote_moved_again_before_the_push(self) -> None:
+        # The remote's new tip is not in our clone, so prek reports the base
+        # of our oldest commit not yet pushed as the remote side, not the tip we
+        # merged; the merge's own parent still is that tip.
+        self.change_ours_and_lose_the_race()
+        self.other_pushes(self.INCOMING)
+        self.git(self.us, "pull", "-q", "--no-rebase", "--no-edit")
+        self.other_pushes({"docs/notes.md": "Another session's notes.\n"})
+        status, output, linted = self.push()
+        self.assertNotEqual(status, 0, "the remote moved, so git rejects the push after the hook")
+        self.assertEqual(linted, {"beta", "zeta"}, output)
+        self.assertIn("clean merge of", output)
+
+
+class DecisionReportTests(PushGateFixture, unittest.TestCase):
+    """Every push shows what the gate decided, with the repository's own hook configuration.
+
+    prek shows a hook's output only when the hook fails or is `verbose`, and
+    `clippy-workspace` is not (a passing lint would print every crate cargo
+    checked), so a push whose lint passed and that the remote then rejected
+    showed no decision at all (issue #688). The `clippy-push-gate-report`
+    hook, verbose, prints the decision and how long clippy took.
+    """
+
+    def hook_config(self) -> str:
+        config = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"))
+        wanted = ("clippy-workspace", "clippy-push-gate-report")
+        hooks = [hook for repo in config["repos"] for hook in repo.get("hooks", []) if hook.get("id") in wanted]
+        self.assertEqual([hook["id"] for hook in hooks], list(wanted), "the report must run after the lint")
+        return yaml.safe_dump({"repos": [{"repo": "local", "hooks": hooks}]}, sort_keys=False)
+
+    def test_a_passing_lint_of_a_rejected_push_shows_the_decision_and_the_time(self) -> None:
+        self.commit(self.us, {"crates/alpha/src/lib.rs": "pub fn value() -> i32 {\n    2\n}\n"}, "our change")
+        status, output, _ = self.push(lose_race=True)
+        self.assertNotEqual(status, 0, output)
+        self.assertIn("-> whole workspace", output)
+        self.assertRegex(output, r"clippy-push-gate: clippy passed on the whole workspace in \d+ s")
+
+    def test_a_narrowed_retry_shows_why_and_what_it_linted(self) -> None:
+        self.change_ours_and_lose_the_race()
+        self.other_pushes({"crates/beta/src/lib.rs": "pub fn value() -> i32 {\n    3\n}\n"})
+        self.rebase_onto_remote()
+        status, output, _ = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertIn("is the clean merge of", output)
+        self.assertRegex(output, r"clippy-push-gate: clippy passed on 1 package\(s\) in \d+ s")
+
+    def test_a_skipped_retry_shows_why(self) -> None:
+        self.change_ours_and_lose_the_race()
+        status, output, _ = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertIn("already passed with these lint inputs", output)
+
+    def change_ours_and_lose_the_race(self) -> None:
+        # The repository's `clippy-workspace` is not verbose, so a passing
+        # lint names no crate here; that it ran is in the report.
+        self.commit(self.us, {"crates/alpha/src/lib.rs": "pub fn value() -> i32 {\n    2\n}\n"}, "our change")
+        status, output, _ = self.push(lose_race=True)
+        self.assertNotEqual(status, 0, output)
+        self.assertIn("cannot lock ref", output)
 
 
 class StalePlatformCheckoutTests(unittest.TestCase):

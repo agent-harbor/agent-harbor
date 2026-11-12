@@ -361,8 +361,43 @@ For a local launch, native discovery is fail-closed and requires all of:
    offset, the
    same declared session and workspace (the launch time boundary does not
    apply: the session predates the launch by construction), and an event
-   whose offset is before the start fails the source closed. Every other
-   baseline file stays ineligible. Discovery evaluates a
+   whose offset is before the start fails the source closed. A second
+   exception (approved: operator, 2026-11-11) is a session the recorded
+   launch's own arguments continue: `codex resume` / `codex exec resume`
+   with a session ID (a UUID) or `--last`, and `opencode --session <id>` /
+   `-s <id>` / `--continue` / `-c` (`ah_agents::launch_resume`). The
+   recorder names it before the child starts, from the launch's own
+   arguments, so the expected native session ID is still supplied before
+   spawn: the ID the arguments give, else the launch workspace's most
+   recently updated session in the baseline among those the agent itself
+   picks from, as the agent picks it: only interactive sessions (`cli`,
+   `vscode`) for `codex resume --last` without `--include-non-interactive`
+   (with it also `exec` and `mcp`; every source for
+   `codex exec resume --last`), only top-level sessions for
+   `opencode --continue`. None is
+   named when two candidates tie, when the agent's pick is not a top-level
+   session (a Codex sub-agent's or forked thread), or when the arguments do
+   not tie the session to the workspace or to one ID (`--all`, a session
+   name, the resume picker, `--fork`, `--continue` with `--session`). The
+   named session is followed only when it is the one top-level baseline
+   session of the launch's workspace with that ID that the agent wrote to
+   after the launch started (a rollout grown past its baseline length, as
+   the same object; an OpenCode session file rewritten or given a message,
+   or a shared-store row updated or given a message since the launch), from
+   its state at launch: a rollout from its baseline length with its
+   `session_meta` header sent first (Codex appends to it without a new
+   one), an OpenCode session with only the messages created since the
+   launch started (its history boundary). Each forwarded event is
+   revalidated as for the named transcript (same object, same declared
+   session and workspace). A launch that names a transcript with
+   `--follow-native-session` follows that one instead. The lease (rule 3)
+   still excludes every other recorder of the same native home and
+   workspace, and a second launch-valid root session still fails closed.
+   What this admits that the rule otherwise excludes is an unrecorded
+   process (the user running the agent directly with the same home and
+   workspace) continuing that one session during the recording: its turns
+   are ingested into this recording. Every other baseline file stays
+   ineligible. Discovery evaluates a
    poll's candidates as a set: more than one launch-valid session ID is
    ambiguous and emits nothing. One discovered session ID is pinned for the
    lifetime of the watcher; if another launch-valid ID appears later, all

@@ -34,11 +34,25 @@ Doubles, and why each is justified:
   success without storing (STUB_SECURITY_DROP), to prove the script reads
   the item back instead of trusting security's exit status.
 - `gcloud` is a stub: the real `services api-keys create` creates a real key
-  in a real project. The stub answers the read-only queries (account,
-  billing, enabled services) and, like the real create, prints the new key
-  string on stderr (googlecloudsdk services_util.PrintOperationWithResponse),
+  in a real project. The stub answers the read-only queries (account, access
+  token, billing, enabled services) and, like the real create, prints the new
+  key string on stderr (googlecloudsdk services_util.PrintOperationWithResponse),
   so the tests prove the script hides it. It also records whether gcloud's
-  file logging was disabled for each call.
+  file logging was disabled for each call, and whether its stdin was a
+  terminal (a gcloud that cannot prompt must not get one).
+  A stubbed gcloud is also the only way to test an expired login: a real
+  one needs a real Google account whose login has expired or needs
+  reauthentication, which no test can arrange, and the real
+  `print-access-token` puts a real token on stdout. STUB_GCLOUD_AUTH makes
+  `auth print-access-token` answer as gcloud does when the login works
+  (a fake token on stdout), needs reauthentication, or has no credentials,
+  with gcloud's own error text (googlecloudsdk/core/credentials/
+  exceptions.py and google_auth_credentials.py), or fails for another
+  reason; STUB_GCLOUD_REAUTH_ON names a later command (billing, services or
+  create) that fails with the reauthentication error after the check
+  passed, as when the login expires between two calls; STUB_GCLOUD_ERROR_TAIL
+  makes the reauthentication error long, to prove the script stops with
+  its login status however much gcloud says.
 - `open` is a stub so no browser is ever opened.
 - `uname` reports Darwin, because the store is macOS-only and the security
   stub replaces it; the tests then mean the same on any host.
@@ -63,6 +77,7 @@ SETUP = os.path.join(KEYS, "gemini-key-setup")
 LOADER = os.path.join(KEYS, "with-gemini-key")
 
 GOOD_KEY = "AIzaFAKE-test-key-not-a-secret-0123456789"
+FAKE_TOKEN = "ya29.FAKE-access-token-not-a-secret-0123456789"
 BAD_KEY = "AIzaFAKE-rejected-key-not-a-secret-00000"
 API_SERVICE = "generativelanguage.googleapis.com"
 SERVICE = "agent-harbor.voice-poc.gemini-api-key"
@@ -74,7 +89,8 @@ import json, os, sys
 def log():
     with open(os.environ["STUB_LOG"], "a") as f:
         f.write(json.dumps({{"tool": os.path.basename(sys.argv[0]), "argv": sys.argv[1:],
-            "file_logging_disabled": os.environ.get("CLOUDSDK_CORE_DISABLE_FILE_LOGGING")}}) + "\\n")
+            "file_logging_disabled": os.environ.get("CLOUDSDK_CORE_DISABLE_FILE_LOGGING"),
+            "stdin_tty": os.isatty(0)}}) + "\\n")
 log()
 """
 
@@ -127,14 +143,57 @@ sys.exit(2)
 
 GCLOUD = SHIM_HEAD + r"""
 a = sys.argv[1:]
+# gcloud's own error texts (googlecloudsdk/core/credentials/exceptions.py:
+# TokenRefreshReauthError over google_auth_credentials.py's ReauthFailError,
+# and NoActiveAccountException; store.py: NoCredentialsForAccountException).
+def reauth(cmd):
+    print("ERROR: (gcloud.%s) There was a problem reauthenticating while refreshing your current auth tokens: "
+          "Reauthentication failed. cannot prompt during non-interactive execution.\n"
+          "Please retry your command or run:\n\n  $ gcloud auth login\n\nto obtain new credentials." % cmd,
+          file=sys.stderr)
+    # STUB_GCLOUD_ERROR_TAIL: that many more bytes of error output, as a long
+    # trace at debug verbosity would add, far beyond a pipe's buffer.
+    tail = int(os.environ.get("STUB_GCLOUD_ERROR_TAIL", "0"))
+    while tail > 0:
+        sys.stderr.write("DEBUG: more of gcloud's error output\n")
+        tail -= 36
+    sys.exit(1)
+def no_credentials(cmd):
+    print("ERROR: (gcloud.%s) Your current active account [%s] does not have any valid credentials\n"
+          "Please run:\n\n  $ gcloud auth login\n\nto obtain new credentials."
+          % (cmd, os.environ["STUB_GCLOUD_ACCOUNT"]), file=sys.stderr)
+    sys.exit(1)
+reauth_on = os.environ.get("STUB_GCLOUD_REAUTH_ON", "")
 if a[:3] == ["config", "get-value", "account"]:
     print(os.environ["STUB_GCLOUD_ACCOUNT"])
+elif a[:2] == ["auth", "print-access-token"]:
+    auth = os.environ.get("STUB_GCLOUD_AUTH", "ok")
+    if auth == "reauth":
+        reauth("auth.print-access-token")
+    elif auth == "no-credentials":
+        no_credentials("auth.print-access-token")
+    elif auth == "network":
+        print("ERROR: (gcloud.auth.print-access-token) HTTPSConnectionPool(host='oauth2.googleapis.com', port=443): "
+              "Max retries exceeded", file=sys.stderr)
+        sys.exit(1)
+    print(os.environ["STUB_GCLOUD_TOKEN"])
 elif a[:3] == ["billing", "projects", "describe"]:
+    if reauth_on == "billing":
+        reauth("billing.projects.describe")
+    if os.environ.get("STUB_GCLOUD_BILLING_DENIED"):
+        print("ERROR: (gcloud.billing.projects.describe) PERMISSION_DENIED: The caller does not have permission",
+              file=sys.stderr)
+        sys.exit(1)
+    print("WARNING: a harmless notice on stderr", file=sys.stderr)
     print("True")
 elif a[:2] == ["services", "list"]:
+    if reauth_on == "services":
+        reauth("services.list")
     if not os.environ.get("STUB_GCLOUD_API_DISABLED"):
         print("generativelanguage.googleapis.com")
 elif a[:3] == ["services", "api-keys", "create"]:
+    if reauth_on == "create":
+        reauth("services.api-keys.create")
     # As the real create does: the finished operation, key string included, on stderr.
     print('Operation [operations/akmf.fake] complete. Result: {\n'
           '    "keyString": "%s",\n    "name": "projects/1/locations/global/keys/x"\n}'
@@ -286,6 +345,7 @@ class GeminiKeySetupTest(unittest.TestCase):
             "HOME": home, "TERM": "dumb", "LANG": "C",
             "STUB_LOG": self.log, "STUB_STORE": self.store,
             "STUB_GCLOUD_ACCOUNT": "operator@example.com", "STUB_GCLOUD_KEY": GOOD_KEY,
+            "STUB_GCLOUD_TOKEN": FAKE_TOKEN,
             "VOICE_GEMINI_API_BASE": self.base,
             "VOICE_GEMINI_VERIFY_ATTEMPTS": "2", "VOICE_GEMINI_VERIFY_DELAY": "0",
         }
@@ -475,7 +535,8 @@ class GeminiKeySetupTest(unittest.TestCase):
         self.assertEqual(self.stored(), {})
         # Only read-only gcloud commands ran.
         for call in self.calls("gcloud"):
-            self.assertIn(call["argv"][:2], (["config", "get-value"], ["billing", "projects"], ["services", "list"]))
+            self.assertIn(call["argv"][:2], (["config", "get-value"], ["auth", "print-access-token"],
+                                             ["billing", "projects"], ["services", "list"]))
 
     def test_gcloud_route_aborts_when_the_confirmation_input_closes(self):
         run = self.gcloud_run()
@@ -541,6 +602,153 @@ class GeminiKeySetupTest(unittest.TestCase):
         self.assertIn(f"gcloud services enable {API_SERVICE} --project zahary-sandbox", run.text())
         self.assertNotIn("Type yes to continue", run.text())
         self.assertEqual(self.creates(), [])
+
+    # -- gcloud login -----------------------------------------------------
+
+    def gcloud_cmds(self):
+        """Each gcloud call as its first words, in order."""
+        return [c["argv"][:2] for c in self.calls("gcloud")]
+
+    def assert_login_stop(self, run, rc, step):
+        """Stopped with the documented status and what to do next, before
+        anything was created or sealed."""
+        text = run.text()
+        self.assertEqual(rc, 3, text)
+        self.assertIn("gcloud cannot use its login", text)
+        self.assertIn(step, text)
+        self.assertIn("  gcloud auth login\n", text)
+        self.assertIn("just voice-gemini-key-setup --route url", text)
+        self.assertIn("nothing was created and nothing was sealed", text)
+        self.assertNotIn("Type yes to continue", text)
+        self.assertEqual(self.creates(), [])
+        self.assertEqual(self.adds(), [])
+        self.assertEqual(self.stored(), {})
+        self.assertEqual(StubGemini.requests, [])
+        self.assert_key_never_exposed(run, FAKE_TOKEN)
+
+    def test_an_expired_gcloud_login_is_detected_up_front(self):
+        self.env["STUB_GCLOUD_AUTH"] = "reauth"
+        run = Run([SETUP, "--route", "gcloud"], self.env)
+        rc = run.wait()
+        self.assert_login_stop(run, rc, "checking gcloud's login")
+        self.assertIn("gcloud cannot use its login for operator@example.com", run.text())
+        # gcloud's own reason is shown, so a misclassified failure is visible.
+        self.assertIn("gcloud: ERROR: (gcloud.auth.print-access-token) There was a problem reauthenticating",
+                      run.text())
+        # Nothing after the check ran: no billing, services or create call.
+        self.assertEqual(self.gcloud_cmds(), [["config", "get-value"], ["auth", "print-access-token"]])
+        [probe] = [c for c in self.calls("gcloud") if c["argv"][:2] == ["auth", "print-access-token"]]
+        # The check cannot prompt: prompts off and no terminal on stdin.
+        self.assertIn("--quiet", probe["argv"])
+        self.assertFalse(probe["stdin_tty"])
+
+    def test_no_active_gcloud_account_stops_before_any_other_gcloud_call(self):
+        self.env["STUB_GCLOUD_ACCOUNT"] = ""
+        run = Run([SETUP, "--route", "gcloud"], self.env)
+        rc = run.wait()
+        self.assert_login_stop(run, rc, "reading gcloud's active account (there is none)")
+        self.assertEqual(self.gcloud_cmds(), [["config", "get-value"]])
+
+    def test_an_active_account_without_credentials_is_a_login_problem(self):
+        self.env["STUB_GCLOUD_AUTH"] = "no-credentials"
+        run = Run([SETUP, "--route", "gcloud", "--project", "other-project-1"], self.env)
+        rc = run.wait()
+        self.assert_login_stop(run, rc, "checking gcloud's login")
+        # The rerun command keeps a non-default project.
+        self.assertIn("just voice-gemini-key-setup --route gcloud --project other-project-1", run.text())
+        self.assertEqual(self.gcloud_cmds(), [["config", "get-value"], ["auth", "print-access-token"]])
+
+    def test_a_check_that_fails_for_another_reason_is_not_called_a_login_problem(self):
+        self.env["STUB_GCLOUD_AUTH"] = "network"
+        run = Run([SETUP, "--route", "gcloud"], self.env)
+        rc = run.wait()
+        self.assertEqual(rc, 1, run.text())
+        self.assertIn("Max retries exceeded", run.text())
+        self.assertIn("gcloud could not get an access token", run.text())
+        self.assertNotIn("gcloud cannot use its login", run.text())
+        self.assertEqual(self.gcloud_cmds(), [["config", "get-value"], ["auth", "print-access-token"]])
+        self.assertEqual(self.creates(), [])
+
+    def test_a_valid_gcloud_login_is_checked_first_and_the_route_proceeds(self):
+        run = self.gcloud_run()
+        run.send("no")
+        rc = run.wait()
+        self.assertEqual(rc, 1, run.text())
+        self.assertIn("aborted without confirmation", run.text())
+        self.assertEqual(self.gcloud_cmds(), [["config", "get-value"], ["auth", "print-access-token"],
+                                              ["billing", "projects"], ["services", "list"]])
+        # Vacuity guard: the stub did print the token, to the script's
+        # discarded stdout, so its absence everywhere below means something.
+        self.assertTrue(any(c["argv"][:2] == ["auth", "print-access-token"] for c in self.calls("gcloud")))
+        self.assert_key_never_exposed(run, FAKE_TOKEN)
+        self.assertNotIn("cannot use its login", run.text())
+
+    def test_the_billing_check_stops_the_same_way_on_a_reauth_failure(self):
+        self.env["STUB_GCLOUD_REAUTH_ON"] = "billing"
+        run = Run([SETUP, "--route", "gcloud"], self.env)
+        rc = run.wait()
+        self.assert_login_stop(run, rc, "reading project zahary-sandbox's billing state")
+        self.assertIn("gcloud: ERROR: (gcloud.billing.projects.describe)", run.text())
+        self.assertEqual(self.gcloud_cmds(), [["config", "get-value"], ["auth", "print-access-token"],
+                                              ["billing", "projects"]])
+
+    def test_a_billing_state_that_cannot_be_read_for_another_reason_is_shown_as_unknown(self):
+        self.env["STUB_GCLOUD_BILLING_DENIED"] = "1"
+        run = Run([SETUP, "--route", "gcloud"], self.env)
+        run.expect("Type yes to continue:")
+        self.assertIn("Billing:               unknown", run.text())
+        self.assertNotIn("PERMISSION_DENIED", run.text())
+        run.send("no")
+        self.assertEqual(run.wait(), 1, run.text())
+
+    def test_the_services_check_and_the_create_stop_the_same_way_on_a_reauth_failure(self):
+        for where, step, confirm in (("services", "listing project zahary-sandbox's enabled services", False),
+                                     ("create", "creating the key", True)):
+            with self.subTest(where=where):
+                if os.path.exists(self.log):
+                    os.remove(self.log)
+                self.env["STUB_GCLOUD_REAUTH_ON"] = where
+                run = Run([SETUP, "--route", "gcloud"], self.env)
+                if confirm:
+                    run.expect("Type yes to continue:")
+                    run.send("yes")
+                rc = run.wait()
+                text = run.text()
+                self.assertEqual(rc, 3, text)
+                self.assertIn(step, text)
+                self.assertIn("  gcloud auth login\n", text)
+                self.assertIn("just voice-gemini-key-setup --route url", text)
+                if not confirm:
+                    self.assertEqual(self.creates(), [])
+                self.assertEqual(self.adds(), [])
+                self.assertEqual(self.stored(), {})
+                self.assertEqual(StubGemini.requests, [])
+
+    def test_a_long_login_error_still_stops_with_the_login_status(self):
+        # 1 MiB of error output, far beyond a pipe's buffer: only its first
+        # line is shown, and taking that line must not cost the exit status
+        # (a writer killed by SIGPIPE under pipefail would make it 141).
+        self.env["STUB_GCLOUD_AUTH"] = "reauth"
+        self.env["STUB_GCLOUD_ERROR_TAIL"] = str(1 << 20)
+        run = Run([SETUP, "--route", "gcloud"], self.env)
+        rc = run.wait()
+        self.assert_login_stop(run, rc, "checking gcloud's login")
+        self.assertIn("gcloud: ERROR: (gcloud.auth.print-access-token) There was a problem reauthenticating",
+                      run.text())
+        # Only gcloud's first error line is shown, not the megabyte after it.
+        self.assertNotIn("more of gcloud's error output", run.text())
+
+    def test_the_url_route_needs_no_gcloud_login(self):
+        self.env["STUB_GCLOUD_AUTH"] = "reauth"
+        self.env["STUB_GCLOUD_ACCOUNT"] = ""
+        run = Run([SETUP, "--route", "url", "--no-open"], self.env)
+        run.expect("Paste the Gemini API key (input hidden):")
+        run.send(GOOD_KEY)
+        rc = run.wait()
+        self.assertEqual(rc, 0, run.text())
+        self.assertEqual(self.calls("gcloud"), [])
+        self.assertNotIn("cannot use its login", run.text())
+        self.assertEqual(self.stored(), {f"{SERVICE}|{ACCOUNT}": GOOD_KEY})
 
     # -- loader ------------------------------------------------------------
 

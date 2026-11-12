@@ -1,0 +1,152 @@
+#+TITLE: The Windows x64 release job also builds and publishes arm64 installers, and their CLI binaries are x64
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor @ e02ab8096 (tag v0.6.17), release run 42434308640 attempt 2, job "Build Windows installers (x64)" 128700177585 (runner garm-r2fzpmax7lhq); the published release v0.6.17; code read at agents @ 1909ba6abc
+  :area: electron-app/electron-builder.yml (=win.target=, =win.extraResources=); Justfile (=build-electron-windows-x64=); .github/workflows/release.yml (=build-windows-x64=, =build-windows-arm64=)
+  :END:
+
+* Observed
+
+  =electron-app/electron-builder.yml= lists both architectures for both
+  Windows targets:
+
+  #+begin_example
+  win:
+    target:
+      - target: nsis
+        arch: [x64, arm64]
+      - target: msi
+        arch: [x64, arm64]
+  #+end_example
+
+  The x64 recipe runs =yarn electron-builder --publish never --win --x64=
+  (Justfile, =build-electron-windows-x64=). In the x64 job of release run
+  42434308640, attempt 2, electron-builder built an arm64 app as well as the
+  x64 one, and an MSI for each, then one NSIS installer for both:
+
+  #+begin_example
+  18:52:08Z cd electron-app && yarn electron-builder --publish never --win --x64
+  18:55:05Z   • building        target=MSI arch=x64 file=release\0.6.17\Agent Harbor 0.6.17.msi
+  18:55:05Z   • executing @electron/rebuild  electronVersion=33.4.11 arch=arm64 buildFromSource=false appDir=./
+  18:55:35Z   • packaging       platform=win32 arch=arm64 electron=33.4.11 appOutDir=release\0.6.17\win-arm64-unpacked
+  18:56:27Z   • file source doesn't exist  from=C:\actions-runner\_work\agent-harbor\agent-harbor\target\aarch64-pc-windows-msvc\release\ah.exe
+  18:56:27Z   • file source doesn't exist  from=...\target\aarch64-pc-windows-msvc\release\ah-background.exe
+  18:56:46Z   • building        target=MSI arch=arm64 file=release\0.6.17\Agent Harbor 0.6.17 arm64.msi
+  19:09:31Z   • building        target=nsis file=release\0.6.17\Agent Harbor Setup 0.6.17.exe archs=x64, arm64 oneClick=false perMachine=true
+  #+end_example
+
+  The job built only =target/x86_64-pc-windows-msvc= (its ONNX Runtime
+  provisioning step targets that directory with =--arch x64=). Every
+  =target/aarch64-pc-windows-msvc= source of =win.extraResources= was missing
+  (=ah.exe=, =ah-background.exe=, =llm-api-proxy.exe=,
+  =agentharborfs-winfsp-host.exe=, =ah_sandbox_interpose_shim.dll=,
+  =onnxruntime.dll= and its two notices). =win.extraResources= maps the
+  x86_64 and the aarch64 file of each binary to the same =cli/= destination
+  for every architecture, and electron-builder skips a missing source, so the
+  arm64 app received the x86_64 files.
+
+  The arm64 MSI, downloaded from the release and unpacked with =msiextract=
+  (msitools 0.106) on home-pc on 2026-11-12, and read with =file= (nothing
+  was run):
+
+  #+begin_example
+  Agent Harbor/Agent Harbor.exe:                   PE32+ executable (GUI) Aarch64, for MS Windows
+  resources/cli/ah.exe:                            PE32+ executable (console) x86-64, for MS Windows
+  resources/cli/ah-background.exe:                 PE32+ executable (console) x86-64, for MS Windows
+  resources/cli/llm-api-proxy.exe:                 PE32+ executable (console) x86-64, for MS Windows
+  resources/cli/agentharborfs-winfsp-host.exe:     PE32+ executable (console) x86-64, for MS Windows
+  resources/cli/ah_sandbox_interpose_shim.dll:     PE32+ executable (DLL) (GUI) x86-64, for MS Windows
+  resources/cli/onnxruntime.dll:                   PE32+ executable (DLL) (console) x86-64, for MS Windows
+  resources/voice-models/piper/runtime/windows-x86_64/piper.exe: PE32+ executable (console) x86-64, for MS Windows
+  #+end_example
+
+  SHA-256 of the arm64 MSI's =resources/cli/ah.exe= is
+  =94fe22fa78cfed9be7865d86a69212981920eb67af00bd9ebb0bc83c86c4dcfc= and of
+  its =ah-background.exe=
+  =a169ab7c37e32c162967a581e20365c5314d1b2bbde5519e8a1d055da85e5f4d=.
+
+  The release publishes both installers although no Windows arm64 job
+  succeeded (job 128589866592 lost its runner in attempt 1, and 128700177605
+  was cancelled at its 6-hour limit in attempt 2). The publish job downloads
+  the =electron-windows-arm64= artifact only when =build-windows-arm64=
+  succeeded. The arm64 installer therefore reached the release inside the x64
+  job's =electron-windows-x64= artifact, which bypasses that guard:
+
+  | Asset                             |       Bytes |
+  |-----------------------------------+-------------|
+  | =Agent.Harbor.0.6.17.arm64.msi=   | 404,628,795 |
+  | =Agent.Harbor.Setup.0.6.17.exe=   | 763,128,515 |
+
+  v0.6.16 published =Agent.Harbor.0.6.16.arm64.msi= the same way.
+
+* Expected
+
+  [[file:../specs/Packaging.md][Packaging.md]] § "Overview" lists Windows
+  with one architecture, x86_64. The Windows job named "(x64)" should produce
+  only x64 installers. An arm64 installer, if Windows arm64 is added to that
+  table, should come only from a job that built the aarch64 binaries, and
+  should carry only aarch64 CLI binaries. The release.yml header's list of
+  outputs does not name Windows at all. The comment above =build-windows-x64=
+  says it produces "the NSIS one-click-disabled installer and the MSI" from
+  the payload =build-cli-windows-x64= builds.
+
+  The comment on =mac.extraResources= in the same file states the rule this
+  breaks: "Each bundle only contains binaries for its target arch."
+
+* Evidence
+
+  - =gh run view 42434308640 --attempt 2 --json jobs= gives job
+    128700177585; =gh api repos/agent-harbor/agent-harbor/actions/jobs/128700177585/logs=
+    has the lines quoted above.
+  - =git show v0.6.17:electron-app/electron-builder.yml=, =win.target= and
+    =win.extraResources=.
+  - =gh release view v0.6.17 --json assets= for the sizes.
+  - =gh release download v0.6.17 -p 'Agent.Harbor.0.6.17.arm64.msi'=, then
+    =msiextract= and =file=, as above. The download was removed afterwards.
+
+  Not verified:
+  - Why =--x64= did not limit the build to x64. The explicit =arch= lists in
+    =win.target= appear to take precedence over the command-line flag. That
+    is inferred from the log, not read in electron-builder's code.
+  - Whether the arm64 app works on Windows on ARM. The x64 binaries might run
+    under x64 emulation. An x64 =ah_sandbox_interpose_shim.dll= cannot be
+    loaded into a native arm64 process, so arm64 sandboxing would likely
+    fail. Neither was tried.
+  - The contents of the combined NSIS installer. Its arm64 half is
+    presumably the same =win-arm64-unpacked= tree that the arm64 MSI was
+    built from.
+  - What the arm64 job itself would have produced: it has never completed.
+    It runs =build-electron-windows-arm64=, which also passes the
+    =win.target= lists, so it would probably build x64 installers too.
+
+* Suggested direction
+
+  Either:
+  - give each recipe's =electron-builder= call an explicit single-arch target
+    (for example =--win nsis:x64 msi:x64=), or drop the =arch= lists from
+    =win.target= so that the CLI flag decides; or
+  - stage the CLI payload per architecture and map it with =${arch}=, as
+    BPP-M2 did for the Linux Background Process (see the related Linux
+    issue below).
+
+  The second option also makes a build that carries both architectures
+  correct. The first is smaller, but leaves the shared =cli/= mapping in
+  place. Either way, the publish job should not upload an arm64 Windows
+  asset unless the arm64 job succeeded. A packaging test could assert the PE
+  machine type of every =resources/cli= binary against the installer's
+  architecture.
+
+* Related
+
+  - [[file:2026-11-03-linux-electron-packages-map-both-architectures-cli-binaries-to-one-destination.org][Linux Electron packages map both architectures' CLI binaries to one destination]]:
+    the same shared-destination mapping in =linux.extraResources=. That
+    record says CI is not affected on Linux, because each release job builds
+    one architecture. On Windows the x64 job builds two.
+  - [[file:2026-11-12-the-windows-release-uploads-every-exe-under-the-electron-release-directory-including-unpacked-app-internals.org][The Windows release uploads every .exe under the release directory]]:
+    the same job's artifact collection.
+  - [[file:2026-11-02-the-windows-cli-recipes-unify-ah-clis-voice-and-semantic-index-features-into-ah-background-exe.org][Windows CLI recipes unify features into ah-background.exe]].
+  - milestones/2026-11-02-Background-Process-Packaging.milestones.org: BPP-M1
+    records the v0.6.17 release run.

@@ -1080,6 +1080,12 @@
       status: passing 2026-11-12
       allowed_mocks: a wiremock server that only counts requests (the server's half is tested against the real server in evaluation_scheduler_rest.rs)
       falsifying_mutation: A loop that sends nothing (the red stub it was written against) fails it with 0 sent
+    - test_name: e2e_scheduler_resumes_its_evaluations_after_a_restart / test_a_resumed_timer_keeps_what_it_evaluated_and_how_long_it_was_held / records_round_trip_replace_and_delete
+      file: crates/ah-rest-server/tests/evaluation_scheduler_rest.rs, crates/ah-rest-server/src/evaluation_scheduler_tests.rs, crates/ah-local-db/src/manager_item_evaluations.rs
+      description: Higher layer and unit, the restart gap (issues/2026-11-10-the-evaluation-scheduler-forgets-its-evaluations-on-restart.org, first half). A server over a SQLite file defers a held question at its 54-minute acting point; a second server over the same database and clock is asked at 55 min about a fresh ended turn it has no record of, and not again about the question. The timer record taken up after a restart keeps the deferred point, a hold under way (the time held before and after the restart does not count on the elapsed schedule) and delivery. The store round-trips, replaces and deletes records.
+      status: passing 2026-11-12
+      allowed_mocks: ScriptedManagerLlm; the harness's TestTaskController as the runtime backend (as the other tests in the file)
+      falsifying_mutation: Without the records (the scheduler before the fix) the second server asks [AnswerImplementerQuestion, HeartbeatDecision] (red, 2026-11-12); resume() ignoring the hold under way fails the unit test ("the hold under way is still a hold", 2026-11-12). Both reverted
     - test_name: test_dashboard_focused_card_sends_the_viewing_heartbeat
       file: crates/ah-tui/tests/dashboard_ordering_tests.rs
       description: Higher layer, decision 2 client side (the TUI dashboard). Against a real REST server: no heartbeat while no card is focused; focusing a waiting card sends PUT /api/v1/sessions/{id}/viewing at once (answered by the server), none before 20 s, one at 20 s; focusing another waiting card sends its own at once; none while the Analytics screen covers the dashboard and one at once when it closes; none for a focused card with no item. Fleet items are on no card (DashboardInbox::item_for), so none is sent for them. The TUI task view sends none yet.

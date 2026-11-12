@@ -201,6 +201,66 @@ keeps the credential it was opened with until it closes; the next `CONNECT`
 moves the session. The device's relay needs no new session for any of
 this, so relays built before Q118 recover as soon as the proxy runs it.
 
+## Selection strategies
+
+Serves: SVSB-AREQ7, ACCP-AREQ1.
+
+<a id="astr-areq1"></a>
+
+### ASTR-AREQ1: An automatic choice names its strategy, and `auto` is the default
+
+Approved by the operator on 2026-11-12.
+
+A **strategy** is the name of the rule that orders the candidates when an
+account is chosen without being named: at a launch that picks **Auto** in the
+[account picker](Credentials-Management.md#account-picker), and at an
+operator-initiated switch to **Auto**
+([§ Operator-initiated switch](#operator-initiated-switch)). The pickers list
+the strategies by name, the requests below carry one by name, and the proxy
+host advertises the names it serves.
+
+- **`auto` is the default**, and is what every unnamed choice uses today: the
+  scored selection of [§ Which account a session gets](#which-account-a-session-gets)
+  step 4, with step 5's load fallback. It has no definition other than that
+  step; this section restates none of it. A request that names no strategy
+  uses `auto`.
+- **A strategy replaces only the ordering of step 4.** The candidates (active,
+  unencrypted, permitted by the policy, not limited), the exclusion of the
+  current account on a switch, the per-account cap and step 5 are the same for
+  every strategy, and steps 1 to 3 (a named account, the affinity record, the
+  device's hint) come before any strategy and are not affected by it.
+- **The set is open.** A strategy is a lowercase kebab-case name; adding one
+  is an amendment to the table below, which gives its ordering and its status.
+  A name the proxy host does not serve is refused (`400`
+  `remote_proxy_unknown_strategy`, which lists the names it serves).
+
+| Strategy        | Status                                                            | Ordering of step 4                                                                                                                                             |
+| --------------- | ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `auto`          | approved by the operator on 2026-11-12 (the default, implemented) | the scored selection of step 4                                                                                                                                 |
+| `highest-limit` | `[status:proposed]`                                               | the account with the most headroom in its binding window first (ties as `auto`); the proxy host's counterpart of the local `--accounts-strategy highest-limit` |
+| `round-robin`   | `[status:proposed]`                                               | the account used least recently by this proxy host's sessions first, so consecutive unnamed choices cycle (the counterpart of the local `round-robin`)         |
+
+The local `--accounts-strategy` values `default`, `round-robin`, `highest-limit`
+and `auto` are shipped for launches that select on the device
+([Credentials-Management.md § Known Gaps](Credentials-Management.md#known-gaps-work-in-progress)).
+`default` prompts or follows the most recently used account, so it is not a
+picker entry. The two names proposed above are those local values, offered here
+for the proxy host's accounts; they are listed in the pickers only once the
+operator approves them, and until then the pickers offer `auto` alone.
+
+How a strategy name travels:
+
+- **Operator-initiated switch:** the optional `strategy` field of
+  `POST /api/v1/sessions/{id}/account-switch`
+  ([REST API § Switch Session Account](REST-Service/API.md#switch-session-account)).
+- **Launch on the proxy host:** 🚧 Proposed, with the first strategy beyond
+  `auto`: the capture-session request gains the optional `selection_strategy`
+  (a name; absent means `auto`), and a host that serves strategies advertises
+  the capability `selection_strategies` with the names. As for the other added
+  fields ([§ The capture-session request](#the-capture-session-request)), a
+  device sends it only to a host that advertises it.
+- **Launch on the device:** `--accounts-strategy NAME`, as shipped.
+
 ## Affinity
 
 Serves: RAR-AREQ6.
@@ -862,19 +922,24 @@ account a `health` object (the record, `state` as of now, and `why`).
 ### Operator-initiated switch
 
 Approved 2026-11-05 (operator). Serves:
-[SVSB-AREQ7](Session-Viewer-Status-Bar.md#svsb-areq7).
+[SVSB-AREQ7](Session-Viewer-Status-Bar.md#svsb-areq7). Amended 2026-11-12
+(operator): the operator chooses the target, or an automatic strategy, in the
+[account picker](Credentials-Management.md#account-picker) behind the account
+popup's **Switch Account** button, and confirms the cost.
 
 The operator may switch a session's account before any fault, from the session
-viewer's account popup or `POST /api/v1/sessions/{id}/account-switch`
-([REST API](REST-Service/API.md#switch-session-account)) with an optional
-`target_account`:
+viewer's account popup (SVSB-AREQ7) or the WebUI's, or with
+`POST /api/v1/sessions/{id}/account-switch`
+([REST API](REST-Service/API.md#switch-session-account)) carrying either a
+`target_account` or a `strategy` (never both):
 
 - the device's daemon forwards the request through the hub to the proxy host
   that holds the session's capture session; that proxy performs it;
-- without a target, the account is the scored selection of
-  [§ Which account a session gets](#which-account-a-session-gets) step 4 under
-  the session's policy, excluding the current and the limited accounts; a
-  target must be one the policy permits and not limited;
+- without a `target_account`, the account is the one the named strategy
+  chooses ([ASTR-AREQ1](#astr-areq1); `auto`, the scored selection of
+  [§ Which account a session gets](#which-account-a-session-gets) step 4, when
+  none is named) under the session's policy, excluding the current and the
+  limited accounts; a target must be one the policy permits and not limited;
 - the capture session and its affinity record are re-bound as for **switch**
   above (`account_switched`, reason `operator`, recorded as the session event
   `SessionAccountSwitched`); a request in flight finishes on the old account
@@ -884,8 +949,10 @@ viewer's account popup or `POST /api/v1/sessions/{id}/account-switch`
 
 The first request after the switch reads no cache the old account wrote
 ([Prompt Caching](3rd-Party-Agents/Prompt-Caching.md)), so it rewrites the
-whole prefix; the account popup states that price before the operator
-confirms.
+whole prefix. The viewer's confirmation names the target and states that price
+before the switch is sent
+([SVSB-AREQ7](Session-Viewer-Status-Bar.md#svsb-areq7)); the proxy performs
+the switch whenever the request arrives and does not itself ask for it.
 
 ## Auxiliary calls
 

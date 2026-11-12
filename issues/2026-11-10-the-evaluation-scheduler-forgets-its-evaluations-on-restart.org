@@ -34,3 +34,15 @@
   deadlines, delivered) with the wait it belongs to, and make a delivery whose
   message reached the session count as delivered even when its bookkeeping
   failed (the durable delivery operation already exists).
+
+* Progress
+  - 2026-11-12: the first half is fixed. The scheduler keeps each item's
+    record (evaluated position, evaluated deadlines, time held and the hold
+    under way, delivered) in =manager_item_evaluations= and resumes it after
+    a restart; an evaluation under way when the server stops counts as
+    evaluated (Manager-Agent.md § The evaluation scheduler, "Across a
+    restart"). Tests: =e2e_scheduler_resumes_its_evaluations_after_a_restart=,
+    =test_a_resumed_timer_keeps_what_it_evaluated_and_how_long_it_was_held=.
+  - Still open: a delivery whose message reached the session but whose
+    bookkeeping (=inbox.finalize()=, =project_finalized_operation=) then
+    failed is still reported as an error, so the scheduler retries the point.

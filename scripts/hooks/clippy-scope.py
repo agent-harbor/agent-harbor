@@ -30,8 +30,10 @@ arguments:
   when the members compiling a non-member crate cannot be read (see
   ``non_member_users``), or when the selection reaches ``PROMOTION_SHARE`` of
   the lintable members;
-* ``-p A -p B ...`` for the touched packages and their reverse dependencies,
-  minus the excluded ones (``--exclude`` is valid only with ``--workspace``);
+* ``-p A -p B ...`` for the touched packages and their reverse dependencies
+  (a dev-dependency selects its user and goes no further, see
+  ``reverse_closure``), minus the excluded ones (``--exclude`` is valid only
+  with ``--workspace``);
   a package that compiles a file of another package through ``#[path]`` or
   ``include!`` counts as touched when that file is (see ``path_includes``),
   and a source of a crate outside the workspace (``vendor/``, patched in by
@@ -129,9 +131,15 @@ class Package:
     #: Repository-relative POSIX directories whose files belong to the package:
     #: the manifest directory, plus any target source directory outside it.
     roots: tuple[str, ...]
-    #: Names of the workspace members this package depends on by path, of any
-    #: dependency kind (normal, dev or build) and on any target.
+    #: Names of the workspace members this package's library or build script
+    #: compiles against: path dependencies of the normal or build kind, on any
+    #: target.
     depends_on: frozenset[str] = field(default_factory=frozenset)
+    #: Names of the workspace members only its tests, examples and benches
+    #: compile against (path dev-dependencies that are not also in
+    #: ``depends_on``). A change reaching one leaves this package's library,
+    #: which its own dependents compile, unchanged.
+    dev_depends_on: frozenset[str] = field(default_factory=frozenset)
 
 
 @dataclass(frozen=True)
@@ -202,14 +210,17 @@ def packages_from_metadata(metadata: dict[str, object]) -> list[Package]:
             if not _within(source_dir, home) and not any(_within(source_dir, r) for r in roots):
                 roots.append(source_dir)
         depends_on = set()
+        dev_depends_on = set()
         for dependency in package.get("dependencies", []):
             path = dependency.get("path")
             if not path:
                 continue
             owner = by_dir.get(_relative(str(path).replace("\\", "/"), root))
             if owner is not None and owner != package["name"]:
-                depends_on.add(owner)
-        result.append(Package(package["name"], tuple(roots), frozenset(depends_on)))
+                (dev_depends_on if dependency.get("kind") == "dev" else depends_on).add(owner)
+        result.append(
+            Package(package["name"], tuple(roots), frozenset(depends_on), frozenset(dev_depends_on - depends_on))
+        )
     return result
 
 
@@ -334,12 +345,23 @@ def owning_package(path: str, packages: list[Package]) -> str | None:
 
 
 def reverse_closure(seeds: set[str], packages: list[Package]) -> set[str]:
-    """``seeds`` plus every member that depends on one of them, transitively."""
+    """``seeds`` plus every member that depends on one of them, transitively.
+
+    The closure follows normal and build dependencies, and ends at a
+    dev-dependency: the member using one is selected, since its tests compile
+    the changed library, but its own library is unchanged, so its dependents
+    are not. Following dev edges on tied this workspace's core crates into one
+    cycle, and a change to any of them selected the same 106 of its 279
+    members (issue #688).
+    """
 
     dependents: dict[str, set[str]] = {p.name: set() for p in packages}
+    test_users: dict[str, set[str]] = {p.name: set() for p in packages}
     for package in packages:
         for dependency in package.depends_on:
             dependents.setdefault(dependency, set()).add(package.name)
+        for dependency in package.dev_depends_on:
+            test_users.setdefault(dependency, set()).add(package.name)
     selected = set(seeds)
     queue = deque(seeds)
     while queue:
@@ -347,7 +369,7 @@ def reverse_closure(seeds: set[str], packages: list[Package]) -> set[str]:
             if dependent not in selected:
                 selected.add(dependent)
                 queue.append(dependent)
-    return selected
+    return selected | {user for name in selected for user in test_users.get(name, ())}
 
 
 def _is_rust_input(path: str) -> bool:

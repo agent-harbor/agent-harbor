@@ -9153,9 +9153,20 @@ async fn load_git_inspection(
             "inspect files or diffs",
         ));
     }
-    crate::session_git::load(store, &session.id).await
+    let inspection = crate::session_git::load(store, &session.id).await
         .map_err(|error| ServerError::Internal(error.to_string()))?
-        .ok_or_else(|| ServerError::NotFound(format!("session '{}' has no recorded Git launch baseline; its changes cannot be reconstructed from the current HEAD", session.id)))
+        .ok_or_else(|| ServerError::NotFound(format!("session '{}' has no recorded Git launch baseline; its changes cannot be reconstructed from the current HEAD", session.id)))?;
+    // A launch that started its agent before its baseline was captured
+    // publishes a pending marker first (`specs/CLI/session.md` § "Launch wait").
+    match inspection.status() {
+        crate::session_git::BaselineStatus::Ready => Ok(inspection),
+        crate::session_git::BaselineStatus::Capturing => Err(ServerError::InspectionInProgress {
+            retry_after_secs: 5,
+        }),
+        crate::session_git::BaselineStatus::Interrupted(reason) => {
+            Err(ServerError::SessionInspectionIncomplete(reason))
+        }
+    }
 }
 
 fn git_worktree_session_diff(

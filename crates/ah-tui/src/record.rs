@@ -8939,7 +8939,8 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             args.follow_native_session.as_deref(),
             args.resume_native_session.as_deref(),
         )?
-        .map(|plan| listing_recorded_native_sessions(plan, &args)),
+        .map(|plan| listing_recorded_native_sessions(plan, &args))
+        .map(|plan| plan.continuing_launch(ah_agents::launch_resume(agent_type, &args.args))),
         None => None,
     };
     // M10: the session's live Anti-Halting Monitor. This path has no
@@ -8967,6 +8968,10 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         &args.args,
         u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
     );
+    // That id is reported once: the watcher, which follows the same session
+    // (`ah_agents::launch_resume`), does not report its header again.
+    let launch_reported_native_id =
+        hook_launch_report.as_ref().map(|report| report.native_session_id.clone());
     let env_script = ah_agents::env_script_launch(&args.command, &args.args, child_path.as_deref());
     let env_script_spawn = env_script.clone().filter(|launch| {
         let cwd = std::env::current_dir().unwrap_or_default();
@@ -9320,8 +9325,9 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         let activity = hook_activity;
         // LRC-AREQ2: a launch whose own arguments name the session it
         // continues (`codex resume <uuid>`, `opencode --session <id>`)
-        // reports that id now, marked as coming from the launch arguments;
-        // no native session file is read for it.
+        // reports that id now, marked as coming from the launch arguments,
+        // before the agent writes to the session (the watcher follows it
+        // from then on).
         if let Some(report) = hook_launch_report {
             if let Err(error) = forward_passthrough_session_event(
                 &hook_feed,
@@ -9492,11 +9498,13 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                 let transcript_usage_tx = transcript_usage_tx.clone();
                 let transcript_session_id = args.session_id.clone();
                 let watcher_state_feed = state_feed.clone();
+                let launch_reported_native_id = launch_reported_native_id.clone();
                 watcher_forward_handle = Some(tokio::spawn(async move {
                     // The native session ids the agent's session-file headers
-                    // named, reported once each (LRC-AREQ2).
+                    // named, reported once each (LRC-AREQ2), and the one the
+                    // hook task reported from the launch's arguments.
                     let mut header_native_ids: std::collections::BTreeSet<Vec<u8>> =
-                        std::collections::BTreeSet::new();
+                        launch_reported_native_id.into_iter().collect();
                     let mut agent_file_writes = ah_agents::AgentFileWrites::default();
                     // M12: the agent's own tool calls, file reads and the
                     // human's turns — the session's loop and thinking-stall
@@ -11778,7 +11786,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 args.follow_native_session.as_deref(),
                 args.resume_native_session.as_deref(),
             )?
-            .map(|plan| listing_recorded_native_sessions(plan, &args)),
+            .map(|plan| listing_recorded_native_sessions(plan, &args))
+            .map(|plan| plan.continuing_launch(ah_agents::launch_resume(agent_type, &args.args))),
             None => None,
         };
 
@@ -12918,8 +12927,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         std::collections::BTreeSet::new();
     // LRC-AREQ2: a launch whose own arguments name the session it continues
     // (`codex resume <uuid>`, `opencode --session <id>`) reports that id now,
-    // marked as coming from the launch arguments; no native session file is
-    // read for it.
+    // marked as coming from the launch arguments, before the agent writes to
+    // the session (the watcher follows it from then on, and does not report
+    // its header again).
     if let Some(report) = crate::lineage::agent_session_report_from_launch(
         &args.command,
         &args.args,

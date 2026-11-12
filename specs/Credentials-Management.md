@@ -474,6 +474,8 @@ selection policy (`auto` unless another strategy is configured) or, with none,
 keeps the agent's own login. See
 [Stored accounts with the host HOME](#stored-accounts-with-the-host-home).
 
+The TUI and WebUI launch surfaces make step 1 and the strategy a choice in the [account picker](#account-picker) ([ACCP-AREQ2](#accp-areq2)): an account is `--account`, an Auto entry is `--accounts-strategy`.
+
 **Note**: The `--agent` flag is required to specify which agent type to use. The `--account` flag selects a specific account within that agent type.
 
 ### Account Resolution
@@ -6208,29 +6210,88 @@ For every supported third-party agent version bump:
 
 ## TUI Integration
 
-### Account Selection in Launch Options
+### Account picker
 
-The TUI's advanced launch options modal includes account selection:
+Approved by the operator on 2026-11-12. ☐ Planned (milestone M13 of
+[the status-row plan](../milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org);
+the WebUI's is M12, [WebUI-PRD.md](WebUI-PRD.md#webui-account-picker)).
 
-```
-┌─ Advanced Launch Options ──────────────────────────┐
-│ ┌─ Sandbox & Environment ─┐ ┌─ Launch Actions ─┐    │
-│ │ Sandbox Profile: local   │ │ [t] New Tab      │    │
-│ │ Working Copy: auto       │ │ [s] Split View   │    │
-│ │ FS Snapshots: auto       │ │ [h] Horiz Split  │    │
-│ │ Account: ▾ codex-work    │ │ [v] Vert Split   │    │
-│ │ Timeout: 30m             │ └─────────────────┘    │
-│ │ Output Format: text      │                         │
-│ └─────────────────────────┘                         │
-└─────────────────────────────────────────────────────┘
-```
+The **account picker** is the one place the TUI and the WebUI choose an
+account. It is an instance of the TUI's
+[picker dialog](TUI-PRD.md#picker-dialog) (TPK-AREQ1 to TPK-AREQ5: fuzzy filter
+at the top, arrows, `j`/`k`, `Enter`, `Esc` and mouse clicks, disabled items
+with a reason, an optional confirm step), and the WebUI's equivalent has the
+same items, order, reasons and confirmation. Its data is the
+[`GET /api/v1/account-picker`](REST-Service/API.md#account-picker-items)
+answer, so both clients show the same thing.
 
-**Account Selector Features:**
+<a id="accp-areq1"></a>
 
-- **Dropdown interface**: Shows available accounts for each selected agent (one dropdown per agent)
-- **Status indicators**: Color-coded account status (active/expired/invalid)
-- **Quick selection**: Keyboard shortcuts for frequently used accounts
-- **Account details**: Hover/selection shows account metadata (email, creation date)
+#### ACCP-AREQ1: The picker lists strategies and accounts, and disables what cannot be chosen
+
+The picker's items are, in this order:
+
+1. **Auto**, one entry per automatic-selection strategy, the default strategy
+   first ([ASTR-AREQ1](Remote-LLM-Proxy-Account-Selection.md#astr-areq1): `auto`,
+   the scored selection of
+   [Remote-LLM-Proxy-Account-Selection.md § Which account a session gets](Remote-LLM-Proxy-Account-Selection.md#which-account-a-session-gets);
+   further strategies appear only once the operator has approved them). Each
+   entry shows the strategy's title and a one-line description.
+2. **Every account** of the agent, each showing its name, its plan, its
+   **headroom** (the remaining share of its binding window) and its **reset**
+   (when that window resets). An account with no reading shows no headroom
+   rather than a guess.
+
+An account that is **limited** (a window at its limit) or that **the session's
+policy does not permit** (the repository LLM policy,
+[RAR-AREQ1](#authoritative-requirements-rar-areq1rar-areq8)) is shown **disabled**
+with the reason in words (TPK-AREQ4), as are the session's current account (when
+switching) and an account that is signed out, inactive or encrypted. The match
+fields are the account's name and plan. _Why_: the operator should see every
+account, including why one cannot be used now, instead of wondering where it
+went. _Observed_: an account at its 5-hour limit is listed muted with `5-hour
+limit, resets in 12m`, and `Enter` on it chooses nothing.
+
+<a id="accp-areq2"></a>
+
+#### ACCP-AREQ2: At launch, an account pins and Auto picks a strategy
+
+The account picker is invoked from the TUI dashboard's advanced launch options
+(an **Account** row per agent of the draft, TUI-PRD.md § Advanced Task Launch
+Options Modal and Task-Entry-TUI-PRD.md §6.3.5) and from the WebUI's task entry
+([WebUI-PRD.md](WebUI-PRD.md#webui-account-picker)). It has no confirm step. For
+each agent:
+
+- choosing **an account** pins the launch to it: the launch carries `--account
+NAME` (`agents[].settings.account` over REST), which is step 1 of
+  [Selection Logic](#account-selection-in-ah-agent-start) and is never switched
+  at runtime;
+- choosing **an Auto entry** pins nothing: the launch carries `--accounts-strategy
+NAME` (`agents[].settings.accountsStrategy`), and omits it for the default
+  strategy, so the launch is what a launch without `--account` is today.
+
+The default is the default Auto entry. The picker disables a limited account,
+whereas `--account` on the command line still overrides a limit with a warning
+([Current Policy](#current-policy-subject-to-change), rule 3): naming a limited
+account at launch is a command-line act. _Why_: the operator can pin a session
+to an account, or leave it to the policy, from the screen where they start it.
+_Observed_: a launch from the dashboard after choosing `work` runs on `work`
+and its session is pinned; after choosing `Auto` it runs on the account the
+policy picks.
+
+<a id="accp-areq3"></a>
+
+#### ACCP-AREQ3: In a running session, the picker is behind Switch Account
+
+The session viewer's account popup has a **Switch Account** button that opens
+the picker with the confirm step of TPK-AREQ5
+([Session-Viewer-Status-Bar.md § Account popup](Session-Viewer-Status-Bar.md#account-popup),
+SVSB-AREQ7); the WebUI's account popup has the same button
+([WebUI-PRD.md](WebUI-PRD.md#webui-account-picker)). Choosing an item and
+confirming performs the operator-initiated switch
+([Remote-LLM-Proxy-Account-Selection.md § Operator-initiated switch](Remote-LLM-Proxy-Account-Selection.md#operator-initiated-switch)).
+A session launched with a named account (`pinned`) shows the button disabled
+with that reason instead of opening the picker.
 
 ## Health Monitoring Integration
 
@@ -6452,10 +6513,9 @@ directory. Write an absolute path until the reader conforms
 [tui.credentials]
 # Default account selection behavior
 default-credentials = "last-used" # other options are `always-ask` and `use-preferred-account`
-
-# Account selector style
-account_selector_style = "dropdown"  # dropdown, list, compact
 ```
+
+The account selector is the [account picker](#account-picker); it has no style option (the `account_selector_style` setting this section once listed was never implemented and is removed).
 
 When `use-preferred-account` is selected, check whether the user has multiple credentials for the selected agent type. If there are multiple credentials, require that only one of them is marked with the property `preferred = true`.
 

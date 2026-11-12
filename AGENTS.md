@@ -141,7 +141,8 @@ have been failing, run just that test on `origin/agents` with
   the whole workspace. A push retried after losing the
   race reuses the earlier pass (`scripts/hooks/clippy-push-gate.py`): the same
   tree lints nothing, and a merge or rebase onto the new remote tip without
-  hand edits lints only the crates the incoming change reaches. Details:
+  hand edits lints only the crates the incoming change reaches. Every push
+  prints the decision and the lint's duration (`clippy-push-gate-report`). Details:
   `docs/contributors/how-to-fix-pre-commit-issues.md`.
   Both hooks run cargo without the command-trace shim in `LD_PRELOAD` or
   `DYLD_INSERT_LIBRARIES`, a stopgap against a cargo that hangs under the

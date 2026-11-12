@@ -39,9 +39,10 @@
   JSON and SQLite stores, and =opencode --session= / =-s= / =--continue= /
   =-c= are recognised as resumes. A continued session that the launch's
   arguments name (=opencode --session <id>=, =codex resume <uuid>=) is
-  reported from the arguments; =opencode --continue= and =codex resume
-  --last= are a separate, blocked gap:
-  issues/2026-11-10-the-recorder-cannot-name-the-session-a-codex-last-or-opencode-continue-launch-continues.org.)
+  reported from the arguments; since 2026-11-11 (M5b, the operator-approved
+  exception in specs/AHR-Event-Fusion.md § Native Session Ownership
+  Invariant, rule 4) =opencode --continue= and =codex resume --last= are
+  named before spawn and reported from the followed session's header.)
 
 * Expected
 

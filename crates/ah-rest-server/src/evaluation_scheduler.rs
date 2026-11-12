@@ -531,6 +531,45 @@ impl ItemTimer {
     }
 }
 
+/// What an [`ItemTimer`] keeps across a restart (`specs/Manager-Agent.md`
+/// § The evaluation scheduler, "Across a restart"): what it already
+/// evaluated, how long the item was held and since when it is held now, and
+/// whether a decision was delivered. What is planned is not kept: it is
+/// planned again from this.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TimerRecord {
+    pub held_total_ms: u64,
+    /// When the hold under way began, if the item is held.
+    pub held_since_ms: Option<u64>,
+    pub evaluated_position: Option<Duration>,
+    pub evaluated_deadlines: Vec<u64>,
+    pub delivered: bool,
+}
+
+impl ItemTimer {
+    /// The timer's record, to keep across a restart.
+    pub fn record(&self) -> TimerRecord {
+        TimerRecord {
+            held_total_ms: self.held_total_ms,
+            held_since_ms: self.held_since_ms,
+            evaluated_position: self.evaluated_position,
+            evaluated_deadlines: self.evaluated_deadlines.clone(),
+            delivered: self.delivered,
+        }
+    }
+
+    /// Take up `record`, kept by this item's timer before a restart. A hold
+    /// under way then is a hold still: it ends at the next release, so the
+    /// time down counts as held. The caller re-plans.
+    pub fn resume(&mut self, record: TimerRecord) {
+        self.held_total_ms = record.held_total_ms;
+        self.held_since_ms = record.held_since_ms;
+        self.evaluated_position = record.evaluated_position;
+        self.evaluated_deadlines = record.evaluated_deadlines;
+        self.delivered = record.delivered;
+    }
+}
+
 impl ItemTimer {
     /// The evaluation `planned` ended without reaching a decision on this
     /// wait ([`EvaluationOutcome::NotEvaluated`]). Its point is not used up:
@@ -950,14 +989,19 @@ struct Tracked {
 }
 
 impl Tracked {
-    /// Start tracking `item`, evaluated under `mode`, and plan it.
+    /// Start tracking `item`, evaluated under `mode`, resuming `record`
+    /// when its timer kept one before a restart, and plan it.
     fn new(
         item: WaitingItem,
         mode: AutoAnswerTiming,
+        record: Option<TimerRecord>,
         schedule: &Schedule,
         selector: &SelectorConfig,
     ) -> Self {
         let mut timer = ItemTimer::new(unix_ms(item.entered_at), mode);
+        if let Some(record) = record {
+            timer.resume(record);
+        }
         let judged = deadline_of(&item, selector);
         timer.plan(schedule, judged);
         Self {
@@ -1034,6 +1078,10 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
     let mut times = DecisionTimes::default();
     let (finished_tx, mut finished_rx) = tokio::sync::mpsc::unbounded_channel::<Finished>();
     let mut estimates = state.cache_warmth.subscribe();
+    // The records the timers kept before a restart, taken up by each item's
+    // new timer (`sync`); those of items no longer waiting are deleted after
+    // the first read.
+    let mut resumed = load_records(&state).await;
     loop {
         // Subscribe before reading, so a change during the read wakes the
         // next wait.
@@ -1064,11 +1112,28 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
                 // answer ends the item and the claim with it. Only the items
                 // this read covers are judged; claims on items outside its
                 // scope are left to lapse.
-                for left in tracked.keys().filter(|id| !items.iter().any(|item| &item.id == *id)) {
+                let left: Vec<String> = tracked
+                    .keys()
+                    .chain(resumed.keys())
+                    .filter(|id| !items.iter().any(|item| &item.id == *id))
+                    .cloned()
+                    .collect();
+                for left in &left {
                     state.config.inbox_claims.end(left);
+                    // Its wait ended: its record goes with it.
+                    delete_record(&state, left).await;
                 }
                 state.config.inbox_claims.prune_lapsed(unix_ms(read_at));
-                sync(&mut tracked, items, &state, &schedule, &selector).await;
+                sync(
+                    &mut tracked,
+                    &mut resumed,
+                    items,
+                    &state,
+                    &schedule,
+                    &selector,
+                )
+                .await;
+                resumed.clear();
                 Some(unix_ms(read_at))
             }
             Err(error) => {
@@ -1084,6 +1149,7 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
             let held = in_process || viewed;
             if held && !entry.timer.is_held() {
                 entry.timer.hold(now_ms);
+                store_record(&state, &entry.item, entry.timer.record()).await;
             } else if !held && entry.timer.is_held() {
                 // A viewing lease that ran out before this read released the
                 // item when it ran out, not when the scheduler woke to see it:
@@ -1097,6 +1163,7 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
                 };
                 entry.timer.release(released_at);
                 entry.replan(&schedule);
+                store_record(&state, &entry.item, entry.timer.record()).await;
             }
             entry.held_in_process = in_process;
         }
@@ -1113,6 +1180,16 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
             entry.timer.start();
             evaluating.insert(id.clone());
             let elapsed = entry.timer.elapsed_at(now_ms);
+            // Kept as evaluated before it runs: a server that stops while the
+            // Manager decides, or after it delivered, does not decide this
+            // point again when it restarts. An evaluation that reaches no
+            // decision writes the record back as it was.
+            let mut used_up = entry.timer.record();
+            used_up.evaluated_position = Some(elapsed);
+            if let Some(deadline) = planned.deadline {
+                used_up.evaluated_deadlines.push(deadline.deadline_ms);
+            }
+            store_record(&state, &entry.item, used_up).await;
             let item = entry.item.clone();
             let item_id = id.clone();
             let evaluator = evaluator.clone();
@@ -1201,16 +1278,19 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
                 match &done.evaluated.outcome {
                     EvaluationOutcome::Delivered => {
                         entry.timer.finished(done.fired_at, done.planned, true);
+                        store_record(&state, &entry.item, entry.timer.record()).await;
                     }
                     EvaluationOutcome::Deferred(why) => {
                         tracing::info!(item = %done.item_id, %why, "evaluation scheduler: deferred");
                         entry.timer.finished(done.fired_at, done.planned, false);
                         entry.replan(&schedule);
+                        store_record(&state, &entry.item, entry.timer.record()).await;
                     }
                     EvaluationOutcome::NotEvaluated(why) => {
                         tracing::warn!(item = %done.item_id, %why, "evaluation scheduler: not evaluated; retrying");
                         let retry_at = unix_ms(clock.now()).saturating_add(millis(EVALUATION_RETRY));
                         entry.timer.interrupted(done.planned, retry_at);
+                        store_record(&state, &entry.item, entry.timer.record()).await;
                     }
                 }
             }
@@ -1223,6 +1303,7 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
 /// whose estimate changed (beyond its timed moves) is re-planned.
 async fn sync(
     tracked: &mut HashMap<String, Tracked>,
+    resumed: &mut HashMap<String, TimerRecord>,
     items: Vec<WaitingItem>,
     state: &AppState,
     schedule: &Schedule,
@@ -1239,19 +1320,80 @@ async fn sync(
             item.kind,
             InboxItemKind::LoginRequest | InboxItemKind::AsyncFeedback
         ) {
-            tracked.remove(&item.id);
+            let was_tracked = tracked.remove(&item.id).is_some();
+            if resumed.remove(&item.id).is_some() || was_tracked {
+                delete_record(state, &item.id).await;
+            }
             continue;
         }
         match tracked.get_mut(&item.id) {
             Some(entry) => entry.observe(item, schedule, selector),
             None => {
                 let mode = timing_mode(state, &item.session_id).await;
+                let record = resumed.remove(&item.id);
                 tracked.insert(
                     item.id.clone(),
-                    Tracked::new(item, mode, schedule, selector),
+                    Tracked::new(item, mode, record, schedule, selector),
                 );
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Across a restart (`specs/Manager-Agent.md` § The evaluation scheduler,
+// "Across a restart"): each item's [`TimerRecord`], kept in
+// `manager_item_evaluations` by the item's id. A record that cannot be
+// written or read is logged: the scheduler goes on with what it has in
+// memory, as it did before records were kept.
+
+/// Every record kept before this start, by item id.
+async fn load_records(state: &AppState) -> HashMap<String, TimerRecord> {
+    match ah_local_db::ManagerItemEvaluations::all(state.db.pool()).await {
+        Ok(records) => records
+            .into_iter()
+            .map(|record| {
+                let timer = TimerRecord {
+                    held_total_ms: record.held_total_ms,
+                    held_since_ms: record.held_since_ms,
+                    evaluated_position: record.evaluated_position_ms.map(Duration::from_millis),
+                    evaluated_deadlines: record.evaluated_deadlines,
+                    delivered: record.delivered,
+                };
+                (record.item_id, timer)
+            })
+            .collect(),
+        Err(error) => {
+            tracing::warn!(%error, "evaluation scheduler: could not read its records");
+            HashMap::new()
+        }
+    }
+}
+
+/// Keep `record` as `item`'s.
+async fn store_record(state: &AppState, item: &WaitingItem, record: TimerRecord) {
+    let stored = ah_local_db::ManagerItemEvaluationRecord {
+        item_id: item.id.clone(),
+        session_id: item.session_id.clone(),
+        held_total_ms: record.held_total_ms,
+        held_since_ms: record.held_since_ms,
+        evaluated_position_ms: record.evaluated_position.map(millis),
+        evaluated_deadlines: record.evaluated_deadlines,
+        delivered: record.delivered,
+    };
+    let (org_id, _) = crate::inbox::default_inbox_scope(state);
+    if let Err(error) =
+        ah_local_db::ManagerItemEvaluations::upsert(state.db.pool(), &org_id, &stored).await
+    {
+        tracing::warn!(%error, item = %stored.item_id, "evaluation scheduler: could not keep its record");
+    }
+}
+
+/// Forget the record of `item_id`, whose wait ended.
+async fn delete_record(state: &AppState, item_id: &str) {
+    if let Err(error) = ah_local_db::ManagerItemEvaluations::delete(state.db.pool(), item_id).await
+    {
+        tracing::warn!(%error, item = %item_id, "evaluation scheduler: could not delete its record");
     }
 }
 
