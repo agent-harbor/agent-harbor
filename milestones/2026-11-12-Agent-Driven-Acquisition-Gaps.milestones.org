@@ -2,7 +2,7 @@
 
 * Document
 :PROPERTIES:
-:next_steps: AQ1 (nixos-ci-bare-004), AQ2 (home-pc) and AQ6 (m3) start now and run in parallel. AQ7 waits on two operator decisions (confirm DMI-AREQ1; decision D6 in specs/Computer-Use/Computer-Use.md). AQ8 waits on the Fleet Balance spec pull request (branch specs/fleet-capacity-balance) reaching agents. BRW-AREQ3 is proposed and waits on the operator.
+:next_steps: AQ1 (nixos-ci-bare-004) and AQ2 (home-pc) are running. AQ6 (m3) is on hold: m3's tmux server is denied macOS Local Network access, so Agent Harbor launches there cannot reach the hub or the LLM proxy ("No route to host" from inside tmux, fine over ssh); it starts once the operator grants it or restarts that tmux server. AQ7 waits on two operator decisions (confirm DMI-AREQ1; decision D6 in specs/Computer-Use/Computer-Use.md). AQ8 waits on the Fleet Balance spec pull request (branch specs/fleet-capacity-balance) reaching agents. BRW-AREQ3 is proposed and waits on the operator.
 :last_updated: 2026-11-12
 :current_milestone: AQ1
 :executive_summary: Close the six Agent Harbor gaps that keep an agent from conducting a compute purchase end to end: email with outside parties, approval requests, tracked correspondence, real-site browsing, macOS desktop from tmux, and prepared orders.
