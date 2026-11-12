@@ -34,6 +34,11 @@ pub struct SessionUpgradeFrames {
     pub prepared: Option<UpgradePreparedPayload>,
     /// The last fence the runner announced.
     pub replacing: Option<RunnerReplacingPayload>,
+    /// The reason of the last rollback the daemon accepted
+    /// (`session.upgrade.rolled_back`): the upgrade failed and the session runs
+    /// on the version it left, which the session shows as a failure until a new
+    /// request or a fence clears it.
+    pub rolled_back: Option<String>,
 }
 
 /// The frames of every session, shared by clone.
@@ -62,7 +67,28 @@ impl UpgradeFrames {
 
     /// The runner announced its fence.
     pub fn note_replacing(&self, session_id: &str, payload: RunnerReplacingPayload) {
-        self.lock().entry(session_id.to_string()).or_default().replacing = Some(payload);
+        let mut sessions = self.lock();
+        let frames = sessions.entry(session_id.to_string()).or_default();
+        frames.replacing = Some(payload);
+        // A new fence is a new attempt: what the last one left is stale.
+        frames.rolled_back = None;
+    }
+
+    /// The daemon accepted the runner's `session.upgrade.rolled_back`: the
+    /// transition is over, and it failed with `reason`
+    /// (`specs/Live-Upgrades.md` § Failure and rollback, "No retry").
+    pub fn note_rolled_back(&self, session_id: &str, reason: &str) {
+        let mut sessions = self.lock();
+        let frames = sessions.entry(session_id.to_string()).or_default();
+        frames.replacing = None;
+        frames.rolled_back = Some(
+            if reason.is_empty() {
+                "rolled-back"
+            } else {
+                reason
+            }
+            .to_string(),
+        );
     }
 
     /// The daemon asked `session_id`'s runner to prepare an upgrade: what the
@@ -73,6 +99,7 @@ impl UpgradeFrames {
     pub fn note_requested(&self, session_id: &str) {
         if let Some(frames) = self.lock().get_mut(session_id) {
             frames.prepared = None;
+            frames.rolled_back = None;
         }
     }
 
@@ -83,6 +110,9 @@ impl UpgradeFrames {
     pub fn failure(&self, session_id: &str) -> Option<String> {
         let sessions = self.lock();
         let frames = sessions.get(session_id)?;
+        if let Some(reason) = &frames.rolled_back {
+            return Some(reason.clone());
+        }
         let prepared = frames.prepared.as_ref()?;
         if prepared.outcome() != UpgradePrepareOutcome::Aborted || frames.replacing.is_some() {
             return None;
@@ -142,6 +172,28 @@ mod tests {
             a.prepared,
             Some(UpgradePreparedPayload::aborted("composer-not-cleared"))
         );
+    }
+
+    /// A rollback is a failure to show, with its reason, until a new request or
+    /// a fence clears it.
+    #[test]
+    fn a_rollback_is_a_failure_until_a_new_request_or_fence() {
+        let frames = UpgradeFrames::default();
+        frames.note_prepared("a", UpgradePreparedPayload::fenced());
+        frames.note_replacing("a", RunnerReplacingPayload::upgrade(1, "1", "2"));
+        frames.note_rolled_back("a", "successor-exited");
+        assert_eq!(frames.failure("a").as_deref(), Some("successor-exited"));
+        assert_eq!(
+            frames.get("a").and_then(|f| f.replacing),
+            None,
+            "the fence is over"
+        );
+        frames.note_requested("a");
+        assert_eq!(frames.failure("a"), None, "a new request clears it");
+        frames.note_rolled_back("a", "");
+        assert_eq!(frames.failure("a").as_deref(), Some("rolled-back"));
+        frames.note_replacing("a", RunnerReplacingPayload::upgrade(3, "1", "2"));
+        assert_eq!(frames.failure("a"), None, "a fence clears it");
     }
 
     /// An abort is a failure to show, except the one for input, which the

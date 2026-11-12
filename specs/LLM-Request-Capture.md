@@ -2635,13 +2635,12 @@ request differ shows the last request.
 
 #### LRC-AREQ4: The context breakdown is computed on demand where the plaintext is
 
-(Operator, 2026-11-05; amended 2026-11-11, approved by the operator on
-2026-11-11. The amendment replaces the 2026-11-05 text, which emitted a
-breakdown beside each usage record. The operator decided that the breakdown
-is **not an event**, that its primary content is **which files are still in
-the context, with their line ranges**, and that its counts come from
-**real tokenizers run offline** (never a provider endpoint). The endpoint, the format and the error cases below were
-delegated to the specification.)
+(Operator, 2026-11-05; approved by the operator on 2026-11-11.) The operator
+decided that the breakdown is **not an event**, that its primary content is
+**which files are still in the context, with their line ranges**, and that its
+counts come from **real tokenizers run offline** (never a provider endpoint).
+The endpoint, the format and the error cases below were delegated to the
+specification.
 
 When the viewer asks for it (the operator clicks `N% ctx` or opens the Agent
 Activity view's `F2` sidebar), the component that holds the plaintext of the

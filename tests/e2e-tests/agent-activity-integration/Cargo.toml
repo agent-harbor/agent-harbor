@@ -81,6 +81,7 @@ tokio = { version = "1", features = [
 tracing = { workspace = true }
 
 [dev-dependencies]
+ah-process-output = { workspace = true }
 assert_cmd = "2.0"
 predicates = "3.1"
 tempfile = "3"

@@ -72,6 +72,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -1194,7 +1195,10 @@ fn indent(text: &str) -> String {
 
 /// The real `git`, resolved once so the shim can exec it.
 fn which_git() -> PathBuf {
-    let output = Command::new("sh").args(["-c", "command -v git"]).output().expect("resolve git");
+    let output = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .reliable_output()
+        .expect("resolve git");
     assert!(output.status.success(), "git is not on PATH");
     PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())
 }
@@ -1208,7 +1212,7 @@ fn git(dir: &Path, args: &[&str]) {
         .env("GIT_AUTHOR_EMAIL", "fixture@test.invalid")
         .env("GIT_COMMITTER_NAME", "fixture")
         .env("GIT_COMMITTER_EMAIL", "fixture@test.invalid")
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("git {args:?} in {}: {error}", dir.display()));
     assert!(
         output.status.success(),

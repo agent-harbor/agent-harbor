@@ -3,6 +3,7 @@
 
 //! Shared live Docker/Podman fixtures for devcontainer OCI launcher tests.
 
+use ah_process_output::ReliableOutput;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write as _;
@@ -776,7 +777,7 @@ fn write_nix_store_closure_tar(
         .arg(closure_tar)
         .arg("-T")
         .arg(&files_from)
-        .output()
+        .reliable_output()
         .context("execute tar for Nix store runtime closure")?;
     log.record(format!("nix_closure_tar_status={}", output.status));
     log.record(format!(
@@ -805,7 +806,7 @@ fn direct_nix_store_roots_for_binaries(
     for binary in binaries {
         let output = Command::new("ldd")
             .arg(binary)
-            .output()
+            .reliable_output()
             .with_context(|| format!("execute ldd for {}", binary.display()))?;
         log.record(format!(
             "ldd_status binary={} status={}",
@@ -864,7 +865,7 @@ fn nix_store_runtime_closure(roots: &[String], log: &mut TestLog) -> Result<Vec<
     let output = Command::new("nix-store")
         .arg("-qR")
         .args(roots)
-        .output()
+        .reliable_output()
         .context("execute nix-store -qR for real AH runtime closure")?;
     log.record(format!("nix_store_closure_status={}", output.status));
     if !output.status.success() {
@@ -892,7 +893,7 @@ fn build_image(runtime: &str, image_tag: &str, context: &Path, log: &mut TestLog
     let output = Command::new(runtime)
         .args(["build", "-t", image_tag])
         .arg(context)
-        .output()
+        .reliable_output()
         .with_context(|| format!("failed to execute `{runtime} build`"))?;
     log.record(format!("build_status={}", output.status));
     log.record(format!(

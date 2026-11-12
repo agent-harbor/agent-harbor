@@ -15,6 +15,7 @@ use ah_core::{RepositoryInfo, RepositoryProvider, RepositoryState};
 use ah_domain_types::{AgentUiStyle, OutputFormat};
 use ah_lib_loader::AhLib;
 use ah_local_db::connection::Database;
+use ah_process_output::ReliableOutput;
 use ah_repo::VcsRepo;
 use ah_repo_providers::LocalProvider;
 use ah_starting_point::ShellPlatform;
@@ -307,7 +308,8 @@ pub async fn run_repo_check(args: &RepoCheckArgs, json: bool) -> Result<()> {
             cmd.current_dir(&repo_path);
             (
                 ".devcontainer/ah-healthcheck (host-direct)".to_string(),
-                cmd.output().with_context(|| format!("invoke {}", healthcheck.display()))?,
+                cmd.reliable_output()
+                    .with_context(|| format!("invoke {}", healthcheck.display()))?,
             )
         } else {
             // Preferred path: devcontainer exec.
@@ -324,7 +326,7 @@ pub async fn run_repo_check(args: &RepoCheckArgs, json: bool) -> Result<()> {
             }
             (
                 "devcontainer exec -- .devcontainer/ah-healthcheck".to_string(),
-                cmd.output().context("invoke devcontainer exec")?,
+                cmd.reliable_output().context("invoke devcontainer exec")?,
             )
         }
     } else {
@@ -336,14 +338,14 @@ pub async fn run_repo_check(args: &RepoCheckArgs, json: bool) -> Result<()> {
             cmd.arg("health").current_dir(&repo_path);
             (
                 "just health (fallback; no .devcontainer/ah-healthcheck found)".to_string(),
-                cmd.output().context("invoke just health")?,
+                cmd.reliable_output().context("invoke just health")?,
             )
         } else if has_make && which::which("make").is_ok() {
             let mut cmd = std::process::Command::new("make");
             cmd.arg("health").current_dir(&repo_path);
             (
                 "make health (fallback; no .devcontainer/ah-healthcheck found)".to_string(),
-                cmd.output().context("invoke make health")?,
+                cmd.reliable_output().context("invoke make health")?,
             )
         } else {
             anyhow::bail!(

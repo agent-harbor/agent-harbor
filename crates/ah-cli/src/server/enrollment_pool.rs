@@ -3902,6 +3902,8 @@ pub mod production_connector {
 
     #[cfg(test)]
     mod tests {
+        #[cfg(unix)]
+        use ah_process_output::ReliableOutput;
         use std::path::{Path, PathBuf};
 
         use super::{
@@ -4561,7 +4563,7 @@ pub mod production_connector {
                         .args(["--exact", &test_path, "--nocapture", "--test-threads=1"])
                         .env(PERMISSIVE_UMASK_CHILD_ENV, &test_path)
                         .env(PERMISSIVE_UMASK_DONE_ENV, &done)
-                        .output()
+                        .reliable_output()
                         .expect("spawn the permissive-umask child");
                 assert!(
                     output.status.success() && done.exists(),

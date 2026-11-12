@@ -18,6 +18,7 @@
 
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -146,7 +147,7 @@ fn e2e_broker_routes_approved_command_through_daemon() {
         .env("AH_SUDO_SOCKET", &shim.socket_path)
         .env("AH_SUDO_REAL_SUDO", &fake_sudo)
         .env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &daemon_sock)
-        .output()
+        .reliable_output()
         .expect("shim sudo runs");
 
     let stdout = String::from_utf8_lossy(&out.stdout);

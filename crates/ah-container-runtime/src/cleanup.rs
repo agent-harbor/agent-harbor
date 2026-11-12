@@ -42,6 +42,7 @@
 //! ```
 
 use crate::{ContainerState, Runtime, RuntimeKind, binary_for};
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::process::Command;
@@ -153,7 +154,7 @@ fn list_containers_incus(
     include_stopped: bool,
 ) -> Result<Vec<ContainerListEntry>> {
     // incus list --format json returns detailed container information
-    let output = Command::new(bin).args(["list", "--format", "json"]).output()?;
+    let output = Command::new(bin).args(["list", "--format", "json"]).reliable_output()?;
 
     if !output.status.success() {
         bail!(
@@ -240,7 +241,7 @@ fn list_containers_docker(
     // Filter by name prefix using Docker's filtering
     cmd.args(["--filter", &format!("name={}", prefix)]);
 
-    let output = cmd.output()?;
+    let output = cmd.reliable_output()?;
 
     if !output.status.success() {
         bail!(
@@ -554,7 +555,7 @@ pub fn list_network_containers(runtime: &Runtime, network_name: &str) -> Result<
 /// List containers attached to an Incus network.
 fn list_network_containers_incus(bin: &str, network_name: &str) -> Result<Vec<String>> {
     // Query all containers and filter by network
-    let output = Command::new(bin).args(["list", "--format", "json"]).output()?;
+    let output = Command::new(bin).args(["list", "--format", "json"]).reliable_output()?;
 
     if !output.status.success() {
         bail!(
@@ -599,7 +600,7 @@ fn list_network_containers_docker(bin: &str, network_name: &str) -> Result<Vec<S
             "--format",
             "{{json .Containers}}",
         ])
-        .output()?;
+        .reliable_output()?;
 
     if !output.status.success() {
         // Network might not exist
@@ -635,8 +636,9 @@ fn disconnect_container_from_network(
         RuntimeKind::Incus => {
             // For Incus, we need to remove the network device from the container
             // Find the device name first
-            let output =
-                Command::new(bin).args(["config", "device", "list", container_name]).output()?;
+            let output = Command::new(bin)
+                .args(["config", "device", "list", container_name])
+                .reliable_output()?;
 
             if !output.status.success() {
                 bail!("failed to list devices for container {}", container_name);
@@ -690,7 +692,7 @@ pub fn prune_networks(runtime: &Runtime) -> Result<NetworkCleanupResult> {
 /// Prune unused Docker/Podman networks.
 fn prune_networks_docker(bin: &str) -> Result<NetworkCleanupResult> {
     // docker network prune -f removes all unused networks
-    let output = Command::new(bin).args(["network", "prune", "-f"]).output()?;
+    let output = Command::new(bin).args(["network", "prune", "-f"]).reliable_output()?;
 
     if !output.status.success() {
         bail!(
@@ -724,7 +726,9 @@ fn prune_networks_incus(bin: &str) -> Result<NetworkCleanupResult> {
     // Incus doesn't have a built-in prune command, so we query networks
     // and remove those with no attached containers (excluding managed networks)
 
-    let output = Command::new(bin).args(["network", "list", "--format", "json"]).output()?;
+    let output = Command::new(bin)
+        .args(["network", "list", "--format", "json"])
+        .reliable_output()?;
 
     if !output.status.success() {
         bail!(
@@ -787,12 +791,12 @@ pub fn list_networks(runtime: &Runtime, prefix: Option<&str>) -> Result<Vec<Stri
     ensure_available(kind)?;
 
     let output = match kind {
-        RuntimeKind::Incus => {
-            Command::new(bin).args(["network", "list", "--format", "csv"]).output()?
-        }
-        RuntimeKind::Docker | RuntimeKind::Podman => {
-            Command::new(bin).args(["network", "ls", "--format", "{{.Name}}"]).output()?
-        }
+        RuntimeKind::Incus => Command::new(bin)
+            .args(["network", "list", "--format", "csv"])
+            .reliable_output()?,
+        RuntimeKind::Docker | RuntimeKind::Podman => Command::new(bin)
+            .args(["network", "ls", "--format", "{{.Name}}"])
+            .reliable_output()?,
     };
 
     if !output.status.success() {

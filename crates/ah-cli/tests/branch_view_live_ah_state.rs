@@ -32,6 +32,7 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::disallowed_methods)] // tests print diagnostics (repo convention)
 
+use ah_process_output::ReliableOutput;
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -127,7 +128,7 @@ struct BranchGuard<'a> {
 
 impl Drop for BranchGuard<'_> {
     fn drop(&mut self) {
-        let _ = self.layout.ah().args(["branch", "delete", &self.id]).output();
+        let _ = self.layout.ah().args(["branch", "delete", &self.id]).reliable_output();
     }
 }
 
@@ -292,7 +293,7 @@ fn a_launcher_in_a_branch_view_uses_the_live_ah_state_not_the_clones_copy() -> a
             "--cwd",
         ])
         .arg(&repo)
-        .output()?;
+        .reliable_output()?;
     log.output("branch create zfs", &created);
     anyhow::ensure!(
         created.status.success(),
@@ -367,7 +368,7 @@ fn a_launcher_in_a_branch_view_uses_the_live_ah_state_not_the_clones_copy() -> a
         .current_dir(&repo)
         .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
         .env("AH_CLAUDE_BINARY", &agent)
-        .output()?;
+        .reliable_output()?;
     // (`current_dir(&repo)` above overrides the layout's: the launch starts in
     // the repository, as a user's does.)
     log.output("ah claude --branch zfs", &launched);
@@ -399,7 +400,7 @@ fn a_launcher_in_a_branch_view_uses_the_live_ah_state_not_the_clones_copy() -> a
         .ah()
         .args(["branch", "exec", &guard.id, "--", "sh", "-c"])
         .arg(probe_script(&home, &db, "exec-marker"))
-        .output()?;
+        .reliable_output()?;
     log.output("ah branch exec zfs", &execed);
     anyhow::ensure!(
         execed.status.success(),

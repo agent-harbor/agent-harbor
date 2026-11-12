@@ -520,6 +520,7 @@ mod env_scripts {
 
     impl NoexecVolume {
         fn mount(under: &Path) -> Self {
+            use ah_process_output::ReliableOutput;
             let image = under.join("noexec.dmg");
             let mount_point = under.join("noexec-volume");
             std::fs::create_dir(&mount_point).expect("mount point");
@@ -527,13 +528,13 @@ mod env_scripts {
                 .args(["create", "-quiet", "-size", "8m", "-fs", "APFS"])
                 .args(["-volname", "ah-noexec", "-ov"])
                 .arg(&image)
-                .output()
+                .reliable_output()
                 .expect("run hdiutil create");
             assert!(create.status.success(), "hdiutil create: {create:?}");
             let attach = std::process::Command::new("/usr/bin/hdiutil")
                 .args(["attach", "-nomount", "-nobrowse", "-noverify"])
                 .arg(&image)
-                .output()
+                .reliable_output()
                 .expect("run hdiutil attach");
             assert!(attach.status.success(), "hdiutil attach: {attach:?}");
             let listing = String::from_utf8_lossy(&attach.stdout).into_owned();
@@ -554,7 +555,7 @@ mod env_scripts {
             let mount = std::process::Command::new("/sbin/mount")
                 .args(["-t", "apfs", "-o", "noexec,nobrowse", volume])
                 .arg(&mount_point)
-                .output()
+                .reliable_output()
                 .expect("run mount");
             assert!(
                 mount.status.success(),

@@ -418,9 +418,10 @@ pub fn platform_machine_id() -> Option<String> {
 
     #[cfg(target_os = "macos")]
     {
+        use ah_process_output::ReliableOutput;
         let output = std::process::Command::new("/usr/sbin/ioreg")
             .args(["-rd1", "-c", "IOPlatformExpertDevice"])
-            .output()
+            .reliable_output()
             .ok()?;
         if !output.status.success() {
             return None;
@@ -430,6 +431,7 @@ pub fn platform_machine_id() -> Option<String> {
 
     #[cfg(target_os = "windows")]
     {
+        use ah_process_output::ReliableOutput;
         let output = std::process::Command::new("reg")
             .args([
                 "query",
@@ -437,7 +439,7 @@ pub fn platform_machine_id() -> Option<String> {
                 "/v",
                 "MachineGuid",
             ])
-            .output()
+            .reliable_output()
             .ok()?;
         if !output.status.success() {
             return None;

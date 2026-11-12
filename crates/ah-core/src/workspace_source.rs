@@ -29,6 +29,7 @@
 //! `None`, which is the truthful answer, and every loaded revision is untrusted.
 
 use crate::workspace::{Workspace, is_vcs_root};
+use ah_process_output::ReliableOutput;
 use config_core::workspace_file::{
     EnrolledSource, LoadedRevision, SourceLocator, SourceRevision, WORKSPACE_FILE_PATH,
     WorkspaceFileLayer,
@@ -448,7 +449,7 @@ fn git_stdout(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
         .env_remove("GIT_NAMESPACE")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
-        .output()
+        .reliable_output()
         .map_err(|error| format!("cannot run git: {error}"))?;
     if output.status.success() {
         Ok(output.stdout)

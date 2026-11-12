@@ -14,6 +14,7 @@
 //!
 //! None. It runs the real `cargo metadata` over this workspace.
 
+use ah_process_output::ReliableOutput;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Command;
@@ -45,7 +46,7 @@ fn resolved_graph() -> BTreeMap<String, Node> {
     let output = Command::new(cargo)
         .args(["metadata", "--format-version", "1", "--manifest-path"])
         .arg(workspace_manifest())
-        .output()
+        .reliable_output()
         .expect("run cargo metadata");
     let log = log_path();
     std::fs::write(&log, &output.stderr).expect("write the cargo metadata log");

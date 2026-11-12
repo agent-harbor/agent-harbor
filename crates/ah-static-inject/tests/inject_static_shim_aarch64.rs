@@ -121,6 +121,7 @@ fn cc() -> String {
 /// Build the freestanding injectable `.so`. Returns its path, or `None` (with a
 /// printed skip reason) if no usable C compiler is available.
 fn build_shim_so(dir: &Path) -> Option<PathBuf> {
+    use ah_process_output::ReliableOutput;
     let src = dir.join("sbi_a3_shim.c");
     let so = dir.join("libsbi_a3_shim.so");
     fs::write(&src, SHIM_SRC).expect("write shim source");
@@ -138,7 +139,7 @@ fn build_shim_so(dir: &Path) -> Option<PathBuf> {
         ])
         .arg(&so)
         .arg(&src)
-        .output();
+        .reliable_output();
 
     match out {
         Ok(o) if o.status.success() => Some(so),
@@ -158,6 +159,7 @@ fn build_shim_so(dir: &Path) -> Option<PathBuf> {
 
 /// Build the static target; returns its path, or `None` (skip reason printed).
 fn build_static_target(dir: &Path) -> Option<PathBuf> {
+    use ah_process_output::ReliableOutput;
     let src = dir.join("sbi_a3_target.c");
     let bin = dir.join("sbi_a3_target");
     fs::write(&src, TARGET_SRC).expect("write target source");
@@ -174,7 +176,7 @@ fn build_static_target(dir: &Path) -> Option<PathBuf> {
         ])
         .arg(&bin)
         .arg(&src)
-        .output();
+        .reliable_output();
 
     match out {
         Ok(o) if o.status.success() => Some(bin),
@@ -197,7 +199,8 @@ fn build_static_target(dir: &Path) -> Option<PathBuf> {
 /// VM; if it is somehow unavailable we log and continue (the loader itself would
 /// reject a `DT_NEEDED` .so via a loud `ElfParse` error anyway).
 fn assert_so_is_self_contained(so: &Path) {
-    let Ok(out) = Command::new("readelf").arg("-dW").arg(so).output() else {
+    use ah_process_output::ReliableOutput;
+    let Ok(out) = Command::new("readelf").arg("-dW").arg(so).reliable_output() else {
         eprintln!("note: readelf unavailable; skipping the .so self-contained assertion");
         return;
     };
@@ -212,7 +215,7 @@ fn assert_so_is_self_contained(so: &Path) {
     );
     eprintln!("shim .so confirmed zero-DT_NEEDED with DT_INIT_ARRAY (readelf -d)");
 
-    if let Ok(rel) = Command::new("readelf").arg("-rW").arg(so).output() {
+    if let Ok(rel) = Command::new("readelf").arg("-rW").arg(so).reliable_output() {
         let rtext = String::from_utf8_lossy(&rel.stdout);
         assert!(
             rtext.contains("R_AARCH64_RELATIVE"),

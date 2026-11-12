@@ -38,6 +38,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -336,7 +337,7 @@ fn cost_report(ahr: &Path, extra: &[&str], log: &TestLog) -> Value {
         .arg(ahr)
         .args(extra)
         .env("AH_HOME", ahr.parent().expect("dir").join("ah-home"))
-        .output()
+        .reliable_output()
         .expect("run ah session cost");
     log.output("ah session cost", &output);
     assert!(

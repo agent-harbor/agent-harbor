@@ -21,6 +21,7 @@ and the last test runs the checker on them too.
 """
 
 import os
+import re
 import sys
 import unittest
 
@@ -122,6 +123,45 @@ class CheckNamePool(unittest.TestCase):
         self.assertEqual(len(failures), 2, failures)
         self.assertTrue(failures[0].startswith("Lyra: admitted but below the bar in a run"), failures)
         self.assertEqual(failures[1], "onyx: meets the bar but is neither admitted nor left out by rule 1")
+
+    def test_an_admitted_name_below_the_bar_in_a_later_run_fails(self):
+        # MN-Q19: Onyx is admitted on run one, and a later run that ranks the
+        # pool again puts it below the bar. Entering that run in a candidate
+        # table is enough for the checker to refuse Onyx; taking Onyx out of
+        # the pool and the spec's table then passes, with nothing else to do.
+        later_run = ("\n### Run three\n\n"
+                     "| Name | Detected | False alarms | Whisper | Notes |\n"
+                     "| ---- | -------- | ------------ | ------- | ----- |\n"
+                     "| Onyx | 18/24    | none         | 16/16   |       |\n")
+        failures = run_pool(CANDIDATES + later_run + POOL)
+        self.assertEqual(len(failures), 1, failures)
+        self.assertTrue(failures[0].startswith("Onyx: admitted but below the bar in a run"), failures)
+        pool = POOL.replace("| Onyx | Classical and stars | 21/24        | 16/16        | not measured |\n", "")
+        table = SPEC_TABLE.replace("| Classical and stars | Onyx | 2         | 21/24        | 16/16        "
+                                   "| not measured |\n", "")
+        self.assertEqual(run(CANDIDATES + later_run + pool,
+                             spec("The admitted pool holds 1 names (2026-11-12).", table)), [])
+
+    def test_the_real_pool_refuses_a_name_that_failed_the_2026_11_12_run(self):
+        # Hermes, Onyx and Marbles left the pool by MN-Q19 (2026-11-12); the
+        # run that put them below the bar is in the real candidate tables, so
+        # admitting any of them again is refused by the every-run rule alone.
+        with open(checker.SELECTION, encoding="utf-8") as f:
+            selection = f.read()
+        with open(checker.SPEC, encoding="utf-8") as f:
+            spec_text = f.read()
+        # The row goes right under the header of the admitted pool's table
+        # (its header and separator lines), whatever the column widths.
+        header = re.search(r"^\| Name +\| Category +\|.*\n\|[-| ]+\|\n", selection, re.M)
+        self.assertIsNotNone(header)
+        self.assertEqual(checker.check(selection, spec_text)[0], [])
+        for name, category in (("Hermes", "Classical and stars"), ("Onyx", "Classical and stars"),
+                               ("Marbles", "Pets and playful")):
+            row = f"| {name} | {category} | 21/24 | 16/16 | none on 41 |\n"
+            readmitted = selection[:header.end()] + row + selection[header.end():]
+            failures = checker.check(readmitted, spec_text)[0]
+            self.assertTrue(any(f.startswith(f"{name}: admitted but below the bar in a run") for f in failures),
+                            (name, failures))
 
     def test_an_admitted_name_never_measured_fails(self):
         pool = POOL.replace("| Onyx |", "| Wiggles |")

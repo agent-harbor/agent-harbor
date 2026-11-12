@@ -9,6 +9,7 @@ license = "AGPL-3.0-only"
 publish = false
 
 [dev-dependencies]
+ah-process-output = { workspace = true }
 ah-rest-server = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }

@@ -41,6 +41,7 @@ use ah_rest_api_contract::{
 use ah_rest_server::cache_warmth::ManualWarmthClock;
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::evaluation_scheduler::{EvaluationHolds, ManagerEvaluationSetup};
+use ah_rest_server::inbox_claims::InboxClaims;
 use ah_rest_server::models::SessionStore as _;
 use ah_rest_server::test_harness::test_controller::{InjectedFrame, TestTaskController};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -140,11 +141,24 @@ impl Fixture {
         database: Option<Arc<ah_local_db::Database>>,
         now: Option<DateTime<Utc>>,
     ) -> Self {
+        Self::start_configured(manager, llm, database, now, InboxClaims::default()).await
+    }
+
+    /// [`Self::start_over`], with the server's claims `claims`
+    /// (`manager.claim-lifetime`).
+    async fn start_configured(
+        manager: Arc<dyn ah_manager_agent::decision::ManagerLlm>,
+        llm: Arc<ScriptedManagerLlm>,
+        database: Option<Arc<ah_local_db::Database>>,
+        now: Option<DateTime<Utc>>,
+        claims: InboxClaims,
+    ) -> Self {
         let setup = ManagerEvaluationSetup::new(manager);
         let holds = setup.holds.clone();
         let config = ServerConfig {
             bind_addr: "127.0.0.1:0".parse().expect("valid REST bind addr"),
             api_key: None,
+            inbox_claims: claims,
             ..ServerConfig::default()
         };
         config.manager_evaluation.install(setup);
@@ -1172,4 +1186,71 @@ async fn e2e_a_heartbeat_while_the_manager_decides_stops_the_delivery() {
         1,
         "decided once the operator looked away: {delivered:?}"
     );
+}
+
+/// The scheduler waits for the Manager's reply for exactly the claim
+/// lifetime, `manager.claim-lifetime`, measured on the server's clock like
+/// the claim itself. At expiry it cancels the evaluation and retries the
+/// item a minute later, as an evaluation that did not decide (operator
+/// decision, 2026-11-12). The Manager is a `GatedLlm` whose gate stays shut
+/// until the retry: a Manager that stalls.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_a_manager_that_does_not_reply_within_the_claim_lifetime_is_cancelled() {
+    let mut log = TestLog::new("claim-lifetime");
+    let decision = format!(r#"{{"action":"continue","message":"{CONTINUE}"}}"#);
+    let scripted =
+        Arc::new(ScriptedManagerLlm::new().with(ManagerSituation::HeartbeatDecision, decision));
+    let llm = Arc::new(GatedLlm {
+        inner: scripted.clone(),
+        asked: tokio::sync::Semaphore::new(0),
+        gate: tokio::sync::Semaphore::new(0),
+    });
+    let fixture = Fixture::start_configured(
+        llm.clone(),
+        scripted,
+        None,
+        None,
+        InboxClaims::with_lifetime(Duration::from_secs(5 * 60)),
+    )
+    .await;
+    let (session_id, item) = fixture.ended_turn().await;
+
+    fixture.at(ChronoDuration::minutes(54));
+    tokio::time::timeout(DUE, llm.asked.acquire())
+        .await
+        .expect("the Manager is asked at the acting point")
+        .expect("open")
+        .forget();
+    // Within the lifetime the scheduler still waits, holding its claim.
+    fixture.at(ChronoDuration::minutes(59) - ChronoDuration::seconds(1));
+    let (status, body) = fixture.claim(&item, "another-manager").await;
+    assert_eq!(status, 409, "the evaluation still holds its claim: {body}");
+
+    // At the lifetime the stalled evaluation is cancelled and delivers
+    // nothing. It did not decide, so it is retried a minute later, and not
+    // before.
+    fixture.at(ChronoDuration::minutes(59));
+    tokio::time::sleep(QUIET).await;
+    fixture.at(ChronoDuration::minutes(59) + ChronoDuration::seconds(30));
+    let early = tokio::time::timeout(QUIET, llm.asked.acquire()).await;
+    assert!(early.is_err(), "no retry before a minute has passed");
+    let delivered = fixture.delivered_within(&session_id, QUIET, &mut log).await;
+    assert!(
+        delivered.is_empty(),
+        "a cancelled evaluation delivers nothing: {delivered:?}"
+    );
+
+    // The retry asks again, and this time the Manager replies.
+    llm.gate.add_permits(1);
+    fixture.at(ChronoDuration::minutes(60) + ChronoDuration::seconds(1));
+    tokio::time::timeout(DUE, llm.asked.acquire())
+        .await
+        .expect("the Manager is asked again a minute later")
+        .expect("open")
+        .forget();
+    let delivered = fixture.delivered_within(&session_id, DUE, &mut log).await;
+    assert_eq!(delivered.len(), 1, "the retry delivers: {delivered:?}");
 }

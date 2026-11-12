@@ -981,6 +981,35 @@
         =DaemonSessionClient::enqueue=). The runner does not yet emit
         =session.upgrade.rolled_back= (slice 3b). Spec amendments "LU-M6 slice
         3a" in =specs/Live-Upgrades.md= are proposed, awaiting approval.
+      - [X] Slice 3b (2026-11-12): the automatic rollback
+        (=runner_handover.rs=, =record/upgrade_stop.rs=, =record.rs=,
+        =ah_agents::runner_handoff=, =ah_agents::agent_record=,
+        =ah_recorder::handover=, =ah-server= =upgrade_frames.rs=). At a failed
+        hand-over (=successor-spawn-failed=, =successor-exited=,
+        =resume-not-confirmed=) the old runner records =session.upgrade.failed=,
+        asks a new runner that still runs to stand down (=SIGUSR1=, which an
+        adopting runner reads only until its resume is confirmed; =SIGKILL= of
+        its group after 10 s), restores the saved native session files
+        (=restore_native_session=: temporary file and rename, never over a link),
+        and starts its own build's runner as generation +2 with the previous
+        agent executable pinned through the launch override (the recorded
+        canonical path; the launch records the original override as the input a
+        new launch resolves from, =AH_RUNNER_AGENT_PIN_ORIGINAL=, so the upgrade
+        stays pending) and the same resume argv. The rollback runner reports
+        =session.upgrade.rolled_back { reason }= once its resume is confirmed (it
+        writes no =completed=); the daemon marks the session =failed (<reason>)=
+        (=UpgradeFrames::note_rolled_back=). An adopting runner whose agent exits
+        before =resumed= stands down by itself (no terminal status, final
+        manifest with its last frame sequence). A rollback that cannot go on
+        (=native-files-not-restored=, =previous-executable-unusable=,
+        =rollback-spawn-failed=, =rollback-exited=, =rollback-not-confirmed=)
+        records =session.upgrade.rollback_failed { reason, resume_command }= and
+        the terminal status =interrupted=. Kept as it was, and not decided
+        here: the old runner still exits 75 after a rollback (the 75-versus-0
+        rule); the partial-draft abort and late-input-ends-turn amendments are
+        untouched. Amendments "LU-M6 slice 3b" in =specs/Live-Upgrades.md= are
+        proposed, awaiting approval; one is marked product-level (the =failed
+        (<reason>)= display of a rolled-back session) and awaits the operator.
     - [ ] From LU-M4: viewers wait while the session reports
       =RunnerReplacing= before they upgrade (=viewer_and_agent_upgrade_at_once=),
       and the agent rollback starts the older agent outside the newer
@@ -996,7 +1025,9 @@
 *** Verification
     - =eager_upgrade_resumes_conversation_<agent>= for claude, codex, grok,
       opencode, agy; =new_sessions_policy_leaves_running_sessions=;
-      =upgrade_rollback_to_previous_executable=; =restart_binary_matrix=;
+      =upgrade_rollback_to_previous_executable= (passing for both recorders,
+      slice 3b, =crates/ah-cli/tests/runner_upgrade_resume_lu_m6.rs=);
+      =restart_binary_matrix=;
       =crash_recovery_new_sessions_keeps_recorded_agent=;
       =crash_recovery_eager_moves_to_current_agent=;
       =version_transition_appends_profile_change_and_new_epoch=;
@@ -1148,15 +1179,26 @@
       fenced, =issues/2026-11-11-a-replaced-runners-terminal-status-is-not-fenced-by-epoch.org=),
       the hub does not carry =agent_upgrade_failed= (local list and status
       only), and the failed mark is in the daemon's memory (rebuilt by the
-      trigger's one request per pending change after a restart). Slice 3,
-      remaining: automatic rollback
-      (restore the copied native files from ={id}.{gen}.upgrade/=, start the
-      previous runner as generation +2; the old runner currently exits 75 and
-      emits =session.upgrade.failed= at the 120 s deadline and the state dir is
-      deleted on =resumed=), =eager_upgrade_resumes_conversation_claude= end to
+      trigger's one request per pending change after a restart). Slice 3b
+      (2026-11-12, session lu-m6c) built the automatic rollback (see the
+      deliverable above; its amendments are proposed and await approval).
+      Slice 3, remaining: =eager_upgrade_resumes_conversation_claude= end to
       end against the real daemon (today's e2e tests use a stand-in daemon),
-      the daemon reading =UpgradePrepared= (nothing consumes it), the =--now=
-      interrupt variant. Then the other agents (only Claude declares =quit=),
+      the =--now= interrupt variant, and what the rollback leaves open: the
+      viewer does not print the native resume command (it only sees a runner
+      that never answers, status 75 after 150 s), the hub and the WebUI carry
+      neither =failed (<reason>)= nor the =interrupted= attention, the daemon's
+      recovery of a runner that dies mid-upgrade (the third bullet of § Failure
+      and rollback) is not built, an agent installed in place (the recorded
+      file overwritten) cannot be rolled back (=previous-executable-unusable=;
+      the live references of the restart binary rule are still open), a new
+      runner killed after the 10 s grace leaves a possibly unclean =.ahr= tail
+      that the rollback runner appends to (the graceful stand-down closes it),
+      and the numbering gap of 1,000,000 after a kill is a stop-gap for not
+      knowing the killed runner's last number. The old runner's exit status after a
+      successful rollback is still 75 (the operator's 75-versus-0 choice is not
+      built), the partial-draft abort and late-input-ends-turn amendments are
+      unchanged. Then the other agents (only Claude declares =quit=),
       then step 3 (GC roots, agy argv, resume summary and draft).
     - Viewer gap (2026-11-11, session lu-m6, slice =viewer gap=): the local-route
       viewer (=ah session attach=, so =ai --ah-lite=) now reads =RunnerReplacing=:

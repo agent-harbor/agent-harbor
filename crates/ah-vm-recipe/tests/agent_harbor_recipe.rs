@@ -19,6 +19,7 @@
 // `crates/ah-harness-vm/tests/dogfood_recipe_e2e.rs` (gated behind
 // `feature = "real-tart"`).
 
+use ah_process_output::ReliableOutput;
 use std::{
     any::Any,
     collections::{BTreeMap, BTreeSet},
@@ -195,7 +196,7 @@ fn append_command_output(
 ) -> anyhow::Result<std::process::Output> {
     writeln!(log, "\ncommand[{label}]={command:?}")?;
     let output = command
-        .output()
+        .reliable_output()
         .map_err(|error| anyhow::anyhow!("failed to execute {label}: {error}"))?;
     writeln!(log, "status[{label}]={}", output.status)?;
     writeln!(log, "stdout[{label}]:")?;
@@ -573,7 +574,7 @@ printf 'bash-c-ok\n'
         ])
         .env("AH_TEST_FAKE_DEVSHELL_PATH", &devshell_bin_dir)
         .env("AH_TEST_BASH_SEMANTICS", "ok")
-        .output()
+        .reliable_output()
         .expect("run fake cached devshell wrapper");
 
     if !output.status.success() {
@@ -657,7 +658,7 @@ ah_project_chown_if_needed "$2"
             ),
         )
         .env("AH_TEST_SUDO_LOG", &sudo_log)
-        .output()
+        .reliable_output()
         .expect("run chown helper fixture");
     let log = write_test_log(
         "project_chown_skips_owned_cache_and_repairs_mismatched_cache",
@@ -715,7 +716,7 @@ printf 'unexpected success\n'
             ),
         )
         .env("AH_TEST_FAKE_DEVSHELL_PATH", &devshell_bin_dir)
-        .output()
+        .reliable_output()
         .expect("run helper with fake devshell wrapper");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1251,7 +1252,7 @@ fn production_host_file_carriers_follow_cargo_target_dir() {
             } else {
                 command.env_remove("CARGO_TARGET_DIR");
             }
-            let output = command.output()?;
+            let output = command.reliable_output()?;
             writeln!(
                 log,
                 "scenario={scenario}\nstatus={}\nstdout:\n{}\nstderr:\n{}",
@@ -2294,7 +2295,7 @@ fn run_dependency_fixture_git(
     arguments: &[&str],
     log: &mut Vec<u8>,
 ) -> anyhow::Result<()> {
-    let output = Command::new("git").arg("-C").arg(root).args(arguments).output()?;
+    let output = Command::new("git").arg("-C").arg(root).args(arguments).reliable_output()?;
     writeln!(
         log,
         "git {:?} status={} stdout={} stderr={}",
@@ -2313,7 +2314,7 @@ fn dependency_fixture_git_bytes(
     arguments: &[&str],
     log: &mut Vec<u8>,
 ) -> anyhow::Result<Vec<u8>> {
-    let output = Command::new("git").arg("-C").arg(root).args(arguments).output()?;
+    let output = Command::new("git").arg("-C").arg(root).args(arguments).reliable_output()?;
     writeln!(
         log,
         "git {:?} status={} stdout_bytes={} stderr={}",
@@ -2421,6 +2422,7 @@ fn sandbox_visible_mount() -> anyhow::Result<PathBuf> {
 /// <https://github.com/containers/bubblewrap/blob/v0.11.0/bwrap.xml>.
 #[cfg(target_os = "linux")]
 mod guest_root {
+    use ah_process_output::ReliableOutput;
     use std::os::unix::{fs::PermissionsExt, process::CommandExt};
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -2594,7 +2596,7 @@ exit "$status"
         let unshare = util_linux_tool("unshare")?;
         // `--map-user`/`--map-group` (util-linux 2.38) and `ro=recursive`
         // (2.38, mount_setattr(2)) are required.
-        let help = Command::new(&unshare).arg("--help").output()?;
+        let help = Command::new(&unshare).arg("--help").reliable_output()?;
         anyhow::ensure!(
             String::from_utf8_lossy(&help.stdout).contains("--map-user"),
             "{} predates util-linux 2.38 (no --map-user)",
@@ -3156,7 +3158,7 @@ fn verify_spoofed_boundary_functions_are_imported(log: &mut Vec<u8>) -> anyhow::
     ]);
     configure_spoofed_boundary_functions(&mut probe);
     probe.env("AH_TEST_SPOOF_LOG", "/dev/null");
-    let output = probe.output()?;
+    let output = probe.reliable_output()?;
     writeln!(
         log,
         "spoof-probe status={} stdout={} stderr={}",
@@ -3298,7 +3300,7 @@ fn run_bootstrap_in_guest_root_with_overrides(
         .env("BASH_ENV", "/home/agent/hostile-bash-env")
         .env("AH_HOST_AH_BINARY", "/home/agent/missing-host-ah")
         .env("CARGO_TARGET_DIR", "/home/agent/empty-target")
-        .output()
+        .reliable_output()
         .map_err(Into::into)
 }
 
@@ -3354,7 +3356,7 @@ fn run_bootstrap_beneath_non_root_mount(
         .env("AH_BASE_FLAVOR", "ubuntu")
         .env("AH_TEST_CALL_LOG", "/results/calls.log")
         .env("AH_TEST_SPOOF_LOG", "/results/spoof.log")
-        .output()
+        .reliable_output()
         .map_err(Into::into)
 }
 
@@ -3410,7 +3412,7 @@ fn run_bootstrap_beneath_same_device_bind(
         .env("AH_BASE_FLAVOR", "ubuntu")
         .env("AH_TEST_CALL_LOG", "/results/calls.log")
         .env("AH_TEST_SPOOF_LOG", "/results/spoof.log")
-        .output()
+        .reliable_output()
         .map_err(Into::into)
 }
 
@@ -3465,7 +3467,7 @@ fn run_bootstrap_without_boundary_stat(
         .env("AH_PROJECT_FROZEN_CHECKOUT_MATERIALIZED", "1")
         .env("AH_BASE_FLAVOR", "ubuntu")
         .env("AH_TEST_CALL_LOG", "/results/calls.log")
-        .output()
+        .reliable_output()
         .map_err(Into::into)
 }
 
@@ -3519,7 +3521,7 @@ fn run_stage_state_in_mount_namespace(
         .env("AH_PROJECT_DEPENDENCIES_PRIMED", "1")
         .env("AH_PROJECT_FROZEN_CHECKOUT_MATERIALIZED", "1")
         .env("AH_TEST_SPOOF_LOG", "/results/spoof.log")
-        .output()
+        .reliable_output()
         .map_err(Into::into)
 }
 
@@ -3580,7 +3582,7 @@ fn run_stage_state_beneath_same_device_bind(
         .env("AH_PROJECT_DEPENDENCIES_PRIMED", "1")
         .env("AH_PROJECT_FROZEN_CHECKOUT_MATERIALIZED", "1")
         .env("AH_TEST_SPOOF_LOG", "/results/spoof.log")
-        .output()
+        .reliable_output()
         .map_err(Into::into)
 }
 
@@ -3635,7 +3637,7 @@ ah_project_install_agentharborfs_interpose_shim() { :; }
             .env("AH_TEST_CALL_LOG", &calls)
             .env("AH_HOST_AH_BINARY", temp.path().join("missing-host-ah"))
             .env("CARGO_TARGET_DIR", temp.path().join("empty-target"))
-            .output()?;
+            .reliable_output()?;
         writeln!(
             log,
             "status={}\nstdout:\n{}\nstderr:\n{}",
@@ -4066,7 +4068,7 @@ fn run_equal_root_rejection_cases(log: &mut Vec<u8>, cases: &[&str]) -> anyhow::
                 }
             }
 
-            let output = command.output()?;
+            let output = command.reliable_output()?;
             let stderr = String::from_utf8_lossy(&output.stderr);
             writeln!(
                 log,
@@ -4178,7 +4180,7 @@ ah_project_can_sudo() { return 1; }
             if dependencies_primed {
                 command.env("AH_PROJECT_DEPENDENCIES_PRIMED", "1");
             }
-            let output = command.output()?;
+            let output = command.reliable_output()?;
             writeln!(
                 log,
                 "case={case} status={}\nstdout:\n{}\nstderr:\n{}",
@@ -4385,7 +4387,7 @@ fn dependency_first_finalizers_reject_foreign_owned_checkout_marker() {
                 .env("AH_PROJECT_DEPENDENCIES_PRIMED", "1")
                 .env("AH_PROJECT_FROZEN_CHECKOUT_MATERIALIZED", "1")
                 .env("AH_BASE_FLAVOR", "ubuntu")
-                .output()?;
+                .reliable_output()?;
             let stderr = String::from_utf8_lossy(&output.stderr);
             writeln!(
                 log,
@@ -4540,7 +4542,7 @@ fn dependency_first_starting_point_preserves_checkout_identity_across_clean_and_
                 .env("AH_STARTING_POINT_VERIFY_COMMAND", "")
                 .env("AH_WORKSPACE_DELTA_AH", &fake_ah)
                 .env("AH_WORKSPACE_DELTA_FILE", &delta)
-                .output()?;
+                .reliable_output()?;
             writeln!(
                 log,
                 "mode={mode} status={}\nstdout:\n{}\nstderr:\n{}",
@@ -4648,7 +4650,7 @@ fn run_starting_point_marker_stage(
         command.env("AH_TEST_COMMON_SIDE_EFFECT", path);
     }
     writeln!(log, "\nstarting-point command={command:?}")?;
-    let output = command.output()?;
+    let output = command.reliable_output()?;
     writeln!(
         log,
         "status={}\nstdout:\n{}\nstderr:\n{}",
@@ -5037,7 +5039,7 @@ fn devcontainer_stage_state_accepts_explicit_in_place_without_provider_marker() 
                 .env("AH_RECIPE_STAGE_DEFINITION_SHA256", "9".repeat(64));
             configure_spoofed_boundary_functions(&mut command);
             command.env("AH_TEST_SPOOF_LOG", temp.path().join("spoof.log"));
-            let output = command.output()?;
+            let output = command.reliable_output()?;
             writeln!(
                 log,
                 "action={action} status={}\nstdout:\n{}\nstderr:\n{}",
@@ -5102,7 +5104,7 @@ fn tracked_paths(repo: &Path, directory: &str, log: &mut Vec<u8>) -> anyhow::Res
             "--recurse-submodules",
             "-z",
         ])
-        .output()?;
+        .reliable_output()?;
     writeln!(
         log,
         "git ls-files status={} stdout_bytes={} stderr:\n{}",
@@ -5519,7 +5521,7 @@ fn agent_harbor_starting_point_stage_rejects_dirty_host_share_copy() {
     let posix_parse = Command::new("sh")
         .arg("-n")
         .arg(&posix_check_script)
-        .output()
+        .reliable_output()
         .expect("parse extracted submodule cleanliness check with sh");
     if !posix_parse.status.success() {
         let log = write_test_log(
@@ -5675,7 +5677,7 @@ printf 'unexpected success\n'
         )
         .arg("--")
         .arg(&stage_path)
-        .output()
+        .reliable_output()
         .expect("run extracted starting-point logging helper");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -5720,7 +5722,7 @@ fn agent_harbor_starting_point_clean_mode_requires_usable_git_checkout() {
         .env("AH_STARTING_POINT_REF", "HEAD")
         .env("AH_STARTING_POINT_BUILD_COMMAND", "")
         .env("AH_STARTING_POINT_VERIFY_COMMAND", "")
-        .output()
+        .reliable_output()
         .expect("run starting-point stage");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -5776,7 +5778,7 @@ fn agent_harbor_starting_point_clean_mode_rejects_git_status_failures() {
         .env("AH_STARTING_POINT_BUILD_COMMAND", "")
         .env("AH_STARTING_POINT_VERIFY_COMMAND", "")
         .env("AH_TEST_FAIL_GIT_STATUS", "1")
-        .output()
+        .reliable_output()
         .expect("run starting-point stage");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -5842,7 +5844,7 @@ fn agent_harbor_starting_point_clean_mode_rejects_git_config_failures() {
         .env("AH_STARTING_POINT_BUILD_COMMAND", "")
         .env("AH_STARTING_POINT_VERIFY_COMMAND", "")
         .env("AH_TEST_FAIL_GIT_SUBMODULE_PATH_CONFIG", "1")
-        .output()
+        .reliable_output()
         .expect("run starting-point stage");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -6010,7 +6012,7 @@ fn agent_harbor_starting_point_clean_mode_resets_submodules_to_gitlinks() {
         .env("AH_STARTING_POINT_REF", "HEAD")
         .env("AH_STARTING_POINT_BUILD_COMMAND", "")
         .env("AH_STARTING_POINT_VERIFY_COMMAND", "")
-        .output()
+        .reliable_output()
         .expect("run starting-point stage");
     if !output.status.success() {
         let log = write_test_log(
@@ -6241,7 +6243,7 @@ fn agent_harbor_starting_point_refreshes_attributes_without_touching_source_mtim
                 .arg("--literal-pathspecs")
                 .args(["diff", "--quiet", "--"])
                 .arg(wrapper)
-                .output()
+                .reliable_output()
                 .expect("run git diff --quiet for LF wrapper");
             assert!(
                 normalized_diff.status.success(),
@@ -6420,7 +6422,7 @@ ah_starting_point_force_refresh_tracked_checkouts
         .arg("--")
         .arg(&stage_script)
         .arg(&guest)
-        .output()
+        .reliable_output()
         .expect("run tracked checkout refresh helper");
     writeln!(log, "refresh_status={}", output.status).expect("write helper status to test log");
     writeln!(log, "refresh_stdout:").expect("write helper stdout header to test log");
@@ -6610,7 +6612,7 @@ ah_starting_point_force_refresh_tracked_checkouts
                             std::env::var("PATH").unwrap_or_default()
                         ),
                     )
-                    .output()?;
+                    .reliable_output()?;
                 writeln!(log, "scenario={scenario} status={}", output.status)?;
                 writeln!(log, "stdout:")?;
                 log.extend_from_slice(&output.stdout);
@@ -6694,7 +6696,7 @@ fn agent_harbor_starting_point_clean_mode_rejects_tracked_source_mutated_by_buil
             "printf 'build-ran\\n'; printf 'mutated\\n' > tracked.txt",
         )
         .env("AH_STARTING_POINT_VERIFY_COMMAND", "printf 'verify-ran\\n'")
-        .output()
+        .reliable_output()
         .expect("run starting-point stage");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -6823,7 +6825,7 @@ fn agent_harbor_starting_point_clean_mode_recursively_reports_dirty_submodule_pa
             "printf 'submodule-mutated\\n' > 'platform tools/platform.txt'",
         )
         .env("AH_STARTING_POINT_VERIFY_COMMAND", "")
-        .output()
+        .reliable_output()
         .expect("run starting-point stage");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -6886,7 +6888,7 @@ fn agent_harbor_starting_point_dirty_mode_allows_preapplied_tracked_delta() {
         .env("AH_WORKSPACE_DELTA_APPLIED", "1")
         .env("AH_STARTING_POINT_BUILD_COMMAND", "")
         .env("AH_STARTING_POINT_VERIFY_COMMAND", "")
-        .output()
+        .reliable_output()
         .expect("run starting-point stage");
     if !output.status.success() {
         let log = write_test_log(
@@ -6994,7 +6996,7 @@ AH_NIX_DEVSHELL=lean ah_project_run_devshell_command bash -lc 'cargo check --wor
         )
         .env("AH_TEST_NIX_LOG", &log_path)
         .env_remove("AH_AGENT_NIX_DEVSHELL")
-        .output()
+        .reliable_output()
         .expect("run helper with fake devshell wrapper");
 
     if !output.status.success() {
@@ -7076,7 +7078,7 @@ ah_project_run_devshell_command true
         .env("AH_TEST_NIX_LOG", &log_path)
         .env_remove("AH_AGENT_NIX_DEVSHELL")
         .env_remove("AH_NIX_DEVSHELL")
-        .output()
+        .reliable_output()
         .expect("run helper with fake devshell wrapper");
 
     if !output.status.success() {
@@ -7236,7 +7238,7 @@ source "$2"
                 .env("AH_TEST_FAKE_DEVSHELL_PATH", &devshell_bin_dir)
                 .env("AH_TEST_BOOTSTRAP_INVOCATION_LOG", &invocation_log)
                 .env("AH_TEST_EXPECT_NO_NIX", if cached { "1" } else { "0" })
-                .output()
+                .reliable_output()
                 .unwrap_or_else(|error| {
                     panic!("run {substrate} final verification in {mode} mode: {error}")
                 });
@@ -7402,7 +7404,7 @@ AH_DEVSHELL_SKIP_WORKSPACE_SETUP=caller-value \
         .env("AH_PROJECT_NIX_USE_SUDO", "0")
         .env("AH_TEST_NIX_LOG", &log_path)
         .env("AH_TEST_WORKSPACE_SIDE_EFFECT_LOG", &side_effect_log)
-        .output()
+        .reliable_output()
         .expect("install and run cached devshell wrapper");
 
     let (evidence_log, evidence_size) = write_test_log_with_artifacts(
@@ -7523,7 +7525,7 @@ ah_project_install_cached_devshell "$2"
         .env("AH_AGENT_DEVSHELL_DIR", &devshell_dir)
         .env("AH_PROJECT_NIX_USE_SUDO", "0")
         .env("AH_TEST_NO_SYSTEM_DEVSHELL_INSTALL", "1")
-        .output()
+        .reliable_output()
         .expect("install cached devshell wrapper");
     if !output.status.success() {
         let log = write_test_log(
@@ -7544,7 +7546,7 @@ ah_project_install_cached_devshell "$2"
     let run = Command::new(&wrapper)
         .arg("true")
         .env("AH_AGENT_DEVSHELL_DIR", &devshell_dir)
-        .output()
+        .reliable_output()
         .expect("run installed wrapper");
     assert!(
         run.status.success(),
@@ -7591,7 +7593,7 @@ printf 'unexpected success\n'
             ),
         )
         .env("AH_TEST_FAKE_DEVSHELL_PATH", &devshell_bin_dir)
-        .output()
+        .reliable_output()
         .expect("run helper with fake devshell wrapper");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -7666,7 +7668,7 @@ printf 'unexpected success\n'
             ),
         )
         .env("AH_TEST_FAKE_DEVSHELL_PATH", &devshell_bin_dir)
-        .output()
+        .reliable_output()
         .expect("run helper with fake devshell wrapper");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -7747,7 +7749,7 @@ printf 'unexpected success\n'
             ),
         )
         .env("AH_TEST_FAKE_DEVSHELL_PATH", &devshell_bin_dir)
-        .output()
+        .reliable_output()
         .expect("run helper with fake devshell wrapper");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -7813,7 +7815,7 @@ printf 'unexpected success\n'
             ),
         )
         .env("AH_TEST_FAKE_DEVSHELL_PATH", &devshell_bin_dir)
-        .output()
+        .reliable_output()
         .expect("run helper with fake devshell wrapper");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -7879,7 +7881,7 @@ printf 'unexpected success\n'
             ),
         )
         .env("AH_TEST_FAKE_DEVSHELL_PATH", &devshell_bin_dir)
-        .output()
+        .reliable_output()
         .expect("run helper with fake devshell wrapper");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -8007,7 +8009,7 @@ done
             "AH_TEST_REQUIRED_REVIEW_DEVSHELL_TOOLS",
             REQUIRED_REVIEW_DEVSHELL_TOOLS.join(" "),
         )
-        .output()
+        .reliable_output()
         .expect("install and execute cached devshell tool shims");
 
     if !output.status.success() {
@@ -8074,7 +8076,7 @@ printf 'unexpected success\n'
             ),
         )
         .env("AH_TEST_FAKE_DEVSHELL_PATH", &devshell_bin_dir)
-        .output()
+        .reliable_output()
         .expect("run helper with fake devshell wrapper and missing sanitized shims");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -8157,7 +8159,7 @@ AH_NIX_DEVSHELL=ci ah_project_warm_nix_develop "$2"
         )
         .env("AH_TEST_NIX_LOG", &log_path)
         .env("AH_PROJECT_NIX_USE_SUDO", "0")
-        .output()
+        .reliable_output()
         .expect("run helper with fake nix");
 
     if !output.status.success() {
@@ -8267,7 +8269,7 @@ AH_DEVSHELL_SKIP_WORKSPACE_SETUP=caller-value \
         .env("AH_PROJECT_NIX_DAEMON_SOCKET", &daemon_socket)
         .env("AH_PROJECT_NIX_STORE_DIR", &store_dir)
         .env_remove("AH_PROJECT_NIX_USE_SUDO")
-        .output()
+        .reliable_output()
         .expect("run helper with fake nix");
 
     if !output.status.success() {
@@ -8366,7 +8368,7 @@ ah_project_run_nix develop path:.#ci --accept-flake-config --command true
         .env("AH_PROJECT_NIX_USE_SUDO", "0")
         .env("AH_PROJECT_NIX_RETRY_ATTEMPTS", "2")
         .env("AH_PROJECT_NIX_RETRY_DELAY_SECONDS", "0")
-        .output()
+        .reliable_output()
         .expect("run helper with transient fake nix failure");
 
     if !output.status.success() {
@@ -8454,7 +8456,7 @@ exit "$status"
         .env("AH_PROJECT_NIX_USE_SUDO", "0")
         .env("AH_PROJECT_NIX_RETRY_ATTEMPTS", "3")
         .env("AH_PROJECT_NIX_RETRY_DELAY_SECONDS", "0")
-        .output()
+        .reliable_output()
         .expect("run helper with nonretryable fake nix failure");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -8564,7 +8566,7 @@ ah_project_run_nix print-dev-env path:.#lean --accept-flake-config
         )
         .env("AH_PROJECT_NIX_STORE_DIR", &store_dir)
         .env_remove("AH_PROJECT_NIX_USE_SUDO")
-        .output()
+        .reliable_output()
         .expect("run helper with fake nix");
 
     fs::set_permissions(&nix_db_dir, fs::Permissions::from_mode(0o755))
@@ -8718,7 +8720,7 @@ ah_project_run_nix print-dev-env path:.#ca-unconfigured --accept-flake-config
             "NIX_CONFIG",
             "plugin-files = /tmp/untrusted-plugin.so\nexperimental-features = nix-command flakes",
         )
-        .output()
+        .reliable_output()
         .expect("run trusted CA forwarding fixture");
     fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755))
         .expect("restore fixture root permissions");
@@ -8940,7 +8942,7 @@ printf 'unsafe_preferred_status=%s unsafe_symlink_status=%s empty_preferred_stat
         .env("AH_PROJECT_NIX_USE_SUDO", "1")
         .env_remove("NIX_SSL_CERT_FILE")
         .env_remove("SSL_CERT_FILE")
-        .output()
+        .reliable_output()
         .expect("run unsafe CA rejection fixture");
     fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755))
         .expect("restore fixture root permissions");
@@ -9280,7 +9282,7 @@ fi
         .env_remove("AH_TEST_COMMAND_STATUS")
         .env_remove("AH_TEST_HOOK_STATUS")
         .env_remove("AH_TEST_PRIVILEGED_CONTEXT")
-        .output()
+        .reliable_output()
         .expect("run privileged Nix boundary regression fixture");
 
     fs::set_permissions(&nix_db_dir, fs::Permissions::from_mode(0o755))
@@ -9546,7 +9548,7 @@ AH_NIX_DEVSHELL=ci ah_project_run_nix_develop true
         .env("AH_PROJECT_NIX_CORES", "2")
         .env("NIX_CONFIG", "experimental-features = nix-command flakes")
         .env_remove("AH_PROJECT_NIX_USE_SUDO")
-        .output()
+        .reliable_output()
         .expect("run helper with fake nix");
 
     fs::set_permissions(&nix_db_dir, fs::Permissions::from_mode(0o755))
@@ -9656,7 +9658,7 @@ ah_project_run_nix_develop true
         .env("AH_PROJECT_EFFECTIVE_UID_FOR_TEST", "605")
         .env("AH_PROJECT_NIX_GLOBAL_STATE_DIR", &missing_nix_state_dir)
         .env_remove("AH_PROJECT_NIX_USE_SUDO")
-        .output()
+        .reliable_output()
         .expect("run helper with fake nix");
 
     if !output.status.success() {
@@ -9714,7 +9716,7 @@ AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT=1 ah_project_checkout_from_source "$2" "$3
         .arg(&common_script)
         .arg(&source_root)
         .arg(&build_root)
-        .output()
+        .reliable_output()
         .expect("run embedded context checkout helper");
 
     if !output.status.success() {
@@ -9805,7 +9807,7 @@ fn agent_harbor_project_common_copies_embedded_mount_context_without_cloning() {
         .arg("-C")
         .arg(&source_root)
         .args(["diff", "--binary", "--ignore-submodules=all", "HEAD", "--"])
-        .output()
+        .reliable_output()
         .expect("compute dirty source patch");
     assert!(
         dirty_patch.status.success(),
@@ -9850,7 +9852,7 @@ AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT=1 ah_project_checkout_from_source "$2" "$3
                 std::env::var("PATH").unwrap_or_default()
             ),
         )
-        .output()
+        .reliable_output()
         .expect("run embedded mount context checkout helper");
 
     if !output.status.success() {
@@ -9921,7 +9923,7 @@ ah_project_verify_source_root "$2"
         .arg("--")
         .arg(&common_script)
         .arg(&source_root)
-        .output()
+        .reliable_output()
         .expect("run source-root verification helper");
 
     if !output.status.success() {
@@ -10005,7 +10007,7 @@ ah_project_checkout_from_source "$2" "$3" 0
         )
         .env("AH_FAKE_GIT_LOG", &git_log)
         .env("HOME", temp.path().join("home").join("agent"))
-        .output()
+        .reliable_output()
         .expect("run checkout helper with fake git");
 
     if !output.status.success() {
@@ -10105,7 +10107,7 @@ ah_project_mark_git_source_safe "$2"
         )
         .env("AH_FAKE_GIT_LOG", &git_log)
         .env("HOME", temp.path().join("home").join("agent"))
-        .output()
+        .reliable_output()
         .expect("run safe-directory helper with fake git");
 
     if !output.status.success() {
@@ -10159,7 +10161,7 @@ AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT=1 ah_project_checkout_from_source "$2" "$3
         .arg(&common_script)
         .arg(&source_root)
         .arg(&broad_workspace)
-        .output()
+        .reliable_output()
         .expect("run embedded context checkout helper");
 
     assert!(
@@ -10203,7 +10205,7 @@ AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT=1 ah_project_checkout_from_source "$2" /ho
         .arg("--")
         .arg(&common_script)
         .arg(&source_root)
-        .output()
+        .reliable_output()
         .expect("run embedded context checkout helper");
 
     assert!(
@@ -10252,7 +10254,7 @@ AH_PROJECT_SOURCE_IS_EMBEDDED_CONTEXT=1 ah_project_checkout_from_source "$2" "$3
         .arg(&common_script)
         .arg(&source_root)
         .arg(&build_root)
-        .output()
+        .reliable_output()
         .expect("run embedded context checkout helper");
 
     if !output.status.success() {
@@ -11229,7 +11231,7 @@ probe_daemon_as_enrollment_user
                 "AH_TEST_SYSTEMD_VALIDATION_LOG",
                 "/results/systemd-validation.log",
             )
-            .output()?;
+            .reliable_output()?;
 
         writeln!(
             log,
@@ -11432,7 +11434,7 @@ fn devcontainer_tini_entrypoint_drops_root_before_enrollment_agent() {
         .env("AH_AGENT_NIX_DEVELOP", "always")
         .env("AGENTHARBORFS_INTERPOSE_SOCKET", "/run/agentharborfs.sock")
         .env("AH_EXTRAS_BUNDLE_BASE64", "extras")
-        .output()
+        .reliable_output()
         .expect("execute extracted tini entrypoint");
     let output_log = write_test_log("devcontainer_tini_privilege_drop", &output);
     assert!(
@@ -11550,7 +11552,7 @@ fn production_devcontainer_and_ubuntu_images_normalize_fuse_allow_other() {
             .args(["-c", &script])
             .env("AH_TEST_FUSE_CONF", &fuse_conf)
             .env("AH_TEST_FIRST_RESULT", &first_result)
-            .output()
+            .reliable_output()
             .unwrap_or_else(|error| panic!("failed to execute {relative_path} RUN block: {error}"));
         let log = write_test_log(&format!("{label}_fuse_allow_other"), &output);
         assert!(
@@ -11758,7 +11760,7 @@ in
     let output = Command::new("nix")
         .args(["eval", "--json", "--impure", "--expr", &expression])
         .current_dir(&repo)
-        .output()
+        .reliable_output()
         .expect("evaluate NixOS Layer-2 devcontainer image arguments");
     let log = write_test_log(
         "nixos_layer2_devcontainer_exposes_python3_before_devshell_bootstrap",
@@ -11896,7 +11898,7 @@ in
             &expression,
         ])
         .current_dir(&repo)
-        .output()
+        .reliable_output()
         .expect("realize NixOS Layer-2 privileged-home contract");
     let log = write_test_log(
         "nixos_layer2_devcontainer_provisions_restricted_privileged_home",
@@ -11966,7 +11968,7 @@ fn ubuntu_test_vm_fuse_policy_normalizer_is_portable_and_idempotent() {
     );
     let output = Command::new("bash")
         .args(["-c", &script])
-        .output()
+        .reliable_output()
         .expect("execute VM FUSE policy normalizer twice");
     let log = write_test_log("ubuntu_test_vm_fuse_policy_normalizer", &output);
     assert!(
@@ -12009,7 +12011,7 @@ fn generated_ubuntu_test_vm_cloud_init_provisions_non_root_fuse() {
     let output = Command::new("nix")
         .args(["build", "--no-link", "--print-out-paths", selector])
         .current_dir(&repo)
-        .output()
+        .reliable_output()
         .expect("build generated Ubuntu test VM cloud-init");
     let log = write_test_log("generated_ubuntu_test_vm_cloud_init_fuse", &output);
     assert!(
@@ -12108,7 +12110,7 @@ fn production_nixos_guest_evaluates_active_fuse_allow_other() {
         )
         .arg(".#nixosConfigurations.ah-linux-nixos-base-qemu-x86_64-linux.config")
         .current_dir(&repo)
-        .output()
+        .reliable_output()
         .expect("evaluate production QEMU NixOS FUSE configuration");
     let log = write_test_log(
         "production_nixos_guest_evaluates_active_fuse_allow_other",
@@ -12148,12 +12150,12 @@ fn production_webui_csr_builds_offline_with_complete_yarn_cache() {
     let derivation_output = Command::new("nix")
         .args(["derivation", "show", ".#webui-csr", ".#webui-csr-deps"])
         .current_dir(&repo)
-        .output()
+        .reliable_output()
         .expect("evaluate the production WebUI CSR derivations");
     let build_output = Command::new("nix")
         .args(["build", "--no-link", ".#webui-csr", ".#webui-csr-deps"])
         .current_dir(&repo)
-        .output()
+        .reliable_output()
         .expect("build the production WebUI CSR and its Yarn cache");
     let mut evidence = Vec::new();
     for (label, output) in [
@@ -12396,7 +12398,7 @@ in
         )
         .arg(".#nixosConfigurations.ah-linux-nixos-base-aarch64-linux.config")
         .current_dir(&repo)
-        .output()
+        .reliable_output()
         .expect("run nix eval for ah-linux-nixos-base-aarch64-linux daemon bundle");
     let log = write_test_log(
         "nixos_aarch64_base_embeds_aarch64_remote_session_daemon",
@@ -12503,7 +12505,7 @@ in
         )
         .arg(".#nixosConfigurations.ah-linux-nixos-base-qemu-x86_64-linux")
         .current_dir(&repo)
-        .output()
+        .reliable_output()
         .expect("evaluate production QEMU NixOS Layer-2 Python bootstrap configuration");
     let log = write_test_log(
         "nixos_layer2_qemu_exposes_python3_before_devshell_bootstrap",
@@ -12573,7 +12575,7 @@ fn nixos_qemu_base_evaluates_enrollment_daemon_runtime_path() {
         .arg("--raw")
         .arg(".#nixosConfigurations.ah-linux-nixos-base-qemu-x86_64-linux.config.systemd.services.ah-enrollment-daemon.environment.PATH")
         .current_dir(&repo)
-        .output()
+        .reliable_output()
         .expect("run nix eval for ah-linux-nixos-base-qemu-x86_64-linux service PATH");
 
     if !output.status.success() {
@@ -12634,7 +12636,7 @@ fn nixos_qemu_base_handles_acpi_powerdown() {
         )
         .arg(".#nixosConfigurations.ah-linux-nixos-base-qemu-x86_64-linux.config")
         .current_dir(&repo)
-        .output()
+        .reliable_output()
         .expect("run nix eval for ah-linux-nixos-base-qemu-x86_64-linux powerdown config");
 
     if !output.status.success() {
@@ -12894,7 +12896,7 @@ fn agent_harbor_starting_point_fetches_submodules_from_bundles_when_guest_url_is
         .env("AH_STARTING_POINT_BUNDLE_MANIFEST", &manifest)
         .env("AH_STARTING_POINT_BUILD_COMMAND", "")
         .env("AH_STARTING_POINT_VERIFY_COMMAND", "")
-        .output()
+        .reliable_output()
         .expect("run starting-point stage");
     if !output.status.success() {
         let log = write_test_log(
@@ -12993,7 +12995,7 @@ git -C "$3" config --get submodule.agent-harbor-public.url
         .arg(&common_script)
         .arg(&source_root)
         .arg(&build_root)
-        .output()
+        .reliable_output()
         .expect("run project common helper");
 
     if !output.status.success() {
@@ -13021,7 +13023,7 @@ git -C "$3" config --get submodule.agent-harbor-public.url
 
 fn run_command_for_test(label: &str, command: &mut Command) {
     let output = command
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("failed to run {label}: {error}"));
     if !output.status.success() {
         let log = write_test_log(label, &output);
@@ -13031,7 +13033,7 @@ fn run_command_for_test(label: &str, command: &mut Command) {
 
 fn command_stdout_for_test(label: &str, command: &mut Command) -> String {
     let output = command
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("failed to run {label}: {error}"));
     if !output.status.success() {
         let log = write_test_log(label, &output);

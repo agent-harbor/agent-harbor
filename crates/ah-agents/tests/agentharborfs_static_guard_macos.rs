@@ -55,28 +55,36 @@ mod macos {
     const PRELOAD_VAR: &str = "DYLD_INSERT_LIBRARIES";
 
     fn tool_available(tool: &str) -> bool {
+        use ah_process_output::ReliableOutput;
         Command::new(tool)
             .arg("--version")
-            .output()
+            .reliable_output()
             .map(|o| o.status.success())
             .unwrap_or(false)
     }
 
     /// `codesign` has no `--version`; probe with `--help` (exit status only).
     fn codesign_available() -> bool {
+        use ah_process_output::ReliableOutput;
         Command::new("codesign")
             .arg("--help")
-            .output()
+            .reliable_output()
             .map(|o| o.status.success() || o.status.code().is_some())
             .unwrap_or(false)
     }
 
     /// Compile a trivial C program to a native arm64 Mach-O via the host `cc`.
     fn compile_c(dir: &Path, name: &str) -> Option<PathBuf> {
+        use ah_process_output::ReliableOutput;
         let src = dir.join(format!("{name}.c"));
         let bin = dir.join(name);
         std::fs::write(&src, "int main(void){return 0;}\n").ok()?;
-        let out = Command::new("cc").args(["-O0", "-o"]).arg(&bin).arg(&src).output().ok()?;
+        let out = Command::new("cc")
+            .args(["-O0", "-o"])
+            .arg(&bin)
+            .arg(&src)
+            .reliable_output()
+            .ok()?;
         if out.status.success() {
             Some(bin)
         } else {
@@ -91,20 +99,22 @@ mod macos {
     /// Sign `bin`. `hardened` adds `-o runtime` so the CodeDirectory carries the
     /// `CS_RUNTIME` (hardened-runtime) flag; otherwise a plain ad-hoc signature.
     fn codesign(bin: &Path, hardened: bool) -> bool {
+        use ah_process_output::ReliableOutput;
         let mut cmd = Command::new("codesign");
         cmd.args(["-f", "-s", "-"]);
         if hardened {
             cmd.args(["-o", "runtime"]);
         }
         cmd.arg(bin);
-        cmd.output().map(|o| o.status.success()).unwrap_or(false)
+        cmd.reliable_output().map(|o| o.status.success()).unwrap_or(false)
     }
 
     /// Ask `codesign -dvvv` whether the on-disk signature actually sets the
     /// hardened-runtime flag (the CodeDirectory `flags=…(…,runtime)`), so we
     /// assert the classifier against a genuinely-hardened binary.
     fn codesign_reports_runtime(bin: &Path) -> bool {
-        let out = Command::new("codesign").args(["-dvvv"]).arg(bin).output();
+        use ah_process_output::ReliableOutput;
+        let out = Command::new("codesign").args(["-dvvv"]).arg(bin).reliable_output();
         let Ok(out) = out else { return false };
         // `codesign` prints the CodeDirectory line on stderr.
         let text = format!(

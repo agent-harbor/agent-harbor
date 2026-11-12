@@ -33,6 +33,7 @@
 //! back in its place, an `ah exec` that cannot find the compiled loop — fails
 //! there, by name, instead of reporting a green suite about the wrong thing.
 
+use ah_process_output::ReliableOutput;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -112,7 +113,7 @@ impl ReviewImplementation {
         for (key, value) in &self.env {
             command.env(key, value);
         }
-        let output = command.output().context("run the probe's ah review")?;
+        let output = command.reliable_output().context("run the probe's ah review")?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         anyhow::ensure!(

@@ -1,6 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ah_process_output::ReliableOutput;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -126,7 +127,7 @@ fn platform_submodule_head(root: &Path, log: &TestLog) -> String {
         .arg(&platform_dir)
         .arg("rev-parse")
         .arg("HEAD")
-        .output()
+        .reliable_output()
         .unwrap_or_else(|err| {
             panic!(
                 "read platform submodule HEAD from {} failed: {err}; {}",

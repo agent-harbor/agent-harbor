@@ -27,9 +27,9 @@ use ah_tui::view_model::task_execution::{
     TaskExecutionInfoViewModel, TaskExecutionViewModel, TaskMetadataViewModel,
 };
 use ah_tui::view_model::{
-    BranchDisplayItem, BranchSelectorViewModel, BranchSortOrder, ButtonStyle, ButtonViewModel,
+    BranchDisplayItem, BranchRestriction, BranchSortOrder, ButtonStyle, ButtonViewModel,
     DashboardFocusState, DraftSaveState, ModalState, ModalType, ModalViewModel,
-    SettingsDialogState, ViewModel,
+    SettingsDialogState, ViewModel, branch_picker,
 };
 use ratatui::buffer::Buffer;
 use ratatui::prelude::*;
@@ -760,7 +760,6 @@ fn create_test_branch_list() -> Vec<BranchDisplayItem> {
             remote: None,
             tip_commit_time: None,
             tip_commit_message: Some("Initial commit".to_string()),
-            match_ranges: vec![],
         },
         BranchDisplayItem {
             name: "feature/auth".to_string(),
@@ -776,7 +775,6 @@ fn create_test_branch_list() -> Vec<BranchDisplayItem> {
             remote: None,
             tip_commit_time: None,
             tip_commit_message: Some("Add login endpoint".to_string()),
-            match_ranges: vec![],
         },
         BranchDisplayItem {
             name: "feature/payments".to_string(),
@@ -792,7 +790,6 @@ fn create_test_branch_list() -> Vec<BranchDisplayItem> {
             remote: None,
             tip_commit_time: None,
             tip_commit_message: Some("Stripe integration WIP".to_string()),
-            match_ranges: vec![],
         },
         BranchDisplayItem {
             name: "bugfix/login".to_string(),
@@ -808,7 +805,6 @@ fn create_test_branch_list() -> Vec<BranchDisplayItem> {
             remote: None,
             tip_commit_time: None,
             tip_commit_message: Some("Fix session timeout".to_string()),
-            match_ranges: vec![],
         },
         BranchDisplayItem {
             name: "release/v2.0".to_string(),
@@ -824,7 +820,6 @@ fn create_test_branch_list() -> Vec<BranchDisplayItem> {
             remote: None,
             tip_commit_time: None,
             tip_commit_message: Some("Bump version to 2.0".to_string()),
-            match_ranges: vec![],
         },
     ]
 }
@@ -966,6 +961,11 @@ fn renders_settings_dialog_general_tab() {
 
 /// Verifies the branch selector modal renders as an overlay with a populated
 /// branch list showing icons, ahead/behind counts, and the current branch marker.
+///
+/// The branch dialog is an instance of the picker (TPK-AREQ1, M13), so the
+/// fixture builds it with `branch_picker` instead of filling the old
+/// `BranchSelectorViewModel` struct by hand. The snapshots of this test are
+/// unchanged byte for byte: the picker draws the dialog the selector drew.
 #[test]
 fn renders_branch_selector_modal() {
     let _guard = make_settings().bind_to_scope();
@@ -976,23 +976,12 @@ fn renders_branch_selector_modal() {
     // Open branch selector with populated branch list
     vm.modal_state = ModalState::BranchSearch;
     let branches = create_test_branch_list();
-    vm.branch_selector = Some(BranchSelectorViewModel {
-        search_query: String::new(),
-        all_branches: branches.clone(),
-        filtered_branches: branches,
-        selected_index: 0,
-        scroll_offset: 0,
-        visible_count: 10,
-        sort_order: BranchSortOrder::default(),
-        is_loading: false,
-        error_message: None,
-        current_branch_name: Some("main".to_string()),
-        repository_id: None,
-        repository_name: Some("agent-harbor".to_string()),
-        show_remote_branches: false,
-        is_in_place_restricted: false,
-        restriction_hint: None,
-    });
+    vm.branch_selector = Some(branch_picker(
+        branches,
+        BranchSortOrder::default(),
+        Some("agent-harbor"),
+        &BranchRestriction::None,
+    ));
     vm.focus_element = DashboardFocusState::ModalElement;
     vm.update_footer();
     assert_dashboard_with_modals_all_sizes_and_themes("branch_selector_modal", &mut vm);

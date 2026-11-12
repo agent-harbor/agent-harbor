@@ -12,6 +12,7 @@
 //! in a format the redaction detectors recognise, planted to prove the
 //! command never prints it.
 
+use ah_process_output::ReliableOutput;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -160,7 +161,7 @@ fn traffic(home: &Path, recording: &Path, extra: &[&str], log: &mut TestLog) -> 
         .env_remove("AH_INSTANCE_NAME")
         .env_remove("TMUX")
         .env_remove("TMUX_PANE")
-        .output()
+        .reliable_output()
         .expect("run ah session traffic");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     log.record(format!(

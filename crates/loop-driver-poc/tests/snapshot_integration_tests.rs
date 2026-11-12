@@ -31,6 +31,7 @@
 //! ```
 
 use ah_fs_snapshots_traits::{FsSnapshotProvider, SnapshotProviderKind};
+use ah_process_output::ReliableOutput;
 use anyhow::Result;
 use loop_driver_poc::snapshot_config::{SnapshotConfig, SnapshotManager, SnapshotRecord};
 use std::path::PathBuf;
@@ -240,8 +241,10 @@ fn test_snapshot_provider_selection() {
     let workspace = temp_dir.path();
 
     // Initialize a git repo
-    let init_result =
-        std::process::Command::new("git").args(["init"]).current_dir(workspace).output();
+    let init_result = std::process::Command::new("git")
+        .args(["init"])
+        .current_dir(workspace)
+        .reliable_output();
 
     if init_result.is_err() || !init_result.unwrap().status.success() {
         tracing::info!("Skipping test: git init failed");
@@ -252,18 +255,18 @@ fn test_snapshot_provider_selection() {
     let _ = std::process::Command::new("git")
         .args(["config", "user.email", "test@test.com"])
         .current_dir(workspace)
-        .output();
+        .reliable_output();
     let _ = std::process::Command::new("git")
         .args(["config", "user.name", "Test"])
         .current_dir(workspace)
-        .output();
+        .reliable_output();
 
     // Create a file and commit
     std::fs::write(workspace.join("test.txt"), "hello").expect("Failed to write file");
     let _ = std::process::Command::new("git")
         .args(["add", "."])
         .current_dir(workspace)
-        .output();
+        .reliable_output();
     let _ = std::process::Command::new("git")
         .args([
             "-c",
@@ -275,7 +278,7 @@ fn test_snapshot_provider_selection() {
             "initial",
         ])
         .current_dir(workspace)
-        .output();
+        .reliable_output();
 
     // Use Git provider explicitly to avoid AgentHarborFS detection which can hang
     // when the daemon is in a contested state during parallel test runs.
@@ -347,7 +350,7 @@ async fn test_snapshot_creation_with_git_provider() {
     let init_result = std::process::Command::new("git")
         .args(["init"])
         .current_dir(&workspace)
-        .output();
+        .reliable_output();
 
     if init_result.is_err() || !init_result.unwrap().status.success() {
         tracing::info!("Skipping test: git init failed");
@@ -358,18 +361,18 @@ async fn test_snapshot_creation_with_git_provider() {
     let _ = std::process::Command::new("git")
         .args(["config", "user.email", "test@test.com"])
         .current_dir(&workspace)
-        .output();
+        .reliable_output();
     let _ = std::process::Command::new("git")
         .args(["config", "user.name", "Test"])
         .current_dir(&workspace)
-        .output();
+        .reliable_output();
 
     // Create initial commit
     std::fs::write(workspace.join("test.txt"), "hello").expect("Failed to write");
     let _ = std::process::Command::new("git")
         .args(["add", "."])
         .current_dir(&workspace)
-        .output();
+        .reliable_output();
     let commit_result = std::process::Command::new("git")
         .args([
             "-c",
@@ -381,7 +384,7 @@ async fn test_snapshot_creation_with_git_provider() {
             "initial",
         ])
         .current_dir(&workspace)
-        .output();
+        .reliable_output();
 
     if commit_result.is_err() || !commit_result.unwrap().status.success() {
         tracing::info!("Skipping test: git commit failed");
@@ -456,20 +459,20 @@ async fn test_snapshot_rate_limiting() {
     let _ = std::process::Command::new("git")
         .args(["init"])
         .current_dir(&workspace)
-        .output();
+        .reliable_output();
     let _ = std::process::Command::new("git")
         .args(["config", "user.email", "test@test.com"])
         .current_dir(&workspace)
-        .output();
+        .reliable_output();
     let _ = std::process::Command::new("git")
         .args(["config", "user.name", "Test"])
         .current_dir(&workspace)
-        .output();
+        .reliable_output();
     std::fs::write(workspace.join("test.txt"), "hello").expect("Failed to write");
     let _ = std::process::Command::new("git")
         .args(["add", "."])
         .current_dir(&workspace)
-        .output();
+        .reliable_output();
     let _ = std::process::Command::new("git")
         .args([
             "-c",
@@ -481,7 +484,7 @@ async fn test_snapshot_rate_limiting() {
             "initial",
         ])
         .current_dir(&workspace)
-        .output();
+        .reliable_output();
 
     // Create manager with a large rate-limit window.
     // The two create_snapshot calls below run back-to-back, so the gap between
@@ -549,15 +552,15 @@ async fn e2e_snapshot_restore_after_failure() {
     let _ = std::process::Command::new("git")
         .args(["init"])
         .current_dir(&workspace)
-        .output();
+        .reliable_output();
     let _ = std::process::Command::new("git")
         .args(["config", "user.email", "test@test.com"])
         .current_dir(&workspace)
-        .output();
+        .reliable_output();
     let _ = std::process::Command::new("git")
         .args(["config", "user.name", "Test"])
         .current_dir(&workspace)
-        .output();
+        .reliable_output();
 
     // Create initial file state
     std::fs::write(workspace.join("original.txt"), "original content")
@@ -565,7 +568,7 @@ async fn e2e_snapshot_restore_after_failure() {
     let _ = std::process::Command::new("git")
         .args(["add", "."])
         .current_dir(&workspace)
-        .output();
+        .reliable_output();
     let _ = std::process::Command::new("git")
         .args([
             "-c",
@@ -577,7 +580,7 @@ async fn e2e_snapshot_restore_after_failure() {
             "initial",
         ])
         .current_dir(&workspace)
-        .output();
+        .reliable_output();
 
     // This test requires a CoW filesystem (ZFS/Btrfs/AgentHarborFS) for restore functionality.
     // Git provider doesn't support true workspace restore.

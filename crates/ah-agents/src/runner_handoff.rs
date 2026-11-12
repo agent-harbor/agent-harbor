@@ -72,6 +72,58 @@ pub struct Handoff {
     /// runner watches for `resumed`. Absent: the runners directory's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_manifest: Option<PathBuf>,
+    /// Set when this hand-off is a **rollback** (`specs/Live-Upgrades.md`
+    /// § Failure and rollback): the old runner takes the session back from a
+    /// new runner that failed to resume it, and starts a runner of its own
+    /// build as generation `+2` (the failed one held `+1`). The code of the
+    /// failure that led to it, which the rollback runner reports in
+    /// `session.upgrade.rolled_back`. Its `predecessor_manifest` is the old
+    /// runner's, two generations behind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_reason: Option<String>,
+    /// The frame sequence the adopting runner continues after, when the
+    /// predecessor's manifest does not say it (a rollback: the failed new
+    /// runner may have used numbers after the old runner's last).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continue_after: Option<u64>,
+    /// The agent executable the adopting runner must run, for a rollback: the
+    /// launch resolves the agent from this variable before anything else, so
+    /// the resume runs the previous executable and not what a new launch would
+    /// resolve now. It is applied after [`Self::environment`] and is not part
+    /// of the environment a later hand-off carries on: the next upgrade
+    /// resolves the agent afresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_pin: Option<AgentPin>,
+}
+
+/// An environment variable that pins the agent's executable for one runner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPin {
+    /// The agent's launch override variable (`AH_CLAUDE_BINARY`, ...).
+    pub env_var: String,
+    /// The executable it names.
+    pub value: String,
+    /// What the launch override held before the pin (none: it was not set),
+    /// which a launch records as the input a *new* launch resolves from
+    /// (`crate::agent_record::AGENT_PIN_ORIGINAL_ENV`), so a pinned session
+    /// still sees a newer executable as pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<String>,
+}
+
+impl AgentPin {
+    /// The `NAME=value` entries the pin adds to a launch's environment: the
+    /// override itself, then the original input it hides.
+    pub fn assignments(&self) -> [String; 2] {
+        [
+            format!("{}={}", self.env_var, self.value),
+            format!(
+                "{}={}",
+                crate::agent_record::AGENT_PIN_ORIGINAL_ENV,
+                self.original.as_deref().unwrap_or_default()
+            ),
+        ]
+    }
 }
 
 /// The settings of the old runner's `ah agent record` that its successor
@@ -311,7 +363,10 @@ impl Handoff {
             });
         }
         self.check_files_are_what_they_should_be()?;
-        if manifest.runner_generation + 1 != self.runner_generation {
+        // A rollback follows the failed runner that held the generation in
+        // between, whose manifest is not the predecessor's.
+        let step = if self.rollback_reason.is_some() { 2 } else { 1 };
+        if manifest.runner_generation + step != self.runner_generation {
             return Err(HandoffError::WrongGeneration(format!(
                 "this runner is generation {}, its predecessor's manifest {} is generation {}",
                 self.runner_generation,
@@ -497,7 +552,7 @@ fn update_manifest(
 
 /// The manifest at `path`, read like a hand-off file's input is: no link
 /// followed, a regular file, bounded.
-fn read_predecessor(path: &Path) -> Result<PredecessorManifest, HandoffError> {
+pub fn read_predecessor(path: &Path) -> Result<PredecessorManifest, HandoffError> {
     use std::io::Read;
 
     let io = |source| HandoffError::Io {
@@ -565,6 +620,9 @@ mod tests {
                 ..RecorderLaunch::default()
             },
             runner_manifest: None,
+            rollback_reason: None,
+            continue_after: None,
+            agent_pin: None,
         }
     }
 
@@ -636,6 +694,39 @@ mod tests {
             next.check_predecessor(|_, _| false),
             Err(HandoffError::WrongGeneration(_))
         ));
+    }
+
+    /// A rollback hand-off names the old runner's manifest, two generations
+    /// behind the runner it starts: that, and only that, is accepted for it,
+    /// and an ordinary hand-off still needs the generation just before.
+    #[cfg(unix)]
+    #[test]
+    fn a_rollback_hand_off_follows_the_runner_two_generations_back() {
+        let dir = tempfile::tempdir().unwrap();
+        manifest(
+            dir.path(),
+            serde_json::json!({"pid": 7, "state": "final", "runner_generation": 1}),
+        );
+        let mut rollback = handoff(dir.path(), 3);
+        rollback.rollback_reason = Some("successor-exited".into());
+        assert!(rollback.check_predecessor(|_, _| false).is_ok());
+
+        let mut wrong = handoff(dir.path(), 2);
+        wrong.rollback_reason = Some("successor-exited".into());
+        assert!(
+            matches!(
+                wrong.check_predecessor(|_, _| false),
+                Err(HandoffError::WrongGeneration(_))
+            ),
+            "a rollback is not the next generation"
+        );
+        assert!(
+            matches!(
+                handoff(dir.path(), 3).check_predecessor(|_, _| false),
+                Err(HandoffError::WrongGeneration(_))
+            ),
+            "and a hand-off that names no rollback may not skip one"
+        );
     }
 
     #[cfg(unix)]

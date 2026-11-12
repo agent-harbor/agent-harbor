@@ -26,6 +26,8 @@
 //! just test-rust-single test_sandboxed_terminal_network_isolation
 //! ```
 
+#[cfg(target_os = "linux")]
+use ah_process_output::ReliableOutput;
 #[cfg(unix)]
 use std::time::Duration;
 
@@ -376,7 +378,7 @@ async fn test_sandboxed_terminal_with_network_enabled() {
 
     // slirp4netns provides the sandbox's network (`nix/devshell.nix` puts it on
     // PATH), so its absence is a broken environment, not a reason to skip.
-    let which_slirp = Command::new("which").arg("slirp4netns").output();
+    let which_slirp = Command::new("which").arg("slirp4netns").reliable_output();
     assert!(
         which_slirp.is_ok_and(|output| output.status.success()),
         "`slirp4netns` not found in PATH; the allow-network sandbox needs it"

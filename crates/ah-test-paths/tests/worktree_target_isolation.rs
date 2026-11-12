@@ -5,6 +5,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -152,7 +153,7 @@ fn run_project(
             "RUSTC_WORKSPACE_WRAPPER",
             "/definitely/not/the/active/worktree/rustc-wrapper",
         )
-        .output()
+        .reliable_output()
         .expect("run synthetic fixture project through nix-env.sh");
     log.record_output(label, &output);
     if outer_wrapper_log.exists() {
@@ -282,7 +283,7 @@ fn runner_route_exports_canonical_checkout_wrapper() {
     }
 
     let missing_command = Command::new(&wrapper)
-        .output()
+        .reliable_output()
         .expect("invoke workspace wrapper without rustc command");
     log.record_output("wrapper-missing-command", &missing_command);
     if missing_command.status.code() != Some(64)
@@ -293,7 +294,7 @@ fn runner_route_exports_canonical_checkout_wrapper() {
 
     let forwarded = Command::new(&wrapper)
         .args(["printf", "<%s>\n", "argument with spaces", "", "literal*"])
-        .output()
+        .reliable_output()
         .expect("exercise workspace wrapper argument forwarding");
     log.record_output("wrapper-argument-forwarding", &forwarded);
     if !forwarded.status.success()
@@ -318,7 +319,7 @@ fn runner_route_exports_canonical_checkout_wrapper() {
             "RUSTC_WORKSPACE_WRAPPER",
             "/definitely/not/the/active/worktree/rustc-wrapper",
         )
-        .output()
+        .reliable_output()
         .expect("run shebang test route from symlinked subdirectory");
     log.record_output("run-test-suite-route", &output);
     if !output.status.success() {
@@ -344,7 +345,7 @@ fn runner_route_exports_canonical_checkout_wrapper() {
     let missing_wrapper = Command::new(missing_scripts.join("nix-env.sh"))
         .args(["-c", "true"])
         .env("IN_NIX_SHELL", "1")
-        .output()
+        .reliable_output()
         .expect("run nix-env fixture with missing workspace wrapper");
     log.record_output("nix-env-missing-wrapper", &missing_wrapper);
     if missing_wrapper.status.success()

@@ -1,6 +1,8 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[cfg(target_os = "linux")]
+use ah_process_output::ReliableOutput;
 #[cfg(unix)]
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
@@ -66,7 +68,7 @@ impl TmpfsMount {
         let output = std::process::Command::new("mount")
             .args(["-t", "tmpfs", "-o", &size_opt, "tmpfs"])
             .arg(path)
-            .output()
+            .reliable_output()
             .map_err(|e| FuseError::runtime(format!("failed to run mount for tmpfs: {e}")))?;
 
         if !output.status.success() {
@@ -358,6 +360,15 @@ impl AgentHarborFsFuseManager {
         }
 
         Ok(())
+    }
+
+    /// Whether a mount host is registered: starting, serving or retiring.
+    ///
+    /// The idle-exit predicate (specs/Daemon-Hot-Upgrades.md, "Privileged
+    /// Snapshot Daemon Replacement") treats any registered host as live work,
+    /// because exiting the daemon would orphan the mount it supervises.
+    pub async fn has_live_mount(&self) -> bool {
+        self.state.lock().await.mount.is_some()
     }
 
     pub async fn status(&self) -> AgentHarborFsFuseStatusData {

@@ -32,6 +32,7 @@
 //!   the check runs git with the hook and system/global configuration off, and
 //!   declines (saying so) for a repository that configures a filter driver.
 
+use ah_process_output::ReliableOutput;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -279,7 +280,10 @@ fn isolated_status_command(
     root: &Path,
 ) -> Result<(Command, tempfile::TempDir), String> {
     let resolve = |args: &[&str]| -> Result<String, String> {
-        let output = hardened_git(path).args(args).output().map_err(|error| error.to_string())?;
+        let output = hardened_git(path)
+            .args(args)
+            .reliable_output()
+            .map_err(|error| error.to_string())?;
         if !output.status.success() {
             return Err("git could not resolve the working copy metadata".into());
         }
@@ -360,7 +364,7 @@ fn isolated_status_command(
     ] {
         let output = hardened_git(path)
             .args(["config", "--path", "--get", key])
-            .output()
+            .reliable_output()
             .map_err(|error| error.to_string())?;
         if output.status.success() {
             let value = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
@@ -408,7 +412,7 @@ fn check_working_copy_before_status(
     let run = |args: &[&str]| -> Result<std::process::Output, String> {
         hardened_git(path)
             .args(args)
-            .output()
+            .reliable_output()
             .map_err(|error| format!("git could not be run in {}: {error}", path.display()))
     };
     let toplevel = run(&["rev-parse", "--show-toplevel"])?;
@@ -438,7 +442,7 @@ fn check_working_copy_before_status(
             "--untracked-files=all",
             "--ignore-submodules=dirty",
         ])
-        .output()
+        .reliable_output()
         .map_err(|error| format!("git status could not run: {error}"))?;
     if !status.status.success() {
         return Err(format!(
@@ -856,6 +860,7 @@ pub fn annotate(observations: &SettleObservations<'_>) -> Vec<ReportAnnotation> 
 mod tests {
     use super::*;
     use ah_notification_routing::ReportedOutcome;
+    use ah_process_output::ReliableOutput;
 
     #[cfg(unix)]
     #[test]
@@ -905,7 +910,12 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let dir = tempfile::tempdir_in(&root).unwrap();
         let git = |args: &[&str]| {
-            let result = Command::new("git").arg("-C").arg(dir.path()).args(args).output().unwrap();
+            let result = Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .reliable_output()
+                .unwrap();
             assert!(result.status.success(), "{result:?}");
         };
         git(&["init", "--quiet"]);

@@ -13,6 +13,7 @@
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods)] // tests write diagnostics to their logs
 
+use ah_process_output::ReliableOutput;
 use std::collections::BTreeSet;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
@@ -57,7 +58,7 @@ impl Sandbox {
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .env("NO_COLOR", "1")
             .stdin(Stdio::null())
-            .output()
+            .reliable_output()
             .expect("spawn ah")
     }
 }

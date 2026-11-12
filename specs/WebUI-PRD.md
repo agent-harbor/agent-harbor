@@ -39,15 +39,14 @@ and thresholds. Budget administration specs that quote dollars on user-facing
 cards ([Spend-Circuit-Breakers.md](Spend-Circuit-Breakers.md), draft) are to be
 reconciled with this requirement before they are implemented.
 
-**Amended by the operator on 2026-11-12.** The exception is the session
+**Exception, approved by the operator on 2026-11-12.** The session
 viewer status row's cost features, which the WebUI offers as the TUI does
 ([WPAR-AREQ1](#wpar-areq1), [SVSB-AREQ6 and SVSB-AREQ10](Session-Viewer-Status-Bar.md#svsb-areq6)):
 the session cost chip, the spending-rate chip and the cost popup (with its
 API-equivalent and real figures), and the API-equivalent cost if cold that the
 account switch confirmation states
-([SVSB-AREQ7](Session-Viewer-Status-Bar.md#svsb-areq7)). Nothing else changes:
-a task card, an inbox item, a list and every other surface still show no
-dollar value.
+([SVSB-AREQ7](Session-Viewer-Status-Bar.md#svsb-areq7)). Every other surface
+shows no dollar value: a task card, an inbox item, a list and every other surface.
 _Rationale:_ the operator's decision above.
 _Observed by:_ the inbox line format in
 [Inbox-Prioritization.md § Explanation](Inbox-Prioritization.md#explanation),
@@ -627,7 +626,7 @@ Accessed via an Options button, the Advanced Options Modal provides:
 - **Max iterations**: For iterative strategies
 - **Review mode**: Enabled/disabled, parallel/sequential
 - **Timeout settings**: Session duration limits
-- **Account**: one row per agent of the draft, opening the [account picker](#webui-account-picker) (WPAR-AREQ4): an account pins the launch to it, an Auto entry picks a strategy (ACCP-AREQ2). The default is Auto.
+- **Account**: one row per agent of the draft, opening the [account picker](#webui-account-picker) (WPAR-AREQ4): an account pins the launch to it, an Auto entry picks a strategy (ACCP-AREQ2). The default is the `balanced` Auto entry.
 - **Delivery options**: Target branch, PR creation settings
 - **Context attachments**: Files to include in initial context
 - **Scheduling**: Collapsed by default. See [Scheduling sub-section](#scheduling-sub-section-s8-deferred) below.
@@ -1235,7 +1234,8 @@ and confirming moves the session's next request to it.
 The WebUI's account picker is the web counterpart of the TUI's
 ([Credentials-Management.md § Account picker](Credentials-Management.md#account-picker),
 ACCP-AREQ1): a dialog with the same items in the same order (one **Auto** entry
-per strategy, the default first, then every account with its plan, headroom and
+per strategy, `balanced` (the default) first, then `highest-limit` and
+`round-robin`, then every account with its plan, headroom and
 reset), read from
 [`GET /api/v1/account-picker`](REST-Service/API.md#account-picker-items). It
 behaves as the [picker dialog](TUI-PRD.md#picker-dialog) specifies, with the

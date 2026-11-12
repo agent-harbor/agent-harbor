@@ -431,6 +431,9 @@ impl VersionTransitions {
                 let reason = text(&payload, "reason");
                 info!(%session_id, epoch, %reason, "the transition was rolled back");
                 self.set_phase(session_id, Phase::Closed);
+                // The session shows the failed upgrade until a new request or
+                // fence clears it.
+                self.inner.frames.note_rolled_back(session_id, &reason);
                 changes(&fence, None)
                     .into_iter()
                     .map(|change| change.rolled_back(&reason, epoch))

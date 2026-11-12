@@ -33,6 +33,15 @@ Override (highest precedence): `AGENT_BROWSER_PROFILES_DIR`
   profiles) accepts exactly the names `ah browser-profiles create` accepts. The Electron
   automation host's copy of the pattern is kept identical by a test in that crate.
 - Reserved name: `default` — used when the caller does not specify a profile.
+- **Choosing among profiles for a service.** When the caller names no profile and several
+  profiles offer the same chat service (`ah ask`, the ask endpoint), a profile whose cookie
+  store holds that service's unexpired session cookies is chosen over one that only lists the
+  service in `metadata.json` (`login_expectations` or `authenticated_origins`). Among equals,
+  `default` is preferred, then the first name alphabetically. A listed origin says the
+  profile was logged in once, not that its session is present now: `ah credentials pull`
+  refuses a device-bound (DBSC) session, so a `default` profile that also holds Google
+  cookies can list `https://chatgpt.com` while its ChatGPT cookies stay on the other device.
+  A profile that only lists the service is still used when no profile holds its cookies.
 - Applications should fail fast on invalid names and print the resolved absolute path.
   Commands that enumerate the profiles directory rather than take a name
   (`ah credentials push`, `ah chat-history backfill --browser-profile all`) never drop a
@@ -337,6 +346,21 @@ session may be present without a usable keyring).
    Chromium browser keeps cookies under `…/chromium/Default/Cookies`, while an
    Electron `session.fromPath(…/chromium)` reads `…/chromium/Cookies` — hence the
    explicit `--from-path`/`--to-path`.
+
+4. **Write cookie rows the way Chromium does.** Agent Harbor writes cookies into a
+   profile's store (`credentials pull`, `copy-cookies`, imports) and Electron then reads and
+   updates the same store. Chromium's store (version 24) keys a row by `host_key`,
+   `top_frame_site_key`, `has_cross_site_ancestor`, `name`, `path`, `source_scheme` and
+   `source_port`, and records an unpartitioned cookie (empty `top_frame_site_key`) with
+   `has_cross_site_ancestor = 1`. Agent Harbor writes an unpartitioned cookie with
+   `has_cross_site_ancestor = 1`, replaces every row with the same `(host_key, name, path)`,
+   and creates a new store with Chromium's unique index. Otherwise Electron's next update
+   of the cookie misses Agent Harbor's row and adds a second one, and the store holds two
+   rows for one cookie; in a store with the older unique constraint the update fails
+   instead and the renewed cookie is lost. Rows written before this rule (an
+   unpartitioned row with `has_cross_site_ancestor = 0`) are brought to Chromium's form
+   whenever Agent Harbor writes to the store: one that has a twin with 1 is removed, and
+   the rest are set to 1.
 
 **Security note:** plaintext cookie storage trades on-disk confidentiality for
 portability. It is acceptable only because agent browser profiles are already

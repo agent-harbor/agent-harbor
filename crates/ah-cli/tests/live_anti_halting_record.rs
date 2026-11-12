@@ -58,6 +58,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -2247,7 +2248,7 @@ async fn records_a_takeover(fixture: &mut Fixture, shape: HarnessShape) {
     );
     let session = Command::new("/bin/ps")
         .args(["-o", "sess=", "-p", &command_pid.to_string()])
-        .output()
+        .reliable_output()
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
         .unwrap_or_default();
     log.line(format!("its session: {session:?}"));

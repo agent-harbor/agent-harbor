@@ -301,6 +301,7 @@ mod tests {
     //! child uses the real file logging, the real reservation and real
     //! signals.
 
+    use ah_process_output::ReliableOutput;
     use std::os::unix::process::ExitStatusExt as _;
     use std::path::Path;
     use std::process::{Command, Output};
@@ -402,7 +403,7 @@ mod tests {
             .env(CHILD_SCENARIO, scenario)
             .env(CHILD_LOG, log)
             .env_remove("RUST_LOG")
-            .output()
+            .reliable_output()
             .expect("the child runs")
     }
 

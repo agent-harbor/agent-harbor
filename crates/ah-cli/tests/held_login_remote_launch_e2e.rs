@@ -71,6 +71,7 @@
 //!
 //! Every token here is a fake test value.
 
+use ah_process_output::ReliableOutput;
 #[path = "../../llm-api-proxy/tests/support/cursor_provider.rs"]
 mod cursor_provider;
 #[path = "common/host_names.rs"]
@@ -1527,7 +1528,7 @@ fn real_agent(override_var: &str, name: &str) -> Result<(PathBuf, String), Strin
         .env("XDG_STATE_HOME", home.path().join(".local/state"))
         .env("DISABLE_AUTOUPDATER", "1")
         .stdin(Stdio::null())
-        .output()
+        .reliable_output()
         .map_err(|error| format!("{} does not run: {error}", path.display()))?;
     let version = format!(
         "{}{}",
@@ -5022,7 +5023,7 @@ async fn e2e_real_claude_tui_on_a_proxy_setup_token_shows_a_subscription_session
     };
     if !Command::new("tmux")
         .arg("-V")
-        .output()
+        .reliable_output()
         .is_ok_and(|output| output.status.success())
     {
         missing_agent(&format!("{name}: tmux is not installed"));
@@ -7832,7 +7833,7 @@ async fn e2e_real_claude_tui_in_the_fleet_environment_reaches_its_connectors_and
     };
     if !Command::new("tmux")
         .arg("-V")
-        .output()
+        .reliable_output()
         .is_ok_and(|output| output.status.success())
     {
         missing_agent(&format!("{name}: tmux is not installed"));

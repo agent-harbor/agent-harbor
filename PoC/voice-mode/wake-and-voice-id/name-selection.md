@@ -226,9 +226,9 @@ names only; real speech was not measured.
 The operator asked on 2026-11-12 whether "Harby" is a good name: whether to
 add it to the suggestions, and to consider it as the default if it works well.
 It was ranked exactly as the pool was, in one 24-name batch: Harby, Harbor
-(the failed baseline), the 20 admitted pool names (the proposed default Vega
-among them), and two sound-alikes, Harvey and Hardy. The sound-alikes were
-added as confusers: they are the names most likely to be mistaken for Harby,
+(the failed baseline), the 20 names then admitted to the pool (Vega, then the
+proposed default, among them), and two sound-alikes, Harvey and Hardy. The
+sound-alikes were added as confusers: they are the names most likely to be mistaken for Harby,
 so its false alarms are measured against them as well as against the whole
 pool. They were not proposed as candidates.
 
@@ -251,16 +251,40 @@ PoC/voice-mode/wake-and-voice-id/rank-names.sh \
 - **Real speech: not measured.** No real person's recording session existed
   on m4 or m1, so the report's "false: real speech" column reads 0/0. False
   alarms below are on the batch's 552 clips of other names only.
+- **Pool names:** the table below holds every name of the run, the 20 pool
+  names included; for each pool name it is a further run after the earlier
+  ones in the tables above, so `check_name_pool.py` applies the every-run rule
+  to it (MN-Q19, below).
 - **Reports:** `rank-harby-harbor-vega-electra-draco-apollo-argus-hermes-onyx-rig.md`
   (the run's table) and `rank-harby-detail.md` (every spotter setting, the
   clips that fired, the voices missed, and Whisper's transcripts).
 
-| Name   | Detected | False alarms     | Whisper | Notes                                                     |
-| ------ | -------- | ---------------- | ------- | --------------------------------------------------------- |
-| Harvey | 24/24    | none             | 15/16   | sound-alike confuser; "halvi"; left out by rule 1 (below) |
-| Harbor | 23/24    | none             | 6/16    | second run (October: 18/24, 5 on real speech, 10/16)      |
-| Harby  | 21/24    | 6 on other names | 4/16    | "Harvey", "hubby", "hobby"; all 6 alarms on Hardy's clips |
-| Hardy  | 24/24    | 3 on other names | 13/16   | sound-alike confuser; "howdy"; alarms on Harvey's clips   |
+| Name    | Detected | False alarms     | Whisper | Notes                                                     |
+| ------- | -------- | ---------------- | ------- | --------------------------------------------------------- |
+| Alfred  | 24/24    | none             | 16/16   |                                                           |
+| Cedric  | 24/24    | none             | 16/16   |                                                           |
+| Draco   | 24/24    | none             | 16/16   |                                                           |
+| Electra | 24/24    | none             | 16/16   |                                                           |
+| Morgan  | 24/24    | none             | 16/16   |                                                           |
+| Rufus   | 24/24    | none             | 16/16   |                                                           |
+| Sparrow | 24/24    | none             | 16/16   |                                                           |
+| Wiggles | 24/24    | none             | 16/16   |                                                           |
+| Harvey  | 24/24    | none             | 15/16   | sound-alike confuser; "halvi"; left out by rule 1 (below) |
+| Marbles | 24/24    | none             | 13/16   | below the bar; left the pool (MN-Q19); "models"           |
+| Hardy   | 24/24    | 3 on other names | 13/16   | sound-alike confuser; "howdy"; alarms on Harvey's clips   |
+| Bonny   | 23/24    | none             | 16/16   |                                                           |
+| Harbor  | 23/24    | none             | 6/16    | second run (October: 18/24, 5 on real speech, 10/16)      |
+| Apollo  | 21/24    | none             | 16/16   |                                                           |
+| Argus   | 21/24    | none             | 16/16   |                                                           |
+| Leopold | 21/24    | none             | 16/16   |                                                           |
+| Magnus  | 21/24    | none             | 16/16   |                                                           |
+| Rigel   | 21/24    | none             | 16/16   |                                                           |
+| Silas   | 21/24    | none             | 16/16   |                                                           |
+| Vega    | 21/24    | none             | 16/16   | third run                                                 |
+| Harby   | 21/24    | 6 on other names | 4/16    | "Harvey", "hubby", "hobby"; all 6 alarms on Hardy's clips |
+| Caspian | 19/24    | none             | 16/16   |                                                           |
+| Onyx    | 18/24    | none             | 16/16   | below the bar; left the pool (MN-Q19)                     |
+| Hermes  | 16/24    | none             | 13/16   | below the bar; left the pool (MN-Q19); "hernes", "holmes" |
 
 **Harby fails the bar** (at least 19/24 detected, at least 15/16 heard, no
 false alarm) on two counts, and it is not admitted:
@@ -312,31 +336,23 @@ The other 14 pool names measured as before: Electra, Draco, Wiggles, Rufus,
 Alfred, Cedric, Morgan and Sparrow 24/24; Apollo, Argus, Leopold, Magnus and
 Silas 21/24; Caspian 19/24; all 16/16 heard, none with a false alarm.
 
-This table is deliberately not one of the candidate tables above, which
-`check_name_pool.py` reads: entered there, the run would put Hermes, Onyx and
-Marbles below the bar in a run, and the checker, applying the every-run rule,
-would fail until they left the pool. Whether they do is the operator's
-decision:
+The run is entered in the candidate table above, which `check_name_pool.py`
+reads, and in the spec's pool table: Hermes, Onyx and Marbles are below the bar
+in one of their runs, so the every-run rule keeps them out of the pool by
+itself.
 
-> **MN-Q19 (open, awaiting the operator, raised 2026-11-12).** Hermes (16/24
-> detected, 13/16 heard), Onyx (18/24 detected) and Marbles (13/16 heard) fell
-> below the bar in the 2026-11-12 run, which ranked the whole pool on synthetic
-> clips without a real person's recordings. The rules read two ways.
-> `specs/Voice-Channel.md` → "The suggestion pool" says that a name measured
-> more than once must meet the bar in every run (Lyra is kept out that way),
-> and "Admitted suggestion pool" below admits a name when it meets the bar in
-> every run that measured it: by that, the three names leave the pool. But the
-> spec's item 6 ties a whole-pool re-rank, and names leaving the pool after
-> it, to a change of the spotter or the recogniser, and this run changed
-> neither; and
-> the whole-pool re-rank that MN-Q17 requires before onboarding ships is one
-> with a real person's recordings, which this run was not. Should Hermes, Onyx
-> and Marbles (a) leave the pool now, which makes it 17 names, with this run
-> entered in the candidate tables and the spec's pool table; (b) stay until
-> the whole-pool re-rank with real recordings, with this run recorded here as
-> it is; or (c) something else, such as ranking them again first? Until this
-> is answered, all 20 names stay in the pool, the default selection is
-> unchanged, and this run's pool measurements are entered nowhere else.
+> **MN-Q19 (ANSWERED 2026-11-12 by Zahary Karadjov: remove Hermes, Onyx and
+> Marbles now).** The question, raised 2026-11-12: Hermes (16/24 detected,
+> 13/16 heard), Onyx (18/24 detected) and Marbles (13/16 heard) fell below the
+> bar in the 2026-11-12 run, which ranked the whole pool on synthetic clips
+> without a real person's recordings. Should they (a) leave the pool now,
+> which makes it 17 names, with this run entered in the candidate tables and
+> the spec's pool table; (b) stay until the whole-pool re-rank with real
+> recordings; or (c) something else, such as ranking them again first? The
+> answer: (a). A name must meet the bar every time it is measured, as with
+> Lyra. The pool is 17 names, and the three are listed with the names kept
+> out in `specs/Voice-Channel.md` → "The suggestion pool", with this run's
+> measurements.
 
 ## Admitted suggestion pool
 
@@ -346,56 +362,56 @@ onboarding's Category dropdown shows it in (MN-Q18,
 `specs/User-Onboarding.md` → "Manager Name and Voice Setup"). The spec's
 table lists the same names, categories and runs; `check_name_pool.py` checks
 that they agree. A name is admitted when it
-meets the bar approved on 2026-11-03 (MN-Q3) in every run that measured it:
+meets the bar approved on 2026-11-03 (MN-Q3) in every run that measured it
+(Hermes, Onyx and Marbles left the pool that way on 2026-11-12, MN-Q19):
 at least 19/24 detected, at least 15/16 heard as the name by Whisper, and no
 false alarm. A name that meets the bar but fails vetting rule 1 on reading is
 listed under [Left out by rule 1](#left-out-by-rule-1) with its reason.
 "Harbor" fails the bar and is never admitted. "Harby" fails it too (4/16
 heard, 6 false alarms; 2026-11-12, above) and is not admitted.
 
-| Name    | Category               | Detected     | Whisper      | Real speech          |
-| ------- | ---------------------- | ------------ | ------------ | -------------------- |
-| Vega    | Classical and stars    | 19/24, 24/24 | 15/16, 16/16 | none on 41 (October) |
-| Electra | Classical and stars    | 24/24        | 16/16        | not measured         |
-| Draco   | Classical and stars    | 24/24        | 16/16        | not measured         |
-| Apollo  | Classical and stars    | 21/24        | 16/16        | not measured         |
-| Argus   | Classical and stars    | 21/24        | 16/16        | not measured         |
-| Hermes  | Classical and stars    | 21/24        | 16/16        | none on 41           |
-| Onyx    | Classical and stars    | 21/24        | 16/16        | none on 41           |
-| Rigel   | Classical and stars    | 20/24        | 16/16        | none on 41           |
-| Caspian | Classical and stars    | 19/24        | 16/16        | not measured         |
-| Wiggles | Pets and playful       | 24/24        | 16/16        | none on 41           |
-| Marbles | Pets and playful       | 19/24        | 15/16        | none on 41           |
-| Rufus   | Pets and playful       | 24/24        | 16/16        | not measured         |
-| Alfred  | Helpers and scientists | 24/24        | 16/16        | none on 41           |
-| Cedric  | Helpers and scientists | 24/24        | 16/16        | not measured         |
-| Leopold | Helpers and scientists | 21/24        | 16/16        | not measured         |
-| Magnus  | Helpers and scientists | 21/24        | 16/16        | not measured         |
-| Silas   | Helpers and scientists | 21/24        | 16/16        | not measured         |
-| Morgan  | Maritime               | 24/24        | 16/16        | none on 41           |
-| Sparrow | Maritime               | 24/24        | 16/16        | none on 41           |
-| Bonny   | Maritime               | 22/24        | 16/16        | none on 41           |
+| Name    | Category               | Detected            | Whisper             | Real speech          |
+| ------- | ---------------------- | ------------------- | ------------------- | -------------------- |
+| Vega    | Classical and stars    | 19/24, 24/24, 21/24 | 15/16, 16/16, 16/16 | none on 41 (October) |
+| Electra | Classical and stars    | 24/24, 24/24        | 16/16, 16/16        | not measured         |
+| Draco   | Classical and stars    | 24/24, 24/24        | 16/16, 16/16        | not measured         |
+| Apollo  | Classical and stars    | 21/24, 21/24        | 16/16, 16/16        | not measured         |
+| Argus   | Classical and stars    | 21/24, 21/24        | 16/16, 16/16        | not measured         |
+| Rigel   | Classical and stars    | 20/24, 21/24        | 16/16, 16/16        | none on 41           |
+| Caspian | Classical and stars    | 19/24, 19/24        | 16/16, 16/16        | not measured         |
+| Wiggles | Pets and playful       | 24/24, 24/24        | 16/16, 16/16        | none on 41           |
+| Rufus   | Pets and playful       | 24/24, 24/24        | 16/16, 16/16        | not measured         |
+| Alfred  | Helpers and scientists | 24/24, 24/24        | 16/16, 16/16        | none on 41           |
+| Cedric  | Helpers and scientists | 24/24, 24/24        | 16/16, 16/16        | not measured         |
+| Leopold | Helpers and scientists | 21/24, 21/24        | 16/16, 16/16        | not measured         |
+| Magnus  | Helpers and scientists | 21/24, 21/24        | 16/16, 16/16        | not measured         |
+| Silas   | Helpers and scientists | 21/24, 21/24        | 16/16, 16/16        | not measured         |
+| Morgan  | Maritime               | 24/24, 24/24        | 16/16, 16/16        | none on 41           |
+| Sparrow | Maritime               | 24/24, 24/24        | 16/16, 16/16        | none on 41           |
+| Bonny   | Maritime               | 22/24, 23/24        | 16/16, 16/16        | none on 41           |
 
-20 names. "Real speech" is the false alarms on the developer's 41 recordings;
-the 10 names first measured in November were not checked against real speech
+17 names. "Detected" and "Whisper" give one value per run, the last being
+the 2026-11-12 run. "Real speech" is the false alarms on the developer's 41
+recordings; the 10 names first measured in November were not checked against real speech
 (see the batch tables), so for them "no false alarm" covers other names'
 clips only. The three sets of runs (October, and the two November batches)
 were never measured against each other's clips, so vetting rule 5 holds
 within each batch but has not been measured across the whole pool. Both gaps
 are closed by one whole-pool run with a real person's recordings (below).
-The 2026-11-12 Harby run ranked all 20 names in one batch and measured rule 5
-across the pool on synthetic clips (no pool name fired on another's), but
-without real recordings, so the real-speech gap remains; in that run Hermes,
-Onyx and Marbles fell below the bar (MN-Q19, open, above).
+The 2026-11-12 Harby run ranked the 20 names then in the pool in one batch
+and measured rule 5 across the pool on synthetic clips (no pool name fired on
+another's), but without real recordings, so the real-speech gap remains; in
+that run Hermes, Onyx and Marbles fell below the bar and left the pool
+(MN-Q19, answered above). Of the 17 names, 10 lack the real-recording check.
 
-Onboarding suggests all 20 names now, gaps included (MN-Q17, decided
-2026-11-04 by Zahary Karadjov). The spec requires the pool to be grown and
-that whole-pool run with real recordings to be made before onboarding ships
+Onboarding suggests all 17 names now, gaps included (MN-Q17, decided
+2026-11-04 by Zahary Karadjov, when the pool held 20). The spec requires the
+pool to be grown and that whole-pool run with real recordings to be made before onboarding ships
 (`specs/Voice-Channel.md` → "What is suggested now, and what must happen
 before onboarding ships").
 
 This is more than the handful of names first recommended, but it is not yet
-the large set the operator asked for: it gives 3 to 9 names per category, and
+the large set the operator asked for: it gives 2 to 7 names per category, and
 the helpers and scientists group has no scientist (Faraday, Volta, Fermi,
 Turing, Edison and Gauss all failed).
 
@@ -423,7 +439,7 @@ In order:
    every name:
 
    ```sh
-   PoC/voice-mode/wake-and-voice-id/rank-names.sh Vega,Electra,Draco,Apollo,Argus,Hermes,Onyx,Rigel,Caspian,Wiggles,Marbles,Rufus,Alfred,Cedric,Leopold,Magnus,Silas,Morgan,Sparrow,Bonny --negatives ~/.cache/agent-harbor/voice-poc/recordings/<a real person's recording session>
+   PoC/voice-mode/wake-and-voice-id/rank-names.sh Vega,Electra,Draco,Apollo,Argus,Rigel,Caspian,Wiggles,Rufus,Alfred,Cedric,Leopold,Magnus,Silas,Morgan,Sparrow,Bonny --negatives ~/.cache/agent-harbor/voice-poc/recordings/<a real person's recording session>
    ```
 
    The recordings are made with `record.sh` (no audio is played); none were
@@ -462,10 +478,10 @@ Onboarding asks for the name with two dropdowns on one screen, Category and
 then Name, which lists that category's admitted names and, last, "Let me choose
 my own name" (MN-Q18, decided 2026-11-03 and 2026-11-06 by Zahary Karadjov;
 `specs/User-Onboarding.md` → "Manager Name and Voice Setup"). The step opens
-with a default selection, which the user confirms or changes. The operator
-chose Classical → Lyra; Lyra then failed its second run (above), so the spec
-proposes Classical → Vega, which awaits the operator's confirmation. The
-default selection is not a configuration default: `voice.desktop.leader` has
+with a default selection, which the user confirms or changes: Classical →
+Vega, confirmed 2026-11-12 by Zahary Karadjov. The operator first chose
+Classical → Lyra; Lyra then failed its second run (above), and Vega replaced
+it. The default selection is not a configuration default: `voice.desktop.leader` has
 none, nothing falls back to a name, and nothing is saved until the user
 confirms the step. Then comes the optional "say it five times" check with the
 user's voice, which also warns about sound-alikes for a name the user typed.

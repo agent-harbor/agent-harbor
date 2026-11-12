@@ -30,6 +30,11 @@ mod plugin_host;
 #[path = "../ah-config-types/src/manager.rs"]
 mod manager;
 
+// The milestone policy is self-contained and shared with runtime validation.
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/milestones.rs"]
+mod milestones;
+
 // Include minimal schema types directly in the build script
 // (We can't depend on other crates in build scripts, so we duplicate the essentials)
 mod schema {
@@ -880,6 +885,8 @@ mod schema {
         #[serde(flatten)]
         pub ui: UiRoot,
         pub repo: Option<RepoSection>,
+        #[serde(default)]
+        pub milestones: Option<super::milestones::MilestonesConfig>,
         #[serde(default, rename = "manager_agent")]
         #[schemars(schema_with = "super::manager::optional_manager_agent_schema")]
         pub manager_agent: Option<super::manager::ManagerAgentConfig>,

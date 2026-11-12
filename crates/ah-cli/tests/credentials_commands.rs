@@ -36,6 +36,7 @@ use ah_credentials::{
     storage::{load_registry, read_account_credentials, save_registry, write_account_credentials},
     types::{Account, AccountRegistry, AccountStatus, AgentSoftware, VerifyResult},
 };
+use ah_process_output::ReliableOutput;
 use assert_cmd::prelude::*;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -447,7 +448,7 @@ fn agy_import_cmd(ah_home: &std::path::Path, user_home: &std::path::Path) -> Com
 /// Run `cmd`, log stdout and stderr to one file, and return the output and
 /// the log path.
 fn run_logged(test: &str, cmd: &mut Command) -> (std::process::Output, PathBuf) {
-    let output = cmd.output().expect("spawn ah");
+    let output = cmd.reliable_output().expect("spawn ah");
     let mut log = Vec::new();
     log.extend_from_slice(format!("status={}\n--- stdout\n", output.status).as_bytes());
     log.extend_from_slice(&output.stdout);
@@ -1669,7 +1670,7 @@ fn verify_accepts_modern_claude_oauth_credentials() -> Result<(), Box<dyn std::e
         "verify",
         "modern-claude-oauth",
     ]);
-    let output = cmd.output()?;
+    let output = cmd.reliable_output()?;
     let mut log = Vec::new();
     log.extend_from_slice(&output.stdout);
     log.extend_from_slice(&output.stderr);
@@ -1764,7 +1765,7 @@ fn verify_rejects_expired_unrefreshable_claude_oauth_with_truthful_json()
         "verify",
         "expired-unrefreshable-claude",
     ]);
-    let output = cmd.output()?;
+    let output = cmd.reliable_output()?;
     let mut combined = output.stdout.clone();
     combined.extend_from_slice(&output.stderr);
     let log_path = write_test_log("verify_expired_unrefreshable_claude", &combined);
@@ -1845,7 +1846,7 @@ fn verify_rejects_structurally_invalid_codex_credentials() -> Result<(), Box<dyn
     let mut cmd = ah_bin();
     cmd.env("AH_HOME", home.path())
         .args(["credentials", "--json", "verify", "invalid-codex"]);
-    let output = cmd.output()?;
+    let output = cmd.reliable_output()?;
 
     let mut log = Vec::new();
     log.extend_from_slice(&output.stdout);
@@ -1955,7 +1956,7 @@ fn e2e_credentials_verify_shows_latest_usage() -> Result<(), Box<dyn std::error:
         fixture_path.to_str().expect("fixture path"),
         "--json",
     ]);
-    let refresh_output = refresh.output()?;
+    let refresh_output = refresh.reliable_output()?;
     let mut refresh_log = Vec::new();
     refresh_log.extend_from_slice(&refresh_output.stdout);
     refresh_log.extend_from_slice(&refresh_output.stderr);
@@ -2020,7 +2021,7 @@ fn e2e_credentials_verify_shows_latest_usage() -> Result<(), Box<dyn std::error:
         "claude-main",
         "--json",
     ]);
-    let verify_output = verify.output()?;
+    let verify_output = verify.reliable_output()?;
     let mut verify_log = Vec::new();
     verify_log.extend_from_slice(&verify_output.stdout);
     verify_log.extend_from_slice(&verify_output.stderr);
@@ -2181,7 +2182,7 @@ fn run_add_service_with_env(home: &std::path::Path, vars: &[(&str, &str)]) -> st
     for (key, value) in vars {
         cmd.env(key, value);
     }
-    cmd.output().expect("spawn ah credentials add --service")
+    cmd.reliable_output().expect("spawn ah credentials add --service")
 }
 
 /// A marker set bearing `NEXTEST=1` (what cargo-nextest sets on every test

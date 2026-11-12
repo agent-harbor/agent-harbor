@@ -12,6 +12,7 @@ use crate::workspace_template as template;
 use ah_core::workspace::{self, WorkspaceConfig, WorkspaceUid};
 use ah_core::workspace_source::{SourceOutcome, WorkspaceSourceDecl, WorkspaceSourceKind};
 use ah_local_db::{AcceptedSource, CatalogWorkspace, EnrollmentState, SourceKind};
+use ah_process_output::ReliableOutput;
 use ah_repo::VcsRepo;
 use ah_rest_api_contract::{EnrollWorkspaceRequest, WorkspaceSourceRef};
 use ah_workspace_delta::{DeltaApplicationResult, WorkspaceDelta, apply_delta};
@@ -1021,7 +1022,12 @@ fn vcs_of(repo: &Path) -> &'static str {
 /// error, because one repository without a remote or on a detached HEAD must
 /// not hide the others.
 fn git_field(repo: &Path, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new("git").arg("-C").arg(repo).args(args).output().ok()?;
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .reliable_output()
+        .ok()?;
     output
         .status
         .success()
@@ -1678,6 +1684,7 @@ async fn run_create(path: &Path, name: Option<&str>) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use ah_config_types::policy_floor::ConfigScopeTier;
+    use ah_process_output::ReliableOutput;
     use ah_workspace_delta::{DeltaConfig, compute_workspace_delta};
     use config_core::provenance::{Provenance, Scope};
     use std::fs::File;
@@ -1853,7 +1860,12 @@ mod tests {
 
     fn git(repo: &Path, args: &[&str], log: &mut TestLog) {
         log.record(&format!("git -C {} {}", repo.display(), args.join(" ")));
-        let output = Command::new("git").arg("-C").arg(repo).args(args).output().expect("run git");
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .reliable_output()
+            .expect("run git");
         if !output.status.success() {
             log.record(&format!("status: {}", output.status));
             log.record(&format!(
@@ -1898,7 +1910,7 @@ mod tests {
             .arg("-C")
             .arg(&source)
             .args(["rev-parse", "HEAD"])
-            .output()
+            .reliable_output()
             .expect("git rev-parse");
         assert!(ancestor.status.success());
         let ancestor = String::from_utf8(ancestor.stdout).expect("utf8 commit");

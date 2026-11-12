@@ -22,6 +22,7 @@ thiserror = { workspace = true }
 zeroize = "1.8"
 
 [dev-dependencies]
+ah-process-output = { workspace = true }
 # The Linux integration tests identify and trace peer processes directly
 # (`libc::ptrace`, `geteuid`) and recompute a served MAC to check it
 # (`hmac`/`sha2`), reading no key bytes off the wire (`hex` for the message).

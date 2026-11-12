@@ -49,6 +49,7 @@
 #![allow(clippy::disallowed_methods)] // a fixture reports to stderr
 
 use ah_git_materializer::GitMaterializer;
+use ah_process_output::ReliableWaitWithOutput;
 use ah_project_materializer::adapter::{ProjectMaterializerAdapter, serve};
 use ah_project_materializer::protocol::{
     DescribeParams, DescribeResult, ErrorCode, MaterializeParams, MaterializeResult, Plan,
@@ -107,7 +108,7 @@ impl Fixture {
             let _ = writeln!(stdin, "url={url}\n");
         }
         let output = child
-            .wait_with_output()
+            .reliable_wait_with_output()
             .map_err(|e| ProtocolError::new(code, format!("git credential: {e}")))?;
         let text = String::from_utf8_lossy(&output.stdout);
         if output.status.success() && text.lines().any(|line| line.starts_with("password=")) {

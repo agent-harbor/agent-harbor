@@ -7,6 +7,7 @@
 // Windows yet; remove this gate once the daemon serve path is ported.
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -58,7 +59,7 @@ fn e2e_ah_editor_install_vscode() -> Result<()> {
             "--force",
         ])
         .env("AH_CODE_LOG", &log_path)
-        .output()
+        .reliable_output()
         .with_context(|| format!("running {}", ah.display()))?;
 
     if !output.status.success() {
@@ -156,7 +157,7 @@ async fn e2e_ah_editor_install_emacs_melpa() -> Result<()> {
         ])
         .env("HOME", &home)
         .env("TMPDIR", temp.path())
-        .output()
+        .reliable_output()
         .with_context(|| format!("running {}", ah.display()))?;
     append_command_output(&log_path, "ah editor install emacs", &output)?;
     if !output.status.success() {
@@ -187,7 +188,7 @@ async fn e2e_ah_editor_install_emacs_melpa() -> Result<()> {
         ])
         .env("HOME", &home)
         .env("TMPDIR", temp.path())
-        .output()
+        .reliable_output()
         .context("running Emacs require smoke")?;
     append_command_output(&log_path, "emacs package require", &require_output)?;
     if !require_output.status.success() {
@@ -231,7 +232,7 @@ async fn e2e_ah_editor_install_emacs_melpa() -> Result<()> {
         .env("TMPDIR", temp.path())
         .env("AH_WEBUI_PID_FILE", harness.webui_pid_file())
         .env_remove("AH_DAEMON_URL")
-        .output()
+        .reliable_output()
         .context("running Emacs daemon discovery smoke")?;
     append_command_output(&log_path, "emacs daemon discovery smoke", &daemon_output)?;
     if !daemon_output.status.success() {
@@ -306,7 +307,7 @@ async fn e2e_ah_editor_install_vim() -> Result<()> {
         .env("XDG_CONFIG_HOME", &config_home)
         .env("XDG_DATA_HOME", &data_home)
         .env("TMPDIR", temp.path())
-        .output()
+        .reliable_output()
         .with_context(|| format!("running {}", ah.display()))?;
     append_command_output(&log_path, "ah editor install vim", &output)?;
     if !output.status.success() {
@@ -475,7 +476,7 @@ fn write_emacs_melpa_fixture(archive_dir: &Path, log_path: &Path) -> Result<()> 
             &archive_dir.join("build").to_string_lossy(),
             package_name,
         ])
-        .output()
+        .reliable_output()
         .context("creating package.el tar fixture")?;
     append_command_output(log_path, "tar package fixture", &output)?;
     if !output.status.success() {
@@ -517,7 +518,7 @@ fn vim_fixture_path(name: &str) -> PathBuf {
 fn require_command(name: &str, log_path: &Path) -> Result<()> {
     let output = Command::new(name)
         .arg("--version")
-        .output()
+        .reliable_output()
         .with_context(|| format!("checking {name} availability"))?;
     append_command_output(log_path, &format!("{name} --version"), &output)?;
     if output.status.success() {
@@ -707,7 +708,7 @@ os.exit(0)
         .env("TMPDIR", temp_dir)
         .env("AH_WEBUI_PID_FILE", webui_pid_file)
         .env_remove("AH_DAEMON_URL")
-        .output()
+        .reliable_output()
         .context("running installed Neovim daemon discovery smoke")?;
     append_command_output(log_path, "nvim installed daemon discovery smoke", &output)?;
     if !output.status.success() {

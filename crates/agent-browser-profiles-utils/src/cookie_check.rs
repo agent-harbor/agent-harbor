@@ -137,16 +137,48 @@ fn cookie_spec_for_service(service: &str) -> Option<ServiceCookieSpec> {
     }
 }
 
+/// Microseconds between the Windows epoch (1601-01-01), which Chromium's
+/// cookie times count from, and the Unix epoch.
+const CHROMIUM_EPOCH_OFFSET_MICROS: i64 = 11_644_473_600_000_000;
+
+/// The current time as Chromium stores it in `expires_utc`.
+fn chromium_now() -> i64 {
+    let since_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_micros()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    since_unix.saturating_add(CHROMIUM_EPOCH_OFFSET_MICROS)
+}
+
+fn cookies_table_has_column(conn: &Connection, column: &str) -> bool {
+    conn.prepare("SELECT name FROM pragma_table_info('cookies')")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .map(|columns| columns.iter().any(|name| name == column))
+        .unwrap_or(false)
+}
+
 /// Check cookies for a single service in the given Cookies database.
 fn check_service_cookies(conn: &Connection, spec: &ServiceCookieSpec) -> CookieVerification {
     // Build a query with placeholders for all host_keys and cookie names
     let host_placeholders: Vec<&str> = spec.host_keys.iter().map(|_| "?").collect();
     let name_placeholders: Vec<&str> = spec.session_cookie_names.iter().map(|_| "?").collect();
 
+    // An expired session cookie is not a session: Chromium drops it on load.
+    // `expires_utc` is 0 for a cookie that lasts as long as the browser
+    // session. A store without the column (older or minimal) is not filtered.
+    let unexpired = if cookies_table_has_column(conn, "expires_utc") {
+        format!(" AND (expires_utc = 0 OR expires_utc > {})", chromium_now())
+    } else {
+        String::new()
+    };
     let sql = format!(
-        "SELECT COUNT(DISTINCT name) FROM cookies WHERE host_key IN ({}) AND name IN ({})",
+        "SELECT COUNT(DISTINCT name) FROM cookies WHERE host_key IN ({}) AND name IN ({}){}",
         host_placeholders.join(", "),
-        name_placeholders.join(", ")
+        name_placeholders.join(", "),
+        unexpired
     );
 
     let mut stmt = match conn.prepare(&sql) {
@@ -320,6 +352,34 @@ mod tests {
         insert_cookie(&conn, ".chatgpt.com", "__Secure-next-auth.session-token");
         drop(conn);
 
+        let results = verify_profile_cookies(dir.path(), &["ChatGPT"]);
+        assert_eq!(results[0].1, CookieVerification::Verified);
+    }
+
+    #[test]
+    fn an_expired_session_cookie_is_not_a_session() {
+        let dir = TempDir::new().unwrap();
+        let db_path = create_test_cookie_db(dir.path());
+        let conn = Connection::open(&db_path).unwrap();
+        let hour = 3_600_000_000_i64;
+        conn.execute(
+            "INSERT INTO cookies (host_key, name, expires_utc) VALUES \
+             ('.chatgpt.com', '__Secure-next-auth.session-token', ?1)",
+            [chromium_now() - hour],
+        )
+        .unwrap();
+        drop(conn);
+
+        let results = verify_profile_cookies(dir.path(), &["ChatGPT"]);
+        assert_eq!(results[0].1, CookieVerification::NoSessionCookies);
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE cookies SET expires_utc = ?1",
+            [chromium_now() + hour],
+        )
+        .unwrap();
+        drop(conn);
         let results = verify_profile_cookies(dir.path(), &["ChatGPT"]);
         assert_eq!(results[0].1, CookieVerification::Verified);
     }

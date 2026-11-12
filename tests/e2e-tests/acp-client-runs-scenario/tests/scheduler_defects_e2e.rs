@@ -52,6 +52,7 @@
 
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -116,7 +117,11 @@ impl Drop for TestLog {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let output = Command::new("git").args(args).current_dir(dir).output().expect("run git");
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .reliable_output()
+        .expect("run git");
     assert!(
         output.status.success(),
         "git {args:?} in {}: {}",
@@ -308,7 +313,7 @@ impl Environment {
             .env("AH_LOG_LEVEL", "error")
             .env_remove("AH_REMOTE_SERVER")
             .env_remove("AH_API_BASE_URL")
-            .output()
+            .reliable_output()
             .expect("run ah");
         let text = format!(
             "ah {args:?} in {}: {}\nstdout:\n{}\nstderr:\n{}",

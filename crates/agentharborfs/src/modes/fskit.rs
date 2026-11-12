@@ -167,6 +167,7 @@ pub(crate) mod fskit_impl {
         /// the shared `scripts/cleanup-leaked-fskit-attachments.sh` sweep covers
         /// that remaining case.
         fn drop(&mut self) {
+            use ah_process_output::ReliableOutput;
             if self.device_path.is_empty() {
                 return;
             }
@@ -179,11 +180,11 @@ pub(crate) mod fskit_impl {
             // that stays registered in livefsd (blocking future mounts at this
             // path with error 516) and keeps the device pinned. A clean umount
             // removes the registration; then the device detaches normally.
-            let _ = std::process::Command::new("umount").arg(&self.mount_point).output();
+            let _ = std::process::Command::new("umount").arg(&self.mount_point).reliable_output();
             let _ = std::process::Command::new("hdiutil")
                 .args(["detach", "-force"])
                 .arg(&self.device_path)
-                .output();
+                .reliable_output();
         }
     }
 
@@ -212,9 +213,10 @@ pub(crate) mod fskit_impl {
     /// `true` if the extension is found in the pluginkit output, `false` if
     /// the command fails or the extension is not listed.
     pub fn is_fskit_extension_active() -> bool {
+        use ah_process_output::ReliableOutput;
         let output = std::process::Command::new("pluginkit")
             .args(["-m", "-p", FSKIT_MODULE_PROTOCOL])
-            .output();
+            .reliable_output();
         match output {
             Ok(out) => {
                 let stdout = String::from_utf8_lossy(&out.stdout);
@@ -234,7 +236,10 @@ pub(crate) mod fskit_impl {
     /// `true` if macOS version >= 15.4, `false` if the version is older or
     /// cannot be determined.
     pub fn is_macos_15_4_or_later() -> bool {
-        let output = std::process::Command::new("sw_vers").args(["-productVersion"]).output();
+        use ah_process_output::ReliableOutput;
+        let output = std::process::Command::new("sw_vers")
+            .args(["-productVersion"])
+            .reliable_output();
         match output {
             Ok(out) => {
                 let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -270,6 +275,7 @@ pub(crate) mod fskit_impl {
     /// - `Ok(false)` if it was already enabled (no changes made)
     /// - `Err` on I/O or plist manipulation failure
     pub fn enable_fskit_extension() -> Result<bool, std::io::Error> {
+        use ah_process_output::ReliableOutput;
         use std::io;
 
         let home = dirs::home_dir().ok_or_else(|| {
@@ -289,7 +295,7 @@ pub(crate) mod fskit_impl {
             let output = std::process::Command::new("plutil")
                 .args(["-convert", "json", "-o", "-"])
                 .arg(&plist_path)
-                .output()?;
+                .reliable_output()?;
             if output.status.success() {
                 if let Ok(modules) = serde_json::from_slice::<Vec<String>>(&output.stdout) {
                     if modules.contains(&bundle_id.to_string()) {
@@ -320,7 +326,7 @@ pub(crate) mod fskit_impl {
         }
 
         // Signal fskit_agent to reload its configuration
-        let pgrep = std::process::Command::new("pgrep").arg("fskit_agent").output()?;
+        let pgrep = std::process::Command::new("pgrep").arg("fskit_agent").reliable_output()?;
         if pgrep.status.success() {
             let pid_str = String::from_utf8_lossy(&pgrep.stdout).trim().to_string();
             if let Ok(pid) = pid_str.parse::<i32>() {

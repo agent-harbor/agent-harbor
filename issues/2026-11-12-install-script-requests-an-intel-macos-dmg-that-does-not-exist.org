@@ -1,0 +1,37 @@
+#+TITLE: install.sh sends an Intel Mac to an x86_64 DMG URL and an x86_64-darwin Nix platform that do not exist
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor @ b9fd82b1f52 (agents); live URLs probed anonymously 2026-11-12
+  :area: install/install.sh, install/lib/common.sh (=get_macos_dmg_url=, platform detection)
+  :END:
+
+* Observed
+
+  On macOS the script maps =x86_64= to arch =x86_64= and builds
+  =https://downloads.agent-harbor.com/macos/latest/AgentHarbor-latest-x86_64.dmg=
+  (and =macos/v<ver>/AgentHarbor-<ver>-x86_64.dmg=). Both answer 404; the only
+  macOS DMG is =...-arm64.dmg=. Platform detection also returns =x86_64-darwin=
+  for the Nix path.
+
+* Expected
+
+  Packaging.md PKG-AREQ4: no channel leads an Intel Mac user to a download that
+  does not exist. The Native installation flow now says the script stops on Intel.
+
+* Evidence
+
+  =curl -sI https://downloads.agent-harbor.com/macos/v0.6.17/AgentHarbor-0.6.17-x86_64.dmg=
+  gives HTTP 404 while the =-arm64.dmg= gives 200. Code read in
+  =install/install.sh= and the live bundled script.
+
+* Suggested direction
+
+  Detect Intel on macOS and exit with a message that Intel Macs are not
+  supported, before any download or Nix step.
+
+* Related
+
+  specs/Public/Packaging.md (Authoritative Requirements PKG-AREQ1..4, Public Release Channels). Campaign milestones: public-release-channels PRC2 (bring lagging channels current).

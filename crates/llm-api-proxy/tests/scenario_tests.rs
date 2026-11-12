@@ -21,6 +21,7 @@
 //! same reason. Muse's tools run for real on an invented file in a synthetic
 //! HOME.
 
+use ah_process_output::ReliableOutput;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -3902,7 +3903,7 @@ fn test_muse_capture_harness_records_first_inference_request() {
     let log = MuseCaptureLog::new("test_muse_capture_harness_records_first_inference_request");
     let version = std::process::Command::new(&muse)
         .arg("--version")
-        .output()
+        .reliable_output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_else(|e| log.fail(&format!("`{} --version` failed: {e}", muse.display())));
     log.record("muse --version", &version);
@@ -4058,7 +4059,7 @@ macro_rules! muse_binary_or_skip {
 fn muse_version(muse: &std::path::Path, log: &MuseCaptureLog) -> (String, String) {
     let output = std::process::Command::new(muse)
         .arg("--version")
-        .output()
+        .reliable_output()
         .unwrap_or_else(|e| log.fail(&format!("`{} --version` failed: {e}", muse.display())));
     let line = String::from_utf8_lossy(&output.stdout).trim().to_string();
     log.record("muse --version", &line);

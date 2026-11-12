@@ -266,6 +266,15 @@ impl Fixture {
     }
 
     /// The viewer, once it has drawn the first generation's screen.
+    /// A viewer that is not the one of a launch (`ah session attach <id>`).
+    fn plain_viewer(&self, window_ms: u64) -> Viewer {
+        let viewer = Viewer::start_as(&self.world, &self.runtime_dir, SESSION, window_ms, false);
+        wait_for("the viewer to paint the first screen", PATIENCE, || {
+            viewer.screen_text().contains("GEN1-SCREEN")
+        });
+        viewer
+    }
+
     fn viewer(&self, window_ms: u64) -> Viewer {
         let viewer = Viewer::start(&self.world, &self.runtime_dir, SESSION, window_ms);
         wait_for("the viewer to paint the first screen", PATIENCE, || {
@@ -413,6 +422,35 @@ async fn a_viewer_whose_runner_is_never_replaced_ends_with_75() {
     assert!(
         viewer.screen_text().contains("no new runner"),
         "it says why: {:?}",
+        viewer.screen_text()
+    );
+}
+
+/// The same, for an attach that is not the viewer of a launch (operator
+/// decision of 2026-11-12): a viewer that gives up waiting through a runner
+/// replacement ends with `EX_TEMPFAIL` whether or not it was `--launched`,
+/// where a plain attach used to exit 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plain_attach_whose_runner_is_never_replaced_ends_with_75_too() {
+    let fixture = Fixture::new("a-plain-attach-whose-runner-is-never-replaced-ends-with-75-too");
+    let first = fixture.generation(1);
+    let mut viewer = fixture.plain_viewer(1_500);
+    wait_for("the viewer to ask for the screen", PATIENCE, || {
+        screen_requests(&fixture.received, 1) >= 1
+    });
+    first.order(Order::Replacing);
+    wait_for("the placeholder", PATIENCE, || {
+        viewer.screen_text().contains(PLACEHOLDER)
+    });
+    first.release().await;
+    assert_eq!(
+        viewer.exit_code(Duration::from_secs(30)),
+        Some(75),
+        "a plain attach ends with EX_TEMPFAIL when no runner answers in the window"
+    );
+    assert!(
+        viewer.screen_text().contains("no new runner"),
+        "{:?}",
         viewer.screen_text()
     );
 }

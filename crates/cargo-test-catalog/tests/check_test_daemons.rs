@@ -34,6 +34,7 @@
 
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -222,7 +223,7 @@ fn run_guard_with_home(
     if let Some(home) = home {
         command.env("HOME", home);
     }
-    command.output().expect("run check-test-daemons.sh")
+    command.reliable_output().expect("run check-test-daemons.sh")
 }
 
 fn record(log: &Path, label: &str, output: &std::process::Output) {
