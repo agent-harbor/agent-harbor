@@ -14,9 +14,11 @@ remembers passing runs and uses them to narrow the retry:
 1. A push of a tree that already passed with the same lint inputs (``key``)
    lints nothing.
 2. A push whose tree is exactly the clean merge of a commit that passed with
-   the remote tip being pushed to (``git merge-tree --write-tree <passed>
-   <remote>`` yields ``HEAD^{tree}``), which covers a merge and a rebase that
-   needed no hand edits, lints the packages the difference from the passed
+   the remote tip being pushed to, or with a parent of the pushed commit
+   (``git merge-tree --write-tree <passed> <remote>`` yields
+   ``HEAD^{tree}``), which covers a merge and a rebase that needed no hand
+   edits, also when the remote moved again after the fetch (prek then
+   reports an older base as the remote tip), lints the packages the difference from the passed
    tree touches, plus their reverse dependencies: the commit-scoped selection
    of scripts/hooks/clippy-scope.py, with its whole-workspace fallbacks,
    applied to that difference, widened by the packages that compile a changed
@@ -97,14 +99,21 @@ Usage, from the hook entry::
 
     clippy-push-gate.py plan [--features=F] [--exclude P ...] -- MODE [ARGS...]
     clippy-push-gate.py record --token TOKEN [--features=F] [--exclude P ...] -- MODE [ARGS...]
+    clippy-push-gate.py outcome --status S --seconds T -- CARGO_PACKAGE_ARGS...
+    clippy-push-gate.py report
     clippy-push-gate.py warn-stale-submodules
 
 ``plan`` prints one line: ``skip``, or a record token (``-`` when the run must
 not be recorded) followed by the cargo package arguments. ``record`` stores a
 pass after clippy succeeded. Neither ever fails the hook by itself: a plan
 that cannot be computed lints the whole workspace, unrecorded, and a record
-that cannot be written is reported and dropped. ``warn-stale-submodules``
-prints the stale-submodule warning, or nothing, and always exits 0.
+that cannot be written is reported and dropped. ``outcome`` says how the
+clippy run ended and how long it took. Every line the gate prints during a
+push also goes to the push's report, which ``report`` (the verbose
+`clippy-push-gate-report` hook) prints and removes, since prek hides the
+output of a passing `clippy-workspace` (see ``_start_report``).
+``warn-stale-submodules`` prints the stale-submodule warning, or nothing, and
+always exits 0.
 """
 
 from __future__ import annotations
@@ -175,8 +184,85 @@ _KEY_ENV = re.compile(r"^(?:CARGO_|RUST)")
 _HEX = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 
 
+#: This push's report, which every ``_log`` line is copied to (see ``_start_report``).
+_REPORT: Path | None = None
+#: A report the `clippy-push-gate-report` hook never printed (an interrupted
+#: push) is removed after this long.
+_REPORT_MAX_AGE_SECONDS = 24 * 3600
+
+
 def _log(message: str) -> None:
-    print(f"clippy-push-gate: {message}", file=sys.stderr)
+    line = f"clippy-push-gate: {message}"
+    print(line, file=sys.stderr)
+    if _REPORT is not None:
+        try:
+            with _REPORT.open("a", encoding="utf-8") as stream:
+                stream.write(line + "\n")
+        except OSError:
+            pass
+
+
+def _report_path() -> Path | None:
+    """Where this push's report lives: in the cache directory, named by the pushed commit."""
+
+    pushed = os.environ.get("PRE_COMMIT_TO_REF")
+    commit = _commit(pushed) if pushed else None
+    return None if commit is None else cache_directory() / f"report-{commit}.log"
+
+
+def _start_report(fresh: bool) -> None:
+    """Copy what ``_log`` says from here on into this push's report.
+
+    prek shows a hook's output only when it fails or is `verbose`, and the
+    `clippy-workspace` hook is neither on a passing push (a verbose one would
+    print every crate cargo checks), so a push whose lint passed and that the
+    remote then rejected showed no decision (issue #688). The verbose
+    `clippy-push-gate-report` hook, which runs after it, prints the report
+    (``print_report``). ``plan`` starts it ``fresh``; the later actions of the
+    same push add to it. Nothing outside a push, and nothing in CI, has one.
+    """
+
+    global _REPORT
+    if os.environ.get("GITHUB_ACTIONS"):
+        return
+    try:
+        path = _report_path()
+        if path is None:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if fresh:
+            path.write_text("", encoding="utf-8")
+        elif not path.exists():
+            return
+    except (OSError, subprocess.CalledProcessError):
+        return
+    _REPORT = path
+
+
+def print_report() -> None:
+    """The `clippy-push-gate-report` hook: print this push's report, then remove it."""
+
+    path = _report_path()
+    if path is not None and path.exists():
+        print(path.read_text(encoding="utf-8"), end="")
+        path.unlink(missing_ok=True)
+    now = time.time()
+    for stale in cache_directory().glob("report-*.log"):
+        try:
+            if now - stale.stat().st_mtime > _REPORT_MAX_AGE_SECONDS:
+                stale.unlink(missing_ok=True)
+        except OSError:
+            continue
+
+
+def outcome(status: int, seconds: int, scope_args: list[str]) -> None:
+    """Say how the clippy run of a push ended and how long it took."""
+
+    what = "the whole workspace" if "--workspace" in scope_args else f"{scope_args.count('-p')} package(s)"
+    if status == 0:
+        _log(f"clippy passed on {what} in {seconds} s")
+    else:
+        _log(f"clippy failed (exit {status}) on {what} after {seconds} s")
 
 
 def _git(*args: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
@@ -566,9 +652,85 @@ def _blob_text(tree: str, path: str) -> str | None:
 #: compile-time read (``include_str!``, ``#[folder = ...]``, a build script)
 #: reaches a file outside its own directories by a literal path.
 _PARENT_LITERAL = re.compile(r'"([^"\\\n]*\.\.[/\\][^"\\\n]*|[^"\\\n]*[/\\]\.\.)"')
-#: A macro invocation or an attribute: where a literal is read at compile time.
-_COMPILE_TIME_USE = re.compile(r"[A-Za-z_]\s*!\s*[(\[{]|#!?\[")
 _ANY_LITERAL = re.compile(r'"([^"\\\n]+)"')
+#: Macros that never read a file. A literal that only these enclose is not a
+#: compile-time read: `Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")`
+#: builds a path at run time, and once made 13 members, ah-cli among them,
+#: read every file under `crates/` (issue #688). Any other macro may read one
+#: (`include_str!`, `sqlx::migrate!`, a crate's own embedding macro), so a
+#: literal inside one counts, also through these
+#: (`include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../x"))`).
+_NON_READING_MACROS = frozenset(
+    {
+        "env", "option_env", "concat", "stringify", "line", "column", "file", "module_path",
+        "format", "format_args", "print", "println", "eprint", "eprintln", "write", "writeln", "dbg",
+        "panic", "assert", "assert_eq", "assert_ne", "debug_assert", "debug_assert_eq", "debug_assert_ne",
+        "unreachable", "todo", "unimplemented", "matches", "vec", "cfg",
+        "trace", "debug", "info", "warn", "error", "anyhow", "bail", "ensure", "json",
+    }
+)
+#: The tokens of a Rust source that matter for finding compile-time reads:
+#: comments and literals (skipped, or the literal kept), and the brackets
+#: that open a macro call, an attribute or neither, and close one. Each match
+#: first skips, without backtracking, the words and other characters that
+#: are none of those (a word stops the skip when a `!` and a bracket, or a
+#: raw string's quote, follows it), so that only those tokens reach Python.
+_SOURCE_TOKEN = re.compile(
+    r"""
+    (?:
+        [A-Za-z0-9_]++(?!\s*!\s*[(\[{]|\#*")
+        | [^A-Za-z0-9_"'/(\[{)\]}\#]++
+        | /(?![/*])
+        | \#(?!!?\s*\[)
+        | '(?!\\|[^'\\\n]')
+    )*+
+    (?:
+        (?P<comment>//[^\n]*|/\*.*?\*/)
+        | b?r(?P<hashes>\#*)"(?P<raw>.*?)"(?P=hashes)
+        | b?"(?P<string>(?:\\.|[^"\\])*)"
+        | '(?:\\[^']+|[^'\\\n])'
+        | (?P<macro>[A-Za-z_][A-Za-z0-9_]*)\s*!\s*[(\[{]
+        | (?P<attribute>\#!?\s*\[)
+        | (?P<open>[(\[{])
+        | (?P<close>[)\]}])
+    )
+    """,
+    re.S | re.X,
+)
+
+
+def _compile_time_literals(source: str) -> list[str]:
+    """The contents of the string literals in the Rust ``source`` that may be read at compile time.
+
+    A literal counts when one of the brackets around it opens an attribute or
+    a call of a macro other than ``_NON_READING_MACROS``, wherever the call
+    began: rustfmt puts a long path on a line of its own, below the
+    `include_str!(` that reads it. A literal in a comment does not count.
+    """
+
+    found: list[str] = []
+    #: One entry per open bracket: whether it may read.
+    frames: list[bool] = []
+    for token in _SOURCE_TOKEN.finditer(source):
+        kind = token.lastgroup
+        if kind == "comment":
+            continue
+        if kind == "macro":
+            frames.append(token.group("macro") not in _NON_READING_MACROS)
+        elif kind == "attribute":
+            frames.append(True)
+        elif kind == "open":
+            frames.append(False)
+        elif kind == "close":
+            if frames:
+                frames.pop()
+        elif any(frames):
+            literal = token.group("raw") if token.group("raw") is not None else token.group("string")
+            if literal is not None:
+                found.append(literal)
+    return found
+
+
 #: A build script that climbs out of its package by API rather than by literal.
 _CLIMBS = re.compile(r"\.parent\(\)|\.ancestors\(\)|\.\.[/\\]|[/\\]\.\.")
 
@@ -624,6 +786,11 @@ def _symlinks(tree: str) -> list[tuple[str, str | None]]:
     return found
 
 
+#: ``compile_time_readers`` results by checkout and tree: a plan reads the
+#: same tree's readers for the pushed change and again for a retry.
+_READERS: dict[tuple[str, str], list[Reader]] = {}
+
+
 def compile_time_readers(root: Path, metadata: dict[str, Any], packages: list, tree: str) -> list[Reader]:
     """Members that may compile a non-Rust file outside their own roots.
 
@@ -635,9 +802,10 @@ def compile_time_readers(root: Path, metadata: dict[str, Any], packages: list, t
     member. A file inside a member's roots counts for that member (see
     ``incoming_selection``); this finds the readers of everything else:
 
-    * a literal with a ``..`` step inside a macro call or an attribute, in any
-      tracked source of a member, resolved from that file's directory and from
-      its package directory;
+    * a literal with a ``..`` step inside an attribute or a call of a macro
+      that may read a file (any but ``_NON_READING_MACROS``, see
+      ``_compile_time_literals``), in any tracked source of a member, resolved
+      from that file's directory and from its package directory;
     * every literal in a build script, the same way, and, when the script
       leaves its directory (a ``..`` step, ``.parent()``, ``.ancestors()``),
       its other literals as names to match against a changed path; one that
@@ -648,6 +816,9 @@ def compile_time_readers(root: Path, metadata: dict[str, Any], packages: list, t
     caller has checked holds the Rust sources and manifests of ``tree``.
     """
 
+    known = _READERS.get((str(root), tree))
+    if known is not None:
+        return known
     scope = _load_scope()
     homes = {p.name: p.roots[0] for p in packages}
     workspace_root = str(metadata["workspace_root"]).replace("\\", "/")
@@ -665,25 +836,29 @@ def compile_time_readers(root: Path, metadata: dict[str, Any], packages: list, t
     names: dict[str, set[str]] = {}
     everything: set[str] = set()
 
+    # Only the files holding a `..` literal can read through one; each is
+    # scanned whole, since a call can span lines.
     output = subprocess.run(
-        ["git", "grep", "--recurse-submodules", "-I", "-z", "-n", "-E", r'"[^"]*\.\.', "--", "*.rs"],
+        ["git", "grep", "--recurse-submodules", "-I", "-z", "-l", "-E", r'"[^"]*\.\.', "--", "*.rs"],
         cwd=root, check=False, capture_output=True,
     )
     # `git grep` exits 1 when nothing matches, which is not a failure.
     if output.returncode not in (0, 1):
         raise RuntimeError(f"git grep failed: {output.stderr.decode('utf-8', 'replace').strip()}")
-    for record in output.stdout.decode("utf-8", "surrogateescape").split("\n"):
-        fields = record.split("\0")
-        if len(fields) < 3 or fields[0] in build_scripts:
-            continue
-        source, text = fields[0], "\0".join(fields[2:])
-        if text.lstrip().startswith("//") or not _COMPILE_TIME_USE.search(text):
+    for source in output.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        if not source or source in build_scripts:
             continue
         owner = scope.owning_package(source, packages)
         if owner is None:
             continue
-        for match in _PARENT_LITERAL.finditer(text):
-            for target in _literal_targets(source, homes[owner], match.group(1)):
+        try:
+            text = (root / source).read_text(encoding="utf-8", errors="replace")
+        except OSError as error:
+            raise RuntimeError(f"cannot read {source}: {error}") from error
+        for literal in _compile_time_literals(text):
+            if not _PARENT_LITERAL.fullmatch(f'"{literal}"'):
+                continue
+            for target in _literal_targets(source, homes[owner], literal):
                 # A macro does not read the repository root as a file.
                 if target:
                     targets.setdefault(owner, set()).add(target)
@@ -714,10 +889,12 @@ def compile_time_readers(root: Path, metadata: dict[str, Any], packages: list, t
             targets.setdefault(owner, set()).add(target)
 
     readers = set(targets) | set(names) | everything
-    return [
+    found = [
         Reader(name, frozenset(targets.get(name, ())), frozenset(names.get(name, ())), name in everything)
         for name in sorted(readers)
     ]
+    _READERS[(str(root), tree)] = found
+    return found
 
 
 def _reads(reader: Reader, path: str) -> bool:
@@ -926,15 +1103,27 @@ def plan(mode_args: list[str], features: str, excludes: list[str]) -> str:
 
     remote = os.environ.get("PRE_COMMIT_FROM_REF")
     remote_commit = _commit(remote) if remote else None
-    if remote_commit is None:
-        _log("no known remote tip to merge with -> whole workspace")
+    # prek reports the remote's tip only when this clone has it. When the
+    # remote moved again after the fetch, it reports the base of the oldest
+    # commit no remote-tracking ref holds, which for a merge is the old base,
+    # not the tip that was merged; that tip is then a parent of the merge.
+    # The narrowing reads the difference from the passed tree, whichever
+    # commit it was merged with.
+    sides = [remote_commit] if remote_commit is not None else []
+    sides += [p for p in _git_out("rev-list", "--parents", "-n", "1", head).split()[1:] if p not in sides]
+    if not sides:
+        _log("no known remote tip or parent to merge with -> whole workspace")
         return f"{token} {whole}"
     for candidate in cache.candidates(key):
-        if _commit(candidate.commit) is None or _merged_tree(candidate.commit, remote_commit) != tree:
+        if _commit(candidate.commit) is None:
+            continue
+        side = next((s for s in sides if s != candidate.commit and _merged_tree(candidate.commit, s) == tree), None)
+        if side is None:
             continue
         _log(
-            f"tree {tree[:12]} is the clean merge of {candidate.commit[:12]}, which passed, "
-            f"with the remote tip {remote_commit[:12]}: linting what the merge changed"
+            f"tree {tree[:12]} is the clean merge of {candidate.commit[:12]}, which passed, with "
+            + (f"the remote tip {side[:12]}" if side == remote_commit else f"{side[:12]}, a parent of the pushed commit")
+            + ": linting what the merge changed"
         )
         _, selection = incoming_selection(candidate.tree, tree, excludes)
         for reason in selection.reasons:
@@ -950,7 +1139,7 @@ def plan(mode_args: list[str], features: str, excludes: list[str]) -> str:
     narrowed = _narrow_non_rust_push(change, cache, key, token, excludes)
     if narrowed is not None:
         return narrowed
-    _log("no passing commit merges cleanly with the remote tip into this tree -> whole workspace")
+    _log("no passing commit merges cleanly with the remote tip or a parent into this tree -> whole workspace")
     return f"{token} {whole}"
 
 
@@ -998,17 +1187,31 @@ def record(token: str, mode_args: list[str], features: str, excludes: list[str])
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("action", choices=("plan", "record", "warn-stale-submodules"))
+    parser.add_argument("action", choices=("plan", "record", "outcome", "report", "warn-stale-submodules"))
     parser.add_argument("--token", help="record: the token `plan` printed")
+    parser.add_argument("--status", type=int, default=0, help="outcome: clippy's exit status")
+    parser.add_argument("--seconds", type=int, default=0, help="outcome: how long clippy ran")
     parser.add_argument("--features", default="")
     parser.add_argument("--exclude", action="append", default=[], metavar="PACKAGE")
-    parser.add_argument("mode_args", nargs="*", help="the hook's own arguments, after --")
+    parser.add_argument(
+        "mode_args", nargs="*", help="the hook's own arguments, after -- (outcome: the cargo package arguments)"
+    )
     args = parser.parse_args(argv)
     if args.action == "warn-stale-submodules":
         try:
             warn_stale_submodules()
         except Exception as error:  # noqa: BLE001 - a warning must never stop a push
             _log(f"cannot compare the submodule checkouts with HEAD ({type(error).__name__}: {error})")
+        return 0
+    if args.action == "report":
+        try:
+            print_report()
+        except Exception as error:  # noqa: BLE001 - a report must never stop a push
+            _log(f"cannot show the gate's report ({type(error).__name__}: {error})")
+        return 0
+    _start_report(fresh=args.action == "plan")
+    if args.action == "outcome":
+        outcome(args.status, args.seconds, args.mode_args)
         return 0
     if args.action == "plan":
         try:
