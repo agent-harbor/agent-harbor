@@ -24,6 +24,9 @@ use std::sync::atomic::{AtomicU8, Ordering};
 const IDLE: u8 = 0;
 const ARMED: u8 = 1;
 const CANCELLED: u8 = 2;
+/// A new runner that has not confirmed its resume: its agent's exit is a failed
+/// resume, which hands the session back, and not the session's end.
+const PROVISIONAL: u8 = 3;
 
 /// Shared between the upgrade driver and the recorder.
 #[derive(Debug, Default)]
@@ -40,6 +43,34 @@ impl HandoverSignal {
     /// stays cancelled.
     pub fn arm(&self) {
         let _ = self.state.compare_exchange(IDLE, ARMED, Ordering::SeqCst, Ordering::SeqCst);
+        let _ = self
+            .state
+            .compare_exchange(PROVISIONAL, ARMED, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    /// A runner that adopted a session arms the signal until its resume is
+    /// confirmed ([`Self::confirm`]): until then the agent's exit is the failed
+    /// resume of an upgrade (the old runner takes the session back,
+    /// `specs/Live-Upgrades.md` § Failure and rollback), not the session's end.
+    /// A cancelled signal stays cancelled.
+    pub fn arm_until_confirmed(&self) {
+        let _ = self
+            .state
+            .compare_exchange(IDLE, PROVISIONAL, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    /// The resume is confirmed: the agent's exit is the session's again, unless
+    /// the runner has armed the hand-over of a next upgrade since.
+    pub fn confirm(&self) {
+        let _ = self
+            .state
+            .compare_exchange(PROVISIONAL, IDLE, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    /// Whether this runner has not confirmed its resume yet and has armed no
+    /// hand-over of its own: its agent's exit is a stand-down.
+    pub fn is_unconfirmed(&self) -> bool {
+        self.state.load(Ordering::SeqCst) == PROVISIONAL
     }
 
     /// Someone other than the runner asked the session to end: the exit that
@@ -50,7 +81,7 @@ impl HandoverSignal {
 
     /// Whether the agent's exit is the hand-over.
     pub fn is_armed(&self) -> bool {
-        self.state.load(Ordering::SeqCst) == ARMED
+        matches!(self.state.load(Ordering::SeqCst), ARMED | PROVISIONAL)
     }
 
     /// Whether the hand-over was cancelled.
@@ -62,6 +93,33 @@ impl HandoverSignal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An adopting runner is armed until its resume is confirmed, and its
+    /// agent's exit is then the session's again; a Stop cancels the
+    /// provisional arm as it does the real one; a quit's arm outlives the
+    /// confirmation.
+    #[test]
+    fn an_adopting_runner_is_armed_only_until_its_resume_is_confirmed() {
+        let signal = HandoverSignal::new();
+        signal.arm_until_confirmed();
+        assert!(signal.is_armed() && signal.is_unconfirmed());
+        signal.confirm();
+        assert!(!signal.is_armed() && !signal.is_unconfirmed());
+
+        let stopped = HandoverSignal::new();
+        stopped.arm_until_confirmed();
+        stopped.cancel();
+        assert!(!stopped.is_armed(), "a Stop ends the session normally");
+
+        let quitting = HandoverSignal::new();
+        quitting.arm_until_confirmed();
+        quitting.arm();
+        quitting.confirm();
+        assert!(
+            quitting.is_armed() && !quitting.is_unconfirmed(),
+            "the hand-over of a next upgrade stays armed"
+        );
+    }
 
     #[test]
     fn a_cancelled_hand_over_is_never_armed_and_a_cancel_disarms() {

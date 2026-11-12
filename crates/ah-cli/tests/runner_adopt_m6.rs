@@ -110,6 +110,9 @@ impl Left {
             args: vec!["-c".into(), script.into()],
             recorder: Default::default(),
             runner_manifest: None,
+            rollback_reason: None,
+            continue_after: None,
+            agent_pin: None,
         }
     }
 

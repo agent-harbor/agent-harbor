@@ -37,6 +37,16 @@
 //! under test (both runners, the session socket and control link, the input
 //! gate, the files, the process start) is real.
 //!
+//! LU-M6 slice 3b adds the rollback (`§ Failure and rollback`): a new agent
+//! executable that cannot resume the conversation (here, one that exits at
+//! once, after migrating the native session file) leaves the session on the
+//! executable it had, running, with the session file restored, under a runner
+//! of generation +2 that reports `session.upgrade.rolled_back`; and a rollback
+//! that cannot run the previous executable ends the session `interrupted` with
+//! the native resume command. The new agent's two executables are files of the
+//! scratch world reached through a link, as an installed agent is: the link is
+//! the "install" that moves to the new file. The same stand-ins as above apply.
+//!
 //! @tag live-upgrades
 //! @tag integration
 
@@ -103,6 +113,7 @@ fn agent_script(dir: &Path, agent: Agent) -> String {
 D='{dir}'
 echo "$$" >> "$D/agent.pids"
 {{ echo START; for a in "$@"; do echo "arg:$a"; done; }} >> "$D/agent.log"
+echo "exe:$0" >> "$D/agent.log"
 printf '%s' "$AH_RECORDER_IPC_SOCKET" > "$D/ipc.txt"
 resumed=0; prev=""; id=""
 for a in "$@"; do [ "$prev" = "--resume" ] && {{ resumed=1; id="$a"; }}; prev="$a"; done
@@ -631,12 +642,23 @@ fn process_ended(pid: u32) -> bool {
 /// names.
 struct Running {
     tree: ah_test_process_tree::ProcessTree,
-    successor_manifest: PathBuf,
+    /// The manifests of the runners the old one starts: the new runner's, and a
+    /// rollback runner's.
+    successor_manifests: Vec<PathBuf>,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        if let Some(pid) = manifest_json(&self.successor_manifest)
+        for manifest in &self.successor_manifests {
+            Self::stop_runner_of(manifest);
+        }
+        self.tree.teardown();
+    }
+}
+
+impl Running {
+    fn stop_runner_of(manifest: &Path) {
+        if let Some(pid) = manifest_json(manifest)
             .and_then(|manifest| manifest["pid"].as_u64())
             .and_then(|pid| i32::try_from(pid).ok())
         {
@@ -649,7 +671,6 @@ impl Drop for Running {
             // SAFETY: as above.
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
-        self.tree.teardown();
     }
 }
 
@@ -692,7 +713,7 @@ async fn start_session_with(
     tree.spawn(&mut command).expect("start the recorder");
     let running = Running {
         tree,
-        successor_manifest: fixture.manifest(Some(2)),
+        successor_manifests: vec![fixture.manifest(Some(2)), fixture.manifest(Some(3))],
     };
 
     // The agent starts under the real launch; the native session it created is
@@ -1601,4 +1622,294 @@ async fn a_new_runner_that_ends_leaves_no_agent_behind_the_headless_runner() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_runner_that_ends_leaves_no_agent_behind_the_native_runner() {
     a_new_runner_that_ends_leaves_no_agent_behind(false, "orphan-native").await;
+}
+
+// ---- The rollback (LU-M6 slice 3b) -------------------------------------------
+
+/// The "new" agent executable: it logs its launch, migrates the native session
+/// file (what a newer Claude Code may do to a transcript it opens) and exits at
+/// once, so the new runner's resume is not confirmed.
+fn failing_agent_script(dir: &Path, transcript: &Path) -> String {
+    format!(
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "2.2.0 (Claude Code)"; exit 0; fi
+D='{dir}'
+echo "$$" >> "$D/agent.pids"
+{{ echo START; for a in "$@"; do echo "arg:$a"; done; }} >> "$D/agent.log"
+echo "exe:v2" >> "$D/agent.log"
+echo MIGRATED-BY-THE-NEW-EXECUTABLE >> '{transcript}'
+exit 3
+"#,
+        dir = dir.display(),
+        transcript = transcript.display()
+    )
+}
+
+/// A session whose agent is reached through a link (`AH_CLAUDE_BINARY` names
+/// the link, as an installed agent's path does) and whose link then moves to a
+/// new executable that cannot resume the conversation. Returns the started
+/// session, the native session file, and the file the link pointed to.
+async fn start_session_behind_a_link(passthrough: bool, name: &str) -> (Started, PathBuf, PathBuf) {
+    let started = start_session_with(passthrough, name, |fixture| {
+        let first = fixture.world.path().join("claude-v1");
+        std::fs::rename(&fixture.mock, &first).unwrap();
+        std::os::unix::fs::symlink(&first, &fixture.mock).unwrap();
+    })
+    .await;
+    let transcript = started
+        .fixture
+        .world
+        .path()
+        .join("claude/projects/-work")
+        .join(format!("{}.jsonl", started.native));
+    let first = started.fixture.world.path().join("claude-v1");
+    // The install: the link moves to the new executable.
+    let second = started.fixture.world.path().join("claude-v2");
+    std::fs::write(
+        &second,
+        failing_agent_script(&started.fixture.agent_dir, &transcript),
+    )
+    .unwrap();
+    std::fs::set_permissions(&second, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::remove_file(&started.fixture.mock).unwrap();
+    std::os::unix::fs::symlink(&second, &started.fixture.mock).unwrap();
+    (started, transcript, first)
+}
+
+/// The executables the agent was launched as, in order, as its log says.
+fn launched_as(log: &str) -> Vec<String> {
+    log.lines()
+        .filter_map(|line| line.strip_prefix("exe:"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A new executable that cannot resume the conversation leaves the session on
+/// the one it had (`upgrade_rollback_to_previous_executable`, OD-11): the new
+/// runner stands down without telling anyone the session ended, the old runner
+/// restores the native session file the new executable migrated, and a runner
+/// of generation +2 resumes the conversation with the **previous** executable
+/// (pinned by its canonical path: the link now points to the new one), the
+/// same resume argv and no prompt, and reports `session.upgrade.rolled_back`.
+async fn upgrade_rollback_to_previous_executable(passthrough: bool, name: &str) {
+    let (
+        Started {
+            mut fixture,
+            _running,
+            native,
+            old_pid,
+        },
+        transcript,
+        _first,
+    ) = start_session_behind_a_link(passthrough, name).await;
+    let hooks = Hooks::of(&fixture);
+    let follower = Follower::attach(&fixture.session_socket).await;
+    let before = std::fs::read_to_string(&transcript).unwrap();
+
+    ask(&fixture, &hooks, &launcher_of_a_build(fixture.world.path())).await;
+    wait_for(
+        "the rollback runner to confirm the resume",
+        PATIENCE,
+        || manifest_json(&fixture.manifest(Some(3))).is_some_and(|m| m["state"] == "resumed"),
+    );
+    wait_for("the old runner to end", PATIENCE, || process_ended(old_pid));
+    let log = fixture.agent_log();
+    fixture.log.note(&format!("agent log:\n{log}"));
+
+    // The conversation came back on the previous executable, from the native
+    // session, with no prompt.
+    let launches = agent_launches(&log);
+    assert_eq!(
+        launches.len(),
+        3,
+        "first run, the new executable, the rollback: {launches:?}"
+    );
+    let exes = launched_as(&log);
+    assert_eq!(exes[1], "v2", "the new executable ran second: {exes:?}");
+    assert!(
+        exes[2].ends_with("/claude-v1"),
+        "the rollback runs the previous executable by its own path, not the link: {exes:?}"
+    );
+    for (index, launch) in launches.iter().enumerate().skip(1) {
+        let resume = launch.iter().position(|a| a == "--resume").expect("--resume");
+        assert_eq!(
+            launch[resume + 1],
+            native,
+            "launch {index} resumes the pinned native session"
+        );
+        assert!(
+            !launch.iter().any(|a| a == PROMPT || a == "--session-id"),
+            "{launch:?}"
+        );
+    }
+
+    // The files the new executable migrated are what they were at the
+    // checkpoint.
+    assert_eq!(
+        std::fs::read_to_string(&transcript).unwrap(),
+        before,
+        "the native session file is restored"
+    );
+
+    // The rollback runner is generation +2 and the session did not end.
+    let third = manifest_json(&fixture.manifest(Some(3))).unwrap();
+    assert_eq!(third["runner_generation"], 3);
+    assert_eq!(third["session_id"], SESSION);
+    assert!(
+        !follower.saw_exit(),
+        "followers are not told the session ended"
+    );
+    assert!(
+        !fixture.daemon.saw_exit_status(),
+        "the daemon is told no exit"
+    );
+    let others = fixture.daemon.other_events.lock().unwrap().clone();
+    assert!(
+        !others.iter().any(|e| e.contains("Completed")
+            || e.contains("Failed")
+            || e.contains("Stopped")
+            || e.contains("Interrupted")),
+        "no terminal status was sent: {others:?}"
+    );
+    let viewer = Follower::attach(&fixture.session_socket).await;
+    wait_for("the rollback runner's screen", PATIENCE, || {
+        viewer.output().contains("RESUMED-CONVERSATION")
+    });
+
+    // What the transition left is gone: the hand-off, the saved files, the
+    // failed runner's manifest. The agent file says what runs (the previous
+    // executable) and what a new launch resolves from (the link), so the
+    // upgrade stays pending for the session.
+    wait_for("the transition's files to be deleted", PATIENCE, || {
+        transition_files(&fixture).is_empty() && !fixture.manifest(Some(2)).exists()
+    });
+    let record: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(fixture.runners.join(format!("{SESSION}.agent.json"))).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        record["executable"].as_str().unwrap().ends_with("/claude-v1"),
+        "the agent file records what runs: {record}"
+    );
+    assert_eq!(
+        record["resolution"]["override_value"].as_str().map(PathBuf::from),
+        Some(fixture.mock.clone()),
+        "and resolves a new launch from the link, not from the pin: {record}"
+    );
+
+    // Stop the rollback runner; the recording then holds the failure's end and
+    // the rollback, in order, after the fence.
+    signal(third["pid"].as_u64().unwrap() as u32, libc::SIGTERM);
+    wait_for("the rollback runner to end", PATIENCE, || {
+        process_ended(third["pid"].as_u64().unwrap() as u32)
+    });
+    let events = recording(&fixture.ahr());
+    fixture.log.note(&format!("recording: {events:?}"));
+    let started = events.iter().position(|e| e == "event:session.upgrade.started").unwrap();
+    let rolled_back = events
+        .iter()
+        .position(|e| e == "event:session.upgrade.rolled_back")
+        .expect("the rollback runner records session.upgrade.rolled_back");
+    assert!(started < rolled_back, "{events:?}");
+    assert!(
+        !events.iter().any(|e| e == "event:session.upgrade.completed"),
+        "a rollback is no adoption: {events:?}"
+    );
+    if passthrough {
+        assert!(fixture.daemon.observed("session.upgrade.failed", "successor-exited"));
+        assert!(fixture.daemon.observed("session.upgrade.rolled_back", "successor-exited"));
+    }
+    let _ = &mut fixture;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upgrade_rollback_to_previous_executable_of_the_headless_runner() {
+    upgrade_rollback_to_previous_executable(true, "rollback-passthrough").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upgrade_rollback_to_previous_executable_of_the_native_runner() {
+    upgrade_rollback_to_previous_executable(false, "rollback-native").await;
+}
+
+/// A rollback that cannot run the previous executable (it was removed) ends the
+/// session `interrupted`, with the native resume command in the runner's report;
+/// the native session file is restored all the same, so a person resuming by
+/// hand finds it as it was at the checkpoint, and no third agent is started.
+async fn a_rollback_that_fails_ends_the_session_interrupted(passthrough: bool, name: &str) {
+    let (
+        Started {
+            mut fixture,
+            _running,
+            native,
+            old_pid,
+        },
+        transcript,
+        first,
+    ) = start_session_behind_a_link(passthrough, name).await;
+    let hooks = Hooks::of(&fixture);
+    let before = std::fs::read_to_string(&transcript).unwrap();
+    // The running agent has its script open; the file is gone for a new launch.
+    std::fs::remove_file(&first).unwrap();
+
+    ask(&fixture, &hooks, &launcher_of_a_build(fixture.world.path())).await;
+    wait_for("the old runner to end", PATIENCE, || process_ended(old_pid));
+    let log_file = fixture.world.path().join("ah.log");
+    let text = std::fs::read_to_string(&log_file).unwrap_or_default();
+    fixture.log.note(&format!("ah.log:\n{text}"));
+    assert!(text.contains("previous-executable-unusable"), "{text}");
+    assert!(
+        text.contains(&format!("claude --resume {native}")),
+        "the report carries the native resume command: {text}"
+    );
+    if passthrough {
+        wait_for("the failure to be recorded", PATIENCE, || {
+            fixture.daemon.observed(
+                "session.upgrade.rollback_failed",
+                "previous-executable-unusable",
+            )
+        });
+        assert!(
+            fixture.daemon.observed(
+                "session.upgrade.rollback_failed",
+                &format!("claude --resume {native}")
+            ),
+            "the event carries the resume command"
+        );
+        wait_for("the interrupted status", PATIENCE, || {
+            fixture
+                .daemon
+                .other_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.contains("Interrupted"))
+        });
+    }
+    assert_eq!(
+        std::fs::read_to_string(&transcript).unwrap(),
+        before,
+        "the session file is restored before the previous executable is looked for"
+    );
+    assert_eq!(
+        agent_launches(&fixture.agent_log()).len(),
+        2,
+        "no third agent was started: {}",
+        fixture.agent_log()
+    );
+    assert!(
+        !fixture.manifest(Some(3)).exists(),
+        "no rollback runner was started"
+    );
+    let _ = &mut fixture;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rollback_that_fails_ends_the_headless_session_interrupted() {
+    a_rollback_that_fails_ends_the_session_interrupted(true, "rollback-fails-passthrough").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rollback_that_fails_ends_the_native_session_interrupted() {
+    a_rollback_that_fails_ends_the_session_interrupted(false, "rollback-fails-native").await;
 }

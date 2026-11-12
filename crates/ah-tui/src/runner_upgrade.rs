@@ -48,15 +48,24 @@ use ah_core::task_manager_wire::{
 };
 use ah_recorder::input_gate::InputGate;
 use ah_rest_api_contract::SessionEvent;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// The event written when the fence rises.
 pub const UPGRADE_STARTED_EVENT: &str = "session.upgrade.started";
 /// The event the new runner writes when the resume is confirmed.
 pub const UPGRADE_COMPLETED_EVENT: &str = "session.upgrade.completed";
 /// The event the old runner writes when the new runner does not confirm the
-/// resume in time (until the rollback exists).
+/// resume (the rollback of `specs/Live-Upgrades.md` § Failure and rollback
+/// follows it).
 pub const UPGRADE_FAILED_EVENT: &str = "session.upgrade.failed";
+/// The event the rollback runner writes, in place of
+/// [`UPGRADE_COMPLETED_EVENT`], when it has confirmed the resume of the
+/// previous executable: the session is back on the version it left.
+pub const UPGRADE_ROLLED_BACK_EVENT: &str = "session.upgrade.rolled_back";
+/// The event the old runner writes when the rollback fails too and the session
+/// ends `interrupted`: the reason, and the command that resumes the agent's
+/// own session by hand.
+pub const UPGRADE_ROLLBACK_FAILED_EVENT: &str = "session.upgrade.rollback_failed";
 /// The event written when the transition aborts.
 pub const UPGRADE_ABORTED_EVENT: &str = "session.upgrade.aborted";
 /// The abort reason for input that reached the agent before the fence.
@@ -338,7 +347,7 @@ pub struct Prepared {
 }
 
 /// The native session files saved for a rollback, and where they came from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedNativeSession {
     pub agent: String,
     pub native_session_id: String,
@@ -346,7 +355,7 @@ pub struct SavedNativeSession {
     pub files: Vec<SavedFile>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedFile {
     pub original: PathBuf,
     pub copy: PathBuf,
@@ -533,6 +542,79 @@ impl Preparation {
             draft_saved,
         })
     }
+}
+
+/// Put the native session files saved at step 1 back where they came from
+/// (`specs/Live-Upgrades.md` § Failure and rollback, "Restore"): what the new
+/// executable may have migrated is overwritten by the copy made before it ran.
+/// Each file is written through a temporary file beside its original and
+/// renamed over it, so a reader never sees half a file; an original that is a
+/// link is refused (the store is the agent's to write, and a link planted in it
+/// must not redirect the write); a copy that is not inside `state_dir` is
+/// refused (the listing is read back from a file). Files the new executable
+/// added are left. Returns how many files were restored.
+///
+/// # Errors
+///
+/// The listing cannot be read, a file in it is refused, or a write fails: the
+/// files restored so far stay restored.
+pub fn restore_native_session(state_dir: &Path) -> io::Result<usize> {
+    let listing = fs::read(state_dir.join(NATIVE_COPY_MANIFEST))?;
+    let saved: SavedNativeSession = serde_json::from_slice(&listing).map_err(|error| {
+        io::Error::other(format!("the list of saved files is unreadable: {error}"))
+    })?;
+    let root = state_dir.join("native");
+    let mut restored = 0;
+    for file in &saved.files {
+        if !file.copy.starts_with(&root) || file.copy.components().any(|c| c.as_os_str() == "..") {
+            return Err(io::Error::other(format!(
+                "the saved copy {} is not inside {}",
+                file.copy.display(),
+                root.display()
+            )));
+        }
+        if !file.original.is_absolute() {
+            return Err(io::Error::other(format!(
+                "the original {} is not an absolute path",
+                file.original.display()
+            )));
+        }
+        let name = file
+            .original
+            .file_name()
+            .ok_or_else(|| io::Error::other("an original has no file name"))?;
+        let parent = file
+            .original
+            .parent()
+            .ok_or_else(|| io::Error::other("an original has no directory"))?;
+        let existing = fs::symlink_metadata(&file.original).ok();
+        if existing.as_ref().is_some_and(|meta| !meta.is_file()) {
+            return Err(io::Error::other(format!(
+                "{} is not a regular file; it is not overwritten",
+                file.original.display()
+            )));
+        }
+        fs::create_dir_all(parent)?;
+        let mut temporary = name.to_os_string();
+        temporary.push(format!(".ah-restore-{}", std::process::id()));
+        let temporary = parent.join(temporary);
+        let written = fs::copy(&file.copy, &temporary).and_then(|_| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode =
+                    existing.as_ref().map_or(0o600, |meta| meta.permissions().mode() & 0o777);
+                fs::set_permissions(&temporary, fs::Permissions::from_mode(mode))?;
+            }
+            fs::rename(&temporary, &file.original)
+        });
+        if let Err(error) = written {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
+        restored += 1;
+    }
+    Ok(restored)
 }
 
 /// An owner-only directory (and its missing parents).

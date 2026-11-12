@@ -21,6 +21,13 @@
 //! The new runner confirms the resume with [`ResumeConfirmer`], types the
 //! draft back ([`restore_draft`]) and moves its manifest to `resumed`.
 //!
+//! When it does not, the old runner takes the session back
+//! (`specs/Live-Upgrades.md` § Failure and rollback): [`stand_down_successor`]
+//! stops the new runner, [`HandoverContext::plan_rollback`] restores the native
+//! session files and rewrites the hand-off for the previous build and agent
+//! executable, and [`HandoverContext::start_rollback`] starts that runner as
+//! generation `+2`.
+//!
 //! The host recorders (`crate::record`) differ in where the PTY, the followers
 //! and the events come from; everything that is not that is here, with no
 //! terminal and no clock of its own, so it is tested against the real
@@ -35,8 +42,10 @@ use ah_agent_activity::{
     ActivityRecord, Draft, DraftStore, QuietPeriod, bracketed_paste, declaration_for_software,
     is_resume_confirmed,
 };
+use ah_agents::agent_record::AgentRecord;
 use ah_agents::runner_handoff::{
-    AdoptedResources, HANDOFF_SCHEMA, Handoff, RecorderLaunch, finalize_manifest, handoff_file_name,
+    AdoptedResources, AgentPin, HANDOFF_SCHEMA, Handoff, RecorderLaunch, finalize_manifest,
+    handoff_file_name,
 };
 
 use crate::record::RecordArgs;
@@ -53,6 +62,15 @@ pub const QUIT_WAIT: Duration = Duration::from_secs(30);
 /// How long the old runner waits for the new runner to say `resumed`
 /// (step 6; the rollback of § Failure and rollback follows it).
 pub const RESUME_DEADLINE: Duration = Duration::from_secs(120);
+
+/// How long a new runner that is asked to stand down has to end before its
+/// process group is killed (`specs/Live-Upgrades.md` § Failure and rollback).
+pub const STAND_DOWN_GRACE: Duration = Duration::from_secs(10);
+
+/// How far the rollback runner's frame numbering skips when the failed new
+/// runner had to be killed and so could not say what numbers it used: far more
+/// than a runner can emit in the 120 s it had.
+pub const SEQUENCE_GAP_AFTER_KILL: u64 = 1_000_000;
 
 /// The resume argv of a launch: its arguments without the initial prompt,
 /// plus the agent's resume option and the native session id
@@ -110,6 +128,10 @@ pub struct HandoverContext {
     pub resume_launch: Option<ResumeLaunchFn>,
     /// This executable, used when the request names no target runner.
     pub own_exe: Option<PathBuf>,
+    /// This runner is the rollback of a failed upgrade: its predecessor is two
+    /// generations back, and what it reads of the upgrade (the capture, the
+    /// draft) is the old runner's, whose generation that is.
+    pub rollback: bool,
 }
 
 /// The stop, planned: the hand-off is on disk.
@@ -126,6 +148,11 @@ pub struct StopPlan {
     pub program: String,
     /// The native session the new runner resumes.
     pub native_session_id: String,
+    /// What the agent ran, as its agent file recorded it **before** the new
+    /// runner's launch overwrites the file: the executable a rollback runs
+    /// again. `None` when the file holds no record (nothing resolved, or it
+    /// cannot be read).
+    pub previous_agent: Option<AgentRecord>,
 }
 
 /// The new runner, started.
@@ -163,9 +190,20 @@ impl HandoverContext {
         let session_id = args.session_id.clone()?;
         let session_socket = PathBuf::from(args.session_socket.as_ref()?);
         let manifest_path = args.runner_manifest.clone()?;
+        // A rollback runner's agent pin is its own: the next upgrade resolves
+        // the agent afresh.
+        let pin: Vec<String> = args
+            .adoption
+            .adopted
+            .as_ref()
+            .and_then(|adopted| adopted.agent_pin.as_ref())
+            .map(AgentPin::assignments)
+            .map(Vec::from)
+            .unwrap_or_default();
         let environment = args
             .env_vars
             .iter()
+            .filter(|entry| !pin.contains(entry))
             .filter_map(|entry| entry.split_once('='))
             .filter(|(key, _)| *key != ah_agents::agent_record::AGENT_FILE_ENV)
             .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -193,6 +231,11 @@ impl HandoverContext {
             recorder: recorder_launch(args),
             resume_launch: args.resume_launch,
             own_exe: std::env::current_exe().ok(),
+            rollback: args
+                .adoption
+                .adopted
+                .as_ref()
+                .is_some_and(|adopted| adopted.rollback_reason.is_some()),
         })
     }
 
@@ -309,8 +352,17 @@ impl HandoverContext {
             args,
             recorder: self.recorder.clone(),
             runner_manifest: Some(self.successor_manifest()),
+            rollback_reason: None,
+            continue_after: None,
+            agent_pin: None,
         };
         let handoff_file = self.manifest_dir().join(handoff_file_name(&self.session_id));
+        // What the agent runs now, read before the new runner's launch records
+        // its own executable in the same file.
+        let previous_agent = AgentRecord::read(&ah_core::task_manager_wire::runner_agent_file(
+            &self.session_id,
+        ))
+        .ok();
         // The runner's directory exists by now (this runner's manifest is in
         // it); one that does not is made owner-only: the hand-off carries the
         // launch environment, secrets included.
@@ -324,6 +376,7 @@ impl HandoverContext {
             clear_input: quit.clear_input.to_vec(),
             program,
             native_session_id,
+            previous_agent,
         })
     }
 
@@ -339,7 +392,7 @@ impl HandoverContext {
         upgrade_state_dir(
             &self.manifest_dir(),
             &self.session_id,
-            self.generation.saturating_sub(1),
+            self.generation.saturating_sub(if self.rollback { 2 } else { 1 }),
         )
     }
 
@@ -388,8 +441,8 @@ impl HandoverContext {
         }
     }
 
-    /// The new runner said `resumed`: delete what only a failed hand-over (or
-    /// the rollback of § Failure and rollback, which is not built yet) needs.
+    /// The new runner said `resumed`: delete what only a failed hand-over or
+    /// the rollback of § Failure and rollback needs.
     /// The hand-off file goes; so does the upgrade state directory (the
     /// capture, the copied native session files and the draft); so do
     /// `leftovers`, the files of this runner's own generation that its
@@ -434,6 +487,247 @@ impl HandoverContext {
             manifest: self.successor_manifest(),
         })
     }
+}
+
+/// Why the rollback could not give the session back
+/// (`session.upgrade.rollback_failed { reason }`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RollbackFailure {
+    /// A saved native session file could not be put back (why).
+    FilesNotRestored(String),
+    /// The executable the agent ran is gone, or is not the file that ran
+    /// (why).
+    PreviousExecutableUnusable(String),
+    /// The rollback runner could not be started (why).
+    SpawnFailed(String),
+    /// It ended before it said `resumed`.
+    Exited,
+    /// [`RESUME_DEADLINE`] passed without `resumed`.
+    NotConfirmed,
+}
+
+impl RollbackFailure {
+    /// The reason code the event carries.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::FilesNotRestored(_) => "native-files-not-restored",
+            Self::PreviousExecutableUnusable(_) => "previous-executable-unusable",
+            Self::SpawnFailed(_) => "rollback-spawn-failed",
+            Self::Exited => "rollback-exited",
+            Self::NotConfirmed => "rollback-not-confirmed",
+        }
+    }
+
+    /// More for the log.
+    pub fn detail(&self) -> String {
+        match self {
+            Self::FilesNotRestored(why) => {
+                format!("the saved native session files could not be put back: {why}")
+            }
+            Self::PreviousExecutableUnusable(why) => {
+                format!("the previous agent executable cannot be run again: {why}")
+            }
+            Self::SpawnFailed(why) => format!("the rollback runner could not be started: {why}"),
+            Self::Exited => "the rollback runner ended before it confirmed the resume".into(),
+            Self::NotConfirmed => format!(
+                "the rollback runner did not confirm the resume within {} s",
+                RESUME_DEADLINE.as_secs()
+            ),
+        }
+    }
+}
+
+/// The rollback, planned: the native session files are restored and the
+/// hand-off of the rollback runner is on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollbackPlan {
+    /// The hand-off file, rewritten for the rollback runner.
+    pub handoff_file: PathBuf,
+    /// The previous build's runner.
+    pub program: String,
+    /// The rollback runner's generation (`+2`).
+    pub generation: u64,
+    /// Its generation manifest, which says `resumed` when it is confirmed.
+    pub manifest: PathBuf,
+}
+
+/// The command that resumes the agent's own session by hand: what a person
+/// runs when the rollback failed and the session ended `interrupted`
+/// (`specs/Live-Upgrades.md` § Failure and rollback).
+pub fn native_resume_command(software: &str, native_session_id: &str) -> String {
+    match software {
+        "claude" => format!("claude --resume {native_session_id}"),
+        "codex" => format!("codex resume {native_session_id}"),
+        other => format!(
+            "the {other} agent's own resume command, for the native session {native_session_id}"
+        ),
+    }
+}
+
+impl HandoverContext {
+    /// The rollback runner's generation manifest (`+2`).
+    fn rollback_manifest(&self) -> PathBuf {
+        self.manifest_dir().join(
+            ah_core::task_manager_wire::runner_generation_manifest_file_name(
+                &self.session_id,
+                self.generation + 2,
+            ),
+        )
+    }
+
+    /// The claim file the failed new runner took for its generation.
+    fn successor_claim(&self) -> PathBuf {
+        let name = ah_core::task_manager_wire::runner_generation_manifest_file_name(
+            &self.session_id,
+            self.generation + 1,
+        );
+        ah_core::task_manager_wire::runner_manifests_dir()
+            .join(format!("{}.claim", name.trim_end_matches(".json")))
+    }
+
+    /// What the failed new runner finalized as its last frame sequence, when it
+    /// stood down and said so ([`Self::finish_stand_down`]).
+    pub fn successor_last_emitted(&self) -> Option<u64> {
+        let manifest =
+            ah_agents::runner_handoff::read_predecessor(&self.successor_manifest()).ok()?;
+        manifest.is_final().then_some(manifest.last_emitted_frame_seq).flatten()
+    }
+
+    /// The frame sequence the rollback runner continues after: past every
+    /// number this runner has used (`own`) and the new runner used when it said
+    /// so; when a new runner was started and could not say (it was killed), a
+    /// block of [`SEQUENCE_GAP_AFTER_KILL`] is skipped.
+    pub fn rollback_continue_after(
+        &self,
+        own: Option<u64>,
+        successor_started: bool,
+    ) -> Option<u64> {
+        let theirs = match (self.successor_last_emitted(), successor_started) {
+            (Some(last), _) => Some(last),
+            (None, true) => own.map(|own| own + SEQUENCE_GAP_AFTER_KILL),
+            (None, false) => None,
+        };
+        own.into_iter().chain(theirs).max()
+    }
+
+    /// Step one of the rollback: put the saved native session files back and
+    /// rewrite the hand-off for the previous build (this runner's own
+    /// executable) and the previous agent executable, as generation `+2`.
+    ///
+    /// # Errors
+    ///
+    /// [`RollbackFailure::FilesNotRestored`] and
+    /// [`RollbackFailure::PreviousExecutableUnusable`]; the files restored
+    /// before a failure stay restored, which is what a person resuming by hand
+    /// needs.
+    pub fn plan_rollback(
+        &self,
+        plan: &StopPlan,
+        failure: &HandoverFailure,
+        continue_after: Option<u64>,
+    ) -> Result<RollbackPlan, RollbackFailure> {
+        let restored = crate::runner_upgrade::restore_native_session(&self.upgrade_state_dir())
+            .map_err(|error| RollbackFailure::FilesNotRestored(error.to_string()))?;
+        tracing::info!(
+            restored,
+            "the native session files saved at the checkpoint are back"
+        );
+        let pin = previous_executable_pin(plan.previous_agent.as_ref())?;
+        let mut handoff = Handoff::read(&plan.handoff_file)
+            .map_err(|error| RollbackFailure::SpawnFailed(error.to_string()))?;
+        let program = self.successor_program("");
+        let manifest = self.rollback_manifest();
+        handoff.runner_generation = self.generation + 2;
+        handoff.predecessor_manifest = self.manifest_path.clone();
+        handoff.command = program.clone();
+        handoff.runner_manifest = Some(manifest.clone());
+        handoff.rollback_reason = Some(failure.code().to_string());
+        handoff.continue_after = continue_after;
+        handoff.agent_pin = Some(pin);
+        handoff
+            .write(&plan.handoff_file)
+            .map_err(|error| RollbackFailure::SpawnFailed(error.to_string()))?;
+        Ok(RollbackPlan {
+            handoff_file: plan.handoff_file.clone(),
+            program,
+            generation: self.generation + 2,
+            manifest,
+        })
+    }
+
+    /// Step two: start the rollback runner with `spawn` (given the argv of `ah
+    /// agent record --adopt <file>`; it returns the new process's pid).
+    ///
+    /// # Errors
+    ///
+    /// [`RollbackFailure::SpawnFailed`].
+    pub fn start_rollback(
+        &self,
+        rollback: &RollbackPlan,
+        spawn: impl FnOnce(Vec<OsString>) -> io::Result<u32>,
+    ) -> Result<Successor, RollbackFailure> {
+        let argv = vec![
+            OsString::from(&rollback.program),
+            OsString::from("agent"),
+            OsString::from("record"),
+            OsString::from("--adopt"),
+            rollback.handoff_file.clone().into_os_string(),
+        ];
+        let pid = spawn(argv).map_err(|error| RollbackFailure::SpawnFailed(error.to_string()))?;
+        Ok(Successor {
+            pid,
+            manifest: rollback.manifest.clone(),
+        })
+    }
+
+    /// The rollback runner said `resumed`: as [`Self::cleanup_after_resume`],
+    /// and the failed new runner's manifest and claim go too (nothing reads
+    /// them any more).
+    pub fn cleanup_after_rollback(&self, plan: &StopPlan, leftovers: &[PathBuf]) {
+        self.cleanup_after_resume(plan, leftovers);
+        let manifest = self.successor_manifest();
+        remove_logged(&manifest, std::fs::remove_file(&manifest));
+        let claim = self.successor_claim();
+        remove_logged(&claim, std::fs::remove_file(&claim));
+    }
+
+    /// A new runner that stands down (it was asked to, or its agent ended
+    /// before it confirmed the resume) writes its manifest `final` with the
+    /// last frame sequence it used, for the rollback runner to continue after.
+    ///
+    /// # Errors
+    ///
+    /// The manifest cannot be rewritten.
+    pub fn finish_stand_down(&self, last_emitted_frame_seq: Option<u64>) -> io::Result<()> {
+        let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+        finalize_manifest(&self.manifest_path, last_emitted_frame_seq, now_ms)
+    }
+}
+
+/// The pin that makes a rollback run the executable the agent ran before: the
+/// recorded canonical path, through the agent's launch override. It must still
+/// be that file: an executable that is gone, or that an install overwrote in
+/// place, is not the one that ran.
+fn previous_executable_pin(record: Option<&AgentRecord>) -> Result<AgentPin, RollbackFailure> {
+    let unusable = |why: String| Err(RollbackFailure::PreviousExecutableUnusable(why));
+    let Some(record) = record else {
+        return unusable("the agent file recorded no executable".into());
+    };
+    let canonical = &record.canonical_executable;
+    let Ok(identity) = ah_agents::agent_record::FileIdentity::of(canonical) else {
+        return unusable(format!("{} is gone", canonical.display()));
+    };
+    if !record.identity.same_file(canonical, &identity) {
+        return unusable(format!(
+            "{} is not the file that ran: it was replaced in place",
+            canonical.display()
+        ));
+    }
+    Ok(AgentPin {
+        env_var: record.resolution.override_env_var.clone(),
+        value: canonical.to_string_lossy().into_owned(),
+        original: record.resolution.override_value.clone(),
+    })
 }
 
 /// How the wait for the new runner ended.
@@ -594,6 +888,49 @@ pub async fn stop_successor(pid: u32, grace: Duration, mut exited: impl FnMut() 
         }
         if group_exists() {
             signal(libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, grace, &mut exited);
+    }
+}
+
+/// Ask the new runner this runner started to stand down, and kill its process
+/// group when it has not ended after `grace` (`specs/Live-Upgrades.md`
+/// § Failure and rollback, "Stand down"). The request is `SIGUSR1` to the
+/// runner alone: a runner reads `SIGTERM` as a request to end the session, which
+/// it reports to the daemon, and a stand-down reports nothing. `exited` says
+/// whether the new runner itself has ended. The new runner retires its agent's
+/// tree itself; what is left of the group after `grace` (the agent, when the
+/// runner never got to it) is killed. A group with no member is left alone.
+pub async fn stand_down_successor(pid: u32, grace: Duration, mut exited: impl FnMut() -> bool) {
+    #[cfg(unix)]
+    {
+        let Ok(group) = i32::try_from(pid) else {
+            return;
+        };
+        // The runner leads its group, so its pid is the group's id.
+        let runner = group;
+        let group_exists = || {
+            // SAFETY: signal 0 only checks that the group can be signalled.
+            unsafe { libc::kill(-group, 0) == 0 }
+        };
+        if !group_exists() {
+            return;
+        }
+        if !exited() {
+            // SAFETY: signals the runner this process started; a runner that is
+            // gone is `ESRCH`, which is ignored.
+            unsafe { libc::kill(runner, libc::SIGUSR1) };
+        }
+        let started = std::time::Instant::now();
+        while (!exited() || group_exists()) && started.elapsed() < grace {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if group_exists() {
+            // SAFETY: as for `stop_successor`.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
         }
     }
     #[cfg(not(unix))]
