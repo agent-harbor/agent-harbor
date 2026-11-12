@@ -897,3 +897,66 @@ fn a_restore_refuses_links_and_listings_that_name_other_files() {
 
     assert!(restore_native_session(&dir.path().join("none")).is_err());
 }
+
+/// A session file reached through a link (a Stow or Nix-linked store) is saved
+/// by what the link leads to, and a rollback restores that file and leaves the
+/// link a link: the save and the restore agree on the file, where the save used
+/// to refuse the link and the restore never wrote through one.
+#[test]
+fn a_session_file_behind_a_link_is_saved_and_restored_by_its_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real/n1.jsonl");
+    fs::create_dir_all(real.parent().unwrap()).unwrap();
+    fs::write(&real, "at the checkpoint").unwrap();
+    let link = dir.path().join("linked-n1.jsonl");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    // The directory beside it, under the linked name's stem.
+    let state = dir.path().join("state");
+    let saved = copy_native_session(
+        &RecordedNativeSessionEntry {
+            agent: "claude-code".into(),
+            native_session_id: "n1".into(),
+            native_path: link.clone(),
+            session_id: "s".into(),
+            recorded_at: chrono::Utc::now(),
+        },
+        &state,
+    )
+    .expect("a linked session file is saved");
+    assert_eq!(saved.files.len(), 1);
+    assert_eq!(
+        saved.files[0].original,
+        real.canonicalize().unwrap(),
+        "by its target"
+    );
+    fs::write(
+        state.join(NATIVE_COPY_MANIFEST),
+        serde_json::to_vec(&saved).unwrap(),
+    )
+    .unwrap();
+
+    fs::write(&real, "migrated").unwrap();
+    assert_eq!(restore_native_session(&state).unwrap(), 1);
+    assert_eq!(fs::read_to_string(&real).unwrap(), "at the checkpoint");
+    assert!(
+        fs::symlink_metadata(&link).unwrap().file_type().is_symlink(),
+        "the link stays"
+    );
+}
+
+/// The temporary file is created exclusively: a link planted at its name is
+/// replaced, never written through.
+#[test]
+fn a_link_planted_at_the_restore_temporary_name_is_not_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("n1.jsonl");
+    fs::write(&original, "migrated").unwrap();
+    let state = saved_state(dir.path(), &original, "as it was");
+    let victim = dir.path().join("victim");
+    fs::write(&victim, "precious").unwrap();
+    let temporary = dir.path().join(format!("n1.jsonl.ah-restore-{}", std::process::id()));
+    std::os::unix::fs::symlink(&victim, &temporary).unwrap();
+    assert_eq!(restore_native_session(&state).unwrap(), 1);
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "precious");
+    assert_eq!(fs::read_to_string(&original).unwrap(), "as it was");
+}

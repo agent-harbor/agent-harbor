@@ -598,16 +598,28 @@ pub fn restore_native_session(state_dir: &Path) -> io::Result<usize> {
         let mut temporary = name.to_os_string();
         temporary.push(format!(".ah-restore-{}", std::process::id()));
         let temporary = parent.join(temporary);
-        let written = fs::copy(&file.copy, &temporary).and_then(|_| {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let mode =
-                    existing.as_ref().map_or(0o600, |meta| meta.permissions().mode() & 0o777);
-                fs::set_permissions(&temporary, fs::Permissions::from_mode(mode))?;
-            }
-            fs::rename(&temporary, &file.original)
-        });
+        // Created exclusively: a link planted at the temporary name is never
+        // followed (the store is the agent's to write), and a leftover of an
+        // earlier attempt is replaced rather than reused.
+        let _ = fs::remove_file(&temporary);
+        let written = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .and_then(|mut out| {
+                io::copy(&mut fs::File::open(&file.copy)?, &mut out)?;
+                out.sync_all()
+            })
+            .and_then(|()| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let mode =
+                        existing.as_ref().map_or(0o600, |meta| meta.permissions().mode() & 0o777);
+                    fs::set_permissions(&temporary, fs::Permissions::from_mode(mode))?;
+                }
+                fs::rename(&temporary, &file.original)
+            });
         if let Err(error) = written {
             let _ = fs::remove_file(&temporary);
             return Err(error);
@@ -643,13 +655,17 @@ fn copy_native_session(
     let root = dest.join("native");
     create_private_dir(&root)?;
     let mut files = Vec::new();
-    let file_name = native
-        .native_path
+    // A store that is linked into place (Stow, a Nix profile) names the session
+    // file through a link. The link is resolved here, once, and the file it
+    // leads to is what is saved and what a rollback restores (a restore never
+    // writes through a link, so it must be given the real file).
+    let native_path = fs::canonicalize(&native.native_path)?;
+    let file_name = native_path
         .file_name()
         .ok_or_else(|| io::Error::other("the native session path has no file name"))?;
-    copy_regular(&native.native_path, &root.join(file_name), &mut files)?;
-    if let Some(stem) = native.native_path.file_stem() {
-        let beside = native.native_path.with_file_name(stem);
+    copy_regular(&native_path, &root.join(file_name), &mut files)?;
+    if let Some(stem) = native_path.file_stem() {
+        let beside = native_path.with_file_name(stem);
         if fs::symlink_metadata(&beside).is_ok_and(|meta| meta.is_dir()) {
             copy_tree(&beside, &root.join(stem), 0, &mut files)?;
         }

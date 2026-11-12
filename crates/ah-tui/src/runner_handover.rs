@@ -504,6 +504,10 @@ pub enum RollbackFailure {
     Exited,
     /// [`RESUME_DEADLINE`] passed without `resumed`.
     NotConfirmed,
+    /// A process of the failed new runner's tree (its agent) could not be
+    /// killed, so a second agent would run beside it, over the conversation
+    /// (which pids).
+    NewAgentStillRunning(String),
 }
 
 impl RollbackFailure {
@@ -515,6 +519,7 @@ impl RollbackFailure {
             Self::SpawnFailed(_) => "rollback-spawn-failed",
             Self::Exited => "rollback-exited",
             Self::NotConfirmed => "rollback-not-confirmed",
+            Self::NewAgentStillRunning(_) => "new-agent-still-running",
         }
     }
 
@@ -529,6 +534,10 @@ impl RollbackFailure {
             }
             Self::SpawnFailed(why) => format!("the rollback runner could not be started: {why}"),
             Self::Exited => "the rollback runner ended before it confirmed the resume".into(),
+            Self::NewAgentStillRunning(pids) => format!(
+                "the failed new runner's agent could not be killed (processes {pids}), so the \
+                 session files are not restored under it and no second agent is started"
+            ),
             Self::NotConfirmed => format!(
                 "the rollback runner did not confirm the resume within {} s",
                 RESUME_DEADLINE.as_secs()
@@ -604,7 +613,7 @@ impl HandoverContext {
     ) -> Option<u64> {
         let theirs = match (self.successor_last_emitted(), successor_started) {
             (Some(last), _) => Some(last),
-            (None, true) => own.map(|own| own + SEQUENCE_GAP_AFTER_KILL),
+            (None, true) => Some(own.unwrap_or(0) + SEQUENCE_GAP_AFTER_KILL),
             (None, false) => None,
         };
         own.into_iter().chain(theirs).max()
@@ -626,12 +635,18 @@ impl HandoverContext {
         failure: &HandoverFailure,
         continue_after: Option<u64>,
     ) -> Result<RollbackPlan, RollbackFailure> {
-        let restored = crate::runner_upgrade::restore_native_session(&self.upgrade_state_dir())
-            .map_err(|error| RollbackFailure::FilesNotRestored(error.to_string()))?;
-        tracing::info!(
-            restored,
-            "the native session files saved at the checkpoint are back"
-        );
+        // A new runner that was never started never ran the new executable, so
+        // nothing was migrated: there is nothing to put back.
+        if matches!(failure, HandoverFailure::SpawnFailed(_)) {
+            tracing::info!("the new runner never started; the native session files are untouched");
+        } else {
+            let restored = crate::runner_upgrade::restore_native_session(&self.upgrade_state_dir())
+                .map_err(|error| RollbackFailure::FilesNotRestored(error.to_string()))?;
+            tracing::info!(
+                restored,
+                "the native session files saved at the checkpoint are back"
+            );
+        }
         let pin = previous_executable_pin(plan.previous_agent.as_ref())?;
         let mut handoff = Handoff::read(&plan.handoff_file)
             .map_err(|error| RollbackFailure::SpawnFailed(error.to_string()))?;
@@ -713,6 +728,9 @@ fn previous_executable_pin(record: Option<&AgentRecord>) -> Result<AgentPin, Rol
     let Some(record) = record else {
         return unusable("the agent file recorded no executable".into());
     };
+    if record.resolution.override_env_var.is_empty() {
+        return unusable("the agent file names no launch override variable to pin".into());
+    }
     let canonical = &record.canonical_executable;
     let Ok(identity) = ah_agents::agent_record::FileIdentity::of(canonical) else {
         return unusable(format!("{} is gone", canonical.display()));
@@ -849,66 +867,304 @@ pub async fn wait_resumed(
 /// How long the new runner has to end after `SIGTERM` before it is killed.
 pub const SUCCESSOR_STOP_GRACE: Duration = Duration::from_secs(10);
 
-/// Stop the new runner this runner started, and its process group (it was
-/// started in one of its own, with the agent in it), because it did not
-/// confirm the resume in time or ended without confirming it: no agent of the
-/// session is to outlive it. `SIGTERM` first, `SIGKILL` after `grace` for
-/// whatever is left of the group; `exited` says whether the new runner itself
-/// has ended. The group is checked as a whole: a leader that obeys `SIGTERM`
-/// does not make the members that ignore it safe to leave.
+/// A process of the new runner's tree, as it was seen: the pid with its start
+/// time (a pid another process now holds is not it) and its process group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TreeMember {
+    pid: u32,
+    start_ticks: u64,
+    pgid: u32,
+}
+
+/// What the old runner has seen of the new runner's tree of processes.
+///
+/// The new runner leads a process group of its own, but its **agent does not
+/// stay in it**: the recorder starts the agent on a pseudo-terminal as the
+/// leader of a session of its own (portable-pty's `setsid`), so signalling the
+/// runner's group, even with `SIGKILL`, leaves a live agent behind, which would
+/// hold the conversation while the rollback restores the files under it and
+/// starts a second agent. The old runner therefore keeps the descendants of the
+/// new runner it has seen ([`Self::tick`] while it waits, [`Self::refresh`]
+/// before it signals), and after the runner is gone kills and checks every one
+/// of them. Linux reads `/proc`; elsewhere nothing is known beyond the group.
+#[derive(Debug)]
+pub struct SuccessorTree {
+    root: u32,
+    members: Vec<TreeMember>,
+    ticks: u32,
+}
+
+/// How often [`SuccessorTree::tick`] looks: every this many calls.
+const TREE_TICK_EVERY: u32 = 5;
+
+impl SuccessorTree {
+    /// The tree of the runner with pid `root`.
+    pub fn new(root: u32) -> Self {
+        Self {
+            root,
+            members: Vec::new(),
+            ticks: 0,
+        }
+    }
+
+    /// Look again every few calls, for the poll loops that wait on the runner.
+    pub fn tick(&mut self) {
+        self.ticks = self.ticks.wrapping_add(1);
+        if self.ticks % TREE_TICK_EVERY == 1 {
+            self.refresh();
+        }
+    }
+
+    /// Add the processes now descending from the runner, or from a member
+    /// already seen (the agent's own children outlive a runner that was killed).
+    pub fn refresh(&mut self) {
+        let mut roots: Vec<u32> = vec![self.root];
+        roots.extend(self.members.iter().map(|member| member.pid));
+        for found in descendants_of(&roots) {
+            if !self
+                .members
+                .iter()
+                .any(|m| m.pid == found.pid && m.start_ticks == found.start_ticks)
+            {
+                self.members.push(found);
+            }
+        }
+    }
+
+    /// The pids of members that still run (a zombie does not).
+    pub fn alive(&self) -> Vec<u32> {
+        self.members
+            .iter()
+            .filter(|member| process_start_ticks(member.pid) == Some(member.start_ticks))
+            .map(|member| member.pid)
+            .collect()
+    }
+
+    /// `SIGKILL` every member that still runs, and its process group when the
+    /// group's leader is a member too (the agent leads its own).
+    pub fn kill_all(&self) {
+        #[cfg(unix)]
+        for member in &self.members {
+            if process_start_ticks(member.pid) != Some(member.start_ticks) {
+                continue;
+            }
+            // SAFETY: signals a process this runner saw descend from the
+            // runner it started, checked against its start time just above.
+            unsafe { libc::kill(member.pid as i32, libc::SIGKILL) };
+            if member.pgid == member.pid && member.pgid > 1 {
+                // SAFETY: the group of a member that leads it.
+                unsafe { libc::kill(-(member.pgid as i32), libc::SIGKILL) };
+            }
+        }
+    }
+}
+
+/// The start time of `pid` (`/proc/<pid>/stat` field 22), `None` when it is
+/// gone or a zombie, or where the platform has none to read.
+#[cfg(target_os = "linux")]
+fn process_start_ticks(pid: u32) -> Option<u64> {
+    let stat = read_stat(pid)?;
+    (stat.state != 'Z' && stat.state != 'X').then_some(stat.start_ticks)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_start_ticks(_pid: u32) -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+struct Stat {
+    state: char,
+    ppid: u32,
+    pgid: u32,
+    start_ticks: u64,
+}
+
+/// `/proc/<pid>/stat`, read from the last `)` because the command name may hold
+/// spaces and parentheses (proc(5)).
+#[cfg(target_os = "linux")]
+fn read_stat(pid: u32) -> Option<Stat> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = &text[text.rfind(')')? + 1..];
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    Some(Stat {
+        state: fields.first()?.chars().next()?,
+        ppid: fields.get(1)?.parse().ok()?,
+        pgid: fields.get(2)?.parse().ok()?,
+        start_ticks: fields.get(19)?.parse().ok()?,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn descendants_of(roots: &[u32]) -> Vec<TreeMember> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let all: Vec<(u32, Stat)> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .filter_map(|pid| read_stat(pid).map(|stat| (pid, stat)))
+        .collect();
+    let mut known: Vec<u32> = roots.to_vec();
+    let mut found = Vec::new();
+    // A child is found when its parent has been: repeat until nothing is added.
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for (pid, stat) in &all {
+            if known.contains(&stat.ppid) && !known.contains(pid) && stat.state != 'Z' {
+                known.push(*pid);
+                found.push(TreeMember {
+                    pid: *pid,
+                    start_ticks: stat.start_ticks,
+                    pgid: stat.pgid,
+                });
+                grew = true;
+            }
+        }
+    }
+    found
+}
+
+#[cfg(not(target_os = "linux"))]
+fn descendants_of(_roots: &[u32]) -> Vec<TreeMember> {
+    Vec::new()
+}
+
+/// How a stop of the new runner ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopEnd {
+    /// The runner and everything seen of its tree are gone.
+    Gone,
+    /// The new runner confirmed its resume while it was being stopped (its
+    /// manifest says `resumed`): nothing was killed, and the upgrade succeeded.
+    Resumed,
+    /// These processes of the new runner's tree could not be killed or are
+    /// still there after the kill: an agent may still hold the conversation.
+    Survivors(Vec<u32>),
+}
+
+/// How long the old runner gives the kill to take effect before it reports
+/// what is left.
+const KILL_VERIFY: Duration = Duration::from_secs(3);
+
+/// Kill what is left of the new runner's tree and check that it is gone:
+/// the runner's group, then every member seen ([`SuccessorTree`]), repeatedly
+/// until none runs or [`KILL_VERIFY`] has passed.
+async fn kill_and_verify(
+    group: i32,
+    tree: &mut SuccessorTree,
+    exited: &mut impl FnMut() -> bool,
+) -> StopEnd {
+    #[cfg(unix)]
+    {
+        let group_exists = || {
+            // SAFETY: signal 0 only checks that the group can be signalled.
+            unsafe { libc::kill(-group, 0) == 0 }
+        };
+        // Looked at once more while the runner may still be alive: its last
+        // children are found before it is killed.
+        tree.refresh();
+        let started = std::time::Instant::now();
+        loop {
+            if group_exists() {
+                // SAFETY: the process group of the runner this process started.
+                unsafe { libc::kill(-group, libc::SIGKILL) };
+            }
+            tree.kill_all();
+            // The runner's own end is observed (and so reaped, when it is this
+            // process's child) before the group is looked at: an unreaped zombie
+            // keeps its group "existing".
+            let _ = exited();
+            let left = tree.alive();
+            if left.is_empty() && !group_exists() {
+                return StopEnd::Gone;
+            }
+            if started.elapsed() >= KILL_VERIFY {
+                return StopEnd::Survivors(left);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (group, tree, exited);
+        StopEnd::Gone
+    }
+}
+
+/// Stop the new runner this runner started, and its tree, because it ended
+/// without confirming the resume: no agent of the session is to outlive it.
+/// `SIGTERM` to its process group first, `SIGKILL` after `grace` for whatever
+/// is left of the group **and of the tree seen** ([`SuccessorTree`]: the agent
+/// is not in the group); `exited` says whether the new runner itself has ended.
+/// The group is checked as a whole: a leader that obeys `SIGTERM` does not make
+/// the members that ignore it safe to leave.
 ///
 /// The group id is the runner's pid, which the kernel does not hand out again
 /// while a member of the group is alive; with no member left the signals go
 /// nowhere, and the window in which that pid could belong to another process
 /// is the few milliseconds between the runner's reaping and this call.
-pub async fn stop_successor(pid: u32, grace: Duration, mut exited: impl FnMut() -> bool) {
+pub async fn stop_successor(
+    pid: u32,
+    grace: Duration,
+    mut exited: impl FnMut() -> bool,
+    tree: &mut SuccessorTree,
+) -> StopEnd {
     #[cfg(unix)]
     {
         let Ok(group) = i32::try_from(pid) else {
-            return;
+            return StopEnd::Gone;
         };
-        let signal = |sig: i32| {
-            // SAFETY: signals the process group of the runner this process
-            // started; a group that is gone is `ESRCH`, which is ignored.
-            unsafe { libc::kill(-group, sig) }
-        };
-        // Whether any process of the group still exists (a zombie counts until
-        // it is reaped, which its parent or init does).
         let group_exists = || {
             // SAFETY: signal 0 only checks that the group can be signalled.
             unsafe { libc::kill(-group, 0) == 0 }
         };
-        if !group_exists() {
-            return;
-        }
-        signal(libc::SIGTERM);
-        let started = std::time::Instant::now();
-        while (!exited() || group_exists()) && started.elapsed() < grace {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        tree.refresh();
+        if !group_exists() && tree.alive().is_empty() {
+            return StopEnd::Gone;
         }
         if group_exists() {
-            signal(libc::SIGKILL);
+            // SAFETY: signals the process group of the runner this process
+            // started; a group that is gone is `ESRCH`, which is ignored.
+            unsafe { libc::kill(-group, libc::SIGTERM) };
         }
+        let started = std::time::Instant::now();
+        while (!exited() || group_exists() || !tree.alive().is_empty()) && started.elapsed() < grace
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        kill_and_verify(group, tree, &mut exited).await
     }
     #[cfg(not(unix))]
     {
-        let _ = (pid, grace, &mut exited);
+        let _ = (pid, grace, &mut exited, tree);
+        StopEnd::Gone
     }
 }
 
-/// Ask the new runner this runner started to stand down, and kill its process
-/// group when it has not ended after `grace` (`specs/Live-Upgrades.md`
-/// § Failure and rollback, "Stand down"). The request is `SIGUSR1` to the
-/// runner alone: a runner reads `SIGTERM` as a request to end the session, which
-/// it reports to the daemon, and a stand-down reports nothing. `exited` says
-/// whether the new runner itself has ended. The new runner retires its agent's
-/// tree itself; what is left of the group after `grace` (the agent, when the
-/// runner never got to it) is killed. A group with no member is left alone.
-pub async fn stand_down_successor(pid: u32, grace: Duration, mut exited: impl FnMut() -> bool) {
+/// Ask the new runner this runner started to stand down, and kill its tree when
+/// it has not ended after `grace` (`specs/Live-Upgrades.md` § Failure and
+/// rollback, "Stand down"). The request is `SIGUSR1` to the runner alone: a
+/// runner reads `SIGTERM` as a request to end the session, which it reports to
+/// the daemon, and a stand-down reports nothing. `exited` says whether the new
+/// runner itself has ended; `resumed` re-reads its manifest. The new runner
+/// retires its agent's tree itself; what is left after `grace` is killed, the
+/// agent (which is in a session of its own, not the runner's group) included
+/// ([`SuccessorTree`]). A runner whose manifest says `resumed` before the kill
+/// is **not** killed: it confirmed in time, and the answer is
+/// [`StopEnd::Resumed`].
+pub async fn stand_down_successor(
+    pid: u32,
+    grace: Duration,
+    mut exited: impl FnMut() -> bool,
+    mut resumed: impl FnMut() -> bool,
+    tree: &mut SuccessorTree,
+) -> StopEnd {
     #[cfg(unix)]
     {
         let Ok(group) = i32::try_from(pid) else {
-            return;
+            return StopEnd::Gone;
         };
         // The runner leads its group, so its pid is the group's id.
         let runner = group;
@@ -916,8 +1172,12 @@ pub async fn stand_down_successor(pid: u32, grace: Duration, mut exited: impl Fn
             // SAFETY: signal 0 only checks that the group can be signalled.
             unsafe { libc::kill(-group, 0) == 0 }
         };
-        if !group_exists() {
-            return;
+        tree.refresh();
+        if resumed() {
+            return StopEnd::Resumed;
+        }
+        if !group_exists() && tree.alive().is_empty() {
+            return StopEnd::Gone;
         }
         if !exited() {
             // SAFETY: signals the runner this process started; a runner that is
@@ -925,17 +1185,29 @@ pub async fn stand_down_successor(pid: u32, grace: Duration, mut exited: impl Fn
             unsafe { libc::kill(runner, libc::SIGUSR1) };
         }
         let started = std::time::Instant::now();
-        while (!exited() || group_exists()) && started.elapsed() < grace {
+        let mut looks = 0u32;
+        while (!exited() || group_exists() || !tree.alive().is_empty()) && started.elapsed() < grace
+        {
+            if resumed() {
+                return StopEnd::Resumed;
+            }
+            looks += 1;
+            if looks.is_multiple_of(TREE_TICK_EVERY) && !exited() {
+                tree.refresh();
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        if group_exists() {
-            // SAFETY: as for `stop_successor`.
-            unsafe { libc::kill(-group, libc::SIGKILL) };
+        // Checked again right before the kill: it may have confirmed during the
+        // last of the grace.
+        if resumed() {
+            return StopEnd::Resumed;
         }
+        kill_and_verify(group, tree, &mut exited).await
     }
     #[cfg(not(unix))]
     {
-        let _ = (pid, grace, &mut exited);
+        let _ = (pid, grace, &mut exited, &mut resumed, tree);
+        StopEnd::Gone
     }
 }
 

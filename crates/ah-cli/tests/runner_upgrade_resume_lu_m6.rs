@@ -249,8 +249,16 @@ impl Daemon {
                         tokio::spawn(async move {
                             let mut frame = Some(other);
                             loop {
-                                if let Some(TaskManagerMessage::SessionEvent(event)) = frame.take()
-                                {
+                                // Events arrive bare (a runner that delivers directly) or
+                                // numbered (the daemon client the native recorder keeps).
+                                let event = match frame.take() {
+                                    Some(TaskManagerMessage::SessionEvent(event)) => Some(event),
+                                    Some(TaskManagerMessage::SessionEventSeq(numbered)) => {
+                                        numbered.decode_event().ok()
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(event) = event {
                                     if let ah_rest_api_contract::SessionEvent::SessionActivityObservation(
                                         observed,
                                     ) = &event
@@ -1818,9 +1826,17 @@ async fn upgrade_rollback_to_previous_executable(passthrough: bool, name: &str) 
         !events.iter().any(|e| e == "event:session.upgrade.completed"),
         "a rollback is no adoption: {events:?}"
     );
+    // The headless runner delivers its events on the task manager's socket,
+    // which the stand-in daemon reads. The native runner's go through the
+    // daemon client, which this world has no daemon for: the same events and
+    // the failure of a rollback reach a real aggregator in
+    // `a_failed_native_handover_sends_the_failed_event_and_closes_the_daemon_client`,
+    // and the rollback runner's own record is the recording asserted above.
     if passthrough {
-        assert!(fixture.daemon.observed("session.upgrade.failed", "successor-exited"));
-        assert!(fixture.daemon.observed("session.upgrade.rolled_back", "successor-exited"));
+        wait_for("the daemon to be told", PATIENCE, || {
+            fixture.daemon.observed("session.upgrade.failed", "successor-exited")
+                && fixture.daemon.observed("session.upgrade.rolled_back", "successor-exited")
+        });
     }
     let _ = &mut fixture;
 }
@@ -1865,6 +1881,10 @@ async fn a_rollback_that_fails_ends_the_session_interrupted(passthrough: bool, n
         text.contains(&format!("claude --resume {native}")),
         "the report carries the native resume command: {text}"
     );
+    // The native runner's events go through a daemon client this world has no
+    // daemon for; `a_failed_native_handover_sends_the_failed_event_and_closes_the_daemon_client`
+    // asserts them (the failure, the resume command, `interrupted`) against a real
+    // aggregator, and the log above carries the same words.
     if passthrough {
         wait_for("the failure to be recorded", PATIENCE, || {
             fixture.daemon.observed(

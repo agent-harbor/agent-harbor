@@ -1880,12 +1880,30 @@ old runner's, in both recorders, and it runs after the old runner has recorded
   asked it to (a Stop, a termination signal or the daemon's shutdown still end
   the session normally): the exit of an agent that never reached its idle
   prompt is a failed resume and not the session's end, so a new agent that dies
-  at once sends no terminal status. After 10 s the old runner sends `SIGKILL`
-  to the new runner's process group (the group also holds the agent); a new
-  runner that has ended, or was never started, is not asked.
+  at once sends no terminal status. After 10 s the old runner kills the new
+  runner's tree. _Amendment (LU-M6 slice 3b review fixes, proposed by the LU-M6
+  session; awaiting approval):_ the tree is **not** the new runner's process
+  group: the recorder starts the agent on a pseudo-terminal as the leader of a
+  session of its own, so a `SIGKILL` of the runner's group leaves a live agent
+  behind. The old runner therefore keeps the descendants of the new runner it
+  has seen (their pid with start time, read from `/proc` while it waits and
+  again before it kills), and after the kill checks that every one of them, and
+  the group, is gone (for up to 3 s). Processes that are still there fail the
+  rollback with `new-agent-still-running` **before** any file is restored, so no
+  second agent is ever started beside a live one. Where the platform offers no
+  process tree to read (anything but Linux for now), only the group is known.
+  The manifest of a new runner is read again before every signal that kills:
+  one that says `resumed` by then confirmed in time, is not killed, and the
+  upgrade has succeeded (the same for the rollback runner). A new runner that
+  has ended, or was never started, is not asked to stand down.
 - **Restore.** The old runner copies every file saved at step 1 back over its
   original, each through a temporary file in the original's directory and a
-  rename, and never over a link. Files the new executable added are not
+  rename, and never over a link; the temporary file is created exclusively, so
+  a link planted at its name is not followed. A session file that the store
+  names through a link (a Stow or Nix-linked store) is resolved when it is
+  saved, and the file it leads to is what is saved and restored (the link stays
+  a link). A new runner that was never started never ran the new executable, so
+  nothing is restored for it. Files the new executable added are not
   deleted. A file that cannot be restored fails the rollback
   (`native-files-not-restored`): starting the previous executable on a
   half-restored session would be worse than stopping.
@@ -1897,7 +1915,8 @@ old runner's, in both recorders, and it runs after the old runner has recorded
   inner launch resolves before anything else, so the resume runs that file and
   not what a new launch would resolve. A previous executable that is gone, or
   that is not the file the record identified (an install overwrote it in
-  place), fails the rollback (`previous-executable-unusable`); a Nix store
+  place), or a record that names no override variable to pin it through, fails
+  the rollback (`previous-executable-unusable`); a Nix store
   path never changes in place, so it is always the recorded one. The runner is
   the old runner's own executable, the previous build. The hand-off is the
   step-4 hand-off rewritten for the rollback: generation `+2` (the failed
@@ -1907,7 +1926,8 @@ old runner's, in both recorders, and it runs after the old runner has recorded
   rollback runner's frame numbering continues after the highest number the old
   runner (which sent `failed` first) or the stood-down new runner (its final
   manifest) used; when the new runner had to be killed and so could not say,
-  the numbering skips 1,000,000, so the daemon, which drops a number it has
+  the numbering skips 1,000,000 (also when this runner has used no number of
+  its own), so the daemon, which drops a number it has
   seen, loses none of the rollback runner's events.
 - **Confirm.** The rollback runner confirms its resume as step 6 says (the same
   120 s), restores the draft the old runner kept (§ Safe checkpoint), moves its
@@ -1921,7 +1941,7 @@ reason }`, where `reason` is the code of the failure that led to the rollback.
   previous executable is unusable, whose runner cannot be started, ends before
   `resumed` or is not confirmed in time (`native-files-not-restored`,
   `previous-executable-unusable`, `rollback-spawn-failed`, `rollback-exited`,
-  `rollback-not-confirmed`) ends the session `interrupted`: after the rollback
+  `rollback-not-confirmed`, `new-agent-still-running`) ends the session `interrupted`: after the rollback
   runner (if any) has been stood down, the old runner records
   `session.upgrade.rollback_failed { reason, resume_command }` (the command is
   the agent's own, for Claude Code `claude --resume <native id>`, and is
@@ -1935,7 +1955,12 @@ reason }`, where `reason` is the code of the failure that led to the rollback.
   until a new `PrepareUpgrade` or a fence clears it.)_ The daemon sets the
   mark when it reads `session.upgrade.rolled_back`, with the reason the event
   carries.
-- **Not built in this slice.** The viewer does not print the native resume
+- **Not built in this slice.** The pin of the previous executable (the launch
+  override and its note of the original) is in the environment of the rollback
+  runner's resume launch and is inherited by what the agent starts, so a nested
+  `ah <agent>` inside the session resolves the pinned executable; scoping it to
+  the resume launch needs a launcher-level pin parameter, because the agents
+  re-resolve their executable from the override in several places. The viewer does not print the native resume
   command (it learns of the rollback's failure only as a runner that never
   answers); the hub and the WebUI carry neither `failed (<reason>)` nor the
   `interrupted` attention; the runner-dies-mid-upgrade recovery by the daemon.

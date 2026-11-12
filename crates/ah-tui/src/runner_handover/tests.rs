@@ -482,9 +482,12 @@ async fn an_unconfirmed_new_runner_is_stopped_with_its_group() {
         let pid = child.id();
         tokio::time::sleep(Duration::from_millis(200)).await;
         let started = std::time::Instant::now();
-        stop_successor(pid, Duration::from_millis(500), || {
-            matches!(child.try_wait(), Ok(Some(_)))
-        })
+        stop_successor(
+            pid,
+            Duration::from_millis(500),
+            || matches!(child.try_wait(), Ok(Some(_))),
+            &mut SuccessorTree::new(pid),
+        )
         .await;
         assert!(
             child.try_wait().unwrap().is_some() || child.wait().is_ok(),
@@ -860,9 +863,12 @@ async fn a_member_that_ignores_sigterm_is_killed_after_its_leader_has_gone() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     tokio::time::sleep(Duration::from_millis(200)).await;
-    stop_successor(pid, Duration::from_millis(500), || {
-        matches!(leader.try_wait(), Ok(Some(_)))
-    })
+    stop_successor(
+        pid,
+        Duration::from_millis(500),
+        || matches!(leader.try_wait(), Ok(Some(_))),
+        &mut SuccessorTree::new(pid),
+    )
     .await;
     let _ = leader.wait();
     // Reaped by init or by this test's subreaper-less parent: wait for it to go.
@@ -1154,6 +1160,15 @@ fn a_rollback_that_cannot_restore_or_find_the_previous_executable_fails_with_a_r
         why.detail()
     );
 
+    // The record names no override variable to pin the executable through.
+    let mut failed = failed_handover();
+    failed.plan.previous_agent.as_mut().unwrap().resolution.override_env_var.clear();
+    let why = failed
+        .context
+        .plan_rollback(&failed.plan, &HandoverFailure::ResumeNotConfirmed, None)
+        .unwrap_err();
+    assert_eq!(why.code(), "previous-executable-unusable", "{why:?}");
+
     // The agent file recorded nothing.
     let mut failed = failed_handover();
     failed.plan.previous_agent = None;
@@ -1173,6 +1188,12 @@ fn the_rollback_continues_the_frame_numbering_past_every_number_used() {
     let failed = failed_handover();
     let context = &failed.context;
     assert_eq!(context.rollback_continue_after(Some(10), false), Some(10));
+    assert_eq!(
+        context.rollback_continue_after(None, true),
+        Some(SEQUENCE_GAP_AFTER_KILL),
+        "a runner with no numbering of its own still skips past a new runner that may have used some"
+    );
+    assert_eq!(context.rollback_continue_after(None, false), None);
     assert_eq!(
         context.rollback_continue_after(Some(10), true),
         Some(10 + SEQUENCE_GAP_AFTER_KILL),
@@ -1223,9 +1244,13 @@ async fn a_new_runner_is_asked_to_stand_down_and_killed_with_its_group_when_it_d
             .unwrap();
         let pid = child.id();
         tokio::time::sleep(Duration::from_millis(300)).await;
-        stand_down_successor(pid, Duration::from_secs(2), || {
-            matches!(child.try_wait(), Ok(Some(_)))
-        })
+        stand_down_successor(
+            pid,
+            Duration::from_secs(2),
+            || matches!(child.try_wait(), Ok(Some(_))),
+            || false,
+            &mut SuccessorTree::new(pid),
+        )
         .await;
         let _ = child.wait();
         assert_eq!(
@@ -1315,4 +1340,166 @@ fn the_pin_of_a_rollback_runner_is_not_handed_on() {
         crate::runner_upgrade::upgrade_state_dir(Path::new("/"), "s1", 1),
         "a rollback reads the capture and the draft of the old runner, two generations back"
     );
+}
+
+/// A new runner that never started never ran the new executable: the rollback
+/// does not touch the session files (there is nothing to put back), where for
+/// every other failure it restores them.
+#[test]
+fn a_new_runner_that_never_started_leaves_the_session_files_alone() {
+    let failed = failed_handover();
+    failed
+        .context
+        .plan_rollback(
+            &failed.plan,
+            &HandoverFailure::SpawnFailed("no such file".into()),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&failed.transcript).unwrap(),
+        "migrated by the new executable\n",
+        "nothing was restored"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn process_runs(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        !stat
+            .rsplit_once(')')
+            .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+    })
+}
+
+/// The agent is not in the new runner's process group: the recorder starts it
+/// as the leader of a session of its own, so killing the runner's group leaves
+/// it alive. A runner that ignores the request to stand down is killed with its
+/// tree, the agent in its own session included, and the stop reports it gone;
+/// without that, a rollback would restore the files under a live agent and start
+/// a second one.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_in_a_session_of_its_own_is_killed_with_a_new_runner_that_ignores_the_request() {
+    use std::os::unix::process::CommandExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let agent_pid = dir.path().join("agent.pid");
+    // The runner starts its "agent" as a session leader (what the PTY spawn
+    // does) and ignores SIGUSR1.
+    let script = format!(
+        "trap '' USR1; setsid sleep 60 & echo $! > '{}'; wait",
+        agent_pid.display()
+    );
+    let mut runner = std::process::Command::new("sh")
+        .args(["-c", &script])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = runner.id();
+    let agent: u32 = loop {
+        if let Some(agent) =
+            std::fs::read_to_string(&agent_pid).ok().and_then(|t| t.trim().parse().ok())
+        {
+            break agent;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // SAFETY: reads the session id of the process this test started.
+    assert_ne!(
+        unsafe { libc::getsid(agent as i32) },
+        unsafe { libc::getsid(pid as i32) },
+        "the stand-in agent leads a session of its own, as a PTY agent does"
+    );
+    let mut tree = SuccessorTree::new(pid);
+    let ended = stand_down_successor(
+        pid,
+        Duration::from_secs(1),
+        || matches!(runner.try_wait(), Ok(Some(_))),
+        || false,
+        &mut tree,
+    )
+    .await;
+    let _ = runner.wait();
+    assert_eq!(ended, StopEnd::Gone, "{ended:?}");
+    assert!(!process_runs(agent), "the agent in its own session is gone");
+}
+
+/// The same for a new runner that ended by itself and left its agent behind:
+/// what was seen of its tree while it was waited on is killed.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_a_dead_new_runner_left_behind_is_found_by_what_was_seen_of_its_tree() {
+    use std::os::unix::process::CommandExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let agent_pid = dir.path().join("agent.pid");
+    let script = format!(
+        "setsid sleep 60 & echo $! > '{}'; sleep 1; kill -9 $$",
+        agent_pid.display()
+    );
+    let mut runner = std::process::Command::new("sh")
+        .args(["-c", &script])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = runner.id();
+    let mut tree = SuccessorTree::new(pid);
+    let agent: u32 = loop {
+        tree.tick();
+        if let Some(agent) =
+            std::fs::read_to_string(&agent_pid).ok().and_then(|t| t.trim().parse().ok())
+        {
+            break agent;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    tree.refresh();
+    let _ = runner.wait();
+    assert!(
+        process_runs(agent),
+        "the agent outlives the runner that was killed"
+    );
+    let ended = stop_successor(pid, Duration::from_millis(200), || true, &mut tree).await;
+    assert_eq!(ended, StopEnd::Gone, "{ended:?}");
+    assert!(!process_runs(agent));
+}
+
+/// A new runner that confirms its resume during the stand-down grace is not
+/// killed: the manifest is read again before every signal that kills, and the
+/// answer is `Resumed`.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_runner_that_confirms_during_the_grace_is_not_killed() {
+    use std::os::unix::process::CommandExt as _;
+    let mut runner = std::process::Command::new("sh")
+        .args(["-c", "trap '' USR1; sleep 60 & wait"])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = runner.id();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let started = std::time::Instant::now();
+    let mut tree = SuccessorTree::new(pid);
+    let ended = stand_down_successor(
+        pid,
+        Duration::from_secs(5),
+        || matches!(runner.try_wait(), Ok(Some(_))),
+        // It confirms half a second into the grace.
+        || started.elapsed() > Duration::from_millis(500),
+        &mut tree,
+    )
+    .await;
+    assert_eq!(ended, StopEnd::Resumed);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "it did not wait out the grace"
+    );
+    assert!(
+        runner.try_wait().unwrap().is_none(),
+        "the runner that confirmed was not killed"
+    );
+    // SAFETY: ends the runner this test started.
+    unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+    let _ = runner.wait();
 }

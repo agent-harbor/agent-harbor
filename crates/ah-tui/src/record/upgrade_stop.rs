@@ -649,8 +649,9 @@ pub(super) fn spawn_successor(
 pub(super) enum SuccessorOutcome {
     /// It confirmed the resume: this runner is done.
     Resumed,
-    /// It did not, or could not be started: why.
-    Failed(crate::runner_handover::HandoverFailure),
+    /// It did not, or could not be started: why, and the processes of its tree
+    /// that are still there (an agent that could not be killed).
+    Failed(crate::runner_handover::HandoverFailure, Vec<u32>),
 }
 
 /// The old runner's steps 4 to 6 once the agent has ended and the recording
@@ -676,7 +677,10 @@ pub(super) async fn run_successor(
     let successor = match successor {
         Ok(successor) => successor,
         Err(error) => {
-            return SuccessorOutcome::Failed(HandoverFailure::SpawnFailed(error.to_string()));
+            return SuccessorOutcome::Failed(
+                HandoverFailure::SpawnFailed(error.to_string()),
+                Vec::new(),
+            );
         }
     };
     info!(
@@ -691,12 +695,18 @@ pub(super) async fn run_successor(
     let running = |child: &mut Option<ah_server::spawn::DetachedChild>| {
         child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None)))
     };
+    // What descends from the new runner, kept while it is waited on: its agent
+    // is in a session of its own, not in the runner's process group.
+    let mut tree = crate::runner_handover::SuccessorTree::new(successor.pid);
     let waited = crate::runner_handover::wait_resumed(
         &successor.manifest,
         &expected,
         crate::runner_handover::RESUME_DEADLINE,
         Duration::from_millis(200),
-        || running(&mut child),
+        || {
+            tree.tick();
+            running(&mut child)
+        },
     )
     .await;
     match waited {
@@ -710,24 +720,46 @@ pub(super) async fn run_successor(
                 pid = successor.pid,
                 "the new runner did not confirm the resume in time; asking it to stand down"
             );
-            crate::runner_handover::stand_down_successor(
+            let ended = crate::runner_handover::stand_down_successor(
                 successor.pid,
                 crate::runner_handover::STAND_DOWN_GRACE,
                 || !running(&mut child),
+                || crate::runner_handover::successor_has_resumed(&successor.manifest, &expected),
+                &mut tree,
             )
             .await;
-            SuccessorOutcome::Failed(HandoverFailure::ResumeNotConfirmed)
+            match ended {
+                // It confirmed during the grace: nothing was killed.
+                crate::runner_handover::StopEnd::Resumed => {
+                    context.cleanup_after_resume(plan, leftovers);
+                    info!(
+                        "the new runner confirmed the resume during the stand-down; this runner is done"
+                    );
+                    SuccessorOutcome::Resumed
+                }
+                crate::runner_handover::StopEnd::Gone => {
+                    SuccessorOutcome::Failed(HandoverFailure::ResumeNotConfirmed, Vec::new())
+                }
+                crate::runner_handover::StopEnd::Survivors(left) => {
+                    SuccessorOutcome::Failed(HandoverFailure::ResumeNotConfirmed, left)
+                }
+            }
         }
         ResumeWait::SuccessorExited => {
-            // The new runner started an agent in its process group of its
-            // own, which outlives it and holds the conversation.
-            crate::runner_handover::stop_successor(
+            // The new runner started an agent in a session of its own, which
+            // outlives it and holds the conversation.
+            let left = match crate::runner_handover::stop_successor(
                 successor.pid,
                 crate::runner_handover::SUCCESSOR_STOP_GRACE,
                 || !running(&mut child),
+                &mut tree,
             )
-            .await;
-            SuccessorOutcome::Failed(HandoverFailure::SuccessorExited)
+            .await
+            {
+                crate::runner_handover::StopEnd::Survivors(left) => left,
+                _ => Vec::new(),
+            };
+            SuccessorOutcome::Failed(HandoverFailure::SuccessorExited, left)
         }
     }
 }
@@ -814,12 +846,16 @@ pub(super) async fn roll_back(
     let running = |child: &mut Option<ah_server::spawn::DetachedChild>| {
         child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None)))
     };
+    let mut tree = crate::runner_handover::SuccessorTree::new(started.pid);
     let waited = crate::runner_handover::wait_resumed(
         &started.manifest,
         &expected,
         crate::runner_handover::RESUME_DEADLINE,
         Duration::from_millis(200),
-        || running(&mut child),
+        || {
+            tree.tick();
+            running(&mut child)
+        },
     )
     .await;
     match waited {
@@ -828,19 +864,29 @@ pub(super) async fn roll_back(
             Ok(())
         }
         ResumeWait::Deadline => {
-            crate::runner_handover::stand_down_successor(
+            match crate::runner_handover::stand_down_successor(
                 started.pid,
                 crate::runner_handover::STAND_DOWN_GRACE,
                 || !running(&mut child),
+                || crate::runner_handover::successor_has_resumed(&started.manifest, &expected),
+                &mut tree,
             )
-            .await;
-            Err(RollbackFailure::NotConfirmed)
+            .await
+            {
+                // It confirmed during the grace: the rollback succeeded.
+                crate::runner_handover::StopEnd::Resumed => {
+                    context.cleanup_after_rollback(plan, leftovers);
+                    Ok(())
+                }
+                _ => Err(RollbackFailure::NotConfirmed),
+            }
         }
         ResumeWait::SuccessorExited => {
             crate::runner_handover::stop_successor(
                 started.pid,
                 crate::runner_handover::SUCCESSOR_STOP_GRACE,
                 || !running(&mut child),
+                &mut tree,
             )
             .await;
             Err(RollbackFailure::Exited)
@@ -871,13 +917,22 @@ pub(super) async fn conclude_failed_handover(
     context: &crate::runner_handover::HandoverContext,
     plan: &crate::runner_handover::StopPlan,
     failure: &crate::runner_handover::HandoverFailure,
+    survivors: &[u32],
     leftovers: &[PathBuf],
     mut uplink: Uplink,
 ) -> anyhow::Error {
     let now = || u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
     uplink.send(failure.event(now()), "upgrade failed event").await;
     let own_last = uplink.settle().await;
-    match roll_back(context, plan, failure, own_last, leftovers).await {
+    // An agent of the failed new runner that could not be killed still holds the
+    // conversation: the files are not restored under it and no second agent is
+    // started.
+    let rolled_back = if survivors.is_empty() {
+        roll_back(context, plan, failure, own_last, leftovers).await
+    } else {
+        Err(crate::runner_handover::RollbackFailure::NewAgentStillRunning(format!("{survivors:?}")))
+    };
+    match rolled_back {
         Ok(()) => info!(
             code = failure.code(),
             "the upgrade was rolled back: the session runs on the version it left"
@@ -942,10 +997,11 @@ pub(super) async fn conclude_native_handover(
             }
             Ok(())
         }
-        SuccessorOutcome::Failed(failure) => Err(conclude_failed_handover(
+        SuccessorOutcome::Failed(failure, survivors) => Err(conclude_failed_handover(
             context,
             plan,
             &failure,
+            &survivors,
             leftovers,
             Uplink::Native(held_daemon_client),
         )
@@ -995,10 +1051,11 @@ pub(super) async fn complete_handover(
             }
             Ok(())
         }
-        SuccessorOutcome::Failed(failure) => Err(conclude_failed_handover(
+        SuccessorOutcome::Failed(failure, survivors) => Err(conclude_failed_handover(
             &context,
             &state.plan,
             &failure,
+            &survivors,
             &leftovers,
             Uplink::Headless(forwarder),
         )

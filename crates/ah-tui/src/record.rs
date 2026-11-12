@@ -19992,6 +19992,7 @@ mod daemon_session_client_migration_tests {
 
         let outcome = super::SuccessorOutcome::Failed(
             crate::runner_handover::HandoverFailure::SuccessorExited,
+            Vec::new(),
         );
         let dir = tempfile::tempdir().unwrap();
         let context = crate::runner_handover::HandoverContext {
