@@ -18,7 +18,8 @@
 //! # Requirements
 //!
 //! - macOS 15.4+ (Sequoia)
-//! - AgentHarborFS FSKit extension installed (in /Applications/AgentHarbor.app)
+//! - AgentHarborFS FSKit extension installed (in the app bundle
+//!   `/Applications/Agent Harbor.app/Contents/Extensions/`)
 //! - Extension activated via System Settings
 //! - Developer mode enabled for development: `sudo systemextensionsctl developer on`
 //!
