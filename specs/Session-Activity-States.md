@@ -823,9 +823,9 @@ fleet hub's four async workers spent their time on that alone.
     `WaitFold` itself, so that folding resumes where it stopped), and
     the count of its agent events;
   - where the fold stopped: the recording's file identity, the offset
-    just past the last complete block folded, the recording's first 16
-    bytes, and the recording's length and modification time at that
-    point;
+    just past the last complete block folded, the recording's first 256
+    bytes and the 256 bytes before that offset, and the recording's
+    length and modification time at that point;
   - `fold_version`, the version of the fold's rules that wrote it.
 - **Kept as the recording is written.** Every writer of an `events.ahr`
   writes through `AhrEventWriterRegistry`: the recording upload
@@ -839,6 +839,8 @@ fleet hub's four async workers spent their time on that alone.
   - It runs at most one fold per session at a time; a change that
     arrives during a fold causes one more fold after it.
   - Folds run on the blocking pool, a bounded number at once.
+  - A fold task that ends without finishing (its runtime shut down, or it
+    was aborted) leaves its session free to be folded by the next change.
   - No request waits for a fold. A row trails its recording by the time
     of one fold, normally well under a second.
   - A process that writes recordings beside the server's registry (the
@@ -849,7 +851,13 @@ fleet hub's four async workers spent their time on that alone.
   one the row followed, is shorter than the row's offset, or no longer
   has the row's first bytes or the row's bytes just before its offset (a
   re-import, or a recorder that created the file again). A truncation for a re-import deletes the row
-  while it holds the session's events lock. A recording whose next block
+  while it holds the session's events lock, and a fold of that session
+  that began reading the recording before the truncation, in the process
+  that made it, keeps no row and is made again from the file as it is
+  then, whether the truncation came before its row was written or while
+  the write waited for the transaction. A truncation by another process
+  sharing the recordings directory is noticed only by the comparison of the
+  recording with the row's position. A recording whose next block
   cannot be decoded keeps a row that says so. Such a recording has no
   summary, as a recording that could not be read whole had none before
   this change, until it changes again.
