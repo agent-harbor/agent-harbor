@@ -1,0 +1,61 @@
+#+TITLE: The dev shell provides repro 0.2.17, which refuses a lock record made on a store that moved during the pre-push gate
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: =fm-campaign= workspace on xps-nixos, agents @ a5ce5303bf6; =repro --version= in =nix develop= = =repro 0.2.17= (=/nix/store/g715m137zkna7pr6g6qlal89v3bwl2vz-reprobuild-0.2.17=)
+  :area: =flake.nix= (the =devops-modules= / =reprobuild= input that puts =repro= on the dev shell's =PATH=), the managed pre-push hook
+  :END:
+
+* Observed
+
+  The managed pre-push hook resolves =repro= from the dev shell's =PATH=, and
+  that is =repro 0.2.17=. Its gate writes this push's lock record into the
+  record store (=.repro/records=, branch =latest=) early, then runs the
+  =clippy-push-gate=, which on this host takes 21 to 32 minutes when it lints
+  the whole workspace. Other drivers publish lock records to
+  =agent-harbor-manifests= =latest= in that window. When the gate reaches
+  lock publication, its first fetch finds the local store already divergent,
+  and 0.2.17 refuses instead of replaying the lock-only commit:
+
+  #+begin_example
+  repro check: lock publication failed: unverified local backend state: local backend HEAD is not a fast-forward of fetched upstream
+  repro check: lock-publish-failure — run 'repro push' to publish the workspace lock to the manifest repo and re-push (fix the network / non-fast-forward / manifest-dirty cause above) [unverified local backend state: local backend HEAD is not a fast-forward of fetched upstream]
+  error: failed to push some refs to 'https://github.com/agent-harbor/agent-harbor'
+  #+end_example
+
+  Three FM1 push attempts on 2026-11-12 ended this way after Clippy had
+  passed (1544 s, 1942 s, 1269 s). Every driver whose gate lints the whole
+  workspace races the store the same way.
+
+* Expected
+
+  reprobuild-pm =spec/CLI/push-hook-publication-protocol.md= § "Stale
+  record-store checkout replay" (Implemented, settling reprobuild-pm issue
+  =2026-11-05-pre-push-gate-refuses-a-lock-commit-made-on-a-stale-record-store-instead-of-replaying-it=)
+  and =spec/Unified-Locking-And-Hooks.md= ("Concurrent publishes
+  per-backend"): a lock commit made on a stale store checkout, which diverges
+  before the first fetch, is replayed onto the fetched tip by the same bounded
+  procedure as a non-fast-forward race, not refused. That behaviour ships from
+  reprobuild v0.2.20 on. The dev shell should provide a =repro= that has it.
+
+* Workaround
+
+  Publish the lock on demand just before pushing, so the gate finds it
+  current and has nothing to publish:
+
+  #+begin_example
+  git -C .repro/records fetch origin && git -C .repro/records reset --keep origin/latest   # only when the local ahead commits are records of your own abandoned HEADs
+  repro ws lock          # "published verified lock records to origin/latest"
+  git push origin HEAD:agents   # gate: "lock already current at ..."
+  #+end_example
+
+  This does not remove the separate race on =agents= itself, which moves
+  during a whole-workspace Clippy run; catching up by merge (not rebase)
+  keeps the retry's Clippy recheck to the incoming crates.
+
+* Related
+
+  - reprobuild-pm =issues/2026-10-10-pre-push-gate-observes-every-declared-repo-three-times-per-push.md= (records the same refusal on its first attempt)
+  - Bumping the pin is a separate fix, outside the FM campaign.
