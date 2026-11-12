@@ -3103,8 +3103,12 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     fn test_wizard_browser_confirm_with_selection_advances_to_complete() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // The migration creates its destination under the browser-profiles
+        // base directory: this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let mut state = test_state_with_browsers();
         state.phase = WizardPhase::BrowserMigration;
 

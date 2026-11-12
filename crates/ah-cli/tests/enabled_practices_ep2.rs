@@ -42,6 +42,8 @@ use ah_process_output::ReliableOutput;
 #[cfg(unix)]
 #[path = "common/env_snapshot.rs"]
 mod env_snapshot;
+#[path = "common/user_profile.rs"]
+mod user_profile;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -254,7 +256,11 @@ impl LaunchFixture {
         ];
         args.extend_from_slice(extra);
         let mut command = Command::new(env!("CARGO_BIN_EXE_ah"));
-        command.current_dir(cwd).env("AH_HOME", &self.home).args(&args);
+        command
+            .current_dir(cwd)
+            .env("AH_HOME", &self.home)
+            .envs(user_profile::user_profile_env(&self.home.join("profile")))
+            .args(&args);
         for key in [
             "AH_API_BASE_URL",
             "AH_REMOTE_SERVER",

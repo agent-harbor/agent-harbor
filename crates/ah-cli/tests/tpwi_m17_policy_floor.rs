@@ -34,6 +34,8 @@
 use ah_process_output::ReliableOutput;
 #[path = "common/env_snapshot.rs"]
 mod env_snapshot;
+#[path = "common/user_profile.rs"]
+mod user_profile;
 
 use std::path::Path;
 use std::process::Command;
@@ -198,6 +200,9 @@ impl Workspace {
         cmd.args(args)
             .env("AH_HOME", &self.ah_home)
             .env("HOME", &self.ah_home)
+            .envs(user_profile::user_profile_env(
+                &self._root.path().join("profile"),
+            ))
             .current_dir(&self.repo);
         match grant {
             Some(value) => cmd.env(THIRD_PARTY_GRANT_ENV, value),
@@ -1257,6 +1262,9 @@ fn t_an_unresolvable_configuration_fails_before_the_launch_gate() {
         cmd.args(LAUNCH_WITH_PROMPT)
             .env("AH_HOME", &workspace.ah_home)
             .env("HOME", &workspace.ah_home)
+            .envs(user_profile::user_profile_env(
+                &workspace._root.path().join("profile"),
+            ))
             .env("AH_API_BASE_URL", &dispatch.url)
             .env("AH_COMMAND_EXECUTION_SHELL_PLAN9", "sh")
             .current_dir(&workspace.repo);
