@@ -162,11 +162,14 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 19] = [
 /// (`20261107000300_session_handles`), which only SQLite stores claim until
 /// Session-Handles milestone M7, and the recording summaries
 /// (`20261111000100_recording_summaries`), which only a single-user server
-/// keeps. The feed log itself has hosted
+/// keeps, and the Manager's evaluation records
+/// (`20261112000100_manager_item_evaluations`), which only a server with a
+/// Manager installed keeps (no real-hosted server installs one yet). The
+/// feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 23] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 24] = [
     "agents",
     "runtimes",
     "operations",
@@ -190,6 +193,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 23] = [
     "direct_sessions",
     "session_handles",
     "recording_summaries",
+    "manager_item_evaluations",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and

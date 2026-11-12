@@ -648,6 +648,13 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// * `recording_summaries`: each recording's fold and where it stopped.
 ///
+/// The Manager's evaluation records (Manager-Agent.md § The evaluation
+/// scheduler, "Across a restart"; migration
+/// `20261112000100_manager_item_evaluations`), which only a server with a
+/// Manager installed keeps, and no real-hosted server installs one yet:
+///
+/// * `manager_item_evaluations`: each waiting item's evaluation record.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -655,7 +662,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 23] = [
+const UNSERVED_TENANT_TABLES: [&str; 24] = [
     "agents",
     "runtimes",
     "operations",
@@ -679,6 +686,7 @@ const UNSERVED_TENANT_TABLES: [&str; 23] = [
     "direct_sessions",
     "session_handles",
     "recording_summaries",
+    "manager_item_evaluations",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";

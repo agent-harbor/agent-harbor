@@ -147,6 +147,44 @@ system fills with the situation's context. Conventions:
   recommendation — all present or injected. If it must research and none exists, the prompt
   directs it to the recommendation procedure first. ✔
 
+### The evaluation prompt
+
+The evaluation scheduler
+([Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler))
+evaluates a waiting item with the two invocations above: a heartbeat decision for an ended turn,
+and an implementer question for a question. Its prompt tells the Manager the following
+(operator decision, 2026-11-12):
+
+- **No stalling.** Every tool the Manager runs, runs with an appropriate timeout. The scheduler
+  waits for its reply only for `manager.claim-lifetime` and then cancels the evaluation.
+- **It may ask the operator instead, or as well.** The Manager may reframe the question for the
+  operator, or ask the operator any number of additional questions. Those questions go to the
+  operator's inbox. When the operator answers them, the Manager uses that input to answer the
+  question in the original session.
+- **What it weighs.**
+  - The configured autonomy bias (`{{AUTONOMY_BIAS}}`;
+    [Manager-Agent.md → Autonomy bias](Manager-Agent.md#autonomy-bias)).
+  - The model of the developer's time: many concurrent sessions mean a busy developer, which
+    argues for more autonomy (`{{CONCURRENT_USER_SESSIONS}}`, `FM-AREQ30`;
+    [Manager-Agent.md → Self-Adjusting Autonomy](Manager-Agent.md#self-adjusting-autonomy--the-workspace-autonomy-document-ahautonomymd)).
+  - The operator's profile: their technical depth, and which kinds of questions they prefer to
+    answer and which they would rather not
+    ([Agent-Memory.md → Preferences](Agent-Memory.md#preferences-preferencesmd)).
+- **Detailed context with each decision.** Whatever the Manager puts to the operator carries the
+  context the operator needs, at the depth the operator's memory of the session calls for: a
+  session the operator was in recently needs little, one they have not touched for a while needs
+  more ([Inbox-Prioritization.md → The Operator's Memory of a Session](Inbox-Prioritization.md#the-operators-memory-of-a-session)).
+- **The full power of Agent Harbor's feedback collection.** To frame a decision the Manager may
+  use related specs, implementation files, screenshots, videos and mockups, and it may build
+  interactive material: **HTML pages and rich forms** that the operator answers in place
+  ([Agent-Feedback.md](Agent-Feedback.md): the `custom_form` type and rich attachments of
+  [Feedback types](Agent-Feedback.md#feedback-types), [Derived mockups](Agent-Feedback.md#derived-mockups)
+  and [Captured screens](Agent-Feedback.md#captured-screens)). The operator's clarification: this
+  means the advanced mechanisms Agent Harbor already has for collecting feedback, not only links
+  to specs, files, screenshots or videos. The Manager presents a decision through them whenever
+  that saves the operator time, above all where the models of the operator's workload and memory
+  say it is needed.
+
 ### Channel prompts — why one parametric core, not one per platform
 
 [`External-Conversation-Routing.md`](External-Conversation-Routing.md) normalizes everything

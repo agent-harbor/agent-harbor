@@ -1566,7 +1566,10 @@ model = "opus"     # default: that default-agents entry's model, else the agent'
   that same `default-agents` entry; when it names none, the agent's own default.
 - **Precedence**: the standard chain. The server and the daemon read both from the host's layers.
   With neither key set and no installed `default-agents` entry there is no Manager session, and
-  the scheduler does not run; the server logs why.
+  the scheduler does not run; the server logs why. The same holds when `manager.agent` names an agent whose CLI is
+  not installed: no fallback to another agent, and the server still starts (operator decision,
+  2026-11-12). In both cases the reason is also shown by `GET /api/v1/manager/status`
+  ([REST-Service/API.md → Manager Status](REST-Service/API.md#manager-status)).
 
 The Manager acts in time to use the warm cache (operator decision, 2026-11-10;
 [Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler)): an
@@ -1582,8 +1585,41 @@ acting-bias = 0.5        # 0.0..=1.0; after an evaluation that defers, the bias 
 
 `acting-lifetime` is the `L` used when the server has no warmth estimate for the session, and the
 cap on an estimate's lifetime when it has one: a longer estimate acts at `acting-lifetime`
-(operator decision, 2026-11-11). `acting-bias` applies only to re-planning an item after an evaluation that deferred; the
+(operator decision, 2026-11-11). The cap holds under every `auto-answer-timing`: under
+`cache-deadline` a deadline later than the acting point is not waited for (operator decision,
+2026-11-12). `acting-bias` applies only to re-planning an item after an evaluation that deferred; the
 first evaluation is always at the acting point.
+
+`manager.claim-lifetime` is how long a Manager's claim on an inbox item lasts, and how long the
+evaluation scheduler waits for the Manager's reply before it cancels the evaluation and retries
+it (operator decision, 2026-11-12;
+[Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler)):
+
+```toml
+[manager]
+claim-lifetime = "10m"
+```
+
+- **Flag**: `--manager-claim-lifetime`. **ENV**: `AH_MANAGER_CLAIM_LIFETIME`.
+- **Precedence**: the standard chain; the server and the daemon read it from the host's layers.
+
+`manager.self-answer` is an experiment, off by default (operator decision, 2026-11-12;
+[Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler), "The
+Manager's own waits"):
+
+```toml
+[manager]
+self-answer = false   # true: the baseline Manager may answer its forks' questions
+```
+
+- **Flag**: `--manager-self-answer`. **ENV**: `AH_MANAGER_SELF_ANSWER`.
+- **Precedence**: the standard chain; the server and the daemon read it from the host's layers.
+
+The Manager's own questions, from the canonical session and from its forks, go to the
+operator's inbox and are not auto-answered. With `self-answer = true` the canonical session
+(the baseline) may answer a question raised by one of its forks when the fork has diverged
+from it no further than the threshold. Every such answer is recorded with the fork's
+divergence.
 
 ☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in
 [Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):

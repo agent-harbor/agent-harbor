@@ -639,9 +639,31 @@
 *** Implementation Details
     Bind the GUI wizard step list dynamically to `GET /api/onboard/status` and
     re-fetch `/api/onboard/status` and `/api/onboard/browser-profiles` as soon as
-    `GET /api/onboard/sign-in/status` reports `signed_in: true`, ensuring the
-    remaining step count and agent/browser skip flags update immediately in the
-    UI.
+    `GET /api/onboard/sign-in/status` reports `signedIn: true` (and, for the
+    skip flags, its `vaultSync` summary, which is absent until the post-sign-in
+    pull finishes), ensuring the remaining step count and agent/browser skip
+    flags update immediately in the UI.
+
+    Progress (2026-11-08, implementation agent; GUI work not started):
+    - Prerequisite closed: `GET /api/onboard/browser-profiles` now reports
+      `already_synced` for each service (`ServiceInfo` in
+      `crates/ah-rest-server/src/handlers/onboard.rs`), covered by
+      `vault_sync::test_browser_profiles_reports_already_synced_for_each_service`
+      in `crates/ah-rest-server/tests/onboard_api_test.rs`. The issue
+      `issues/2026-11-07-onboard-browser-profiles-drops-already-synced-from-each-service.org`
+      is resolved (deleted).
+    - Blocked on a decision: the files this milestone names
+      (`webui/app/src/routes/onboarding.tsx`, its test and
+      `webui/e2e-tests/tests/onboarding-flow.spec.ts`) are the commercial
+      post-sign-up organization wizard (Create Organization -> Choose Plan ->
+      Invite Team, `platform/src/onboarding/OnboardingWizard.tsx`, Platform
+      Commercial M3), not machine onboarding; nothing in `webui/` calls
+      `/api/onboard/*`. The GUI wizard this milestone reorders is the Electron
+      one (`electron-app/src/main/onboarding-wizard/`,
+      `electron-app/src/renderer/onboarding/`), which User-Onboarding.md § GUI
+      Onboarding names and whose tests are Playwright (`unit` and `electron`
+      projects), not Vitest. Which wizard M5 targets, and where its named
+      tests live, needs a human decision.
 
 *** Key Source Files
     - webui/app/src/routes/onboarding.tsx - WebUI onboarding route shell
