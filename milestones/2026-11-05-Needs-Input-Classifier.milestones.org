@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: The ledger-sourced misses of NI-M6's BEFORE sample (issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org), then NI-M5 (real Claude Code lab), then NI-M6's AFTER half once pin 21 is deployed. Operator questions from NI-M3 (§ Hand-off 2026-11-11): reboot SIGTERM as stopped, a non-signal crash exit as failed, session.finished cancelled for a dormant sub-session, remote signal deaths, IDE plugin labels, the origin daemon's copy of a deleted direct session. NI-M2 follow-up: attribute the 75 late continuations and the 42 unattributed task notifications of § Evidence.
+  :next_steps: NI-M7 (the operator's session-ending decisions of 2026-11-12). The ledger-sourced misses of NI-M6's BEFORE sample (issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org), then NI-M5 (real Claude Code lab), then NI-M6's AFTER half once pin 21 is deployed. NI-M2 follow-up: attribute the 75 late continuations and the 42 unattributed task notifications of § Evidence.
   :last_updated: 2026-11-11
   :current_milestone: NI-M4
   :executive_summary: Planned: "needs input" becomes the operator-waiting state only; a session whose sub-agents, background commands or monitors still run is waiting on background work and stays out of the inbox, proven step by step by scenario files.
@@ -132,7 +132,7 @@
 *** Hand-off (2026-11-11)
     State: NI-M3 completed; on =agents= (pushed): d9301a22e (NI-OD5 spec), 07f931b5d, 186c62dcf, 8db492777, 2c594009b, ad7dceb44, d6d3cb243 (NI-OD5 code, three adversarial review rounds), 4d41c48eb (the recorder's slow exit), 382bdde7e (merge of origin/agents, with the Live-Upgrades handover: a handed-over runner publishes no terminal status), ab0b5ea24 (NI-OD6 spec), a5557fb19 and f8aed6c6a (NI-OD6 code and its review fixes), 043ae7ef1 (merge).
     Evidence: the NI-OD5 and NI-OD6 tests below, each red before its fix and red again with the fix reverted (logs kept in the session's scratchpad); after the merge ah-recorder 439/441 (the two failures, a pinned Claude Code settings source and the enforcement veto self-test, also fail on origin/agents), ah-server 301/301, ah-tui 271 focused, ah-cli 116 focused, ah-rest-server 111 focused, WebUI type check; for NI-OD6 ah-rest-server 231 focused, ah-rest-api-contract 392/392, ah-notification-routing 294/294, ah-server 28 focused. =direct_sessions_reach_hub_m20=: 5 of 9 pass; the other 4 fail identically on a155dfdaa, before this work (=issues/2026-11-04-direct-sessions-m20-suite-fails-and-aborts-on-the-host-independent-of-the-signing-change.org=).
-    Open for the operator: (1) a SIGTERM at reboot or logout reads as a deliberate =stopped=; (2) a crash that exits with a code and no signal is =failed=, which ends a turn-end wait, while § States calls a crashed agent =interrupted=; (3) =session.finished= tells a parent =cancelled= for a stopped or interrupted sub-session, which is resumable; (4) a remote agent's signal death reads =failed= (=PtyExit= carries only a code; a wire change); (5) the IDE plugins render =stopped= / =interrupted= as Failed; (6) whether deleting a direct session should also delete the origin daemon's local copy.
+    Open for the operator (decided on 2026-11-12, see NI-M7): (1) a SIGTERM at reboot or logout reads as a deliberate =stopped=; (2) a crash that exits with a code and no signal is =failed=, which ends a turn-end wait, while § States calls a crashed agent =interrupted=; (3) =session.finished= tells a parent =cancelled= for a stopped or interrupted sub-session, which is resumable; (4) a remote agent's signal death reads =failed= (=PtyExit= carries only a code; a wire change); (5) the IDE plugins render =stopped= / =interrupted= as Failed; (6) whether deleting a direct session should also delete the origin daemon's local copy.
     Known residuals: =crates/ah-tui/src/record.rs= is 62 bytes under the 1 MiB pre-commit limit and needs a wider split; a handed-over =ah agent start= runner returns =Ok=, so its =LaunchSettlement= would mark the row =completed= (upstream, predates NI-OD5); the NI-OD6 notice goes to the first parent, which for an =ah review= reviewer is the review-run node; a failed publish to the parent after a deletion is not retried; the B3 test drives the settlement seam, not a running child.
     Next: NI-M4.
 
@@ -417,3 +417,23 @@
     - test_name: verify_ni_m6_hub_sample_precision_recall
       description: A recorded sample of at least 30 awaiting sessions with their screens, classified by hand, and the detector's precision and recall on it before and after.
       status: pending
+
+** NI-M7: How an execution ends (operator decisions, 2026-11-12)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: NI-M3
+   :END:
+
+   The operator's answers, on 2026-11-12, to the six questions of NI-M3 §
+   Hand-off (2026-11-11), specified in Session-Activity-States.md § How an
+   execution ends (operator decisions, 2026-11-12) and NI-OD7. Each is built
+   with a test that fails first, a revert check and an adversarial review,
+   and pushed to =agents= on its own.
+
+*** Deliverables
+    - [ ] (1) A =SIGTERM= the recorder or a launch receives (a reboot or logout) is =interrupted=; a deliberate stop stays =stopped= (the task-manager stop, and a row the daemon marked =stopping= before it signalled).
+    - [ ] (2) A non-zero exit with no signal and no stop is =interrupted=, with its =failure_reason= kept.
+    - [ ] (3) A parent's =session.finished= carries the real status (=stopped= / =interrupted=) and =resumable=.
+    - [ ] (4) =PtyExit= gets an optional, versioned signal (an appended frame before =PtyExit=); a remote signal death reads as a local one.
+    - [ ] (5) VS Code, Emacs and Neovim show =Stopped= and =Interrupted= as their own states, marked resumable; no JetBrains plugin exists.
+    - [ ] (6) A hub delete deletes the origin daemon's copy: on the =410= while uploading, and through the reverse stream's =sessionDeleted= request after.
