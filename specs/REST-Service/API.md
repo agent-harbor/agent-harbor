@@ -4219,9 +4219,8 @@ of:
 
 - `no_manager_agent`: neither `manager.agent` nor `manager.model` is set and
   no `default-agents` entry is installed;
-- ☐ Proposed: `manager_agent_invalid`: `manager.agent` is not a spelling
-  `--agent` accepts (the server already resolves this case separately; the
-  operator's decision does not name it);
+- `manager_agent_invalid`: `manager.agent` is not a spelling `--agent`
+  accepts (operator decision, 2026-11-12, approving this code);
 - `manager_agent_not_installed`: `manager.agent` names an agent whose CLI is
   not installed on this host (`agent` names it).
 
