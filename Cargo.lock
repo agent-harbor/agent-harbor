@@ -1195,6 +1195,7 @@ dependencies = [
 name = "ah-badge-attribution"
 version = "0.6.17"
 dependencies = [
+ "ah-process-output",
  "ah-rest-api-contract",
  "chrono",
  "regex",
@@ -3389,6 +3390,13 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "ah-process-output"
+version = "0.6.17"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]

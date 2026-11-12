@@ -76,7 +76,7 @@ pub fn in_child() -> bool {
 
 /// In a child [`run_child`] started: make the next `count` thread starts
 /// fail with EAGAIN.
-#[allow(dead_code)] // the runtime tests' only
+#[allow(dead_code)] // not every test that includes this module uses it
 pub fn fail_thread_starts(count: i64) {
     unsafe extern "C" {
         fn dlsym(

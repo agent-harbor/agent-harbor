@@ -8,7 +8,7 @@
 
 #![cfg(target_os = "linux")]
 
-#[path = "support/eagain_shim.rs"]
+#[path = "../../ah-process-output/tests/support/eagain_shim.rs"]
 mod eagain_shim;
 
 use std::path::Path;
