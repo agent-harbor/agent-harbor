@@ -1498,9 +1498,16 @@ from, to }`. From this frame on, viewers draw the placeholder
      Found by `eager_upgrade_resumes_conversation_claude`, where the old runner's
      exit ended the row `completed`: `ah upgrade status` and `ah session list
 --running` lost the session, and `ah session prompt` tried to resume it by
-     forking its workspace. What the runner that ends the session settles (the
-     adopted runner is not a launch, so no report or `session.finished` is
-     produced for a detached run whose agent was upgraded) is not built:
+     forking its workspace. The runner that ends the session settles it
+     instead: a runner that adopted a session (the new runner, or the rollback
+     runner) takes over the launch's settlement. It writes the run directory's
+     owner marker with its own pid, so the marker names a runner that lives, and
+     when its agent ends the session it finishes the launch's report, publishes
+     `session.finished` and ends the row; a runner that stands down, or hands
+     over again, settles nothing. What is not built: the agent's final message
+     of a detached run is recovered from the launch's log, which the adopting
+     runner does not write, and a run whose adopting runner dies leaves its
+     report `running` (the daemon still ends the row `interrupted`):
      `issues/2026-11-12-the-final-runner-of-an-upgraded-detached-launch-settles-no-report-or-finished-notification.org`.
    - **Runners that cannot be replaced** answer the daemon `aborted`, before
      the fence, with a reason: `quit-unknown` (the declaration names no quit),

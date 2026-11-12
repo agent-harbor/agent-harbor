@@ -1038,6 +1038,18 @@
         judgement stands for 10 minutes, so an agent installed after it is acted
         on within 10 minutes and one tick; the test row) are proposed, awaiting
         approval. Stand-ins are justified in the test's header.
+        Review fixes (2026-11-12): the adopting runner (new or rollback) takes
+        over the launch's settlement (=ah agent record --adopt= in =main.rs=,
+        =LaunchSettlement::own_run_directory=): the owner marker names it, and
+        when its agent ends the session it finishes the report, publishes
+        =session.finished= and ends the row; a runner that stands down settles
+        nothing. The e2e tests no longer depend on load (the stand-in agent
+        installs the newer version as its first act, before the daemon's first
+        eager look), pin the row, report state and owner marker after the
+        hand-over and the rollback, and end the session to check the adopted
+        runner settles it. Still open: the agent's final message of a detached
+        run (read from the launch's log), and a report left =running= when the
+        adopting runner dies.
     - [ ] From LU-M4: viewers wait while the session reports
       =RunnerReplacing= before they upgrade (=viewer_and_agent_upgrade_at_once=),
       and the agent rollback starts the older agent outside the newer
@@ -1172,11 +1184,11 @@
     - test_name: eager_upgrade_resumes_conversation_claude
       file: crates/ah-cli/tests/eager_upgrade_real_daemon_lu_m6.rs
       description: Real daemon, runner, recorder, session watcher, hook command, viewer and CLI, with a stand-in claude (two installed versions behind a link). The daemon's eager trigger upgrades the running session at its checkpoint: same session id, the native session continued (one transcript, the earlier turns in the first request after the upgrade), runner generation +1 with the old runner's last frame sequence adopted, the epoch advanced once, one agent session.execution_profile_changed under it, no pending change in ah upgrade status, no terminal status and no gap or duplicate in the daemon's recording, the viewer riding through, a viewer line and ah session prompt reaching the new agent.
-      status: passing (failed with the eager trigger off, the epoch advance off, the profile-change append off and the launch settlement fix off, 2026-11-12)
+      status: passing (failed with the eager trigger off, the epoch advance off, the profile-change append off, the launch settlement fix off and the adopting runner's settlement off, 2026-11-12)
     - test_name: eager_upgrade_rolls_back_when_the_new_agent_cannot_resume
       file: crates/ah-cli/tests/eager_upgrade_real_daemon_lu_m6.rs
       description: The same world with a new agent that migrates the native session file and exits: the session ends on the agent it had, running, with the file restored, as generation 3; the epoch advanced twice, the profile change is the rollback form, ah upgrade status shows the failed upgrade with the change still pending, and ah session prompt reaches the restored agent. No viewer (an open issue).
-      status: passing (failed with the eager trigger off, the epoch advance off and the launch settlement fix off, 2026-11-12)
+      status: passing (failed with the eager trigger off, the epoch advance off, the launch settlement fix off and the adopting runner's settlement off, 2026-11-12)
     - test_name: a_launch_whose_recorder_handed_the_session_over_settles_nothing
       file: crates/ah-cli/src/detach.rs
       description: Real SQLite: a launch whose recorder marked a hand-over (Ok after a confirmed one, EX_TEMPFAIL after a rollback) leaves the row running with no end; the same settlement without the mark ends it.
