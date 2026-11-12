@@ -25,7 +25,6 @@
 //!   claim here is that the right `DraftApproval` notices are handed to the
 //!   router the server publishes through.
 
-use std::path::Path as FsPath;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -43,7 +42,7 @@ use ah_rest_server::dependencies::DefaultServerDependencies;
 use ah_rest_server::error::ServerError;
 use ah_rest_server::handlers::proposals::{
     APPROVER_HEADER, ProposalListQuery, approve_proposal, create_proposal, get_proposal,
-    list_proposals, load_or_create_approver_token, reject_proposal,
+    initialize_ledger, list_proposals, read_approver_token, reject_proposal,
 };
 use ah_rest_server::middleware::tenant::RequestPrincipal;
 use ah_rest_server::operation_registry::{
@@ -238,7 +237,29 @@ async fn state(fx: &Fixture, actions: &[(&str, RegisteredIntegrationAction)]) ->
         .into_state();
     let router: Arc<dyn NotificationRouter> = fx.router.clone();
     state.suggestion_notifier = Some(router);
+    register_session(&state, SESSION, "running", Some(fx.workspace.path())).await;
     state
+}
+
+/// The requesting session every test proposal names: registered in the
+/// server's database by [`state`] with the fixture's workspace, as a launch
+/// registers its session with the daemon before the agent starts.
+const SESSION: &str = "session-1";
+
+/// Record a session row in the server's own database, the way the daemon's
+/// session registry does (`ah_local_db::SessionStore::insert`).
+async fn register_session(
+    state: &AppState,
+    id: &str,
+    status: &str,
+    workspace: Option<&std::path::Path>,
+) {
+    let mut record = ah_local_db::SessionRecord::new(id, status, "2026-11-08T00:00:00Z");
+    record.workspace_path = workspace.map(|path| path.to_string_lossy().into_owned());
+    ah_local_db::SessionStore::for_database(&state.db, &tenant())
+        .insert(&record)
+        .await
+        .expect("session row");
 }
 
 fn mcp(fx: &Fixture) -> String {
@@ -266,13 +287,12 @@ fn owner() -> RequestPrincipal {
     RequestPrincipal(None)
 }
 
-fn refund_request(fx: &Fixture, arguments: Value) -> CreateProposalRequest {
+fn refund_request(arguments: Value) -> CreateProposalRequest {
     CreateProposalRequest {
         extension: "stripe-finance".to_string(),
         tool: "stripe.refunds.create".to_string(),
         arguments,
-        workspace_path: fx.workspace.path().to_string_lossy().to_string(),
-        session_id: Some("session-1".to_string()),
+        session_id: SESSION.to_string(),
         supporting_documents: vec!["departments/finance/inbox/stripe/ch_1.json".to_string()],
     }
 }
@@ -291,7 +311,9 @@ async fn create(state: &AppState, request: CreateProposalRequest) -> Result<Prop
 /// credential from the ledger directory (which a sandboxed agent cannot read).
 fn owner_headers(state: &AppState) -> HeaderMap {
     let dir = state.config.connector_proposals_dir.clone().expect("a ledger dir");
-    let token = load_or_create_approver_token(&dir).expect("approver credential");
+    let token = read_approver_token(&dir)
+        .expect("a readable ledger")
+        .expect("the server created the approver credential at startup");
     let mut headers = HeaderMap::new();
     headers.insert(APPROVER_HEADER, token.parse().unwrap());
     headers
@@ -366,7 +388,7 @@ async fn an_approved_proposal_runs_the_held_call_once_and_a_replay_is_refused() 
 
     let held = create(
         &state,
-        refund_request(&fx, json!({ "amount_usd": 150, "charge": "ch_1" })),
+        refund_request(json!({ "amount_usd": 150, "charge": "ch_1" })),
     )
     .await
     .expect("held");
@@ -423,7 +445,7 @@ async fn an_approved_proposal_runs_the_held_call_once_and_a_replay_is_refused() 
     assert_eq!(show(&state, &held.id).await.execution.state, "executed");
 
     // Two concurrent approvals of a fresh proposal: one wins, the effect is once.
-    let second = create(&state, refund_request(&fx, json!({ "amount_usd": 20 }))).await.unwrap();
+    let second = create(&state, refund_request(json!({ "amount_usd": 20 }))).await.unwrap();
     let (a, b) = tokio::join!(
         approve(&state, owner(), &second.id, None),
         approve(&state, owner(), &second.id, None)
@@ -454,7 +476,7 @@ async fn an_unauthenticated_caller_without_the_approver_credential_cannot_decide
     let state = state(&fx, &refund_action(&fx, false)).await;
     let held = create(
         &state,
-        refund_request(&fx, json!({ "amount_usd": 150, "charge": "ch_1" })),
+        refund_request(json!({ "amount_usd": 150, "charge": "ch_1" })),
     )
     .await
     .expect("held");
@@ -466,7 +488,9 @@ async fn an_unauthenticated_caller_without_the_approver_credential_cannot_decide
     };
     let other_ledger = tempfile::tempdir().unwrap();
     let foreign = {
-        let token = load_or_create_approver_token(other_ledger.path()).unwrap();
+        let dir = other_ledger.path().join("proposals");
+        initialize_ledger(&dir).unwrap();
+        let token = read_approver_token(&dir).unwrap().unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(APPROVER_HEADER, token.parse().unwrap());
         headers
@@ -536,7 +560,7 @@ async fn only_the_chain_may_approve_and_an_over_envelope_spend_escalates() {
     let state = state(&fx, &refund_action(&fx, false)).await;
 
     // $150 is within the finance lead's $200: routed to ana by account.
-    let small = create(&state, refund_request(&fx, json!({ "amount_usd": 150 }))).await.unwrap();
+    let small = create(&state, refund_request(json!({ "amount_usd": 150 }))).await.unwrap();
     assert_eq!(small.routing.chain, ["finance_lead", "founder"]);
     assert_eq!(small.routing.notify_level, Some(0));
     let notices = fx.router.all();
@@ -595,9 +619,7 @@ async fn only_the_chain_may_approve_and_an_over_envelope_spend_escalates() {
 
     // $5000 is routed past ana's envelope straight to the founder level...
     let before = fx.router.all().len();
-    let large = create(&state, refund_request(&fx, json!({ "amount_usd": 5000 })))
-        .await
-        .unwrap();
+    let large = create(&state, refund_request(json!({ "amount_usd": 5000 }))).await.unwrap();
     assert_eq!(large.routing.notify_level, Some(1));
     let routed = fx.router.all();
     assert_eq!(
@@ -659,8 +681,7 @@ async fn only_the_chain_may_approve_and_an_over_envelope_spend_escalates() {
             extension: "cms-publisher".to_string(),
             tool: "cms.publish_post".to_string(),
             arguments: json!({ "slug": "hello" }),
-            workspace_path: fx.workspace.path().to_string_lossy().to_string(),
-            session_id: None,
+            session_id: SESSION.to_string(),
             supporting_documents: vec![],
         },
     )
@@ -670,7 +691,7 @@ async fn only_the_chain_may_approve_and_an_over_envelope_spend_escalates() {
     assert_eq!(post.routing.chain, ["marketing_lead", "founder"]);
     assert!(post.artifact_path.starts_with("departments/marketing/outbox/posts/"));
     // Marketing's lead may not approve a spend; the founder (wildcard) may decide anything.
-    let refund = create(&state, refund_request(&fx, json!({ "amount_usd": 10 }))).await.unwrap();
+    let refund = create(&state, refund_request(json!({ "amount_usd": 10 }))).await.unwrap();
     assert!(matches!(
         approve(&state, principal("acct-mia"), &refund.id, None).await,
         Err(ServerError::Forbidden(_))
@@ -684,7 +705,7 @@ async fn only_the_chain_may_approve_and_an_over_envelope_spend_escalates() {
 async fn a_rejected_proposal_never_runs() {
     let fx = fixture(Some(ORG));
     let state = state(&fx, &refund_action(&fx, false)).await;
-    let held = create(&state, refund_request(&fx, json!({ "amount_usd": 150 }))).await.unwrap();
+    let held = create(&state, refund_request(json!({ "amount_usd": 150 }))).await.unwrap();
 
     assert!(matches!(
         reject(&state, principal("acct-ana"), &held.id, None).await,
@@ -735,7 +756,7 @@ async fn a_rejected_proposal_never_runs() {
 async fn editing_the_artifact_does_not_change_what_an_approval_runs() {
     let fx = fixture(None);
     let state = state(&fx, &refund_action(&fx, false)).await;
-    let held = create(&state, refund_request(&fx, json!({ "amount_usd": 10 }))).await.unwrap();
+    let held = create(&state, refund_request(json!({ "amount_usd": 10 }))).await.unwrap();
     let path = fx.workspace.path().join(&held.artifact_path);
     let forged = std::fs::read_to_string(&path)
         .unwrap()
@@ -750,7 +771,7 @@ async fn editing_the_artifact_does_not_change_what_an_approval_runs() {
     assert!(std::fs::read_to_string(&path).unwrap().contains("## Execution receipt"));
 
     // An artifact replaced by something else is left alone; the effect still stands.
-    let second = create(&state, refund_request(&fx, json!({ "amount_usd": 11 }))).await.unwrap();
+    let second = create(&state, refund_request(json!({ "amount_usd": 11 }))).await.unwrap();
     let second_path = fx.workspace.path().join(&second.artifact_path);
     std::fs::write(&second_path, "# not the proposal\n").unwrap();
     let done = approve(&state, owner(), &second.id, None).await.expect("approved");
@@ -769,12 +790,9 @@ async fn editing_the_artifact_does_not_change_what_an_approval_runs() {
 async fn an_approval_with_nothing_registered_to_run_it_is_refused_unclaimed() {
     let fx = fixture(None);
     let unregistered = state(&fx, &[]).await;
-    let held = create(
-        &unregistered,
-        refund_request(&fx, json!({ "amount_usd": 10 })),
-    )
-    .await
-    .unwrap();
+    let held = create(&unregistered, refund_request(json!({ "amount_usd": 10 })))
+        .await
+        .unwrap();
     let refusal = approve(&unregistered, owner(), &held.id, None)
         .await
         .expect_err("nothing registered");
@@ -802,7 +820,7 @@ async fn a_connector_refusal_is_a_failed_effect_and_is_not_retried() {
     let fx = fixture(None);
     let state = state(&fx, &refund_action(&fx, true)).await;
     fx.stub.answer_with_status(500);
-    let held = create(&state, refund_request(&fx, json!({ "amount_usd": 10 }))).await.unwrap();
+    let held = create(&state, refund_request(json!({ "amount_usd": 10 }))).await.unwrap();
     let done = approve(&state, owner(), &held.id, None).await.expect("decision recorded");
     assert_eq!(done.status, ProposalStatus::Approved);
     assert_eq!(done.execution.state, "failed");
@@ -837,7 +855,7 @@ async fn a_send_that_never_connected_is_retried_by_approving_again() {
         action_for(&format!("http://127.0.0.1:{port}/mcp"), false),
     )];
     let broken = state(&fx, &down).await;
-    let held = create(&broken, refund_request(&fx, json!({ "amount_usd": 10 }))).await.unwrap();
+    let held = create(&broken, refund_request(json!({ "amount_usd": 10 }))).await.unwrap();
     let first = approve(&broken, owner(), &held.id, None).await.expect("decision recorded");
     assert_eq!(first.execution.state, "failed");
     assert_eq!(first.execution.retryable, Some(true));
@@ -866,7 +884,7 @@ async fn a_lost_answer_is_recovered_only_as_the_registration_allows() {
     let state_idempotent = state(&fx, &refund_action(&fx, true)).await;
     let held = create(
         &state_idempotent,
-        refund_request(&fx, json!({ "amount_usd": 10 })),
+        refund_request(json!({ "amount_usd": 10 })),
     )
     .await
     .unwrap();
@@ -890,12 +908,7 @@ async fn a_lost_answer_is_recovered_only_as_the_registration_allows() {
     // Non-idempotent registration, no lookup: ambiguous, and never re-sent blind.
     let fx = fixture(None);
     let state_plain = state(&fx, &refund_action(&fx, false)).await;
-    let held = create(
-        &state_plain,
-        refund_request(&fx, json!({ "amount_usd": 10 })),
-    )
-    .await
-    .unwrap();
+    let held = create(&state_plain, refund_request(json!({ "amount_usd": 10 }))).await.unwrap();
     fx.stub.lose_next_answers(1);
     let done = approve(&state_plain, owner(), &held.id, None).await.expect("decision recorded");
     assert_eq!(done.execution.state, "ambiguous", "{done:?}");
@@ -920,13 +933,12 @@ async fn a_lost_answer_is_recovered_only_as_the_registration_allows() {
 async fn the_gateway_endpoint_refuses_what_is_not_write_gated_and_validates_its_input() {
     let fx = fixture(None);
     let state = state(&fx, &refund_action(&fx, false)).await;
-    let try_create = |extension: &str, tool: &str, arguments: Value, workspace: &FsPath| {
+    let try_create = |extension: &str, tool: &str, arguments: Value, session: &str| {
         let request = CreateProposalRequest {
             extension: extension.to_string(),
             tool: tool.to_string(),
             arguments,
-            workspace_path: workspace.to_string_lossy().to_string(),
-            session_id: None,
+            session_id: session.to_string(),
             supporting_documents: vec![],
         };
         let state = state.clone();
@@ -939,7 +951,7 @@ async fn the_gateway_endpoint_refuses_what_is_not_write_gated_and_validates_its_
         "stripe.payouts.create",
         "stripe.unknown",
     ] {
-        let err = try_create("stripe-finance", tool, json!({}), ws).await.expect_err(tool);
+        let err = try_create("stripe-finance", tool, json!({}), SESSION).await.expect_err(tool);
         assert!(
             matches!(err, ServerError::UnprocessableEntity(_)),
             "{tool}: {err:?}"
@@ -951,18 +963,23 @@ async fn the_gateway_endpoint_refuses_what_is_not_write_gated_and_validates_its_
         json!({ "amount_usd": "150" }),
         json!({ "amount_usd": -1 }),
     ] {
-        let err = try_create("stripe-finance", "stripe.refunds.create", arguments, ws)
-            .await
-            .expect_err("amount");
+        let err = try_create(
+            "stripe-finance",
+            "stripe.refunds.create",
+            arguments,
+            SESSION,
+        )
+        .await
+        .expect_err("amount");
         assert!(matches!(err, ServerError::BadRequest(_)), "{err:?}");
     }
-    // Unknown connector, a name that is not a slug, a relative workspace.
+    // Unknown connector, a name that is not a slug, no session.
     assert!(matches!(
-        try_create("no-such-connector", "x.y", json!({}), ws).await,
+        try_create("no-such-connector", "x.y", json!({}), SESSION).await,
         Err(ServerError::NotFound(_))
     ));
     assert!(matches!(
-        try_create("../stripe-finance", "x.y", json!({}), ws).await,
+        try_create("../stripe-finance", "x.y", json!({}), SESSION).await,
         Err(ServerError::BadRequest(_))
     ));
     assert!(matches!(
@@ -970,7 +987,7 @@ async fn the_gateway_endpoint_refuses_what_is_not_write_gated_and_validates_its_
             "stripe-finance",
             "stripe.refunds.create",
             json!({ "amount_usd": 1 }),
-            FsPath::new("relative/dir")
+            " "
         )
         .await,
         Err(ServerError::BadRequest(_))
@@ -992,15 +1009,14 @@ async fn the_gateway_endpoint_refuses_what_is_not_write_gated_and_validates_its_
 async fn proposals_list_filter_validate_and_are_refused_when_multi_tenant() {
     let fx = fixture(None);
     let state = state(&fx, &refund_action(&fx, false)).await;
-    let refund = create(&state, refund_request(&fx, json!({ "amount_usd": 5 }))).await.unwrap();
+    let refund = create(&state, refund_request(json!({ "amount_usd": 5 }))).await.unwrap();
     let post = create(
         &state,
         CreateProposalRequest {
             extension: "cms-publisher".to_string(),
             tool: "cms.publish_post".to_string(),
             arguments: json!({}),
-            workspace_path: fx.workspace.path().to_string_lossy().to_string(),
-            session_id: None,
+            session_id: SESSION.to_string(),
             supporting_documents: vec![],
         },
     )
@@ -1061,7 +1077,317 @@ async fn proposals_list_filter_validate_and_are_refused_when_multi_tenant() {
         Err(ServerError::NotFound(_))
     ));
     assert!(matches!(
-        create(&multi, refund_request(&fx, json!({ "amount_usd": 1 }))).await,
+        create(&multi, refund_request(json!({ "amount_usd": 1 }))).await,
         Err(ServerError::NotFound(_))
     ));
+}
+
+/// The first proposal on a fresh state directory gives an unauthenticated
+/// caller no credential. The ledger and its approver credential exist before
+/// any request (the server created them when it was built); holding the first
+/// proposal and deciding it with a missing or bogus credential neither creates,
+/// replaces nor reveals one, and decides nothing. A ledger its owner never
+/// initialized is not created by a request either, so the requesting agent can
+/// never be the one that creates the credential (which a sandbox started
+/// before it existed would not hide).
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn the_first_proposal_on_a_fresh_ledger_gives_an_unauthenticated_caller_no_credential() {
+    let fx = fixture(None);
+    let ledger_dir = fx.ledger.path().join("proposals");
+    assert!(!ledger_dir.exists(), "a fresh state directory");
+    let state = state(&fx, &refund_action(&fx, false)).await;
+    let token_path = ledger_dir.join("approver.token");
+    let token = std::fs::read_to_string(&token_path).expect("created when the server was built");
+    assert_eq!(token.trim().len(), 64);
+
+    let held = create(
+        &state,
+        refund_request(json!({ "amount_usd": 150, "charge": "ch_1" })),
+    )
+    .await
+    .expect("the first proposal");
+    let wire = serde_json::to_string(&held).unwrap();
+    assert!(
+        !wire.contains(token.trim()),
+        "the proposal carries no credential"
+    );
+    assert!(!artifact_text(&fx, &held).contains(token.trim()));
+
+    let bogus = |value: &str| {
+        let mut headers = HeaderMap::new();
+        headers.insert(APPROVER_HEADER, value.parse().unwrap());
+        headers
+    };
+    for headers in [
+        HeaderMap::new(),
+        bogus("x"),
+        bogus(&"0".repeat(64)),
+        bogus(&token.trim()[..63]),
+    ] {
+        let decided = approve_proposal(
+            Extension(tenant()),
+            Extension(owner()),
+            State(state.clone()),
+            headers,
+            Path(held.id.clone()),
+            None,
+        )
+        .await;
+        assert!(
+            matches!(decided, Err(ServerError::Forbidden(_))),
+            "{decided:?}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(&token_path).unwrap(),
+        token,
+        "no request replaced the credential"
+    );
+    assert_eq!(show(&state, &held.id).await.status, ProposalStatus::Pending);
+    assert!(fx.stub.calls().is_empty(), "nothing ran");
+
+    // A ledger nobody initialized: requests fail closed and create nothing.
+    std::fs::remove_dir_all(&ledger_dir).unwrap();
+    let refused = create(&state, refund_request(json!({ "amount_usd": 5 }))).await;
+    assert!(refused.is_err(), "{refused:?}");
+    let decided = approve_proposal(
+        Extension(tenant()),
+        Extension(owner()),
+        State(state.clone()),
+        bogus("x"),
+        Path(held.id.clone()),
+        None,
+    )
+    .await;
+    assert!(decided.is_err(), "{decided:?}");
+    assert!(!ledger_dir.exists(), "no request created the ledger");
+    assert!(fx.stub.calls().is_empty());
+}
+
+/// The agent replaces its proposal's artifact before the approval: with a
+/// FIFO (an append that opened or read it blocking would hang the approval)
+/// and with a symlink to a file elsewhere that carries the proposal's marker.
+/// Either way the approval returns, the effect runs once and is recorded in
+/// the ledger, and nothing is written through the replacement.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_replaced_artifact_neither_blocks_nor_redirects_an_approval_and_the_effect_is_recorded() {
+    let fx = fixture(None);
+    let state = state(&fx, &refund_action(&fx, false)).await;
+
+    let held = create(&state, refund_request(json!({ "amount_usd": 150 }))).await.unwrap();
+    let path = fx.workspace.path().join(&held.artifact_path);
+    std::fs::remove_file(&path).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(&path).status().expect("mkfifo runs");
+    assert!(made.success());
+    let done = tokio::time::timeout(
+        Duration::from_secs(60),
+        approve(&state, owner(), &held.id, None),
+    )
+    .await
+    .expect("the approval did not block on the FIFO")
+    .expect("approved");
+    assert_eq!(done.execution.state, "executed", "{:?}", done.execution);
+    assert_eq!(show(&state, &held.id).await.execution.state, "executed");
+    assert_eq!(fx.stub.calls().len(), 1);
+
+    let second = create(&state, refund_request(json!({ "amount_usd": 20 }))).await.unwrap();
+    let path = fx.workspace.path().join(&second.artifact_path);
+    let original = std::fs::read_to_string(&path).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("copied.md");
+    std::fs::write(&target, &original).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    let done = approve(&state, owner(), &second.id, None).await.expect("approved");
+    assert_eq!(done.execution.state, "executed", "{:?}", done.execution);
+    assert_eq!(fx.stub.calls().len(), 2);
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        original,
+        "nothing was appended through the symlink"
+    );
+}
+
+/// A `502`, `503` or `504` from the effect target does not show whether the
+/// call reached the connector behind it: it is recovered like a lost answer,
+/// never recorded as a definite failure. Without an idempotent receiver or a
+/// lookup the effect stays `ambiguous` and is not re-sent, even when approved
+/// again; an idempotent receiver is re-sent under the same key, within the
+/// bound.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_gateway_error_from_the_effect_target_is_ambiguous_and_never_resent_blindly() {
+    let fx = fixture(None);
+    let state = state(&fx, &refund_action(&fx, false)).await;
+    fx.stub.answer_with_status(502);
+    let held = create(&state, refund_request(json!({ "amount_usd": 10 }))).await.unwrap();
+    let done = approve(&state, owner(), &held.id, None).await.expect("decision recorded");
+    assert_eq!(done.status, ProposalStatus::Approved);
+    assert_eq!(done.execution.state, "ambiguous", "{:?}", done.execution);
+    assert!(
+        done.execution.reason.as_deref().is_some_and(|reason| reason.contains("502")),
+        "{:?}",
+        done.execution
+    );
+    assert_eq!(fx.stub.calls().len(), 1);
+    let again = approve(&state, owner(), &held.id, None).await.expect("resumed");
+    assert_eq!(again.execution.state, "ambiguous");
+    assert_eq!(
+        fx.stub.calls().len(),
+        1,
+        "an ambiguous effect is not re-sent"
+    );
+
+    let fx = fixture(None);
+    let state = crate::state(&fx, &refund_action(&fx, true)).await;
+    fx.stub.answer_with_status(503);
+    let held = create(&state, refund_request(json!({ "amount_usd": 10 }))).await.unwrap();
+    let done = approve(&state, owner(), &held.id, None).await.expect("decision recorded");
+    assert_eq!(done.execution.state, "ambiguous", "{:?}", done.execution);
+    let calls = fx.stub.calls();
+    assert_eq!(
+        calls.len(),
+        3,
+        "re-sent to an idempotent receiver, within the bound"
+    );
+    assert!(
+        calls
+            .iter()
+            .all(|call| call.idempotency_key.as_deref() == Some(held.id.as_str())),
+        "every send carried the same key: {calls:?}"
+    );
+}
+
+/// A workspace whose organization configuration does not resolve refuses the
+/// proposal (fail closed), and the refusal does not echo the configuration's
+/// error to the caller, which is the requesting agent: the reason is logged.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn an_unresolvable_org_context_is_refused_without_echoing_its_error() {
+    const DANGLING: &str = r#"
+schema = "ah.org-context.v1"
+
+[[roles]]
+id = "founder"
+grants = ["*"]
+
+[[roles]]
+id = "secret-role-name-xyz"
+grants = ["spend.approve"]
+
+[[people]]
+id = "ana"
+roles = ["secret-role-name-xyz"]
+"#;
+    let fx = fixture(None);
+    // Valid when migrated; then the role definition is renamed, so the person
+    // refers to a role the configuration no longer defines.
+    let config = ah_org_context::migrate_org_toml_to_config(DANGLING)
+        .expect("org migrates")
+        .replace("id = \"secret-role-name-xyz\"", "id = \"renamed-role\"");
+    assert!(config.contains("secret-role-name-xyz"), "{config}");
+    let dir = fx.workspace.path().join(".agents");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.toml"), config).unwrap();
+    let state = state(&fx, &refund_action(&fx, false)).await;
+    let refused = create(&state, refund_request(json!({ "amount_usd": 10 })))
+        .await
+        .expect_err("an unresolvable org refuses");
+    let ServerError::UnprocessableEntity(message) = &refused else {
+        panic!("{refused:?}");
+    };
+    assert!(
+        !message.contains("secret-role-name-xyz"),
+        "the configuration's error reached the caller: {message}"
+    );
+    assert!(message.contains("could not be resolved"), "{message}");
+    assert!(fx.stub.calls().is_empty());
+}
+
+/// Operator decision B: `POST /api/v1/proposals` holds a call only for a live
+/// session this server knows, in the workspace the server recorded for that
+/// session. A caller-supplied `workspace_path` (an old field, or any extra
+/// field) is ignored: the artifact lands in the session's workspace, and the
+/// session's org configuration routes it. A blank id is `400`; an unknown or
+/// ended session `403`; a session that recorded no workspace (or the
+/// projection's `/tmp/workspace` placeholder) `422`. None of the refusals
+/// writes anything or names a path.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_proposal_is_bound_to_a_known_live_session_and_its_recorded_workspace() {
+    let fx = fixture(Some(ORG));
+    let state = state(&fx, &refund_action(&fx, false)).await;
+
+    // A caller naming another directory as the workspace: ignored.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let request: CreateProposalRequest = serde_json::from_value(json!({
+        "extension": "stripe-finance",
+        "tool": "stripe.refunds.create",
+        "arguments": { "amount_usd": 150 },
+        "session_id": SESSION,
+        "workspace_path": elsewhere.path(),
+    }))
+    .expect("an unknown field is accepted and ignored");
+    let held = create(&state, request).await.expect("held for the session");
+    assert_eq!(held.session_id.as_deref(), Some(SESSION));
+    assert!(
+        fx.workspace.path().join(&held.artifact_path).is_file(),
+        "the artifact is in the session's workspace"
+    );
+    assert_eq!(
+        std::fs::read_dir(elsewhere.path()).unwrap().count(),
+        0,
+        "nothing was written where the caller pointed"
+    );
+    // The session workspace's org routed it (ORG has a finance chain).
+    assert!(!held.routing.chain.is_empty(), "{:?}", held.routing);
+
+    let attempt = |session: &str| {
+        let mut request = refund_request(json!({ "amount_usd": 5 }));
+        request.session_id = session.to_string();
+        let state = state.clone();
+        async move { create(&state, request).await }
+    };
+    for blank in ["", "   "] {
+        assert!(
+            matches!(attempt(blank).await, Err(ServerError::BadRequest(_))),
+            "{blank:?}"
+        );
+    }
+    let unknown = attempt("no-such-session").await;
+    let Err(ServerError::Forbidden(message)) = &unknown else {
+        panic!("{unknown:?}");
+    };
+    assert!(message.contains("no-such-session"), "{message}");
+
+    register_session(&state, "ended", "completed", Some(fx.workspace.path())).await;
+    assert!(matches!(
+        attempt("ended").await,
+        Err(ServerError::Forbidden(_))
+    ));
+    register_session(&state, "no-workspace", "running", None).await;
+    let missing = attempt("no-workspace").await;
+    let Err(ServerError::UnprocessableEntity(message)) = &missing else {
+        panic!("{missing:?}");
+    };
+    assert!(!message.contains('/'), "no path in the answer: {message}");
+    let gone = tempfile::tempdir().unwrap();
+    let gone_path = gone.path().to_path_buf();
+    drop(gone);
+    register_session(&state, "gone-workspace", "running", Some(&gone_path)).await;
+    assert!(matches!(
+        attempt("gone-workspace").await,
+        Err(ServerError::UnprocessableEntity(_))
+    ));
+
+    // Only the first proposal was recorded.
+    let listed = list_proposals(State(state.clone()), Query(ProposalListQuery::default()))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(listed.proposals.len(), 1);
+    assert!(fx.stub.calls().is_empty());
 }

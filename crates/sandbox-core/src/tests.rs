@@ -676,6 +676,105 @@ fn test_sandbox_hides_agent_harbor_state() {
     }
 }
 
+/// Department SaaS Connectors M3 review: on a fresh state root (no daemon
+/// ever ran, no connector launch ever created the proposal ledger), a
+/// workload that can write the root cannot plant the approver credential.
+/// The launch creates `connector-proposals/` owner-only before it forks
+/// (`ensure_connector_proposals_dir`), so the sandbox hides it like every
+/// other state entry, and whatever the workload writes there lands in the
+/// hiding tmpfs, never in the directory the daemon will initialize.
+///
+/// The workload first proves the precondition of the attack (it can write
+/// the state root), so the test cannot pass because the root happens to be
+/// read-only. The fixture lives under `target/` for the reason the test above
+/// gives.
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_hides_agent_harbor_state_proposal_ledger_on_a_fresh_root() {
+    let base =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sandbox-core-tests");
+    std::fs::create_dir_all(&base).expect("fixture base");
+    let home = tempfile::tempdir_in(&base).expect("fixture AH_HOME");
+    let root = home.path().canonicalize().expect("canonical fixture");
+    let ledger = root.join("connector-proposals");
+    assert!(
+        !ledger.exists(),
+        "a state root no ledger owner ever initialized"
+    );
+    // The fixture is the launch's daemon directory: the test harness names
+    // its own daemon database (`AH_DAEMON_DB_PATH`), which wins over `AH_HOME`.
+    std::env::set_var("AH_HOME", &root);
+    std::env::set_var("AH_DAEMON_DB_PATH", root.join("daemon.sqlite"));
+
+    let r = root.display();
+    let check_script = format!(
+        r#"
+        set -u
+        echo W > '{r}/writable-probe' || {{ echo "the state root is not writable: the test would be vacuous" >&2; exit 3; }}
+        mkdir -p '{r}/connector-proposals' 2>/dev/null || true
+        echo PLANTED > '{r}/connector-proposals/approver.token' 2>/dev/null || true
+    "#
+    );
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), check_script],
+        working_dir: None,
+        env: vec![],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: false,
+        agentharborfs_overlay: None,
+        agentharborfs_interpose_runtime_dir: None,
+        allow_containers: false,
+        init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
+    };
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: true,
+        ipc_ns: true,
+        net_ns: true,
+        time_ns: false,
+        uid_map: None,
+        gid_map: None,
+    };
+    let result = ProcessManager::with_config(config)
+        .with_namespace_config(namespace_config)
+        .exec_as_pid1();
+    std::env::remove_var("AH_HOME");
+    std::env::remove_var("AH_DAEMON_DB_PATH");
+    if let Err(e) = result {
+        panic!("the sandboxed workload failed: {e}");
+    }
+    assert_eq!(
+        std::fs::read(root.join("writable-probe")).expect("the workload wrote the state root"),
+        b"W\n"
+    );
+    assert!(
+        ledger.is_dir(),
+        "the launch created the ledger directory before it forked"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&ledger).expect("stat").permissions().mode();
+        assert_eq!(
+            mode & 0o777,
+            0o700,
+            "owner-only, as the ledger's owner creates it"
+        );
+    }
+    assert!(
+        !ledger.join("approver.token").exists(),
+        "the workload planted an approver credential in the real ledger"
+    );
+}
+
 /// Verify that the sandbox cannot write to `/etc` (read-only filesystem protection).
 ///
 /// This test validates the M2 verification criterion from Local-Sandboxing-on-Linux.md:

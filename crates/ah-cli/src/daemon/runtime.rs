@@ -1352,6 +1352,21 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // same kind of state: the record of what an approval executes, so it
         // sits beside the database in the set every sandbox hides.
         let connector_proposals_dir = daemon_db_path.with_file_name("connector-proposals");
+        // Created here, owner-only and with its approver credential, before
+        // the daemon can launch or serve any session: a sandbox hides only the
+        // state paths that exist when it starts, so a ledger a request created
+        // later would be visible to the agent that made the request
+        // (`ah_extensions::proposal::ledger`). Building the server repeats this
+        // idempotently; a failure leaves proposals failing closed.
+        if let Err(err) =
+            ah_rest_server::handlers::proposals::initialize_ledger(&connector_proposals_dir)
+        {
+            warn!(
+                path = %connector_proposals_dir.display(),
+                %err,
+                "failed to initialize the connector proposal ledger"
+            );
+        }
         let webui_password_path =
             ah_rest_server::webui_password::password_file_beside(&daemon_db_path);
         let webui_passkey_path =

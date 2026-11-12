@@ -203,7 +203,7 @@ const COMMANDS: &[DocumentedCommand] = &[
     },
     // Department SaaS Connectors M3: the proposals queue and the Connector Tool
     // Gateway. Pinned so the documented filters, `--note` and the gateway's
-    // `--extension`/`--workspace`/`--session` are the flags the binary accepts.
+    // `--extension`/`--session` are the flags the binary accepts.
     DocumentedCommand {
         heading: "ah proposals list",
         argv: &["proposals", "list"],

@@ -251,6 +251,16 @@ pub enum ExecutionState {
         claimed_at: String,
         /// Claims so far (a recovery claims again under the same key).
         attempts: u32,
+        /// The claim's own random token. Only the executor holding it may
+        /// record the outcome ([`ProposalRecord::record_execution`]), so an
+        /// executor whose lease lapsed and was taken over cannot overwrite
+        /// what the newer claim records.
+        #[serde(default)]
+        claim: String,
+        /// How long the claim is held before another approval may take it
+        /// over, in seconds: at least the executor's worst-case send time.
+        #[serde(default = "default_claim_lease_seconds")]
+        lease_seconds: i64,
     },
     /// The receiver answered 2xx: the effect happened exactly once.
     Executed {
@@ -494,6 +504,13 @@ pub enum ExecutionClaimError {
     /// Another executor holds a live claim.
     #[error("proposal {0} is being executed")]
     InProgress(String),
+    /// The claim this executor held lapsed and another approval took the
+    /// effect over: its outcome is not recorded.
+    #[error(
+        "proposal {0}'s execution claim was taken over by a later approval; this attempt's \
+         outcome is not recorded"
+    )]
+    StaleClaim(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -861,22 +878,37 @@ pub fn rfc3339(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-/// A claim older than this with no recorded outcome is taken to belong to an
-/// executor that stopped, and may be resumed (under the same idempotency key).
+/// The shortest claim lease: a claim younger than its lease with no recorded
+/// outcome belongs to a live executor and is not taken over. The REST server
+/// asks for more when its worst-case send time is longer
+/// ([`ProposalRecord::decide`] and [`ProposalRecord::begin_execution`] take the
+/// lease, and never go below this).
 pub const EXECUTION_CLAIM_LEASE_SECONDS: i64 = 120;
+
+fn default_claim_lease_seconds() -> i64 {
+    EXECUTION_CLAIM_LEASE_SECONDS
+}
+
+/// A fresh claim token: 122 random bits from the OS random source.
+fn new_claim_token() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
 
 impl ProposalRecord {
     /// Decide a pending proposal. The caller has already passed
     /// [`authorize_decision`]. Approving also claims the execution
-    /// ([`ExecutionState::Executing`]) in the same transition, so of two
-    /// concurrent approvals exactly one succeeds and the other finds the
-    /// proposal decided.
+    /// ([`ExecutionState::Executing`], with a fresh claim token and a lease of
+    /// `lease_seconds`, at least [`EXECUTION_CLAIM_LEASE_SECONDS`]) in the same
+    /// transition, so of two concurrent approvals exactly one succeeds and the
+    /// other finds the proposal decided. The token is
+    /// [`Self::execution_claim`].
     pub fn decide(
         &mut self,
         approver: &Approver,
         verdict: Verdict,
         note: Option<&str>,
         now: DateTime<Utc>,
+        lease_seconds: i64,
     ) -> Result<(), DecisionError> {
         if self.status != ProposalStatus::Pending {
             return Err(DecisionError::AlreadyDecided {
@@ -896,6 +928,8 @@ impl ProposalRecord {
                 self.execution = ExecutionState::Executing {
                     claimed_at: rfc3339(now),
                     attempts: 1,
+                    claim: new_claim_token(),
+                    lease_seconds: lease_seconds.max(EXECUTION_CLAIM_LEASE_SECONDS),
                 };
             }
             Verdict::Reject => {
@@ -909,11 +943,18 @@ impl ProposalRecord {
     /// Claim the effect of an approved proposal again, to finish what an
     /// earlier attempt left open. Allowed when the earlier attempt never sent
     /// ([`ExecutionState::Failed`] with `retryable`), lost its answer
-    /// ([`ExecutionState::Ambiguous`]) or stopped holding its claim (older than
-    /// [`EXECUTION_CLAIM_LEASE_SECONDS`]); the caller then sends under the
+    /// ([`ExecutionState::Ambiguous`]) or stopped holding its claim (older
+    /// than the lease that claim recorded); the caller then sends under the
     /// same idempotency key, as the registration permits. A proposal whose
     /// effect happened is refused, which is the duplicate-replay guarantee.
-    pub fn begin_execution(&mut self, now: DateTime<Utc>) -> Result<(), ExecutionClaimError> {
+    ///
+    /// The new claim gets a fresh token, so the executor whose claim lapsed
+    /// can no longer record an outcome ([`Self::record_execution`]).
+    pub fn begin_execution(
+        &mut self,
+        now: DateTime<Utc>,
+        lease_seconds: i64,
+    ) -> Result<(), ExecutionClaimError> {
         if self.status != ProposalStatus::Approved {
             return Err(ExecutionClaimError::NotApproved {
                 id: self.id.clone(),
@@ -937,13 +978,14 @@ impl ProposalRecord {
             ExecutionState::Executing {
                 claimed_at,
                 attempts,
+                lease_seconds: held_for,
+                ..
             } => {
                 let claimed = DateTime::parse_from_rfc3339(claimed_at)
                     .map(|time| time.with_timezone(&Utc))
                     .ok();
-                let lapsed = claimed.is_none_or(|claimed| {
-                    (now - claimed).num_seconds() >= EXECUTION_CLAIM_LEASE_SECONDS
-                });
+                let lease = (*held_for).max(EXECUTION_CLAIM_LEASE_SECONDS);
+                let lapsed = claimed.is_none_or(|claimed| (now - claimed).num_seconds() >= lease);
                 if !lapsed {
                     return Err(ExecutionClaimError::InProgress(self.id.clone()));
                 }
@@ -954,13 +996,38 @@ impl ProposalRecord {
         self.execution = ExecutionState::Executing {
             claimed_at: rfc3339(now),
             attempts: attempts.saturating_add(1),
+            claim: new_claim_token(),
+            lease_seconds: lease_seconds.max(EXECUTION_CLAIM_LEASE_SECONDS),
         };
         Ok(())
     }
 
-    /// Record how an execution ended.
-    pub fn record_execution(&mut self, state: ExecutionState) {
-        self.execution = state;
+    /// The token of the live execution claim, if the effect is claimed.
+    pub fn execution_claim(&self) -> Option<&str> {
+        match &self.execution {
+            ExecutionState::Executing { claim, .. } => Some(claim),
+            _ => None,
+        }
+    }
+
+    /// Record how an execution ended, for the executor holding `claim`.
+    ///
+    /// Refused ([`ExecutionClaimError::StaleClaim`], nothing changes) unless
+    /// the effect is still claimed under that token: an executor that
+    /// outlasted its lease, whose claim another approval took over, must not
+    /// overwrite what the newer claim records (an `executed` included).
+    pub fn record_execution(
+        &mut self,
+        claim: &str,
+        state: ExecutionState,
+    ) -> Result<(), ExecutionClaimError> {
+        match &self.execution {
+            ExecutionState::Executing { claim: held, .. } if !held.is_empty() && held == claim => {
+                self.execution = state;
+                Ok(())
+            }
+            _ => Err(ExecutionClaimError::StaleClaim(self.id.clone())),
+        }
     }
 
     /// Whether the effect has a receipt to append to the artifact: it ended,
@@ -1232,85 +1299,6 @@ fn forbidden_reason(reason: ForbiddenReason) -> String {
         ForbiddenReason::Listed => "it is forbidden".to_string(),
         ForbiddenReason::CatchAll => "the connector forbids every non-read-only tool".to_string(),
         ForbiddenReason::Unlisted => "no tier of the policy lists it".to_string(),
-    }
-}
-
-/// The write-gated tier's sink, backed by [`hold_write_gated_call`]: plug it
-/// into [`crate::capability::dispatch_connector_tool`] and a write-gated call
-/// becomes a recorded proposal with its artifact, while the answer the
-/// dispatcher returns is the `proposal_queued` result the agent receives.
-///
-/// The proposals it held, with their notices, are kept for the caller to
-/// publish ([`ProposalGate::take_held`]).
-pub struct ProposalGate<'a> {
-    /// The connector Extension the gated tools belong to.
-    pub extension: &'a str,
-    /// Its `[connector_policy]`.
-    pub policy: &'a ConnectorPolicy,
-    /// The workspace's org context.
-    pub org: &'a OrgContext,
-    /// The ledger proposals are recorded in.
-    pub ledger: &'a ProposalLedger,
-    /// The workspace the artifacts are written under.
-    pub workspace_root: &'a Path,
-    /// The requesting session, when known.
-    pub session_id: Option<&'a str>,
-    held: std::cell::RefCell<Vec<HeldProposal>>,
-}
-
-impl<'a> ProposalGate<'a> {
-    /// A gate for one connector in one workspace.
-    pub fn new(
-        extension: &'a str,
-        policy: &'a ConnectorPolicy,
-        org: &'a OrgContext,
-        ledger: &'a ProposalLedger,
-        workspace_root: &'a Path,
-        session_id: Option<&'a str>,
-    ) -> Self {
-        Self {
-            extension,
-            policy,
-            org,
-            ledger,
-            workspace_root,
-            session_id,
-            held: std::cell::RefCell::new(Vec::new()),
-        }
-    }
-
-    /// The proposals held so far, drained.
-    pub fn take_held(&self) -> Vec<HeldProposal> {
-        std::mem::take(&mut *self.held.borrow_mut())
-    }
-}
-
-impl crate::capability::WriteGateHandler for ProposalGate<'_> {
-    fn hold(
-        &self,
-        rule: &WriteGatedToolRule,
-        call: &crate::capability::ConnectorToolCall<'_>,
-    ) -> Result<Value, String> {
-        let held = hold_write_gated_call(
-            HoldRequest {
-                extension: self.extension,
-                policy: self.policy,
-                tool: &rule.tool,
-                arguments: call.arguments.clone(),
-                session_id: self.session_id,
-                supporting_documents: Vec::new(),
-                workspace_root: self.workspace_root,
-            },
-            &HoldContext {
-                org: self.org,
-                ledger: self.ledger,
-                now: Utc::now(),
-            },
-        )
-        .map_err(|err| err.to_string())?;
-        let answer = held.agent_answer();
-        self.held.borrow_mut().push(held);
-        Ok(answer)
     }
 }
 

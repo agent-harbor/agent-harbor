@@ -27,7 +27,10 @@ use serde::{Deserialize, Serialize};
 ///
 /// The server re-evaluates the connector's `[connector_policy]` itself: the
 /// request only names the connector and the tool, never its tier, so a client
-/// cannot present a write-gated tool as anything else.
+/// cannot present a write-gated tool as anything else. Nor does the request
+/// name the workspace: the server derives it, and with it the organization
+/// context that routes the proposal, from its own record of `session_id`, which
+/// must be a session it knows (an unknown or missing session is refused).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct CreateProposalRequest {
@@ -38,12 +41,9 @@ pub struct CreateProposalRequest {
     /// The tool-call arguments: a JSON object.
     #[serde(default)]
     pub arguments: serde_json::Value,
-    /// The workspace the proposal artifact is written under (an absolute path
-    /// on the server's machine).
-    pub workspace_path: String,
-    /// The requesting session, when known.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
+    /// The requesting session: a session the server knows. The proposal's
+    /// workspace is that session's workspace.
+    pub session_id: String,
     /// Workspace-relative paths of the documents the call cites.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supporting_documents: Vec<String>,

@@ -1681,6 +1681,27 @@ async fn run_create(path: &Path, name: Option<&str>) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    //! Tests of the workspace commands.
+    //!
+    //! Test doubles, and why each is needed:
+    //!
+    //! - `test_approving_proposal_executes_effect_once_with_idempotency_receipt`
+    //!   (Department SaaS Connectors M3) runs the real REST server
+    //!   (`RestHarness`, real handlers over a real database), the Extension
+    //!   store on disk (`$AH_HOME/extensions`), the workspace, the proposal
+    //!   ledger and artifact, the CLI command functions and the REST client
+    //!   between them. Two things stand in. The connector's HTTP endpoint is a
+    //!   local stub MCP server (`ah_extensions::test_support`) that records
+    //!   every `tools/call` and honours `Idempotency-Key`, because "executed
+    //!   once" and "never executed" are claims about the receiver's side of the
+    //!   boundary and only a recording receiver can show them; no SaaS account
+    //!   or external network is involved. And the in-process server is
+    //!   advertised as this home's daemon by a PID file written the way the
+    //!   daemon writes its own, because `ah proposals` presents the approver
+    //!   credential only to the server this machine's daemon PID file names, and
+    //!   a real daemon process would change nothing under test.
+    //! - The other tests describe their own fixtures where they are set up.
+
     use super::*;
     use ah_config_types::policy_floor::ConfigScopeTier;
     use ah_workspace_delta::{DeltaConfig, compute_workspace_delta};
@@ -3448,12 +3469,8 @@ mod tests {
     // Real: the REST server (`RestHarness`, real handlers over a real
     // database), the Extension store on disk (`$AH_HOME/extensions`), the
     // workspace, the proposal ledger and artifact, the CLI command functions and
-    // the REST client between them. Stand-in: the connector's HTTP endpoint is
-    // a local stub MCP server (`ah_extensions::test_support`) that records every
-    // `tools/call` and honours `Idempotency-Key`, because "executed once" and
-    // "never executed" are claims about the receiver's side of the boundary and
-    // only a recording receiver can show them. No SaaS account or external
-    // network is involved.
+    // the REST client between them. The test doubles, and why each is needed,
+    // are in this module's header.
     // -----------------------------------------------------------------------
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3528,12 +3545,63 @@ mod tests {
             server_config,
         )
         .await;
+        // Advertise the server as this home's daemon (see the module header):
+        // `ah proposals approve|reject` present the approver credential only
+        // to the server the daemon PID file names.
+        struct RestorePidFile(Option<std::ffi::OsString>);
+        impl Drop for RestorePidFile {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(previous) => unsafe { std::env::set_var("AH_DAEMON_PID_FILE", previous) },
+                    None => unsafe { std::env::remove_var("AH_DAEMON_PID_FILE") },
+                }
+            }
+        }
+        let _restore_pid_file = RestorePidFile(std::env::var_os("AH_DAEMON_PID_FILE"));
+        let pid_file = home.path().join("daemon.pid");
+        unsafe { std::env::set_var("AH_DAEMON_PID_FILE", &pid_file) };
+        let advertised = url::Url::parse(&harness.rest_url).expect("server URL");
+        ah_server::pidfile::write_pid_file_atomic(
+            &pid_file,
+            &ah_server::pidfile::DaemonPidFile {
+                pid: std::process::id(),
+                version: "test".to_string(),
+                started_at: "2026-11-07T00:00:00Z".to_string(),
+                control_sock: home.path().join("daemon.sock"),
+                rest: Some(ah_server::pidfile::RestEndpoint {
+                    host: advertised.host_str().expect("host").to_string(),
+                    port: advertised.port().expect("port"),
+                }),
+                fleet: None,
+                acp_sock: None,
+                task_manager_sock: None,
+                commit: None,
+                log_file: None,
+                database: ah_local_db::Database::default_daemon_path().ok(),
+                build: None,
+            },
+        )
+        .expect("PID file");
         let target = || RestTargetArgs {
             server: Some(harness.rest_url.clone()),
             ..RestTargetArgs::default()
         };
         let config: crate::config::Config =
             serde_json::from_value(serde_json::json!({})).expect("default config");
+
+        // The requesting session, registered with the server the way a launch
+        // registers it with the daemon: the server takes the proposal's
+        // workspace from this record (operator decision B).
+        let mut session =
+            ah_local_db::SessionRecord::new("session-ws", "running", "2026-11-08T00:00:00Z");
+        session.workspace_path = Some(workspace.path().to_string_lossy().into_owned());
+        ah_local_db::SessionStore::for_database(
+            &harness.db,
+            &ah_local_db::TenantContext::default(),
+        )
+        .insert(&session)
+        .await
+        .expect("session row");
 
         // The gateway holds the refund: the connector is not called.
         let client = ah_rest_client::RestClient::from_url(
@@ -3546,8 +3614,7 @@ mod tests {
                 extension: "stripe-finance".to_string(),
                 tool: "stripe.refunds.create".to_string(),
                 arguments: serde_json::json!({ "amount_usd": 150, "charge": "ch_ws" }),
-                workspace_path: workspace.path().to_string_lossy().into_owned(),
-                session_id: Some("session-ws".to_string()),
+                session_id: "session-ws".to_string(),
                 supporting_documents: vec![],
             })
             .await

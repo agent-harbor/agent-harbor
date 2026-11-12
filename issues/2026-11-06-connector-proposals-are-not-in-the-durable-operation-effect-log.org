@@ -1,0 +1,64 @@
+#+TITLE: Approved connector proposals are not recorded in the durable operation effect log
+
+* Issue
+  :PROPERTIES:
+  :status: in_progress decided 2026-11-08 (operator decision A): an ah-local-db proposals table; M3 batch 2
+  :recorded: 2026-11-06
+  :observed_in: agent-harbor @ 7a45d4d9b
+  :area: crates/ah-rest-server/src/handlers/proposals.rs, crates/ah-extensions/src/proposal/ledger.rs, crates/ah-local-db/
+  :specs: [[file:../specs/Department-SaaS-Connectors.md][Department-SaaS-Connectors.md]] § Approval Proposals; [[file:../specs/Graph-Workflows.md][Graph-Workflows.md]] GW2
+  :END:
+
+* Observed
+
+  The M3 milestone text
+  (=milestones/2026-10-22-Department-SaaS-Connectors.milestones.org=,
+  "Implementation Details") says the write-gated proposal queue integrates
+  with "the durable operation effect log (=crates/ah-local-db/=)". An
+  approved proposal is performed through the GW2 integration-effect executor
+  (=operation_effects::send= and =lookup=, with the operator's
+  =[operations.integration-actions]= registry), but nothing is written to
+  =task_operations=. The durable record of a proposal and its execution
+  receipt is one JSON file per proposal in the proposal ledger directory
+  beside the daemon database, plus the receipt appended to the Markdown
+  artifact.
+
+* Expected
+
+  [[file:../specs/Department-SaaS-Connectors.md][Department-SaaS-Connectors.md]] § "Approval Proposals" > "Scope" (as
+  amended by the M3 work) states the ledger is the record and that the
+  =task_operations= row is not written. [[file:../specs/Graph-Workflows.md][Graph-Workflows.md]] GW2 owns the
+  operation log. Which store should be authoritative was not specified.
+
+  Decided 2026-11-08 by the operator (relayed by fm-mgr), decision A: option
+  (b) below, an =ah-local-db= proposals/effects table with SQLite and
+  Postgres migrations, with the hosted row-level-security question decided
+  and specified within M3. The implementation is the second batch of M3
+  (=milestones/2026-10-22-Department-SaaS-Connectors.milestones.org=, M3);
+  until it lands the ledger file stays the record.
+
+* Evidence
+
+  =rg task_operations crates/ah-rest-server/src/handlers/proposals.rs= finds
+  nothing. A direct launch (=ah claude --with stripe-finance=) has no task,
+  so no =integration= task operation can own the effect there.
+
+* Suggested direction
+
+  Options with their costs: (a) keep the ledger file (single-operator only,
+  no migration, not queryable with SQL, not covered by hosted RLS); (b) add a
+  =connector_proposals= table (a migration for both SQL dialects and a hosted
+  row-level-security decision, which also brings backups and querying); (c)
+  bind each proposal to a task-bound =integration= operation, which does not
+  fit a direct launch without a task. Whichever is chosen, the ledger's locked
+  claim-then-record state machine must be preserved, including the claim
+  token that keeps an executor whose lease lapsed from recording over a newer
+  claim.
+
+* Related
+
+  - The sibling issue on caller-supplied proposal workspaces
+    (=2026-11-06-connector-proposal-workspace-and-org-context-are-caller-supplied=),
+    closed by operator decision B in M3: the server now derives the workspace
+    from the requesting session.
+  - [[file:../milestones/2026-10-22-Department-SaaS-Connectors.milestones.org][Department-SaaS-Connectors milestones]], M3 scope judgments.

@@ -13,6 +13,15 @@
 //! connector's declared MCP server with [`wrap_connector_servers`] before it is
 //! handed to the agent.
 //!
+//! What this binds is the agent's **MCP** route to the connector. Until the
+//! credential broker placeholders exist (`specs/Department-SaaS-Connectors.md`
+//! §"The interceptor", "What the gateway binds today"; M7), a launch resolves
+//! an Extension's credentials to their cleartext secrets in the sandbox, so a
+//! process that reads one could reach the SaaS API without this gateway. A
+//! connector with write-gated tools that declares a credential is therefore
+//! refused outright ([`refuse_cleartext_write_gated_credentials`]), and so is
+//! one launched without a session ([`require_session_for_write_gated`]).
+//!
 //! The wrapper fails closed: a connector server the proxy cannot sit in front of
 //! (an `http`/`sse` endpoint, or a stdio entry with no command) refuses the
 //! launch, and so does a launch from a process that cannot name an `ah`
@@ -54,6 +63,101 @@ pub enum GatewayLaunchError {
          Connector Tool Gateway ({0})"
     )]
     NoExecutable(String),
+    /// A connector with write-gated tools declares a credential that this
+    /// launch would put into the sandbox in cleartext
+    /// ([`refuse_cleartext_write_gated_credentials`]).
+    #[error(
+        "refusing to launch: connector '{extension}' has write-gated tools and declares the \
+         credential '{credential}', which a launch today injects into the agent's sandbox in \
+         cleartext. A process in the sandbox holding it could call the SaaS API directly and \
+         perform a write-gated effect without an approval. Write-gated connectors with \
+         credentials are refused until credential brokering (Department SaaS Connectors M7) \
+         keeps the secret out of the sandbox; launch the connector without its write-gated \
+         tools, or without the credential"
+    )]
+    CleartextWriteGatedCredential {
+        /// The connector Extension.
+        extension: String,
+        /// The first credential it declares.
+        credential: String,
+    },
+    /// A connector with write-gated tools is launched without a session the
+    /// daemon knows ([`require_session_for_write_gated`]).
+    #[error(
+        "refusing to launch: connector '{extension}' has write-gated tools, and this launch has \
+         no Agent Harbor session id. A write-gated call is held as an approval proposal for the \
+         session that made it, and the daemon refuses a proposal without a session it knows. \
+         Launch through `ah <agent>` (which registers the session with the local daemon) or \
+         pass `--session-id` / AH_SESSION_ID naming a session the daemon knows"
+    )]
+    NoSession {
+        /// The connector Extension.
+        extension: String,
+    },
+}
+
+/// Whether `manifest` is a connector with at least one write-gated tool.
+fn has_write_gated_tools(manifest: &ExtraManifest) -> bool {
+    manifest
+        .connector_policy
+        .as_ref()
+        .is_some_and(|policy| !policy.write_gated_tools.is_empty())
+}
+
+/// Refuse a launch of a connector with write-gated tools that has no session
+/// id (`specs/Department-SaaS-Connectors.md` §"Approval Proposals", "Which
+/// workspace").
+///
+/// The server holds a write-gated call only for a session it knows, and takes
+/// the proposal's workspace from its own record of that session (operator
+/// decision B). A launch without a session could never hold a call, so it is
+/// refused up front with a clear reason instead of failing every write-gated
+/// call later. A blank id counts as none. Whether the id names a session the
+/// daemon knows is the server's check, at `POST /api/v1/proposals`.
+pub fn require_session_for_write_gated<'m>(
+    manifests: impl IntoIterator<Item = (&'m str, &'m ExtraManifest)>,
+    session: Option<&str>,
+) -> Result<(), GatewayLaunchError> {
+    if session.is_some_and(|id| !id.trim().is_empty()) {
+        return Ok(());
+    }
+    match manifests.into_iter().find(|(_, manifest)| has_write_gated_tools(manifest)) {
+        Some((name, _)) => Err(GatewayLaunchError::NoSession {
+            extension: name.to_string(),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Refuse a launch that would put a write-gated connector's credential into
+/// the sandbox in cleartext (`specs/Department-SaaS-Connectors.md` §"The
+/// interceptor", "Write-gated connectors with credentials are refused").
+///
+/// Until credential brokering exists (the milestone plan's M7), every
+/// `[[credentials]]` entry a launched Extension declares is resolved to its
+/// secret and handed to the sandbox (an environment variable, a file or a
+/// keychain entry). For a connector with `write_gated_tools` that would make
+/// the write gate decorative: the agent's MCP route goes through the gateway,
+/// but any process in the sandbox could read the secret and call the SaaS API
+/// itself. So such a connector is refused outright, on both launch paths,
+/// before anything is translated or materialized. A connector with only
+/// read-only and forbidden tools, or with write-gated tools and no declared
+/// credential, launches as before.
+pub fn refuse_cleartext_write_gated_credentials<'m>(
+    manifests: impl IntoIterator<Item = (&'m str, &'m ExtraManifest)>,
+) -> Result<(), GatewayLaunchError> {
+    for (name, manifest) in manifests {
+        if !has_write_gated_tools(manifest) {
+            continue;
+        }
+        if let Some(credential) = manifest.credentials.first() {
+            return Err(GatewayLaunchError::CleartextWriteGatedCredential {
+                extension: name.to_string(),
+                credential: credential.name.clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The `ah` executable that runs the gateway: the current executable when it is
@@ -112,14 +216,16 @@ pub fn connector_servers<'m>(
 ///
 /// `connectors` maps each connector Extension to the names of its declared MCP
 /// servers ([`connector_servers`]). A listed server in `servers` is rewritten to
-/// run `<ah> extensions connector-gateway --extension <ext> --workspace <dir> --
-/// <its command> <its args>`, keeping its environment. A server that is not a
-/// connector's is left alone.
+/// run `<ah> extensions connector-gateway --extension <ext> [--session <id>] --
+/// <its command> <its args>`, keeping its environment. The session id, when the
+/// launch has one, is what every proposal the gateway holds is bound to: the
+/// server takes the proposal's workspace from its record of that session, so no
+/// workspace is passed. A server that is not a connector's is left alone.
 pub fn wrap_connector_servers(
     servers: &mut [McpServerConfig],
     connectors: &[(String, Vec<String>)],
     ah_executable: &Path,
-    workspace: &Path,
+    session: Option<&str>,
 ) -> Result<(), GatewayLaunchError> {
     for server in servers.iter_mut() {
         let Some((extension, _)) = connectors
@@ -132,14 +238,11 @@ pub fn wrap_connector_servers(
             (McpTransportType::Stdio | McpTransportType::Local, Some(command)) => {
                 let mut args: Vec<String> =
                     GATEWAY_SUBCOMMAND.iter().map(ToString::to_string).collect();
-                args.extend([
-                    "--extension".to_string(),
-                    extension.clone(),
-                    "--workspace".to_string(),
-                    workspace.to_string_lossy().into_owned(),
-                    "--".to_string(),
-                    command.clone(),
-                ]);
+                args.extend(["--extension".to_string(), extension.clone()]);
+                if let Some(session) = session {
+                    args.extend(["--session".to_string(), session.to_string()]);
+                }
+                args.extend(["--".to_string(), command.clone()]);
                 args.extend(server.args.take().unwrap_or_default());
                 server.command = Some(ah_executable.to_string_lossy().into_owned());
                 server.args = Some(args);
@@ -197,7 +300,7 @@ mod tests {
             &mut servers,
             &connectors,
             Path::new("/opt/ah"),
-            Path::new("/ws"),
+            Some("session-7"),
         )
         .unwrap();
         assert_eq!(servers[0].command.as_deref(), Some("/opt/ah"));
@@ -208,8 +311,8 @@ mod tests {
                 "connector-gateway",
                 "--extension",
                 "stripe-finance",
-                "--workspace",
-                "/ws",
+                "--session",
+                "session-7",
                 "--",
                 "ah-mcp-connector",
                 "stripe",
@@ -238,13 +341,8 @@ mod tests {
             server("stripe", McpTransportType::Stdio, None),
         ] {
             let mut servers = vec![bad];
-            let err = wrap_connector_servers(
-                &mut servers,
-                &connectors,
-                Path::new("/opt/ah"),
-                Path::new("/ws"),
-            )
-            .expect_err("not proxyable");
+            let err = wrap_connector_servers(&mut servers, &connectors, Path::new("/opt/ah"), None)
+                .expect_err("not proxyable");
             assert_eq!(
                 err,
                 GatewayLaunchError::UnproxiableServer {
@@ -253,6 +351,79 @@ mod tests {
                 }
             );
         }
+    }
+
+    /// `STRIPE_FINANCE_TOML` with a declared credential.
+    fn with_credential(manifest: &str) -> String {
+        format!(
+            "{manifest}\n[[credentials]]\nname = \"stripe-api-key\"\nkind = \"api_key\"\ninject_as = {{ env = \"STRIPE_API_KEY\" }}\n"
+        )
+    }
+
+    #[test]
+    fn a_write_gated_connector_with_a_credential_is_refused_until_brokering_exists() {
+        use crate::test_support::MERCURY_TREASURY_TOML;
+        let gated: ExtraManifest = toml::from_str(&with_credential(STRIPE_FINANCE_TOML)).unwrap();
+        let err = refuse_cleartext_write_gated_credentials([("stripe-finance", &gated)])
+            .expect_err("a write-gated connector with a cleartext credential");
+        assert_eq!(
+            err,
+            GatewayLaunchError::CleartextWriteGatedCredential {
+                extension: "stripe-finance".to_string(),
+                credential: "stripe-api-key".to_string(),
+            }
+        );
+        let message = err.to_string();
+        assert!(message.contains("stripe-finance"), "{message}");
+        assert!(message.contains("cleartext"), "{message}");
+        assert!(message.contains("M7"), "{message}");
+
+        // Without a credential, or without write-gated tools, it launches.
+        let no_credential: ExtraManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
+        let read_only: ExtraManifest =
+            toml::from_str(&with_credential(MERCURY_TREASURY_TOML)).unwrap();
+        refuse_cleartext_write_gated_credentials([
+            ("stripe-finance", &no_credential),
+            ("mercury-brex-treasury", &read_only),
+        ])
+        .expect("nothing to refuse");
+
+        // One refused connector refuses the whole launch, wherever it sits.
+        assert!(
+            refuse_cleartext_write_gated_credentials([
+                ("mercury-brex-treasury", &read_only),
+                ("stripe-finance", &gated),
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_write_gated_connector_without_a_session_is_refused() {
+        use crate::test_support::MERCURY_TREASURY_TOML;
+        let gated: ExtraManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
+        let read_only: ExtraManifest = toml::from_str(MERCURY_TREASURY_TOML).unwrap();
+        for session in [None, Some(""), Some("  ")] {
+            let err = require_session_for_write_gated(
+                [
+                    ("mercury-brex-treasury", &read_only),
+                    ("stripe-finance", &gated),
+                ],
+                session,
+            )
+            .expect_err("no session");
+            assert_eq!(
+                err,
+                GatewayLaunchError::NoSession {
+                    extension: "stripe-finance".to_string()
+                },
+                "{session:?}"
+            );
+        }
+        require_session_for_write_gated([("stripe-finance", &gated)], Some("s-1"))
+            .expect("a session id");
+        require_session_for_write_gated([("mercury-brex-treasury", &read_only)], None)
+            .expect("a read-only connector needs no session");
     }
 
     #[test]

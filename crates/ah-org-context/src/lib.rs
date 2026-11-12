@@ -3141,14 +3141,18 @@ roles = ["r1"]
     // Department SaaS Connectors M3: write-gated proposals meet the org
     // context's escalation chain and spend envelopes.
     //
-    // The tool gateway is `ah_extensions::capability::dispatch_connector_tool`
-    // with the real proposal gate (`ah_extensions::proposal::ProposalGate`) on
-    // the write-gated tier, a real temporary workspace and ledger, the real
-    // `finance-and-legal` Workspace Template's org sections and a real manifest
-    // schema. The "external connector" is a local stub MCP server that records
-    // every `tools/call` (justification: `ah_extensions::test_support`): the
-    // claim under test is that the external API is never called for a
-    // write-gated tool, which only the connector's side can show.
+    // A write-gated call is held the way the server's gateway endpoint
+    // (`POST /api/v1/proposals`) holds it: the connector policy's decision
+    // (`ah_extensions::capability::evaluate_connector_tool`, the one the stdio
+    // interceptor takes before it declines to forward the call) and then
+    // `ah_extensions::proposal::hold_write_gated_call`, over a real temporary
+    // workspace and ledger, the real `finance-and-legal` Workspace Template's
+    // org sections and a real manifest schema. Nothing is a test double. That
+    // the held call never reaches the connector is the interceptor's claim,
+    // tested against a recording connector in `ah-cli`
+    // (`test_connector_gateway_allows_read_only_and_rejects_forbidden_tools`);
+    // here no route to a connector exists at all, which is the production
+    // shape of the server half.
     // -----------------------------------------------------------------------
 
     /// A multi-level org: a finance lead with a $200 envelope under a founder
@@ -3199,24 +3203,20 @@ founder = { monthly_usd = "unlimited" }
         // The dev-dependency on ah-extensions (which depends on this crate) brings
         // a second compiled copy of this crate: the proposal API takes ITS
         // `OrgContext`, so the test builds its orgs through that copy.
+        use ah_extensions::ConnectorPolicy;
         use ah_extensions::ah_org_context::{OrgContext as ExtOrg, parse_lenient as ext_parse};
-        use ah_extensions::capability::{
-            ConnectorToolCall, ConnectorToolDispatch, dispatch_connector_tool,
-        };
+        use ah_extensions::capability::{ConnectorToolDecision, evaluate_connector_tool};
         use ah_extensions::proposal::{
-            NoticeRecipient, ProposalGate, ProposalLedger, ProposalStatus, RoutingOutcome,
-            is_proposal_id,
+            HeldProposal, HoldContext, HoldRequest, NoticeRecipient, ProposalError, ProposalLedger,
+            ProposalStatus, RoutingOutcome, hold_write_gated_call, is_proposal_id,
         };
         use ah_extensions::test_support::{
-            CMS_PUBLISHER_TOML, STRIPE_FINANCE_TOML, StubMcpBackend, StubMcpServer,
-            connector_policy,
+            CMS_PUBLISHER_TOML, STRIPE_FINANCE_TOML, connector_policy,
         };
 
         let workspace = tempfile::tempdir().unwrap();
         let ledger_dir = tempfile::tempdir().unwrap();
-        let ledger = ProposalLedger::open(ledger_dir.path().join("proposals")).unwrap();
-        let connector = StubMcpServer::start();
-        let backend = StubMcpBackend::new(connector.addr());
+        let ledger = ProposalLedger::create(ledger_dir.path().join("proposals")).unwrap();
         let stripe = connector_policy(STRIPE_FINANCE_TOML);
         let cms = connector_policy(CMS_PUBLISHER_TOML);
 
@@ -3230,45 +3230,51 @@ founder = { monthly_usd = "unlimited" }
         .expect("template org resolves");
         let multi_level = ext_parse(PROPOSAL_ORG).expect("multi-level org");
 
-        let invoke = |policy, org: &ExtOrg, extension: &str, tool: &str, arguments: Value| {
-            let gate = ProposalGate::new(
-                extension,
-                policy,
-                org,
-                &ledger,
-                workspace.path(),
-                Some("s-1"),
+        let invoke = |policy: &ConnectorPolicy,
+                      org: &ExtOrg,
+                      extension: &str,
+                      tool: &str,
+                      arguments: Value|
+         -> Result<HeldProposal, ProposalError> {
+            // The interceptor holds (does not forward) exactly the calls the
+            // policy classifies as write-gated.
+            assert!(
+                matches!(
+                    evaluate_connector_tool(policy, tool),
+                    ConnectorToolDecision::WriteGated(_)
+                ),
+                "{tool} is write-gated"
             );
-            let outcome = dispatch_connector_tool(
-                policy,
-                &ConnectorToolCall {
+            hold_write_gated_call(
+                HoldRequest {
+                    extension,
+                    policy,
                     tool,
-                    arguments: &arguments,
+                    arguments,
+                    session_id: Some("s-1"),
+                    supporting_documents: Vec::new(),
+                    workspace_root: workspace.path(),
                 },
-                &backend,
-                &gate,
-            );
-            (outcome, gate.take_held())
+                &HoldContext {
+                    org,
+                    ledger: &ledger,
+                    now: chrono::Utc::now(),
+                },
+            )
         };
 
         // 1. A refund within the owner's envelope (template org).
-        let (outcome, mut held) = invoke(
+        let refund = invoke(
             &stripe,
             &template_org,
             "stripe-finance",
             "stripe.refunds.create",
             json!({ "amount_usd": 150, "charge": "ch_1" }),
-        );
-        let ConnectorToolDispatch::Held(answer) = outcome else {
-            panic!("a write-gated tool is held, got {outcome:?}");
-        };
+        )
+        .expect("a write-gated tool is held");
+        // What the agent is told instead of the tool's result.
+        let answer = refund.agent_answer();
         assert_eq!(answer["status"], "proposal_queued");
-        assert_eq!(
-            connector.calls().len(),
-            0,
-            "the external API was not called"
-        );
-        let refund = held.remove(0);
         assert_eq!(answer["proposal_id"], refund.record.id.as_str());
         assert!(is_proposal_id(&refund.record.id));
         // The proposal is a Markdown file in departments/<dept>/outbox/.
@@ -3313,18 +3319,14 @@ founder = { monthly_usd = "unlimited" }
 
         // 2. A refund above the template owner's $200 envelope: held, but no
         //    one in the chain can approve it, and the artifact says so.
-        let (outcome, mut held) = invoke(
+        let big = invoke(
             &stripe,
             &template_org,
             "stripe-finance",
             "stripe.refunds.create",
             json!({ "amount_usd": 5000 }),
-        );
-        assert!(
-            matches!(outcome, ConnectorToolDispatch::Held(_)),
-            "{outcome:?}"
-        );
-        let big = held.remove(0);
+        )
+        .expect("held even when no envelope covers it");
         assert_eq!(
             big.record.routing.outcome,
             RoutingOutcome::EnvelopeExhausted
@@ -3337,14 +3339,14 @@ founder = { monthly_usd = "unlimited" }
 
         // 3. A multi-level chain: the same $5000 escalates past the finance
         //    lead's $200 envelope to the founder, and only the founder is told.
-        let (_, mut held) = invoke(
+        let escalated = invoke(
             &stripe,
             &multi_level,
             "stripe-finance",
             "stripe.refunds.create",
             json!({ "amount_usd": 5000 }),
-        );
-        let escalated = held.remove(0);
+        )
+        .expect("held");
         assert_eq!(escalated.record.routing.chain, ["finance_lead", "founder"]);
         assert_eq!(escalated.record.routing.notify_level, Some(1));
         assert_eq!(
@@ -3352,14 +3354,14 @@ founder = { monthly_usd = "unlimited" }
             [NoticeRecipient::User("acct-zed".to_string())]
         );
         // ...while $150 stays with the finance lead.
-        let (_, mut held) = invoke(
+        let within = invoke(
             &stripe,
             &multi_level,
             "stripe-finance",
             "stripe.refunds.create",
             json!({ "amount_usd": 150 }),
-        );
-        let within = held.remove(0);
+        )
+        .expect("held");
         assert_eq!(within.record.routing.notify_level, Some(0));
         assert_eq!(
             within.notices.iter().map(|n| n.recipient.clone()).collect::<Vec<_>>(),
@@ -3367,18 +3369,15 @@ founder = { monthly_usd = "unlimited" }
         );
 
         // 4. cms.publish_post routes to publication.approve with no amount.
-        let (outcome, mut held) = invoke(
+        let post = invoke(
             &cms,
             &multi_level,
             "cms-publisher",
             "cms.publish_post",
             json!({ "slug": "hi" }),
-        );
-        assert!(
-            matches!(outcome, ConnectorToolDispatch::Held(_)),
-            "{outcome:?}"
-        );
-        let post = held.remove(0);
+        )
+        .expect("held");
+        assert_eq!(post.agent_answer()["status"], "proposal_queued");
         assert!(post.record.artifact_path.starts_with("departments/marketing/outbox/posts/"));
         assert_eq!(post.record.approval_category, "publication.approve");
         assert_eq!(post.record.amount_usd, None);
@@ -3390,7 +3389,7 @@ founder = { monthly_usd = "unlimited" }
 
         // 5. A refund with no amount is refused rather than checked against
         //    nothing, and leaves no artifact: five proposals exist, no more.
-        let (outcome, held) = invoke(
+        let outcome = invoke(
             &stripe,
             &multi_level,
             "stripe-finance",
@@ -3398,25 +3397,15 @@ founder = { monthly_usd = "unlimited" }
             json!({ "charge": "ch_2" }),
         );
         assert!(
-            matches!(
-                &outcome,
-                ConnectorToolDispatch::Failed {
-                    tier: "write_gated",
-                    ..
-                }
-            ),
-            "{outcome:?}"
+            matches!(&outcome, Err(ProposalError::Amount(_))),
+            "{:?}",
+            outcome.map(|held| held.record.id)
         );
-        assert!(held.is_empty());
 
-        // Nothing reached the connector in any of it; every proposal is
-        // pending in the ledger and its artifact exists.
-        assert_eq!(connector.calls().len(), 0);
-        assert_eq!(connector.effect_count(), 0);
+        // Every proposal is pending in the ledger and its artifact exists.
         let recorded: Vec<_> = ledger.list().unwrap().into_iter().map(|r| r.unwrap()).collect();
         assert_eq!(recorded.len(), 5);
         assert!(recorded.iter().all(|r| r.status == ProposalStatus::Pending));
         assert!(recorded.iter().all(|r| workspace.path().join(&r.artifact_path).is_file()));
-        connector.shutdown();
     }
 }

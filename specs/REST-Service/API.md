@@ -1841,7 +1841,6 @@ with the operator's credentials, as for `integration` operations
   "extension": "stripe-finance",
   "tool": "stripe.refunds.create",
   "arguments": { "amount_usd": 150, "charge": "ch_123" },
-  "workspace_path": "/home/ana/work/books",
   "session_id": "01HVZ6K9T1N8S6M3V3Q3F0X5B7",
   "supporting_documents": ["departments/finance/inbox/stripe/ch_123.json"]
 }
@@ -1850,10 +1849,18 @@ with the operator's credentials, as for `integration` operations
 The request names the connector and the tool, never the tool's tier: the server
 loads the connector's `[connector_policy]` from its own Extension store and
 re-evaluates it, so a client cannot present a write-gated tool as another kind.
+The request names no workspace either: `session_id` is required and must name a
+live session the server knows in the caller's tenant, and the proposal is held in
+the workspace the server recorded for that session, routed by that workspace's
+org configuration (a `workspace_path` a caller sends is ignored). A blank
+`session_id` is `400`, an unknown or ended session `403`, and a session with no
+recorded workspace directory `422`; none of these answers names a path.
 Anything that is not a write-gated tool of that connector is `422`; an
 `amount_field` that yields no JSON number (missing, `null`, a string, negative)
 is `400`, because a spend that cannot be measured cannot be checked against an
-envelope. The answer is `201`, the structured result the agent receives in place
+envelope. A workspace whose `[org]` configuration does not resolve is `422`; the
+configuration's error is logged by the server, not returned to the caller (the
+requesting agent). The answer is `201`, the structured result the agent receives in place
 of the tool's own:
 
 ```json
@@ -1902,7 +1909,10 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   `X-AH-Proposal-Approver` header (the `approver.token` file of the proposal
   ledger directory, which every sandbox hides); without it the decision is `403`
   and nothing changes, so a sandboxed agent that reaches the API unauthenticated
-  cannot approve or reject its own proposal.
+  cannot approve or reject its own proposal. The server only reads the
+  credential: it is created with the ledger by its owner before any session
+  can launch (the daemon at startup), never by a request, and a request against
+  a ledger that does not exist fails without creating it.
 - **Over the envelope is escalation, not approval.** Approving above the caller's
   envelope is `403` and is recorded on the proposal (`escalations[]`); the next
   chain level whose envelope covers the amount is sent a `DraftApproval`
@@ -1918,10 +1928,17 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   `409`; so is an approval of one already executed. A lost answer is recovered
   only as the registration allows (re-sent under the same key to an `idempotent`
   receiver, or looked up through its `reconcile-url`); otherwise the effect is
-  `ambiguous` and **is not re-sent**, because that could do it twice.
+  `ambiguous` and **is not re-sent**, because that could do it twice. A `502`,
+  `503` or `504` answer is treated as a lost answer, not as a failure: a gateway
+  in front of the connector may have forwarded the call. Each claim of the
+  effect has a random token and a lease of at least the executor's worst-case
+  send time; an approval whose claim lapsed and was taken over cannot record its
+  outcome over the newer claim's, and answers `409`.
 - **The artifact.** `departments/<dept>/outbox/…/prop_<ULID>.md` is the
   human-readable view. The decision and the execution receipt are appended to
-  it. What runs is the call recorded in the server's own proposal ledger
+  it after the effect has run and its outcome is in the ledger, through one
+  handle that refuses a symlink, a FIFO and a multiply linked file; an append
+  that fails or stalls is logged and never delays or changes the effect. What runs is the call recorded in the server's own proposal ledger
   (`connector-proposals/`, hidden from sandboxes), never the workspace file, which
   the requesting agent can edit.
 

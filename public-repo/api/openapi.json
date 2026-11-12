@@ -6667,11 +6667,11 @@
       },
       "CreateProposalRequest": {
         "type": "object",
-        "description": "Hold a write-gated tool call (`POST /api/v1/proposals`).\n\nThe server re-evaluates the connector's `[connector_policy]` itself: the\nrequest only names the connector and the tool, never its tier, so a client\ncannot present a write-gated tool as anything else.",
+        "description": "Hold a write-gated tool call (`POST /api/v1/proposals`).\n\nThe server re-evaluates the connector's `[connector_policy]` itself: the\nrequest only names the connector and the tool, never its tier, so a client\ncannot present a write-gated tool as anything else. Nor does the request\nname the workspace: the server derives it, and with it the organization\ncontext that routes the proposal, from its own record of `session_id`, which\nmust be a session it knows (an unknown or missing session is refused).",
         "required": [
           "extension",
           "tool",
-          "workspace_path"
+          "session_id"
         ],
         "properties": {
           "arguments": {
@@ -6682,11 +6682,8 @@
             "description": "The connector Extension (`stripe-finance`)."
           },
           "session_id": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The requesting session, when known."
+            "type": "string",
+            "description": "The requesting session: a session the server knows. The proposal's\nworkspace is that session's workspace."
           },
           "supporting_documents": {
             "type": "array",
@@ -6698,10 +6695,6 @@
           "tool": {
             "type": "string",
             "description": "The write-gated tool (`stripe.refunds.create`)."
-          },
-          "workspace_path": {
-            "type": "string",
-            "description": "The workspace the proposal artifact is written under (an absolute path\non the server's machine)."
           }
         }
       },
@@ -16833,6 +16826,54 @@
           "runner_behind": {
             "type": "boolean",
             "description": "The session is `running`, and its runner (the process that owns the\nagent's terminal) is on an older Agent Harbor build than the one\ninstalled on its host. This is information, not a pending upgrade:\nan Agent Harbor update alone never restarts an agent, so the runner\nmoves to the installed build the next time its agent restarts anyway.\nClients show it as `runner behind`. Absent (false) otherwise, when the\nhost has no installed version to compare with, and from servers that\npredate it."
+          },
+          "state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session's activity state (`specs/Session-Activity-States.md`\n§ States): `idle`, `working`, `waiting_on_background`,\n`waiting_on_operator` or `ended`. Absent when nothing the session\nrecorded decides it; a consumer then falls back to `awaiting_input`,\nwhich stays the needs-input predicate (`state = waiting_on_operator`)."
+          },
+          "state_counts": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "How many items each observable class holds: `sub_agents`,\n`tool_executions`, `background`, `watchers`, `schedules` and\n`queued_input`. A class the agent cannot observe is absent here and\nnamed in `state_unobservable`.",
+            "additionalProperties": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "state_since": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the session entered `state`, in epoch milliseconds.",
+            "minimum": 0
+          },
+          "state_source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What decided `state`: `claude-task-ledger`, `turn-end-hook`,\n`native-question`, `session-status` (the session's terminal status) or\n`legacy-park` (a recorder that predates the state, read from its park)."
+          },
+          "state_unobservable": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The classes the agent's signals cannot observe."
           }
         }
       },

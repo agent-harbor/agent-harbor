@@ -4869,6 +4869,9 @@ impl DefaultServerDependencies {
                  X-Forwarded-For and X-Forwarded-Proto; prefer a proxy address no local agent uses"
             );
         }
+        // Department SaaS Connectors M3: the proposal ledger exists before any
+        // request (`handlers::proposals::initialize_configured_ledger`).
+        crate::handlers::proposals::initialize_configured_ledger(&config);
         let step_up_factors = match &config.step_up_factors_path {
             Some(path) => crate::data_access::step_up::StepUpFactorStore::open(path.clone()),
             None => crate::data_access::step_up::StepUpFactorStore::in_memory(),

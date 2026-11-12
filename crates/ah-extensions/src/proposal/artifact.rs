@@ -12,9 +12,17 @@
 //! held directory handle ([`cap_std::fs::Dir`]) opened on the canonical
 //! workspace root: a path (or a symlink an agent plants in the outbox) that
 //! leads outside the workspace is refused by the handle itself, not by a check
-//! that a swap could race. Appends refuse a symlink at the artifact itself and
-//! a file that is not the artifact this proposal wrote (its first line names
-//! the proposal id).
+//! that a swap could race. Appends open the artifact once, without following a
+//! symlink and without blocking on a FIFO, and refuse anything but a
+//! single-link regular file whose first line names this proposal
+//! ([`append_section`]).
+//!
+//! The confinement is to the workspace root the proposal names. On
+//! `POST /api/v1/proposals` that is the workspace the server recorded for the
+//! requesting session, never a path the caller sends
+//! (`specs/Department-SaaS-Connectors.md` §"Approval Proposals", "Which
+//! workspace"); the handle keeps a manifest's `artifact_dir` or a planted
+//! symlink from leading outside it.
 //!
 //! # Atomicity
 //!
@@ -144,29 +152,54 @@ pub fn remove(record: &ProposalRecord) {
 
 /// Append a rendered section to the artifact: only to the regular file this
 /// proposal wrote (its first line is the marker), never through a symlink.
+///
+/// The artifact lives in a workspace the requesting agent can write, so the
+/// agent may have replaced it by the time a decision is appended. Everything
+/// therefore happens on **one** handle, opened once:
+///
+/// - `O_NOFOLLOW` (`FollowSymlinks::No`): a symlink at the name is refused, not
+///   followed to a file elsewhere;
+/// - `O_NONBLOCK`: a FIFO at the name cannot block the open (it is refused by
+///   the type check that follows); on a regular file the flag has no effect;
+/// - the handle's own metadata must be a regular file with one link, so a hard
+///   link to a file outside the outbox (which would carry the marker the agent
+///   copied into it) is refused too;
+/// - the marker is read and the section appended through that same handle, so
+///   swapping the name between the check and the write changes nothing.
 pub fn append_section(record: &ProposalRecord, section: &str) -> Result<(), ProposalError> {
-    let (dir, name) = open_parent(record)?;
-    let mut read = OpenOptions::new();
-    read.read(true).follow(FollowSymlinks::No);
-    let mut head = dir.open_with(&name, &read).map_err(artifact_error)?;
-    let marker = marker_line(&record.id);
-    let mut first = vec![0u8; marker.len()];
-    head.read_exact(&mut first).map_err(|_| {
+    let foreign = || {
         ProposalError::Artifact(format!(
             "{} is not this proposal's artifact",
             record.artifact_path
         ))
-    })?;
-    if first != marker.as_bytes() {
-        return Err(ProposalError::Artifact(format!(
-            "{} is not this proposal's artifact",
-            record.artifact_path
-        )));
+    };
+    let (dir, name) = open_parent(record)?;
+    let mut options = OpenOptions::new();
+    options.read(true).append(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
     }
-    drop(head);
-    let mut append = OpenOptions::new();
-    append.append(true).follow(FollowSymlinks::No);
-    let mut file = dir.open_with(&name, &append).map_err(artifact_error)?;
+    let mut file = dir.open_with(&name, &options).map_err(artifact_error)?;
+    let metadata = file.metadata().map_err(artifact_error)?;
+    if !metadata.is_file() {
+        return Err(foreign());
+    }
+    #[cfg(unix)]
+    {
+        use cap_std::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return Err(foreign());
+        }
+    }
+    let marker = marker_line(&record.id);
+    let mut first = vec![0u8; marker.len()];
+    file.read_exact(&mut first).map_err(|_| foreign())?;
+    if first != marker.as_bytes() {
+        return Err(foreign());
+    }
+    // `O_APPEND`: every write goes to the end, whatever was read.
     file.write_all(section.as_bytes()).map_err(artifact_error)?;
     file.sync_all().map_err(artifact_error)
 }

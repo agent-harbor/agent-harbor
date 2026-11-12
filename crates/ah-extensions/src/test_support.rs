@@ -32,7 +32,6 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::capability::ConnectorToolBackend;
 use crate::schema::{ConnectorPolicy, ExtraManifest};
 
 /// The spec's `stripe-finance` connector: read tools, three write-gated tools
@@ -349,49 +348,4 @@ fn serve(mut stream: TcpStream, state: &StubState) {
     );
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
-}
-
-/// A [`ConnectorToolBackend`] that sends a read-only tool call to a
-/// [`StubMcpServer`] as a JSON-RPC `tools/call` POST, as a real connector
-/// client would.
-pub struct StubMcpBackend {
-    addr: SocketAddr,
-}
-
-impl StubMcpBackend {
-    /// A backend for the server at `addr`.
-    pub fn new(addr: SocketAddr) -> Self {
-        Self { addr }
-    }
-}
-
-impl ConnectorToolBackend for StubMcpBackend {
-    fn call_tool(&self, tool: &str, arguments: &Value) -> Result<Value, String> {
-        let body = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": { "name": tool, "arguments": arguments },
-        })
-        .to_string();
-        let mut stream = TcpStream::connect(self.addr).map_err(|err| err.to_string())?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .map_err(|err| err.to_string())?;
-        let request = format!(
-            "POST /mcp HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            self.addr,
-            body.len()
-        );
-        stream.write_all(request.as_bytes()).map_err(|err| err.to_string())?;
-        let mut response = Vec::new();
-        stream.read_to_end(&mut response).map_err(|err| err.to_string())?;
-        let text = String::from_utf8_lossy(&response).into_owned();
-        let payload = text.split_once("\r\n\r\n").map_or("", |(_, payload)| payload);
-        let answer: Value = serde_json::from_str(payload).map_err(|err| err.to_string())?;
-        match answer.get("result") {
-            Some(result) => Ok(result.clone()),
-            None => Err(answer.to_string()),
-        }
-    }
 }

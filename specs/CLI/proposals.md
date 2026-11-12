@@ -87,17 +87,22 @@ DESCRIPTION
   already approved, executed or rejected is refused, and nothing is sent again.
 
   An unauthenticated owner is recognised by the local approver credential
-  (`approver.token` in the proposal ledger directory beside the daemon database,
-  created on first use), which the command reads and sends itself. The directory
-  is hidden from every sandbox, so run from inside one the command is refused
-  (`403`); decide from the owner's own shell or sign in to the server. `reject`
-  needs the same.
+  (`approver.token` in the proposal ledger directory beside the database of
+  this machine's running daemon, as its PID file advertises it). The daemon
+  creates it when it starts; the command only reads it, and sends it only to
+  that daemon, never to another server (`--server` naming another server sends
+  no credential, and that server decides on its own sign-in). Aimed at this
+  daemon with no credential readable, the command fails and says so. The
+  directory is hidden from every sandbox, so run from inside one the command
+  cannot present it and is refused; decide from the owner's own shell or sign in
+  to the server. `reject` needs the same.
 
   The decision is recorded even when the call then fails, and the command exits
   non-zero: `failed` with a retryable send that never left (approve again to
   retry), `failed` when the connector refused the call (not retried), and
   `ambiguous` when the call may have reached the connector and no answer came
-  back (not re-sent, because that could do the effect twice).
+  back, or a gateway in front of it answered `502`, `503` or `504` (not re-sent,
+  because that could do the effect twice).
 
 OPTIONS
   --note <TEXT>              A note recorded with the decision
@@ -154,8 +159,10 @@ DESCRIPTION
                        `forbidden_tools` is `["*"]` for everything it does not
                        list as read-only
 
-  The server's output reaches the agent unchanged. A line that is not JSON gets a
-  parse error and is not forwarded; a batch that contains a `tools/call` is
+  The server's output reaches the agent unchanged. A line that is not JSON, or
+  not UTF-8, gets a parse error and is not forwarded; a line over 16 MiB is
+  refused while it is read, without being buffered; the proxy goes on with the
+  next line after each; a batch that contains a `tools/call` is
   refused; a `tools/call` without an id is dropped. The gateway refuses to start
   when the Extension is not installed, is not a `saas-connector` or declares no
   `[connector_policy]`: a gateway without a policy would be no gateway. It only
@@ -163,12 +170,24 @@ DESCRIPTION
   one cannot be launched. An agent may list the documents a write-gated call cites
   in `params._meta["ah.supportingDocuments"]`; they appear in the proposal.
 
+  A write-gated call is held only for a session the server knows and that is
+  still live: the server takes the proposal's workspace, and the organization
+  context that routes it, from its own record of that session, never from the
+  gateway. A gateway started without `--session` refuses every write-gated call
+  with a tool error (nothing is held or run), and a launch that would start a
+  connector with write-gated tools without a session is refused. A connector
+  with write-gated tools that declares a credential is refused at launch until
+  credential brokering exists (`specs/Department-SaaS-Connectors.md`, "The
+  interceptor").
+
 OPTIONS
   --extension <NAME>         The connector Extension whose policy governs the
                              tools
-  --workspace <DIR>          The workspace proposals are written under (default:
-                             the current directory)
-  --session <ID>             The requesting session id recorded on each proposal
+  --session <ID>             The requesting session, which every held proposal
+                             is bound to: the server writes the proposal into
+                             the workspace it recorded for that session. Both
+                             launch paths pass the launch's session id. Without
+                             it a write-gated call is refused, not held
   --server <NAME|URL>        The server that holds the proposals (default: this
                              machine's daemon)
 ```

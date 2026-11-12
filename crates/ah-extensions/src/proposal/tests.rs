@@ -107,7 +107,7 @@ struct Fixture {
 fn fixture() -> Fixture {
     let workspace = tempfile::tempdir().unwrap();
     let ledger_dir = tempfile::tempdir().unwrap();
-    let ledger = ProposalLedger::open(ledger_dir.path().join("proposals")).unwrap();
+    let ledger = ProposalLedger::create(ledger_dir.path().join("proposals")).unwrap();
     Fixture {
         workspace,
         _ledger_dir: ledger_dir,
@@ -683,6 +683,20 @@ fn a_ledger_failure_leaves_no_artifact_behind() {
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
 
+/// The lease every test claim asks for: the shortest one.
+const LEASE: i64 = EXECUTION_CLAIM_LEASE_SECONDS;
+
+fn performed(id: &str) -> ExecutionReceipt {
+    ExecutionReceipt {
+        outcome: "effect_performed".into(),
+        idempotency_key: id.to_string(),
+        status: Some(200),
+        response: json!({ "ok": true }),
+        at: rfc3339(now()),
+        attempts: 1,
+    }
+}
+
 #[test]
 fn a_decision_is_once_and_approval_claims_the_effect_once() {
     let fx = fixture();
@@ -710,6 +724,7 @@ fn a_decision_is_once_and_approval_claims_the_effect_once() {
                             Verdict::Approve,
                             Some(&format!("n{n}")),
                             now(),
+                            LEASE,
                         )
                     })
                     .unwrap()
@@ -732,46 +747,47 @@ fn a_decision_is_once_and_approval_claims_the_effect_once() {
         record.execution,
         ExecutionState::Executing { attempts: 1, .. }
     ));
+    let first_claim = record.execution_claim().expect("claimed").to_string();
+    assert_eq!(first_claim.len(), 32, "a random claim token");
     assert!(record.decision.as_ref().unwrap().note.is_some());
 
     // A decision cannot be changed.
     let mut again = record.clone();
     assert!(matches!(
-        again.decide(&approver("zed"), Verdict::Reject, Some("no"), now()),
+        again.decide(&approver("zed"), Verdict::Reject, Some("no"), now(), LEASE),
         Err(DecisionError::AlreadyDecided {
             status: "approved",
             ..
         })
     ));
 
-    // A live claim is not taken over; a lapsed one is, under the same key.
+    // A live claim is not taken over; a lapsed one is, under the same key
+    // and with a new claim token.
     let mut claim = record.clone();
     assert_eq!(
-        claim.begin_execution(now()),
+        claim.begin_execution(now(), LEASE),
         Err(ExecutionClaimError::InProgress(id.clone()))
     );
-    let later = now() + chrono::Duration::seconds(EXECUTION_CLAIM_LEASE_SECONDS + 1);
-    claim.begin_execution(later).unwrap();
+    let later = now() + chrono::Duration::seconds(LEASE + 1);
+    claim.begin_execution(later, LEASE).unwrap();
     assert!(matches!(
         claim.execution,
         ExecutionState::Executing { attempts: 2, .. }
     ));
+    assert_ne!(claim.execution_claim(), Some(first_claim.as_str()));
 
     // Once executed, a replay is refused.
-    let receipt = ExecutionReceipt {
-        outcome: "effect_performed".into(),
-        idempotency_key: id.clone(),
-        status: Some(200),
-        response: json!({ "ok": true }),
-        at: rfc3339(now()),
-        attempts: 1,
-    };
+    let receipt = performed(&id);
     let mut done = record.clone();
-    done.record_execution(ExecutionState::Executed {
-        receipt: receipt.clone(),
-    });
+    done.record_execution(
+        &first_claim,
+        ExecutionState::Executed {
+            receipt: receipt.clone(),
+        },
+    )
+    .unwrap();
     assert_eq!(
-        done.begin_execution(later),
+        done.begin_execution(later, LEASE),
         Err(ExecutionClaimError::AlreadyExecuted(id.clone()))
     );
     assert_eq!(done.receipt(), Some(&receipt));
@@ -779,55 +795,174 @@ fn a_decision_is_once_and_approval_claims_the_effect_once() {
     // A send that never left is retryable; a refused one is not; an unknown
     // outcome can be resumed (the caller then re-sends only if it is safe).
     let mut failed = record.clone();
-    failed.record_execution(ExecutionState::Failed {
-        receipt: ExecutionReceipt {
-            outcome: "dispatch_failed".into(),
-            ..receipt.clone()
-        },
-        retryable: true,
-    });
-    failed.begin_execution(now()).unwrap();
+    failed
+        .record_execution(
+            &first_claim,
+            ExecutionState::Failed {
+                receipt: ExecutionReceipt {
+                    outcome: "dispatch_failed".into(),
+                    ..receipt.clone()
+                },
+                retryable: true,
+            },
+        )
+        .unwrap();
+    failed.begin_execution(now(), LEASE).unwrap();
     let mut refused = record.clone();
-    refused.record_execution(ExecutionState::Failed {
-        receipt: ExecutionReceipt {
-            outcome: "execution_failed".into(),
-            status: Some(402),
-            ..receipt
-        },
-        retryable: false,
-    });
+    refused
+        .record_execution(
+            &first_claim,
+            ExecutionState::Failed {
+                receipt: ExecutionReceipt {
+                    outcome: "execution_failed".into(),
+                    status: Some(402),
+                    ..receipt
+                },
+                retryable: false,
+            },
+        )
+        .unwrap();
     assert_eq!(
-        refused.begin_execution(now()),
+        refused.begin_execution(now(), LEASE),
         Err(ExecutionClaimError::FailedPermanently(id.clone()))
     );
     let mut unknown = record;
-    unknown.record_execution(ExecutionState::Ambiguous {
-        since: rfc3339(now()),
-        reason: "timeout".into(),
-        attempts: 1,
-    });
-    unknown.begin_execution(now()).unwrap();
+    unknown
+        .record_execution(
+            &first_claim,
+            ExecutionState::Ambiguous {
+                since: rfc3339(now()),
+                reason: "timeout".into(),
+                attempts: 1,
+            },
+        )
+        .unwrap();
+    unknown.begin_execution(now(), LEASE).unwrap();
 
     // A pending or rejected proposal has no effect to claim.
     let mut pending = held.record.clone();
     assert!(matches!(
-        pending.begin_execution(now()),
+        pending.begin_execution(now(), LEASE),
         Err(ExecutionClaimError::NotApproved {
             status: "pending",
             ..
         })
     ));
     pending
-        .decide(&approver("ana"), Verdict::Reject, Some("duplicate"), now())
+        .decide(
+            &approver("ana"),
+            Verdict::Reject,
+            Some("duplicate"),
+            now(),
+            LEASE,
+        )
         .unwrap();
     assert_eq!(pending.execution, ExecutionState::NotStarted);
     assert!(matches!(
-        pending.begin_execution(now()),
+        pending.begin_execution(now(), LEASE),
         Err(ExecutionClaimError::NotApproved {
             status: "rejected",
             ..
         })
     ));
+}
+
+/// An executor that outlives its claim's lease loses the claim to the next
+/// approval, and its late result (even a success) cannot overwrite what the
+/// newer claim recorded: the ledger keeps the newer claim's `executed`.
+#[test]
+fn a_stale_executors_late_result_cannot_overwrite_a_newer_claim() {
+    let fx = fixture();
+    let held = hold(
+        &fx,
+        &org(),
+        STRIPE_FINANCE_TOML,
+        "stripe.refunds.create",
+        json!({ "amount_usd": 150 }),
+    )
+    .unwrap();
+    let id = held.record.id.clone();
+
+    // Executor A approves and claims, with a lease longer than the minimum.
+    let lease = LEASE * 3;
+    let claim_a = fx
+        .ledger
+        .update(&id, |record| {
+            record.decide(&approver("ana"), Verdict::Approve, None, now(), lease)?;
+            Ok::<_, DecisionError>(record.execution_claim().unwrap().to_string())
+        })
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        fx.ledger.get(&id).unwrap().execution,
+        ExecutionState::Executing { lease_seconds, .. } if lease_seconds == lease
+    ));
+
+    // Before A's own lease runs out, a retry cannot take the claim over even
+    // though the minimum lease has passed.
+    let within = now() + chrono::Duration::seconds(LEASE + 1);
+    let refused = fx.ledger.update(&id, |record| record.begin_execution(within, LEASE)).unwrap();
+    assert_eq!(refused, Err(ExecutionClaimError::InProgress(id.clone())));
+
+    // After it, executor B takes the claim over and records the effect.
+    let lapsed = now() + chrono::Duration::seconds(lease + 1);
+    let claim_b = fx
+        .ledger
+        .update(&id, |record| {
+            record.begin_execution(lapsed, LEASE)?;
+            Ok::<_, ExecutionClaimError>(record.execution_claim().unwrap().to_string())
+        })
+        .unwrap()
+        .unwrap();
+    assert_ne!(claim_a, claim_b);
+    let b_receipt = ExecutionReceipt {
+        attempts: 2,
+        ..performed(&id)
+    };
+    fx.ledger
+        .update(&id, |record| {
+            record.record_execution(
+                &claim_b,
+                ExecutionState::Executed {
+                    receipt: b_receipt.clone(),
+                },
+            )
+        })
+        .unwrap()
+        .unwrap();
+
+    // A's late answer arrives: refused, nothing written.
+    let before = fx.ledger.get(&id).unwrap();
+    for late in [
+        ExecutionState::Failed {
+            receipt: ExecutionReceipt {
+                outcome: "execution_failed".into(),
+                ..performed(&id)
+            },
+            retryable: false,
+        },
+        ExecutionState::Executed {
+            receipt: performed(&id),
+        },
+    ] {
+        let outcome = fx
+            .ledger
+            .update(&id, |record| {
+                record.record_execution(&claim_a, late.clone())
+            })
+            .unwrap();
+        assert_eq!(outcome, Err(ExecutionClaimError::StaleClaim(id.clone())));
+    }
+    let after = fx.ledger.get(&id).unwrap();
+    assert_eq!(after, before, "the newer claim's record stands");
+    assert_eq!(after.receipt(), Some(&b_receipt));
+
+    // Nor can anyone record against a proposal that is not claimed at all.
+    let mut fresh = held.record;
+    assert_eq!(
+        fresh.record_execution(&claim_a, ExecutionState::NotStarted),
+        Err(ExecutionClaimError::StaleClaim(id))
+    );
 }
 
 #[test]
@@ -851,6 +986,7 @@ fn the_decision_and_the_receipt_are_appended_to_the_artifact_only() {
             Verdict::Approve,
             Some("ok\n# Heading injected"),
             now(),
+            LEASE,
         )
         .unwrap();
     artifact::append_section(
@@ -917,6 +1053,123 @@ fn an_append_refuses_a_symlinked_or_foreign_artifact() {
         std::fs::read_to_string(&path).unwrap(),
         "# not a proposal\n"
     );
+}
+
+/// The agent replaces its artifact with a FIFO: appending neither blocks (a
+/// blocking open or read of a FIFO with no writer would hang the approval
+/// forever) nor writes; with a hard link to a file outside the outbox that
+/// carries this proposal's marker, the append is refused and that file is
+/// untouched.
+#[cfg(unix)]
+#[test]
+fn an_append_neither_blocks_on_a_fifo_nor_writes_through_a_hard_link() {
+    let fx = fixture();
+    let record = hold(
+        &fx,
+        &org(),
+        CMS_PUBLISHER_TOML,
+        "cms.publish_post",
+        json!({}),
+    )
+    .unwrap()
+    .record;
+    let path = fx.workspace.path().join(&record.artifact_path);
+    let original = std::fs::read_to_string(&path).unwrap();
+
+    std::fs::remove_file(&path).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(&path).status().expect("mkfifo runs");
+    assert!(made.success(), "mkfifo {}", path.display());
+    let (done, finished) = std::sync::mpsc::channel();
+    let appending = record.clone();
+    std::thread::spawn(move || {
+        let _ = done.send(artifact::append_section(&appending, "\n## Decision\n"));
+    });
+    let outcome = finished
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("appending to a FIFO returned instead of blocking");
+    assert!(outcome.is_err(), "a FIFO is not the artifact");
+
+    // A hard link: the name now shares an inode with a file elsewhere that
+    // carries the marker (the agent copied the artifact out first).
+    std::fs::remove_file(&path).unwrap();
+    let elsewhere = fx.workspace.path().join("elsewhere.md");
+    std::fs::write(&elsewhere, &original).unwrap();
+    std::fs::hard_link(&elsewhere, &path).unwrap();
+    assert!(artifact::append_section(&record, "\n## Decision\n").is_err());
+    assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), original);
+}
+
+/// The ledger is created by its owner and only opened by everyone else: an
+/// open never creates it, and it refuses a ledger that is a symlink or that
+/// other users can reach. The approver credential exists only once the owner
+/// initialized the ledger, is owner-only, and is never replaced.
+#[cfg(unix)]
+#[test]
+fn only_the_owner_creates_the_ledger_and_its_approver_credential() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("connector-proposals");
+
+    // Opening a ledger nobody initialized creates nothing.
+    assert!(matches!(
+        ProposalLedger::open(&dir),
+        Err(LedgerError::NotInitialized(_))
+    ));
+    assert!(!dir.exists());
+
+    // Creating it makes the directory owner-only, without a credential.
+    let created = ProposalLedger::create(&dir).unwrap();
+    assert_eq!(
+        std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(created.approver_token().unwrap(), None);
+
+    // Initializing adds the credential once, owner-only; again keeps it.
+    let token = ProposalLedger::initialize(&dir)
+        .unwrap()
+        .approver_token()
+        .unwrap()
+        .expect("a credential");
+    assert_eq!(token.len(), 64);
+    let token_path = dir.join(ledger::APPROVER_TOKEN_FILE);
+    assert_eq!(
+        std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        ProposalLedger::initialize(&dir).unwrap().approver_token().unwrap(),
+        Some(token.clone())
+    );
+    assert_eq!(
+        ProposalLedger::open(&dir).unwrap().approver_token().unwrap(),
+        Some(token)
+    );
+
+    // A ledger other users can reach is refused (and narrowed by its owner's
+    // `create`).
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(
+        ProposalLedger::open(&dir),
+        Err(LedgerError::Unsafe { .. })
+    ));
+    ProposalLedger::create(&dir).unwrap();
+    ProposalLedger::open(&dir).unwrap();
+
+    // A symlink in its place is refused, by open and by create.
+    let real = root.path().join("planted");
+    std::fs::create_dir(&real).unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let link = root.path().join("linked-proposals");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    for outcome in [ProposalLedger::open(&link), ProposalLedger::create(&link)] {
+        assert!(
+            matches!(outcome, Err(LedgerError::Unsafe { .. })),
+            "{outcome:?}"
+        );
+    }
+    assert!(!real.join(ledger::APPROVER_TOKEN_FILE).exists());
 }
 
 #[test]

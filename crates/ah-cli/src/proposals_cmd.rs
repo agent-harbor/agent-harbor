@@ -12,13 +12,17 @@
 //! proposal id as the idempotency key; a replay is refused there.
 
 use std::fmt::Write as _;
+use std::path::PathBuf;
 
 use ah_rest_api_contract::{Proposal, ProposalStatus};
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
+use url::Url;
 
 use crate::config::Config;
-use crate::rest_cli::{RestTargetArgs, describe_rest_client_error, print_json, write_stdout_line};
+use crate::rest_cli::{
+    RestTarget, RestTargetArgs, describe_rest_client_error, print_json, write_stdout_line,
+};
 
 /// `ah proposals` subcommands.
 #[derive(Subcommand, Clone)]
@@ -86,16 +90,63 @@ pub struct RejectArgs {
     pub note: String,
 }
 
-/// The local approver credential, from the proposal ledger directory beside the
-/// daemon database (created on first use). That directory is hidden from every
-/// sandbox, so only the owner's own tools hold it: a sandboxed agent running
-/// `ah proposals approve` cannot read or create the real one and the server
-/// refuses it. `None` when the directory cannot be used (a remote server, for
-/// instance): a signed-in caller does not need the credential.
-fn approver_token() -> Option<String> {
-    ah_rest_server::handlers::proposals::default_ledger_dir().and_then(|dir| {
-        ah_rest_server::handlers::proposals::load_or_create_approver_token(&dir).ok()
-    })
+/// This machine's running daemon, as its PID file advertises it: its REST base
+/// URL and its proposal ledger directory (beside the database the daemon
+/// opened). `None` when no live daemon advertises a REST endpoint.
+fn local_daemon() -> Option<(Url, PathBuf)> {
+    let pid_file_path = crate::daemon::resolve_active_pid_file_path();
+    let pid_file = crate::daemon::read_pid_file_opt(&pid_file_path).ok()??;
+    if !crate::daemon::is_pid_alive(pid_file.pid) {
+        return None;
+    }
+    let rest = pid_file.rest.as_ref()?;
+    let base = crate::daemon::local_rest_base_url_from_pid_endpoint(&pid_file_path, rest).ok()?;
+    let url = Url::parse(&base).ok()?;
+    let ledger = pid_file
+        .database
+        .as_deref()
+        .map(ah_rest_server::handlers::proposals::ledger_dir_beside)
+        .or_else(ah_rest_server::handlers::proposals::default_ledger_dir)?;
+    Some((url, ledger))
+}
+
+/// Whether two base URLs name the same server (scheme, host and port).
+fn same_server(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// The local approver credential to present to `target`, read from the
+/// proposal ledger directory of this machine's daemon, **only when `target`
+/// is that daemon**: the credential is the owner's secret for their own
+/// daemon and is never sent to another server. It is only read, never created
+/// (the daemon creates it at startup, before any session can launch), and the
+/// directory is hidden from every sandbox, so a sandboxed agent running
+/// `ah proposals approve` cannot present it.
+///
+/// A target that is this daemon with no credential readable is an error,
+/// unless the caller authenticates explicitly (`--api-key`/`--bearer-token`),
+/// in which case the server checks that principal instead.
+fn approver_token_for(target: &RestTarget, rest: &RestTargetArgs) -> Result<Option<String>> {
+    let Some((daemon_url, ledger)) = local_daemon() else {
+        return Ok(None);
+    };
+    if !same_server(target.base_url(), &daemon_url) {
+        return Ok(None);
+    }
+    let explicit_auth = rest.api_key.is_some() || rest.bearer_token.is_some();
+    match ah_rest_server::handlers::proposals::read_approver_token(&ledger) {
+        Ok(Some(token)) => Ok(Some(token)),
+        Ok(None) | Err(_) if explicit_auth => Ok(None),
+        Ok(None) => bail!(
+            "the local approver credential ({}) does not exist. The daemon creates it when it \
+             starts, so restart the daemon. Run from inside a sandbox, the ledger \
+             directory is hidden and a proposal cannot be decided without signing in",
+            ledger.join(ah_rest_server::handlers::proposals::APPROVER_TOKEN_FILE).display()
+        ),
+        Err(err) => bail!("the local approver credential cannot be read: {err}"),
+    }
 }
 
 fn failed(action: &str, error: &ah_rest_client::RestClientError) -> anyhow::Error {
@@ -143,18 +194,20 @@ pub async fn handle_proposals_command(
         }
         ProposalsCommands::Approve(args) => {
             let target = args.rest.client_or_start_local_daemon(config).await?;
+            let token = approver_token_for(&target, &args.rest)?;
             let proposal = target
                 .rest_client()
-                .approve_proposal(&args.id, args.note.as_deref(), approver_token().as_deref())
+                .approve_proposal(&args.id, args.note.as_deref(), token.as_deref())
                 .await
                 .map_err(|error| failed("approving the proposal", &error))?;
             report_decision(&proposal, json)
         }
         ProposalsCommands::Reject(args) => {
             let target = args.rest.client_or_start_local_daemon(config).await?;
+            let token = approver_token_for(&target, &args.rest)?;
             let proposal = target
                 .rest_client()
-                .reject_proposal(&args.id, Some(&args.note), approver_token().as_deref())
+                .reject_proposal(&args.id, Some(&args.note), token.as_deref())
                 .await
                 .map_err(|error| failed("rejecting the proposal", &error))?;
             report_decision(&proposal, json)

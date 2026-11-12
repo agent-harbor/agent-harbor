@@ -26,4 +26,6 @@ toml = { workspace = true }
 # type crosses the boundary (only manifest data does).
 ah-extensions = { workspace = true, features = ["test-support"] }
 ah-lib-loader = { workspace = true }
+# The proposal tests hold calls at a given time (`HoldContext::now`).
+chrono = { workspace = true }
 tempfile = { workspace = true }

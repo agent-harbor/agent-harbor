@@ -12134,6 +12134,8 @@ impl AgentStartArgs {
             &root,
             config,
             &option_overrides,
+            // Recorded on every approval proposal a connector's gateway holds.
+            self.session_id.as_deref(),
             |config| self.inject_launch_credentials(config, &resolved),
         )?;
 

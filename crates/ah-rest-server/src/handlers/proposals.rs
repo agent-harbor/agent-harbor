@@ -6,7 +6,9 @@
 //! vs. Write-Gated Tool Policies", milestone M3).
 //!
 //! - `POST /api/v1/proposals` holds a write-gated call
-//!   ([`ah_extensions::proposal::hold_write_gated_call`]): it re-evaluates the
+//!   ([`ah_extensions::proposal::hold_write_gated_call`]) for a live session
+//!   this server knows, in the workspace it recorded for that session (the
+//!   caller names no workspace; `session_workspace`): it re-evaluates the
 //!   connector's `[connector_policy]` itself (the request only names the
 //!   connector and the tool), writes the Markdown artifact, records the proposal
 //!   in the server-owned ledger, and publishes a `DraftApproval` notification to
@@ -90,7 +92,7 @@ const LOCAL_OWNER_SUBJECT: &str = "owner";
 pub const APPROVER_HEADER: &str = "x-ah-proposal-approver";
 
 /// The file, in the ledger directory, holding the approver credential.
-pub const APPROVER_TOKEN_FILE: &str = "approver.token";
+pub use ah_extensions::proposal::ledger::APPROVER_TOKEN_FILE;
 
 /// The ledger directory of a daemon whose database is `daemon_db_path`: the
 /// directory beside it that every sandbox hides
@@ -101,7 +103,6 @@ pub fn ledger_dir_beside(daemon_db_path: &FsPath) -> PathBuf {
 
 /// Where the ledger lives when nothing configures it: beside the daemon
 /// database, as the daemon itself places it, else under the Agent Harbor home.
-/// `ah proposals` uses the same rule to find the approver credential.
 pub fn default_ledger_dir() -> Option<PathBuf> {
     ah_local_db::Database::default_daemon_path()
         .ok()
@@ -109,36 +110,47 @@ pub fn default_ledger_dir() -> Option<PathBuf> {
         .or_else(|| ah_core::ah_base_config_dir().map(|dir| dir.join("connector-proposals")))
 }
 
-/// The approver credential in `ledger_dir`, if it exists. This is what
-/// `ah proposals approve|reject` presents; the ledger directory is hidden from
-/// sandboxed agents, so they cannot read it.
-pub fn read_approver_token(ledger_dir: &FsPath) -> Option<String> {
-    let text = std::fs::read_to_string(ledger_dir.join(APPROVER_TOKEN_FILE)).ok()?;
-    let token = text.trim();
-    (!token.is_empty()).then(|| token.to_string())
+/// Create the proposal ledger at `ledger_dir` and its approver credential,
+/// owner-only, when either is missing.
+///
+/// The ledger's owner calls this **before any sandboxed session can start**:
+/// the daemon at startup (and every server whose configuration names a ledger
+/// directory, when it is built), and every launcher before it builds any
+/// sandbox, with or without a connector (`ah_cli::sandbox::create_sandbox`;
+/// also a launch that puts a connector behind the gateway). A sandbox hides only the state
+/// paths that exist when it starts, so a ledger first created by a request
+/// (which the requesting agent itself can make) would be visible to that
+/// agent together with the credential in it. Request handling therefore never
+/// creates either ([`ProposalLedger::open`], [`read_approver_token`]).
+pub fn initialize_ledger(ledger_dir: &FsPath) -> Result<(), LedgerError> {
+    ProposalLedger::initialize(ledger_dir).map(|_| ())
 }
 
-/// The approver credential of `ledger_dir`, created (owner-only, atomically,
-/// never overwritten) with 244 random bits on first use.
-pub fn load_or_create_approver_token(ledger_dir: &FsPath) -> std::io::Result<String> {
-    for _ in 0..2 {
-        if let Some(token) = read_approver_token(ledger_dir) {
-            return Ok(token);
-        }
-        // `Uuid::new_v4` draws from the OS random source.
-        let fresh = format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        );
-        ah_local_db::secret_file::create_secret_file(
-            &ledger_dir.join(APPROVER_TOKEN_FILE),
-            fresh.as_bytes(),
-        )?;
+/// [`initialize_ledger`] for a server whose configuration names a ledger
+/// directory (and that is not multi-tenant, where proposals do not exist).
+/// Called when the server is built, before it serves a request; a failure is
+/// logged, and proposal requests then fail closed on the missing ledger.
+pub fn initialize_configured_ledger(config: &crate::config::ServerConfig) {
+    if config.deployment_mode == DeploymentMode::MultiTenant {
+        return;
     }
-    Err(std::io::Error::other(
-        "the proposal approver credential could not be created or read",
-    ))
+    let Some(dir) = &config.connector_proposals_dir else {
+        return;
+    };
+    if let Err(error) = initialize_ledger(dir) {
+        tracing::error!(
+            %error,
+            "the connector proposal ledger could not be initialized; connector proposals are \
+             unavailable until it is fixed"
+        );
+    }
+}
+
+/// The approver credential in `ledger_dir`, if its owner created one. Only
+/// reads: a missing ledger or credential is `None`, never created. This is
+/// what `ah proposals approve|reject` presents to this machine's daemon.
+pub fn read_approver_token(ledger_dir: &FsPath) -> Result<Option<String>, LedgerError> {
+    ProposalLedger::open(ledger_dir)?.approver_token()
 }
 
 /// Compare two secrets without stopping at the first differing byte.
@@ -150,13 +162,23 @@ fn secrets_equal(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Whether `headers` carry the approver credential of `ledger_dir`.
-fn presents_approver_token(headers: &HeaderMap, ledger_dir: &FsPath) -> bool {
+/// Whether `headers` carry the approver credential of `ledger`. Only reads the
+/// credential: a request never creates it ([`initialize_ledger`] does, before
+/// any session exists), so with none on disk nothing a caller presents matches.
+fn presents_approver_token(headers: &HeaderMap, ledger: &ProposalLedger) -> bool {
     let Some(presented) = headers.get(APPROVER_HEADER).and_then(|v| v.to_str().ok()) else {
         return false;
     };
-    match load_or_create_approver_token(ledger_dir) {
-        Ok(expected) => secrets_equal(presented.trim().as_bytes(), expected.as_bytes()),
+    match ledger.approver_token() {
+        Ok(Some(expected)) => secrets_equal(presented.trim().as_bytes(), expected.as_bytes()),
+        Ok(None) => {
+            tracing::warn!(
+                ledger = %ledger.dir().display(),
+                "the proposal approver credential does not exist (the daemon creates it at \
+                 startup); a decision without signing in is refused"
+            );
+            false
+        }
         Err(err) => {
             tracing::warn!(error = %err, "the proposal approver credential is unavailable");
             false
@@ -238,11 +260,23 @@ async fn org_context(
     {
         Ok(Some(org)) => Ok(org),
         Ok(None) => Ok(ah_org_context::solo()),
-        Err(err) => Err(ServerError::Forbidden(format!(
-            "the organization context of {} could not be resolved ({err}); refusing rather than \
-             treating the workspace as unrestricted",
-            workspace_root.display()
-        ))),
+        // The reason stays in the server log: the configuration is the
+        // workspace owner's, and the caller (on `POST /api/v1/proposals`, the
+        // requesting agent) is told only that it was refused.
+        Err(err) => {
+            tracing::warn!(
+                workspace = %workspace_root.display(),
+                error = %err,
+                "the organization context of a proposal's workspace could not be resolved; \
+                 refusing rather than treating the workspace as unrestricted"
+            );
+            Err(ServerError::Forbidden(
+                "the organization context of the proposal's workspace could not be resolved \
+                 (the server log says why); refusing rather than treating the workspace as \
+                 unrestricted"
+                    .to_string(),
+            ))
+        }
     }
 }
 
@@ -544,6 +578,65 @@ fn connector_policy(name: &str) -> ServerResult<ah_extensions::ConnectorPolicy> 
     })
 }
 
+/// The workspace of the live session `session_id`, as this server recorded it:
+/// where a proposal that session makes is held (operator decision B,
+/// `specs/Department-SaaS-Connectors.md` §"Approval Proposals", "Which
+/// workspace").
+///
+/// Refused, and nothing is written, when the id is blank (`400`), the server
+/// knows no such session in the caller's tenant (`403`), the session has ended
+/// (`403`), or its record names no workspace that is an existing absolute
+/// directory (`422`). The answers name only the session id the caller sent,
+/// never a path: a caller learns nothing about the filesystem from them.
+async fn session_workspace(
+    state: &AppState,
+    tenant: &TenantContext,
+    session_id: &str,
+) -> ServerResult<PathBuf> {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return Err(ServerError::BadRequest(
+            "session_id is required: a proposal is held for the session that made it".to_string(),
+        ));
+    }
+    // The session store's projection, not the raw `sessions.workspace_path`
+    // column: for a daemon task it carries the workspace the executor
+    // provisioned (`runtime_config.workspace.mountPath`), the directory the
+    // agent actually runs in, which the column does not record.
+    let session = state
+        .session_store
+        .get_session_for_tenant(
+            session_id,
+            tenant.org_id().as_ref(),
+            state.config.deployment_mode == DeploymentMode::SingleUser,
+        )
+        .await?
+        .ok_or_else(|| {
+            ServerError::Forbidden(format!(
+                "session '{session_id}' is not a session this server knows; a proposal is held \
+                 only for a known session"
+            ))
+        })?;
+    if session.session.status.is_terminal() {
+        return Err(ServerError::Forbidden(format!(
+            "session '{session_id}' has ended; a proposal is held only for a live session"
+        )));
+    }
+    // A session that recorded no workspace is projected with the placeholder
+    // mount path `/tmp/workspace` (`models.rs`, as the executor also treats it):
+    // that is no workspace, not a directory to write into.
+    const PLACEHOLDER_MOUNT_PATH: &str = "/tmp/workspace";
+    let mount_path = session.session.workspace.mount_path.trim();
+    let workspace = PathBuf::from(mount_path);
+    if mount_path == PLACEHOLDER_MOUNT_PATH || !workspace.is_absolute() || !workspace.is_dir() {
+        return Err(ServerError::UnprocessableEntity(format!(
+            "session '{session_id}' has no workspace directory recorded; nowhere to hold the \
+             proposal"
+        )));
+    }
+    Ok(workspace)
+}
+
 fn proposal_error(error: ProposalError) -> ServerError {
     match error {
         ProposalError::NotWriteGated { .. } => ServerError::UnprocessableEntity(error.to_string()),
@@ -563,9 +656,10 @@ fn proposal_error(error: ProposalError) -> ServerError {
     request_body = CreateProposalRequest,
     responses(
         (status = 201, description = "The call was held; the external API was not called", body = CreateProposalResponse),
-        (status = 400, description = "Invalid arguments, a missing or malformed amount, or an unsafe path"),
+        (status = 400, description = "No session_id, invalid arguments, a missing or malformed amount, or an unsafe path"),
+        (status = 403, description = "The session is unknown to this server or has ended"),
         (status = 404, description = "No such connector, or the server is multi-tenant"),
-        (status = 422, description = "The tool is not a write-gated tool of the connector"),
+        (status = 422, description = "The tool is not a write-gated tool of the connector, the session records no workspace, or its organization configuration does not resolve"),
         (status = 500, description = "The proposal could not be recorded")
     ),
     tag = "proposals"
@@ -576,13 +670,11 @@ pub async fn create_proposal(
     Json(request): Json<CreateProposalRequest>,
 ) -> ServerResult<(StatusCode, Json<CreateProposalResponse>)> {
     ensure_supported(&state)?;
-    let workspace = PathBuf::from(&request.workspace_path);
-    if !workspace.is_absolute() || !workspace.is_dir() {
-        return Err(ServerError::BadRequest(format!(
-            "workspace_path '{}' is not an existing absolute directory",
-            request.workspace_path
-        )));
-    }
+    // Operator decision B: the proposal belongs to the session that made it,
+    // and its workspace (hence its artifact's directory and the org context
+    // that routes it) is the one the server recorded for that session. A
+    // caller cannot name a workspace.
+    let workspace = session_workspace(&state, &tenant_ctx, &request.session_id).await?;
     let policy = connector_policy(&request.extension)?;
     let org = org_context(&state, &tenant_ctx, &workspace).await.map_err(|err| match err {
         ServerError::Forbidden(message) => ServerError::UnprocessableEntity(message),
@@ -598,7 +690,7 @@ pub async fn create_proposal(
                 policy: &policy,
                 tool: &request.tool,
                 arguments: request.arguments,
-                session_id: request.session_id.as_deref(),
+                session_id: Some(request.session_id.trim()),
                 supporting_documents: request.supporting_documents,
                 workspace_root: &workspace,
             },
@@ -849,6 +941,14 @@ async fn recover(
     }
 }
 
+/// Whether an HTTP status is a gateway's (`502 Bad Gateway`, `503 Service
+/// Unavailable`, `504 Gateway Timeout`), which says nothing about whether the
+/// connector behind it performed the call
+/// (<https://www.rfc-editor.org/rfc/rfc9110#section-15.6>).
+fn is_gateway_failure(status: u16) -> bool {
+    matches!(status, 502..=504)
+}
+
 /// Send the held call and classify what came back.
 ///
 /// `may_have_sent` is true when an earlier claim of this proposal may already
@@ -870,6 +970,20 @@ async fn perform(
     }
     loop {
         match operation_effects::send(action, &body, &record.id, action.timeout).await {
+            // A gateway or proxy in front of the connector answering 502, 503
+            // or 504 does not prove the connector did not act: the request may
+            // have been forwarded before the proxy gave up. It is recovered
+            // like a lost answer, never recorded as a definite failure.
+            SendOutcome::Answered { status, .. } if is_gateway_failure(status) => {
+                let reason = format!(
+                    "the receiver answered {status}, which does not show whether the call \
+                     reached the connector"
+                );
+                match recover(record, action, attempts, reason).await {
+                    Recovery::Resend => attempts += 1,
+                    Recovery::Done(state) => return state,
+                }
+            }
             SendOutcome::Answered {
                 status,
                 body: answer,
@@ -945,8 +1059,8 @@ async fn decide(
     };
     let org = org_context(&state, &tenant, &known.workspace_root).await?;
     let holds_approver_token = {
-        let dir = ledger.dir().to_path_buf();
-        blocking(move || presents_approver_token(&headers, &dir)).await?
+        let ledger = ledger.clone();
+        blocking(move || presents_approver_token(&headers, &ledger)).await?
     };
     let (approver, org) = approver_for(&principal, &tenant, org, holds_approver_token)?;
 
@@ -965,6 +1079,10 @@ async fn decide(
     } else {
         None
     };
+    // The claim is held at least as long as this executor can take to finish.
+    let lease = action
+        .as_ref()
+        .map_or(proposal::EXECUTION_CLAIM_LEASE_SECONDS, claim_lease_seconds);
 
     // The one locked transition: authorize, then decide (or resume), so of two
     // concurrent decisions exactly one wins and the other reads the result.
@@ -1006,7 +1124,7 @@ async fn decide(
                             Err(error) => return Err(Refusal::Decision(error)),
                         }
                         record
-                            .decide(&approver, verdict, note.as_deref(), now)
+                            .decide(&approver, verdict, note.as_deref(), now, lease)
                             .map_err(Refusal::Decision)?;
                         Ok(match verdict {
                             Verdict::Approve => Claim::Approved(record.clone()),
@@ -1020,7 +1138,7 @@ async fn decide(
                         proposal::authorize_decision(&org, &approver, record, verdict)
                             .map_err(Refusal::Decision)?;
                         let prior = record.execution.clone();
-                        record.begin_execution(now).map_err(Refusal::Claim)?;
+                        record.begin_execution(now, lease).map_err(Refusal::Claim)?;
                         Ok(Claim::Resumed {
                             record: record.clone(),
                             prior,
@@ -1076,65 +1194,108 @@ async fn decide(
                 ),
                 _ => unreachable!("matched above"),
             };
-            if let (Some(decision), proposal::ProposalStatus::Approved) =
-                (&record.decision, record.status)
-            {
-                // The decision section is written once, when it is made.
-                let first_claim = matches!(
-                    record.execution,
-                    ExecutionState::Executing { attempts: 1, .. }
-                );
-                if first_claim {
-                    append_to_artifact(&record, artifact::render_decision(&record, decision)).await;
-                }
-            }
             let action = action.ok_or_else(|| {
                 ServerError::Internal(
                     "an approval was claimed without a registered action".to_string(),
                 )
             })?;
-            let attempts = match &record.execution {
-                ExecutionState::Executing { attempts, .. } => *attempts,
-                _ => 1,
+            let (attempts, first_claim, token) = match &record.execution {
+                ExecutionState::Executing {
+                    attempts, claim, ..
+                } => (*attempts, *attempts == 1, claim.clone()),
+                _ => {
+                    return Err(ServerError::Internal(
+                        "an approval was claimed without an execution claim".to_string(),
+                    ));
+                }
             };
+            // The effect first: the ledger, not the workspace artifact, is
+            // authoritative, so nothing the agent can do to its artifact may
+            // delay or fail the call an approver approved.
             let finished = perform(&record, &action, attempts, may_have_sent).await;
             let recorded = {
                 let ledger = ledger.clone();
                 let (id, finished) = (id.clone(), finished.clone());
                 blocking(move || {
-                    ledger.update(
-                        &id,
-                        |record| -> Result<ProposalRecord, std::convert::Infallible> {
-                            record.record_execution(finished);
-                            Ok(record.clone())
-                        },
-                    )
+                    ledger.update(&id, |record| {
+                        record.record_execution(&token, finished)?;
+                        Ok::<_, ExecutionClaimError>(record.clone())
+                    })
                 })
                 .await?
                 .map_err(ledger_error)?
-                .unwrap_or_else(|never| match never {})
             };
+            let recorded = match recorded {
+                Ok(recorded) => recorded,
+                Err(stale) => {
+                    // This executor outlived its claim's lease and a later
+                    // approval took the effect over; what that claim records
+                    // stands, and this outcome is only logged.
+                    tracing::warn!(
+                        proposal_id = %id,
+                        outcome = ?finished,
+                        "an execution outcome arrived after its claim was taken over; not recorded"
+                    );
+                    return Err(ServerError::Conflict(stale.to_string()));
+                }
+            };
+            // Then the human-readable view, bounded: an artifact that cannot
+            // be appended to (replaced by a FIFO, a link, or removed) is logged.
+            let mut sections = String::new();
+            if let (true, Some(decision)) = (first_claim, &recorded.decision) {
+                // The decision section is written once, by its first claim.
+                sections.push_str(&artifact::render_decision(&recorded, decision));
+            }
             if let Some(receipt) = recorded.receipt() {
-                append_to_artifact(&recorded, artifact::render_receipt(receipt)).await;
+                sections.push_str(&artifact::render_receipt(receipt));
+            }
+            if !sections.is_empty() {
+                append_to_artifact(&recorded, sections).await;
             }
             Ok(Json(to_wire(&recorded)))
         }
     }
 }
 
+/// How long an appended section may take before the decision is answered
+/// without it.
+const ARTIFACT_APPEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The claim lease for an effect sent through `action`: the executor's
+/// worst-case time to finish ([`perform`]: up to [`MAX_SEND_ATTEMPTS`] sends,
+/// a reconciliation lookup after each, and one before the first when an
+/// earlier claim may have sent), each bounded by the action's timeout, plus a
+/// margin. A claim younger than this is never taken over.
+fn claim_lease_seconds(action: &RegisteredIntegrationAction) -> i64 {
+    const MARGIN_SECONDS: i64 = 60;
+    let per_step = i64::try_from(action.timeout.as_secs()).unwrap_or(i64::MAX / 16) + 1;
+    let steps = 2 * i64::from(MAX_SEND_ATTEMPTS) + 1;
+    per_step
+        .saturating_mul(steps)
+        .saturating_add(MARGIN_SECONDS)
+        .max(proposal::EXECUTION_CLAIM_LEASE_SECONDS)
+}
+
 /// Append a section to the proposal artifact. The ledger is authoritative, so
 /// an artifact that cannot be appended to (the agent replaced or removed it)
-/// is logged, not an error: the decision and the effect stand.
+/// is logged, not an error: the decision and the effect stand. The append is
+/// bounded ([`ARTIFACT_APPEND_TIMEOUT`]): it opens without blocking on a FIFO
+/// ([`artifact::append_section`]), and a filesystem that stalls anyway cannot
+/// hold the answer back.
 async fn append_to_artifact(record: &ProposalRecord, section: String) {
     let record = record.clone();
     let id = record.id.clone();
-    match blocking(move || artifact::append_section(&record, &section)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
+    let append = blocking(move || artifact::append_section(&record, &section));
+    match tokio::time::timeout(ARTIFACT_APPEND_TIMEOUT, append).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(err))) => {
             tracing::warn!(proposal_id = %id, error = %err, "could not append to the proposal artifact");
         }
-        Err(err) => {
+        Ok(Err(err)) => {
             tracing::warn!(proposal_id = %id, error = %err, "appending to the proposal artifact failed");
+        }
+        Err(_) => {
+            tracing::warn!(proposal_id = %id, "appending to the proposal artifact timed out");
         }
     }
 }

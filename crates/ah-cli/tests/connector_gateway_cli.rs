@@ -22,6 +22,15 @@
 //!   honouring `Idempotency-Key`, so "executed exactly once" is read off the
 //!   receiver, not off our own bookkeeping. No SaaS account or external network
 //!   is involved.
+//! - **The in-process server is advertised as the home's daemon** by a PID file
+//!   written the way the daemon writes its own ([`advertise_as_local_daemon`]).
+//!   `ah proposals` sends the approver credential only to the server this
+//!   machine's daemon PID file names, and starting a real daemon in a test home
+//!   would add a second server process without changing what is under test.
+//! - **"Another server" is a one-request recording listener**
+//!   ([`record_one_request`]): the claim is that the credential is never sent
+//!   to a server other than the local daemon, which only a recorder of what
+//!   arrives can show.
 
 #![cfg(unix)]
 
@@ -121,6 +130,61 @@ async fn start_server(env: &Env) -> RestHarness {
     RestHarness::start_with_config(Arc::new(TestTaskController::new()), config).await
 }
 
+/// The daemon PID file of the isolated home.
+fn pid_file(env: &Env) -> PathBuf {
+    env.home.join("daemon.pid")
+}
+
+/// Advertise the in-process server as this home's daemon, the way a running
+/// daemon's PID file does: alive (this test process), its REST endpoint, and
+/// the database beside which its proposal ledger lives. `ah proposals` sends
+/// the approver credential only to the server this file names.
+fn advertise_as_local_daemon(env: &Env, server: &str) {
+    let url = url::Url::parse(server).unwrap();
+    let pid = ah_server::pidfile::DaemonPidFile {
+        pid: std::process::id(),
+        version: "test".to_string(),
+        started_at: "2026-11-07T00:00:00Z".to_string(),
+        control_sock: env.home.join("daemon.sock"),
+        rest: Some(ah_server::pidfile::RestEndpoint {
+            host: url.host_str().unwrap().to_string(),
+            port: url.port().unwrap(),
+        }),
+        fleet: None,
+        acp_sock: None,
+        task_manager_sock: None,
+        commit: None,
+        log_file: None,
+        database: Some(env.home.join("daemon.sqlite")),
+        build: None,
+    };
+    ah_server::pidfile::write_pid_file_atomic(&pid_file(env), &pid).unwrap();
+}
+
+/// A one-request HTTP listener standing in for some other server: it records
+/// the request head it receives and answers `404`. It is where a caller
+/// would send the approver credential if it leaked it past this machine's
+/// daemon, so only a recorder of what arrives can show that it did not.
+fn record_one_request() -> (String, std::thread::JoinHandle<String>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let handle = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+            head.push(byte[0]);
+        }
+        let _ = stream.write_all(
+            b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        );
+        String::from_utf8_lossy(&head).into_owned()
+    });
+    (url, handle)
+}
+
 /// `ah <args> --server <server>` with an isolated home, as a user runs it.
 fn ah(env: &Env, server: &str, args: &[&str]) -> Output {
     std::process::Command::new(env!("CARGO_BIN_EXE_ah"))
@@ -129,6 +193,7 @@ fn ah(env: &Env, server: &str, args: &[&str]) -> Output {
         .env("HOME", &env.home)
         .env("AH_HOME", &env.home)
         .env("AH_DAEMON_DB_PATH", env.home.join("daemon.sqlite"))
+        .env("AH_DAEMON_PID_FILE", pid_file(env))
         .env("XDG_CONFIG_HOME", env.home.join(".config"))
         .env("XDG_RUNTIME_DIR", &env.home)
         .output()
@@ -159,14 +224,13 @@ impl Agent {
                 "connector-gateway",
                 "--extension",
                 "stripe-finance",
-                "--workspace",
             ])
-            .arg(env.workspace.path())
             .args(["--session", "session-e2e", "--server", server, "--"])
             .arg(env.scripts.path().join("stub-mcp.sh"))
             .env("HOME", &env.home)
             .env("AH_HOME", &env.home)
             .env("AH_DAEMON_DB_PATH", env.home.join("daemon.sqlite"))
+            .env("AH_DAEMON_PID_FILE", pid_file(env))
             .env("XDG_CONFIG_HOME", env.home.join(".config"))
             .env("XDG_RUNTIME_DIR", &env.home)
             .env("STUB_LOG", &env.stdio_log)
@@ -233,6 +297,22 @@ async fn e2e_gateway_holds_write_calls_and_proposals_approve_runs_them_once() {
     unsafe { std::env::set_var("AH_HOME", &env.home) };
     let harness = start_server(&env).await;
     let server = harness.rest_url.clone();
+    advertise_as_local_daemon(&env, &server);
+    // The agent's session, registered with the server as a launch registers
+    // it with the daemon: the server takes the proposal's workspace from this
+    // record, never from the gateway (operator decision B).
+    let mut session =
+        ah_local_db::SessionRecord::new("session-e2e", "running", "2026-11-08T00:00:00Z");
+    session.workspace_path = Some(env.workspace.path().to_string_lossy().into_owned());
+    ah_local_db::SessionStore::for_database(&harness.db, &ah_local_db::TenantContext::default())
+        .insert(&session)
+        .await
+        .expect("session row");
+    // The server created its ledger and approver credential when it started,
+    // before any request: no request is what creates them.
+    let token_file = env.home.join("connector-proposals").join("approver.token");
+    assert!(token_file.is_file(), "the credential exists at startup");
+    let token = std::fs::read_to_string(&token_file).unwrap();
 
     let mut agent = Agent::start(&env, &server).await;
 
@@ -367,6 +447,19 @@ async fn e2e_gateway_holds_write_calls_and_proposals_approve_runs_them_once() {
     assert!(
         env.connector.calls().is_empty(),
         "a refused decision runs nothing"
+    );
+
+    // The owner's own `ah proposals approve` sends the credential only to
+    // this machine's daemon: aimed at another server, it is not sent.
+    let (elsewhere, received) = record_one_request();
+    let leaked = ah(&env, &elsewhere, &["proposals", "approve", &id]);
+    assert!(!leaked.status.success(), "{}", text(&leaked));
+    let head = received.join().unwrap();
+    assert!(head.starts_with("POST "), "{head}");
+    assert!(
+        !head.to_ascii_lowercase().contains("x-ah-proposal-approver")
+            && !head.contains(token.trim()),
+        "the credential went to another server: {head}"
     );
 
     // Approve: the held call runs once against the connector's endpoint.

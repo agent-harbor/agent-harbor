@@ -255,7 +255,7 @@ fn test_proposals_help_names_the_subcommands_and_documented_flags() {
         "{reject}"
     );
     let gateway = help_of(&["extensions", "connector-gateway"]);
-    for needle in ["--extension", "--workspace", "--session", "COMMAND"] {
+    for needle in ["--extension", "--session", "COMMAND"] {
         assert!(
             gateway.contains(needle),
             "the gateway help should include {needle}:\n{gateway}"

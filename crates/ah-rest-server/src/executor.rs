@@ -4563,6 +4563,7 @@ impl TaskExecutor {
             &workspace_root,
             &self.entitlement_source,
             None,
+            Some(session_id),
         )
         .await
         {

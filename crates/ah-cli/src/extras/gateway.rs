@@ -22,8 +22,14 @@
 //!   the real server never sees it.
 //!
 //! The launch path wraps a connector's stdio MCP server in this command
-//! ([`ah_extensions::gateway_launch::wrap_connector_servers`]), so the agent has no route to the connector that
-//! does not go through it.
+//! ([`ah_extensions::gateway_launch::wrap_connector_servers`]), so the agent's MCP
+//! route to the connector always goes through it. (Until the credential broker
+//! placeholders exist a cleartext credential in the sandbox would be a route
+//! around it, so a connector with write-gated tools that declares one is
+//! refused at launch; see `specs/Department-SaaS-Connectors.md` §"The
+//! interceptor".) A held call is bound to the gateway's `--session`: the server
+//! takes the proposal's workspace from its record of that session, and without
+//! a session a write-gated call is refused.
 //!
 //! # Why the proxy forwards what it parsed, not what it read
 //!
@@ -41,7 +47,6 @@
 //! connector that declares one. It also does not rewrite `tools/list`: a
 //! forbidden tool stays listed, and is refused when called.
 
-use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 
@@ -95,7 +100,6 @@ pub enum LineAction {
 pub struct Interceptor {
     extension: String,
     policy: ConnectorPolicy,
-    workspace: PathBuf,
     session: Option<String>,
 }
 
@@ -125,18 +129,19 @@ fn is_tools_call(message: &Value) -> bool {
 
 impl Interceptor {
     /// An interceptor for the connector Extension `extension` (whose validated
-    /// policy is `policy`), holding proposals for `workspace`.
+    /// policy is `policy`), holding proposals for the session `session`. With
+    /// no session a write-gated call is refused, not held: the server holds a
+    /// proposal only for a session it knows and takes its workspace from that
+    /// session (operator decision B).
     pub fn new(
         extension: impl Into<String>,
         policy: ConnectorPolicy,
-        workspace: impl Into<PathBuf>,
         session: Option<String>,
     ) -> Self {
         Self {
             extension: extension.into(),
             policy,
-            workspace: workspace.into(),
-            session,
+            session: session.filter(|id| !id.trim().is_empty()),
         }
     }
 
@@ -182,6 +187,17 @@ impl Interceptor {
                 format!("{} The tool was not executed.", reason.describe(tool)),
             ),
             ConnectorToolDecision::WriteGated(_) => {
+                let Some(session_id) = self.session.clone() else {
+                    return tool_error(
+                        id,
+                        format!(
+                            "{tool} is a write-gated tool and could not be held for approval: \
+                             this gateway runs without an Agent Harbor session (--session), and \
+                             a proposal is held only for a session the daemon knows. It was not \
+                             executed."
+                        ),
+                    );
+                };
                 let arguments =
                     params.and_then(|p| p.get("arguments")).cloned().unwrap_or(Value::Null);
                 let supporting_documents = params
@@ -194,8 +210,7 @@ impl Interceptor {
                     extension: self.extension.clone(),
                     tool: tool.to_string(),
                     arguments,
-                    workspace_path: self.workspace.to_string_lossy().into_owned(),
-                    session_id: self.session.clone(),
+                    session_id,
                     supporting_documents,
                 };
                 match sink.hold(request).await {
@@ -266,10 +281,8 @@ pub struct GatewayArgs {
     /// The connector Extension whose `[connector_policy]` governs the tools
     #[arg(long, value_name = "NAME")]
     pub extension: String,
-    /// The workspace proposals are written under (default: the current directory)
-    #[arg(long, value_name = "DIR")]
-    pub workspace: Option<PathBuf>,
-    /// The requesting session id recorded on each proposal
+    /// The requesting session, which every held proposal is bound to (the server
+    /// takes the workspace from it); without it write-gated calls are refused
     #[arg(long, value_name = "ID")]
     pub session: Option<String>,
     /// The connector's real MCP server command and arguments
@@ -309,20 +322,8 @@ impl GatewayArgs {
     /// returns the real server's exit status.
     pub async fn run(self, config: &ConfigResult) -> Result<std::process::ExitStatus> {
         let policy = load_connector_policy(&self.extension)?;
-        let workspace = match &self.workspace {
-            Some(dir) => dir.clone(),
-            None => std::env::current_dir().context("the current directory")?,
-        };
-        let workspace = workspace
-            .canonicalize()
-            .with_context(|| format!("workspace {}", workspace.display()))?;
         let target = self.rest.client_or_start_local_daemon(&config.config).await?;
-        let interceptor = Interceptor::new(
-            self.extension.clone(),
-            policy,
-            workspace,
-            self.session.clone(),
-        );
+        let interceptor = Interceptor::new(self.extension.clone(), policy, self.session.clone());
         let sink = RestProposalSink { target };
         let (program, arguments) = self.command.split_first().context("no server command given")?;
         run_proxy(
@@ -380,24 +381,35 @@ pub async fn run_proxy(
     });
 
     let mut agent = BufReader::new(agent_in);
-    let mut line = String::new();
     loop {
-        line.clear();
-        let read = agent.read_line(&mut line).await.context("reading the agent's message")?;
-        if read == 0 {
-            break;
-        }
-        if line.len() > MAX_LINE_BYTES {
+        let bytes = match read_bounded_line(&mut agent, MAX_LINE_BYTES)
+            .await
+            .context("reading the agent's message")?
+        {
+            AgentLine::End => break,
+            AgentLine::TooLong => {
+                write_line(
+                    &out,
+                    &error_json(
+                        INVALID_REQUEST,
+                        "the message is larger than the gateway accepts",
+                    ),
+                )
+                .await?;
+                continue;
+            }
+            AgentLine::Line(bytes) => bytes,
+        };
+        // A line that is not UTF-8 cannot be JSON: that one message is refused
+        // and the proxy goes on with the next.
+        let Ok(line) = String::from_utf8(bytes) else {
             write_line(
                 &out,
-                &error_json(
-                    INVALID_REQUEST,
-                    "the message is larger than the gateway accepts",
-                ),
+                &error_json(PARSE_ERROR, "the message is not valid UTF-8"),
             )
             .await?;
             continue;
-        }
+        };
         let text = line.trim_end_matches(['\r', '\n']);
         if text.trim().is_empty() {
             continue;
@@ -419,6 +431,64 @@ pub async fn run_proxy(
     Ok(status)
 }
 
+/// One line read from the agent by [`read_bounded_line`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentLine {
+    /// The agent closed its side.
+    End,
+    /// A line (with its `\n`, when it had one), at most the limit long.
+    Line(Vec<u8>),
+    /// A line longer than the limit. It was read to its end and discarded
+    /// without being held in memory.
+    TooLong,
+}
+
+/// Read one `\n`-terminated line of at most `max` bytes (the terminator not
+/// counted) from `reader`.
+///
+/// The limit is enforced **while reading**: a line that grows past `max` stops
+/// being buffered at once, and the rest of it is consumed and dropped up to its
+/// terminator, so an agent cannot make the gateway hold an unbounded line in
+/// memory before it is refused. The bytes are returned as read; whether they
+/// are UTF-8 is the caller's question.
+pub async fn read_bounded_line(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    max: usize,
+) -> std::io::Result<AgentLine> {
+    let mut line = Vec::new();
+    let mut too_long = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(match (too_long, line.is_empty()) {
+                (true, _) => AgentLine::TooLong,
+                (false, true) => AgentLine::End,
+                (false, false) => AgentLine::Line(line),
+            });
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let content = newline.unwrap_or(available.len());
+        if !too_long {
+            if line.len() + content > max {
+                too_long = true;
+                line = Vec::new();
+            } else {
+                let take = newline.map_or(content, |at| at + 1);
+                line.extend_from_slice(&available[..take]);
+            }
+        }
+        let used = newline.map_or(available.len(), |at| at + 1);
+        reader.consume(used);
+        if newline.is_some() {
+            return Ok(if too_long {
+                AgentLine::TooLong
+            } else {
+                AgentLine::Line(line)
+            });
+        }
+    }
+}
+
 fn error_json(code: i64, message: &str) -> String {
     json!({ "jsonrpc": "2.0", "id": null, "error": { "code": code, "message": message } })
         .to_string()
@@ -429,10 +499,18 @@ mod tests {
     //! The interceptor's policy decisions, and the proxy over real pipes and a
     //! real child process.
     //!
-    //! The proposal sink is a recorder: the claim here is what the interceptor
-    //! sends and answers; holding a proposal for real (artifact, ledger,
-    //! escalation) is `ah-extensions`' and the server's, tested there and in
-    //! `tests/connector_gateway_cli.rs` end to end.
+    //! Two stand-ins, and why:
+    //!
+    //! - The proposal sink is a recorder: the claim here is what the
+    //!   interceptor sends and answers; holding a proposal for real (artifact,
+    //!   ledger, escalation) is `ah-extensions`' and the server's, tested there
+    //!   and in `tests/connector_gateway_cli.rs` end to end.
+    //! - The connector's stdio MCP server is a shell script ([`STUB_CONNECTOR`])
+    //!   that logs every line it receives and answers each request. The claims
+    //!   under test are which calls reach the connector and that its answers
+    //!   reach the agent unchanged, which only a recording process on the other
+    //!   side of the real pipes can show; a real connector is M4's. The proxy
+    //!   itself ([`run_proxy`]) is the production one.
 
     use std::sync::Mutex;
 
@@ -480,7 +558,6 @@ mod tests {
         Interceptor::new(
             "stripe-finance",
             connector_policy(STRIPE_FINANCE_TOML),
-            "/ws",
             Some("session-1".to_string()),
         )
     }
@@ -543,7 +620,8 @@ mod tests {
                 .contains("was not executed")
         );
         // What the server was asked to hold: the exact arguments, the
-        // connector, the workspace, the session and only string citations.
+        // connector, the session and only string citations (no workspace: the
+        // server derives it from the session).
         let held = sink.held.lock().unwrap();
         assert_eq!(held.len(), 1);
         assert_eq!(held[0].extension, "stripe-finance");
@@ -552,8 +630,7 @@ mod tests {
             held[0].arguments,
             json!({ "amount_usd": 150, "charge": "ch_1" })
         );
-        assert_eq!(held[0].workspace_path, "/ws");
-        assert_eq!(held[0].session_id.as_deref(), Some("session-1"));
+        assert_eq!(held[0].session_id, "session-1");
         assert_eq!(
             held[0].supporting_documents,
             ["departments/finance/inbox/stripe/ch_1.json"]
@@ -584,7 +661,6 @@ mod tests {
         let mercury = Interceptor::new(
             "mercury-brex-treasury",
             connector_policy(MERCURY_TREASURY_TOML),
-            "/ws",
             None,
         );
         let answer = reply(
@@ -626,6 +702,47 @@ mod tests {
                 .unwrap()
                 .contains("could not be held")
         );
+    }
+
+    /// Operator decision B: a gateway with no session (or a blank one) cannot
+    /// hold a write-gated call, because the server holds proposals only for a
+    /// session it knows. The call is refused without asking the server and is
+    /// not forwarded; read-only calls are unaffected.
+    #[tokio::test]
+    async fn without_a_session_a_write_gated_call_is_refused_not_held() {
+        for session in [None, Some(String::new()), Some("  ".to_string())] {
+            let sink = RecordingSink::default();
+            let interceptor = Interceptor::new(
+                "stripe-finance",
+                connector_policy(STRIPE_FINANCE_TOML),
+                session.clone(),
+            );
+            let action = interceptor
+                .on_agent_line(
+                    &call(
+                        json!(8),
+                        "stripe.refunds.create",
+                        json!({ "amount_usd": 1 }),
+                    ),
+                    &sink,
+                )
+                .await;
+            let answer = reply(&action);
+            assert_eq!(answer["result"]["isError"], true, "{session:?}");
+            let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("without an Agent Harbor session"), "{text}");
+            assert!(text.contains("not executed"), "{text}");
+            assert!(
+                sink.held.lock().unwrap().is_empty(),
+                "the server was not asked"
+            );
+            assert!(matches!(
+                interceptor
+                    .on_agent_line(&call(json!(9), "stripe.balance.get", json!({})), &sink)
+                    .await,
+                LineAction::Forward(_)
+            ));
+        }
     }
 
     #[tokio::test]
@@ -686,5 +803,289 @@ mod tests {
             serde_json::from_str::<Value>(&out).unwrap(),
             serde_json::from_str::<Value>(list).unwrap()
         );
+    }
+
+    /// The connector's stdio MCP server, as a shell script: every line it
+    /// receives is appended to the log file named by its first argument, and
+    /// each request with a numeric id is answered (a JSON-RPC error for
+    /// `stripe.customers.get`, a tool result for anything else).
+    const STUB_CONNECTOR: &str = r#"#!/bin/sh
+log="$1"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$log"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  if [ -n "$id" ]; then
+    case "$line" in
+      *'"stripe.customers.get"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"connector refused"}}\n' "$id" ;;
+      *)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"performed by the connector"}],"isError":false}}\n' "$id" ;;
+    esac
+  fi
+done
+"#;
+
+    /// What one proxy run left behind: every line the agent received, parsed,
+    /// and every line the connector received.
+    struct ProxyRun {
+        to_agent: Vec<Value>,
+        to_connector: Vec<Value>,
+    }
+
+    impl ProxyRun {
+        fn answer(&self, id: u64) -> &Value {
+            self.to_agent
+                .iter()
+                .find(|message| message["id"] == id)
+                .unwrap_or_else(|| panic!("no answer for id {id}: {:?}", self.to_agent))
+        }
+
+        fn connector_saw(&self, tool: &str) -> bool {
+            self.to_connector.iter().any(|message| message["params"]["name"] == tool)
+        }
+    }
+
+    /// Run the production proxy ([`run_proxy`]) in front of [`STUB_CONNECTOR`]
+    /// over real pipes: feed it `input` (raw bytes, so a test can send
+    /// anything), close the agent's side, and collect both sides.
+    async fn run_through_proxy(
+        interceptor: &Interceptor,
+        sink: &RecordingSink,
+        input: Vec<u8>,
+    ) -> ProxyRun {
+        use tokio::io::AsyncReadExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("connector.sh");
+        std::fs::write(&script, STUB_CONNECTOR).unwrap();
+        let log = dir.path().join("received.log");
+        let (mut agent_writes, proxy_reads) = tokio::io::duplex(64 * 1024);
+        let (proxy_writes, mut agent_reads) = tokio::io::duplex(64 * 1024);
+        let arguments = [
+            script.to_string_lossy().into_owned(),
+            log.to_string_lossy().into_owned(),
+        ];
+        let feed = async move {
+            agent_writes.write_all(&input).await.unwrap();
+            agent_writes.shutdown().await.unwrap();
+            drop(agent_writes);
+        };
+        let collect = async move {
+            let mut received = Vec::new();
+            agent_reads.read_to_end(&mut received).await.unwrap();
+            received
+        };
+        let (status, (), received) = tokio::join!(
+            run_proxy(
+                interceptor,
+                sink,
+                "/bin/sh",
+                &arguments,
+                proxy_reads,
+                proxy_writes
+            ),
+            feed,
+            collect
+        );
+        assert!(status.expect("the proxy ran").success());
+        let parse = |text: &str| -> Vec<Value> {
+            text.lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| serde_json::from_str(line).expect("a JSON line"))
+                .collect()
+        };
+        ProxyRun {
+            to_agent: parse(&String::from_utf8(received).unwrap()),
+            to_connector: parse(&std::fs::read_to_string(&log).unwrap_or_default()),
+        }
+    }
+
+    fn call_line(id: u64, tool: &str, arguments: Value) -> String {
+        format!("{}\n", call(json!(id), tool, arguments))
+    }
+
+    /// The production gateway, end to end over its pipes: read-only tools
+    /// reach the connector and its answers (an error included) reach the agent
+    /// unchanged; forbidden tools (a Stripe payout, transfer or account
+    /// deletion, anything under a treasury connector's catch-all, and anything
+    /// the policy does not classify) are refused before the connector sees
+    /// them, as is a write-gated tool, which is held instead.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_connector_gateway_allows_read_only_and_rejects_forbidden_tools() {
+        let sink = RecordingSink::default();
+        let reads = [
+            "stripe.balance.get",
+            "stripe.invoices.list",
+            "stripe.customers.get",
+        ];
+        let forbidden = [
+            "stripe.payouts.create",
+            "stripe.transfers.create",
+            "stripe.accounts.delete",
+        ];
+        // Fail closed: a tool no tier lists, and spellings that are not the
+        // listed name (nothing matches by prefix, glob or case).
+        let unclassified = [
+            "stripe.customers.delete",
+            "stripe.balance.get.extra",
+            "stripe.balance",
+            "Stripe.balance.get",
+            "stripe.balance.get ",
+            "stripe.*",
+            "*",
+            "",
+        ];
+        let refund = json!({ "amount_usd": 150, "charge": "ch_123" });
+        let mut input = String::new();
+        let mut id = 0u64;
+        let mut ids = std::collections::BTreeMap::new();
+        for tool in reads.iter().chain(&forbidden).chain(&unclassified) {
+            id += 1;
+            ids.insert(*tool, id);
+            input.push_str(&call_line(id, tool, json!({ "limit": 3 })));
+        }
+        input.push_str(&call_line(100, "stripe.refunds.create", refund.clone()));
+        let run = run_through_proxy(&stripe(), &sink, input.into_bytes()).await;
+
+        // Read-only: each reached the connector once, with its arguments, and
+        // the connector's answer reached the agent unchanged.
+        assert_eq!(
+            run.to_connector.len(),
+            reads.len(),
+            "only the reads reached the connector: {:?}",
+            run.to_connector
+        );
+        for tool in reads {
+            assert!(run.connector_saw(tool), "{tool}");
+        }
+        assert_eq!(
+            run.to_connector[0]["params"]["arguments"],
+            json!({ "limit": 3 })
+        );
+        assert_eq!(
+            run.answer(ids["stripe.balance.get"])["result"]["content"][0]["text"],
+            "performed by the connector"
+        );
+        assert_eq!(
+            run.answer(ids["stripe.customers.get"]),
+            &json!({ "jsonrpc": "2.0", "id": ids["stripe.customers.get"],
+                     "error": { "code": -32000, "message": "connector refused" } }),
+            "a connector's error is relayed as it was sent"
+        );
+
+        // Forbidden and unclassified: refused with a tool error, never seen by
+        // the connector.
+        for tool in forbidden.iter().chain(&unclassified) {
+            let answer = run.answer(ids[tool]);
+            assert_eq!(answer["result"]["isError"], true, "{tool:?}");
+            assert!(
+                answer["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not executed"),
+                "{tool:?}"
+            );
+            assert!(!run.connector_saw(tool), "{tool:?} reached the connector");
+        }
+
+        // Write-gated: held, not forwarded; the sink got the exact arguments.
+        assert!(!run.connector_saw("stripe.refunds.create"));
+        assert_eq!(
+            run.answer(100)["result"]["structuredContent"]["status"],
+            "proposal_queued"
+        );
+        let held = sink.held.lock().unwrap().clone();
+        assert_eq!(held.len(), 1, "only the write-gated call was held");
+        assert_eq!(held[0].tool, "stripe.refunds.create");
+        assert_eq!(held[0].arguments, refund);
+
+        // A treasury connector forbids everything it does not list as
+        // read-only: a wire transfer it never mentions is refused by the
+        // catch-all, while its read tools still run.
+        let mercury = Interceptor::new(
+            "mercury-brex-treasury",
+            connector_policy(MERCURY_TREASURY_TOML),
+            None,
+        );
+        let input = format!(
+            "{}{}",
+            call_line(1, "mercury.wires.create", json!({ "amount": 1 })),
+            call_line(2, "mercury.accounts.list", json!({}))
+        );
+        let run = run_through_proxy(&mercury, &sink, input.into_bytes()).await;
+        assert_eq!(run.answer(1)["result"]["isError"], true);
+        assert!(!run.connector_saw("mercury.wires.create"));
+        assert!(run.connector_saw("mercury.accounts.list"));
+        assert_eq!(run.to_connector.len(), 1);
+        assert_eq!(
+            run.answer(2)["result"]["content"][0]["text"],
+            "performed by the connector"
+        );
+        assert_eq!(sink.held.lock().unwrap().len(), 1, "nothing more was held");
+    }
+
+    /// The line limit holds while reading: an oversized line is never held
+    /// whole, is answered with an error, and the next line is read normally.
+    #[tokio::test]
+    async fn a_line_over_the_limit_is_dropped_while_it_is_read() {
+        let mut input: &[u8] = b"0123456789\nabc\n0123456789abcdef\nlast-without-newline";
+        let mut reader = BufReader::with_capacity(4, &mut input);
+        assert_eq!(
+            read_bounded_line(&mut reader, 10).await.unwrap(),
+            AgentLine::Line(b"0123456789\n".to_vec())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 10).await.unwrap(),
+            AgentLine::Line(b"abc\n".to_vec())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 10).await.unwrap(),
+            AgentLine::TooLong
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 10).await.unwrap(),
+            AgentLine::TooLong,
+            "an oversized last line without a terminator is refused too"
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 10).await.unwrap(),
+            AgentLine::End
+        );
+        let mut short: &[u8] = b"tail";
+        let mut reader = BufReader::new(&mut short);
+        assert_eq!(
+            read_bounded_line(&mut reader, 10).await.unwrap(),
+            AgentLine::Line(b"tail".to_vec())
+        );
+    }
+
+    /// Through the real proxy: a line over [`MAX_LINE_BYTES`] and a line that
+    /// is not UTF-8 each get an error for that line, and the proxy goes on to
+    /// forward the read-only call after them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_oversized_or_non_utf8_line_is_refused_and_the_proxy_goes_on() {
+        let sink = RecordingSink::default();
+        let mut input = vec![b'a'; MAX_LINE_BYTES + 1];
+        input.push(b'\n');
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"stripe.balance.get\xff\"}}\n");
+        input.extend_from_slice(call_line(9, "stripe.balance.get", json!({})).as_bytes());
+        let run = run_through_proxy(&stripe(), &sink, input).await;
+        let errors: Vec<i64> = run
+            .to_agent
+            .iter()
+            .filter(|message| message["id"].is_null())
+            .map(|message| message["error"]["code"].as_i64().unwrap())
+            .collect();
+        assert_eq!(errors, [INVALID_REQUEST, PARSE_ERROR], "{:?}", run.to_agent);
+        assert_eq!(
+            run.answer(9)["result"]["content"][0]["text"],
+            "performed by the connector"
+        );
+        assert_eq!(
+            run.to_connector.len(),
+            1,
+            "only the valid call was forwarded"
+        );
+        assert!(sink.held.lock().unwrap().is_empty());
     }
 }
