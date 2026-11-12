@@ -157,9 +157,10 @@ fn test_the_first_evaluation_is_the_acting_point() {
 
 /// The acting point's lifetime is capped at `manager.acting-lifetime`
 /// (operator decision, 2026-11-11): an estimate longer than it acts as the
-/// cap would, a shorter one keeps its own lifetime. The cap is the acting
-/// point's only: a cache deadline evaluation keeps the estimate's own fire
-/// margin.
+/// cap would, a shorter one keeps its own lifetime. A cache deadline
+/// evaluation keeps the estimate's own fire margin, but under every timing
+/// mode it comes first only when it is no later than the acting point
+/// (operator decision, 2026-11-12).
 ///
 /// @tag inbox-prioritization
 /// @spec specs/Manager-Agent.md#the-evaluation-scheduler
@@ -190,10 +191,16 @@ fn test_the_acting_point_caps_the_estimate_at_the_acting_lifetime() {
         first(Some(deadline(5 * MIN, DeadlineConfidence::Exact))),
         Some((4 * MIN, EvaluationReason::Elapsed))
     );
-    // The deadline evaluation of a 2-hour cache is planned on its own
-    // lifetime: 2 h minus max(60 s, 12 min), not minus the cap's 6 min.
+    // The cap holds under cache-deadline too (operator decision,
+    // 2026-11-12): a 2-hour cache's deadline comes after the acting point,
+    // so the item is first evaluated at the acting point, as under elapsed.
     let mut timer = ItemTimer::new(ENTERED, AutoAnswerTiming::CacheDeadline);
     timer.plan(&schedule(), Some(long(2)));
+    assert_eq!(at(&timer), Some((ACTING, EvaluationReason::Elapsed)));
+    // The later deadline is still evaluated if the item still waits, planned
+    // on its own lifetime: 2 h minus max(60 s, 12 min), not minus the cap's
+    // 6 min.
+    defer(&mut timer, Some(long(2)));
     assert_eq!(
         at(&timer),
         Some((2 * HOUR - 12 * MIN, EvaluationReason::CacheDeadline))

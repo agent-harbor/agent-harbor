@@ -462,10 +462,16 @@ impl ItemTimer {
             let elapsed = Some(on_schedule(
                 lifetime.saturating_sub(fire_margin(lifetime, schedule.decision_p90)),
             ));
+            // The acting point caps the first evaluation in every mode
+            // (operator decision, 2026-11-12): under cache-deadline a
+            // deadline later than it is not waited for, so the first
+            // evaluation is whichever comes first, as under earliest. A later
+            // deadline not evaluated yet is planned after it, below.
             return match self.mode {
                 AutoAnswerTiming::Elapsed => elapsed,
-                AutoAnswerTiming::CacheDeadline => at_deadline.or(elapsed),
-                AutoAnswerTiming::Earliest => earliest(at_deadline, elapsed),
+                AutoAnswerTiming::CacheDeadline | AutoAnswerTiming::Earliest => {
+                    earliest(at_deadline, elapsed)
+                }
             };
         };
         // After an evaluation that delivered nothing: the next point on the
