@@ -668,7 +668,15 @@ repos:
           # CARGO_TARGET_DIR is inherited from the dev shell (one per checkout,
           # nix/devshell.nix), so these runs share artefacts with each other and
           # with the clippy runs a developer starts by hand.
-          cargo clippy --locked $SCOPE --tests --all-targets $FEATURES --no-deps -- -D warnings || exit $?
+          STARTED=$SECONDS
+          cargo clippy --locked $SCOPE --tests --all-targets $FEATURES --no-deps -- -D warnings
+          STATUS=$?
+          # The pre-push run adds the result and its duration to the report of
+          # the push, which the verbose clippy-push-gate-report hook prints.
+          if [ "$MODE" = workspace ]; then
+            python3 scripts/hooks/clippy-push-gate.py outcome "--status=$STATUS" "--seconds=$((SECONDS - STARTED))" -- $SCOPE
+          fi
+          if [ "$STATUS" != 0 ]; then exit "$STATUS"; fi
           # Only a passing pre-push run is recorded.
           if [ -n "${RECORD:-}" ] && [ "$RECORD" != - ]; then
             CLIPPY_HOOK_ENTRY="$BASH_EXECUTION_STRING" exec python3 scripts/hooks/clippy-push-gate.py record "--token=$RECORD" "--features=$FEATURES" $EXCLUDES -- "$MODE" "$@"
@@ -720,6 +728,20 @@ repos:
         always_run: true
         pass_filenames: false
         stages: [pre-push, manual]
+
+      # prek shows a passing hook's output only when the hook is verbose, and
+      # a verbose clippy-workspace would print every crate cargo checks. So
+      # the gate keeps a report of the push (its decision, and how long clippy
+      # took on what), and this hook, after it, prints the report on every
+      # push, passing or not. It never fails the push.
+      - id: clippy-push-gate-report
+        name: show what the pre-push clippy gate decided
+        entry: python3 scripts/hooks/clippy-push-gate.py report
+        language: system
+        always_run: true
+        pass_filenames: false
+        verbose: true
+        stages: [pre-push]
 
       - id: verify-ah-lint-gate
         name: verify the milestone hooks' docs-only skip and disk floor

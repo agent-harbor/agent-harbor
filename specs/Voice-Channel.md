@@ -669,8 +669,8 @@ Category and a Name dropdown with a default selection the user confirms); with
 it, the admitted names by category and the names kept out were written into
 [The suggestion pool](#the-suggestion-pool). It replaced the 2026-11-04
 wording of a grid of names grouped by style with nothing preselected. Its
-default selection, Classical and stars → Vega, awaits the operator's
-confirmation
+default selection, Classical and stars → Vega, was confirmed 2026-11-12 by
+Zahary Karadjov
 ([User-Onboarding.md → Decisions for this step](User-Onboarding.md#manager-name-onboarding-decisions)).
 Each rule cites what the prototype in `PoC/voice-mode/wake-and-voice-id/`
 measured (`name-selection.md`, `README.md` and its reports, October and
@@ -865,39 +865,39 @@ Synthetic voices are more consistent than people, so the numbers are
 optimistic, and a pool name still goes through the say-it check. "Harbor" fails
 the bar (see the names kept out, below) and MUST NOT be suggested.
 
-The admitted pool holds 20 names (2026-11-04), listed below by the category
-onboarding shows them under. _Detected_ is out of 24 synthetic clips and
-_heard_ out of 16, one value per ranking run that measured the name. _Real
-speech_ is the false alarms on the developer's 41 recordings; "not measured"
-marks the names first ranked in November 2026, without real recordings. No
-admitted name had a false alarm on other names' clips. The prototype's
+The admitted pool holds 17 names (2026-11-04; Hermes, Onyx and Marbles left
+it on 2026-11-12, MN-Q19), listed below by the category onboarding shows them
+under. _Detected_ is out of 24 synthetic clips and _heard_ out of 16, one
+value per ranking run that measured the name. _Real speech_ is the false
+alarms on the developer's 41 recordings; "not measured" marks the names first
+ranked in November 2026, without real recordings. The last value in each cell
+is the 2026-11-12 run, which ranked every pool name in one batch against every
+other pool name's clips, on synthetic clips only. No admitted name had a false
+alarm on other names' clips. The prototype's
 `PoC/voice-mode/wake-and-voice-id/name-selection.md` keeps the raw reports and
 the commands that reproduce them.
 
 <!-- cspell:words Electra Draco Argus Caspian Marbles Rufus Cedric Leopold Silas Sparrow Sprocket Biscuit Jasper Nestor Lyra Darwin Faraday Volta Fermi Turing Gauss Selene Pallas Ceres Talos Tycho Harby -->
 
-| Category               | Name    | Syllables | Detected     | Heard        | Real speech  |
-| ---------------------- | ------- | --------- | ------------ | ------------ | ------------ |
-| Classical and stars    | Apollo  | 3         | 21/24        | 16/16        | not measured |
-| Classical and stars    | Argus   | 2         | 21/24        | 16/16        | not measured |
-| Classical and stars    | Caspian | 3         | 19/24        | 16/16        | not measured |
-| Classical and stars    | Draco   | 2         | 24/24        | 16/16        | not measured |
-| Classical and stars    | Electra | 3         | 24/24        | 16/16        | not measured |
-| Classical and stars    | Hermes  | 2         | 21/24        | 16/16        | none         |
-| Classical and stars    | Onyx    | 2         | 21/24        | 16/16        | none         |
-| Classical and stars    | Rigel   | 2         | 20/24        | 16/16        | none         |
-| Classical and stars    | Vega    | 2         | 19/24, 24/24 | 15/16, 16/16 | none         |
-| Pets and playful       | Marbles | 2         | 19/24        | 15/16        | none         |
-| Pets and playful       | Rufus   | 2         | 24/24        | 16/16        | not measured |
-| Pets and playful       | Wiggles | 2         | 24/24        | 16/16        | none         |
-| Helpers and scientists | Alfred  | 2         | 24/24        | 16/16        | none         |
-| Helpers and scientists | Cedric  | 2         | 24/24        | 16/16        | not measured |
-| Helpers and scientists | Leopold | 3         | 21/24        | 16/16        | not measured |
-| Helpers and scientists | Magnus  | 2         | 21/24        | 16/16        | not measured |
-| Helpers and scientists | Silas   | 2         | 21/24        | 16/16        | not measured |
-| Maritime               | Bonny   | 2         | 22/24        | 16/16        | none         |
-| Maritime               | Morgan  | 2         | 24/24        | 16/16        | none         |
-| Maritime               | Sparrow | 2         | 24/24        | 16/16        | none         |
+| Category               | Name    | Syllables | Detected            | Heard               | Real speech  |
+| ---------------------- | ------- | --------- | ------------------- | ------------------- | ------------ |
+| Classical and stars    | Apollo  | 3         | 21/24, 21/24        | 16/16, 16/16        | not measured |
+| Classical and stars    | Argus   | 2         | 21/24, 21/24        | 16/16, 16/16        | not measured |
+| Classical and stars    | Caspian | 3         | 19/24, 19/24        | 16/16, 16/16        | not measured |
+| Classical and stars    | Draco   | 2         | 24/24, 24/24        | 16/16, 16/16        | not measured |
+| Classical and stars    | Electra | 3         | 24/24, 24/24        | 16/16, 16/16        | not measured |
+| Classical and stars    | Rigel   | 2         | 20/24, 21/24        | 16/16, 16/16        | none         |
+| Classical and stars    | Vega    | 2         | 19/24, 24/24, 21/24 | 15/16, 16/16, 16/16 | none         |
+| Pets and playful       | Rufus   | 2         | 24/24, 24/24        | 16/16, 16/16        | not measured |
+| Pets and playful       | Wiggles | 2         | 24/24, 24/24        | 16/16, 16/16        | none         |
+| Helpers and scientists | Alfred  | 2         | 24/24, 24/24        | 16/16, 16/16        | none         |
+| Helpers and scientists | Cedric  | 2         | 24/24, 24/24        | 16/16, 16/16        | not measured |
+| Helpers and scientists | Leopold | 3         | 21/24, 21/24        | 16/16, 16/16        | not measured |
+| Helpers and scientists | Magnus  | 2         | 21/24, 21/24        | 16/16, 16/16        | not measured |
+| Helpers and scientists | Silas   | 2         | 21/24, 21/24        | 16/16, 16/16        | not measured |
+| Maritime               | Bonny   | 2         | 22/24, 23/24        | 16/16, 16/16        | none         |
+| Maritime               | Morgan  | 2         | 24/24, 24/24        | 16/16, 16/16        | none         |
+| Maritime               | Sparrow | 2         | 24/24, 24/24        | 16/16, 16/16        | none         |
 
 Names measured and kept out, with the reason, so that they are not proposed
 again without new evidence:
@@ -912,6 +912,13 @@ again without new evidence:
 - **Failed in a later run:** Lyra passed its first run (21/24, 16/16) and
   failed its second (12/24, 13/16, heard as "Lara"). A name measured more than
   once must meet the bar in every run.
+- **Failed the 2026-11-12 run** (MN-Q19, decided 2026-11-12 by Zahary
+  Karadjov): Hermes, Onyx and Marbles were admitted on their first runs
+  (Hermes and Onyx 21/24, 16/16; Marbles 19/24, 15/16) and fell below the bar
+  when the 2026-11-12 run ranked the whole pool on synthetic clips: Hermes
+  16/24 detected and 13/16 heard ("hernes", "holmes"), Onyx 18/24 detected,
+  Marbles 13/16 heard ("models", the name dropped once). A name must meet the
+  bar every time it is measured, as with Lyra, so they left the pool.
 - **False alarms:** Rackham fired 9 times and Galleon 3 times on other names'
   clips; "Harbor" fired 5 times on real speech and was heard as the name in
   10/16 clips.
@@ -930,8 +937,8 @@ again without new evidence:
   word-piece spotter and 4/6 by the phone spotter only with a hand-written
   letter pronunciation (vetting rule 3).
 
-Twenty names are more than the handful first recommended, but they are not
-yet the large set the operator asked for: they give 3 to 9 names per
+Seventeen names are more than the handful first recommended, but they are
+not yet the large set the operator asked for: they give 2 to 7 names per
 category. The pool grows by further ranking runs, each of which needs the
 operator's approval of its disk use on the measuring host; the next runs are
 listed in `name-selection.md` → "Growing the pool". The prototype's
@@ -941,17 +948,23 @@ list the same names, categories and measurements.
 <a id="the-pool-before-onboarding-ships"></a>
 
 **What is suggested now, and what must happen before onboarding ships**
-(MN-Q17, decided 2026-11-04 by Zahary Karadjov). Onboarding suggests all 20
-admitted names. The operator chose this knowingly, with two gaps in the
-current measurements:
+(MN-Q17, decided 2026-11-04 by Zahary Karadjov). Onboarding suggests all 17
+admitted names (20 when MN-Q17 was decided; MN-Q19, decided 2026-11-12 by
+Zahary Karadjov, removed Hermes, Onyx and Marbles). The operator chose this
+knowingly, with two gaps in the current measurements:
 
-- Ten of the names lack the real-recording check: Electra, Draco, Apollo,
+- Ten of the 17 names lack the real-recording check: Electra, Draco, Apollo,
   Argus, Caspian, Rufus, Cedric, Leopold, Magnus and Silas, the names first
   measured in November 2026, were ranked without a real person's recordings.
   For them "no false alarm" covers other names' clips only.
 - The three sets of runs that produced the pool (October 2026 and two batches
   in November) were not measured against each other's clips, so rule 5 has
   not yet been measured across the whole pool.
+
+_Note, 2026-11-12:_ the run of that day ranked the 20 names then in the pool
+in one batch, on synthetic clips only, and no pool name fired on another's
+clips. It did not include a real person's recordings, so it is not the
+whole-pool re-rank required below, and that requirement stands unchanged.
 
 Before the naming step ships to users, the pool MUST be grown by further
 ranking runs toward the large set described above, and the whole pool MUST
@@ -1162,11 +1175,16 @@ by Zahary Karadjov.
   change is approved.
 - **MN-Q16:** a name the user types is not ranked on synthetic voices. It gets
   the vetting-rule warning and the say-it check only.
-- **MN-Q17:** onboarding suggests all 20 admitted names now, 10 of which lack
-  the real-recording check. Before onboarding ships, the pool is grown and
-  re-ranked with real recordings
+- **MN-Q17:** onboarding suggests all the admitted names now: 20 when it was
+  decided, 17 since MN-Q19, 10 of which lack the real-recording check. Before
+  onboarding ships, the pool is grown and re-ranked with real recordings
   ([What is suggested now](#the-pool-before-onboarding-ships)). This no longer
   blocks VMP-M9.
+- **MN-Q19** (decided 2026-11-12 by Zahary Karadjov): Hermes, Onyx and
+  Marbles, which fell below the bar in the 2026-11-12 run, leave the pool now.
+  A name must meet the bar every time it is measured, as with Lyra. The pool
+  goes to 17 names; the three are listed with the names kept out in
+  [The suggestion pool](#the-suggestion-pool).
 - MN-Q10, MN-Q11, MN-Q13, MN-Q15 and MN-Q18 (the category and name dropdowns
   with a default selection) are recorded in
   [User-Onboarding.md → Decisions for this step](User-Onboarding.md#manager-name-onboarding-decisions).
