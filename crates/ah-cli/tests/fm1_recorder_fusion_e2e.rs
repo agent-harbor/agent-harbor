@@ -13,6 +13,7 @@
 //! `CodexSessionWatcher`, and routes each parsed SessionEvent through the fusion
 //! buffer into the AHR.
 
+use ah_process_output::ReliableWaitWithOutput;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -44,7 +45,7 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration) -> std::process::Output
             }
         }
     }
-    child.wait_with_output().expect("collect output")
+    child.reliable_wait_with_output().expect("collect output")
 }
 
 fn claude_user_message(cwd: &std::path::Path, content: &str) -> String {

@@ -12,6 +12,7 @@
 
 #![allow(dead_code)]
 
+use ah_process_output::ReliableOutput;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -39,7 +40,7 @@ impl World {
         let git = Command::new("git")
             .args(["init", "-q", "--initial-branch=main"])
             .current_dir(&work)
-            .output()?;
+            .reliable_output()?;
         ensure!(git.status.success(), "git init: {git:?}");
         Ok(Self {
             _tmp: tmp,
@@ -117,7 +118,7 @@ pub fn run_ah(
         .env("RUST_LOG", "warn")
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
-        .output()
+        .reliable_output()
         .with_context(|| format!("run ah {args:?}"))
 }
 

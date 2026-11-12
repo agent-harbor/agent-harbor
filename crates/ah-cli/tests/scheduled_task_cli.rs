@@ -13,6 +13,7 @@
 //!     /api/v1/scheduled-tasks/{id}/runs returns the persistent run
 //!     history; `ah scheduled-task runs <id> --limit N` echoes it.
 
+use ah_process_output::ReliableOutput;
 use std::{
     path::PathBuf,
     process::Command,
@@ -160,7 +161,7 @@ fn run_ah(ah_home: &std::path::Path, args: &[&str]) -> Result<(bool, String, Str
         .env("HOME", ah_home)
         .env_remove("AH_REMOTE_SERVER")
         .env_remove("AH_REST_BASE_URL")
-        .output()?;
+        .reliable_output()?;
     Ok((
         output.status.success(),
         String::from_utf8_lossy(&output.stdout).to_string(),

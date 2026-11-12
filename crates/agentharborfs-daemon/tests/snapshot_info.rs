@@ -29,6 +29,7 @@
 
 use agentharborfs_client::{AgentHarborFsClient, ClientConfig};
 use agentharborfs_e2e_tests::find_daemon_path;
+use ah_process_output::ReliableWaitWithOutput;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
@@ -179,7 +180,7 @@ fn wait_for_socket(path: &Path, timeout: Duration) -> std::io::Result<()> {
 /// debugging on test failure.
 fn terminate_child(mut child: Child) {
     let _ = child.kill();
-    match child.wait_with_output() {
+    match child.reliable_wait_with_output() {
         Ok(output) => {
             if !output.stdout.is_empty() {
                 let _ = writeln!(

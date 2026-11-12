@@ -40,6 +40,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 #[path = "support/remote_proxy.rs"]
 mod support;
 
@@ -237,7 +238,7 @@ fn systemd_creds(log: &mut TestLog, args: &[&std::ffi::OsStr]) -> Result<(), Str
     let output = Command::new("systemd-creds")
         .args(args)
         .stdin(Stdio::null())
-        .output()
+        .reliable_output()
         .map_err(|error| format!("systemd-creds cannot be run: {error}"))?;
     log.line(format!(
         "systemd-creds {:?}: {} {}",

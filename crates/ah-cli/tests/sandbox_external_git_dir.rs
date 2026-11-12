@@ -12,6 +12,7 @@
 //! test dataset.
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
 #[path = "common/host_zfs_isolation.rs"]
 mod host_zfs_isolation;
 
@@ -94,7 +95,7 @@ fn remove_scope(path: &Path) {
 }
 
 fn git(repo: &Path, args: &[&str], log: &mut fs::File) -> String {
-    let output = Command::new("git").arg("-C").arg(repo).args(args).output().unwrap();
+    let output = Command::new("git").arg("-C").arg(repo).args(args).reliable_output().unwrap();
     writeln!(log, "git {args:?}: {output:?}").unwrap();
     assert!(
         output.status.success(),
@@ -226,7 +227,7 @@ fn external_git_directory(gitfile: bool, alternate: bool) {
         .current_dir(&repo)
         .env("AH_HOME", home.path())
         .env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &snapshots_socket)
-        .output()
+        .reliable_output()
         .unwrap();
     if let Some(scope) = scope {
         remove_scope(&scope);

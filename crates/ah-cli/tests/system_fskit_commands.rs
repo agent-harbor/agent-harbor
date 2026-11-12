@@ -5,6 +5,7 @@
 // platform-boundary assertion only applies off-macOS); gate its imports the same
 // way so macOS builds don't trip `-D warnings` on now-unused imports.
 #[cfg(not(target_os = "macos"))]
+use ah_process_output::ReliableOutput;
 use std::fs;
 #[cfg(not(target_os = "macos"))]
 use std::process::Command;
@@ -16,7 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 fn reset_fskitd_reports_platform_boundary_without_daemon_client() {
     let output = Command::new(assert_cmd::cargo::cargo_bin("ah"))
         .args(["system", "reset-fskitd"])
-        .output()
+        .reliable_output()
         .expect("run ah system reset-fskitd");
 
     let timestamp = SystemTime::now()

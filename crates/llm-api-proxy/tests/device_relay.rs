@@ -40,6 +40,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 #[path = "support/remote_proxy.rs"]
 mod support;
 
@@ -184,7 +185,7 @@ impl RelayCommand {
             fifo,
         } = self;
         let output = tokio::task::spawn_blocking(move || {
-            let output = command.output();
+            let output = command.reliable_output();
             drop(command);
             output
         });

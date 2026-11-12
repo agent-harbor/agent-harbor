@@ -45,6 +45,7 @@ acp-client-runs-scenario = { path = "../acp-client-runs-scenario" }
 # `test_config::get_zfs_test_mount_point`), shared with every other suite that
 # needs the dataset `just create-test-filesystems` creates.
 ah-cli = { workspace = true }
+ah-process-output = { workspace = true }
 anyhow = { workspace = true }
 # A copy-on-write arm this host cannot run is RECORDED, so `just test-results`
 # shows it; it is never silently absent.

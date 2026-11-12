@@ -7,6 +7,7 @@
 // gate once the daemon serve path is ported to Windows.
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -498,7 +499,7 @@ fn run_git(workspace: &Path, args: &[&str]) -> Result<()> {
         .arg("-C")
         .arg(workspace)
         .args(args)
-        .output()
+        .reliable_output()
         .with_context(|| format!("running git {args:?} in {}", workspace.display()))?;
     if output.status.success() {
         return Ok(());
@@ -523,7 +524,7 @@ fn run_git_capture(workspace: &Path, args: &[&str], home: &Path) -> Result<Strin
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", home.join("gitconfig"))
         .env("HOME", home)
-        .output()
+        .reliable_output()
         .with_context(|| format!("running git {args:?} in {}", workspace.display()))?;
     if output.status.success() {
         return Ok(String::from_utf8_lossy(&output.stdout).to_string());

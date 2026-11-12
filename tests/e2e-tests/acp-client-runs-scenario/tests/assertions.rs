@@ -11,6 +11,7 @@
 //! - AcpAssertions: Stop reason, usage
 
 use acp_client_runs_scenario::assertions::{AssertionRunner, SessionResult, TokenUsageData};
+use ah_process_output::ReliableOutput;
 use ah_scenario_format::Scenario;
 use anyhow::Result;
 use std::fs;
@@ -223,7 +224,7 @@ async fn e2e_assert_git_commit() -> Result<()> {
 
     // This test verifies that assert.git.commit checks commit message content
     // Skip if git is not available
-    if std::process::Command::new("git").arg("--version").output().is_err() {
+    if std::process::Command::new("git").arg("--version").reliable_output().is_err() {
         tracing::warn!("Git not available, skipping git assertion test");
         return Ok(());
     }
@@ -237,7 +238,7 @@ async fn e2e_assert_git_commit() -> Result<()> {
         .arg("init")
         .arg("-b")
         .arg("main")
-        .output()?;
+        .reliable_output()?;
 
     // Configure git (required for commits)
     std::process::Command::new("git")
@@ -246,7 +247,7 @@ async fn e2e_assert_git_commit() -> Result<()> {
         .arg("config")
         .arg("user.email")
         .arg("test@example.com")
-        .output()?;
+        .reliable_output()?;
 
     std::process::Command::new("git")
         .arg("-C")
@@ -254,7 +255,7 @@ async fn e2e_assert_git_commit() -> Result<()> {
         .arg("config")
         .arg("user.name")
         .arg("Test User")
-        .output()?;
+        .reliable_output()?;
 
     // Disable GPG signing for this test repo
     std::process::Command::new("git")
@@ -263,7 +264,7 @@ async fn e2e_assert_git_commit() -> Result<()> {
         .arg("config")
         .arg("commit.gpgsign")
         .arg("false")
-        .output()?;
+        .reliable_output()?;
 
     // Create a file and commit
     let test_file = temp_dir.path().join("test.txt");
@@ -274,7 +275,7 @@ async fn e2e_assert_git_commit() -> Result<()> {
         .arg(temp_dir.path())
         .arg("add")
         .arg("test.txt")
-        .output()?;
+        .reliable_output()?;
 
     if !add_output.status.success() {
         tracing::error!(
@@ -290,7 +291,7 @@ async fn e2e_assert_git_commit() -> Result<()> {
         .arg("commit")
         .arg("-m")
         .arg("feat: Add new feature\n\nThis commit adds an important feature")
-        .output()?;
+        .reliable_output()?;
 
     if !commit_output.status.success() {
         tracing::error!(

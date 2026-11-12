@@ -10,6 +10,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Write as _, copy};
@@ -296,7 +297,7 @@ impl InspectHarness {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        self.command(args).output().expect("run production ah binary")
+        self.command(args).reliable_output().expect("run production ah binary")
     }
 
     fn write_oversized_recipe(&self) -> PathBuf {
@@ -948,7 +949,7 @@ async fn vm_inspect_cli_rejects_ignored_projections_and_backend_read_failures() 
     let backend_failure = harness
         .command(&["vm", "inspect", IMAGE, "--orchestrator", "docker", "--json"])
         .env("AH_FAKE_DOCKER_FAIL_INSPECT", "1")
-        .output()
+        .reliable_output()
         .expect("run production ah binary with backend failure");
     log.record_output("backend read failure", &backend_failure);
     let context = log.context();

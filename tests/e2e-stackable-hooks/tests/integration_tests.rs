@@ -9,6 +9,7 @@
 // `get_*_path` helpers below are plain `fn`s compiled on every platform, and
 // all eight `#[test]` functions in this file call them. Gating the import while
 // its consumers stayed ungated broke the Windows and Linux builds with E0412.
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -26,7 +27,7 @@ fn test_program_runs_without_hooks() {
         .arg("--no-hooks")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .reliable_output()
         .expect("Failed to run test program");
 
     assert!(output.status.success(), "Test program failed: {:?}", output);

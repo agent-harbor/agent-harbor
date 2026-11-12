@@ -32,6 +32,7 @@
 //!   milestone can show the projection path **applied** it, so the assertion is on the
 //!   **filesystem the agent's uid can see** and not on the floor's report.
 
+use ah_process_output::ReliableOutput;
 #[path = "common/env_snapshot.rs"]
 mod env_snapshot;
 
@@ -122,7 +123,7 @@ impl Workspace {
             None => cmd.env_remove(THIRD_PARTY_GRANT_ENV),
         };
         cmd.env_remove("AH_API_BASE_URL");
-        cmd.output().expect("the ah binary runs")
+        cmd.reliable_output().expect("the ah binary runs")
     }
 }
 

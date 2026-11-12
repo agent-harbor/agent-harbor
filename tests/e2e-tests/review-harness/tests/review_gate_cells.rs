@@ -20,6 +20,7 @@
 //! property of where in `ah review`'s control flow the bookkeeping sits rather
 //! than of any function.
 
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result};
 use ci_skip_tracker::skip_in_ci_result;
 use serde_json::json;
@@ -48,7 +49,7 @@ fn seed_repo() -> Result<TempDir> {
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> Result<()> {
-    let out = Command::new("git").arg("-C").arg(cwd).args(args).output()?;
+    let out = Command::new("git").arg("-C").arg(cwd).args(args).reliable_output()?;
     if !out.status.success() {
         anyhow::bail!(
             "git {args:?} in {} failed: {}",
@@ -96,14 +97,18 @@ fn diff_names(cwd: &Path, base: &str) -> Result<Vec<String>> {
         .arg("-C")
         .arg(cwd)
         .args(["diff", "--name-only", &format!("{base}..HEAD")])
-        .output()?;
+        .reliable_output()?;
     anyhow::ensure!(out.status.success(), "git diff failed");
     Ok(String::from_utf8(out.stdout)?.lines().map(|s| s.to_string()).collect())
 }
 
 /// Return the current `HEAD` short SHA.
 fn head_sha(cwd: &Path) -> Result<String> {
-    let out = Command::new("git").arg("-C").arg(cwd).args(["rev-parse", "HEAD"]).output()?;
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["rev-parse", "HEAD"])
+        .reliable_output()?;
     anyhow::ensure!(out.status.success(), "git rev-parse failed");
     Ok(String::from_utf8(out.stdout)?.trim().to_string())
 }
@@ -602,7 +607,7 @@ fn test_nudge_attempts_and_remaining_budget_are_reported() -> Result<()> {
         .env("AH_HOME", result.caller_home.path())
         .env("AH_DAEMON_DB_PATH", &result.ledger)
         .env_remove("AH_SESSION_ID")
-        .output()
+        .reliable_output()
         .context("run ah session report")?;
     let printed = String::from_utf8_lossy(&rendered.stdout);
     anyhow::ensure!(
@@ -627,7 +632,7 @@ fn test_nudge_attempts_and_remaining_budget_are_reported() -> Result<()> {
         .env("AH_HOME", result.caller_home.path())
         .env("AH_DAEMON_DB_PATH", &result.ledger)
         .env_remove("AH_SESSION_ID")
-        .output()
+        .reliable_output()
         .context("run ah session show")?;
     let detail = String::from_utf8_lossy(&shown.stdout);
     anyhow::ensure!(
@@ -933,7 +938,7 @@ fn test_the_report_states_the_runs_resource_disposition() -> Result<()> {
         .env("AH_HOME", result.caller_home.path())
         .env("AH_DAEMON_DB_PATH", &result.ledger)
         .env_remove("AH_SESSION_ID")
-        .output()
+        .reliable_output()
         .context("run ah session report")?;
     let printed = String::from_utf8_lossy(&rendered.stdout);
     anyhow::ensure!(

@@ -68,4 +68,5 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.0", features = ["v4"] }
 
 [dev-dependencies]
+ah-process-output = { workspace = true }
 serial_test = { workspace = true }

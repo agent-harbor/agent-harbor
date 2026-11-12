@@ -7,6 +7,7 @@
 // target on unix to keep the Windows workspace build green.
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, metadata},
@@ -213,7 +214,10 @@ async fn create_m11_server(temp: &Path) -> anyhow::Result<RunningServer> {
 }
 
 fn run_git(workspace: &Path, args: &[&str]) -> anyhow::Result<()> {
-    let output = std::process::Command::new("git").args(args).current_dir(workspace).output()?;
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(workspace)
+        .reliable_output()?;
     if output.status.success() {
         return Ok(());
     }

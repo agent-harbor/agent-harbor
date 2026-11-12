@@ -4,6 +4,7 @@
 //! Tests for LocalBranchesEnumerator accepting non-ID repository identifiers.
 
 use ah_core::{BranchesEnumerator, DatabaseManager, LocalBranchesEnumerator};
+use ah_process_output::ReliableOutput;
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
@@ -41,7 +42,7 @@ fn run_git(dir: &Path, args: &[&str], log: &mut std::fs::File) -> Result<(), Str
         .env("GIT_AUTHOR_EMAIL", "ah-test@example.invalid")
         .env("GIT_COMMITTER_NAME", "AH Test")
         .env("GIT_COMMITTER_EMAIL", "ah-test@example.invalid")
-        .output()
+        .reliable_output()
         .map_err(|e| format!("failed to run git: {}", e))?;
 
     writeln!(log, "status: {}", output.status).ok();

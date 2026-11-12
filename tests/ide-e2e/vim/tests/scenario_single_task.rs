@@ -7,6 +7,7 @@
 // gate once the daemon serve path is ported to Windows.
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
@@ -1351,7 +1352,7 @@ fn git(workspace: &Path, args: &[&str]) -> Result<()> {
     let output = StdCommand::new("git")
         .args(args)
         .current_dir(workspace)
-        .output()
+        .reliable_output()
         .with_context(|| format!("running git {args:?} in {}", workspace.display()))?;
     if !output.status.success() {
         bail!(

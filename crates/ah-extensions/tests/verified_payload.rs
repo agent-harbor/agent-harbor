@@ -4,6 +4,7 @@
 //! Real signed-artifact boundary tests. These exercise filesystem capture,
 //! Ed25519 verification, and materialization, not forged verification objects.
 
+use ah_process_output::ReliableOutput;
 mod support;
 
 use std::fs;
@@ -462,7 +463,7 @@ fn unix_revocation_symlinks_and_fifo_fail_closed_without_blocking() {
             registry.verify("mixed", "1.0.0")?;
             let path = market.join("revocations.toml");
             if kind == "fifo" {
-                let output = std::process::Command::new("mkfifo").arg(&path).output()?;
+                let output = std::process::Command::new("mkfifo").arg(&path).reliable_output()?;
                 log.write_all(&output.stdout)?;
                 log.write_all(&output.stderr)?;
                 assert!(output.status.success());
@@ -1321,7 +1322,7 @@ fn unix_payload_symlink_and_fifo_are_rejected_without_following_or_blocking() {
         fs::write(temporary.path().join("extra.toml"), MANIFEST)?;
         let output = std::process::Command::new("mkfifo")
             .arg(temporary.path().join("ui/fifo"))
-            .output()?;
+            .reliable_output()?;
         log.write_all(&output.stdout)?;
         log.write_all(&output.stderr)?;
         assert!(output.status.success());

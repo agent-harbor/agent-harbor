@@ -7,6 +7,7 @@
 // gate once the daemon serve path is ported to Windows.
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -384,7 +385,7 @@ fn list_tmux_windows(socket: &str, tmux_tmp: &Path, session: &str) -> Result<Vec
             "-F",
             "#{window_index}:#{window_name}",
         ])
-        .output()
+        .reliable_output()
         .context("listing tmux windows")?;
     if !output.status.success() {
         bail!(

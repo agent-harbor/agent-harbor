@@ -13,6 +13,7 @@
 //! - Milestone status updates (file-level roundtrip)
 //! - Milestone check integration (lint + completeness gates)
 
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use tempfile::TempDir;
 
@@ -217,7 +218,7 @@ Email and OAuth login with session management.
         .arg("milestone")
         .arg("list")
         .arg(&plan_path)
-        .output()
+        .reliable_output()
         .expect("Failed to run ah milestone list");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -285,7 +286,7 @@ async fn plan_implement_dry_run() {
         .arg("--file")
         .arg(&plan_path)
         .arg("--dry-run")
-        .output()
+        .reliable_output()
         .expect("Failed to run ah implement");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -337,7 +338,7 @@ async fn plan_implement_dry_run_with_selector() {
         .arg("--file")
         .arg(&plan_path)
         .arg("--dry-run")
-        .output()
+        .reliable_output()
         .expect("Failed to run ah implement");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -383,7 +384,7 @@ async fn plan_implement_dry_run_with_remote_server() {
         .arg("--remote-server")
         .arg("http://127.0.0.1:9999")
         .arg("--dry-run")
-        .output()
+        .reliable_output()
         .expect("Failed to run ah implement");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -418,7 +419,7 @@ async fn plan_implement_milestone_status_display() {
         .arg("milestone")
         .arg("status")
         .arg(&plan_path)
-        .output()
+        .reliable_output()
         .expect("Failed to run ah milestone status");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -462,7 +463,7 @@ async fn plan_implement_milestone_check_integration() {
         .arg("milestone")
         .arg("check")
         .arg(&plan_path)
-        .output()
+        .reliable_output()
         .expect("Failed to run ah milestone check");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -523,7 +524,7 @@ async fn plan_implement_milestone_check_rejects_incomplete() {
         .arg("milestone")
         .arg("check")
         .arg(&plan_path)
-        .output()
+        .reliable_output()
         .expect("Failed to run ah milestone check");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -567,7 +568,7 @@ async fn plan_implement_milestone_create_then_list() {
         .arg(&output_dir)
         .arg("--milestones")
         .arg("3")
-        .output()
+        .reliable_output()
         .expect("Failed to run ah milestone create");
 
     let stdout = String::from_utf8_lossy(&create_output.stdout);
@@ -602,7 +603,7 @@ async fn plan_implement_milestone_create_then_list() {
         .arg("milestone")
         .arg("list")
         .arg(&created_path)
-        .output()
+        .reliable_output()
         .expect("Failed to run ah milestone list on created file");
 
     let list_stdout = String::from_utf8_lossy(&list_output.stdout);
@@ -652,7 +653,7 @@ async fn plan_implement_rejects_empty_milestones() {
         .arg("--file")
         .arg(&plan_path)
         .arg("--dry-run")
-        .output()
+        .reliable_output()
         .expect("Failed to run ah implement");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -727,7 +728,7 @@ async fn plan_implement_every_loop_mode_dry_runs_through_the_workflow_engine() {
             .arg(mode)
             .arg("--dry-run")
             .current_dir(workspace.path())
-            .output()
+            .reliable_output()
             .unwrap_or_else(|e| panic!("failed to run ah implement --loop {mode}: {e}"));
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -814,7 +815,7 @@ async fn plan_implement_rejects_an_unknown_selector_in_every_mode() {
             .arg(mode)
             .arg("--dry-run")
             .current_dir(workspace.path())
-            .output()
+            .reliable_output()
             .expect("Failed to run ah implement");
 
         let combined = format!(
@@ -884,7 +885,7 @@ async fn plan_implement_dry_run_on_a_production_size_plan() {
         .arg(&plan_path)
         .arg("M24")
         .current_dir(&repo_root)
-        .output()
+        .reliable_output()
         .expect("Failed to run ah implement");
 
     let stdout = String::from_utf8_lossy(&output.stdout);

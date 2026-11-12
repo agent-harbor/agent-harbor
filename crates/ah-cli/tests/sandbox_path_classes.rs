@@ -62,6 +62,7 @@
 
 #![allow(clippy::expect_used)]
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -328,7 +329,7 @@ fn probe_provider_availability() -> Result<(), String> {
         .arg("-c")
         .arg("echo AH_SANDBOX_PROVIDER_PROBE")
         .current_dir(workspace.path())
-        .output()
+        .reliable_output()
         .map_err(|err| format!("ah binary not runnable: {err}"))?;
 
     if probe.status.success()

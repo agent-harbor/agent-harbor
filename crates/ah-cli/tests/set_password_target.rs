@@ -16,6 +16,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableWaitWithOutput;
 #[path = "common/private_daemon.rs"]
 mod private_daemon;
 
@@ -67,7 +68,7 @@ fn run_with_stdin(mut command: Command, stdin: &str) -> Output {
         .expect("stdin")
         .write_all(stdin.as_bytes())
         .expect("write stdin");
-    child.wait_with_output().expect("wait for ah")
+    child.reliable_wait_with_output().expect("wait for ah")
 }
 
 fn text(bytes: &[u8]) -> String {

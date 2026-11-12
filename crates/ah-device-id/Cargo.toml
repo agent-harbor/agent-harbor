@@ -25,6 +25,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+ah-process-output = { workspace = true }
 # The tests inject temp state directories and machine-id fixtures instead of
 # touching real system locations.
 tempfile = { workspace = true }

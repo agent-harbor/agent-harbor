@@ -8,6 +8,7 @@
 
 #[cfg(target_os = "macos")]
 use ah_logging::test_utils::strip_ansi_codes;
+use ah_process_output::ReliableOutput;
 // FuseHarness is now available on both Linux and macOS
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use fs_snapshots_test_harness::agentharborfs;
@@ -280,7 +281,7 @@ fn provider_core_behavior_agentharborfs() {
         )
         .env("AGENTHARBORFS_BACKSTORE_MATRIX", "inmemory")
         .env("AGENTHARBORFS_FUSE_ALLOW_OTHER", "0")
-        .output()
+        .reliable_output()
         .expect("failed to execute fs-snapshots harness provider-matrix agentharborfs scenario");
 
     assert!(

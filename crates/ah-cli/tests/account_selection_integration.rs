@@ -25,6 +25,7 @@ use ah_credentials::{
     storage::save_registry,
     types::{Account, AccountRegistry, AccountStatus, AgentSoftware, RateLimitInfo},
 };
+use ah_process_output::ReliableOutput;
 use assert_cmd::prelude::*;
 use std::path::PathBuf;
 use std::process::Command;
@@ -170,7 +171,7 @@ fn scratch_repository(root: &std::path::Path) -> Result<PathBuf, Box<dyn std::er
             "scratch",
         ],
     ] {
-        let output = Command::new("git").args(args).current_dir(&repo).output()?;
+        let output = Command::new("git").args(args).current_dir(&repo).reliable_output()?;
         if !output.status.success() {
             return Err(format!(
                 "git {args:?} failed: {}",
@@ -244,7 +245,7 @@ fn agent_start_account_not_found_error() -> Result<(), Box<dyn std::error::Error
     let registered = Command::new("git")
         .args(["worktree", "list", "--porcelain"])
         .current_dir(&repo)
-        .output()?;
+        .reliable_output()?;
     let registered = String::from_utf8_lossy(&registered.stdout);
     let registered = registered.lines().filter(|line| line.starts_with("worktree ")).count();
     if !left.is_empty() || registered != 1 {

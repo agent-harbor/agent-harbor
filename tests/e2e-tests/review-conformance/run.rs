@@ -17,6 +17,7 @@
 //! repository lives (on a copy-on-write filesystem, for the cow-overlay arm),
 //! which subcommand runs, and which `--loop` mode resolves conflicts.
 
+use ah_process_output::ReliableOutput;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
@@ -294,7 +295,7 @@ impl RunOutcome {
             .fixture
             .ah(&self.implementation)
             .args(args)
-            .output()
+            .reliable_output()
             .with_context(|| format!("run ah {args:?}"))?;
         append_log(&self.log, &format!("ah {args:?}"), &output)?;
         Ok(output)
@@ -460,7 +461,7 @@ pub fn git(repo: &Path, args: &[&str]) -> Result<String> {
         .arg("-C")
         .arg(repo)
         .args(args)
-        .output()
+        .reliable_output()
         .with_context(|| format!("run git {args:?}"))?;
     anyhow::ensure!(
         output.status.success(),

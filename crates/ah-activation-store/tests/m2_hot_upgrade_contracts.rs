@@ -11,6 +11,7 @@ use ah_activation_store::{
     ActivationStore, ActivationStoreError, CleanupOutcome, ImmutableLiveReferenceRecord,
     LiveReference, LiveReferenceKind, RuntimeRootSource, VersionId,
 };
+use ah_process_output::ReliableOutput;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -857,7 +858,7 @@ fn run_hook(
         )
         .env("SYSTEMCTL_LOG", systemctl_log)
         .env("AH_NFPM_SYSTEMD_RUNTIME_DIR", fake_systemd)
-        .output()
+        .reliable_output()
         .expect("run preremove hook");
     writeln!(
         log.file,

@@ -256,6 +256,7 @@ dependencies = [
  "agent-client-protocol-schema",
  "ah-command-trace-server",
  "ah-notification-routing",
+ "ah-process-output",
  "ah-scenario-format",
  "anti-halting-recorded-harness",
  "anyhow",
@@ -444,6 +445,7 @@ dependencies = [
  "agentharborfs-proto",
  "ah-ipc",
  "ah-logging",
+ "ah-process-output",
  "anyhow",
  "ci-skip-tracker",
  "clap",
@@ -770,6 +772,7 @@ dependencies = [
  "ah-breakage-report",
  "ah-cred-test-server",
  "ah-domain-types",
+ "ah-process-output",
  "async-trait",
  "chrono",
  "chrono-tz",
@@ -830,6 +833,7 @@ name = "ah-activation-store"
 version = "0.1.0"
 dependencies = [
  "ah-domain-types",
+ "ah-process-output",
  "ah-test-paths",
  "assert_cmd",
  "serde",
@@ -868,6 +872,7 @@ dependencies = [
 name = "ah-active-proxy-bench"
 version = "0.6.17"
 dependencies = [
+ "ah-process-output",
  "futures",
  "serde",
  "serde_json",
@@ -1043,6 +1048,7 @@ dependencies = [
  "ah-llm-cost",
  "ah-local-db",
  "ah-otel",
+ "ah-process-output",
  "ah-rest-api-contract",
  "chrono",
  "llm-api-proxy",
@@ -1247,6 +1253,7 @@ version = "0.6.17"
 dependencies = [
  "aes-gcm",
  "ah-local-db",
+ "ah-process-output",
  "ah-repo",
  "anyhow",
  "async-imap",
@@ -1290,6 +1297,7 @@ dependencies = [
  "ah-account-limits",
  "ah-config-types",
  "ah-domain-types",
+ "ah-process-output",
  "axum 0.7.9",
  "config-core",
  "rand 0.8.6",
@@ -1671,6 +1679,7 @@ version = "0.6.17"
 dependencies = [
  "ah-command-trace-proto",
  "ah-proc-contain",
+ "ah-process-output",
  "ah-test-process-tree",
  "ctor 0.2.9",
  "libc",
@@ -2134,6 +2143,7 @@ name = "ah-devcontainer"
 version = "0.6.17"
 dependencies = [
  "ah-container-runtime",
+ "ah-process-output",
  "anyhow",
  "async-trait",
  "ci-skip-tracker",
@@ -2149,6 +2159,7 @@ dependencies = [
 name = "ah-device-id"
 version = "0.6.17"
 dependencies = [
+ "ah-process-output",
  "blake3",
  "gethostname 0.5.0",
  "hex",
@@ -2782,6 +2793,7 @@ dependencies = [
 name = "ah-key-custody"
 version = "0.6.17"
 dependencies = [
+ "ah-process-output",
  "getrandom 0.3.4",
  "hex",
  "hmac",
@@ -3702,6 +3714,7 @@ dependencies = [
 name = "ah-reproos-protocol"
 version = "0.1.0"
 dependencies = [
+ "ah-process-output",
  "blake3",
  "ci-skip-tracker",
  "thiserror 1.0.69",
@@ -3715,6 +3728,7 @@ version = "0.6.17"
 dependencies = [
  "ah-config-types",
  "ah-domain-types",
+ "ah-process-output",
  "chrono",
  "ci-skip-tracker",
  "ethereum_ssz",
@@ -4266,6 +4280,7 @@ dependencies = [
  "ah-passthrough-protocol",
  "ah-proc-contain",
  "ah-proc-inspect",
+ "ah-process-output",
  "ah-recorder",
  "ah-rest-api-contract",
  "ah-rest-client",
@@ -4468,6 +4483,7 @@ dependencies = [
 name = "ah-test-paths"
 version = "0.6.17"
 dependencies = [
+ "ah-process-output",
  "tempfile",
 ]
 
@@ -4660,6 +4676,7 @@ dependencies = [
 name = "ah-vault"
 version = "0.6.17"
 dependencies = [
+ "ah-process-output",
  "ah-vault-crypto",
  "apple-native-keyring-store",
  "dbus-secret-service-keyring-store",
@@ -7279,6 +7296,7 @@ dependencies = [
  "ah-agents",
  "ah-core",
  "ah-fs-snapshots-traits",
+ "ah-process-output",
  "ah-scenario-format",
  "anyhow",
  "chrono",
@@ -8816,6 +8834,7 @@ dependencies = [
 name = "e2e-stackable-hooks"
 version = "0.6.17"
 dependencies = [
+ "ah-process-output",
  "ah-test-paths",
  "ctor 0.2.9",
  "libc",
@@ -9507,6 +9526,7 @@ version = "0.6.17"
 dependencies = [
  "ah-domain-types",
  "ah-fleet-orchestrator",
+ "ah-process-output",
  "ah-rest-api-contract",
  "ah-rest-server",
  "anyhow",
@@ -11314,6 +11334,7 @@ checksum = "3d3067d79b975e8844ca9eb072e16b31c3c1c36928edf9c6789548c524d0d954"
 name = "ide-e2e-emacs"
 version = "0.1.0"
 dependencies = [
+ "ah-process-output",
  "ah-rest-server",
  "anyhow",
  "ci-skip-tracker",
@@ -11386,6 +11407,7 @@ dependencies = [
 name = "ide-e2e-vim"
 version = "0.1.0"
 dependencies = [
+ "ah-process-output",
  "ah-rest-server",
  "anyhow",
  "async-trait",
@@ -12217,6 +12239,7 @@ dependencies = [
  "ah-core",
  "ah-fs-snapshots-traits",
  "ah-local-db",
+ "ah-process-output",
  "ah-recorder",
  "ah-rest-api-contract",
  "ah-rest-server",
@@ -16146,6 +16169,7 @@ version = "0.1.0"
 dependencies = [
  "acp-client-runs-scenario",
  "ah-cli",
+ "ah-process-output",
  "anyhow",
  "ci-skip-tracker",
  "review-harness",
@@ -16861,6 +16885,7 @@ dependencies = [
 name = "sandbox-seccomp"
 version = "0.6.17"
 dependencies = [
+ "ah-process-output",
  "anyhow",
  "async-trait",
  "libc",
@@ -16879,6 +16904,7 @@ dependencies = [
 name = "sandbox-third-party-profile"
 version = "0.6.17"
 dependencies = [
+ "ah-process-output",
  "ah-sandbox",
  "ci-skip-tracker",
  "libc",
@@ -16891,6 +16917,7 @@ name = "sbx-helper"
 version = "0.6.17"
 dependencies = [
  "ah-logging",
+ "ah-process-output",
  "anyhow",
  "clap",
  "sandbox-cgroups",

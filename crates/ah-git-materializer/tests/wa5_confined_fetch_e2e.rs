@@ -35,6 +35,8 @@
 
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 use ah_project_materializer::protocol::{PROTOCOL_VERSION, SourceSpec};
 use ah_project_materializer::registry::{DescriptorOrigin, ProjectMaterializerDescriptor};
 use ah_project_materializer::{
@@ -122,7 +124,12 @@ fn sandbox_available(log: &mut TestLog) -> bool {
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let output = Command::new("git").arg("-C").arg(dir).args(args).output().expect("run git");
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .reliable_output()
+        .expect("run git");
     assert!(
         output.status.success(),
         "git {args:?} in {}: {}",
@@ -288,7 +295,7 @@ fn serve_one(
     std::thread::spawn(move || {
         let _ = stdin.write_all(&body);
     });
-    let output = child.wait_with_output()?;
+    let output = child.reliable_wait_with_output()?;
     let text = output.stdout;
     let split = text
         .windows(4)

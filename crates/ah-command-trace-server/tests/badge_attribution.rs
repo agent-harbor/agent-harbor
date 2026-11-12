@@ -15,6 +15,7 @@
 use ah_badge_attribution::{RepoFingerprints, RepoIdentity};
 use ah_command_trace_proto::{CommandChunk, CommandEnd, CommandStart, Request};
 use ah_command_trace_server::BadgeAttributionObserver;
+use ah_process_output::ReliableOutput;
 use ah_rest_api_contract::{BadgeForgeKind, BadgePullRequestState, SessionEvent};
 use std::path::Path;
 use std::process::Command;
@@ -43,7 +44,7 @@ fn git_at(repo: &Path, at: u64, args: &[&str]) -> String {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_DATE", &date)
         .env("GIT_COMMITTER_DATE", &date)
-        .output()
+        .reliable_output()
         .expect("run git");
     assert!(
         output.status.success(),

@@ -14,6 +14,7 @@
 //!   `manager.auto-answer` resolution order (layered default from a lower +
 //!   higher scope, then the flags on top; removals always win).
 
+use ah_process_output::ReliableOutput;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -82,11 +83,11 @@ fn test_active_proxy_strict_schema_and_inert_install() {
             .arg(&probe_source)
             .arg("-o")
             .arg(&probe)
-            .output()?;
+            .reliable_output()?;
         writeln!(log, "native probe compilation: {output:?}")?;
         assert!(output.status.success());
         let marker = temp.path().join("execution-marker");
-        let positive = Command::new(&probe).arg(&marker).output()?;
+        let positive = Command::new(&probe).arg(&marker).reliable_output()?;
         writeln!(log, "independent positive execution control: {positive:?}")?;
         assert!(positive.status.success());
         assert_eq!(fs::read(&marker)?, b"executed");
@@ -148,7 +149,7 @@ fn test_active_proxy_strict_schema_and_inert_install() {
         let decoy_init = scrub_git_environment(
             Command::new("git").args(["init", "--quiet"]).current_dir(&decoy),
         )
-        .output()?;
+        .reliable_output()?;
         writeln!(log, "disposable decoy initialization: {decoy_init:?}")?;
         assert!(decoy_init.status.success());
         let decoy_config = fs::read(decoy.join(".git/config"))?;
@@ -161,7 +162,7 @@ fn test_active_proxy_strict_schema_and_inert_install() {
             ),
             &decoy,
         )
-        .output()?;
+        .reliable_output()?;
         writeln!(log, "read-only poisoned routing control: {routed:?}")?;
         assert!(routed.status.success());
         assert_eq!(
@@ -178,7 +179,7 @@ fn test_active_proxy_strict_schema_and_inert_install() {
                 .get_envs()
                 .any(|(key, value)| is_git_variable(key) && value.is_some())
         );
-        let init = init_command.output()?;
+        let init = init_command.reliable_output()?;
         writeln!(log, "isolated repository initialization: {init:?}")?;
         assert!(init.status.success());
         assert!(repo.join(".git").is_dir());
@@ -186,7 +187,7 @@ fn test_active_proxy_strict_schema_and_inert_install() {
             Command::new("git").args(["rev-parse", "--show-toplevel"]).current_dir(&repo),
             &decoy,
         ))
-        .output()?;
+        .reliable_output()?;
         writeln!(log, "sanitized repository selection: {actual_root:?}")?;
         assert!(actual_root.status.success());
         assert_eq!(
@@ -205,7 +206,7 @@ fn test_active_proxy_strict_schema_and_inert_install() {
                 .args(["extras", "add", "proxy-cli", "--scope", "repo", "--yes"]),
             &decoy,
         ))
-        .output()?;
+        .reliable_output()?;
         writeln!(log, "untrusted-scope add: {scoped:?}")?;
         assert!(scoped.status.success());
         let warning = String::from_utf8_lossy(&scoped.stderr);
@@ -332,7 +333,7 @@ fn run_extras(ah_home: &Path, args: &[&str]) -> (bool, String, String) {
     let output = scrub_git_environment(
         Command::new(env!("CARGO_BIN_EXE_ah")).env("AH_HOME", ah_home).args(args),
     )
-    .output()
+    .reliable_output()
     .expect("run ah binary");
     (
         output.status.success(),

@@ -13,6 +13,7 @@ use ah_activation_store::{
 };
 #[cfg(target_os = "linux")]
 use ah_activation_store::{ProcessFileReferenceKind, collect_process_file_references_under_root};
+use ah_process_output::ReliableOutput;
 #[cfg(target_os = "linux")]
 use serde::Deserialize;
 use std::fs::{self, File, OpenOptions};
@@ -518,7 +519,7 @@ impl Drop for AgentHarborFsTestDaemon {
                 .args(["--socket-path"])
                 .arg(&self.socket)
                 .args(["fuse", "unmount"])
-                .output();
+                .reliable_output();
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -605,7 +606,7 @@ fn start_agentharborfs_test_daemon(log: &mut TestLog) -> AgentHarborFsTestDaemon
             .args(["--socket-path"])
             .arg(&socket)
             .arg("ping")
-            .output()
+            .reliable_output()
             .expect("ping AgentHarborFS test daemon");
         if ping.status.success() {
             return AgentHarborFsTestDaemon {
@@ -679,7 +680,7 @@ fn daemonctl_fuse_status(daemonctl: &Path, socket: &Path) -> std::process::Outpu
         .args(["--socket-path"])
         .arg(socket)
         .args(["fuse", "status", "--json"])
-        .output()
+        .reliable_output()
         .expect("run daemonctl fuse status")
 }
 
@@ -708,7 +709,7 @@ fn mount_agentharborfs_fuse(
             &gid,
             "--json",
         ])
-        .output()
+        .reliable_output()
         .expect("run daemonctl fuse mount");
     writeln!(
         log.file,
@@ -729,7 +730,7 @@ fn mount_agentharborfs_fuse(
 fn current_numeric_id(flag: &str, log: &TestLog) -> String {
     let output = Command::new("id")
         .arg(flag)
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("run id {flag}: {error}; {}", log.failure_hint()));
     assert!(
         output.status.success(),
@@ -783,7 +784,7 @@ fn run_hook(
         .env("SYSTEMCTL_LOG", systemctl_log)
         .env("AH_NFPM_SYSTEMD_RUNTIME_DIR", fake_systemd)
         .env("AH_NFPM_SYSTEMD_SERVICE_FILE", systemctl_log)
-        .output()
+        .reliable_output()
         .expect("run package hook");
     writeln!(
         log.file,

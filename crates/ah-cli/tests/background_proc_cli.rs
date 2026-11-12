@@ -56,6 +56,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::fs::File;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -461,7 +462,7 @@ fn the_block_and_the_follow_up_name_commands_this_binary_accepts() {
             argv.iter().filter(|word| word.starts_with("--")).map(String::as_str).collect();
         let mut help = Command::new(env!("CARGO_BIN_EXE_ah"));
         help.args(["agent", &verb]).args(&flags).arg("--help").stdin(Stdio::null());
-        let output = help.output().expect("run ah --help");
+        let output = help.reliable_output().expect("run ah --help");
         assert!(
             output.status.success(),
             "`ah agent {verb} {flags:?} --help` must be accepted — the block or a follow-up \

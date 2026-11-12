@@ -32,6 +32,7 @@
 
 #![cfg(target_os = "linux")]
 
+use ah_process_output::{ReliableOutput, ReliableWaitWithOutput};
 use std::io::Write as _;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -131,7 +132,7 @@ impl Harness {
 
     /// Run a probe script in a sandbox and return its stdout.
     fn run(&mut self, mode: &str, cwd: &Path, script: &str) -> String {
-        let out = self.sandbox_cmd(mode, cwd, script).output().expect("spawn ah sandbox");
+        let out = self.sandbox_cmd(mode, cwd, script).reliable_output().expect("spawn ah sandbox");
         self.record("sandbox", mode, &out);
         if !out.status.success() {
             self.fail(format!("sandbox ({mode}) exited with {:?}", out.status));
@@ -145,7 +146,7 @@ impl Harness {
             .args(["-c", script])
             .current_dir(cwd)
             .env("HOME", self.home())
-            .output()
+            .reliable_output()
             .expect("spawn host control");
         self.record("host", "control", &out);
         String::from_utf8_lossy(&out.stdout).into_owned()
@@ -524,7 +525,7 @@ fn ah_endpoint_directories_are_connectable_but_not_squattable() {
             let out = {
                 let mut cmd = h.sandbox_cmd(mode, &ws, &script);
                 cmd.env("AH_TASK_MANAGER_SOCKET", &sock);
-                let out = cmd.output().expect("spawn ah sandbox");
+                let out = cmd.reliable_output().expect("spawn ah sandbox");
                 h.record("sandbox", mode, &out);
                 if !out.status.success() {
                     h.fail(format!("sandbox ({mode}) exited with {:?}", out.status));
@@ -675,7 +676,7 @@ EOF"
         host_udp.is_ok()
     ));
     for (tok, child) in children {
-        let out = child.wait_with_output().expect("wait sandbox");
+        let out = child.reliable_wait_with_output().expect("wait sandbox");
         h.record("sandbox", &tok, &out);
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         h.check(
@@ -903,7 +904,9 @@ fn network_setup_fails_closed_when_helpers_are_missing() {
     ] {
         // Control: the helpers are on PATH, so the command runs.
         let _ = std::fs::remove_file(&marker);
-        let out = sandbox_with_path(&h, extra, &full_path, script).output().expect("spawn ah");
+        let out = sandbox_with_path(&h, extra, &full_path, script)
+            .reliable_output()
+            .expect("spawn ah");
         h.record("sandbox", &format!("{case} control"), &out);
         h.check(
             out.status.success(),
@@ -927,7 +930,9 @@ fn network_setup_fails_closed_when_helpers_are_missing() {
             format!("{case}: `{tool}` was not on PATH to remove"),
         );
         let _ = std::fs::remove_file(&marker);
-        let out = sandbox_with_path(&h, extra, &stripped, script).output().expect("spawn ah");
+        let out = sandbox_with_path(&h, extra, &stripped, script)
+            .reliable_output()
+            .expect("spawn ah");
         h.record("sandbox", &format!("{case} without {tool}"), &out);
         let stderr = String::from_utf8_lossy(&out.stderr).to_string();
         h.check(

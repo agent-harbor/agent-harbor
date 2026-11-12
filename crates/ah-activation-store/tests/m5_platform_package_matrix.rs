@@ -11,6 +11,7 @@ use ah_activation_store::{
     ActivationStore, ActivationStoreError, CleanupOutcome, LiveReference, LiveReferenceKind,
     VersionId,
 };
+use ah_process_output::ReliableOutput;
 use serde_yaml::{Mapping, Value};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -827,7 +828,7 @@ fn assert_nfpm_launcher_falls_back_to_versioned_package_source(log: &mut TestLog
     let output = Command::new(&launcher)
         .env("AH_ACTIVATION_STORE", temp.path().join("empty-store"))
         .env("AH_PACKAGE_SOURCE_ROOT", temp.path().join("pkg"))
-        .output()
+        .reliable_output()
         .expect("run nFPM launcher");
     writeln!(
         log.file,
@@ -1265,7 +1266,7 @@ fn run_hook(
         .env("SYSTEMCTL_LOG", systemctl_log)
         .env("AH_NFPM_SYSTEMD_RUNTIME_DIR", fake_systemd)
         .env("AH_NFPM_SYSTEMD_SERVICE_FILE", systemctl_log)
-        .output()
+        .reliable_output()
         .expect("run package hook");
     writeln!(
         log.file,

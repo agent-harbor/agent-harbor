@@ -21,6 +21,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -292,7 +293,7 @@ fn init_git_repo(path: &std::path::Path) {
             .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
             .env("GIT_COMMITTER_NAME", "ah-test")
             .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-            .output()
+            .reliable_output()
             .expect("git invocation");
         if !out.status.success() {
             panic!(

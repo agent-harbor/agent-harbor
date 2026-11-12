@@ -5,6 +5,7 @@
 //! harness driver. These tests mirror the legacy in-process checks while ensuring
 //! providers are validated through the same launch path the CLI will use.
 
+use ah_process_output::ReliableOutput;
 use fs_snapshots_test_harness::assert_driver_exists;
 #[cfg(target_os = "macos")]
 use fs_snapshots_test_harness::assert_interpose_shim_exists;
@@ -95,7 +96,7 @@ fn test_zfs_snapshot_integration() {
     let driver = assert_driver_exists().expect("harness driver binary not found");
     let output = StdCommand::new(driver)
         .arg("zfs-snapshot")
-        .output()
+        .reliable_output()
         .expect("failed to execute fs-snapshots harness zfs-snapshot scenario");
 
     assert!(
@@ -133,7 +134,7 @@ fn test_git_snapshot_integration() {
     let driver = assert_driver_exists().expect("harness driver binary not found");
     let output = StdCommand::new(driver)
         .arg("git-snapshot")
-        .output()
+        .reliable_output()
         .expect("failed to execute fs-snapshots harness git-snapshot scenario");
 
     assert!(
@@ -183,7 +184,7 @@ fn test_btrfs_snapshot_integration() {
     let driver = assert_driver_exists().expect("harness driver binary not found");
     let output = StdCommand::new(driver)
         .arg("btrfs-snapshot")
-        .output()
+        .reliable_output()
         .expect("failed to execute fs-snapshots harness btrfs-snapshot scenario");
 
     assert!(
@@ -223,7 +224,7 @@ fn test_git_provider_matrix() {
         .arg("provider-matrix")
         .arg("--provider")
         .arg("git")
-        .output()
+        .reliable_output()
         .expect("failed to execute fs-snapshots harness provider-matrix git scenario");
 
     assert!(
@@ -265,7 +266,7 @@ fn test_zfs_provider_matrix() {
         .arg("provider-matrix")
         .arg("--provider")
         .arg("zfs")
-        .output()
+        .reliable_output()
         .expect("failed to execute fs-snapshots harness provider-matrix zfs scenario");
 
     assert!(
@@ -307,7 +308,7 @@ fn test_btrfs_provider_matrix() {
         .arg("provider-matrix")
         .arg("--provider")
         .arg("btrfs")
-        .output()
+        .reliable_output()
         .expect("failed to execute fs-snapshots harness provider-matrix btrfs scenario");
 
     assert!(
