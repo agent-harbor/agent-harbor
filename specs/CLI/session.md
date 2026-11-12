@@ -600,8 +600,11 @@ DESCRIPTION
   assembles its report when it registers its session, before its recorder
   starts, and settles it when the agent ends, exactly as a detached launch
   does: the same report, carrying the outcome (`succeeded`; `failed` for a
-  non-zero exit, including an agent ended by a signal; `cancelled` after an
-  operator's stop) and the failure text, and one `session.finished` published
+  failure the launch observed itself; `interrupted` for a non-zero exit no
+  stop explains, an agent ended by a signal the launch did not send, and a
+  launch that received `SIGTERM` or `SIGHUP`; `stopped` after an operator's
+  stop; operator decisions of 2026-11-12,
+  [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12)) and the failure text, and one `session.finished` published
   on the session's queue. Holding the terminal is not a reason to publish
   nothing: the caller of a foreground launch may itself be an agent waiting on
   `ah agent monitor`.

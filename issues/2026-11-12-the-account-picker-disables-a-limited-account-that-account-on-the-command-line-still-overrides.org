@@ -1,0 +1,38 @@
+#+TITLE: The account picker disables a limited account, while --account on the command line still overrides a limit
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor @ efee1bd71
+  :area: specs/Credentials-Management.md (ACCP-AREQ1, ACCP-AREQ2, Current Policy rule 3)
+  :END:
+
+* Observed
+
+  The operator's decision of 2026-11-12 says limited accounts and accounts
+  the session's policy does not permit are shown disabled in the account
+  picker, and that at launch choosing an account pins it (as =--account=).
+  Credentials-Management.md § Current Policy rule 3 says "Only =--account=
+  overrides": an account the user names is used even when it is known to be
+  at a limit, with a warning. A launch from the dashboard therefore cannot
+  name a limited account, though the same launch from the command line can.
+
+* Expected
+
+  Not specified. Proposed, and written into ACCP-AREQ2: the picker follows
+  the operator's decision (the limited account is disabled with its reset),
+  and naming a limited account at launch stays a command-line act. The
+  alternative is a confirm step at launch for a limited account, with the
+  rule-3 warning, which the operator did not ask for. The operator is asked
+  which is meant.
+
+* Evidence
+
+  - specs/Credentials-Management.md § Current Policy, rule 3, and the
+    "Accounts known to be at a limit" section.
+
+* Related
+
+  - specs/Credentials-Management.md § Account picker (ACCP-AREQ1, ACCP-AREQ2)
+  - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (M13)

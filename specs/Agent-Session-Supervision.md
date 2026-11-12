@@ -252,8 +252,12 @@ end an execution and not the session (operator decision NI-OD5, 2026-11-10;
 - `stopped` — **someone decided the session stops**: an operator, a manager
   or policy. It is resumed on request.
 - `interrupted` — **the execution was lost and nobody decided it**: a crash
-  of the agent process, a recorder that vanished, a daemon restart or host
-  reboot that left the row `running`, a launch that lost its terminal. It is
+  of the agent process (by a signal, or with a non-zero exit code no stop
+  explains), a recorder that vanished, a daemon restart or host
+  reboot that left the row `running`, a launch that lost its terminal, a
+  recorder or launch that received the `SIGTERM` of a reboot or logout
+  (operator decisions, 2026-11-12,
+  [Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12)). It is
   the evidence the recovery rules of §5 restore and resume from (SS-2: a
   process exit, a lost recorder connection or a host reboot is not
   completion proof). Before NI-OD5 every one of these causes wrote
