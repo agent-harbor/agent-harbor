@@ -566,6 +566,37 @@ The runner follows the session's transcript files (the native session-file
 watcher of [Unified-Capture-Path.md](Unified-Capture-Path.md) already tails
 the main one) and keeps one ledger of tasks, keyed by task id:
 
+- **T0. The ledger knows only a transcript the watcher follows.** The
+  classes the ledger observes are known once the session watcher follows
+  the agent's current main transcript: it has taken the transcript the
+  agent writes now (a new one it found, or the resumed one handed over by
+  the launch) and read it to its end. They are then counted from what the
+  ledger reads, and an idle resumed agent that writes nothing is known with
+  zero work, which is true: the earlier process's background tasks died
+  with it. While the watcher follows no transcript (none taken yet, the
+  resumed one left in the pre-spawn baseline, the recorder's "records as
+  before" fallback) they are unobservable, never read as empty because the
+  ledger runs (OD-19 (c)). A sub-agent's transcript does not stand for the
+  main one; work the ledger reads before the watcher follows makes known
+  only its own class. A fresh launch that has not yet written its
+  transcript (Claude Code writes it with the first prompt) is therefore
+  unobservable until then; it reaches no checkpoint either way, since no
+  hook has yet made its turn observable.
+
+  > **Manager decision, 2026-11-12 (gates pin 21).** NI-M6's BEFORE sample
+  > found every ledger-sourced session waiting on the operator with all
+  > counts zero and nothing unobservable, while their screens showed
+  > Monitors, shells, sub-agents and a pending wakeup. They were resumed
+  > launches (`ah claude -- --resume <id>`) on builds that left the resumed
+  > transcript in the watcher's baseline, so no line reached the ledger
+  > ([issue](../issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org)).
+  > c628f94e5b6 hands the resumed transcript to the watcher; this rule
+  > closes the fail-open state wherever the watcher still follows none.
+  > A live upgrade's resume is confirmed on this record unchanged
+  > (Live-Upgrades.md § Stop and resume): a resumed agent whose transcript
+  > the watcher follows reads zero work at its idle prompt, and one whose
+  > transcript it does not take is not confirmed.
+
 - **T1. Sub-agent start.** A `tool_result` whose `toolUseResult` has
   `status: "async_launched"` starts sub-agent `agentId`. A `SendMessage`
   result with `resumedAgentId` or `revivedAgentId` starts that sub-agent
@@ -795,7 +826,7 @@ waiting_on_operator`); a consumer keys on `state` and falls back to
   declaration's `sub_agent_report` becomes "the task ledger (transcript)"
   once a real-agent lab run has measured it (NI-M5; until then the version
   probe would rightly fail an unmeasured report), and its `sub_agents` class
-  is observable through the ledger. Where the ledger does not run (no session
+  is observable through the ledger once the watcher follows the main transcript (T0). Where the ledger does not run (no session
   watcher, or another recording of the same agent home and workspace holds
   the native session lease), the recorder builds no state feed: the class is
   then fed by Claude Code's `SubagentStart` / `SubagentStop` hooks where the

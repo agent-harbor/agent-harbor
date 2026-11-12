@@ -34,7 +34,12 @@
 //! reachable: the world has no credentials and no network use); the **native
 //! session ledger** line that Claude Code's session watcher would write is
 //! written by the test, because the script writes no transcript for a watcher
-//! to pin. The NI-M4 cases write Claude Code's transcript lines themselves,
+//! to pin. The cases that reach a checkpoint without writing one have the
+//! agent write its prompt, as Claude Code does when a turn starts, into a new
+//! transcript the watcher follows: the task ledger's classes are known only
+//! while the watcher follows the agent's main transcript
+//! (Session-Activity-States.md T0). The test then lists `native-1` again, so
+//! it stays the session the runner saves. The NI-M4 cases write Claude Code's transcript lines themselves,
 //! into a new transcript where the launcher's config directory puts it, so the
 //! recorder's watcher pins and reads it as Claude Code's own; the agent stays
 //! the same script, and the turn boundaries are the requests its hooks send.
@@ -350,6 +355,40 @@ impl Fixture {
     }
 }
 
+impl Fixture {
+    /// The agent's turn begins: it writes its prompt into a new transcript,
+    /// which the recorder's watcher follows (Session-Activity-States.md T0)
+    /// and lists in the ledger of recorded native sessions. Once it has, the
+    /// test lists `native-1` again: the ledger's last line is the native
+    /// session the runner saves, and these cases check that session's files.
+    fn agent_writes_its_prompt(&self) {
+        let mut transcript = TranscriptWriter::new(self);
+        transcript.append(
+            ah_scenario_format::session_state::TranscriptEntry::UserPrompt {
+                origin: "human".into(),
+            },
+        );
+        let ledger =
+            self.world.ah_home().join(ah_agents::recorded_native_sessions::LEDGER_FILE_NAME);
+        wait_for(
+            "the watcher to follow the agent's transcript",
+            PATIENCE,
+            || {
+                std::fs::read_to_string(&ledger)
+                    .unwrap_or_default()
+                    .contains(&transcript.session_id)
+            },
+        );
+        ah_agents::recorded_native_sessions::RecordedNativeSessionsLedger::new(ledger, SESSION)
+            .record(
+                &ah_core::AgentType::ClaudeCode,
+                "native-1",
+                &self.transcript,
+            )
+            .unwrap();
+    }
+}
+
 fn wait_for(what: &str, timeout: Duration, mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + timeout;
     while !ready() {
@@ -616,6 +655,7 @@ async fn prepares_and_fences_at_the_checkpoint(headless: bool, passthrough: bool
     let running = start_recorder(&fixture, headless, passthrough, name);
     let client = ipc_client(&fixture);
     let mut follower = Follower::attach(&fixture.session_socket).await;
+    fixture.agent_writes_its_prompt();
 
     fixture
         .daemon
@@ -731,6 +771,7 @@ async fn a_recorder_that_draws_its_viewer_refuses_to_be_replaced() {
     let running = start_recorder(&fixture, false, true, "refuse-viewer");
     let client = ipc_client(&fixture);
     let follower = Follower::attach(&fixture.session_socket).await;
+    fixture.agent_writes_its_prompt();
     fixture
         .daemon
         .to_runner
@@ -775,6 +816,7 @@ async fn input_before_the_fence_aborts(headless: bool, passthrough: bool, name: 
     let running = start_recorder(&fixture, headless, passthrough, name);
     let client = ipc_client(&fixture);
     let mut follower = Follower::attach(&fixture.session_socket).await;
+    fixture.agent_writes_its_prompt();
     fixture
         .daemon
         .to_runner
