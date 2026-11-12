@@ -49,6 +49,7 @@ pub mod inbound_login_mailbox_owners;
 pub mod inbound_login_mailboxes;
 pub mod instance_leases;
 pub mod llm_proxy;
+pub mod manager_item_evaluations;
 pub mod migrations;
 pub mod models;
 pub mod operations;
@@ -331,6 +332,7 @@ pub use imported_sessions::{
     IMPORT_PARENT_RELATIONS, ImportKey, ImportProvenanceFields, ImportedSessionRecord,
     ImportedSessions, NativeFileState, NewImportedSession,
 };
+pub use manager_item_evaluations::{ManagerItemEvaluationRecord, ManagerItemEvaluations};
 pub use recording_generations::RecordingGenerations;
 pub use recording_summaries::{
     RecordingSummaries, RecordingSummaryPosition, RecordingSummaryRecord,

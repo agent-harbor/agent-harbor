@@ -1605,6 +1605,23 @@ These points the decisions above leave to the implementation:
 - **The hold.** The scheduler holds an item for as long as anything holds it
   open (`EvaluationHolds`): a viewing heartbeat for its session that has not
   lapsed ("What holds an item" above), or a hold taken in-process.
+- **Across a restart.** Each item's evaluation record is kept in the
+  server's database under the item's id (`manager_item_evaluations`). The
+  record holds the point on the elapsed schedule the item was last evaluated
+  at, the deadlines it was evaluated at, how long it has been held and since
+  when it is held now, and whether a decision was delivered to it. It is
+  written when an evaluation starts, as if the point were used up, and again
+  when it ends (an evaluation that reached no decision writes the point back
+  as unused), and when a hold starts or ends. A restarted scheduler takes each
+  waiting item's record back up and plans from it, so a point or a deadline
+  evaluated before the restart, or being evaluated when the server stopped, is
+  not evaluated again after it, and an item a decision was delivered to is not
+  decided again. A hold under way at the restart lasts until the restarted
+  scheduler's first read, so the time down counts as held; from then on the
+  surface that held the item holds it again with its next viewing heartbeat.
+  A record is deleted when its item leaves the inbox or stops being one the
+  Manager evaluates; a record left behind by a failed delete is deleted after
+  the next restart's first read.
 - **What the Manager is shown.** The item's question and the session's last
   five agent messages; the autonomy bias at the time on the elapsed schedule,
   which a hold does not advance; and for a deadline evaluation, the deadline it
