@@ -833,6 +833,49 @@ the recorder attached, which is the evidence the
 headless passthrough recorder, whose start profile cannot claim a capture
 nobody has seen yet, records the captured profile when the capture attaches.
 
+<a id="lrc-areq6"></a>
+
+#### LRC-AREQ6: Under the macOS sandbox the capture wrapper uses the socket-free notification sink `[status:approved]`
+
+<!-- cspell:ignore MACSB -->
+
+☐ Not implemented yet. Operator decision of 2026-11-11, settling item 3 of
+"Decision needed (2026-11-08)" in
+`issues/2026-10-22-on-macos-a-default-sandboxed-ah-claude-fails-with-eperm-and-the-event-monitor-cannot-read-its-session.org`.
+
+A capture wrapper (`llm-api-proxy raw-tls-mitm-launch`) that the macOS
+default sandbox runs delivers its notifications only through the recorder's
+sink: it connects to `AH_NOTIFICATION_SINK_SOCKET` before it starts the agent
+and sends there the stream described above. It binds no notification socket
+of its own, in the sandbox's private temporary directory (MACSB-AREQ1 of
+[Local-Sandboxing-on-macOS.md](Sandboxing/Local-Sandboxing-on-macOS.md)) or
+anywhere else, so the launch hands it no `--notification-socket` to bind. The
+launcher treats the macOS sandbox arm as "inside the local sandbox" for this
+purpose, as it does the Linux one. Everything else about the sink holds
+unchanged: the recorder is the listener, the sink takes one connection, and a
+wrapper that cannot reach it within its connect budget still launches the
+agent and the recorder records the degraded profile.
+
+Rationale: under Seatbelt the wrapper's `bind(2)` of its notification socket
+is refused (`deny(1) network-bind`, the profile's `(deny network*)`), and
+that refusal failed the whole default sandboxed, captured `ah <agent>` launch
+with a bare `EPERM` before the agent ran. Allowing a sandboxed process to bind
+Unix sockets would let it put a listener where an unsandboxed client
+connects, which [Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)
+§5.4.1 forbids; a wrapper that only connects out needs no bind allowance at
+all. The profile must still let the wrapper `connect(2)` to the sink, which
+depends on the Unix-socket allowances not being overridden by the later
+network deny
+(`issues/2026-10-26-seatbelt-unix-socket-allowances-are-overridden-by-the-later-network-deny.org`).
+This requirement covers the notification channel only, not the wrapper's
+loopback TCP listener for the agent's provider traffic.
+
+Observed when it holds: a default sandboxed, captured `ah claude` launch on
+macOS starts the agent; the kernel's sandbox log has no `network-bind` denial
+for `llm-api-proxy`; the wrapper's command line carries
+`--notification-sink` and no `--notification-socket`; and the recording
+holds the agent's `LlmRequest` events with the captured capability profile.
+
 ### Versioned ProviderObservation
 
 Provider parsing emits a **versioned `ProviderObservation`** rather than an

@@ -1,7 +1,7 @@
 ---
 title: Command Execution Tracing Design Rationale
 status: Draft
-last_updated: 2026-11-07
+last_updated: 2026-11-11
 ---
 
 <!-- cspell:ignore libah conhost ptrauth tclsh SHSIZE sugid imgact putenv clearenv replacee replacees -->
@@ -13,6 +13,28 @@ last_updated: 2026-11-07
 The command-execution tracing subsystem provides end-to-end visibility into every process launched within an Agent Harbor session. It consists of a pre-loadable shim (`ah-command-trace-shim`), a lightweight IPC protocol (`ah-command-trace-proto`), and a recorder service (`ah-command-trace-server`). The shim is injected via `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES`, instruments process creation, streams stdout/stderr in real time, and reports lifecycle events back to the recorder.
 
 This document captures the design motivations and key implementation decisions that emerged while stabilizing milestone **R9 / M2**. It explains why the shim is structured the way it is, the trade-offs we accepted, and the operational constraints that shaped the final behaviour.
+
+## Authoritative Requirements
+
+### CET-AREQ1: SIP-protected shells are handled by stackable-hooks' drop-in replacement binaries `[status:approved]`
+
+Operator requirement (2026-11-11), verbatim: "This is already a known problem and one addressed
+at the stackable hooks level through a set of binaries that are shipped by stackable hooks which
+act as drop in replacement for the SIP-protected system binaries".
+
+Stated as an outcome: on macOS, a protected system binary an agent's processes execute
+(`/bin/sh`, `/bin/bash`, the coreutils, …), and one a launcher starts as the recorded command or
+the agent, is executed as the plain-`arm64` drop-in replacement Agent Harbor ships for it, so the
+command-trace shim stays loaded through it and what it runs is traced, whatever the host's SIP
+state and whichever pointer-authentication decision the kernel makes for Apple's image. A
+protected binary with no replacement is withheld the shim and observed from its parent.
+Rationale: the live Anti-Halting Monitor, request capture and the exec-time veto all depend on
+the shim reaching what an agent runs, and agents and their wrappers run almost everything through
+`/bin/sh` and `/bin/bash`. Observed: `crates/ah-cli/tests/live_anti_halting_record.rs` passes on
+macOS 26.5.1 with SIP enabled, including the REST executor's launch shape (an MCP server started
+with `/bin/bash -c 'exec …'` is released at its first JSON-RPC message) and the ACP agent the
+REST shape launches through `/bin/sh -c 'exec "$0" "$@"'`. Mechanism: § 7, "Drop-in replacements
+for the protected system binaries".
 
 ## Passthrough Recorder Mode (New)
 
@@ -162,11 +184,9 @@ A process can be given two copies of the shim: two files of one build (cargo's `
   across the two groups. On macOS 26.5.1 the kernel runs `/bin/sh`, `/bin/bash`, `/bin/zsh` and
   `perl` with pointer authentication **enabled** as well, as it does every one of the ten Apple
   tools `exec_image_compat`'s system-tools test measures. So there the shim is withheld from
-  Apple's shells too: a command a system shell runs is traced only by its start and end from its
-  parent's hooks, and what the shell executes is not traced. A system shell given to the recorder
-  or the ACP client as the agent is started without the shim, and they warn that the live monitor
-  cannot observe its commands. Nothing here is keyed on the macOS version: the verdict is the
-  kernel's decision, observed per image (below). A Node.js single executable application
+  Apple's shells too, and the shells are kept traced by executing their drop-in replacements
+  instead (below). Nothing here is keyed on the macOS version: the verdict is the kernel's
+  decision, observed per image (below). A Node.js single executable application
   (`NODE_SEA` segment, e.g. GitHub Copilot CLI) aborts as well when a library is inserted ahead of
   it.
 - The `stackable-hooks` exec/spawn propagation hooks therefore ask `exec_image_compat`
@@ -228,6 +248,44 @@ A process can be given two copies of the shim: two files of one build (cargo's `
   seen: its start is reported by the parent's spawn hook (after `posix_spawn`) or by the exec hook
   in the forked child (after `fork`), and its end, with its exit code, by the parent's `wait`
   hooks — the shim registers every child it forks or spawns for that.
+- **Drop-in replacements for the protected system binaries** (CET-AREQ1). Neither SIP nor the
+  kernel's pointer-authentication decision can be changed by Agent Harbor, so `stackable-hooks`
+  ships plain-`arm64` builds of the protected binaries and executes them in their place: the
+  `sandbox-tools` package (`nix/packages.nix`: `bash` with its `sh`, coreutils, findutils, grep,
+  sed, gawk, tar, gzip, xz, which, git; relocatable as `sandbox-tools-portable` in the macOS app
+  bundle, `Contents/Resources/sandbox-tools`). When a hooked process executes a binary directly
+  under `/bin/`, `/usr/bin/`, `/sbin/` or `/usr/sbin/` while propagating the shim, and
+  `$AH_SANDBOX_TOOLS_DIR/bin` holds a file of that name, the propagation hooks (`execve`,
+  `posix_spawn`, `posix_spawnp`, …; `stackable_hooks::sip_rewrite`) execute that file instead,
+  with the same `argv` (so `argv[0]` is still `/bin/bash`) and the shim kept. What a system
+  shell runs is then traced: an MCP server an agent starts with `/bin/bash -c 'exec node …'`
+  reports its output, and an agent a distribution wrapper starts with
+  `/bin/sh -c 'exec "$0" "$@"' agent` is traced with everything it runs. A protected binary
+  without a replacement (`/bin/zsh`, `/bin/dash`, `/bin/ps`, `/usr/bin/perl`, …) is executed as
+  it is, withheld the shim, and is seen only by its parent's hooks, as above.
+  - Every launcher that injects the shim hands the directory to what it starts
+    (`AH_SANDBOX_TOOLS_DIR`: the recorder's shim environment, `ah_agents::shim_environment_vars`),
+    found by `exec_image_compat::sandbox_tools_dir`: the variable in the launcher's own
+    environment (the Nix package's wrapped `ah` sets it), else an app bundle's own directory
+    beside the CLI's (`../sandbox-tools`), else the directory compiled into the build (the Nix
+    package's `AH_SANDBOX_TOOLS_DIR_DEFAULT`, or the dev shell's `AH_SANDBOX_TOOLS_DIR` for a
+    development `cargo` build; a `release` build compiles in nothing the dev shell names). A
+    directory without a `bin/` is passed over.
+  - A launcher that starts a protected binary itself, before any hook runs — the passthrough and
+    foreground recorders starting the recorded command, the ACP client starting its agent —
+    starts the replacement by the same rule (`ah_agents::sip_replacement_launch`), and only when
+    the replacement takes the shim (`injection_verdict` is `Compatible`). Unlike the hooks it
+    gives it the replacement's path as `argv[0]`; the basename, which is what a shell's
+    behaviour depends on (`bash` named `sh` runs in POSIX mode), is the same. With no replacement
+    directory, or none for that binary, the binary is started as it is, without the shim, and
+    the launcher warns as for any image that cannot take it.
+  - Off macOS nothing is replaced: nothing is protected there.
+  - No launcher scopes propagation to the agent alone any more. The request-capture launch
+    (`ah agent start`'s connect-redirect environment and `llm-api-proxy raw-tls-mitm-launch`) once
+    set `AH_CMDTRACE_DISABLE_AUTO_PROPAGATION` and `AH_CMDTRACE_HIDE_PRELOAD_ENV` on macOS to keep
+    the shim out of Apple's `arm64e` tools; that left everything below the agent's own children
+    untraced (an MCP server a shell `exec`s), and the withholding above and the replacements make
+    it unnecessary.
 
 ### 8. Signal-context safety
 

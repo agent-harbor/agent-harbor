@@ -411,6 +411,7 @@ pub use command_trace_bridge::{
     LiveAntiHaltingInput, LiveAntiHaltingSetup, OpenStallIncident, OpenStallIncidents,
     agent_shim_incompatibility, convert_command_end, convert_request_to_session_event,
     env_script_launch, recorded_image_blocker, recorded_image_blocker_in, shim_environment_vars,
+    sip_replacement_env, sip_replacement_launch,
 };
 #[cfg(unix)]
 pub use command_trace_bridge::{RelayTakeover, find_relay_binary};

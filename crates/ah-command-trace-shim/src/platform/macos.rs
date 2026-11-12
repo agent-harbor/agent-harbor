@@ -124,18 +124,17 @@ fn initialize_shim() {
     // anything (`crate::fork_window`).
     let _ = crate::exec_veto::config();
 
-    // Decision-making is shared with Linux and Windows. Raw TLS request
-    // capture uses this library only for connect(2) redirection inside the
-    // agent process; propagating the Rust-built arm64 dylib into macOS
-    // system arm64e tools such as /bin/sh makes dyld reject those child
-    // commands. The raw MITM launcher therefore sets
-    // AH_CMDTRACE_DISABLE_AUTO_PROPAGATION and AH_CMDTRACE_HIDE_PRELOAD_ENV
-    // for connect-only sessions. Some Nix-installed agents are binary
-    // wrappers that exec the real agent; while
+    // Decision-making is shared with Linux and Windows. A launcher may scope
+    // the shim to a bounded chain with AH_CMDTRACE_DISABLE_AUTO_PROPAGATION
+    // and AH_CMDTRACE_HIDE_PRELOAD_ENV: while
     // AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT is still positive, propagation
     // stays enabled just long enough to carry the shim through that bounded
-    // wrapper chain. The real agent sees skip count zero, hides
-    // DYLD_INSERT_LIBRARIES, and does not propagate the shim further.
+    // wrapper chain; the last hop sees skip count zero, hides
+    // DYLD_INSERT_LIBRARIES, and does not propagate the shim further. Agent
+    // Harbor's own launchers no longer do (the raw TLS request-capture
+    // launch once did, to keep the arm64 dylib out of Apple's arm64e tools,
+    // which the propagation hooks now handle themselves:
+    // specs/Command-Execution-Tracing.md § 7).
     let decisions = core::compute_init_decisions(&state);
     if decisions.auto_propagation {
         enable_auto_propagation();

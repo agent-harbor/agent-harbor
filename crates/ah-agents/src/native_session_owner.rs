@@ -23,9 +23,15 @@
 //!    pid exists and, where the platform tells start times (Linux:
 //!    `/proc/<pid>/stat` field 22), started when `procStart` says, so a pid
 //!    reused by another process after the agent exited is not mistaken for it.
-//!    An entry from another PID domain (another machine sharing the home,
-//!    another PID namespace) cannot be checked here and counts as live
-//!    ([`NativeSessionOwner::UnverifiableRegistration`]).
+//!    On macOS `procStart` is the start in UTC (`Wed Nov 11 09:03:04 2026`),
+//!    compared with the process's own to the second. An entry from another
+//!    PID domain (another machine sharing the home, another PID namespace)
+//!    cannot be checked here and counts as live
+//!    ([`NativeSessionOwner::UnverifiableRegistration`]), unless it is a
+//!    namespace of this machine that no process is in any more: then its
+//!    process is gone (judged only from the initial PID namespace, for an
+//!    entry of this user's; two machines cloned with one machine id and
+//!    sharing a home are taken for one).
 //! 2. **Codex's thread writer lock.** Codex (observed in 0.154 and 0.162) holds an
 //!    exclusive `flock` on `<codex home>/thread-writer-locks/<thread>.lock`
 //!    while it writes the thread. The probe opens the lock file read-only
@@ -280,6 +286,11 @@ fn claude_registry_owner(config_dir: &Path, session_id: &str) -> Option<NativeSe
             .unwrap_or(file_pid);
         if let (Some(domain), Some(ours)) = (entry_json["pidDomain"].as_str(), ours.as_deref()) {
             if domain != ours {
+                // A namespace of this machine no process runs in any more:
+                // the entry outlived its process (#685).
+                if pid_namespace_of_this_machine_is_gone(domain, ours, &path) {
+                    continue;
+                }
                 found.push(NativeSessionOwner::UnverifiableRegistration {
                     pid,
                     entry: path,
@@ -319,6 +330,127 @@ fn this_pid_domain() -> Option<String> {
     }
 }
 
+/// Whether `domain` names a PID namespace of this machine (`linux:<machine
+/// id>:pid:[<inode>]`, the machine id the same as in `ours`) that no process
+/// is in any more. Only a process in the initial PID namespace sees every
+/// process of the machine in `/proc`; from any other namespace (a sandbox's,
+/// Claude Code's own Bash sandbox included) the answer is `false`, and so it
+/// is when `/proc` cannot be read (evidence that cannot be read is not
+/// proof), or when `entry` is not this user's (the processes another user
+/// runs may all be unreadable here) unless this process is root.
+fn pid_namespace_of_this_machine_is_gone(domain: &str, ours: &str, entry: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // SAFETY: geteuid has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if euid != 0
+            && !std::fs::symlink_metadata(entry).is_ok_and(|metadata| metadata.uid() == euid)
+        {
+            return false;
+        }
+        let split = |domain: &str| {
+            let (machine, namespace) = domain.strip_prefix("linux:")?.split_once(':')?;
+            let inode = namespace.strip_prefix("pid:[")?.strip_suffix(']')?;
+            (!inode.is_empty() && inode.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| (machine.to_string(), namespace.to_string()))
+        };
+        let (Some((their_machine, namespace)), Some((our_machine, our_namespace))) =
+            (split(domain), split(ours))
+        else {
+            return false;
+        };
+        their_machine == our_machine
+            && our_namespace == INITIAL_PID_NAMESPACE
+            && pid_namespace_has_processes(&namespace) == Some(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (domain, ours, entry);
+        false
+    }
+}
+
+/// The initial PID namespace as `/proc/<pid>/ns/pid` reads it
+/// (`PROC_PID_INIT_INO`).
+#[cfg(target_os = "linux")]
+const INITIAL_PID_NAMESPACE: &str = "pid:[4026531836]";
+
+/// Whether a process this host shows is in the PID namespace `namespace`
+/// (`pid:[<inode>]`, as `/proc/<pid>/ns/pid` reads); `None` when `/proc`
+/// cannot be read, or a process that may be the agent cannot.
+///
+/// A process that is not dumpable (a file-capability daemon; Claude Code in
+/// code-review mode, which makes itself so) has a link only its namespace's
+/// owner may read. Such a process of another user is not this user's agent,
+/// and one of this user's in the initial namespace (its `status` lists a
+/// single pid in `NSpid`) is not in the namespace judged; any other one, of
+/// this user and in a nested namespace, might be, and the answer is `None`.
+#[cfg(target_os = "linux")]
+fn pid_namespace_has_processes(namespace: &str) -> Option<bool> {
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() }.to_string();
+    for entry in std::fs::read_dir("/proc").ok()?.map_while(Result::ok) {
+        let is_pid = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit()));
+        if !is_pid {
+            continue;
+        }
+        match std::fs::read_link(entry.path().join("ns/pid")) {
+            Ok(link) if link.as_os_str() == namespace => return Some(true),
+            Ok(_) => {}
+            Err(_) => {
+                let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
+                    // Exited since the listing, or hidden: not this user's.
+                    continue;
+                };
+                let field = |name: &str| {
+                    status
+                        .lines()
+                        .find_map(|line| line.strip_prefix(name))
+                        .map(|values| values.split_whitespace().collect::<Vec<_>>())
+                        .unwrap_or_default()
+                };
+                if field("Uid:").first() == Some(&uid.as_str()) && field("NSpid:").len() > 1 {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(false)
+}
+
+/// The start time Claude Code records as `procStart` on macOS, in Unix
+/// seconds: the process's start in UTC, as `Wed Nov 11 09:03:04 2026` (the
+/// day padded with a space or not; observed in 2.1.312).
+#[cfg(any(target_os = "macos", test))]
+fn claude_proc_start_unix_secs(proc_start: &str) -> Option<i64> {
+    let normalized = proc_start.split_whitespace().collect::<Vec<_>>().join(" ");
+    chrono::NaiveDateTime::parse_from_str(&normalized, "%a %b %e %H:%M:%S %Y")
+        .ok()
+        .map(|start| start.and_utc().timestamp())
+}
+
+/// When process `pid` started, in Unix seconds (`proc_pidinfo`).
+#[cfg(target_os = "macos")]
+fn macos_start_unix_secs(pid: u32) -> Option<i64> {
+    // SAFETY: PROC_PIDTBSDINFO into a proc_bsdinfo-sized buffer.
+    unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let used = libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        );
+        (used == size).then(|| i64::try_from(info.pbi_start_tvsec).unwrap_or(i64::MAX))
+    }
+}
+
 /// Whether process `pid` is live and, when `proc_start` is given and the
 /// platform tells start times, started then.
 fn process_is_live(pid: u32, proc_start: Option<&str>) -> bool {
@@ -339,7 +471,22 @@ fn process_is_live(pid: u32, proc_start: Option<&str>) -> bool {
             Err(_) => unix_pid_exists(pid),
         }
     }
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        // A pid reused since the entry's process exited (after a crash or a
+        // reboot) started at another time than the entry records (#685). A
+        // start that cannot be read or parsed leaves the pid to decide, and
+        // the check errs toward refusing.
+        unix_pid_exists(pid)
+            && match (
+                proc_start.and_then(claude_proc_start_unix_secs),
+                macos_start_unix_secs(pid),
+            ) {
+                (Some(recorded), Some(actual)) => (recorded - actual).abs() <= 1,
+                _ => true,
+            }
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     {
         let _ = proc_start;
         unix_pid_exists(pid)
@@ -691,6 +838,183 @@ mod tests {
             )),
             None
         );
+    }
+
+    /// An entry of another PID namespace of this machine in which no process
+    /// runs any more (an agent in its own namespace, a sandboxed one, that
+    /// crashed) outlived its process and names no owner (#685).
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_registration_from_a_gone_pid_namespace_of_this_machine_names_no_owner() {
+        let ours = this_pid_domain().expect("this host's PID domain (machine id and namespace)");
+        // Only a process in the initial PID namespace judges a namespace gone.
+        if !ours.ends_with(INITIAL_PID_NAMESPACE) {
+            ci_skip_tracker::skip_void!(
+                format!("this test runs outside the initial PID namespace ({ours})").as_str()
+            );
+        }
+        let machine = ours
+            .strip_prefix("linux:")
+            .and_then(|rest| rest.split_once(':'))
+            .map(|(machine, _)| machine)
+            .expect("a Linux PID domain");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let transcript = quiet_transcript(dir.path());
+        let sleeper = Sleeper::spawn(None);
+        // A namespace inode no process is in: the agent's namespace, gone with it.
+        write_entry(
+            dir.path(),
+            sleeper.pid(),
+            serde_json::json!({
+                "pid": sleeper.pid(),
+                "sessionId": SESSION,
+                "pidDomain": format!("linux:{machine}:pid:[4294967294]"),
+            }),
+        );
+        assert_eq!(
+            live_owner(&probe(
+                NativeSessionStore::ClaudeCode,
+                dir.path(),
+                &transcript
+            )),
+            None
+        );
+    }
+
+    /// An entry of another PID namespace of this machine that a process is
+    /// still in stays an owner that cannot be checked (#685): an agent in a
+    /// sandbox's namespace is live while anything runs in it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_registration_from_a_live_pid_namespace_of_this_machine_counts() {
+        let ours = this_pid_domain().expect("this host's PID domain (machine id and namespace)");
+        // Only a process in the initial PID namespace judges a namespace gone.
+        if !ours.ends_with(INITIAL_PID_NAMESPACE) {
+            ci_skip_tracker::skip_void!(
+                format!("this test runs outside the initial PID namespace ({ours})").as_str()
+            );
+        }
+        let machine = ours
+            .strip_prefix("linux:")
+            .and_then(|rest| rest.split_once(':'))
+            .map(|(machine, _)| machine)
+            .expect("a Linux PID domain");
+        // A process in a PID namespace of its own: `unshare` forks `sleep`
+        // into it, and kills it when it is killed itself (`--kill-child`), so
+        // nothing outlives the test.
+        let mut unshare = match std::process::Command::new("unshare")
+            .args([
+                "--user",
+                "--map-root-user",
+                "--pid",
+                "--fork",
+                "--kill-child",
+                "sleep",
+                "300",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(error) => {
+                ci_skip_tracker::skip_void!(
+                    format!("unshare is not available here: {error}").as_str()
+                );
+            }
+        };
+        let in_namespace = (0..100).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            let children =
+                std::fs::read_to_string(format!("/proc/{0}/task/{0}/children", unshare.id()))
+                    .ok()?;
+            let child = children.split_whitespace().next()?.to_string();
+            std::fs::read_link(format!("/proc/{child}/ns/pid")).ok()
+        });
+        let Some(namespace) = in_namespace else {
+            let _ = unshare.kill();
+            let _ = unshare.wait();
+            ci_skip_tracker::skip_void!("this host does not allow an unprivileged PID namespace");
+        };
+        let namespace = namespace.to_string_lossy().into_owned();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let transcript = quiet_transcript(dir.path());
+        let domain = format!("linux:{machine}:{namespace}");
+        let entry = write_entry(
+            dir.path(),
+            1,
+            serde_json::json!({ "pid": 1, "sessionId": SESSION, "pidDomain": domain }),
+        );
+        let owner = live_owner(&probe(
+            NativeSessionStore::ClaudeCode,
+            dir.path(),
+            &transcript,
+        ));
+        let _ = unshare.kill();
+        let _ = unshare.wait();
+        assert_eq!(
+            owner,
+            Some(NativeSessionOwner::UnverifiableRegistration {
+                pid: 1,
+                entry,
+                domain,
+            })
+        );
+    }
+
+    /// An entry whose namespace Claude Code could not read
+    /// (`linux:<machine id>:`) names no namespace that could be gone, and
+    /// stays an owner that cannot be checked.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_registration_without_a_pid_namespace_counts() {
+        let ours = this_pid_domain().expect("this host's PID domain (machine id and namespace)");
+        let machine = ours
+            .strip_prefix("linux:")
+            .and_then(|rest| rest.split_once(':'))
+            .map(|(machine, _)| machine)
+            .expect("a Linux PID domain");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let transcript = quiet_transcript(dir.path());
+        let domain = format!("linux:{machine}:");
+        let entry = write_entry(
+            dir.path(),
+            1,
+            serde_json::json!({ "pid": 1, "sessionId": SESSION, "pidDomain": domain }),
+        );
+        assert_eq!(
+            live_owner(&probe(
+                NativeSessionStore::ClaudeCode,
+                dir.path(),
+                &transcript
+            )),
+            Some(NativeSessionOwner::UnverifiableRegistration {
+                pid: 1,
+                entry,
+                domain,
+            })
+        );
+    }
+
+    /// Claude Code's `procStart` on macOS is the process's start in UTC, its
+    /// day of the month padded with a space or not.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_macos_registry_start_time_is_read_as_utc() {
+        assert_eq!(
+            claude_proc_start_unix_secs("Wed Nov 11 09:03:04 2026"),
+            Some(1_794_387_784)
+        );
+        assert_eq!(
+            claude_proc_start_unix_secs("Thu Nov  5 08:08:09 2026"),
+            claude_proc_start_unix_secs("Thu Nov 5 08:08:09 2026")
+        );
+        assert!(claude_proc_start_unix_secs("Thu Nov  5 08:08:09 2026").is_some());
+        assert_eq!(claude_proc_start_unix_secs("198246443"), None);
     }
 
     #[cfg(target_os = "linux")]
