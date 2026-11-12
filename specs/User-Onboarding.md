@@ -1955,16 +1955,17 @@ this section on 2026-11-03 with the answers recorded under
 VMP-M9 of
 [2026-11-02-Voice-Mode-Prototypes](../milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org)).
 The scope choice in step 1 was written on 2026-11-04 to carry out the answer
-to MN-Q8 and awaits the operator's review. Suggesting all 20 admitted names
-now was decided 2026-11-04 by Zahary Karadjov (MN-Q17). How step 1 offers
-them, the Category and Name dropdowns with a default selection the user
-confirms, is MN-Q18 (decided 2026-11-03 and 2026-11-06 by Zahary Karadjov);
+to MN-Q8 and awaits the operator's review. Suggesting all the admitted names
+now was decided 2026-11-04 by Zahary Karadjov (MN-Q17); there were 20 then,
+and 17 since MN-Q19 (decided 2026-11-12 by Zahary Karadjov) removed Hermes,
+Onyx and Marbles. How step 1 offers them, the Category and Name dropdowns
+with a default selection the user confirms, is MN-Q18 (decided 2026-11-03 and 2026-11-06 by Zahary Karadjov);
 it replaced the 2026-11-04 wording, which showed the pool as a grid grouped by
 style with nothing preselected. MN-Q18 supersedes no earlier decision: MN-Q10
 still holds, because the default selection is not a configuration default.
-The default name itself, Vega, awaits the operator's confirmation. The
-questions raised while writing it (MN-Q14 to MN-Q17) were decided 2026-11-04 by
-Zahary Karadjov; [Onboarding without a person to answer](#manager-name-non-interactive)
+The default name itself, Vega, was confirmed 2026-11-12 by Zahary Karadjov.
+The questions raised while writing it (MN-Q14 to MN-Q17) were decided
+2026-11-04 by Zahary Karadjov; [Onboarding without a person to answer](#manager-name-non-interactive)
 carries out MN-Q15.
 
 This step asks the user to name their Manager and to set up voice. The rules
@@ -2002,10 +2003,10 @@ reaches it through the onboarding REST API
      pick another (MN-Q4).
 
    When the step opens, **Classical and stars → Vega** is selected (MN-Q18;
-   the default name awaits the operator's confirmation, see the decision). If
-   the default name is not available, because it left the pool or the user
-   already gives it to another Manager, the first name of the default
-   category is selected instead. Changing the category selects that
+   the default name was confirmed 2026-11-12 by Zahary Karadjov, see the
+   decision). If the default name is not available, because it left the pool
+   or the user already gives it to another Manager, the first name of the
+   default category is selected instead. Changing the category selects that
    category's first name. The selection is only a starting point: nothing is
    saved until the user confirms the step, and the step cannot be skipped
    (MN-Q10). `voice.desktop.leader` still has no configuration default, and a
@@ -2249,10 +2250,11 @@ MN-Q15 was decided 2026-11-04 by Zahary Karadjov, and MN-Q18 was decided
   name from that category's list, with a default selection already made. The
   operator chose Classical → Lyra on 2026-11-03. Lyra then failed its second
   ranking run on 2026-11-04 (12/24 detected, 13/16 heard, transcribed as
-  "Lara") and left the pool, so this spec proposes **Vega**, the only
-  classical name measured twice and admitted both times. Vega as the default
-  awaits the operator's confirmation. The default selection is not a configuration
-  default: MN-Q10 holds, the step still has to be confirmed, and nothing is
+  "Lara") and left the pool, so this spec proposed **Vega**, the only
+  classical name then measured twice and admitted both times. The default
+  selection is **Classical and stars → Vega**, confirmed 2026-11-12 by Zahary
+  Karadjov, replacing the earlier Lyra choice; the user must still confirm
+  it. The default selection is not a configuration default: MN-Q10 holds, the step still has to be confirmed, and nothing is
   saved without that confirmation.
 
 The other questions raised while carrying these out, MN-Q14, MN-Q16 and
