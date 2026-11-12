@@ -135,14 +135,15 @@ have been failing, run just that test on `origin/agents` with
   hook and CI lint the whole workspace, so a green commit can still be refused
   at push; fix the lint, do not skip the hook. A push that changes no file a
   crate compiles (`.rs`, Cargo files, or a non-Rust file a crate includes or
-  its build script reads) lints nothing; one that changes only non-Rust
-  files crates compile lints those crates and their dependents, and one that
-  changes `.pre-commit-config.yaml` or a script the clippy entry runs lints
-  the whole workspace. A push retried after losing the
-  race reuses the earlier pass (`scripts/hooks/clippy-push-gate.py`): the same
-  tree lints nothing, and a merge or rebase onto the new remote tip without
-  hand edits lints only the crates the incoming change reaches. Every push
-  prints the decision and the lint's duration (`clippy-push-gate-report`). Details:
+  its build script reads) lints nothing; any other lints the whole
+  workspace, which on a warm target directory re-checks only the crates
+  whose files changed on disk (after a rebase, ours too). A push the remote branch already moved past fails in
+  seconds, before the lint (`remote-tip-current`): fetch, rebase, push
+  again. A push retried after losing the race reuses the earlier pass
+  (`scripts/hooks/clippy-push-gate.py`): the same tree lints nothing, and so
+  does a merge or rebase onto the new remote tip without hand edits whose
+  incoming change reaches no crate. Every push prints the decision and the
+  lint's duration (`clippy-push-gate-report`). Details:
   `docs/contributors/how-to-fix-pre-commit-issues.md`.
   Both hooks run cargo without the command-trace shim in `LD_PRELOAD` or
   `DYLD_INSERT_LIBRARIES`, a stopgap against a cargo that hangs under the

@@ -362,6 +362,15 @@ impl AgentHarborFsFuseManager {
         Ok(())
     }
 
+    /// Whether a mount host is registered: starting, serving or retiring.
+    ///
+    /// The idle-exit predicate (specs/Daemon-Hot-Upgrades.md, "Privileged
+    /// Snapshot Daemon Replacement") treats any registered host as live work,
+    /// because exiting the daemon would orphan the mount it supervises.
+    pub async fn has_live_mount(&self) -> bool {
+        self.state.lock().await.mount.is_some()
+    }
+
     pub async fn status(&self) -> AgentHarborFsFuseStatusData {
         let guard = self.state.lock().await;
         if let Some(mount) = guard.mount.as_ref() {
