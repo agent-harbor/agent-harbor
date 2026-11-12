@@ -1602,6 +1602,10 @@ claim-lifetime = "10m"
 
 - **Flag**: `--manager-claim-lifetime`. **ENV**: `AH_MANAGER_CLAIM_LIFETIME`.
 - **Precedence**: the standard chain; the server and the daemon read it from the host's layers.
+- **Validation**: a duration above zero. A zero lifetime would lapse every claim as it is taken
+  and cancel every evaluation before the Manager could reply. A zero or malformed value is
+  logged, naming its layer, and the 10-minute default applies; like an `[inbox]` preference, it
+  never keeps the server from starting.
 
 `manager.self-answer` is an experiment, off by default (operator decision, 2026-11-12;
 [Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler), "The

@@ -4220,9 +4220,18 @@ of:
 - `no_manager_agent`: neither `manager.agent` nor `manager.model` is set and
   no `default-agents` entry is installed;
 - `manager_agent_invalid`: `manager.agent` is not a spelling `--agent`
-  accepts (operator decision, 2026-11-12, approving this code);
+  accepts, or the `[manager]` configuration cannot be read (a layer does not
+  load, or sets `manager.agent` or `manager.model` to a value of the wrong
+  type) (operator decision, 2026-11-12, approving this code);
 - `manager_agent_not_installed`: `manager.agent` names an agent whose CLI is
-  not installed on this host (`agent` names it).
+  not installed on this host (`agent` names it);
+- `manager_session_unavailable`: the agent resolves (`agent` names it), but
+  the server starts no Manager session for it, or the server was started
+  without a Manager configuration (the standalone server). Until the
+  Manager session is wired
+  ([Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler),
+  "What it decides with"), this is what a server whose `manager.agent`
+  resolves reports.
 
 `message` is the human-readable text the log carries.
 
