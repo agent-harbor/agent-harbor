@@ -4347,6 +4347,63 @@ impl ViewModel {
         true
     }
 
+    /// Send the viewing heartbeat of the focused card's item
+    /// (`specs/Manager-Agent.md` § The evaluation scheduler, "What holds an
+    /// item: viewer heartbeats"): at once when a card with an item is
+    /// focused, then every [`ah_rest_api_contract::VIEWING_HEARTBEAT_INTERVAL`]
+    /// while it stays focused, so the Manager does not decide the item the
+    /// operator is looking at. A card with no item, no card, or a dashboard
+    /// covered by a full-screen page sends none.
+    /// A failed heartbeat is logged and the next one tries again.
+    fn pump_viewing_heartbeat(&mut self) {
+        let Some(source) = self.inbox_source.clone() else {
+            return;
+        };
+        let Some(session_id) = self.focused_item_session() else {
+            self.viewing_sent = None;
+            return;
+        };
+        let interval = ah_rest_api_contract::VIEWING_HEARTBEAT_INTERVAL;
+        let now = self.inbox_clock.now();
+        let due = self.viewing_sent.as_ref().is_none_or(|(sent, at)| {
+            *sent != session_id || now.saturating_duration_since(*at) >= interval
+        });
+        if !due {
+            return;
+        }
+        // Without a runtime (synchronous test harnesses) nothing is sent.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        self.viewing_sent = Some((session_id.clone(), now));
+        handle.spawn(async move {
+            // A heartbeat the server does not answer within its interval is
+            // given up: the next one replaces it.
+            match tokio::time::timeout(interval, source.viewing(&session_id)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::debug!(%error, session_id, "viewing heartbeat not delivered")
+                }
+                Err(_) => tracing::debug!(session_id, "viewing heartbeat timed out"),
+            }
+        });
+    }
+
+    /// The session of the focused card's inbox item, when it has one and
+    /// the dashboard is on screen: the Analytics screen and the limits page
+    /// take over the whole viewport (`crate::view::dashboard_view`), so no
+    /// card shows while either is open.
+    fn focused_item_session(&self) -> Option<String> {
+        if self.analytics_screen.is_some() || self.account_limits_page.is_some() {
+            return None;
+        }
+        let (idx, _) = self.focused_task_card()?;
+        let card = self.task_cards.get(idx)?.lock().ok()?;
+        let sessions = self.card_session_ids(&card);
+        let borrowed: Vec<&str> = sessions.iter().map(String::as_str).collect();
+        self.inbox.as_ref()?.item_for(&borrowed).map(|item| item.session.id.clone())
+    }
+
     /// The session a priority key changes on the focused card.
     fn focused_priority_target(&self) -> Option<String> {
         let (idx, _) = self.focused_task_card()?;
@@ -5054,6 +5111,9 @@ pub struct ViewModel {
     inbox_card_states: Vec<(String, TaskState)>,
     /// The sessions Next moved away from, most recent last, for Prev.
     inbox_visited: Vec<String>,
+    /// The session the focused card's viewing heartbeat was last sent for,
+    /// and when (on [`Self::inbox_clock`]).
+    viewing_sent: Option<(String, Instant)>,
     /// The order may have changed after the read under way was answered (a
     /// priority change landed meanwhile): read again as soon as it returns.
     inbox_stale_in_flight: bool,
@@ -5737,6 +5797,7 @@ impl ViewModel {
             inbox: None,
             inbox_clock: Arc::new(crate::clock::SystemClock),
             inbox_fetch_in_flight: false,
+            viewing_sent: None,
             inbox_refetch_at: None,
             inbox_card_states: Vec::new(),
             inbox_visited: Vec::new(),
@@ -5989,6 +6050,7 @@ impl ViewModel {
                 // AL43: the limits page's feed and its one-second clock.
                 let account_limits_changed = self.pump_account_limits();
                 self.pump_inbox();
+                self.pump_viewing_heartbeat();
                 let inbox_countdown_changed = self.inbox_countdown_ticked();
 
                 if had_activity_changes

@@ -1080,6 +1080,18 @@
       status: passing 2026-11-12
       allowed_mocks: a wiremock server that only counts requests (the server's half is tested against the real server in evaluation_scheduler_rest.rs)
       falsifying_mutation: A loop that sends nothing (the red stub it was written against) fails it with 0 sent
+    - test_name: test_dashboard_focused_card_sends_the_viewing_heartbeat
+      file: crates/ah-tui/tests/dashboard_ordering_tests.rs
+      description: Higher layer, decision 2 client side (the TUI dashboard). Against a real REST server: no heartbeat while no card is focused; focusing a waiting card sends PUT /api/v1/sessions/{id}/viewing at once (answered by the server), none before 20 s, one at 20 s; focusing another waiting card sends its own at once; none while the Analytics screen covers the dashboard and one at once when it closes; none for a focused card with no item. Fleet items are on no card (DashboardInbox::item_for), so none is sent for them. The TUI task view sends none yet.
+      status: passing 2026-11-12
+      allowed_mocks: RecordingInbox, the dashboard's InboxApi over the real REST client that records each heartbeat it passes on (a heartbeat changes nothing the dashboard reads back); justified in the file header
+      falsifying_mutation: Written before the code (red: 0 sent). Dropping the 20 s re-send (due only on a change of session) fails it with 1 of 2 sent; sending while a full-screen page is open fails it with 4 sent where 3 are allowed (red before that fix). Both applied 2026-11-12, reverted
+    - test_name: sends_the_shown_items_heartbeat_at_once_and_every_20_s / sends_none_from_a_hidden_tab_and_one_at_once_when_it_comes_back / sends_none_for_a_session_with_no_item_or_off_the_task_pages
+      file: webui/app/src/contexts/__tests__/InboxContext.viewing.test.tsx
+      description: Unit (vitest), decision 2 client side (the WebUI task page and the item opened from the bell's list, both "the item on screen" of InboxProvider). The heartbeat for the shown item's session at once and every 20 s; another item shown sends its own at once; a hidden tab sends none and one at once when it comes back; a session with no item and a page off the task pages send none. The TS client's putSessionViewing is a bodiless PUT to the encoded viewing path (js-libs/rest-client/src/client.test.ts, "sends the viewing heartbeat as a bodiless PUT").
+      status: passing 2026-11-12
+      allowed_mocks: the REST client (no server; its heartbeat records the sessions it was sent for), and fake interval timers; justified in the file header
+      falsifying_mutation: Written before the code (red: nothing sent). Not wiring the heartbeat to the item on screen fails all three; ignoring the tab's visibility fails the hidden-tab test (both applied 2026-11-12, reverted)
     - test_name: e2e_viewing_heartbeat_answers_and_is_not_an_answer / e2e_viewing_heartbeat_holds_the_item_until_it_lapses / e2e_scheduler_does_not_decide_an_item_being_viewed / e2e_a_heartbeat_while_the_manager_decides_stops_the_delivery
       file: crates/ah-rest-server/tests/evaluation_scheduler_rest.rs
       description: Higher layer, decision 2 (viewer heartbeats), server side. PUT /api/v1/sessions/{id}/viewing answers 204 (idempotent, the item still waits) and 404 for a session the caller cannot see; heartbeats at 30:00 and 30:50 hold the item until 31:50, so the 54-minute acting point moves on by exactly 1 min 50 s however late the scheduler notices the lapse; heartbeats kept up every 20 s across the acting point keep the Manager from being asked; a heartbeat that lands while the Manager decides stops the delivery, and once the lease ends the retry delivers.
