@@ -6941,7 +6941,7 @@
 
 ** M2: Versioned Recovery Capability Registry and Agent Recipes
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M0
    :complexity: large
    :END:
