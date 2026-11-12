@@ -310,11 +310,20 @@ For a local launch, native discovery is fail-closed and requires all of:
 
    A session that rules 1, 2 and 4 accept is then **its child's** when the
    map names the recorded agent (the PTY child) or a process it started for
-   it; **another's** when the map names any other live process, and then it
-   is never forwarded and is not a second session of this launch (it is
-   neither ambiguous nor a reason to stop forwarding); and **unmapped** when
-   the map names no process (an agent without a map, an entry not written
-   yet or already gone, a process this host cannot check). The recorder
+   it, and no other live recording's agent lies between them; **another's**
+   when the map names any other live process, or a process of another
+   recording's agent that runs inside this recording's (an agent that runs
+   `ah review` or `ah agent record` itself: each session belongs to the
+   nearest recording), and then it is never forwarded and is not a second
+   session of this launch (it is neither ambiguous nor a reason to stop
+   forwarding); and **unmapped** when the map names no process (an agent
+   without a map, an entry not written yet or already gone, a process this
+   host cannot check). Off Unix only the agent's own pid is known, not the
+   processes it started, so a process that is not the agent itself names
+   nothing there. To place a session between nested recordings, each
+   recording writes its agent's pid into the lease file it holds once it has
+   started the agent; while another live recording of the tuple names no
+   agent yet, no session is taken as the child's. The recorder
    reads the map on every discovery pass from launch on, and keeps what it
    learnt: a session once named for a process of its child stays its
    child's after that process exits, and one once named for another process
@@ -337,7 +346,9 @@ For a local launch, native discovery is fail-closed and requires all of:
      companion lease has existed since its launch, it takes only its
      child's, as a companion does. Companion leases are not removed by their
      recorders; a recording that takes the tuple's lease removes those no
-     one holds, which belong to recordings that ended before it started;
+     one holds and that have been unchanged for a minute, which belong to
+     recordings that ended before it started (a younger one may be a
+     companion's that has not locked it yet);
    - for an agent without a session map, nothing: the tuple's lease is held,
      the recorder cannot tell its child's sessions from the holder's, and it
      runs without native ingestion, as before. Its classes that only the
@@ -460,10 +471,12 @@ For a local launch, native discovery is fail-closed and requires all of:
    launch started (its history boundary). Each forwarded event is
    revalidated as for the named transcript (same object, same declared
    session and workspace). A launch that names a transcript with
-   `--follow-native-session` follows that one instead. Another recording
-   of the same native home and workspace never follows it (it is a file of
-   that recording's baseline), and a second launch-valid root session of
-   this recording's own still fails closed.
+   `--follow-native-session` follows that one instead. The named session
+   is followed only as rule 3 allows for a new one: when the session map
+   names this recording's child for it, or, unmapped, by a first recording
+   still alone on its tuple, so a companion never continues the session
+   another recording's agent is running. A second launch-valid root session
+   of this recording's own still fails closed.
    What this admits that the rule otherwise excludes is an unrecorded
    process (the user running the agent directly with the same home and
    workspace) continuing that one session during the recording: its turns
