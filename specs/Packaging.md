@@ -827,6 +827,11 @@ host bundle that contains the FSKit system extension and the `ah` CLI binary as 
 resources. A separate native SwiftUI application (`AgentHarbor.app`) exists in the
 repository as a development playground but is **not** shipped to end users.
 
+Code that runs the installed Electron app (for example `ah ask`, which uses its
+binary as a Node.js runtime) looks for it by electron-builder's `productName`,
+`Agent Harbor.app/Contents/MacOS/Agent Harbor`, and never under the SwiftUI
+app's name, whose executable is not Electron.
+
 ```
 Agent Harbor.app/                    # Electron app bundle (one per architecture)
   Contents/
@@ -929,10 +934,10 @@ interpose shims to work.
 
 ### What Goes in the DMG vs. What's Separate
 
-| Distribution Channel    | Contents                                                                                          | Target User                         |
-| ----------------------- | ------------------------------------------------------------------------------------------------- | ----------------------------------- |
-| **DMG** (primary)       | `AgentHarbor.app` (Electron) containing GUI + CLI + daemon + Background Process + FSKit extension | Typical macOS users                 |
-| **Homebrew** (CLI-only) | `ah` + `ah-fs-snapshots-daemon` + `llm-api-proxy` + shell completions                             | Developers who don't need GUI/FSKit |
+| Distribution Channel    | Contents                                                                                           | Target User                         |
+| ----------------------- | -------------------------------------------------------------------------------------------------- | ----------------------------------- |
+| **DMG** (primary)       | `Agent Harbor.app` (Electron) containing GUI + CLI + daemon + Background Process + FSKit extension | Typical macOS users                 |
+| **Homebrew** (CLI-only) | `ah` + `ah-fs-snapshots-daemon` + `llm-api-proxy` + shell completions                              | Developers who don't need GUI/FSKit |
 
 ### DMG Distribution
 
@@ -946,7 +951,7 @@ The DMG uses a drag-to-Applications layout (not `.pkg` installer). Rationale:
 **Two DMG pipelines exist:**
 
 1. **electron-builder DMG** (primary, for end users): Configured in `electron-builder.yml`
-   under the `dmg:` section. Produces the Electron-based `AgentHarbor.app` with all bundled
+   under the `dmg:` section. Produces the Electron-based `Agent Harbor.app` with all bundled
    resources. Built via `just build-electron-macos-dmg`. The DMG window positions the app
    icon and an `/Applications` symlink for drag-and-drop installation.
 
