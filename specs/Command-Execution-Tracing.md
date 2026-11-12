@@ -1,10 +1,10 @@
 ---
 title: Command Execution Tracing Design Rationale
 status: Draft
-last_updated: 2026-11-07
+last_updated: 2026-11-11
 ---
 
-<!-- cspell:ignore libah conhost ptrauth tclsh SHSIZE sugid imgact putenv clearenv -->
+<!-- cspell:ignore libah conhost ptrauth tclsh SHSIZE sugid imgact putenv clearenv replacee replacees -->
 
 # Command Execution Tracing Design Rationale
 
@@ -13,6 +13,28 @@ last_updated: 2026-11-07
 The command-execution tracing subsystem provides end-to-end visibility into every process launched within an Agent Harbor session. It consists of a pre-loadable shim (`ah-command-trace-shim`), a lightweight IPC protocol (`ah-command-trace-proto`), and a recorder service (`ah-command-trace-server`). The shim is injected via `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES`, instruments process creation, streams stdout/stderr in real time, and reports lifecycle events back to the recorder.
 
 This document captures the design motivations and key implementation decisions that emerged while stabilizing milestone **R9 / M2**. It explains why the shim is structured the way it is, the trade-offs we accepted, and the operational constraints that shaped the final behaviour.
+
+## Authoritative Requirements
+
+### CET-AREQ1: SIP-protected shells are handled by stackable-hooks' drop-in replacement binaries `[status:approved]`
+
+Operator requirement (2026-11-11), verbatim: "This is already a known problem and one addressed
+at the stackable hooks level through a set of binaries that are shipped by stackable hooks which
+act as drop in replacement for the SIP-protected system binaries".
+
+Stated as an outcome: on macOS, a protected system binary an agent's processes execute
+(`/bin/sh`, `/bin/bash`, the coreutils, …), and one a launcher starts as the recorded command or
+the agent, is executed as the plain-`arm64` drop-in replacement Agent Harbor ships for it, so the
+command-trace shim stays loaded through it and what it runs is traced, whatever the host's SIP
+state and whichever pointer-authentication decision the kernel makes for Apple's image. A
+protected binary with no replacement is withheld the shim and observed from its parent.
+Rationale: the live Anti-Halting Monitor, request capture and the exec-time veto all depend on
+the shim reaching what an agent runs, and agents and their wrappers run almost everything through
+`/bin/sh` and `/bin/bash`. Observed: `crates/ah-cli/tests/live_anti_halting_record.rs` passes on
+macOS 26.5.1 with SIP enabled, including the REST executor's launch shape (an MCP server started
+with `/bin/bash -c 'exec …'` is released at its first JSON-RPC message) and the ACP agent the
+REST shape launches through `/bin/sh -c 'exec "$0" "$@"'`. Mechanism: § 7, "Drop-in replacements
+for the protected system binaries".
 
 ## Passthrough Recorder Mode (New)
 
@@ -70,7 +92,15 @@ Processes spawned _inside_ the recorded command (e.g., scripts forking helpers) 
 - **Passthrough/root-agent mode** is activated when `AH_CMDTRACE_PASSTHROUGH=1` is present. The shim rewrites `exec/posix_spawn*` to run under `ah agent record --passthrough ...` and self-reports the agent process. On initialization it immediately removes `AH_CMDTRACE_PASSTHROUGH` from the environment to avoid leaking passthrough mode into indirect children; descendants therefore run in capture-only mode.
 - **Capture-only mode** is used when the flag is absent (or sockets are missing/invalid): the shim still self-reports and streams CommandStart/Chunk events. It does **not** rewrite commands, but it **does** auto-propagate itself to indirect children via `stackable-hooks` so grandchildren continue emitting CommandStart/Chunk events. Fail-open semantics (missing sockets/env) remain unchanged.
 - **Propagation adds the shim to a child's preload list; it never replaces the list.** The `stackable-hooks` propagation hooks that take an environment (`execve`, `execveat`, `execvpe`, `posix_spawn`, `posix_spawnp`) give the child an `LD_PRELOAD` (`DYLD_INSERT_LIBRARIES` on macOS) that keeps every entry of the value in the environment it is started with, unchanged and in their order, and appends the shim only when no entry names it already (by the same path, or by another path to the same file; glibc's loader splits the variable on colons and spaces, dyld on colons). A tool that preloads its own library into the processes it starts — a filesystem monitor, a sanitizer runtime, rr's preload library, a second tracer — therefore works the same inside a session as outside it, and its library keeps the place the tool gave it (ahead of the shim, unless the tool put it after an entry naming the shim). A child whose environment has no `LD_PRELOAD` gets one naming the shim alone, as before this rule: that is the propagation this mode guarantees, and it is what keeps a command traced when its parent built a fresh environment for it. The exec calls that take the environment from `environ` (`execv`, `execvp`, which `env -u LD_PRELOAD` uses) pass it on unchanged, so there a removed `LD_PRELOAD` stays removed. Whether an explicit removal should opt a child out of tracing for every exec call is not decided here (it is an open question in the 2026-11-04 issue about the shim replacing a child's `LD_PRELOAD`); `AH_CMDTRACE_DISABLE_AUTO_PROPAGATION` and `AH_CMDTRACE_HIDE_PRELOAD_ENV` are the opt-outs the shim reads.
-- A guard `AH_CMDTRACE_SKIP_REWRITE=1` prevents recursion if a process is already wrapped. Secure binaries (`AT_SECURE`) and setuid paths are skipped automatically.
+- A guard `AH_CMDTRACE_SKIP_REWRITE=1` prevents recursion if a process is already wrapped. Secure binaries (`AT_SECURE`) and setuid paths are skipped automatically. The guard is read from the environment of the launch itself, not only from the calling process's: a `posix_spawn*` hook runs in the parent, so a launch whose own environment carries the guard (Agent Harbor's launches of the capture wrapper and of `ah tui acp-client`, which must run locally) is started as given whether it is made with `execve` after `fork` or with `posix_spawn`. In allowlist mode a guard in a child's environment is instead a leak from a denied helper and is removed (Proxy-Driven-Command-Routing.md).
+
+### Several copies of the shim
+
+A process can be given two copies of the shim: two files of one build (cargo's `deps/` artifact and the copy it places one level up), or two builds (an installed shim and a development one). This happens when a launcher inside a traced process gives its child a shim of its own while the process's own shim propagates itself onto the same spawn, which is what `ah tui acp-client` under a recorder did with its ACP agent, and `llm-api-proxy raw-tls-mitm-launch` under a session with its child.
+
+- **A launcher reuses the shim it runs under.** Every launcher that injects the shim into a child first looks for a command-trace shim loaded into its own process (among every image the loader lists, one whose file is named as the shim's artifact; not the first image exporting the stackable-hooks registry, which may be another library built on stackable-hooks) and gives the child that file. Propagation then finds the file already named and adds nothing, so the child loads one copy. The order is the same in each: the launcher's explicit setting (`--shim`, `AH_COMMAND_TRACE_SHIM`, `AH_CMDTRACE_SHIM_PATH`, whichever it reads), then the loaded shim, then its search of the build and install paths. An explicit setting still wins even when it names another file than the loaded shim: it is used as given, with no warning and no deduplication, and the child then loads both copies (on Linux each hook runs twice); a test that names its own shim and is run from a session does this. The lookup is one function, `ah_command_trace_proto::shim_artifact::loaded_in_process` (dyld's image list on macOS, `dl_iterate_phdr` on Linux, nothing elsewhere), used by `llm-api-proxy raw-tls-mitm-launch`, `ah`'s MITM wrapper (its `--shim`), `ah agent start`, the macOS sandbox, `ah agent record`, `ah tui acp-client` and the PTY agent runner (`ah-agents`). This is the operator's 2026-11-05 decision: the child runs the outer session's shim version. Test: `crates/ah-command-trace-e2e-tests/tests/launcher_reuses_loaded_shim.rs`.
+- **macOS: exactly one copy is active.** dyld chains the interposers of one function in load order: every image's calls reach the copy loaded last, and each copy's own calls reach another copy (a copy is not interposed by itself). With both copies running hooks, a hook's own libc call — the spawn hook's probe of an `arm64e` target, a `posix_spawn` — ran the other copy's hooks, which called back into the first, until the stack overflowed (`SIGSEGV`). Each copy therefore decides at load, from the images dyld loaded, whether it is alone, the **active** copy (the last loaded copy of the same library, identified by the file name of its install name, `LC_ID_DYLIB`) or **inactive**. An inactive copy registers no hooks and no propagation entry, its dispatchers pass every call straight to the real function, and the shim does not initialise in it (no recorder connection, no self-report, no preload hiding). The active copy finds the real function by following the copies' `__interpose` tuples (each later copy's replacee is the previous copy's dispatcher). A process with two copies is therefore traced and reported exactly as with one; children still inherit both entries of `DYLD_INSERT_LIBRARIES` (the caller's value is kept as given, above), and the same copy is active in them. Two different libraries built on stackable-hooks (the command-trace shim and the AgentHarborFS interpose shim) are not copies of each other and both stay active. A copy loaded later with `dlopen` finds the copy already active (each copy keeps its decision in a section of its own, `__DATA,__stk_copy_role`, which the others read) and is inactive beside it, so the process is still traced once. A copy deciding while another is loaded cannot leave both active: a copy that would run its hooks beside others first claims each earlier copy that is still undecided as inactive, and each copy sets its own role only if no claim got there first, both with compare-and-swap on that copy's one cell, so exactly one wins and no copy waits for another (which, under dyld's loader lock, could deadlock). In that race the copy loaded later can win: the launch copy then passes calls through, and only the calls dyld routes to the later copy are traced. The race needs a thread that loads a copy with `dlopen` before the launch copy has decided in its constructor, a thread started by an earlier initializer: code of the process's own running before `main`, which the trust argument below already covers. A copy built before the role section cannot be seen as active or claimed, and a current copy loaded beside it with `dlopen` is elected by load order as before (`crates/stackable-hooks/DESIGN.md`, macOS, "Several copies"). The election trusts the images in the process: a library inserted after the shim under the shim's install name, exporting the registry, makes the real shim inactive. That gives a process nothing it lacks already — such a library is code of its own running before `main`, which can make its system calls directly — and is weaker than the documented ways out of an exec check (a shell started with a scrubbed environment, a program that makes its own system calls; `specs/Agent-Safety-Prompts.md`, "Coverage gaps the implementation must close or document"), so command tracing stays observability and the exec-time veto defence in depth behind the sandbox, as before.
+- **Linux** keeps both copies' hooks: ELF interposition binds every copy's calls, a hook's own libc calls included, to the first copy's dispatcher, so one reentrancy guard sees them all; the real function is found past every copy (`DESIGN.md`, Linux). Each hook then runs once per copy (a command is reported twice), which the launcher rule above avoids for the launches Agent Harbor makes unless an explicit setting names a second file.
 
 ## Goals
 
@@ -96,7 +126,7 @@ Processes spawned _inside_ the recorded command (e.g., scripts forking helpers) 
 - This approach means a process's own start never has to be reported from inside `exec*`, `clone` or `vfork`. The `exec*` hooks that exist (the exec-time veto, the passthrough and relay rewrites, the start of an image that cannot load the shim) run in the fork-to-exec window under the rule below.
 - Self-reporting is idempotent; the recorder deduplicates `CommandStart` messages with identical PID/executable pairs. We kept parent-side `posix_spawn*` hooks so crashes that occur before the child shim loads are still recorded.
 - **Between `fork` and `exec` the shim takes no lock that another thread could hold, reads no environment through the standard library, and opens no connection.** The exec hooks (and `close`, `dup*`, `fcntl`, `_exit`) do run in that window: a fork+exec child reports its exec from the `exec*` hook (the only report of an image that cannot load the shim), and Rust's `Command` forks instead of using `posix_spawn` whenever a `pre_exec` closure is set, which the `jobserver` crate does for every rustc and clippy-driver cargo starts. A child forked from a multithreaded process has only the forking thread, so a lock another thread held at the fork stays held in it forever, and the child keeps every descriptor it inherited, close-on-exec ones included, until it execs: a cargo child that waited on the shim's state mutex in its `close` hook kept the flock'd `target/debug/.cargo-lock` and the write ends of its siblings' output pipes, so cargo never saw those pipes close, never reaped the exited rustc and clippy-driver processes, and the build hung. Therefore:
-  - the `fork` hook holds the shim's state mutex (the stdout/stderr map) across the real `fork` and releases it on both sides, as a `pthread_atfork` prepare/parent/child triple would, so a child inherits it unlocked. It never waits on it without bound, because the forking thread may hold it itself (a `fork` from a signal handler that interrupted a hook): it tries it for at most 100 ms, only once when re-entered from inside the shim, and forks without it if it could not take it. A hook re-entered from inside the shim (another library's fork handler, the client closing its own descriptor), and any hook on the forking thread of a child, only tries that lock; every other update of the map tries it for the same bounded time, never with a blocking wait (§ 8). The spawned-child table and the queue of undelivered ends have no lock to inherit (§ 8); the child clears its copies;
+  - the `fork` hook holds the shim's state mutex (the stdout/stderr map) across the real `fork` and releases it on both sides, as a `pthread_atfork` prepare/parent/child triple would, so a child inherits it unlocked. It never waits on it without bound, because the forking thread may hold it itself (a `fork` from a signal handler that interrupted a hook): it tries it for at most 100 ms, sleeping between tries (from 10 µs, doubling to 1 ms) rather than yielding, only once when re-entered from inside the shim, and forks without it if it could not take it. A `fork` of a large multithreaded process holds the mutex for as long as the kernel takes to copy its address space, and a waiter that kept yielding stayed runnable and took CPU time from the forking thread on a host with no idle CPU, so every `fork` grew slower. A hook re-entered from inside the shim (another library's fork handler, the client closing its own descriptor), and any hook on the forking thread of a child, only tries that lock; every other update of the map tries it for the same bounded time and in the same way, never with a blocking wait (§ 8). Nothing else waits on that mutex: the recorder's socket path, fixed once the shim is Ready, is read without it, so a thread connecting while another thread forks is neither delayed nor, after the bound, left without a connection. The spawned-child table and the queue of undelivered ends have no lock to inherit (§ 8); the child clears its copies;
   - for a parent with more than one thread (`num_threads` in `/proc/self/stat` on Linux, `pthread_is_threaded_np` on macOS), the `fork` hook opens, before the fork, the recorder connection the child will report its exec on; the child adopts it and is marked as already self-reported, so it never connects, builds a client configuration or collects its own environment. If that connection cannot be opened the child reports nothing and its start is seen only if the image it execs loads the shim. A thread such a child starts later has left the window (a fork+exec child starts none) and connects as in any other process; the forking thread of a child that never execs keeps only the adopted connection. A child of a single-threaded parent (a shell) connects as before;
   - in any forked child the hooks read the environment with the C library's `getenv` instead of Rust's `std::env`, whose lock `std::process::Command` leaves read-held in its children (a queued writer then blocks every reader, and a removal blocks outright), and, while the child still has only the thread that forked it, remove a variable (the consumed passthrough marker, a cleared skip guard) by editing `environ` in place: every entry for the name is dropped by moving the later pointers down over it, NULL terminator included, with no allocation and no lock (a child that never exec'd and has started threads of its own has left the window and uses `unsetenv`, whose lock its other threads take too). They never call the C library's environment setters (`setenv`, `unsetenv`, `putenv`, `clearenv`) in the window, because those are not fork-safe: glibc guards them with a private lock that `fork` does not reset in the child, so a child forked while another thread was inside one of them — the shim's own exec hook consuming the marker in the parent among them — waited in `unsetenv` for ever. `getenv` takes no lock;
   - configuration the exec hooks would otherwise initialise lazily (the exec-time veto's) is latched by the shim's constructor;
@@ -145,13 +175,20 @@ Processes spawned _inside_ the recorded command (e.g., scripts forking helpers) 
   `arm64` library is **not** a property of its file: the kernel decides at `exec` whether to run
   it with pointer authentication disabled and passes that to dyld as the `ptrauth_disabled=1`
   apple string; dyld then loads `arm64` libraries, and otherwise requires `arm64e` ones
-  ("incompatible architecture (have 'arm64', need 'arm64e')"). The shells and plugin hosts
-  (`/bin/sh`, `/bin/bash`, `/bin/zsh`, `/bin/ksh`, `perl`, `ruby`, `tclsh`, …) run with it
-  disabled; `env`, `ls`, `cat`, `date`, `git`, `security`, `/bin/dash`, … do not, and propagating
+  ("incompatible architecture (have 'arm64', need 'arm64e')"). Which tools run with it disabled is
+  Apple's choice and changes between macOS releases. Before macOS 26.5.1 the shells and plugin
+  hosts (`/bin/sh`, `/bin/bash`, `/bin/zsh`, `/bin/ksh`, `perl`, `ruby`, `tclsh`, …) ran with it
+  disabled; `env`, `ls`, `cat`, `date`, `git`, `security`, `/bin/dash`, … did not, and propagating
   the shim into them aborted them (exit 134) — including an agent's `#!/usr/bin/env node`
   launcher. Mach-O headers, CPU subtypes, code-signature flags and entitlements are identical
-  across the two groups. A Node.js single executable application (`NODE_SEA` segment, e.g. GitHub
-  Copilot CLI) aborts as well when a library is inserted ahead of it.
+  across the two groups. On macOS 26.5.1 the kernel runs `/bin/sh`, `/bin/bash`, `/bin/zsh` and
+  `perl` with pointer authentication **enabled** as well, as it does every one of the ten Apple
+  tools `exec_image_compat`'s system-tools test measures. So there the shim is withheld from
+  Apple's shells too, and the shells are kept traced by executing their drop-in replacements
+  instead (below). Nothing here is keyed on the macOS version: the verdict is the kernel's
+  decision, observed per image (below). A Node.js single executable application
+  (`NODE_SEA` segment, e.g. GitHub Copilot CLI) aborts as well when a library is inserted ahead of
+  it.
 - The `stackable-hooks` exec/spawn propagation hooks therefore ask `exec_image_compat`
   (`injection_verdict`) before they propagate: it reads the target's Mach-O header (following a
   `#!` interpreter once, opening the target non-blocking and only if it is a regular file), and for
@@ -211,6 +248,44 @@ Processes spawned _inside_ the recorded command (e.g., scripts forking helpers) 
   seen: its start is reported by the parent's spawn hook (after `posix_spawn`) or by the exec hook
   in the forked child (after `fork`), and its end, with its exit code, by the parent's `wait`
   hooks — the shim registers every child it forks or spawns for that.
+- **Drop-in replacements for the protected system binaries** (CET-AREQ1). Neither SIP nor the
+  kernel's pointer-authentication decision can be changed by Agent Harbor, so `stackable-hooks`
+  ships plain-`arm64` builds of the protected binaries and executes them in their place: the
+  `sandbox-tools` package (`nix/packages.nix`: `bash` with its `sh`, coreutils, findutils, grep,
+  sed, gawk, tar, gzip, xz, which, git; relocatable as `sandbox-tools-portable` in the macOS app
+  bundle, `Contents/Resources/sandbox-tools`). When a hooked process executes a binary directly
+  under `/bin/`, `/usr/bin/`, `/sbin/` or `/usr/sbin/` while propagating the shim, and
+  `$AH_SANDBOX_TOOLS_DIR/bin` holds a file of that name, the propagation hooks (`execve`,
+  `posix_spawn`, `posix_spawnp`, …; `stackable_hooks::sip_rewrite`) execute that file instead,
+  with the same `argv` (so `argv[0]` is still `/bin/bash`) and the shim kept. What a system
+  shell runs is then traced: an MCP server an agent starts with `/bin/bash -c 'exec node …'`
+  reports its output, and an agent a distribution wrapper starts with
+  `/bin/sh -c 'exec "$0" "$@"' agent` is traced with everything it runs. A protected binary
+  without a replacement (`/bin/zsh`, `/bin/dash`, `/bin/ps`, `/usr/bin/perl`, …) is executed as
+  it is, withheld the shim, and is seen only by its parent's hooks, as above.
+  - Every launcher that injects the shim hands the directory to what it starts
+    (`AH_SANDBOX_TOOLS_DIR`: the recorder's shim environment, `ah_agents::shim_environment_vars`),
+    found by `exec_image_compat::sandbox_tools_dir`: the variable in the launcher's own
+    environment (the Nix package's wrapped `ah` sets it), else an app bundle's own directory
+    beside the CLI's (`../sandbox-tools`), else the directory compiled into the build (the Nix
+    package's `AH_SANDBOX_TOOLS_DIR_DEFAULT`, or the dev shell's `AH_SANDBOX_TOOLS_DIR` for a
+    development `cargo` build; a `release` build compiles in nothing the dev shell names). A
+    directory without a `bin/` is passed over.
+  - A launcher that starts a protected binary itself, before any hook runs — the passthrough and
+    foreground recorders starting the recorded command, the ACP client starting its agent —
+    starts the replacement by the same rule (`ah_agents::sip_replacement_launch`), and only when
+    the replacement takes the shim (`injection_verdict` is `Compatible`). Unlike the hooks it
+    gives it the replacement's path as `argv[0]`; the basename, which is what a shell's
+    behaviour depends on (`bash` named `sh` runs in POSIX mode), is the same. With no replacement
+    directory, or none for that binary, the binary is started as it is, without the shim, and
+    the launcher warns as for any image that cannot take it.
+  - Off macOS nothing is replaced: nothing is protected there.
+  - No launcher scopes propagation to the agent alone any more. The request-capture launch
+    (`ah agent start`'s connect-redirect environment and `llm-api-proxy raw-tls-mitm-launch`) once
+    set `AH_CMDTRACE_DISABLE_AUTO_PROPAGATION` and `AH_CMDTRACE_HIDE_PRELOAD_ENV` on macOS to keep
+    the shim out of Apple's `arm64e` tools; that left everything below the agent's own children
+    untraced (an MCP server a shell `exec`s), and the withholding above and the replacements make
+    it unnecessary.
 
 ### 8. Signal-context safety
 
@@ -244,8 +319,9 @@ Processes spawned _inside_ the recorded command (e.g., scripts forking helpers) 
   of its parent's table and queue. `exit` is not async-signal-safe and keeps reporting the
   process's own end on an ordinary, lazily connected path.
 - **`close` and the `dup` family** update the stdout/stderr table without a blocking wait: once
-  when re-entered or in a fork window (§ 1), otherwise for at most 100 ms (a handler waiting on a
-  mutex its own thread holds would never return) and add an entry only while the table,
+  when re-entered or in a fork window (§ 1), otherwise for at most 100 ms, sleeping between tries
+  with `nanosleep`, which is async-signal-safe (a handler waiting on a mutex its own thread holds
+  would never return), and add an entry only while the table,
   created with room for 64, needs no allocation. A skipped update leaves one descriptor's output
   attributed as before the call.
 - Known gaps, tracked in
@@ -259,11 +335,12 @@ Processes spawned _inside_ the recorded command (e.g., scripts forking helpers) 
 ## Verification Strategy
 
 - **Unit tests**: `ah-command-trace-client` exercises handshake and SSZ serialization, and that a reused descriptor is never written to or closed. `ah-command-trace-proto` covers message encoding/decoding.
-- **Shim crate integration (`ah-command-trace-shim/tests/fork_exec_window.rs`)**: a multithreaded program under the shim, with a live recorder and an exclusive `flock` on a close-on-exec file, starts thousands of children through `Command` with a `pre_exec` closure and piped output while other threads change the environment, write, `dup` and close descriptors and `posix_spawn`; it must finish within a bound, and the recorder must see the start of every fork+exec child from its exec hook. A hang is reported with the program's process tree (state, wait channel, blocked system call and the loaded object a `futex` word lies in) and whether a child still holds the lock once the program itself is killed.
+- **Shim crate integration (`ah-command-trace-shim/tests/fork_exec_window.rs`)**: a multithreaded program under the shim, with a live recorder and an exclusive `flock` on a close-on-exec file, starts thousands of children through `Command` with a `pre_exec` closure and piped output while other threads change the environment, write, `dup` and close descriptors and `posix_spawn`; it must keep finishing children until it is done (a hang is no child finished for 10 s, so a run slowed by a busy host is told from one with a stalled child, and the whole run is bounded at 300 s, below the nextest kill configured for it), and the recorder, serving without a break for the whole run, must see the start of every fork+exec child from its exec hook. A hang is reported with the program's process tree (state, wait channel, blocked system call and the loaded object a `futex` word lies in) and whether a child still holds the lock once the program itself is killed.
 - **Shim crate integration (`ah-command-trace-shim/tests/fork_exec_environment.rs`)**: a multithreaded program under the shim starts children through `Command` with a `pre_exec` closure, with the passthrough marker set or with a stale skip guard in allowlist mode. A test-only library preloaded in front of the shim ends the child with a distinct status if it calls `setenv`, `unsetenv`, `putenv` or `clearenv` between the multithreaded `fork` and its `exec`; the child must exec cleanly, and the image it execs must not have the removed variable. Sanity cases show the tripwire fires on a deliberate `unsetenv` in the window and not on setters the parent calls outside it. A stress case keeps another thread inside the shim's exec hook, re-arming the marker with `setenv` in a 4000-variable environment, while the main thread starts 60 fork + exec children; it must finish within 60 s (its process group is killed at the deadline), and a control runs it without the shim.
 - **Signal-context safety (`ah-command-trace-shim/tests/signal_context_wait.rs`)**: a program under the shim, with a live recorder, reaps its children with `waitpid(-1, WNOHANG)` from a `SIGCHLD` handler while its main loop only allocates, grows and frees heap blocks, and forks 3000 children that exit at once, each with its own code; it exits cleanly, and the recorder receives every child's `CommandEnd` with that child's exit code. Before the fix it aborted with heap corruption in every run. The same file runs the issue's bash reproduction (3000 process substitutions, each read into an array). The shim's unit tests cover the child table and the end queue (collisions, holes, a full table, an owner other than the draining process), and `ah-command-trace-proto` checks that the stack-built `CommandEnd` frame equals the SSZ encoding.
 - **Shim crate integration (`ah-command-trace-shim/tests/recorder_fd_ownership.rs`)**: a program under the shim closes the recorder connection (the `close_range(3, ~0)` system call or C library wrapper, `closefrom(3)`, `close`, or a `dup2` over it), puts its own TCP socket at that number and writes to stdout; the socket's peer receives exactly the program's bytes, and the stdout still reaches the recorder. The shim's unit tests run the `closefrom` fallbacks for a C library without one in a forked child and check that exactly the range is closed.
 - **Shim crate integration (`ah-command-trace-shim/tests/child_preload_preservation.rs`)**: a program under the shim, with a recorder listening, starts a child with `execve` and with `posix_spawn`, passing it an `LD_PRELOAD` with other libraries (the C library and its math library) before, around or without the shim, or no `LD_PRELOAD` at all; the child's `/proc/self/environ` holds those libraries in their order with the shim once, and its loader mapped each of them. `stackable-hooks`' unit tests cover the merge rule itself (order, a shim already named, space separators, an absent variable).
+- **Shim crate integration (`ah-command-trace-shim/tests/stacked_shim_copies_macos.rs`, macOS)**: a program run with `DYLD_INSERT_LIBRARIES` naming the shim and a second file of it, in either order, with a recorder listening, spawns `/bin/zsh -c 'exit 0'` (a SIP-protected image, which the spawn hook probes) and a traced child that loads both copies itself; it exits 0 (it died with `SIGSEGV` before the copies were guarded), and the recorder receives the same number of `CommandStart` and `CommandEnd` events for each process as with one copy. The same holds for a program given one copy that loads the second with `dlopen` before it spawns (it died with `SIGSEGV` while a late copy considered itself active). A stand-in for a copy built before the role section (a C library with the shim's install name, the propagation registry and a forwarding `posix_spawn` interposer, without the section) is elected by load order: inserted before the shim, the shim is active and the counts equal one copy's; inserted after it, the spawns reach the stand-in and the shim, inactive, reports nothing. `stackable-hooks`' unit tests (`copy_election.rs`) play the orderings of a copy deciding while another is loaded, and four copies deciding at once on threads of their own, and check that exactly one runs its hooks.
 - **E2E tests (`ah-command-trace-e2e-tests`)**:
   - `shim_injection_smoke_with_socket`: ensures the shim can preload, connect, and register a simple helper binary end-to-end.
   - `shim_shell_and_interpreter_coverage`: launches nested shells and Python interpreters, asserting that at least one shell and one interpreter emit `CommandStart`. This test caught the deadlock/regression described above and now serves as the guardrail for the new self-reporting logic.

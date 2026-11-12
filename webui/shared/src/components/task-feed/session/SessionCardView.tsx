@@ -79,7 +79,8 @@ export const SessionCardView = (props: SessionCardViewProps) => {
   const agentStopped = () =>
     Boolean(props.awaitingInput) ||
     props.sessionStatus === 'paused' ||
-    props.sessionStatus === 'stopped';
+    props.sessionStatus === 'stopped' ||
+    props.sessionStatus === 'interrupted';
 
   // The card's surface follows what the person has to do about it.
   const surfaceClass = () => {

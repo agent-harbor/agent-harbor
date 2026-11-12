@@ -204,6 +204,15 @@ impl<'a> HostedExecutorAssignmentStore<'a> {
         Ok(assignments)
     }
 
+    /// Set the placement's status.
+    ///
+    /// A terminal status (`succeeded`, `failed`, `cancelled`) says the
+    /// session's agent run ended. It does **not** end the session: its
+    /// post-run surfaces (the diff, file reads, review, recording seek, forks,
+    /// the `Workspace` verb) are still routed to its executor by this row
+    /// whatever its status, so the executor keeps the session (a guest-mode
+    /// host keeps its guest) until the session is deleted or its deadline
+    /// passes (`specs/Executor-Enrollment.md` §3.1.1, D8; §6.3 `EndSession`).
     pub async fn set_status(&self, session_id: &str, status: &str) -> Result<bool> {
         let mut tx = self.begin_operation().await?;
         let now = db_now_conn(tx.as_mut()).await.map_err(Error::Database)?;
@@ -228,6 +237,133 @@ impl<'a> HostedExecutorAssignmentStore<'a> {
         tx.commit().await.map_err(Error::Database)?;
         Ok(affected > 0)
     }
+
+    /// Enqueue `session_id`'s `EndSession` now (the reaper ended it past its
+    /// deadline). Idempotent: one command per session, ever
+    /// ([`end_session_command_id`]). Answers whether the session has a
+    /// placement. Deleting a session enqueues it in the delete's own
+    /// transaction ([`crate::SessionStore::delete`]).
+    pub async fn end_session(&self, session_id: &str) -> Result<bool> {
+        let mut tx = self.begin_operation().await?;
+        let ended = end_session_in_tx(&mut tx, session_id, self.org_id.as_deref()).await?;
+        tx.commit().await.map_err(Error::Database)?;
+        Ok(ended)
+    }
+}
+
+/// Enqueue `session_id`'s `EndSession` in `tx` when the session is placed on
+/// an executor (`specs/Executor-Enrollment.md` §3.1.1, D8; §6.3): addressed
+/// to its executor, naming the session as the executor knows it. `org_id`
+/// narrows the placement read to one organization (the caller's tenant; its
+/// signed transaction under forced row-level security). Idempotent: the
+/// command id is derived from the session ([`end_session_command_id`]) and a
+/// second enqueue is a no-op. Answers whether the session has a placement.
+///
+/// A session ends when its row is deleted, which deletes its placement with
+/// it (`ON DELETE CASCADE`): the caller enqueues this in the same transaction,
+/// before the delete, so the end is recorded exactly when the session goes
+/// and never for a delete that rolls back.
+pub(crate) async fn end_session_in_tx(
+    tx: &mut sqlx::Transaction<'_, Any>,
+    session_id: &str,
+    org_id: Option<&str>,
+) -> Result<bool> {
+    let now = db_now_conn(tx.as_mut()).await.map_err(Error::Database)?;
+    let Some(placement) = placement_on(tx.as_mut(), session_id, org_id).await? else {
+        return Ok(false);
+    };
+    enqueue_end_session(tx, &placement, &now).await?;
+    Ok(true)
+}
+
+/// What `EndSession` needs of a placement, read in `conn`'s transaction.
+async fn placement_on(
+    conn: &mut sqlx::AnyConnection,
+    session_id: &str,
+    org_id: Option<&str>,
+) -> Result<Option<EndingPlacement>> {
+    let org_predicate = if org_id.is_some() {
+        " AND CAST(org_id AS TEXT) = ?"
+    } else {
+        ""
+    };
+    let template = format!(
+        r#"
+        SELECT CAST(org_id AS TEXT) AS org_text, executor_id, executor_session_id
+          FROM hosted_executor_assignments
+         WHERE session_id = ?{org_predicate}
+        "#,
+    );
+    let sql = portable_conn(&mut *conn, &template);
+    let mut query = sqlx::query(&sql).bind(session_id);
+    if let Some(org_id) = org_id {
+        query = query.bind(org_id);
+    }
+    let Some(row) = query.fetch_optional(&mut *conn).await.map_err(Error::Database)? else {
+        return Ok(None);
+    };
+    Ok(Some(EndingPlacement {
+        session_id: session_id.to_string(),
+        org_id: row.try_get("org_text").map_err(Error::Database)?,
+        executor_id: row.try_get("executor_id").map_err(Error::Database)?,
+        executor_session_id: row.try_get("executor_session_id").map_err(Error::Database)?,
+    }))
+}
+
+/// How long an `EndSession` waits for its executor to connect before it
+/// dead-letters: well past the default maximum session lifetime (D5, 24 h), by
+/// when the executor has torn the session's guest down on its own (D8's
+/// backstop).
+pub const END_SESSION_COMMAND_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// The durable command id of `session_id`'s `EndSession`: one per session, so
+/// enqueueing it again is a no-op.
+pub fn end_session_command_id(session_id: &str) -> String {
+    format!("end-session:{session_id}")
+}
+
+/// A placement whose session is ending.
+struct EndingPlacement {
+    session_id: String,
+    org_id: String,
+    executor_id: String,
+    executor_session_id: String,
+}
+
+/// Enqueue `placement`'s `EndSession` in `tx`: addressed to its executor,
+/// naming the session as the executor knows it, on the session's own shard so
+/// the executor's epoch fence treats it like the session's other commands.
+async fn enqueue_end_session(
+    tx: &mut sqlx::Transaction<'_, Any>,
+    placement: &EndingPlacement,
+    now: &str,
+) -> Result<()> {
+    let payload = serde_json::json!({
+        "request": {
+            "method": "end_session",
+            "session_id": placement.executor_session_id,
+        }
+    })
+    .to_string();
+    let command = crate::EnqueueCommand {
+        command_id: end_session_command_id(&placement.session_id),
+        executor_id: placement.executor_id.clone(),
+        cell_id: crate::DEFAULT_CELL_ID.to_string(),
+        shard_id: crate::shard_id_for(&placement.org_id, "session", &placement.session_id),
+        org_id: placement.org_id.clone(),
+        shard_epoch: 1,
+        verb: "end_session".to_string(),
+        payload: Some(payload),
+        idempotent: true,
+        priority: 0,
+        expires_in_secs: Some(END_SESSION_COMMAND_TTL_SECS),
+    };
+    crate::CommandStore::enqueue_in_tx(tx, &command, now)
+        .await
+        .map_err(|error| match error {
+            crate::commands::CommandError::Db(error) => Error::Database(error),
+            other => Error::generic(other.to_string()),
+        })
 }
 
 fn row_to_assignment(row: &sqlx::any::AnyRow) -> Result<HostedExecutorAssignment> {

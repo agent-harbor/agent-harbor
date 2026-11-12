@@ -13,7 +13,7 @@
 
   Code that uses Unix-only items with no =cfg= gate reaches =agents= again
   and again, and the native Windows build stays broken until someone runs a
-  Windows build by hand. CI does not report it. Nine such breaks are
+  Windows build by hand. CI does not report it. Thirteen such breaks are
   recorded since 2026-10-25. Each one is listed with the commit that brought
   in the broken item:
 
@@ -28,6 +28,10 @@
   | 7 | ah-command-trace-e2e-tests | =shim_injection_smoke= calls =cfg(unix)= helpers from a test compiled everywhere              | 6f9257bce     | 65cdd2b43 |
   | 8 | ah-command-trace-client lib | =owned_fd= formats =SocketHandle= (a =*mut c_void= on Windows) with ={}=                      | 788872cd6     | 577d91d62 |
   | 9 | ah-core test resident_autostart | the installer test's =LinuxSymlink= case calls =std::os::unix::fs::symlink=             | 0627f3c9f     | 577d91d62 |
+  | 10 | ah-cli test enabled_practices_ep3 | the launch helper (=Launcher=) calls the =cfg(unix)= =ah_test_process_tree::write_executable= | 930aaa220 | 67afc1d43 |
+  | 11 | ah-mux-ah lib | =pane.rs= calls =warn!= (imported only on Unix) and reads the =cfg(unix)= field =AhPane::child= | 79b91fe4b | 31c7a1700 |
+  | 12 | ah-cli lib | =session_priority.rs= =of_stop_signal= types its signal =libc::c_int=, a Unix-only dependency | 07f931b5d | 31c7a1700 |
+  | 13 | ah-cli lib tests | =test_run_binding.rs= test calls the Unix-only =process_start_secs= and runs =ps= | ec7132b9b | 31c7a1700 |
 
   Rows 1 to 3 are the issues of 2026-10-25 (see Related). Rows 4 to 7 are
   the W1 batch of 2026-11-05: on c26d46d7a, a native Windows
@@ -38,6 +42,19 @@
   They were found each time W1 was rebased onto a newer =agents=. Row 8
   stopped every crate that depends on the trace client from being checked.
   Rows 2 and 8 are in libraries that much of the workspace depends on.
+  Row 10 landed on =agents= on 2026-11-06 and was found when Batch K2c-1 was
+  integrated: =cargo check -p ah-cli --tests= on Windows stopped at
+  =crates/ah-cli/tests/enabled_practices_ep3.rs:401= with E0425 (cannot find
+  function =write_executable= in crate =ah_test_process_tree=, a
+  =#![cfg(unix)]= crate). The three launch cells were already =cfg(unix)=;
+  the helper they share was not.
+  Rows 11 to 13 landed between 2026-11-08 and 2026-11-10 and were found
+  when K2c-1 was rebased onto a newer =agents= on 2026-11-11. Row 11
+  stopped the native check in the =ah-mux-ah= library (E0609, no field
+  =child= on =&AhPane=, and =warn!= not in scope), so =ah-cli= and every
+  crate that depends on the multiplexer went unchecked; with it fixed, rows
+  12 (E0433, =libc= not found) and 13 (E0425) stopped the =ah-cli= library
+  and its unit tests.
 
   The table lists only the breaks recorded in an issue or found by W1. In
   the same window, six other commits each restored the Windows build or its

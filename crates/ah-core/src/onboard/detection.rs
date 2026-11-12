@@ -769,7 +769,34 @@ mod tests {
         ]);
 
         // A local Chrome profile with ChatGPT, Claude and Gemini sessions.
+        //
+        // Seeded where *this* platform's registry says Chrome lives, not where
+        // Linux's does: `chromium.rs` lists `(BaseDir::XdgConfig,
+        // "google-chrome")` under `#[cfg(target_os = "linux")]` and
+        // `(BaseDir::AppSupport, "Google/Chrome")` under
+        // `#[cfg(target_os = "macos")]`. Seeding only the XDG path made this
+        // test, and `test_post_login_vault_sync_refreshes_wizard_state_and_
+        // skips_synced_steps` downstream of it, fail on macOS while passing on
+        // Linux -- the detector looked under the overridden HOME's
+        // `Library/Application Support` and correctly found nothing there.
+        #[cfg(target_os = "linux")]
         let source_dir = xdg_config.join("google-chrome").join("Default");
+        #[cfg(target_os = "macos")]
+        let source_dir = home
+            .join("Library")
+            .join("Application Support")
+            .join("Google")
+            .join("Chrome")
+            .join("Default");
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let source_dir = {
+            // Windows resolves Chrome through `BaseDir::LocalAppData`, which
+            // this test's `EnvGuard` does not override, and the Windows shards
+            // have never reached their Rust tests, so that path is unverified
+            // here rather than guessed at.
+            println!("  skipped: no seeded Chrome location for this platform");
+            return;
+        };
         ChromiumCookieStore::new(&source_dir)
             .write_cookies(&[
                 session_cookie(".chatgpt.com", "__Secure-next-auth.session-token"),

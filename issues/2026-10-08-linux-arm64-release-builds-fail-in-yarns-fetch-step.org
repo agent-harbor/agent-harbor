@@ -4,7 +4,7 @@
   :PROPERTIES:
   :status: open
   :recorded: 2026-10-08
-  :observed_in: agent-harbor @ 7bf9c12f5; again in release dry run 41732659870 @ 99132e71e (2026-11-04)
+  :observed_in: agent-harbor @ 7bf9c12f5; again in release dry run 41732659870 @ 99132e71e (2026-11-04); release run 42434308640 (v0.6.17 @ e02ab8096, 2026-11-08), whose diagnostic shows OOM kills
   :area: `.github/workflows/release.yml` (build-portable-linux-aarch64, build-electron-linux-arm64, build-docker-arm64); `just build-webui-csr-embed`
   :END:
 
@@ -413,3 +413,110 @@
 
   The substituter preflight timed out against =cache.metacraft-labs.com= on the
   arm64 jobs.
+
+* 2026-11-08: the v0.6.17 release run answers it: the guests run out of memory
+
+  Release run 42434308640 (tag =v0.6.17= on =e02ab8096=, which carries the
+  BPP-M2j diagnostic) failed its Linux arm64 jobs in both attempts, and this
+  time the diagnostic ran. Read from the jobs API
+  (=gh api repos/agent-harbor/agent-harbor/actions/runs/42434308640/attempts/N/jobs=)
+  and the job logs on 2026-11-08.
+
+  | Attempt | Job (ID)                                               | Runner               | What killed it                                           |
+  |---------+--------------------------------------------------------+----------------------+----------------------------------------------------------|
+  |       1 | Build Docker image (arm64) (128589866730)              | =garm-oxnmddzz4wml= | OOM kill of the inner Yarn, 20 s into the fetch step      |
+  |       1 | Build portable Linux binaries (aarch64) (128589866529) | =garm-esxe2tncbsg7= | OOM kill of the inner Yarn, 26 s into the fetch step      |
+  |       1 | Build Electron Linux (arm64) (128589866615)            | =garm-qhztfkreth06= | Yarn passed (fetch 34 s); rustc killed by SIGKILL later   |
+  |       2 | Build Electron Linux (arm64) (128700177499)            | =garm-fct0vkazawyk= | OOM kill of the inner Yarn, 14 s into the fetch step      |
+  |       2 | Build portable Linux binaries (aarch64) (128700177614) | =garm-rsh6nn4vndpq= | OOM kill of the inner Yarn, 20 s into the fetch step      |
+  |       2 | Build Docker image (arm64) (128700177586)              | =garm-tde0myciugbh= | OOM kill of the inner Yarn, 19 s into the fetch step      |
+
+  Every Yarn failure printed the same evidence. Docker arm64, attempt 1:
+
+  #+begin_example
+  === nproc ===
+  4
+  === free -m ===
+                 total        used        free      shared  buff/cache   available
+  Mem:            3895         631        3198          52         335        3263
+  Swap:              0           0           0
+  === OOM kills since boot (/proc/vmstat oom_kill) ===
+  oom_kill 1
+  /user.slice/user-1000.slice/session-6.scope/memory.max: max
+  /user.slice/user-1000.slice/session-6.scope/memory.peak: 3733331968
+  /user.slice/user-1000.slice/session-6.scope/memory.events: low 0 high 0 max 0 oom 0 oom_kill 1 oom_group_kill 0 sock_throttled 9190
+  /user.slice/memory.max: max
+  /user.slice/memory.peak: 3736510464
+  [Sun Nov  8 01:48:57 2026] oom-kill:constraint=CONSTRAINT_NONE,nodemask=(null),cpuset=/,mems_allowed=0,global_oom,task_memcg=/user.slice/user-1000.slice/session-6.scope,task=MainThread,pid=15799,uid=1002
+  [Sun Nov  8 01:48:57 2026] Out of memory: Killed process 15799 (MainThread) total-vm:46571436kB, anon-rss:3331912kB, file-rss:204kB, shmem-rss:0kB, UID:1002 pgtables:14484kB oom_score_adj:500
+  #+end_example
+
+  The other four Yarn failures differ only in the numbers: =memory.peak=
+  3.69-3.75 GB, =anon-rss= 3.32-3.38 GB of the killed =MainThread=, and
+  =oom_kill 1= in =/proc/vmstat= and in every cgroup level.
+
+  The Electron arm64 job of attempt 1 is the one case where the fetch fit.
+  It then failed in =just build-electron-linux-arm64= (recipe
+  =build-cli-linux-arm64=), compiling =ah-local-db= 7 minutes in:
+
+  #+begin_example
+  error: could not compile `ah-local-db` (lib)
+  Caused by:
+    process didn't exit successfully: `.../scripts/rustc-workspace-wrapper.sh rustc --crate-name ah_local_db ...` (signal: 9, SIGKILL: kill)
+  #+end_example
+
+  The diagnostic does not run after that step, so this kill has no kernel
+  line. SIGKILL of a rustc on the same 3.9 GB, swapless guest is consistent
+  with the same cause; that part is inferred, not measured.
+
+** What is established
+
+  Reading the diagnostic as "How to read the next dry run" says:
+  =constraint=CONSTRAINT_NONE= with =global_oom=, every =memory.max= at
+  =max=, and no swap. No cgroup limit was hit: the whole guest ran out.
+  The guests of the =eph-linux-arm64= pool have 4 CPUs and 3,895 MiB of
+  RAM, and a cold Yarn fetch of this lockfile needs more than that (about
+  4 GiB at 4 CPUs on home-pc, under "Measured" above). The cause this record
+  had not established is the guests' memory. The 2026-11-05 hypothesis, an
+  OOM kill and not a native crash, holds.
+
+  It also means that fixing the fetch would not be enough on these guests.
+  The one job that got past it was killed again in its Rust build.
+
+** Where it belongs
+
+  This is a runner-sizing matter: the =eph-linux-arm64= pool in m3's GARM.
+  Its owner by policy is =metacraft-pm= (cross-repo infrastructure,
+  =metacraft-dev-guidelines/policies/recording-issues.md= § Which repo),
+  and that repository is still not part of this workspace. So the infra
+  record was not written there, as with "Where the runner half belongs"
+  above. This file keeps the release-side record. The two directions are
+  the ones recorded under "Next: the diagnostic": more guest memory on the
+  infra side, or =taskPoolMode: async= for the fetch (BPP-M2k, which needs
+  the operator's approval). The second would not cover the rustc kill.
+
+  The arm64 artifacts stay best-effort: v0.6.17 was published on
+  2026-11-08 without the Linux arm64 packages, the Docker arm64 image or the
+  aarch64 portable tarball. Windows arm64 (128589866592 failed in attempt 1,
+  128700177605 was cancelled in attempt 2) is a different job and is not
+  analysed here.
+
+* 2026-11-12: the runner-side half is now recorded in metacraft-pm
+
+  The "Where it belongs" section above left the infra record unwritten,
+  because =metacraft-pm= was not part of this workspace. It is reachable
+  (=github.com/metacraft-labs/metacraft-pm=, mainline =latest=). The
+  2026-11-08 table and the guest shape are now appended to its existing
+  record of the same defect:
+  =metacraft-pm/issues/2026-11-11-m3-linux-arm64-runner-vms-get-4-gib-and-are-oom-killed.md=,
+  section "agent-harbor's v0.6.17 release run, 2026-11-08: five in-guest OOM
+  kills of Yarn" (=a6487a4=). That record tracks the fix: infra#2274 gives
+  the =tart-linux-arm= guests 12 GiB and 4 vCPUs, and was deployed to m3
+  on 2026-11-12 at about 00:55Z. Its 01:20Z section finds m3 itself out of
+  memory afterwards. No agent-harbor arm64 job has run since the deployment.
+
+  The Windows arm64 release jobs, which this file does not analyse, are
+  appended to
+  =metacraft-pm/issues/2026-11-12-m3-windows-arm-runner-vms-do-not-reach-ssh-in-300-s-and-eph-win-arm64-jobs-queue-for-hours.md=
+  (=cc9b142=). Their packaging side is
+  [[file:2026-11-12-the-windows-x64-release-job-also-builds-and-publishes-arm64-installers-whose-cli-binaries-are-x64.org][the Windows x64 release job also builds and publishes arm64 installers]].

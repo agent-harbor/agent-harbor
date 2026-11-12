@@ -516,6 +516,9 @@ impl std::fmt::Debug for ExecutorWorkspaceState {
 /// order it tries them (`in_vm_local_services::pick_recordings_dir`): the
 /// system recordings directory, else the temporary directory's.
 pub fn default_recording_roots() -> Vec<PathBuf> {
+    if let Some(root) = crate::server::in_vm_local_services::recordings_root_override() {
+        return vec![root.to_path_buf()];
+    }
     vec![
         PathBuf::from("/var/lib/ah/recordings"),
         std::env::temp_dir().join("ah-recordings"),

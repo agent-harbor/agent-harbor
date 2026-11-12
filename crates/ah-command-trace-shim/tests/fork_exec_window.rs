@@ -24,8 +24,11 @@
 //! threads do what cargo's other threads do (read and change the
 //! environment, write to and close descriptors, allocate). The program holds
 //! an exclusive `flock` on a file opened close-on-exec, as cargo holds its
-//! build lock. It must finish within a bound. If it does not, the test
-//! records every process of its tree (state, wait channel, the system call
+//! build lock. It must keep finishing children until it is done: a child
+//! that stalls before its exec stops its spawner, and once the other spawners
+//! are done nothing finishes any more. If no child finishes for a while, or
+//! the whole run takes far longer than it should, the test records every
+//! process of its tree (state, wait channel, the system call
 //! it is blocked in and, for a `futex`, which loaded object the futex word
 //! lives in), kills the program alone to show whether a child still holds
 //! the lock, then kills the whole tree and fails.
@@ -37,7 +40,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ah_command_trace_proto::Request;
@@ -48,6 +51,8 @@ use ah_command_trace_server::test_utils::TestServer;
 const ROLE_ENV: &str = "AH_TEST_FORK_EXEC_ROLE";
 /// The file the parent holds an exclusive `flock` on.
 const LOCK_ENV: &str = "AH_TEST_FORK_EXEC_LOCK";
+/// The file the parent keeps the number of children it has finished in.
+const PROGRESS_ENV: &str = "AH_TEST_FORK_EXEC_PROGRESS";
 /// A variable the environment threads keep changing.
 const HAMMER_ENV: &str = "AH_TEST_FORK_EXEC_HAMMER";
 /// Marks the environment of the children started with fork + exec, so their
@@ -58,11 +63,28 @@ const VIA_FORK: &str = "AH_TEST_FORK_EXEC_VIA=fork";
 const SPAWNER_THREADS: usize = 6;
 const CHILDREN_PER_SPAWNER: usize = 600;
 
-/// The run takes about three seconds when no child hangs; a hung child never
-/// finishes, so any bound well above that tells the two apart. It stays well
-/// under nextest's per-test limit, so a hang is reported by this test, with
-/// its process tree, instead of being killed without one.
-const RUN_LIMIT: Duration = Duration::from_secs(30);
+/// How long the program may go without finishing a child before it is taken
+/// to hang. A child finishes every few tens of milliseconds at most while the
+/// run is healthy, even on a host with no idle CPU; a child that stalls
+/// before its exec stops its spawner for good, and the program stops
+/// finishing children once the other spawners are done.
+///
+/// The hang is told by this, not by the run's length. On the 8-CPU aarch64
+/// Linux builder VM the run takes three to five seconds when the VM is idle,
+/// 10 to 28 s when six processes of its own keep CPUs busy, and up to 150 s
+/// when the host it shares is busy as well (a build on that host); the same
+/// run with the shim inert (no recorder) took 16 to 21 s under the six
+/// processes, as the 3600 `fork`s of a 13-thread process cost that much
+/// there. A bound on the run's length alone either fails a healthy run on a
+/// busy host or reports a hang long after it began.
+const STALL_LIMIT: Duration = Duration::from_secs(10);
+
+/// The longest the whole run may take, far above any healthy run measured
+/// (see [`STALL_LIMIT`]). It is no hang detector (a run of finite work that
+/// keeps finishing children ends); it keeps the report, with the process
+/// tree, coming from this test rather than from nextest's kill, which
+/// `.config/nextest.toml` sets beyond it for this binary.
+const RUN_LIMIT: Duration = Duration::from_secs(300);
 
 /// Exit codes the parent reports a failed precondition with.
 const EXIT_BAD_ENV: i32 = 92;
@@ -90,9 +112,23 @@ mod program {
     use std::os::fd::AsRawFd;
 
     pub(super) fn run() -> i32 {
-        let Some(lock_path) = std::env::var_os(LOCK_ENV) else {
+        let (Some(lock_path), Some(progress_path)) =
+            (std::env::var_os(LOCK_ENV), std::env::var_os(PROGRESS_ENV))
+        else {
             return EXIT_BAD_ENV;
         };
+        let Ok(progress) = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&progress_path)
+        else {
+            return EXIT_SETUP_FAILED;
+        };
+        let progress = Arc::new(Progress {
+            file: progress,
+            finished: AtomicU64::new(0),
+        });
         let Ok(exe) = std::env::current_exe() else {
             return EXIT_SETUP_FAILED;
         };
@@ -132,7 +168,8 @@ mod program {
         let spawners: Vec<_> = (0..SPAWNER_THREADS)
             .map(|_| {
                 let exe = exe.clone();
-                std::thread::spawn(move || spawn_children(&exe))
+                let progress = Arc::clone(&progress);
+                std::thread::spawn(move || spawn_children(&exe, &progress))
             })
             .collect();
         let mut failed = false;
@@ -147,10 +184,27 @@ mod program {
         if failed { EXIT_CHILD_FAILED } else { 0 }
     }
 
+    /// The count of children the spawners have finished, published in a file
+    /// the test watches to tell a slow run from a hung one.
+    struct Progress {
+        file: std::fs::File,
+        finished: AtomicU64,
+    }
+
+    impl Progress {
+        /// Count one more finished child. `pwrite`, which the shim does not
+        /// hook, of the count's 8 bytes over the previous count.
+        fn child_finished(&self) {
+            use std::os::unix::fs::FileExt;
+            let finished = self.finished.fetch_add(1, Ordering::Relaxed) + 1;
+            let _ = self.file.write_at(&finished.to_le_bytes(), 0);
+        }
+    }
+
     /// Start children the way cargo starts rustc: `fork` + `exec` (forced by
     /// the `pre_exec` closure, as the jobserver's is), stdout and stderr
     /// piped (which the child sets up with `dup2` before it execs).
-    fn spawn_children(exe: &Path) -> bool {
+    fn spawn_children(exe: &Path, progress: &Progress) -> bool {
         for _ in 0..CHILDREN_PER_SPAWNER {
             let mut command = Command::new(exe);
             let (via_key, via_value) = VIA_FORK.split_once('=').expect("marker");
@@ -169,7 +223,7 @@ mod program {
                 command.pre_exec(|| Ok(()));
             }
             match command.output() {
-                Ok(output) if output.status.success() => {}
+                Ok(output) if output.status.success() => progress.child_finished(),
                 _ => return false,
             }
         }
@@ -316,6 +370,15 @@ fn futex_word_owner(pid: i32, syscall: &str) -> Option<String> {
     Some(format!("futex word {address:#x} in no mapping"))
 }
 
+/// The number of children the program has finished, as it last wrote it to
+/// `path` (`program::Progress`), or 0 before it has written one.
+fn finished_children(path: &Path) -> u64 {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| bytes.get(..8)?.try_into().ok())
+        .map_or(0, u64::from_le_bytes)
+}
+
 /// Whether some process still holds an exclusive `flock` on `path`.
 fn lock_is_held(path: &Path) -> bool {
     let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) else {
@@ -352,6 +415,7 @@ fn children_forked_by_a_multithreaded_program_reach_exec() {
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).expect("isolated home");
     let lock_path = dir.path().join(".cargo-lock");
+    let progress_path = dir.path().join("progress");
     let log_path: PathBuf = dir.path().join("fork-exec-window.log");
 
     let server = TestServer::new(&socket);
@@ -361,11 +425,9 @@ fn children_forked_by_a_multithreaded_program_reach_exec() {
             .enable_all()
             .build()
             .expect("recorder runtime");
-        // `TestServer::run` serves for 30 seconds; the recorder stays live for
-        // the whole case.
-        loop {
-            let _ = runtime.block_on(server.run());
-        }
+        // `serve`, not `run`: `run` stops after 30 seconds, and the starts sent
+        // before it serves again are refused, so a slow run would lose them.
+        let _ = runtime.block_on(server.serve());
     });
     wait_for_socket(&socket);
 
@@ -374,6 +436,7 @@ fn children_forked_by_a_multithreaded_program_reach_exec() {
         .env_clear()
         .env(ROLE_ENV, "parent")
         .env(LOCK_ENV, &lock_path)
+        .env(PROGRESS_ENV, &progress_path)
         .env("AH_CMDTRACE_SOCKET", &socket)
         .env("AH_CMDTRACE_LOG", "0")
         .env("LD_PRELOAD", &shim)
@@ -389,63 +452,80 @@ fn children_forked_by_a_multithreaded_program_reach_exec() {
     let pgid = program.id() as i32;
 
     let started = Instant::now();
-    let status = loop {
+    let mut finished = 0;
+    let mut last_progress = started;
+    let outcome = loop {
         if let Some(status) = program.try_wait().expect("wait") {
-            break Some(status);
+            break Ok(status);
         }
-        if started.elapsed() >= RUN_LIMIT {
-            break None;
+        let now = Instant::now();
+        let count = finished_children(&progress_path);
+        if count != finished {
+            finished = count;
+            last_progress = now;
+        }
+        if now - last_progress >= STALL_LIMIT {
+            break Err(format!(
+                "no child finished for {STALL_LIMIT:?} (after {finished} had)"
+            ));
+        }
+        if now - started >= RUN_LIMIT {
+            break Err(format!(
+                "the program did not finish within {RUN_LIMIT:?} (it had finished {finished} \
+                 children and was still finishing them)"
+            ));
         }
         std::thread::sleep(Duration::from_millis(50));
     };
 
-    if let Some(status) = status {
-        let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
-        assert_eq!(
-            status.code(),
-            Some(0),
-            "the program failed (93: setup, 94: a child did not exit 0)\n    stderr: {}",
-            stderr.trim()
-        );
-        // Not hanging is not enough: the start of every forked child still
-        // reaches the recorder, sent by the exec hook before the exec.
-        let expected = SPAWNER_THREADS * CHILDREN_PER_SPAWNER;
-        let runtime = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let reported = loop {
-            let pids: std::collections::BTreeSet<u32> = runtime
-                .block_on(recorded.get_requests())
-                .into_iter()
-                .filter_map(|request| match request {
-                    Request::CommandStart(start)
-                        if start
-                            .env
-                            .iter()
-                            .any(|entry| entry.as_slice() == VIA_FORK.as_bytes()) =>
-                    {
-                        Some(start.pid)
-                    }
-                    _ => None,
-                })
-                .collect();
-            if pids.len() >= expected || Instant::now() >= deadline {
-                break pids.len();
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        assert_eq!(
-            reported, expected,
-            "the recorder saw the start of {reported} of the {expected} children started with \
+    let hang = match outcome {
+        Err(hang) => hang,
+        Ok(status) => {
+            let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            assert_eq!(
+                status.code(),
+                Some(0),
+                "the program failed (93: setup, 94: a child did not exit 0)\n    stderr: {}",
+                stderr.trim()
+            );
+            // Not hanging is not enough: the start of every forked child still
+            // reaches the recorder, sent by the exec hook before the exec.
+            let expected = SPAWNER_THREADS * CHILDREN_PER_SPAWNER;
+            let runtime = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let reported = loop {
+                let pids: std::collections::BTreeSet<u32> = runtime
+                    .block_on(recorded.get_requests())
+                    .into_iter()
+                    .filter_map(|request| match request {
+                        Request::CommandStart(start)
+                            if start
+                                .env
+                                .iter()
+                                .any(|entry| entry.as_slice() == VIA_FORK.as_bytes()) =>
+                        {
+                            Some(start.pid)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if pids.len() >= expected || Instant::now() >= deadline {
+                    break pids.len();
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            assert_eq!(
+                reported, expected,
+                "the recorder saw the start of {reported} of the {expected} children started with \
              fork + exec"
-        );
-        return;
-    }
+            );
+            return;
+        }
+    };
 
     // Hung. Record the tree before touching it.
     let tree = process_tree(pgid);
-    let mut report = format!(
-        "the program did not finish within {RUN_LIMIT:?}; its process tree (pgid {pgid}):\n"
-    );
+    let mut report = format!("{hang}; its process tree (pgid {pgid}):\n");
     for p in &tree {
         let _ = writeln!(
             report,

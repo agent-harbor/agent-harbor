@@ -1,7 +1,7 @@
 #+TITLE: The live viewer shows scattered letters and shifted wrapped lines after Claude repaints a long-scrollback pane
 * Issue
   :PROPERTIES:
-  :status: filed (UX hunt, 2026-11-06; reported by the fleet manager, reproduction pending)
+  :status: open (UX hunt, 2026-11-06; a viewer-side mechanism, a same-size resize, found and fixed 2026-11-09; whether it caused the fleet incident is unconfirmed)
   :recorded: 2026-11-06
   :observed_in: ah pin12 (agent-harbor 0.6.x), a fleet host, 2026-11-06 10:24; to be reproduced on origin/agents 74b2529d53
   :area: the ah agent record live viewer (crates/ah-tui record and session viewer rendering), the vt100 fork (crates/ah-recorder terminal_state)
@@ -161,3 +161,120 @@
   (the outer terminal's side), which no recording keeps, and the sender of
   the recorder's SIGTERM, which only the host's process accounting or the
   supervisor that started the session can show.
+
+* A mechanism on the viewer's side: a resize that ends at the same size (2026-11-09)
+
+  Found by reading the code and confirmed with synthetic panes only; no
+  recording or pane capture was opened.
+
+  The live loop handled =Event::Resize= with =Terminal::autoresize= alone
+  (crates/ah-tui/src/record.rs). ratatui 0.29 clears there only when the
+  terminal's size now differs from the size it last drew at; every other
+  frame is a diff that writes only the cells ratatui believes changed. tmux
+  changes a pane's contents when it resizes it, even when the pane ends at
+  the size it started from. Measured on a private tmux 3.6a server, a 40x20
+  pane of numbered rows bounced 20 -> 10 -> 20 rows in one command:
+
+  - primary screen (the live viewer stays on it), cursor on row 18:
+    rows 19-20 went blank; cursor on row 5: rows 11-20 went blank. tmux
+    deletes the rows below the cursor first, and the rows it moves into the
+    history come back when the pane grows;
+  - alternate screen (the headless recorder's overlay viewer), cursor on
+    row 18: rows 9-18 moved to rows 1-10 and rows 11-20 went blank;
+  - a width bounce (40 -> 20 -> 40) on the primary screen left the pane
+    intact.
+
+  The program gets one SIGWINCH and reads the size it already had. So when
+  the pane bounces before the loop reads the event, autoresize sees no
+  change and nothing is cleared, and the PTY keeps its size, so the agent
+  does not repaint either. Every later frame is a diff over a pane that
+  lost rows (or had them moved up): blank rows stay blank until a cell in
+  them changes, and then only the changed cells are drawn there, which are
+  the scattered letters and misplaced fragments this issue shows. A loop
+  that is stalled through the bounce (the fleet recorder's log has live-loop
+  heartbeat misses) reads both events late: the stale =Resize= to the small
+  size resizes the PTY to it while autoresize sees the original size, the
+  next =Resize= restores it, the agent repaints twice, and again the pane is
+  never cleared.
+
+  Fixed by this change: every =Event::Resize= clears the screen and makes
+  the next frame draw every cell, whatever the size
+  (=ah_tui::terminal::redraw_in_full_after_resize=), in the live viewer, the
+  overlay viewer and the =ah session= viewer (crates/ah-tui/src/record.rs,
+  crates/ah-tui/src/agent_session_loop.rs), and the traffic viewer
+  (crates/ah-tui/src/llm_traffic/mod.rs). The live loop now logs each
+  resize event it handles, at info level. specs/ah-agent-record.md §6
+  states the rule ("Every resize repaints the whole screen").
+
+  Tests, in crates/ah-tui/tests/live_recorder_repaint.rs, write tmux's
+  measured result into the outer emulator with control functions and then
+  deliver the resize event through the same function the live loop calls:
+
+  - =the_pane_shows_the_agent_screen_after_a_resize_that_returns_to_the_same_size=
+    (primary screen, one same-size =Resize=);
+  - =the_pane_shows_the_agent_screen_after_a_same_size_resize_on_the_alternate_screen=;
+  - =the_pane_shows_the_agent_screen_after_a_stale_resize_from_a_stalled_loop=
+    (a stale =Resize= to 12 rows, then =Resize= back to 30, the agent's
+    repaint for each).
+
+  All three fail with the old handler and pass with the fix.
+
+  Whether this was the fleet incident's cause is not confirmed. It
+  explains the damage being in the pane and not in the recorder's model
+  (the replay above), and it needs no particular scrollback length. These
+  would confirm or rule it out, none of which needs the session's content:
+
+  - the fleet host's tmux settings for that window: =window-size= and
+    =aggressive-resize= (=tmux show -gw window-size=,
+    =tmux show -w -t <pane> aggressive-resize=), which decide whether a
+    client attaching or detaching at another size resizes the pane;
+  - the tmux client attach and detach history around 08:00-10:24 (the
+    supervisor's or the manager's own =attach=, =capture-pane= runs from a
+    differently sized client, =client-attached= / =client-detached= hooks,
+    or the tmux server log with =-v=);
+  - the recorder's log of resize events: from this change the live loop
+    writes "Outer terminal resized" at info level for each (the fleet
+    recorder's log predates it), so the next occurrence's log shows every
+    resize the viewer handled, its size, and whether it came during a
+    heartbeat miss;
+  - a capture of the pane's input that keeps only control functions
+    (=pipe-pane= filtered to CSI/OSC sequences, with the printable text
+    dropped), which shows whether frames after a resize were diffs over a
+    pane that had not been cleared;
+  - for the SIGTERM, its sender: auditd (=-a always,exit -F arch=b64 -S kill -F a1=15=)
+    or process accounting on the host shows which process signalled the
+    recorder.
+
+  The issue stays open until one of these confirms the mechanism on the
+  fleet host, or the incident recurs with the fix in place.
+
+* The dashboard is not affected (checked 2026-11-09)
+
+  =crates/ah-tui/src/dashboard_loop.rs= also handles =Event::Resize= with
+  =Terminal::autoresize=, and its full redraw on a resize swaps ratatui's
+  buffers instead of clearing the screen (=swap_buffers=, on purpose, to
+  avoid a flash). That redraw writes only the cells that differ from the
+  default cell, so it would not repair a damaged pane cell that should be
+  blank. But every dashboard frame first fills the whole area with the
+  theme's background (=view::render=,
+  =crates/ah-tui/src/view/dashboard_view.rs=, =Clear= and then a block
+  styled =theme.bg=). Both themes set that to an RGB colour, so no cell in a
+  frame is the default cell, and the redraw after any resize writes every
+  cell.
+
+  A test drove a real dashboard =ViewModel= (three task cards, 80x30, the
+  alternate screen) through the loop's own redraw and resize code, moved
+  into a function without changing behaviour, into a vt100 pane. tmux's
+  30 -> 12 -> 30 bounce was written into the pane, followed by a same-size
+  =Resize=:
+
+  - with the task entry focused, the cursor is on row 3, and the bounce
+    blanks the rows below it;
+  - with a task card focused (no cursor shown, so it is left below row 12),
+    the bounce moves rows up into rows the frame keeps blank.
+
+  In both cases the pane matched ratatui's frame after the resize, with no
+  fix. =dashboard_loop.rs= is left as it is. This holds only while every
+  dashboard screen paints a non-default background over the whole area. A
+  screen or theme that leaves default cells would make the bug reachable
+  there.

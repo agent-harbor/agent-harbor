@@ -134,6 +134,11 @@ pub enum SessionCommands {
     /// that session is running. Resolves local → fleet → share link, so
     /// locality is not something the user has to know or state.
     Attach(SessionAttachArgs),
+    /// Internal: what a viewer's tmux pane runs when its process dies — start
+    /// a crashed viewer again in the pane, or let the pane end
+    /// (`specs/Live-Upgrades.md` § Restart in place).
+    #[command(name = "viewer-exited", hide = true)]
+    ViewerExited(SessionViewerExitedArgs),
     /// List session filesystem snapshots.
     Snapshots(SessionSnapshotsArgs),
     /// Create a manual session filesystem snapshot.
@@ -606,6 +611,18 @@ pub struct SessionJoinArgs {
     pub as_user: Option<String>,
 }
 
+/// `ah session viewer-exited` — the tmux `pane-died` hook a viewer arms its
+/// pane with (`crate::viewer_respawn`).
+#[derive(Args, Debug, Clone)]
+pub struct SessionViewerExitedArgs {
+    /// The respawn spec the viewer wrote.
+    #[arg(long = "spec", value_name = "SPEC_FILE")]
+    pub spec: PathBuf,
+    /// The tmux pane whose process died.
+    #[arg(long = "pane", value_name = "PANE")]
+    pub pane: String,
+}
+
 /// `ah session attach <SESSION_ID>` — see `specs/CLI/session.md`.
 ///
 /// The flag set is deliberately small. Everything about WHERE the session is
@@ -619,10 +636,42 @@ pub struct SessionAttachArgs {
     pub rest: RestTargetArgs,
     /// The session to attach to (omitted with `--running` or `--launched`).
     #[arg(
-        required_unless_present_any = ["running", "launched"],
-        conflicts_with_all = ["running", "launched"]
+        required_unless_present_any = ["running", "launched", "resume_viewer", "check_viewer", "respawned_viewer"],
+        conflicts_with_all = ["running", "launched", "resume_viewer", "check_viewer", "respawned_viewer"]
     )]
     pub session_id: Option<String>,
+    /// Internal: start again as the viewer whose respawn spec the file holds,
+    /// with the launcher and environment it records — what a multiplexer runs
+    /// in the pane of a crashed viewer (`specs/Live-Upgrades.md` § Restart in
+    /// place).
+    #[arg(
+        long = "respawned-viewer",
+        value_name = "SPEC_FILE",
+        hide = true,
+        conflicts_with_all = ["running", "launched", "split", "title", "check_viewer", "resume_viewer"]
+    )]
+    pub respawned_viewer: Option<PathBuf>,
+    /// Internal: resume as the viewer whose restart state the file holds — the
+    /// second half of an in-place viewer upgrade, run by `execve` from the old
+    /// viewer (`specs/Live-Upgrades.md` § Restart in place). The file is removed
+    /// once read.
+    #[arg(
+        long = "resume-viewer",
+        value_name = "STATE_FILE",
+        hide = true,
+        conflicts_with_all = ["running", "launched", "split", "title", "check_viewer"]
+    )]
+    pub resume_viewer: Option<PathBuf>,
+    /// Internal: the pre-flight of an in-place viewer upgrade — read the restart
+    /// state, follow the session it names, print `ready` and exit
+    /// (`specs/Live-Upgrades.md` § Failure).
+    #[arg(
+        long = "check-viewer",
+        value_name = "STATE_FILE",
+        hide = true,
+        conflicts_with_all = ["running", "launched", "split", "title"]
+    )]
+    pub check_viewer: Option<PathBuf>,
     /// The viewer of a launch whose run was started detached: `ah <agent>` in a
     /// terminal execs this (`specs/Live-Upgrades.md` § What the foreground
     /// viewer still owes the person who launched it).
@@ -1334,8 +1383,20 @@ pub async fn handle_session_command(
         }
         SessionCommands::Cancel(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
-            let response =
-                target.delete_empty_ok(&format!("/api/v1/sessions/{}", args.session_id)).await?;
+            // The reason travels in the request; for a sub-session the server
+            // delivers it to the agent that launched it
+            // (specs/Session-Activity-States.md § Abandoning a session is
+            // deleting it). No `--reason` sends no body.
+            let body =
+                args.reason.clone().map(|reason| ah_rest_api_contract::DeleteSessionRequest {
+                    reason: Some(reason),
+                });
+            let response = target
+                .delete_with_body(
+                    &format!("/api/v1/sessions/{}", args.session_id),
+                    body.as_ref(),
+                )
+                .await?;
             if json {
                 print_json_value(response)
             } else {
@@ -1579,6 +1640,9 @@ pub async fn handle_session_command(
         }
         SessionCommands::View(args) => handle_session_view(config, args).await,
         SessionCommands::Join(args) => handle_session_join(config, args).await,
+        SessionCommands::ViewerExited(args) => {
+            crate::viewer_respawn::on_tmux_pane_died(&args.spec, &args.pane)
+        }
         SessionCommands::Attach(args) => {
             let session_id = args.session_id.clone();
             let result = handle_session_attach(config, args).await;
@@ -1942,6 +2006,7 @@ fn session_id_slots(
         SessionCommands::New(_)
         | SessionCommands::List(_)
         | SessionCommands::Join(_)
+        | SessionCommands::ViewerExited(_)
         | SessionCommands::Export(_)
         | SessionCommands::Migrate(_)
         | SessionCommands::Import(_)
@@ -2172,9 +2237,53 @@ async fn handle_session_share(config: &Config, json: bool, args: SessionShareArg
 /// to be told which of the two endings happened, and
 /// `specs/Logging-Guidelines.md` reserves stdout for exactly this.
 #[allow(clippy::disallowed_methods)]
-async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Result<()> {
+async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> Result<()> {
     use crate::session_attach_resolve::{AttachRoute, ResolutionInputs, resolve_attach};
     use crate::session_attach_terminal::run_attached_terminal;
+
+    // LU-M4: the two halves of an in-place viewer upgrade, run in the new build
+    // by the old viewer (`specs/Live-Upgrades.md` § Viewer Upgrades). The check
+    // only proves this build can follow the session; the resume becomes the
+    // viewer the state describes, duties included, and attaches as it did.
+    if let Some(state_file) = &args.check_viewer {
+        return crate::viewer_upgrade::answer_check(state_file).await;
+    }
+    // The crash path: become the viewer the respawn spec records.
+    if let Some(spec_file) = &args.respawned_viewer {
+        #[cfg(unix)]
+        return Err(crate::viewer_respawn::exec_respawned(spec_file));
+        #[cfg(not(unix))]
+        anyhow::bail!(
+            "{}: a viewer is respawned only on Unix",
+            spec_file.display()
+        );
+    }
+    // A resumed viewer follows the socket its state names, the one its check
+    // proved it can follow, rather than resolving the route again.
+    let mut resumed_socket: Option<PathBuf> = None;
+    if let Some(state_file) = args.resume_viewer.take() {
+        let state = crate::viewer_upgrade::RestartState::read(&state_file)?;
+        if let Err(error) = std::fs::remove_file(&state_file) {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "viewer_upgrade",
+                path = %state_file.display(),
+                error = %error,
+                "could not remove the viewer's restart state"
+            );
+        }
+        if let Some(mode) = state.terminal {
+            crate::viewer_upgrade::restore_terminal_on_exit(mode);
+        }
+        if state.launched {
+            args.launched = Some(state.session_id);
+        } else {
+            args.session_id = Some(state.session_id);
+        }
+        args.read_only = state.read_only;
+        args.backlog = state.backlog;
+        resumed_socket = Some(state.socket);
+    }
 
     // Self-Hosted-Fleet M6: `--running` and `--split` place the attachment in
     // the user's multiplexer instead of running it in this terminal. The
@@ -2199,7 +2308,15 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
     // or one discoverable under this machine's session-socket directory. A
     // detached run has none (its viewers attach through the daemon), so a miss
     // falls through to the daemon route, as for any other attach.
-    let local_socket = discover_session_socket(&session_id, None).ok();
+    let local_socket = if let Some(socket) = resumed_socket.filter(|socket| {
+        cfg!(unix) && ah_recorder::passthrough_recorder::session_socket_is_served(socket)
+    }) {
+        Some(socket)
+    } else if launched {
+        launched_runner_socket(&session_id).await
+    } else {
+        discover_session_socket(&session_id, None).ok()
+    };
 
     // The fleet is asked ONLY when local missed. `resolve_attach` guarantees
     // it would not consult the callback on a local hit; not making the call at
@@ -2296,15 +2413,21 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
             "attached through the local daemon to a session on a connected server"
         );
         let snapshots = spawn_attach_fs_snapshot_mode(&args.rest, None, &session_id);
+        let _viewing = attach_viewing_heartbeat(&args.rest, None, &session_id);
         let exit = run_attached_terminal(
             stream,
             args.read_only,
-            prediction_mode,
-            prediction_threshold,
-            // The terminal crosses the network behind the daemon.
-            crate::show_execution::PredictionTransport::RemoteViaDaemon,
+            crate::session_attach_terminal::Prediction {
+                mode: prediction_mode,
+                threshold: prediction_threshold,
+                // The terminal crosses the network behind the daemon.
+                transport: crate::show_execution::PredictionTransport::RemoteViaDaemon,
+            },
             Some(stop_on_close(&session_id)),
             snapshots,
+            None,
+            // Through the daemon: no runner socket to find again.
+            None,
         )
         .await?;
         report_attach_exit(&session_id, exit);
@@ -2332,16 +2455,45 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
             let socket = local_socket.context("local route without a resolved socket")?;
             let stream = crate::session_attach_terminal::connect_local(&socket).await?;
             let snapshots = spawn_attach_fs_snapshot_mode(&args.rest, None, &session_id);
-            run_attached_terminal(
+            let _viewing = attach_viewing_heartbeat(&args.rest, None, &session_id);
+            // A viewer of the runner's own socket upgrades in place (LU-M4);
+            // the other routes reach the session through a daemon or a server,
+            // which a new build would have to resolve again.
+            let upgrade = crate::viewer_upgrade::ViewerUpgrade::for_local_attach(
+                &session_id,
+                &socket,
+                launched,
+                args.read_only,
+                args.backlog.clone(),
+            );
+            // A crashed viewer is started again in its pane (LU-M4); one that
+            // ends cleanly disarms first, so its pane ends as it would have.
+            let respawn = arm_viewer_respawn(&session_id, &socket, launched, &args);
+            let exit = run_attached_terminal(
                 stream,
                 args.read_only,
-                prediction_mode,
-                prediction_threshold,
-                crate::show_execution::PredictionTransport::Local,
+                crate::session_attach_terminal::Prediction {
+                    mode: prediction_mode,
+                    threshold: prediction_threshold,
+                    transport: crate::show_execution::PredictionTransport::Local,
+                },
                 Some(stop_on_close(&session_id)),
                 snapshots,
+                upgrade,
+                // The runner's own socket: the viewer lives through the
+                // runner's replacement for an agent upgrade by connecting to
+                // the same path again (`specs/Live-Upgrades.md` § Stop and
+                // resume, steps 3 and 6).
+                Some(crate::session_attach_terminal::Reconnect::local(
+                    &session_id,
+                    &socket,
+                )),
             )
-            .await?
+            .await?;
+            if let Some(spec_file) = &respawn {
+                crate::viewer_respawn::disarm(spec_file);
+            }
+            exit
         }
         AttachRoute::Fleet { session_id, server } => {
             let close_target = session_id.clone();
@@ -2354,6 +2506,10 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
                     .ok()
                     .map(|target| target.rest_client().clone()),
             };
+            // The heartbeat goes where the snapshot question does: to the
+            // server that holds the session, whose scheduler holds its item.
+            let _viewing =
+                attach_viewing_heartbeat(&args.rest, snapshot_client.clone(), &session_id);
             let snapshots = spawn_attach_fs_snapshot_mode(&args.rest, snapshot_client, &session_id);
             let (cols, rows) = crate::session_attach_terminal::current_viewport();
             let stream = crate::session_attach::connect_within(
@@ -2372,18 +2528,23 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
             run_attached_terminal(
                 stream,
                 args.read_only,
-                prediction_mode,
-                prediction_threshold,
-                // A fleet attach crosses a network, which is exactly the case
-                // predictive echo exists for. This machine's own daemon does
-                // not.
-                if via_local_daemon {
-                    crate::show_execution::PredictionTransport::Local
-                } else {
-                    crate::show_execution::PredictionTransport::RemoteViaDaemon
+                crate::session_attach_terminal::Prediction {
+                    mode: prediction_mode,
+                    threshold: prediction_threshold,
+                    // A fleet attach crosses a network, which is exactly the case
+                    // predictive echo exists for. This machine's own daemon does
+                    // not.
+                    transport: if via_local_daemon {
+                        crate::show_execution::PredictionTransport::Local
+                    } else {
+                        crate::show_execution::PredictionTransport::RemoteViaDaemon
+                    },
                 },
                 Some(stop_on_close(&close_target)),
                 snapshots,
+                None,
+                // Through a server: a hand-over ends the stream, as before.
+                None,
             )
             .await?
         }
@@ -2416,13 +2577,100 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
         crate::session_attach_terminal::AttachExit::SessionEnded { status } => {
             Some(status.unwrap_or(UNREPORTED_STATUS_EXIT))
         }
+        // No runner took the session over: not the agent's failure, and not
+        // an end. `EX_TEMPFAIL`, like a session whose rollback failed.
+        crate::session_attach_terminal::AttachExit::ReplacementLost { .. } => {
+            Some(crate::session_attach_terminal::REPLACEMENT_LOST_EXIT)
+        }
         crate::session_attach_terminal::AttachExit::Detached => None,
     };
+    let replacement_lost = matches!(
+        exit,
+        crate::session_attach_terminal::AttachExit::ReplacementLost { .. }
+    );
     report_attach_exit(&session_id, exit);
     if launched {
         exit_as_the_agent_did(status);
+    } else if replacement_lost {
+        // A viewer that gave up waiting through a runner replacement ends with
+        // `EX_TEMPFAIL` launched or not (the operator's decision of
+        // 2026-11-12); the other ends of a plain attach exit 0, as before.
+        exit_as_the_agent_did(status);
     }
     Ok(())
+}
+
+/// Arm this viewer's pane for a crash respawn when the viewer is the pane's
+/// own process (`crate::viewer_respawn`); returns the spec file to remove on a
+/// clean exit. The respawned viewer is started as this one was: the same
+/// session, duties and mode.
+fn arm_viewer_respawn(
+    session_id: &str,
+    socket: &std::path::Path,
+    launched: bool,
+    args: &SessionAttachArgs,
+) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        let spec_file = crate::viewer_respawn::spec_path(socket.parent()?)?;
+        let mut argv: Vec<String> = vec!["session".into(), "attach".into()];
+        if launched {
+            argv.extend(["--launched".to_string(), session_id.to_string()]);
+        } else {
+            argv.push(session_id.to_string());
+        }
+        if args.read_only {
+            argv.push("--read-only".into());
+        }
+        if let Some(backlog) = &args.backlog {
+            argv.extend(["--backlog".to_string(), backlog.clone()]);
+        }
+        match crate::viewer_respawn::RespawnSpec::for_this_viewer(session_id, socket, argv) {
+            Ok(spec) => {
+                crate::viewer_respawn::arm(&spec_file, &spec);
+                Some(spec_file)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    component = "ah-cli",
+                    operation = "viewer_respawn",
+                    error = %format!("{error:#}"),
+                    "the viewer's pane is not armed for a crash respawn"
+                );
+                None
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (session_id, socket, launched, args);
+        None
+    }
+}
+
+/// How long the viewer of a launch waits for its runner's session socket.
+const LAUNCHED_SOCKET_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The runner's session socket, for the viewer of a launch (`--launched`).
+///
+/// The launch execs its viewer once the runner has survived its grace period,
+/// which can be before the runner serves `runner.sock`. A viewer that resolved
+/// its route at that moment fell through to the daemon's terminal WebSocket
+/// for its whole life, and a viewer on that route can neither repaint from the
+/// runner's screen nor upgrade in place (`specs/Live-Upgrades.md` § Viewer
+/// Upgrades). The runner of a launch always serves the socket on Unix, so the
+/// viewer waits for it, up to [`LAUNCHED_SOCKET_WAIT`], before it falls back.
+async fn launched_runner_socket(session_id: &str) -> Option<PathBuf> {
+    let deadline = std::time::Instant::now() + LAUNCHED_SOCKET_WAIT;
+    loop {
+        if let Ok(socket) = discover_session_socket(session_id, None) {
+            return Some(socket);
+        }
+        if cfg!(not(unix)) || std::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }
 
 /// What the viewer's close command does: stop the session through the same
@@ -2487,6 +2735,14 @@ fn report_attach_exit(session_id: &str, exit: crate::session_attach_terminal::At
         }
         AttachExit::SessionEnded { .. } => {
             println!("Session {session_id} ended.");
+        }
+        AttachExit::ReplacementLost { waited } => {
+            println!(
+                "Session {session_id}: its runner was replaced for an agent upgrade and no new \
+                 runner answered within {} s. The session may still be running or recoverable: \
+                 `ah session attach {session_id}` tries again.",
+                waited.as_secs()
+            );
         }
     }
 }
@@ -3406,14 +3662,7 @@ fn spawn_attach_fs_snapshot_mode(
     session_id: &str,
 ) -> crate::session_attach_terminal::SnapshotModeCell {
     let cell = crate::session_attach_terminal::SnapshotModeCell::default();
-    let client = client.or_else(|| {
-        let pid_file = crate::daemon::resolve_active_pid_file_path();
-        let base_url = crate::rest_cli::local_daemon_rest_base_url_from_pid_file(&pid_file).ok()?;
-        rest.client_for_base_url(&base_url)
-            .ok()
-            .map(|target| target.rest_client().clone())
-    });
-    let Some(client) = client else {
+    let Some(client) = attach_rest_client(rest, client) else {
         tracing::debug!("session attach: no server to ask for the snapshot mode");
         return cell;
     };
@@ -3435,6 +3684,39 @@ fn spawn_attach_fs_snapshot_mode(
     cell
 }
 
+/// The server an attach asks about its session: `client` when the route
+/// names the session's own server, else the local daemon, found from its pid
+/// file and never started for this. `None` when there is neither.
+fn attach_rest_client(
+    rest: &crate::rest_cli::RestTargetArgs,
+    client: Option<ah_rest_client::RestClient>,
+) -> Option<ah_rest_client::RestClient> {
+    client.or_else(|| {
+        let pid_file = crate::daemon::resolve_active_pid_file_path();
+        let base_url = crate::rest_cli::local_daemon_rest_base_url_from_pid_file(&pid_file).ok()?;
+        rest.client_for_base_url(&base_url)
+            .ok()
+            .map(|target| target.rest_client().clone())
+    })
+}
+
+/// `ah session attach`'s viewing heartbeat (`crate::viewing_heartbeat`): sent
+/// for as long as the returned guard lives, which is as long as the terminal
+/// is attached. Without a server to send it to there is none, and the attach
+/// is unaffected.
+fn attach_viewing_heartbeat(
+    rest: &crate::rest_cli::RestTargetArgs,
+    client: Option<ah_rest_client::RestClient>,
+    session_id: &str,
+) -> Option<crate::viewing_heartbeat::ViewingHeartbeat> {
+    let client = attach_rest_client(rest, client)?;
+    Some(crate::viewing_heartbeat::spawn_viewing_heartbeat(
+        client,
+        session_id,
+        crate::viewing_heartbeat::VIEWING_HEARTBEAT_INTERVAL,
+    ))
+}
+
 /// Feed `ah session view`'s Agent Activity view: the session's event stream
 /// (`GET /api/v1/sessions/{id}/events` from cursor 0), which replays the
 /// recorded history and then follows live — the catch-up path the WebUI and
@@ -3446,20 +3728,66 @@ pub async fn feed_session_view_events(
     session_id: String,
     events: crossbeam_channel::Sender<ah_core::SessionEvent>,
 ) {
-    use futures_util::StreamExt;
-
-    let mut stream = match client.stream_session_events_after(&session_id, Some(0)).await {
+    let stream = match client.stream_session_events_after(&session_id, Some(0)).await {
         Ok(stream) => stream,
         Err(error) => {
             tracing::warn!(%error, "session view: cannot stream the session's events");
             return;
         }
     };
+    feed_session_view_event_stream(stream, &session_id, &events).await;
+}
+
+/// [`feed_session_view_events`] over an opened stream of `session_id`'s
+/// contract events: each converted to the viewer's `ah_core` event and sent
+/// on `events`, and after each agent session report that names a new native
+/// session id, the lineage of the conversation (LRC-AREQ2) resolved against
+/// the local daemon's store and sent as a `CostLineage` event. Ends when the
+/// stream does, errs, or the viewer is gone.
+pub async fn feed_session_view_event_stream<S, E>(
+    mut stream: S,
+    session_id: &str,
+    events: &crossbeam_channel::Sender<ah_core::SessionEvent>,
+) where
+    S: futures_util::Stream<Item = Result<ah_rest_api_contract::SessionEvent, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    use futures_util::StreamExt;
+
+    // LRC-AREQ2: the native session ids the agent reported, and whether its
+    // launch resumed; the lineage total is resolved (again) when they change.
+    let mut native_ids = std::collections::BTreeSet::new();
+    let mut resumed = false;
+    let mut resolved_for: Option<std::collections::BTreeSet<String>> = None;
     while let Some(item) = stream.next().await {
         match item {
             Ok(event) => {
+                if let ah_rest_api_contract::SessionEvent::AgentSessionReport(report) = &event {
+                    let id = String::from_utf8_lossy(&report.native_session_id).into_owned();
+                    if !id.is_empty() {
+                        native_ids.insert(id);
+                    }
+                    resumed |= report.resumed;
+                }
                 if events.send(ah_core::session_event_from_contract(event)).is_err() {
                     return;
+                }
+                if !native_ids.is_empty() && resolved_for.as_ref() != Some(&native_ids) {
+                    resolved_for = Some(native_ids.clone());
+                    // The earlier sessions are the local daemon's: a session
+                    // the view reads from the hub finds the ones recorded here.
+                    if let Some(lineage) =
+                        ah_tui::lineage::resolve_lineage_locally(session_id, &native_ids, resumed)
+                            .await
+                    {
+                        let event = ah_core::SessionEvent::CostLineage {
+                            lineage,
+                            ts: chrono::Utc::now(),
+                        };
+                        if events.send(event).is_err() {
+                            return;
+                        }
+                    }
                 }
             }
             Err(error) => {
@@ -3830,15 +4158,132 @@ impl tokio::io::AsyncWrite for ChunkChannelWriter {
 }
 
 /// The directory a session's follower sockets live in on this machine:
-/// `$XDG_RUNTIME_DIR/ah-sess/<short-session-id>/` (`/tmp` without a runtime
-/// directory). Short, to keep socket paths inside the platforms' `sun_path`
-/// limits.
+/// `$XDG_RUNTIME_DIR/ah-sess/<short-session-id>/`, or, without a runtime
+/// directory (macOS, a Linux session without one), the per-user
+/// `/tmp/ah-sess-<uid>/<short-session-id>/`. Short, to keep socket paths
+/// inside the platforms' `sun_path` limits (104 bytes on macOS, which a
+/// `$TMPDIR` under `/var/folders/` plus an execution id would exceed).
+///
+/// The fallback is per user because `/tmp` is shared: one `/tmp/ah-sess`
+/// belongs to whichever account created it first, and every other account's
+/// sessions then could not create their sockets there (or would create them
+/// in a directory another account controls). [`ensure_local_session_socket_dir`]
+/// creates it.
 pub fn local_session_socket_dir(session_id: &str) -> PathBuf {
     let short = crate::session_id_resolve::short_session_id(session_id);
-    let runtime_base = std::env::var("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp"));
-    runtime_base.join("ah-sess").join(short)
+    local_session_sockets_root().join(short)
+}
+
+/// The parent of every [`local_session_socket_dir`] of this user.
+fn local_session_sockets_root() -> PathBuf {
+    session_sockets_root_in(std::env::var_os("XDG_RUNTIME_DIR"))
+}
+
+/// [`local_session_sockets_root`] for the runtime directory `runtime_dir`
+/// (`$XDG_RUNTIME_DIR`, which an empty value leaves unset).
+fn session_sockets_root_in(runtime_dir: Option<std::ffi::OsString>) -> PathBuf {
+    match runtime_dir.filter(|dir| !dir.is_empty()) {
+        Some(runtime_dir) => PathBuf::from(runtime_dir).join("ah-sess"),
+        None => shared_tmp_session_sockets_root(),
+    }
+}
+
+#[cfg(unix)]
+fn shared_tmp_session_sockets_root() -> PathBuf {
+    PathBuf::from(format!("/tmp/ah-sess-{}", nix::unistd::geteuid().as_raw()))
+}
+
+#[cfg(not(unix))]
+fn shared_tmp_session_sockets_root() -> PathBuf {
+    std::env::temp_dir().join("ah-sess")
+}
+
+/// The directories a viewer looks for `session_id`'s sockets in, in order:
+/// its [`local_session_socket_dir`], then, without a runtime directory, the
+/// shared `/tmp/ah-sess/<short-session-id>/` that builds before the per-user
+/// root used — so a viewer or daemon of this build still finds the sockets
+/// of a session a previous build's runner or access point serves
+/// (`specs/Live-Upgrades.md` § "Compatibility spans one fleet pin"). That
+/// directory is searched only while it belongs to this user: one another
+/// account created is exactly the directory the per-user root exists to
+/// avoid.
+pub fn local_session_socket_dirs_to_search(session_id: &str) -> Vec<PathBuf> {
+    let mut dirs = vec![local_session_socket_dir(session_id)];
+    if let Some(legacy) = legacy_shared_tmp_session_socket_dir(session_id) {
+        dirs.push(legacy);
+    }
+    dirs
+}
+
+#[cfg(unix)]
+fn legacy_shared_tmp_session_socket_dir(session_id: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+    if std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| !dir.is_empty()) {
+        // With a runtime directory the location never changed.
+        return None;
+    }
+    let root = std::path::Path::new("/tmp/ah-sess");
+    let metadata = std::fs::symlink_metadata(root).ok()?;
+    (metadata.is_dir() && metadata.uid() == nix::unistd::geteuid().as_raw())
+        .then(|| root.join(crate::session_id_resolve::short_session_id(session_id)))
+}
+
+#[cfg(not(unix))]
+fn legacy_shared_tmp_session_socket_dir(_session_id: &str) -> Option<PathBuf> {
+    None
+}
+
+/// Create `session_id`'s [`local_session_socket_dir`] and return it.
+///
+/// On Unix the per-user root and the session's directory are created `0700`,
+/// and a root that already exists must belong to this user and be closed to
+/// everyone else: under the shared `/tmp` another account could have created
+/// it first, and a socket created in a directory another account controls can
+/// be replaced or listened on by that account.
+pub fn ensure_local_session_socket_dir(session_id: &str) -> std::io::Result<PathBuf> {
+    let root = local_session_sockets_root();
+    create_private_dir(&root)?;
+    let dir = local_session_socket_dir(session_id);
+    create_private_dir(&dir)?;
+    Ok(dir)
+}
+
+#[cfg(unix)]
+fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A missing `$XDG_RUNTIME_DIR` parent: create the chain, then
+            // tighten the leaf below.
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        }
+        Err(error) => return Err(error),
+    }
+    // `symlink_metadata`: a symlink planted in `/tmp` is not this user's
+    // directory, wherever it points.
+    let metadata = std::fs::symlink_metadata(dir)?;
+    let own_uid = nix::unistd::geteuid().as_raw();
+    if !metadata.is_dir() || metadata.uid() != own_uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is not a directory owned by this user (uid {own_uid}); refusing to create \
+                 session sockets in it",
+                dir.display()
+            ),
+        ));
+    }
+    if metadata.mode() & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)
 }
 
 /// The follower socket the runner of an interactive launch (`ah claude`, …)
@@ -3854,28 +4299,36 @@ pub fn launch_runner_session_socket(session_id: &str) -> PathBuf {
 /// is `None`, pick the single socket, or the most-recently-modified one if
 /// several executions are present.
 pub fn discover_session_socket(session_id: &str, execution_id: Option<&str>) -> Result<PathBuf> {
-    let dir = local_session_socket_dir(session_id);
+    let dirs = local_session_socket_dirs_to_search(session_id);
+    let dir = &dirs[0];
 
     if let Some(exec) = execution_id {
-        let candidate = dir.join(format!("{exec}.sock"));
-        if candidate.exists() {
+        if let Some(candidate) = dirs
+            .iter()
+            .map(|dir| dir.join(format!("{exec}.sock")))
+            .find(|candidate| candidate.exists())
+        {
             return Ok(candidate);
         }
         bail!(
             "no session socket for execution {exec} under {} (expected {})",
             dir.display(),
-            candidate.display()
+            dir.join(format!("{exec}.sock")).display()
         );
     }
 
-    let entries = std::fs::read_dir(&dir).with_context(|| {
-        format!(
-            "reading session-socket directory {} (is the session running on this host?)",
-            dir.display()
-        )
-    })?;
+    let mut listings = dirs.iter().filter_map(|dir| std::fs::read_dir(dir).ok()).peekable();
+    if listings.peek().is_none() {
+        // Report the current location's error, not the legacy one's.
+        std::fs::read_dir(dir).with_context(|| {
+            format!(
+                "reading session-socket directory {} (is the session running on this host?)",
+                dir.display()
+            )
+        })?;
+    }
     let mut socks: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
+    for entry in listings.flatten().flatten() {
         let path = entry.path();
         // A socket file no live recorder serves (its runner was killed before
         // it could remove it) is passed over, so the caller falls back to the
@@ -4679,245 +5132,10 @@ fn prompt_from_args(
 // `ah session new`: which agent (M8)
 // ---------------------------------------------------------------------------
 
-/// Why no agent could be chosen, with everything needed to choose one.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NoSessionAgent {
-    /// `default-agents` is unset or empty and `--agent` was not given.
-    NotConfigured {
-        /// The agents this host does have, so the message is actionable.
-        available: Vec<String>,
-    },
-    /// `default-agents` names agents, and none of them is installed here.
-    NoneAvailable {
-        /// What the configuration asked for, in its own order.
-        configured: Vec<String>,
-        /// What is actually here.
-        available: Vec<String>,
-    },
-    /// A spelling that is not an agent.
-    Unknown {
-        /// The value, from `--agent` or from `default-agents`.
-        value: String,
-    },
-    /// A pinned version, which a local launch cannot honour.
-    VersionPinned {
-        /// The whole `TYPE@VERSION` as given.
-        value: String,
-        /// The version part.
-        version: String,
-    },
-}
-
-impl std::fmt::Display for NoSessionAgent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let list = |names: &[String]| {
-            if names.is_empty() {
-                "none".to_string()
-            } else {
-                names.join(", ")
-            }
-        };
-        match self {
-            Self::NotConfigured { available } => write!(
-                f,
-                "`ah session new` takes its agent from the `default-agents` configuration, and \
-                 nothing configures one. Pass `--agent <TYPE>`, or set `default-agents` (see \
-                 specs/Configuration.md). Agents installed here: {}",
-                list(available)
-            ),
-            Self::NoneAvailable {
-                configured,
-                available,
-            } => write!(
-                f,
-                "`default-agents` names {}, and none of them is installed on this host. \
-                 Install one, or pass `--agent <TYPE>`. Agents installed here: {}",
-                list(configured),
-                list(available)
-            ),
-            Self::Unknown { value } => write!(
-                f,
-                "'{value}' is not an agent Agent Harbor knows. Known agents: {}",
-                AgentSoftware::all()
-                    .iter()
-                    .map(|agent| agent.cli_arg())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            Self::VersionPinned { value, version } => write!(
-                f,
-                "'{value}' pins the agent version '{version}', and a local launch runs the \
-                 agent binary that is installed — it cannot select a version. Drop the \
-                 `@{version}`, or run the session on an executor that can \
-                 (`ah task --agents {value}`)."
-            ),
-        }
-    }
-}
-
-/// Which authority reads an agent's spelling, because the two surfaces this
-/// resolution has are **not** the same document.
-///
-/// `--agent` is the command line, whose spelling is the alias registry's
-/// (`AgentSoftware::from_str_flexible`) — the same reader every other agent
-/// argument in the CLI uses, so moving it here would move it for all of them.
-/// `default-agents[].software` is a *file*, and a file is written by `ah` as
-/// often as by a person: `AgentSoftware::Cursor` serializes as `"Cursor"`,
-/// whose *normalized* spelling the registry maps to `CursorCli` — a different
-/// agent — and `AntiGravity`/`Antigravity` collide the same way, so reading a
-/// configuration document with the registry first silently renames two agents
-/// on every round trip. `specs/Configuration.md` §Keys (`default-agents`)
-/// states the file's rule: the same alias set `--agent` accepts, "with one
-/// difference that only a file needs: here the **exact variant name wins**".
-///
-/// Named rather than inlined so the distinction is a value the one parser takes
-/// instead of two parsers that can come to disagree — which is the state this
-/// replaced, where `AgentChoice`'s deserializer resolved the file's spelling
-/// with `AgentSoftware::from_config_spelling` and this resolution, reading the
-/// same key, did not.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SelectorSpelling {
-    /// `--agent <TYPE>`: the alias registry, as every launcher reads it.
-    CommandLine,
-    /// `default-agents[].software`: the exact variant name first, then the
-    /// registry ([`AgentSoftware::from_config_spelling`]).
-    Configuration,
-}
-
-impl SelectorSpelling {
-    fn resolve(self, software: &str) -> Option<AgentSoftware> {
-        match self {
-            Self::CommandLine => AgentSoftware::from_str_flexible(software),
-            Self::Configuration => AgentSoftware::from_config_spelling(software),
-        }
-    }
-}
-
-/// Parse one `TYPE[@VERSION]` selector, in the spelling its surface uses.
-///
-/// A version is *accepted* only where it means "whatever is installed"
-/// (`latest`, or empty), and refused otherwise rather than ignored: silently
-/// dropping `@0.4.1` would hand the caller an agent it did not ask for and no
-/// way to notice.
-fn parse_agent_selector(
-    value: &str,
-    spelling: SelectorSpelling,
-) -> Result<AgentSoftware, NoSessionAgent> {
-    let (software, version) = match value.split_once('@') {
-        Some((software, version)) => (software, Some(version)),
-        None => (value, None),
-    };
-    if let Some(version) = version {
-        let version = version.trim();
-        if !version.is_empty() && !version.eq_ignore_ascii_case("latest") {
-            return Err(NoSessionAgent::VersionPinned {
-                value: value.to_string(),
-                version: version.to_string(),
-            });
-        }
-    }
-    spelling.resolve(software.trim()).ok_or_else(|| NoSessionAgent::Unknown {
-        value: value.to_string(),
-    })
-}
-
-/// The `default-agents` selectors, in the configuration's own order.
-///
-/// Read off the merged document by key rather than through a typed accessor,
-/// the way `ah task`'s `default_agents_from_config` already reads it, and
-/// tolerant of both shapes in the wild: the nested `{ agent = { software } }`
-/// the deserializer expects, and the flat `{ software }` that
-/// `specs/TUI-PRD.md`'s example writes.
-fn default_agent_selectors(config: &serde_json::Value) -> Vec<String> {
-    let Some(entries) = config.get("default-agents").and_then(|value| value.as_array()) else {
-        return Vec::new();
-    };
-    entries
-        .iter()
-        .filter_map(|entry| {
-            entry
-                .get("agent")
-                .and_then(|agent| agent.get("software"))
-                .or_else(|| entry.get("software"))
-                .and_then(|software| software.as_str())
-                .map(str::to_string)
-        })
-        .collect()
-}
-
-/// Choose the agent `ah session new` runs.
-///
-/// Pure in everything that decides: the explicit selector, the merged
-/// configuration, and a predicate saying what is installed. The predicate is a
-/// parameter because availability is the one input that cannot be written down
-/// — it is `which`, a `--version` probe and three environment overrides — and a
-/// resolution that could only be tested on a host with the right agents
-/// installed is a resolution nobody tests.
-///
-/// Three rules, in order:
-///
-/// 1. `--agent` wins and is **not** availability-gated. It is the caller's own
-///    statement about which agent, and refusing it here would duplicate (and
-///    could disagree with) the launcher's own binary resolution, which honours
-///    `AH_CLAUDE_BINARY` and the preferred bin directories.
-/// 2. Otherwise the configuration chooses, and chooses *in order*: the first
-///    `default-agents` entry that is installed. Availability is consulted here
-///    precisely because the configuration lists several — "the first one" is
-///    only a choice if something decides between them. The entry's spelling is
-///    read as a **file's** spelling and not as the command line's — see
-///    [`SelectorSpelling`], which is the one place that distinction lives.
-/// 3. No configuration is **not** a hard-coded fallback. `ah task` defaults to
-///    `codex` when nothing is configured; doing that here would be the
-///    deliverable's own failure mode ("the agent-agnostic entry point
-///    hard-codes a choice the configuration is supposed to own"), so this
-///    refuses and names both remedies.
-pub fn choose_session_agent(
-    explicit: Option<&str>,
-    config: &serde_json::Value,
-    is_available: &dyn Fn(AgentSoftware) -> bool,
-) -> std::result::Result<AgentSoftware, NoSessionAgent> {
-    if let Some(explicit) = explicit {
-        return parse_agent_selector(explicit, SelectorSpelling::CommandLine);
-    }
-    let selectors = default_agent_selectors(config);
-    if selectors.is_empty() {
-        return Err(NoSessionAgent::NotConfigured {
-            available: installed_agent_names(is_available),
-        });
-    }
-    let mut configured = Vec::new();
-    for selector in &selectors {
-        let agent = parse_agent_selector(selector, SelectorSpelling::Configuration)?;
-        configured.push(agent.cli_arg().to_string());
-        if is_available(agent) {
-            return Ok(agent);
-        }
-    }
-    Err(NoSessionAgent::NoneAvailable {
-        configured,
-        available: installed_agent_names(is_available),
-    })
-}
-
-/// Every agent the predicate says is installed, for a diagnostic.
-fn installed_agent_names(is_available: &dyn Fn(AgentSoftware) -> bool) -> Vec<String> {
-    AgentSoftware::all()
-        .iter()
-        .filter(|agent| is_available(**agent))
-        .map(|agent| agent.cli_arg().to_string())
-        .collect()
-}
-
-/// Whether `agent`'s CLI is installed on this host.
-///
-/// `ah_core::agent_binary::AgentBinary::from_agent_type` and nothing else: it
-/// is what the launcher itself resolves the binary with, including the
-/// `AH_CLAUDE_BINARY`-style overrides and the `--version` probe, so "available"
-/// here means the same thing it will mean a moment later when the agent is
-/// actually started.
-fn agent_binary_is_installed(agent: AgentSoftware) -> bool {
-    ah_core::agent_binary::AgentBinary::from_agent_type(&agent).is_some()
-}
+// The rule itself lives in `ah_core::agent_selection`, where the server's
+// Manager session resolves `manager.agent` from the same `default-agents`.
+pub use ah_core::agent_selection::{NoSessionAgent, choose_session_agent};
+use ah_core::agent_selection::{agent_cli_is_installed, configured_session_model};
 
 /// [`choose_session_agent`] against this host, over **every** configuration
 /// layer this invocation has.
@@ -4940,31 +5158,8 @@ fn resolve_session_new_agent(
     let merged = crate::config::load_config(repo_path, cli_config, None)
         .map(|resolved| resolved.resolved_json)
         .unwrap_or(serde_json::Value::Null);
-    choose_session_agent(explicit, &merged, &agent_binary_is_installed)
+    choose_session_agent(explicit, &merged, &agent_cli_is_installed)
         .map_err(|error| anyhow::anyhow!("{error}"))
-}
-
-/// Preserve a model override on the selected default agent, in either supported
-/// configuration shape. A CLI --model has already taken precedence.
-fn configured_session_model(agent: AgentSoftware, config: &serde_json::Value) -> Option<String> {
-    config.get("default-agents")?.as_array()?.iter().find_map(|entry| {
-        let software = entry
-            .get("agent")
-            .and_then(|value| value.get("software"))
-            .or_else(|| entry.get("software"))?
-            .as_str()?;
-        let configured = serde_json::from_value::<AgentSoftware>(serde_json::json!(software))
-            .ok()
-            .or_else(|| AgentSoftware::from_str_flexible(software))?;
-        if configured != agent {
-            return None;
-        }
-        entry
-            .get("model")
-            .and_then(|value| value.as_str())
-            .filter(|model| !model.trim().is_empty() && *model != "default")
-            .map(str::to_string)
-    })
 }
 
 fn read_prompt(message: Option<String>, message_file: Option<&PathBuf>) -> Result<String> {
@@ -5173,6 +5368,7 @@ async fn fetch_all_sessions(target: &RestTarget) -> Result<Vec<Session>> {
         task_id: None,
         page: None,
         per_page: Some(0),
+        offset: None,
     };
     Ok(target.rest_client().list_sessions(Some(&filters)).await?.items)
 }
@@ -5458,6 +5654,7 @@ fn session_list_filters(args: &SessionListArgs) -> FilterQuery {
         task_id: args.task_id.clone(),
         page,
         per_page,
+        offset: None,
     }
 }
 
@@ -5660,9 +5857,13 @@ fn format_session_list_row(session: &Session, listed: &[&str], form: HandleForm)
 /// § Display), empty when there is nothing to say: `pending agent
 /// <reported>→?` when an agent upgrade is pending (the daemon judges it
 /// without running anything, so it has no new version; `ah upgrade status`
-/// probes it), else `runner behind`. The states of an upgrade under way come
-/// with the version transitions.
+/// probes it), else `runner behind`. An aborted preparation reads `failed
+/// (<reason>)` first. The other states of an upgrade under way (`waiting for
+/// checkpoint`, `upgrading`) are not shown yet.
 fn format_upgrade_column(session: &Session) -> Option<String> {
+    if let Some(reason) = &session.activity.agent_upgrade_failed {
+        return Some(format!("failed ({reason})"));
+    }
     if session.activity.agent_upgrade_pending {
         let from = ah_rest_api_contract::reported_agent_detail(&session.agent.agent.version)
             .unwrap_or("?");
@@ -6116,6 +6317,74 @@ fn format_session_timeline(response: &SessionTimelineResponse) -> String {
         ));
     }
     out
+}
+
+/// [`local_session_socket_dir`] and [`ensure_local_session_socket_dir`].
+#[cfg(test)]
+mod local_session_socket_dir_tests {
+    use super::*;
+
+    #[test]
+    fn the_runtime_directory_holds_the_sockets_and_without_one_tmp_holds_a_per_user_root() {
+        assert_eq!(
+            session_sockets_root_in(Some("/run/user/1000".into())),
+            PathBuf::from("/run/user/1000/ah-sess")
+        );
+        let fallback = session_sockets_root_in(None);
+        assert_eq!(session_sockets_root_in(Some("".into())), fallback);
+        #[cfg(unix)]
+        assert_eq!(
+            fallback,
+            PathBuf::from(format!("/tmp/ah-sess-{}", nix::unistd::geteuid().as_raw())),
+            "/tmp is shared: one account's directory there is never another's"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_directory_is_created_owner_only_and_an_open_one_is_closed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let created = tmp.path().join("ah-sess-new");
+        create_private_dir(&created).unwrap();
+        assert_eq!(
+            std::fs::metadata(&created).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let open = tmp.path().join("ah-sess-open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        create_private_dir(&open).unwrap();
+        assert_eq!(
+            std::fs::metadata(&open).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let nested = tmp.path().join("missing-runtime-dir").join("ah-sess");
+        create_private_dir(&nested).unwrap();
+        assert!(nested.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_or_a_file_in_place_of_the_directory_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let planted = tmp.path().join("ah-sess-planted");
+        std::os::unix::fs::symlink(&elsewhere, &planted).unwrap();
+        let error = create_private_dir(&planted).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{error}"
+        );
+
+        let file = tmp.path().join("ah-sess-file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(create_private_dir(&file).is_err());
+    }
 }
 
 /// issues/2026-11-02-ah-session-watch-does-not-accept-server.org: short ids are
@@ -7062,6 +7331,7 @@ pub(crate) mod tests {
             items: sessions,
             next_page: None,
             total: None,
+            offset: None,
         };
         let json = serde_json::to_value(&response).unwrap();
         let json_ids: Vec<&str> = json["items"]
@@ -7216,6 +7486,25 @@ pub(crate) mod tests {
         assert!(!format_session_detail(&session).contains("Recorder:"));
     }
 
+    /// A session whose runner aborted the preparation of an upgrade reads
+    /// `failed (<reason>)` in the `UPGRADE` column, in front of the pending
+    /// upgrade it did not carry out (`specs/Live-Upgrades.md` § Display).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_list_prints_a_failed_preparation_before_the_pending_upgrade() {
+        let mut failed = sample_session();
+        failed.id = "failed".to_string();
+        failed.status = SessionStatus::Running;
+        failed.activity.agent_upgrade_pending = true;
+        failed.activity.runner_behind = true;
+        failed.activity.agent_upgrade_failed = Some("quit-unknown".to_string());
+        let row = format_session_list_row(&failed, &[], HandleForm::Short);
+        let columns: Vec<&str> = row.split('\t').collect();
+        assert_eq!(columns[2], "failed (quit-unknown)", "{row}");
+        failed.activity.agent_upgrade_failed = None;
+        assert!(format_session_list_row(&failed, &[], HandleForm::Short).contains("pending agent"));
+    }
+
     /// A running session with an agent upgrade pending reads `pending agent
     /// <reported>→?` in the `UPGRADE` column, in place of `runner behind`;
     /// `--upgrade-pending` keeps only such rows from every running session,
@@ -7256,6 +7545,7 @@ pub(crate) mod tests {
             items: vec![pending.clone(), unreported.clone(), behind.clone()],
             next_page: None,
             total: Some(3),
+            offset: None,
         };
         keep_listed_sessions(&mut response, &args);
         let ids: Vec<&str> = response.items.iter().map(|session| session.id.as_str()).collect();
@@ -7273,6 +7563,7 @@ pub(crate) mod tests {
             items: vec![pending, unreported, behind],
             next_page: None,
             total: Some(3),
+            offset: None,
         };
         keep_listed_sessions(&mut response, &args);
         let ids: Vec<&str> = response.items.iter().map(|session| session.id.as_str()).collect();
@@ -7313,6 +7604,7 @@ pub(crate) mod tests {
             items: vec![behind, current],
             next_page: None,
             total: Some(2),
+            offset: None,
         };
         keep_listed_sessions(&mut response, &args);
         let ids: Vec<&str> = response.items.iter().map(|session| session.id.as_str()).collect();

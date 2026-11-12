@@ -109,6 +109,15 @@ export interface ManagerConsentBoundary {
   allowAsyncFeedback: boolean;
   /** May the Manager answer a blocking question on the user's behalf? */
   allowAnswerBlocking: boolean;
+  /**
+   * May the Manager answer a permission gate (approve or deny a gated
+   * operation)? Only `permissions` (or `all`) sets it; `questions` alone never
+   * does (`specs/Agent-Question-Automation.md` § "Answering a permission
+   * gate"). The loop driver answers only feedback requests, which are
+   * questions, so it never reads this flag; it is kept for lock-step with
+   * the Rust boundary.
+   */
+  allowAnswerPermission: boolean;
   /** May the Manager make a product decision itself? */
   allowProductDecision: boolean;
 }
@@ -132,6 +141,7 @@ export function consentBoundaryFromCategories(
       allowContinue: true,
       allowAsyncFeedback: true,
       allowAnswerBlocking: true,
+      allowAnswerPermission: true,
       allowProductDecision: true,
     };
   }
@@ -139,13 +149,16 @@ export function consentBoundaryFromCategories(
     allowContinue: true,
     allowAsyncFeedback: false,
     allowAnswerBlocking: false,
+    allowAnswerPermission: false,
     allowProductDecision: false,
   };
   for (const category of categories) {
     switch (category) {
       case 'questions':
-      case 'permissions':
         boundary.allowAnswerBlocking = true;
+        break;
+      case 'permissions':
+        boundary.allowAnswerPermission = true;
         break;
       case 'feedback':
         boundary.allowAsyncFeedback = true;
@@ -156,6 +169,7 @@ export function consentBoundaryFromCategories(
       case 'all':
         boundary.allowAsyncFeedback = true;
         boundary.allowAnswerBlocking = true;
+        boundary.allowAnswerPermission = true;
         boundary.allowProductDecision = true;
         break;
       // Named rather than left to `default` so the reader sees it was

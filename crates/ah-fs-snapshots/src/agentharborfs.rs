@@ -808,6 +808,151 @@ fn ensure_process_winfsp_host(workspace_root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Ensure a user-mode AgentHarborFS FUSE host is serving the default mount
+/// point on demand, overlaying `workspace_root` as its lower layer, and
+/// return the mount root.
+///
+/// This is the Linux/FUSE analogue of [`ensure_process_winfsp_host`]: on
+/// Linux the source repository does **not** need to live inside a
+/// pre-existing AgentHarborFS mount
+/// (`specs/AgentHarborFS/AgentHarborFS.md` §"Conceptual Model", line 23).
+/// When no mount already contains the workspace, the host is launched on
+/// demand per `specs/Auto-Daemonization.md` with the requested path as the
+/// overlay lower layer; the branch is then presented via the mount's
+/// `/branches/<id>/` subtree and the worldview-swap.
+///
+/// Ownership follows the daemon model, mirroring the Windows shared
+/// kill-on-close job: the `ah-fs-snapshots-daemon` supervises the
+/// `agentharborfs-fuse-host` process, so the mount outlives this provider
+/// call and is shared by concurrent `ah` invocations. The daemon itself is
+/// the user/service process the CLI brings up — a worktree-isolated per-user
+/// socket in dev mode, the installed service in production
+/// (`specs/FS-Snapshots/FS-Snapshots-Overview.md` §"Daemon model"). This
+/// provider only *attaches* to it; it never spawns a privileged service of
+/// its own, matching the macOS production contract
+/// (`macos_daemon_not_running_error`).
+///
+/// The daemon serves a single default mount, so the fast path reuses a host
+/// that already overlays this same workspace and otherwise (re)mounts for
+/// the requested one.
+#[cfg(target_os = "linux")]
+fn ensure_fuse_host_for_workspace(workspace_root: &Path) -> Result<PathBuf> {
+    use ah_fs_snapshots_daemon::client::{
+        AgentHarborFsFuseBackstore, AgentHarborFsFuseMountRequest, AgentHarborFsFuseState,
+        AgentHarborFsHostFsBackstore, DaemonClient,
+    };
+    use ah_fs_snapshots_daemon::types::AgentHarborFsMaterializationMode;
+
+    let mount_point = ah_domain_types::get_default_mount_point();
+    let control_path = mount_point.join(".agentharborfs").join("control");
+
+    let client = DaemonClient::new();
+    if !client.socket_exists() {
+        // The daemon is brought up by the CLI (or the installed service), not
+        // by this provider — surface an honest, actionable error instead of
+        // the misleading "path not inside a mount" message the probe used to
+        // emit for every workspace.
+        return Err(Error::provider(format!(
+            "AgentHarborFS FUSE host unavailable: the ah-fs-snapshots daemon is not \
+             running (socket {}). Start it with `just start-ah-fs-snapshots-daemon`, \
+             or use --fs-snapshots=zfs or --fs-snapshots=auto.",
+            client.socket_path()
+        )));
+    }
+
+    // Reuse an existing host when it already overlays this workspace: repeated
+    // branch-creates on the same repo must not remount and disturb live
+    // sessions on the shared default mount.
+    if control_path.exists() {
+        if let Ok(status) = client.status_agentharborfs_fuse() {
+            if AgentHarborFsFuseState::from_code(status.state) == AgentHarborFsFuseState::Running
+                && fuse_backstore_matches_workspace(&status.backstore, workspace_root)
+            {
+                return Ok(mount_point);
+            }
+        }
+    }
+
+    // Own the overlay files as the workspace owner, not the daemon's euid —
+    // the daemon may run as root (mirrors `AgentHarborFsHarness::start`).
+    let (uid, gid) = {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::metadata(workspace_root) {
+            Ok(meta) => (meta.uid(), meta.gid()),
+            Err(_) => unsafe { (libc::geteuid(), libc::getegid()) },
+        }
+    };
+
+    let request = AgentHarborFsFuseMountRequest {
+        mount_point: mount_point.to_string_lossy().into_owned().into_bytes(),
+        uid,
+        gid,
+        allow_other: false,
+        allow_root: false,
+        // The daemon supervises the host; it must outlive this process, so do
+        // not arm the kernel auto-unmount that fires on the last close.
+        auto_unmount: false,
+        writeback_cache: false,
+        mount_timeout_ms: 15_000,
+        // Overlay the workspace as the read-through lower layer, NOT as the
+        // backstore: the daemon owns a separate per-workspace copy-up
+        // backstore (`FsConfig::for_workspace`), so the branch reads the
+        // workspace's existing files through the lower layer and copies up on
+        // write, instead of writing branch state into the workspace itself.
+        backstore: AgentHarborFsFuseBackstore::Overlay(AgentHarborFsHostFsBackstore {
+            root: workspace_root.to_string_lossy().into_owned().into_bytes(),
+            prefer_native_snapshots: false,
+        }),
+        materialization_mode: AgentHarborFsMaterializationMode::lazy(),
+    };
+
+    client
+        .mount_agentharborfs_fuse(request)
+        .map_err(|e| provider_error("launch the AgentHarborFS FUSE host on demand", e))?;
+
+    // `mount_agentharborfs_fuse` returns once the supervisor has started the
+    // host; wait (bounded) for the control file so the ControlClient open does
+    // not race the mount coming up.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !control_path.exists() {
+        if std::time::Instant::now() >= deadline {
+            return Err(Error::provider(format!(
+                "AgentHarborFS FUSE host did not expose its control file at {} within 15s",
+                control_path.display()
+            )));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    Ok(mount_point)
+}
+
+/// Whether a daemon-reported FUSE backstore is an on-demand `Overlay` layer
+/// rooted at `workspace_root` (compared by canonical path when available).
+///
+/// The on-demand path mounts with an `Overlay` backstore whose `root` is the
+/// workspace (the lower layer); the daemon echoes that request backstore back
+/// in the mount status (`fuse_manager`'s `spec.backstore`). A reused host must
+/// already overlay *this* workspace, so match on the `Overlay` variant's root.
+#[cfg(target_os = "linux")]
+fn fuse_backstore_matches_workspace(
+    backstore: &ah_fs_snapshots_daemon::client::AgentHarborFsFuseBackstore,
+    workspace_root: &Path,
+) -> bool {
+    use ah_fs_snapshots_daemon::client::AgentHarborFsFuseBackstore;
+    let AgentHarborFsFuseBackstore::Overlay(opts) = backstore else {
+        return false;
+    };
+    let Ok(root) = std::str::from_utf8(&opts.root) else {
+        return false;
+    };
+    let root = Path::new(root);
+    match (root.canonicalize(), workspace_root.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => root == workspace_root,
+    }
+}
+
 /// AgentHarborFS operation mode.
 ///
 /// On macOS, AgentHarborFS supports three modes:
@@ -986,7 +1131,34 @@ impl AgentHarborFsProvider {
             other => return Self::unsupported_mode(other),
         };
 
-        let workspace = fuse::FuseWorkspace::discover(repo)?;
+        // When the workspace already lives inside an AgentHarborFS mount,
+        // attach to it. Otherwise, on Linux, launch the user-mode FUSE host on
+        // demand with the workspace overlaid as the read-through lower layer
+        // and attach from outside the mount — the source repo does not need to
+        // live inside a pre-existing mount (`AgentHarborFS.md:23`).
+        // `on_demand` records which path was taken: it changes where the branch
+        // content sits (see the `branch_exec_path` computation below).
+        let (workspace, on_demand) = match fuse::FuseWorkspace::discover(repo) {
+            Ok(ws) => (ws, false),
+            Err(discover_err) => {
+                #[cfg(target_os = "linux")]
+                {
+                    tracing::info!(
+                        repo = %repo.display(),
+                        reason = %discover_err,
+                        "no pre-existing AgentHarborFS mount contains the workspace; \
+                         launching the FUSE host on demand"
+                    );
+                    let mount_root = ensure_fuse_host_for_workspace(repo)?;
+                    let control_path = mount_root.join(".agentharborfs").join("control");
+                    (fuse::FuseWorkspace::from_socket(&control_path, repo)?, true)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    return Err(discover_err);
+                }
+            }
+        };
         let control = workspace.control.clone();
 
         let (branch_id, current_snapshot) = if let Some(existing_branch_id) = branch_id {
@@ -1010,8 +1182,24 @@ impl AgentHarborFsProvider {
         // In FUSE mode, branches are exposed as directory subtrees under the
         // mount root at `/branches/<branch-id>/`. Path-based resolution in the
         // FUSE adapter routes operations to the correct branch overlay.
-        let branch_exec_path =
-            compute_branch_exec_path(&workspace.mount_root, &workspace.workspace_path, &branch_id);
+        //
+        // Where the overlaid content sits inside the branch depends on the
+        // lower layer's root, which differs between the two paths:
+        //
+        // - On-demand: the host is launched with `overlay.lower_root` set to
+        //   the workspace itself (`FsConfig::for_workspace`), so the lower
+        //   layer's root *is* the workspace and its files read through directly
+        //   at the branch root `/branches/<id>/` (verified against a live mount:
+        //   `/branches/<id>/README.md`, not a nested workspace-prefix path).
+        // - Discovered: the workspace is a sub-path inside a larger pre-existing
+        //   mount whose lower layer is rooted higher up, so the content keeps
+        //   its drive-shaped `workspace_prefix` sub-path, which
+        //   `compute_branch_exec_path` reconstructs under the new branch.
+        let branch_exec_path = if on_demand {
+            compute_branch_root_exec_path(&workspace.mount_root, &branch_id)
+        } else {
+            compute_branch_exec_path(&workspace.mount_root, &workspace.workspace_path, &branch_id)
+        };
 
         let cleanup_token = fuse_cleanup_token(&branch_id, &workspace.mount_root);
         let session = FuseSession {
@@ -1182,17 +1370,40 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                                 score = 80;
                             }
                             Err(err) => {
-                                notes.push(format!(
-                                    "AgentHarborFS FUSE mount unavailable for {}: {}",
-                                    repo.display(),
-                                    err
-                                ));
-                                // Provide a baseline score to indicate AgentHarborFS is available
-                                // as an experimental provider, even without a FUSE mount.
-                                // This allows the CLI to report AgentHarborFS as an option while
-                                // indicating it's not currently configured.
-                                // Score of 5 ensures Git (score 10) is preferred when available.
-                                score = 5;
+                                // No pre-existing mount contains the workspace.
+                                // On Linux the host is launched on demand with
+                                // the workspace as the overlay lower layer
+                                // (`AgentHarborFS.md:23`), so — as on Windows —
+                                // a discoverable host infrastructure means
+                                // AgentHarborFS is usable, not merely present.
+                                // Score it the preferred 80 when the
+                                // ah-fs-snapshots daemon is reachable (it owns
+                                // the on-demand host), and keep the baseline 5
+                                // (below Git's 10) only when nothing can bring a
+                                // host up.
+                                if ah_fs_snapshots_daemon::client::DaemonClient::new()
+                                    .socket_exists()
+                                {
+                                    notes.push(format!(
+                                        "AgentHarborFS FUSE host launchable on demand for {} \
+                                         (no pre-existing mount; ah-fs-snapshots daemon reachable)",
+                                        repo.display()
+                                    ));
+                                    score = 80;
+                                } else {
+                                    notes.push(format!(
+                                        "AgentHarborFS FUSE mount unavailable for {} and the \
+                                         ah-fs-snapshots daemon is not running ({}); start it with \
+                                         `just start-ah-fs-snapshots-daemon` to enable on-demand \
+                                         mounts",
+                                        repo.display(),
+                                        err
+                                    ));
+                                    // Baseline experimental score, below Git
+                                    // (10), so `--fs-snapshots auto` does not
+                                    // pick a provider that cannot start a host.
+                                    score = 5;
+                                }
                             }
                         }
                     }
@@ -1217,13 +1428,43 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
                         // lower disk usage.  Spec:
                         // `specs/CLI.md` § "Global options"
                         // (`--fs-snapshots`).
+                        //
+                        // But the lazy spawn only succeeds if the
+                        // `agentharborfs-winfsp-host.exe` helper is actually
+                        // discoverable for THIS `ah` (beside the installed
+                        // `ah.exe`, or in a dev build-output root).  For an
+                        // installed `ah` whose bundle did not ship the helper,
+                        // branch-create fails at first use — so probe
+                        // discoverability here rather than advertise an
+                        // unconditional "available", which was a false positive
+                        // that contradicted the branch-create failure (issue
+                        // 2026-11-08).  Keep it a non-fatal / degraded signal:
+                        // AgentHarborFS stays an option, just not the preferred
+                        // one, when the host is missing.
                         let _ = repo;
-                        notes.push(
-                            "WinFsp-backed AgentHarborFS available on Windows \
-                             (host lazy-spawned on first use)"
-                                .into(),
-                        );
-                        score = 80;
+                        match crate::winfsp_host::locate_host_binary() {
+                            Ok(host) => {
+                                notes.push(format!(
+                                    "WinFsp-backed AgentHarborFS available on Windows \
+                                     (host binary {}, lazy-spawned on first use)",
+                                    host.display()
+                                ));
+                                score = 80;
+                            }
+                            Err(err) => {
+                                notes.push(format!(
+                                    "WinFsp-backed AgentHarborFS degraded: the host helper \
+                                     agentharborfs-winfsp-host.exe is not discoverable for this \
+                                     ah, so branch-create would fail ({err}). Install an ah \
+                                     bundle that ships the host binary beside ah.exe, or build \
+                                     it with: cargo build --release -p agentharborfs-winfsp-host"
+                                ));
+                                // Baseline experimental score, below Git (10),
+                                // so `--fs-snapshots auto` does not pick a
+                                // provider that cannot start its host.
+                                score = 5;
+                            }
+                        }
                     }
 
                     #[cfg(not(any(target_os = "linux", target_os = "windows")))]

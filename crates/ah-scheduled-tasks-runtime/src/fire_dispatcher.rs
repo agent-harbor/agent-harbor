@@ -119,6 +119,35 @@ pub struct DispatchOutcome {
     /// wants to round-trip onto the run row's `metadata_json` column.
     /// The Runner writes this verbatim; tests may inspect it.
     pub metadata: Option<serde_json::Value>,
+
+    /// Whether the run stays in flight after the dispatch: `true` when the
+    /// fire started a downstream task (`target_task_id`) whose outcome is the
+    /// run's outcome, which the Runner then follows through
+    /// [`FireDispatcher::task_outcome`]. `false` (the default) ends the run
+    /// `Succeeded` at dispatch, as for a delegated-agent inbound (done once it
+    /// is accepted) or an in-process system task.
+    ///
+    /// A run that stays in flight is what `Forbid` skips against, what
+    /// `Replace` cancels and what `timeout_secs` expires
+    /// (`specs/Scheduled-Tasks.md` § "Run history";
+    /// issue `2026-10-11-a-scheduled-run-leaves-the-in-flight-states-at-dispatch`).
+    pub in_flight: bool,
+}
+
+/// How a run's downstream task ended, as [`FireDispatcher::task_outcome`]
+/// reports it once the task is terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetTaskOutcome {
+    /// Every session of the task completed.
+    Succeeded,
+    /// The task failed (a session failed, or the task is gone); the detail
+    /// is recorded as the run's `error`.
+    Failed {
+        /// What failed, for the run's `error` column.
+        detail: String,
+    },
+    /// The task was cancelled or stopped.
+    Cancelled,
 }
 
 // ---------------------------------------------------------------------
@@ -131,7 +160,7 @@ pub struct DispatchOutcome {
 /// column and transitions the row to [`ah_domain_types::scheduled_task::RunState::Failed`].
 /// The Runner does NOT abort its loop on a dispatch error — the next
 /// fire of the same task (or any other task) proceeds normally.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum DispatchError {
     /// The dispatcher couldn't reach the target surface — network
     /// failure, timeout, etc.  Surfaced to the run row's `error`
@@ -144,6 +173,27 @@ pub enum DispatchError {
     /// or a REST handler returned 4xx.
     #[error("target rejected: {0}")]
     Rejected(String),
+
+    /// No executor satisfies the task's `requires` features
+    /// (`specs/Executor-Enrollment.md` § 6.8; the tasks endpoint's `409
+    /// {"error": "no_matching_executor", "unmet": [...]}`). The run records
+    /// `failure_reason = "NoMatchingExecutor"`.
+    #[error("no matching executor (unmet: {})", unmet.join("; "))]
+    NoMatchingExecutor {
+        /// Each unmet requirement, as `<feature>: <why>`.
+        unmet: Vec<String>,
+    },
+}
+
+impl DispatchError {
+    /// The structured `failure_reason` a run that failed with this error
+    /// records (`specs/Scheduled-Tasks.md` § "Run history"), if any.
+    pub fn failure_reason(&self) -> Option<&'static str> {
+        match self {
+            DispatchError::NoMatchingExecutor { .. } => Some("NoMatchingExecutor"),
+            DispatchError::Transport(_) | DispatchError::Rejected(_) => None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -211,6 +261,37 @@ pub trait FireDispatcher: Send + Sync + 'static {
         _target_task_id: Option<&str>,
     ) -> Result<(), DispatchError> {
         Ok(())
+    }
+
+    /// The outcome of a run's downstream task `task_id` in `org_id`, once it
+    /// is terminal; `None` while it still runs. The Runner polls this for
+    /// every run a dispatch left in flight ([`DispatchOutcome::in_flight`])
+    /// and ends the run with the task's outcome.
+    ///
+    /// The default reports `None` for ever, so a dispatcher that sets
+    /// `in_flight` must implement it.
+    async fn task_outcome(
+        &self,
+        _org_id: &str,
+        _task_id: &str,
+    ) -> Result<Option<TargetTaskOutcome>, DispatchError> {
+        Ok(None)
+    }
+
+    /// Publish a `ScheduledTaskFailed` notification for `run` of `task`,
+    /// which failed with `error` (and the structured `failure_reason`, if
+    /// any), per Notification Routing (`specs/Scheduled-Tasks.md` §
+    /// "Relationship to existing systems"). The Runner calls it once per
+    /// failed run of a task with `notify_on_failure`. Failures to publish
+    /// are the implementation's to log; the default does nothing (no
+    /// router to publish through).
+    async fn notify_failure(
+        &self,
+        _task: &ScheduledTask,
+        _run: &ScheduledTaskRun,
+        _failure_reason: Option<&str>,
+        _error: &str,
+    ) {
     }
 }
 
@@ -320,6 +401,14 @@ impl RestFireDispatcher {
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
+            // The no-executor refusal is structured (`error.rs`'s
+            // `NoMatchingExecutorBody`): keep it typed so the run records
+            // its `failure_reason`.
+            if status == reqwest::StatusCode::CONFLICT {
+                if let Some(unmet) = no_matching_executor_refusal(&body) {
+                    return Err(DispatchError::NoMatchingExecutor { unmet });
+                }
+            }
             return Err(DispatchError::Rejected(format!(
                 "POST {url} returned {status}: {body}"
             )));
@@ -328,18 +417,19 @@ impl RestFireDispatcher {
             .json()
             .await
             .map_err(|e| DispatchError::Rejected(format!("invalid JSON response: {e}")))?;
-        // Extract the task id from the response.  The standard shape is
-        // either `{ "id": "..." }` or `{ "task": { "id": "..." } }`;
-        // honor both for forward-compatibility.
-        let task_id = body_json
-            .get("id")
-            .and_then(|v| v.as_str())
-            .or_else(|| body_json.get("task").and_then(|t| t.get("id")).and_then(|v| v.as_str()))
-            .map(|s| s.to_string());
+        // The endpoint answers `CreateTaskResponse` (`task_id`,
+        // `session_ids`, ...); decode it rather than probing keys, so the
+        // created task's ID is recorded on the run (issue
+        // `2026-10-11-a-scheduled-runs-downstream-task-id-is-never-recorded`).
+        let created: ah_rest_api_contract::CreateTaskResponse =
+            serde_json::from_value(body_json.clone()).map_err(|e| {
+                DispatchError::Rejected(format!("POST {url} answered no task: {e}: {body_json}"))
+            })?;
         Ok(DispatchOutcome {
-            target_session_id: None,
-            target_task_id: task_id,
+            target_session_id: created.session_ids.first().cloned(),
+            target_task_id: Some(created.task_id),
             metadata: Some(body_json),
+            in_flight: true,
         })
     }
 
@@ -396,6 +486,7 @@ impl RestFireDispatcher {
                     target_session_id: session_id,
                     target_task_id: None,
                     metadata: Some(body_json),
+                    in_flight: false,
                 })
             }
             "rejected" => {
@@ -433,6 +524,7 @@ impl FireDispatcher for RestFireDispatcher {
                                 target_session_id: None,
                                 target_task_id: None,
                                 metadata,
+                                in_flight: false,
                             });
                         }
                         SystemTaskOutcome::NotHandled => {}
@@ -481,6 +573,116 @@ impl FireDispatcher for RestFireDispatcher {
             "DELETE {url} returned {status}: {body}"
         )))
     }
+
+    /// The task's outcome from its sessions (`GET {base}/sessions?task_id=`):
+    /// see [`task_outcome_from_sessions`].
+    async fn task_outcome(
+        &self,
+        _org_id: &str,
+        task_id: &str,
+    ) -> Result<Option<TargetTaskOutcome>, DispatchError> {
+        let url = format!("{}/sessions", self.base_url);
+        let builder = self.http_client.get(&url).query(&[("task_id", task_id)]);
+        let response = self
+            .attach_auth(builder)
+            .send()
+            .await
+            .map_err(|e| DispatchError::Transport(format!("GET {url} failed: {e}")))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(DispatchError::Rejected(format!(
+                "GET {url}?task_id={task_id} returned {status}: {body}"
+            )));
+        }
+        #[derive(serde::Deserialize)]
+        struct Sessions {
+            #[serde(default)]
+            items: Vec<SessionStatusOnly>,
+        }
+        #[derive(serde::Deserialize)]
+        struct SessionStatusOnly {
+            status: ah_rest_api_contract::SessionStatus,
+        }
+        let sessions: Sessions = response
+            .json()
+            .await
+            .map_err(|e| DispatchError::Rejected(format!("invalid JSON response: {e}")))?;
+        let statuses: Vec<_> = sessions.items.into_iter().map(|s| s.status).collect();
+        Ok(task_outcome_from_sessions(task_id, &statuses))
+    }
+}
+
+/// The unmet requirements of a `409` placement refusal from the tasks
+/// endpoint, as `<feature>: <why>`; `None` for any other `409`. Two bodies
+/// carry it (the server's `error.rs`): `{"error": "no_matching_executor",
+/// "unmet": [{"name", "reason"}]}`, and a single-user server's problem
+/// document whose `type` ends in `/no-matching-executor`, with `unmet` as
+/// strings under `errors` (and `detail` naming what was missing when nothing
+/// is connected).
+fn no_matching_executor_refusal(body: &str) -> Option<Vec<String>> {
+    let body: serde_json::Value = serde_json::from_str(body).ok()?;
+    if body.get("error").and_then(|e| e.as_str()) == Some("no_matching_executor") {
+        let unmet = body.get("unmet").and_then(|u| u.as_array()).cloned().unwrap_or_default();
+        return Some(
+            unmet
+                .iter()
+                .map(|unmet| {
+                    format!(
+                        "{}: {}",
+                        unmet.get("name").and_then(|n| n.as_str()).unwrap_or("?"),
+                        unmet.get("reason").and_then(|r| r.as_str()).unwrap_or("")
+                    )
+                })
+                .collect(),
+        );
+    }
+    let problem_type = body.get("type").and_then(|t| t.as_str())?;
+    if !problem_type.ends_with("/no-matching-executor") {
+        return None;
+    }
+    let unmet: Vec<String> = body
+        .pointer("/errors/unmet")
+        .and_then(|u| u.as_array())
+        .map(|u| u.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    if unmet.is_empty() {
+        let detail = body.get("detail").and_then(|d| d.as_str()).unwrap_or("no executor");
+        return Some(vec![detail.to_string()]);
+    }
+    Some(unmet)
+}
+
+/// A task's outcome from the statuses of its sessions, once every one of
+/// them is terminal (`None` before that, and for a task with no session
+/// yet): `Failed` if any session failed, else `Cancelled` if any was
+/// cancelled or stopped, else `Succeeded`.
+pub fn task_outcome_from_sessions(
+    task_id: &str,
+    statuses: &[ah_rest_api_contract::SessionStatus],
+) -> Option<TargetTaskOutcome> {
+    use ah_rest_api_contract::SessionStatus;
+    if statuses.is_empty() || !statuses.iter().all(SessionStatus::is_terminal) {
+        return None;
+    }
+    let failed = statuses.iter().filter(|s| matches!(s, SessionStatus::Failed)).count();
+    if failed > 0 {
+        return Some(TargetTaskOutcome::Failed {
+            detail: format!(
+                "downstream task {task_id}: {failed} of {} session(s) failed",
+                statuses.len()
+            ),
+        });
+    }
+    if statuses.iter().any(|s| {
+        matches!(
+            s,
+            SessionStatus::Cancelled | SessionStatus::Stopped | SessionStatus::Interrupted
+        )
+    }) {
+        return Some(TargetTaskOutcome::Cancelled);
+    }
+    Some(TargetTaskOutcome::Succeeded)
 }
 
 #[cfg(test)]

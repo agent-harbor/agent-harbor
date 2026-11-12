@@ -2566,6 +2566,7 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
             sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
             executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
             max_session_lifetime_secs: None,
+            executor_svid_lifetime_secs: None,
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -4528,6 +4529,7 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
             sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
             executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
             max_session_lifetime_secs: None,
+            executor_svid_lifetime_secs: None,
         },
         hosted_pg_names: Some(names.clone()),
         enable_webui: browser_e2e,
@@ -6768,6 +6770,7 @@ async fn rest_server_executor_share_runs_in_one_signed_org_transaction() {
             sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
             executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
             max_session_lifetime_secs: None,
+            executor_svid_lifetime_secs: None,
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -7640,6 +7643,7 @@ async fn rest_server_places_work_on_the_orgs_own_executors_in_the_signed_org_con
             sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
             executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
             max_session_lifetime_secs: None,
+            executor_svid_lifetime_secs: None,
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -8144,6 +8148,7 @@ async fn rest_server_selects_hosted_byo_executors_in_the_signed_org_context() {
             sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
             executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
             max_session_lifetime_secs: None,
+            executor_svid_lifetime_secs: None,
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -8989,6 +8994,7 @@ async fn hosted_executor_inventory_endpoints_read_in_the_signed_org_context() {
             sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
             executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
             max_session_lifetime_secs: None,
+            executor_svid_lifetime_secs: None,
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -10506,6 +10512,7 @@ impl ByoCell {
                     &[0x6eu8; 32],
                 ),
                 max_session_lifetime_secs: None,
+                executor_svid_lifetime_secs: None,
             },
             hosted_pg_names: Some(names.clone()),
             ..Default::default()
@@ -14274,6 +14281,7 @@ async fn hosted_operation_progress_driver_acts_under_rls_and_refuses_integration
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
             max_session_lifetime_secs: None,
+            executor_svid_lifetime_secs: None,
         },
         hosted_pg_names: Some(names.clone()),
         operation_progress_interval: Duration::from_millis(300),
@@ -17066,6 +17074,7 @@ async fn hosted_team_member_continues_its_teams_session_and_records_the_continua
             sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
             executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(&[0x6eu8; 32]),
             max_session_lifetime_secs: None,
+            executor_svid_lifetime_secs: None,
         },
         hosted_pg_names: Some(names.clone()),
         ..Default::default()
@@ -17322,6 +17331,7 @@ async fn hosted_workflow_run_progress_driver_acts_under_rls() {
             managed_executor_enabled: false,
             self_enroll_mints_per_minute: None,
             max_session_lifetime_secs: None,
+            executor_svid_lifetime_secs: None,
         },
         hosted_pg_names: Some(names.clone()),
         operation_progress_interval: Duration::from_millis(300),

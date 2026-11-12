@@ -75,12 +75,13 @@
 //!
 //! An expired or evicted session is **closed**: it leaves the table, its
 //! `session.json` is renamed `session.closed.json` (so a restarted proxy does
-//! not reload it; the log is kept), and a request already inside a tunnel
-//! opened under it is refused before anything is sent upstream. Its owner
-//! (same device and token) gets `403` `remote_proxy_capture_session_expired`
-//! and opens a new session; anyone else still gets
-//! `remote_proxy_capture_session_rejected`, so closing leaks nothing about
-//! other devices' ids. Expiry uses the wall clock; after a restart, a reloaded
+//! not reload it; the log is kept) and, best effort, gets `closed_at` and
+//! `close_reason` (expired, evicted, or why its device token was refused),
+//! and a request already inside a tunnel opened under it is refused before
+//! anything is sent upstream. Its owner (same device and token) gets `403`
+//! `remote_proxy_capture_session_expired` and opens a new session; anyone
+//! else still gets `remote_proxy_capture_session_rejected`, so closing
+//! leaks nothing about other devices' ids. Expiry uses the wall clock; after a restart, a reloaded
 //! session's last use is the later of its creation and the last write to its
 //! `requests.jsonl`. With the table bounded per device, the memory held is at
 //! most `max_per_device` sessions per known device, with no background task.
@@ -118,8 +119,15 @@ const EVENTS_FILE: &str = "events.jsonl";
 const MAX_AH_SESSION_ID_LEN: usize = 128;
 /// The record of an open session.
 const SESSION_FILE: &str = "session.json";
-/// The record of a closed (expired or evicted) session.
+/// The record of a closed session (expired, evicted, or its device token
+/// refused): the record, with `closed_at` and `close_reason` when they could
+/// be written.
 const CLOSED_SESSION_FILE: &str = "session.closed.json";
+/// The close marker's field for when the session was closed. A marker
+/// written before closes were recorded has neither field.
+const CLOSED_AT_FIELD: &str = "closed_at";
+/// The close marker's field for why the session was closed.
+const CLOSE_REASON_FIELD: &str = "close_reason";
 /// The per-session request log.
 const REQUESTS_FILE: &str = "requests.jsonl";
 
@@ -234,6 +242,22 @@ pub struct CaptureSessionIssued {
     /// for every other account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placeholder: Option<ah_credentials::held_placeholder::PlaceholderDescriptor>,
+}
+
+/// Check an AHR session id: 1 to [`MAX_AH_SESSION_ID_LEN`] characters of
+/// `[A-Za-z0-9-_.:]`.
+fn check_ah_session_id(ah_session_id: &str) -> Result<(), CaptureSessionError> {
+    if ah_session_id.is_empty()
+        || ah_session_id.len() > MAX_AH_SESSION_ID_LEN
+        || !ah_session_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte))
+    {
+        return Err(CaptureSessionError::InvalidRequest(
+            "ah_session_id must be 1-128 characters of [A-Za-z0-9-_.:]",
+        ));
+    }
+    Ok(())
 }
 
 /// Why a capture session cannot be issued or used.
@@ -539,7 +563,7 @@ impl CaptureSession {
         let mut last_used = self.last_used.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if is_expired(&self.record, *last_used, &self.limits, now) {
             drop(last_used);
-            self.close("expired");
+            self.close("expired", now);
             return Err(CaptureSessionError::Expired);
         }
         *last_used = now.max(*last_used);
@@ -551,9 +575,11 @@ impl CaptureSession {
         self.touch_at(Utc::now())
     }
 
-    /// Close the session: no further request is carried under it, and its
-    /// record is renamed so a restarted proxy does not reload it. Idempotent.
-    fn close(&self, reason: &'static str) {
+    /// Close the session at `at`: no further request is carried under it,
+    /// and its record is renamed so a restarted proxy does not reload it.
+    /// The renamed record (the close marker) then gets `closed_at` and
+    /// `close_reason` ([`Self::record_close`]). Idempotent.
+    fn close(&self, reason: &'static str, at: DateTime<Utc>) {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -562,12 +588,22 @@ impl CaptureSession {
             self.dir.join(CLOSED_SESSION_FILE),
         );
         match renamed {
-            Ok(()) => tracing::info!(
-                capture_session_id = %self.record.capture_session_id,
-                device_id = %self.record.device_id,
-                reason,
-                "closed capture session"
-            ),
+            Ok(()) => {
+                tracing::info!(
+                    capture_session_id = %self.record.capture_session_id,
+                    device_id = %self.record.device_id,
+                    reason,
+                    "closed capture session"
+                );
+                if let Err(error) = self.record_close(reason, at) {
+                    tracing::warn!(
+                        capture_session_id = %self.record.capture_session_id,
+                        reason,
+                        %error,
+                        "closed capture session, but cannot record why in its close marker"
+                    );
+                }
+            }
             // The in-memory flag still refuses the session in this process;
             // a restart would reload it only until its own expiry check.
             Err(error) => tracing::warn!(
@@ -577,6 +613,33 @@ impl CaptureSession {
                 "closed capture session, but cannot rename its record"
             ),
         }
+    }
+
+    /// Rewrite the close marker as the record with `closed_at` and
+    /// `close_reason` added, through a temporary file renamed over it: a
+    /// crash or a failed write leaves the plain marker, which still reads as
+    /// closed. Not synced to disk: it runs under the sessions lock, and losing
+    /// it loses only the two fields.
+    fn record_close(&self, reason: &'static str, at: DateTime<Utc>) -> std::io::Result<()> {
+        let mut marker = serde_json::to_value(self.record()).map_err(std::io::Error::other)?;
+        if let Some(fields) = marker.as_object_mut() {
+            fields.insert(CLOSED_AT_FIELD.into(), serde_json::json!(at));
+            fields.insert(CLOSE_REASON_FIELD.into(), reason.into());
+        }
+        let json = serde_json::to_vec_pretty(&marker).map_err(std::io::Error::other)?;
+        let temporary = self.dir.join(format!(
+            "{CLOSED_SESSION_FILE}.{}.tmp",
+            uuid::Uuid::now_v7()
+        ));
+        let result = open_private(&temporary, OpenMode::CreateNew).and_then(|mut file| {
+            file.write_all(&json)?;
+            drop(file);
+            std::fs::rename(&temporary, self.dir.join(CLOSED_SESSION_FILE))
+        });
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        result
     }
 
     /// Append one finished exchange, presented as `account`, to the session
@@ -925,17 +988,7 @@ impl CaptureSessions {
         let request: CaptureSessionRequest = serde_json::from_slice(body).map_err(|_| {
             CaptureSessionError::InvalidRequest("body is not a capture-session request")
         })?;
-        let ah_session_id = request.ah_session_id.as_str();
-        if ah_session_id.is_empty()
-            || ah_session_id.len() > MAX_AH_SESSION_ID_LEN
-            || !ah_session_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte))
-        {
-            return Err(CaptureSessionError::InvalidRequest(
-                "ah_session_id must be 1-128 characters of [A-Za-z0-9-_.:]",
-            ));
-        }
+        check_ah_session_id(&request.ah_session_id)?;
         if request.agent.parse::<AgentSoftware>().is_err() {
             return Err(CaptureSessionError::InvalidRequest("unknown agent"));
         }
@@ -985,6 +1038,11 @@ impl CaptureSessions {
         now: DateTime<Utc>,
     ) -> Result<Arc<CaptureSession>, CaptureSessionError> {
         let selection = Self::selection_of(request)?;
+        // A request built without `parse_request` is held to the same format.
+        // (Another device may name the same Agent Harbor session, as a
+        // `switch-os` move does; the hub binds the session's usage records to
+        // its owner, `ah_rest_server::proxy_usage`.)
+        check_ah_session_id(&request.ah_session_id)?;
         let id = uuid::Uuid::now_v7().to_string();
         let record = CaptureSessionRecord {
             capture_session_id: id.clone(),
@@ -1014,7 +1072,7 @@ impl CaptureSessions {
         ));
         let mut sessions = self.lock();
         self.sweep_expired(&mut sessions, now);
-        self.make_room(&mut sessions, &device.identity.device_id);
+        self.make_room(&mut sessions, &device.identity.device_id, now);
         sessions.insert(id, session.clone());
         Ok(session)
     }
@@ -1073,7 +1131,7 @@ impl CaptureSessions {
                     last_used,
                 ));
                 session.touch_at(now)?;
-                self.make_room(&mut sessions, &device.identity.device_id);
+                self.make_room(&mut sessions, &device.identity.device_id, now);
                 sessions.insert(id, session.clone());
                 Ok(session)
             }
@@ -1141,11 +1199,12 @@ impl CaptureSessions {
     /// reloaded and stay unusable: binding one needs the token to
     /// authenticate first.
     pub fn close_bound_to_token(&self, token_sha256: &str, reason: &'static str) -> usize {
+        let now = Utc::now();
         let mut sessions = self.lock();
         let mut closed = 0;
         sessions.retain(|_, session| {
             if session.record.token_sha256 == token_sha256 {
-                session.close(reason);
+                session.close(reason, now);
                 closed += 1;
                 false
             } else {
@@ -1164,15 +1223,20 @@ impl CaptureSessions {
         sessions.retain(|_, session| {
             let expired = session.is_closed() || session.is_expired_at(now);
             if expired {
-                session.close("expired");
+                session.close("expired", now);
             }
             !expired
         });
     }
 
     /// Evict `device_id`'s least recently used sessions until one more fits
-    /// under the cap. The caller inserts the new session afterwards.
-    fn make_room(&self, sessions: &mut HashMap<String, Arc<CaptureSession>>, device_id: &str) {
+    /// under the cap at `now`. The caller inserts the new session afterwards.
+    fn make_room(
+        &self,
+        sessions: &mut HashMap<String, Arc<CaptureSession>>,
+        device_id: &str,
+        now: DateTime<Utc>,
+    ) {
         loop {
             let owned: Vec<&Arc<CaptureSession>> = sessions
                 .values()
@@ -1194,7 +1258,7 @@ impl CaptureSessions {
             else {
                 return;
             };
-            victim.close("evicted: per-device capture-session cap");
+            victim.close("evicted: per-device capture-session cap", now);
             sessions.remove(victim.id());
         }
     }
@@ -1206,7 +1270,16 @@ impl CaptureSessions {
             let mut text = String::new();
             let mut file = open_private(&dir.join(name), OpenMode::Read).ok()?;
             std::io::Read::read_to_string(&mut file, &mut text).ok()?;
-            let record: CaptureSessionRecord = serde_json::from_str(&text).ok()?;
+            let mut value: serde_json::Value = serde_json::from_str(&text).ok()?;
+            // A close marker is the record plus when and why it was closed
+            // ([`CaptureSession::record_close`]); `session.json` has neither.
+            if name == CLOSED_SESSION_FILE {
+                if let Some(fields) = value.as_object_mut() {
+                    fields.remove(CLOSED_AT_FIELD);
+                    fields.remove(CLOSE_REASON_FIELD);
+                }
+            }
+            let record: CaptureSessionRecord = serde_json::from_value(value).ok()?;
             (record.capture_session_id == id).then_some(record)
         };
         if let Some(record) = read(SESSION_FILE) {
@@ -1530,6 +1603,80 @@ mod tests {
             0,
             "idempotent"
         );
+    }
+
+    #[test]
+    fn a_closed_session_records_why_and_when_it_was_closed() {
+        let state = tempfile::tempdir().expect("tempdir");
+        let sessions = CaptureSessions::open(state.path(), limits(10, 100, 8)).expect("open");
+        let idle = device("device-a", "aa");
+        let revoked = device("device-b", "bb");
+        let issue = |owner: &AuthenticatedDevice| {
+            sessions
+                .issue_at(
+                    owner,
+                    &request(None),
+                    "work",
+                    SelectionReason::Policy,
+                    at(0),
+                )
+                .expect("issue")
+                .id()
+                .to_string()
+        };
+        let expired = issue(&idle);
+        let closed_by_token = issue(&revoked);
+        let marker = |id: &str| -> serde_json::Value {
+            let text = std::fs::read_to_string(sessions.root().join(id).join(CLOSED_SESSION_FILE))
+                .expect("close marker");
+            serde_json::from_str(&text).expect("close marker JSON")
+        };
+        let closed_at = |marker: &serde_json::Value| {
+            serde_json::from_value::<DateTime<Utc>>(marker["closed_at"].clone()).expect("closed_at")
+        };
+
+        assert!(matches!(
+            sessions.bind_at(&expired, &idle, at(20)),
+            Err(CaptureSessionError::Expired)
+        ));
+        let before = Utc::now();
+        assert_eq!(
+            sessions.close_bound_to_token("bb", "device token revoked"),
+            1
+        );
+
+        let marker_of_expired = marker(&expired);
+        assert_eq!(marker_of_expired["close_reason"], "expired");
+        assert_eq!(closed_at(&marker_of_expired), at(20));
+        let marker_of_revoked = marker(&closed_by_token);
+        assert_eq!(marker_of_revoked["close_reason"], "device token revoked");
+        assert!(closed_at(&marker_of_revoked) >= before);
+        assert_eq!(
+            marker_of_revoked["capture_session_id"],
+            closed_by_token.as_str()
+        );
+
+        // The marker still names its owner after a restart: the owner learns
+        // the session is closed, another device learns nothing.
+        let reopened = CaptureSessions::open(state.path(), limits(10, 100, 8)).expect("reopen");
+        assert!(matches!(
+            reopened.bind_at(&closed_by_token, &revoked, at(21)),
+            Err(CaptureSessionError::Expired)
+        ));
+        assert!(matches!(
+            reopened.bind_at(&closed_by_token, &idle, at(21)),
+            Err(CaptureSessionError::Rejected)
+        ));
+
+        // A marker written before closes were recorded (a plain copy of
+        // `session.json`) still reads as closed.
+        let legacy = issue(&idle);
+        let dir = sessions.root().join(&legacy);
+        std::fs::rename(dir.join(SESSION_FILE), dir.join(CLOSED_SESSION_FILE)).expect("rename");
+        assert!(matches!(
+            reopened.bind_at(&legacy, &idle, at(1)),
+            Err(CaptureSessionError::Expired)
+        ));
     }
 
     fn limits(idle_secs: u64, max_age_secs: u64, max_per_device: usize) -> CaptureSessionLimits {

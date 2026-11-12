@@ -481,6 +481,16 @@ pub async fn list_or_search_sessions(
         let _ = index_recorded_sessions(&state).await;
     }
     let mut response = sessions_response(&store, &request, &store).await?;
+    // A deleted session is in no channel; its entry is removed by the
+    // deletion, and one a failed removal left behind is not served.
+    let listed = response.items.len();
+    response
+        .items
+        .retain(|item| !crate::session_deletion::deleted_on(&state, &item.session_id));
+    response
+        .sessions
+        .retain(|item| !crate::session_deletion::deleted_on(&state, &item.session_id));
+    response.total = response.total.saturating_sub(listed - response.items.len());
     let mut masked = 0usize;
     if metadata_only {
         // No content leaves the daemon in this view, so there is nothing to
@@ -563,6 +573,9 @@ async fn find_session_detail(
 ) -> ServerResult<ChatHistorySessionDetailResponse> {
     let store = open_store_for_state(state).await?;
     let _ = index_recorded_sessions(state).await;
+    if crate::session_deletion::deleted_on(state, id) {
+        return Err(ServerError::SessionNotFound(id.to_string()));
+    }
 
     if let Some(session) = store.get_session(id).await.map_err(map_chat_history_err)? {
         return Ok(detail_from_decrypted(session));

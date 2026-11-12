@@ -231,7 +231,11 @@ fn build_no_record_command_from_args_at(
 /// An option declared with a variable number of values (`num_args = 1..`) is
 /// treated as consuming only its minimum, which matches the comma-delimited
 /// spelling such options are documented with (`--experimental-features a,b`).
-fn subcommand_path_end(command: &clap::Command, args: &[String], depth: usize) -> Option<usize> {
+pub(crate) fn subcommand_path_end(
+    command: &clap::Command,
+    args: &[String],
+    depth: usize,
+) -> Option<usize> {
     if depth == 0 {
         return None;
     }
@@ -289,7 +293,7 @@ fn subcommand_path_end(command: &clap::Command, args: &[String], depth: usize) -
 
 /// How many following argv tokens a long or short option written without an
 /// inline `=value` consumes.
-fn separate_values_taken(argument: &clap::Arg) -> usize {
+pub(crate) fn separate_values_taken(argument: &clap::Arg) -> usize {
     if !argument.get_action().takes_values() {
         return 0;
     }
@@ -1660,6 +1664,16 @@ fn scan_for_command_trace_shim(dir: &std::path::Path) -> Option<PathBuf> {
     ah_command_trace_proto::shim_artifact::find_in_dir(dir)
 }
 
+/// The command-trace shim the MITM launcher is told to preload (`--shim`)
+/// into a native agent.
+///
+/// Order: `AH_CMDTRACE_SHIM_PATH`, then `AH_COMMAND_TRACE_SHIM` (an existing
+/// file each, honoured even when it is not the shim this process runs
+/// under), then the shim already loaded into this process
+/// ([`ah_command_trace_proto::shim_artifact::loaded_in_process`]), then the
+/// proxy's own build or install tree. Under a session's shim the agent is so
+/// given the file it would inherit by propagation anyway, and loads one copy
+/// (`specs/Command-Execution-Tracing.md`, "Several copies of the shim").
 fn find_native_command_trace_shim_for_proxy(proxy_bin: &str) -> Option<PathBuf> {
     for key in ["AH_CMDTRACE_SHIM_PATH", "AH_COMMAND_TRACE_SHIM"] {
         if let Some(path) = std::env::var_os(key).map(PathBuf::from) {
@@ -1668,7 +1682,18 @@ fn find_native_command_trace_shim_for_proxy(proxy_bin: &str) -> Option<PathBuf> 
             }
         }
     }
+    if let Some(path) = ah_command_trace_proto::shim_artifact::loaded_in_process() {
+        return Some(path);
+    }
+    find_command_trace_shim_in_proxy_tree(proxy_bin)
+}
 
+/// The command-trace shim in `llm-api-proxy`'s own build or install tree: the
+/// proxy's directory, its `deps/`, and the `deps/` and `lib/` beside it. The
+/// last step of [`find_native_command_trace_shim_for_proxy`], split out so
+/// its artifact selection is tested the same whether or not the test process
+/// runs under a shim (which the full search takes first).
+fn find_command_trace_shim_in_proxy_tree(proxy_bin: &str) -> Option<PathBuf> {
     let proxy_path = PathBuf::from(proxy_bin);
     let proxy_path = if proxy_path.components().count() > 1 {
         proxy_path
@@ -2769,6 +2794,28 @@ where
     future.await
 }
 
+/// The model the session's metadata names for a direct launch: the one the
+/// agent CLI is given.
+///
+/// A model chosen after `--` is the one the agent runs: Agent Harbor then adds
+/// no `--model` of its own, not even the operator's `ah --model`
+/// (`specs/CLI/direct-launchers.md` § "Arguments after `--`"). Otherwise it is
+/// `ah`'s own `--model`, and with neither the recorder records its `default`
+/// stand-in, which the agent's own report may replace later.
+fn recorded_launch_model(
+    agent: AgentSoftware,
+    ah_model: Option<&str>,
+    passthrough: &[String],
+) -> Option<String> {
+    // A bare `--model` after `--` still suppresses `ah`'s own, so it names
+    // no model rather than falling back to one the agent was never given.
+    if ah_agents::passthrough_args::selects_model(agent, passthrough) {
+        ah_agents::passthrough_args::selected_model(agent, passthrough)
+    } else {
+        ah_model.map(str::to_string)
+    }
+}
+
 /// Generate a direct-launcher Args struct for a specific agent.
 /// One agent launch, independent of which subcommand spelled it.
 ///
@@ -3269,7 +3316,8 @@ impl AgentLaunch {
             recording_backend_for(headless, hooks_available, initial_input.as_deref());
         let notification_socket =
             monitoring_enabled.then(|| recording_notification_socket(&session_id));
-        let agent_model = self.common.model.clone();
+        let agent_model =
+            recorded_launch_model(agent, self.common.model.as_deref(), &self.extra_args);
         let task_prompt = recording_task_prompt(prompt);
         let workspace_provider = recording_workspace_provider();
         let remote_starting_point = recording_remote_starting_point();
@@ -3403,6 +3451,10 @@ impl AgentLaunch {
             self.common.account.as_deref(),
         )
         .await?;
+        let (llm_proxy, remote_usage) = match llm_proxy {
+            Some(prepared) => (Some(prepared.env_value), prepared.usage_feed),
+            None => (None, None),
+        };
         if let Some(value) = &llm_proxy {
             env_vars.push(format!(
                 "{}={value}",
@@ -3440,6 +3492,11 @@ impl AgentLaunch {
         // launch's setup to answer in.
         let agent_version = version_probe.await.ok().flatten();
         let mut record_args = ah_tui::record::RecordArgs {
+            adoption: Default::default(),
+            resume_launch: Some(crate::resume_launch::resume_args),
+            direct_events: false,
+            // OpenTelemetry export from layered configuration lands in M4.
+            otel: None,
             before_teardown: crate::session_report::launch_reports_dir().map(|context| {
                 ah_recorder::passthrough_recorder::SessionExitObserver {
                     context,
@@ -3459,6 +3516,15 @@ impl AgentLaunch {
             agent_version,
             follow_native_session: None,
             follow_native_session_in_place: false,
+            // A Claude Code launch that resumes a session in place
+            // (`-- --resume <id>`) goes on writing that session's transcript,
+            // which the recorder follows only when it is told the id
+            // (`specs/AHR-Event-Fusion.md`, "Native Session Ownership
+            // Invariant"): without it the session's model and its new turns
+            // are never read from it.
+            resume_native_session: matches!(agent, AgentSoftware::Claude)
+                .then(|| ah_agents::passthrough_args::claude_in_place_resume_id(&self.extra_args))
+                .flatten(),
             process_timeouts_mode: None,
             rows: None,
             headless,
@@ -3479,6 +3545,7 @@ impl AgentLaunch {
             task_manager_socket: recording_task_manager_socket(monitoring_enabled),
             // Set below, from the foreground registration's daemon start.
             daemon_unreachable_after: None,
+            terminal_status: None,
             passthrough: false,
             cmd: None,
             // The runner serves its viewers a follower socket whose snapshot
@@ -3488,11 +3555,28 @@ impl AgentLaunch {
             // agent is not told about it. Unix only: a Windows named pipe
             // leaves no file for `ah session attach` to discover, and there
             // an unattested peer may steer it (LU-W1 owns that platform).
-            session_socket: cfg!(unix).then(|| {
-                crate::session_cmd::launch_runner_session_socket(&session_id)
-                    .display()
-                    .to_string()
-            }),
+            // Its directory is created private to this user first, and one
+            // that cannot be (another account owns it) means no socket: the
+            // viewers then attach through the daemon.
+            session_socket: cfg!(unix)
+                .then(|| {
+                    crate::session_cmd::ensure_local_session_socket_dir(&session_id)
+                        .map_err(|error| {
+                            tracing::warn!(
+                                session_id = %session_id,
+                                error = %error,
+                                "cannot create the session's socket directory; the runner \
+                                 serves no follower socket"
+                            );
+                        })
+                        .ok()
+                })
+                .flatten()
+                .map(|_| {
+                    crate::session_cmd::launch_runner_session_socket(&session_id)
+                        .display()
+                        .to_string()
+                }),
             private_session_socket: true,
             parent_recorder_socket: None,
             runner_manifest: None,
@@ -3520,6 +3604,8 @@ impl AgentLaunch {
                 .unwrap_or(false),
             remote_starting_point,
             llm_proxy,
+            // LRC-AREQ1: the hub's feed of the remote proxy's usage records.
+            remote_usage,
             // `prepare_recorded_launch` above resolved the route: `llm_proxy`
             // is set exactly when this is a remote-relay launch.
             llm_route_resolved: true,
@@ -3568,6 +3654,13 @@ impl AgentLaunch {
             )
             .then_some(agent),
         };
+        // OpenTelemetry M4: the in-process recorder's exporter, from this
+        // process's `[telemetry.otel]` table and the session attributes a
+        // launcher (the daemon's executor) handed over; flushed below when
+        // the recording ends.
+        let otel_export = crate::telemetry::recorder_otel_setup();
+        record_args.otel = otel_export.as_ref().map(|export| export.setup.clone());
+
         // M10: the session's live Anti-Halting Monitor (the recorder's
         // command-trace bridge runs it over the agent's commands).
         record_args.anti_halting = crate::live_anti_halting::setup_for_recording(
@@ -3653,7 +3746,10 @@ impl AgentLaunch {
         // (`specs/CLI/session.md` § `ah session report`). A detached child's
         // report is its launcher's, settled by `run_detachable`.
         let settlement = if foreground {
-            let registration = crate::detach::register_launch_session(
+            // This launch settles its row through the registration's own
+            // handle, so it starts its agent without waiting out the whole
+            // Git baseline of a large workspace (#672).
+            let registration = crate::detach::register_foreground_launch_session(
                 &launch_session,
                 &session_id,
                 crate::detach::FOREGROUND_LAUNCH_ROLE,
@@ -3675,6 +3771,12 @@ impl AgentLaunch {
         } else {
             None
         };
+        // The recorder leaves the terminal status it emits where the
+        // settlement reads it — this launch's own, or the detached child's
+        // that `run_detachable` is settling — so a `stopped` / `interrupted`
+        // it wrote for this execution is kept rather than overwritten by the
+        // launch's outcome (NI-OD5).
+        record_args.terminal_status = crate::detach::recorder_status_slot(settlement.as_ref());
 
         let result = if recording_backend == RecordingBackend::PassthroughApi {
             await_direct_launcher_owned_recorded_child(
@@ -3720,6 +3822,9 @@ impl AgentLaunch {
                 Err(error) => Err(error),
             }
         };
+        if let Some(export) = &otel_export {
+            export.finish().await;
+        }
 
         // The row this launch registered, and its report, reach a terminal
         // state whichever way the recorder ended — an agent's exit, a signal
@@ -3883,6 +3988,52 @@ mod tests {
     fn wrapper_options(line: &[String]) -> Vec<&str> {
         let separator = line.iter().position(|arg| arg == "--").expect("a `--`");
         line[..separator].iter().map(String::as_str).collect()
+    }
+
+    /// A direct launch's recorded model is the one its agent runs: a model
+    /// chosen after `--` (which suppresses `ah`'s own `--model`), else `ah`'s
+    /// `--model`, else none.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_model_chosen_after_the_separator_is_the_launch_model() {
+        let passthrough =
+            |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            recorded_launch_model(
+                AgentSoftware::Claude,
+                None,
+                &passthrough(&["--model", "fable"])
+            ),
+            Some("fable".to_string())
+        );
+        assert_eq!(
+            recorded_launch_model(
+                AgentSoftware::Claude,
+                Some("opus"),
+                &passthrough(&["--model=sonnet"])
+            ),
+            Some("sonnet".to_string())
+        );
+        assert_eq!(
+            recorded_launch_model(
+                AgentSoftware::Claude,
+                Some("opus"),
+                &passthrough(&["--verbose"])
+            ),
+            Some("opus".to_string())
+        );
+        assert_eq!(
+            recorded_launch_model(AgentSoftware::Claude, None, &passthrough(&["--verbose"])),
+            None
+        );
+        assert_eq!(
+            recorded_launch_model(
+                AgentSoftware::Claude,
+                Some("opus"),
+                &passthrough(&["--model", "--verbose"])
+            ),
+            None
+        );
     }
 
     /// Account Limits Dashboard AL2b: a launch on a stored account hands the
@@ -5108,15 +5259,15 @@ mod tests {
     /// hard-coded `libah_command_trace_shim*.{so,dylib}`, so on Windows — where a
     /// cdylib is `ah_command_trace_shim.dll`, with no `lib` prefix — it returned
     /// `None` and every preload-family agent silently lost transparent capture.
+    ///
+    /// It checks the proxy-tree step itself, not the full search: run from an
+    /// Agent Harbor session, this test binary runs under the session's shim,
+    /// which the full search returns ahead of the tree.
     #[test]
-    #[serial_test::serial(env)]
     fn native_shim_discovery_resolves_the_host_platform_artifact() {
-        let _env = crate::test_env::EnvSnapshot::take();
-        let _shim_env = EnvGuard::unset("AH_CMDTRACE_SHIM_PATH");
-        let _shim_env_alt = EnvGuard::unset("AH_COMMAND_TRACE_SHIM");
         let (_dir, proxy_bin, shim_path) = plant_proxy_tree_with_shim();
 
-        let found = find_native_command_trace_shim_for_proxy(&proxy_bin.to_string_lossy())
+        let found = find_command_trace_shim_in_proxy_tree(&proxy_bin.to_string_lossy())
             .expect("native command-trace shim must be discoverable next to the proxy");
 
         assert_eq!(
@@ -5156,6 +5307,10 @@ mod tests {
             "transparent capture must engage once the native shim is discoverable on this platform",
         );
 
+        // Under a session's shim the wrapper names that one (see
+        // `find_native_command_trace_shim_for_proxy`).
+        let shim_path =
+            ah_command_trace_proto::shim_artifact::loaded_in_process().unwrap_or(shim_path);
         assert!(
             args.windows(2)
                 .any(|pair| { pair[0] == "--shim" && pair[1] == shim_path.to_string_lossy() }),

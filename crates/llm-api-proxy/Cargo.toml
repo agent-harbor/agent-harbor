@@ -35,6 +35,8 @@ ah-domain-types = { workspace = true }
 ah-ipc = { workspace = true }
 # EP14: the shared usage normaliser, cache directives and prefix fingerprints.
 ah-llm-cost = { workspace = true }
+# The live usage records (LRC-AREQ1): built, read and de-duplicated.
+ah-llm-usage = { workspace = true }
 # M9 (Agent Notification Channel): the default tenant the first-response
 # monitor bootstrap reads monitor presence under, as `ah agent monitor` does.
 ah-local-db = { workspace = true }
@@ -48,6 +50,7 @@ ah-otel = { workspace = true }
 ah-proxy-ca-custody = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-scenario-format = { workspace = true }
+ah-server = { workspace = true }
 # SBI-M4b: LD_PRELOAD-immunity ELF sniff to gate the ptrace execve-supervisor
 # for static-pie agents (grok) launched under this wrapper.
 ah-static-inject = { workspace = true }

@@ -66,6 +66,7 @@ use chrono::{DateTime, SecondsFormat, TimeZone as _, Utc};
 use rand::RngCore as _;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
+use std::collections::HashMap;
 
 use ah_local_db::{
     DeviceTokenRefusal, LlmProxyStore, NewProxyToken, ProxyRegistrationRow, ProxyTokenFilter,
@@ -88,6 +89,8 @@ use crate::state::AppState;
 pub const INTROSPECT_PATH: &str = "/api/v1/llm-proxy/tokens/introspect";
 /// Path of the registration route (`PUT`: service token; `GET`: user).
 pub const REGISTRATION_PATH: &str = "/api/v1/llm-proxy/registration";
+/// Path of the usage route (`POST`: service token with `llm-usage:write`).
+pub const USAGE_PATH: &str = ah_rest_api_contract::LLM_PROXY_USAGE_PATH;
 
 /// Default device token lifetime: 90 days.
 pub const DEFAULT_DEVICE_TOKEN_TTL_SECS: u64 = 90 * 24 * 60 * 60;
@@ -1328,4 +1331,130 @@ mod tests {
         let text = rfc3339(&time);
         assert_eq!(DateTime::parse_from_rfc3339(&text).unwrap(), time);
     }
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/llm-proxy/usage",
+    request_body = ah_rest_api_contract::LlmProxyUsageBatch,
+    responses(
+        (status = 200, description = "The items the hub forwards", body = ah_rest_api_contract::LlmProxyUsageAccepted),
+        (status = 400, description = "Malformed batch"),
+        (status = 401, description = "Not an active proxy service token"),
+        (status = 403, description = "The service token lacks the llm-usage:write scope")
+    ),
+    tag = "llm-proxy"
+)]
+/// `POST /api/v1/llm-proxy/usage`: the remote proxy's usage records
+/// (`specs/LLM-Request-Capture.md` LRC-AREQ1). Each item announces a capture
+/// session or carries the usage record of one request served under it; the
+/// hub forwards the records on their session's event stream
+/// ([`crate::proxy_usage`]) to callers of the token's organization. The
+/// whole batch is refused when one item is malformed, so a proxy never
+/// learns that part of it was taken.
+pub async fn post_usage(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(batch): Json<ah_rest_api_contract::LlmProxyUsageBatch>,
+) -> ServerResult<Json<ah_rest_api_contract::LlmProxyUsageAccepted>> {
+    let caller = authenticate_service(&state, &headers).await?;
+    if !caller.scopes.iter().any(|scope| scope == ah_local_db::LLM_USAGE_WRITE_SCOPE) {
+        return Err(ServerError::Forbidden(format!(
+            "the proxy service token lacks the {} scope",
+            ah_local_db::LLM_USAGE_WRITE_SCOPE
+        )));
+    }
+    if batch.items.len() > ah_rest_api_contract::LLM_PROXY_USAGE_BATCH_MAX {
+        return Err(ServerError::BadRequest(format!(
+            "a usage batch holds at most {} items",
+            ah_rest_api_contract::LLM_PROXY_USAGE_BATCH_MAX
+        )));
+    }
+    // Validate every item before forwarding any.
+    for item in &batch.items {
+        crate::proxy_usage::validate(item)
+            .map_err(|error| ServerError::BadRequest(error.to_string()))?;
+    }
+    // Each item's owner: the user and device of the device token its capture
+    // session is bound to, which must be a device token of the proxy's own
+    // organization issued for the item's device. The device cannot name
+    // another identity: the proxy took the digest from the token it
+    // authenticated.
+    let mut owners: HashMap<String, Option<crate::proxy_usage::UsageOwner>> = HashMap::new();
+    for item in &batch.items {
+        if owners.contains_key(&item.token_sha256) {
+            continue;
+        }
+        let owner = store(&state).lookup(&item.token_sha256).await?.and_then(|row| {
+            (row.kind == ProxyTokenKind::Device && row.org_id == caller.org_id).then(|| {
+                crate::proxy_usage::UsageOwner {
+                    user_id: row.user_id,
+                    device_id: row.device_id.unwrap_or_default(),
+                }
+            })
+        });
+        owners.insert(item.token_sha256.clone(), owner);
+    }
+    // A session the hub holds a row for takes items only from its launcher on
+    // record (the user who created its task), and is never bound to anyone
+    // else; a session with no row is bound to the owner of its first item
+    // (`crate::proxy_usage`).
+    let mut launchers: HashMap<String, Option<Option<String>>> = HashMap::new();
+    for item in &batch.items {
+        if launchers.contains_key(&item.ah_session_id) {
+            continue;
+        }
+        let launcher = crate::handlers::sessions::session_launcher_in_org(
+            &state,
+            &caller.org_id,
+            &item.ah_session_id,
+        )
+        .await?;
+        launchers.insert(item.ah_session_id.clone(), launcher);
+    }
+    let (mut accepted, mut refused) = (0, 0);
+    for item in batch.items {
+        // An item whose token is no device token of this organization for its
+        // device is not attached (one bad item does not cost the others).
+        let Some(owner) = owners
+            .get(&item.token_sha256)
+            .and_then(Option::as_ref)
+            .filter(|owner| owner.device_id == item.device_id)
+        else {
+            refused += 1;
+            continue;
+        };
+        // The session's launcher replaces a binding anyone else made before
+        // the row existed (`ProxyUsageBus::accept_with`).
+        let launchers_item = matches!(launchers.get(&item.ah_session_id), Some(Some(_)));
+        if let Some(Some(launcher)) = launchers.get(&item.ah_session_id) {
+            if launcher.as_deref() != owner.user_id.as_deref() {
+                tracing::warn!(
+                    target: "ah_audit",
+                    event = "llm_usage_not_the_launcher",
+                    org_id = %caller.org_id,
+                    "refused a usage item for a session another user launched"
+                );
+                refused += 1;
+                continue;
+            }
+        }
+        match state.proxy_usage.accept_with(&caller.org_id, owner, item, launchers_item) {
+            crate::proxy_usage::Accepted::Attached => accepted += 1,
+            crate::proxy_usage::Accepted::OtherOwner => {
+                tracing::warn!(
+                    target: "ah_audit",
+                    event = "llm_usage_other_owner",
+                    org_id = %caller.org_id,
+                    "refused a usage item for a session bound to another owner"
+                );
+                refused += 1;
+            }
+            crate::proxy_usage::Accepted::NoRoom => refused += 1,
+        }
+    }
+    Ok(Json(ah_rest_api_contract::LlmProxyUsageAccepted {
+        accepted,
+        refused,
+    }))
 }

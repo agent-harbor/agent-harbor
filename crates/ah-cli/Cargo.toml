@@ -73,6 +73,9 @@ ah-macos-keychain = { workspace = true }
 ah-macos-launcher = { workspace = true }
 ah-sandbox-macos = { workspace = true }
 core-foundation = { workspace = true }
+# Where the drop-in replacements for the protected system binaries are
+# (`sandbox_tools_dir`), found as every other launcher finds them.
+exec-image-compat = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 aes = "0.8"
@@ -501,7 +504,8 @@ ah-prompt-assembly = { workspace = true }
 
 # UI and TUI dependencies
 ah-agent-activity = { workspace = true }
-ah-analytics = { workspace = true }
+# `otel`: the token and cost instruments of `ah telemetry test-export`.
+ah-analytics = { workspace = true, features = ["otel"] }
 # `ah agent pty-snapshot|send-keys|kill|list-background`: the recorder control
 # protocol they speak, the key sequences they render, and the crash-recovery
 # sweep `ah` runs at startup (Agent Notification Channel M11 phase 3).
@@ -514,6 +518,8 @@ ah-history-adapters = { workspace = true }
 ah-llm-cost = { workspace = true }
 # `ah session traffic` (`specs/LLM-Traffic-Visualizer.md`).
 ah-llm-traffic = { workspace = true }
+# The live usage records (LRC-AREQ1): built, read and de-duplicated.
+ah-llm-usage = { workspace = true }
 ah-mux = { workspace = true, features = ["ah-native"] }
 ah-mux-core = { workspace = true }
 # TPWI M23: the native root of trust that gates credential unwrap on a local
@@ -525,6 +531,9 @@ ah-native-root = { workspace = true }
 # per-session event queue this crate owns (queue, event shape, and the
 # session-record resolver that scopes a session id to its own organization).
 ah-notification-routing = { workspace = true }
+# `[telemetry.otel]`: vendor presets, exporter installation and status
+# (`ah telemetry`).
+ah-otel = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
 # Plugin Framework X10: `main` calls `ah_plugin_host::reaper::main_if_requested()`
 # first, so the `ah` binary (daemon and foreground proxy alike) serves as its own
@@ -769,6 +778,8 @@ ah-manager-agent = { workspace = true }
 # access point's executor connection handler against a hosted catalog that
 # `ah-migrate` converges, through the platform's restricted-login fixtures.
 ah-migrate = { path = "../ah-migrate" }
+# OpenTelemetry M4: in-process OTLP/HTTP and OTLP/gRPC collectors.
+ah-otel = { workspace = true, features = ["test-support"] }
 ah-platform-api = { path = "../../platform/crates/ah-platform-api" }
 # SDS15 `desktop_snapshot_cli`: the private headless session, fixture scene
 # and fake operator desktop `ah desktop snapshot` is tested in.
@@ -898,4 +909,11 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 [[test]]
 name = "live_upgrades_m3"
 path = "tests/live_upgrades_m3.rs"
+required-features = ["attach-tui-seam"]
+
+# The LU-M6 viewer tests shorten the viewer's reconnect window with
+# `AH_ATTACH_RECONNECT_WINDOW_MS`, which only a build with this feature reads.
+[[test]]
+name = "viewer_runner_replacing_lu_m6"
+path = "tests/viewer_runner_replacing_lu_m6.rs"
 required-features = ["attach-tui-seam"]

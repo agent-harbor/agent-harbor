@@ -8,7 +8,7 @@
 //! task drives one [`ConnectionContext`]: identity-provider load →
 //! QUIC connect → `Hello` → heartbeat loop. Failures (disconnect,
 //! identity error, panic) are isolated to the affected task and
-//! surfaced via the shared [`Status`] map so `ah enroll status` shows
+//! surfaced via the shared [`Status`] map so `ah login status` shows
 //! per-enrollment health asymmetrically.
 //!
 //! ## Connector indirection
@@ -50,7 +50,7 @@ use crate::enroll::control_protocol::{
 use ah_connectivity::control_messages::ControlMessage;
 use ah_enroll_config::{EnrollmentEntry, EnrollmentRegistry, EnrollmentState};
 
-/// Per-enrollment runtime telemetry surfaced via `ah enroll status`
+/// Per-enrollment runtime telemetry surfaced via `ah login status`
 /// and the four M10 integration tests. Cheap to clone (everything
 /// is small POD).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,13 +91,13 @@ pub struct EnrollmentRuntimeStatus {
     ///
     /// It is also the rate limiter's counter, and it is carried out
     /// through [`crate::enroll::control_protocol::EnrollmentStatus`]
-    /// to `ah enroll status`, so a user looking at a machine that is
+    /// to `ah login status`, so a user looking at a machine that is
     /// not connecting can tell a re-mint that is being backed off from
     /// one that has not been attempted at all.
     pub remint_attempts: u32,
     /// Fleet Connect M3: re-mints that actually produced a fresh
     /// capability. Monotonic for the life of the task, and likewise
-    /// reported by `ah enroll status`: `attempts` without `succeeded`
+    /// reported by `ah login status`: `attempts` without `succeeded`
     /// is a mint the server keeps refusing.
     pub remints_succeeded: u64,
     /// Login-First-Onboarding M6: when the current connecting episode began
@@ -116,7 +116,7 @@ pub struct EnrollmentRuntimeStatus {
 impl EnrollmentRuntimeStatus {
     /// Record why the last attempt failed. The text often comes from the
     /// hub (a refusal) and may quote the credential it was sent, so it is
-    /// scrubbed before it reaches `ah enroll status` and the daemon's status
+    /// scrubbed before it reaches `ah login status` and the daemon's status
     /// (specs/Fleet-Observability.md FOBS-AREQ4); the explanation is kept.
     fn record_error(&mut self, text: impl AsRef<str>) {
         self.last_error = Some(ah_rest_api_contract::redaction::redact_secrets(
@@ -151,7 +151,7 @@ pub enum RuntimeState {
     /// We have given up on the current backoff round; will retry on
     /// the next attempt boundary.
     Lost,
-    /// Operator paused this enrollment via `ah enroll pause`.
+    /// Operator paused this enrollment via `ah login pause`.
     Paused,
 }
 
@@ -198,7 +198,7 @@ pub struct LiveConnection {
 /// connection driver each need all four, and a seven- or eight-parameter
 /// signature is where a mis-ordered `Arc` stops being a compile error.
 pub struct TaskChannels {
-    /// Runtime telemetry surfaced by `ah enroll status`.
+    /// Runtime telemetry surfaced by `ah login status`.
     pub status: Arc<RwLock<EnrollmentRuntimeStatus>>,
     /// Poked by [`EnrollmentPool::reload`] and [`EnrollmentPool::set_state`].
     pub notify_reload: Arc<Notify>,
@@ -307,7 +307,7 @@ pub trait RevocationRecovery: Send + Sync + 'static {
 /// later attempt might fix — offline, a 5xx, a 429, an expired login — is
 /// [`RemintRefusal::Transient`] and keeps the existing rate-limited retry.
 /// A `403 self_enroll_forbidden` is [`RemintRefusal::PolicyDenied`]: the episode
-/// ends, the policy's name is recorded where `ah enroll status` will read it,
+/// ends, the policy's name is recorded where `ah login status` will read it,
 /// and the mint endpoint is left alone.
 #[derive(Debug)]
 pub enum RemintRefusal {
@@ -1217,6 +1217,7 @@ async fn run_enrollment_task(
             }
         }
 
+        renew_before_connect(&name, &entry).await;
         match config.connector.connect(&entry).await {
             Ok(conn) => {
                 let stable_id = conn.stable_id();
@@ -1533,7 +1534,7 @@ async fn recover_refused_identity(
             // §2.4.5's fail-closed exit. The tenant withholds the verb, so the
             // next request would be refused for the same reason by the same
             // policy; the episode stops and the diagnostic names the policy, on
-            // the row `ah enroll status` reads.
+            // the row `ah login status` reads.
             Err(RemintRefusal::PolicyDenied { policy, detail }) => {
                 warn!(
                     component = "ah-enrollment-pool",
@@ -1679,6 +1680,39 @@ pub(crate) fn executor_workspace_state()
     }))
 }
 
+/// The guest-session router of enrollment `name` (Batch K2c-1): one per
+/// enrollment for the life of the process, so its guests outlive a reconnect.
+async fn guest_session_router(
+    name: &str,
+    entry: &EnrollmentEntry,
+    live: Arc<RwLock<Option<LiveConnection>>>,
+    runtime: &crate::server::guest_sessions::config::SessionRuntime,
+    config: crate::server::guest_sessions::config::GuestRuntimeConfig,
+) -> Arc<crate::server::guest_sessions::GuestSessionServices> {
+    use crate::server::guest_sessions::{GuestSessionOptions, GuestSessionServices};
+    static ROUTERS: std::sync::OnceLock<
+        tokio::sync::Mutex<std::collections::HashMap<String, Arc<GuestSessionServices>>>,
+    > = std::sync::OnceLock::new();
+    let mut routers = ROUTERS.get_or_init(Default::default).lock().await;
+    if let Some(router) = routers.get(name) {
+        return router.clone();
+    }
+    let mut options = GuestSessionOptions::without_runtime(config);
+    options.server_url = Some(entry.remote_server.clone());
+    options.recording_tokens = Some(Arc::new(
+        crate::server::recording_credentials::FleetRecordingCredentials::new(live),
+    ));
+    options.extras_bundle_base64 = std::env::var(crate::agent::extras_remote::EXTRAS_BUNDLE_ENV)
+        .ok()
+        .filter(|bundle| !bundle.trim().is_empty());
+    if let crate::server::guest_sessions::config::SessionRuntime::Misconfigured(reason) = runtime {
+        options.misconfigured = Some(reason.clone());
+    }
+    let router = GuestSessionServices::start(options).await;
+    routers.insert(name.to_string(), router.clone());
+    router
+}
+
 /// Borrowed view of [`TaskChannels`] for the duration of one connection.
 struct DriveHandles<'a> {
     status: &'a Arc<RwLock<EnrollmentRuntimeStatus>>,
@@ -1726,6 +1760,14 @@ async fn drive_connection(
     let operation_feature = operation_runner.feature();
     features.retain(|feature| feature.name != operation_feature.name);
     features.push(operation_feature);
+    // Batch K2c-1: where this host runs its sessions. Unset (the default) is
+    // exactly the code path below; `guest` forwards every session-scoped verb
+    // into a guest of the session's own, and withdraws what a guest-mode host
+    // cannot serve yet (a task operation's program would run on the host).
+    let (session_runtime, guest_config) = crate::server::guest_sessions::config::configured();
+    if session_runtime.is_guest() {
+        crate::server::guest_sessions::withdraw_guest_unsupported_features(&mut features);
+    }
 
     match send_hello_and_await_ack(name, conn, &hello_ident, features).await {
         Ok(HelloOutcome::Accepted) => {}
@@ -1853,6 +1895,14 @@ async fn drive_connection(
     {
         workspace_state.protect(state_dir.to_path_buf());
     }
+    let guest_router = if session_runtime.is_guest() {
+        Some(
+            guest_session_router(name, entry, (*live).clone(), &session_runtime, guest_config)
+                .await,
+        )
+    } else {
+        None
+    };
     let mut in_vm_services = crate::server::in_vm_local_services::InVmLocalServices::new()
         .with_server_url(entry.remote_server.clone())
         .with_vm_id(hello_ident.executor_id.clone())
@@ -1878,9 +1928,16 @@ async fn drive_connection(
     // single socket write on the connection that carried the request — so a
     // mid-run reconnect discarded finished work. The store comes from the
     // enrollment task, so it outlives this connection.
+    // In guest mode the router, never `InVmLocalServices`, serves the
+    // session-scoped verbs: nothing session-scoped runs on the host (D3).
+    let session_services: Arc<dyn crate::server::pull_rpc_dispatcher::LocalServices> =
+        match guest_router {
+            Some(router) => router,
+            None => Arc::new(in_vm_services),
+        };
     let dispatcher_services: Arc<dyn crate::server::pull_rpc_dispatcher::LocalServices> = Arc::new(
         crate::server::agent_result_retention::RetainingLocalServices::new(
-            Arc::new(in_vm_services),
+            session_services,
             (*agent_results).clone(),
         ),
     );
@@ -2036,14 +2093,45 @@ fn renewable_identity(
     )
 }
 
+/// Renew this enrollment's own SVID before a connect attempt when it is due or
+/// has expired (`specs/Identity-Lifetimes.md` §2; Executor-Enrollment §3.1.1).
+/// Renewal runs over REST, so a server that dropped the connection the
+/// in-connection renewal rides on cannot let the SVID lapse, and an expired one
+/// that was not revoked is renewed instead of presented and refused. A failure
+/// is logged and the attempt goes ahead: the connect reports what the server
+/// makes of the identity.
+async fn renew_before_connect(name: &str, entry: &EnrollmentEntry) {
+    let org_id = derive_hello_identity(entry).await.org_id;
+    let Some(identity) = renewable_identity(entry, &org_id) else {
+        return;
+    };
+    match identity.renew_if_due().await {
+        Ok(Some(renewed)) => info!(
+            component = "ah-enrollment-pool",
+            enrollment = %name,
+            serial = %renewed.serial_hex,
+            not_after = renewed.not_after_unix,
+            "renewed this enrollment's SVID before reconnecting"
+        ),
+        Ok(None) => {}
+        Err(err) => warn!(
+            component = "ah-enrollment-pool",
+            enrollment = %name,
+            error = %format!("{err:#}"),
+            "could not renew this enrollment's SVID before reconnecting; connecting anyway"
+        ),
+    }
+}
+
 /// When `identity` is next due for renewal, as a timer deadline; `None` when
-/// the certificate cannot be read (nothing to renew).
+/// the certificate cannot be read or does not expire (nothing to renew), or
+/// when the time is too far off for the clock to hold.
 async fn next_renewal_instant(
     identity: &crate::server::svid_renewal::RenewableIdentity,
 ) -> Option<tokio::time::Instant> {
-    let due = identity.renew_at_unix().await.ok()?;
+    let due = identity.renew_at_unix().await.ok()??;
     let wait = u64::try_from(due.saturating_sub(chrono::Utc::now().timestamp())).unwrap_or(0);
-    Some(tokio::time::Instant::now() + Duration::from_secs(wait))
+    tokio::time::Instant::now().checked_add(Duration::from_secs(wait))
 }
 
 /// A future that completes at `at`, or never.
@@ -2376,11 +2464,32 @@ async fn advertised_features(
     // managed-class issuance's shape is trusted (D4), and placement reads it
     // for nothing else; appended after the manifest merge so a manifest
     // cannot claim a guest runtime the daemon does not run.
-    let session_shape =
-        ah_domain_types::executor_features::session_shape::SessionShape::Bare.to_feature();
-    features.retain(|f| f.name != session_shape.name);
-    features.push(session_shape);
+    //
+    // Batch K2c-1: a guest-mode host still reports `bare` (it reports `guest`
+    // only from K2c-2, once its runtime is ready), and withdraws what it does
+    // not serve yet.
+    //
+    // This executor also understands `EndSession` (D8), so the gateway
+    // delivers it the end of every session placed here (`sessions.end`).
+    let (session_runtime, _) = crate::server::guest_sessions::config::configured();
+    crate::server::guest_sessions::apply_session_runtime_to_hello(&mut features, &session_runtime);
     features
+}
+
+/// The `sessions.end` feature (Executor-Enrollment §6.8, Batch K2c-1): this
+/// executor understands `EndSession`.
+pub fn session_end_feature() -> ah_domain_types::executor_features::FeatureDescriptor {
+    use ah_domain_types::executor_features::{
+        FeatureDescriptor, FeatureHealth, FeatureName, FeatureScope,
+    };
+    FeatureDescriptor {
+        name: FeatureName::new(ah_executor_control_proto::SESSION_END_FEATURE)
+            .expect("sessions.end is a valid feature name"),
+        version: ah_executor_control_proto::SESSION_END_FEATURE_VERSION.to_string(),
+        attributes: std::collections::BTreeMap::new(),
+        scope: FeatureScope::SystemWide,
+        health: FeatureHealth::Available,
+    }
 }
 
 /// The runner of task operations' programs for `entry`'s organization, with
@@ -2869,7 +2978,7 @@ mod report_answer_tests {
 ///    (either a SPIFFE socket or `identity-cert` / `identity-key` PEM
 ///    paths). Bootstrap-token redemption — the optional step when no
 ///    identity material has been minted yet — is a documented operator
-///    workflow (`ah enroll install --bootstrap-token …`) that runs out
+///    workflow (`ah login --bootstrap-token …`) that runs out
 ///    of band; the daemon's per-enrollment task only ever dials with
 ///    existing material.
 ///
@@ -3080,7 +3189,7 @@ pub mod production_connector {
                 IdentityProviderKind::Vault => {
                     // SC20 Phase 3.E: dispatch to the Vault PKI provider.
                     // The entry must carry the four `identity-vault-*`
-                    // fields written by `ah enroll install
+                    // fields written by `ah login
                     // --identity-provider vault` (see
                     // crates/ah-enroll-config/src/lib.rs).
                     use ah_identity_provider::vault_provider::{
@@ -3698,7 +3807,7 @@ pub mod production_connector {
             // umask publishes the directory that holds the executor's
             // private key as world-traversable `0755`. Tighten it to `0700`
             // while it is still empty — before any key material lands in it
-            // — matching the mode `ah enroll` already gives its
+            // — matching the mode the unattended `ah login` already gives its
             // per-enrollment state dirs (see `enroll::write_bootstrap_source`
             // and `fleet::write_bootstrap_source`).
             tokio::fs::set_permissions(identity_dir, std::fs::Permissions::from_mode(0o700))

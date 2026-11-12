@@ -1,0 +1,34 @@
+#+TITLE: Followers keep the upgrade placeholder after a transition aborts after the fence
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-11-11
+  :recorded: 2026-11-10
+  :observed_in: agent-harbor lu-m6
+  :area: crates/ah-tui, specs/Live-Upgrades.md § Stop and resume
+  :END:
+
+* Observed
+
+  An abort after the fence (a hand-off that cannot be written, an input line
+  that does not empty) releases the runner's fence, records
+  =session.upgrade.aborted= and answers the daemon =aborted=, but no frame
+  tells the followers, which were sent =RunnerReplacing= at the fence. Viewers
+  that implement the placeholder (none does yet, see the issue about the
+  viewer's treatment of the release of the session socket) would keep it for
+  a session that goes on.
+
+* Expected
+
+  A frame (the =RunnerReplaced= the spec describes, or a dedicated abort frame)
+  that lifts the placeholder and flushes the buffered keystrokes.
+
+* Resolution
+
+  A dedicated frame, =TaskManagerMessage::RunnerReplacingAborted=, is appended
+  to the wire union and sent by the old runner to its followers when it aborts
+  after the fence (native and headless recorders, both through
+  =UpgradeRunner::abort_fenced=); it is not kept in the backlog. The viewer
+  lifts the placeholder, repaints and sends the held keys. Tests:
+  =ah-core= wire round trip, =ah-tui= =runner_upgrade= unit test,
+  =runner_upgrade_resume_lu_m6.rs=, =viewer_runner_replacing_lu_m6.rs=.

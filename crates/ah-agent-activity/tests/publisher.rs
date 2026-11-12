@@ -16,7 +16,7 @@ use ah_agent_activity::{
 const T0: u64 = 1_793_836_800_000;
 
 fn claude_tracker() -> ActivityTracker {
-    ActivityTracker::new(ClaudeTaskLedger::observability(Observability::all()))
+    ActivityTracker::new(ClaudeTaskLedger::observability())
 }
 
 fn stop(tracker: &mut ActivityTracker, at_ms: u64) {
@@ -173,4 +173,29 @@ fn test_ni_m3_the_exit_is_published_as_ended() {
     tracker.apply(Signal::AgentExited);
     let update = publisher.observe(&tracker, T0 + 20_000);
     assert_eq!(update.payload.unwrap()["state"], "ended");
+}
+
+/// An open question outlives its agent (operator decision, 2026-11-10;
+/// `specs/Session-Activity-States.md` § A question outlives its agent): the
+/// agent exits with a question on screen, and the state published at the
+/// exit is `waiting_on_operator` from the question, not `ended`. A turn end
+/// does not outlive the agent (the test above).
+#[test]
+fn test_ni_m3_an_open_question_outlives_the_agents_exit() {
+    for ui in [Ui::Question, Ui::Permission] {
+        let mut tracker = claude_tracker();
+        let mut publisher = StatePublisher::new(StateSource::ClaudeTaskLedger);
+        tracker.apply(Signal::TurnStarted);
+        tracker.apply(Signal::Screen(ui.clone()));
+        publisher.observe(&tracker, T0);
+        tracker.apply(Signal::AgentExited);
+        assert_eq!(
+            ah_agent_activity::session_state(&tracker),
+            ah_agent_activity::SessionState::WaitingOnOperator,
+            "{ui:?}"
+        );
+        let update = publisher.observe(&tracker, T0 + 20_000);
+        assert_eq!(update.payload, None, "{ui:?}: the state did not change");
+        assert!(!update.resume, "{ui:?}: nothing answered the question");
+    }
 }

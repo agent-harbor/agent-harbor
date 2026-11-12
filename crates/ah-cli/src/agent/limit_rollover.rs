@@ -207,7 +207,7 @@ pub async fn limit_met_at_start(
     let db = Database::open_sqlite_path_with_migration_lock_wait(
         database,
         &PoolConfig::default(),
-        ah_local_db::MigrationLockWait::AtMost(crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT),
+        ah_local_db::MigrationLockWait::AtMost(crate::run_sessions::launch_database_lock_wait()),
     )
     .await
     .with_context(|| format!("opening {}", database.display()))?;

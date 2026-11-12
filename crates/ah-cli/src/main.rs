@@ -242,6 +242,13 @@ fn main() -> Result<()> {
     // exits with its own status (CLI/server.md § `ah server start`), which the
     // per-user login unit counts as success.
     if let Err(error) = &result {
+        // A runner whose hand-over to a new runner did not complete ends with
+        // `EX_TEMPFAIL` (`specs/Live-Upgrades.md` § Stop and resume, step 6).
+        if let Some(exit) = error.downcast_ref::<ah_tui::runner_handover::RunnerExit>() {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "Error: {error}");
+            std::process::exit(exit.code);
+        }
         if error.downcast_ref::<ah_cli::daemon::runtime::DaemonAlreadyRunning>().is_some() {
             use std::io::Write as _;
             let _ = writeln!(std::io::stderr(), "Error: {error:?}");
@@ -567,8 +574,32 @@ async fn run() -> Result<()> {
         let log_path = get_standard_log_path_for_component("acp-access-point");
         logging_args.log_file = Some(log_path.to_string_lossy().into_owned());
     }
+    // A daemon of a test never uses the user's own daemon's state or log
+    // (`ah_server::primary_state_guard`). Checked before the log is opened,
+    // and before anything opens the daemon's database.
+    if let Some(pid_file) = ah_cli::daemon_run_pid_file(&cli.command) {
+        let log_file = logging_args.resolve_log_path("agent-harbor");
+        ah_server::primary_state_guard::check_daemon_under_test(Some(&log_file), pid_file)
+            .map_err(anyhow::Error::msg)?;
+    }
     let _logging_guard =
         logging_args.init_with_default_level("agent-harbor", should_log_to_file, default_level)?;
+
+    // OpenTelemetry export (M4): hand this process's `[telemetry.otel]` table
+    // to every process it launches (`AH_TELEMETRY_OTEL`), unless a launcher
+    // already handed it one (then re-apply this host's enforced pins to it).
+    // A process that runs the daemon serves every repository on the host: it
+    // drops what it inherited and exports the host's own table. After the
+    // logger, so a refused table is reported; before any agent, proxy or
+    // recorder is launched.
+    if ah_cli::runs_the_daemon(&cli.command) {
+        ah_cli::telemetry::export_daemon_launch_env();
+    } else {
+        ah_cli::telemetry::export_launch_env(
+            &config_result.resolved_json,
+            &config_result.provenance,
+        );
+    }
 
     // Reap what a crashed Agent Harbor left running, before this command does
     // anything of its own (`specs/Agent-Anti-Halting.md` § "Cleanup Safety
@@ -825,6 +856,11 @@ async fn run() -> Result<()> {
                 // M10: the recorded session's live Anti-Halting Monitor, from
                 // the `[anti_halting]` configuration and the session's queue.
                 let mut args = args.clone();
+                // A runner started with `--adopt` takes its session, command
+                // and recorder settings from the hand-off file; the monitor
+                // below is built from them, so they are applied first. (The
+                // recorder applies them again: idempotent.)
+                ah_tui::runner_adopt::apply(&mut args)?;
                 args.anti_halting = ah_cli::live_anti_halting::setup_for_recording(
                     args.session_id.as_deref(),
                     args.no_monitoring,
@@ -839,16 +875,50 @@ async fn run() -> Result<()> {
                 )
                 .await
                 .map(Box::new);
+                // LRC-AREQ1: a recorded agent in remote-proxy mode has its
+                // usage records from the hub that vouches for the proxy. A
+                // direct launcher that runs the recorder in-process hands it
+                // the feed itself; this recorder resolves it from the same
+                // configuration the recorded launch reads.
+                if args.remote_usage.is_none() && args.session_id.is_some() {
+                    if let Some(agent) = args
+                        .agent_software
+                        .as_deref()
+                        .and_then(|value| value.parse::<ah_domain_types::AgentSoftware>().ok())
+                    {
+                        args.remote_usage = ah_cli::agent::remote_llm_proxy::recorder_usage_feed(
+                            args.repo.as_deref().map(std::path::Path::new),
+                            agent,
+                        );
+                    }
+                }
+                args.resume_launch = Some(ah_cli::resume_launch::resume_args);
                 // For headless passthrough mode, skip expensive TuiDependencies initialization
                 // since execute_with_passthrough_api doesn't use them. This avoids blocking
                 // operations like VcsRepo::new() and DatabaseManager::new() that can fail
                 // or hang when the recorder is spawned in non-standard environments.
-                if args.passthrough && args.headless {
-                    return ah_tui::record::execute_with_passthrough_api(args).await;
+                // OpenTelemetry M4: the recording's exporter, from the
+                // `[telemetry.otel]` table (inherited from the launcher, or
+                // this process's own) and the session attributes the launcher
+                // handed over; flushed when the recording ends.
+                let otel_export = ah_cli::telemetry::recorder_otel_setup();
+                if let Some(export) = &otel_export {
+                    args.otel = Some(export.setup.clone());
                 }
-                let deps =
-                    get_record_tui_dependencies(&cli, &config_result.config, args.headless).await?;
-                ah_tui::record::execute(deps, args).await
+                let result = if args.passthrough && args.headless {
+                    ah_tui::record::execute_with_passthrough_api(args).await
+                } else {
+                    match get_record_tui_dependencies(&cli, &config_result.config, args.headless)
+                        .await
+                    {
+                        Ok(deps) => ah_tui::record::execute(deps, args).await,
+                        Err(error) => Err(error),
+                    }
+                };
+                if let Some(export) = &otel_export {
+                    export.finish().await;
+                }
+                result
             }
             AgentCommands::Replay(args) => ah_tui::replay::execute(args.clone()).await,
             AgentCommands::BranchPoints(args) => {
@@ -1037,10 +1107,10 @@ async fn run() -> Result<()> {
         Some(Commands::Server(args)) => args.run(&config_result, cli.json).await,
         Some(Commands::Servers(args)) => args.run(&config_result, cli.json).await,
         Some(Commands::Executor(args)) => args.run(&config_result, cli.json).await,
-        Some(Commands::Enroll(args)) => args.run(&config_result).await,
         Some(Commands::Editor(args)) => args.run().await,
         Some(Commands::EditorMux(args)) => args.run().await,
         Some(Commands::Gc(args)) => args.run().await,
+        Some(Commands::Telemetry(args)) => args.run(&config_result.resolved_json, cli.json).await,
         Some(Commands::Lint(ref args)) => {
             let repo_root =
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {

@@ -424,10 +424,37 @@ pub enum AdoptedRunEnd {
     Succeeded,
     /// The agent failed on its own: the row reads `failed`.
     Failed,
-    /// The launch was told to terminate (`SIGTERM`, `SIGHUP`, or a `SIGINT`
-    /// its agent then exited on) and stopped its agent: the row reads
-    /// `stopped`, the status `ah session stop` writes for the same fact.
+    /// The launch was told to terminate (`SIGTERM`, the sandbox's `SIGQUIT`,
+    /// or a `SIGINT` its agent then exited on) and stopped its agent: the row
+    /// reads `stopped`, the status `ah session stop` writes for the same fact.
     Stopped,
+    /// The launch lost its terminal (`SIGHUP`) and its agent with it: nobody
+    /// decided the run stops, so the row reads `interrupted`, a lost
+    /// execution that stays resumable
+    /// (`specs/Session-Activity-States.md` § A stop or a lost execution does
+    /// not end a session, NI-OD5).
+    Interrupted,
+}
+
+impl AdoptedRunEnd {
+    /// How a run the launch ended on stop signal `signal` reads: a hangup is
+    /// a lost terminal (`interrupted`), any other stop signal a deliberate
+    /// stop (`stopped`).
+    ///
+    /// `signal` is a C `int` (`std::ffi::c_int`, what `libc::c_int` names on
+    /// Unix): `libc` is a dependency on Unix only.
+    pub fn of_stop_signal(signal: std::ffi::c_int) -> Self {
+        // Windows has no hangup signal: every stop there is deliberate.
+        #[cfg(unix)]
+        const HANGUP: Option<std::ffi::c_int> = Some(libc::SIGHUP);
+        #[cfg(not(unix))]
+        const HANGUP: Option<std::ffi::c_int> = None;
+        if HANGUP == Some(signal) {
+            Self::Interrupted
+        } else {
+            Self::Stopped
+        }
+    }
 }
 
 /// Settle the row an unrecorded launch registered from a process about to
@@ -437,8 +464,8 @@ pub enum AdoptedRunEnd {
 ///
 /// A launch killed outright (`SIGKILL`) settles nothing; its row stays
 /// `running` until the daemon's startup sweep
-/// (`crate::daemon::runtime`'s `mark_running_sessions_stopped`) reads it as
-/// `stopped`, which remains the backstop for that case.
+/// (`crate::daemon::runtime`'s `mark_running_sessions_interrupted`) reads it as
+/// `interrupted`, which remains the backstop for that case.
 pub async fn settle_adopted_session_row(location: &AdoptedRowLocation, end: AdoptedRunEnd) {
     let sessions = crate::run_sessions::RunSessions::with_database_path(
         &location.database_path,
@@ -457,6 +484,13 @@ pub async fn settle_adopted_session_row(location: &AdoptedRowLocation, end: Adop
         AdoptedRunEnd::Stopped => {
             crate::detach::settle_stopped_launch_session(sessions.as_ref(), &location.session_id)
                 .await;
+        }
+        AdoptedRunEnd::Interrupted => {
+            crate::detach::settle_interrupted_launch_session(
+                sessions.as_ref(),
+                &location.session_id,
+            )
+            .await;
         }
     }
 }
@@ -481,10 +515,15 @@ pub async fn settle_adopted_session_row(location: &AdoptedRowLocation, end: Adop
 /// it moments after it signalled readiness.)
 async fn join_recording_daemon() {
     let started = std::time::Instant::now();
-    match ah_server::ensure_daemon_running(ah_tui::record::recording_daemon_ensure_options()).await
+    match crate::run_sessions::within_launch_daemon_wait(
+        "joining the daemon this launch's recorder reports to",
+        ah_server::ensure_daemon_running(ah_tui::record::recording_daemon_ensure_options()),
+    )
+    .await
     {
-        Ok(stream) => drop(stream),
-        Err(error) => tracing::warn!(
+        None => {}
+        Some(Ok(stream)) => drop(stream),
+        Some(Err(error)) => tracing::warn!(
             elapsed_ms = started.elapsed().as_millis() as u64,
             "could not reach the daemon this launch's recorder reports to before registering \
              the session row: {error:#}"

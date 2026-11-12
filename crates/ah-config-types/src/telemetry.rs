@@ -66,9 +66,10 @@ impl TelemetryConfig {
 
 /// Turnkey vendor preset (spec § "Preset Behavior Matrix").
 ///
-/// The preset selects the default protocol and endpoint. Vendor-specific
-/// authentication headers and attribute mappings are resolved by the exporter
-/// (milestone M4); M1 resolves only the canonical endpoint and protocol.
+/// The preset selects the default protocol and endpoint. Its authentication
+/// headers, environment-aware endpoints (`LANGFUSE_HOST`, `DD_SITE`) and
+/// vendor attribute mappings are resolved by the exporter
+/// (`ah_otel::vendor`).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
 )]
@@ -98,7 +99,9 @@ impl OtelPreset {
     }
 
     /// The preset's canonical endpoint, when it has one. `custom` has none and
-    /// requires an explicit `endpoint`.
+    /// requires an explicit `endpoint`. Environment-aware defaults
+    /// (`LANGFUSE_HOST`, Datadog direct intake under `DD_SITE`) are applied by
+    /// `ah_otel::vendor::resolve_preset`.
     pub fn default_endpoint(self) -> Option<&'static str> {
         match self {
             OtelPreset::Langfuse => Some("https://cloud.langfuse.com/api/public/otel"),
@@ -180,6 +183,15 @@ pub struct OtelConfig {
     /// Secret file holding the preset's API key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_file: Option<String>,
+    /// Tenant identifier (`grafana`): sent as `X-Scope-OrgID`, or as the
+    /// user name of Grafana Cloud's Basic authentication when an API key is
+    /// configured. Falls back to `GRAFANA_INSTANCE_ID`. Not a credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    /// Honeycomb dataset (`honeycomb`): sent as `x-honeycomb-dataset`. Not a
+    /// credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataset: Option<String>,
     /// Extra request headers: header name -> environment variable holding its
     /// value (the `custom` preset's authentication).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -409,6 +421,28 @@ impl OtelConfig {
                 });
             }
         }
+        for (key, value) in [("tenant_id", &self.tenant_id), ("dataset", &self.dataset)] {
+            if let Some(value) = value {
+                // Sent verbatim as a header value: printable ASCII only, so a
+                // value can never split or forge a header.
+                if value.trim().is_empty() || !value.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+                    return Err(OtelConfigError::Invalid {
+                        key: key.into(),
+                        reason: "must be non-empty printable ASCII".into(),
+                    });
+                }
+            }
+        }
+        if self.effective_preset() == OtelPreset::Langfuse
+            && self.effective_protocol() == OtelProtocol::OtlpGrpc
+        {
+            // Langfuse ingests OTLP over HTTP only
+            // (<https://langfuse.com/integrations/native/opentelemetry>).
+            return Err(OtelConfigError::Invalid {
+                key: "protocol".into(),
+                reason: "the `langfuse` preset supports only `otlp-http`".into(),
+            });
+        }
         for (header, env) in &self.headers_env {
             if !is_header_name(header) {
                 return Err(OtelConfigError::Invalid {
@@ -591,6 +625,20 @@ mod tests {
 
         let config = parse("[otel]\napi_key_env = \"1BAD\"");
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn vendor_keys_are_validated() {
+        let config = parse("[otel]\npreset = \"grafana\"\ntenant_id = \"123456\"");
+        config.validate().unwrap();
+        let config = parse("[otel]\npreset = \"honeycomb\"\ndataset = \"line1\\nX-Evil: 1\"");
+        assert!(
+            matches!(config.validate(), Err(OtelConfigError::Invalid { key, .. }) if key == "dataset")
+        );
+        let config = parse("[otel]\npreset = \"langfuse\"\nprotocol = \"otlp-grpc\"");
+        assert!(
+            matches!(config.validate(), Err(OtelConfigError::Invalid { key, .. }) if key == "protocol")
+        );
     }
 
     #[test]

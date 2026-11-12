@@ -62,7 +62,7 @@ pub enum ExecutorCommands {
     ///
     /// Wraps `POST /api/v1/executors/bootstrap-token` against a
     /// `[servers.<name>]` entry and prints the token + fleet URL to feed into
-    /// `ah enroll install --bootstrap-token --fleet-url` (Executor-Enrollment.md
+    /// `ah login --bootstrap-token --fleet-url` (Executor-Enrollment.md
     /// §2.3).
     #[command(name = "mint-token")]
     MintToken(mint_token::MintTokenArgs),
@@ -90,8 +90,8 @@ impl ExecutorArgs {
     }
 }
 
-/// Deprecated alias for `ah enroll install`. Prints a migration note to
-/// stderr and forwards the side-effect (write to enrollments.toml +
+/// Deprecated alias for the unattended `ah login --bootstrap-token-file`.
+/// Prints a migration note to stderr and forwards the side-effect (write to enrollments.toml +
 /// signal the daemon to reload). The original long-running QUIC client
 /// behaviour from `ah agent enroll` is intentionally NOT triggered — M9
 /// promotes that responsibility to `ah server enrollment-agent`.
@@ -101,12 +101,13 @@ async fn run_deprecated_enroll(args: agent::enroll::EnrollArgs) -> anyhow::Resul
     #[allow(clippy::disallowed_methods)]
     {
         eprintln!(
-            "warning: `ah executor enroll` is deprecated; use `ah enroll install` instead.\n\
+            "warning: `ah executor enroll` is deprecated; use `ah login --server <URL> --bootstrap-token-file <PATH>` instead.\n\
              (forwarding equivalent install side effect)"
         );
     }
 
-    // Derive name from --name or URL host (same logic as `ah enroll install`).
+    // Derive name from --name or URL host (same logic as the unattended
+    // `ah login`).
     let name = match args.name.as_deref() {
         Some(n) if !n.is_empty() => n.to_string(),
         _ => {
@@ -132,7 +133,7 @@ async fn run_deprecated_enroll(args: agent::enroll::EnrollArgs) -> anyhow::Resul
         agent::enroll::IdentityProvider::Exec => IdentityProviderKind::Exec,
     };
 
-    // Write into the same registry `ah enroll install` and the per-user
+    // Write into the same registry the unattended `ah login` and the per-user
     // daemon's fleet reconciler resolve, including when an operator relocated
     // it with `[enrollment] state-dir`. Loading the merged configuration is
     // best-effort here: a deprecated alias must not start failing on a config

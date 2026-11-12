@@ -1,7 +1,7 @@
 ---
 title: Session Viewer Status Bar
 status: Approved (operator, 2026-11-05)
-last_updated: 2026-11-04
+last_updated: 2026-11-12
 ---
 
 # Session Viewer Status Bar
@@ -28,8 +28,13 @@ the data, linked from each segment:
 The leader key, its followers and the command palette are specified in
 [ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder);
 this spec places the leader caption (LRK-AREQ5) and the inbox segment
-(LRK-AREQ7). The WebUI's task header chips and the dashboard TUI's footer
-([TUI-PRD.md](TUI-PRD.md)) are other surfaces and are not covered here.
+(LRK-AREQ7). The dashboard TUI's footer ([TUI-PRD.md](TUI-PRD.md)) is
+another surface and is not covered here. The WebUI offers the cost, spending
+rate, context, runway and account features of this spec with similar
+interaction, on its task details page
+([WebUI-PRD.md § WebUI parity with the status row](WebUI-PRD.md#webui-status-row-parity),
+WPAR-AREQ1 to WPAR-AREQ4); it references the requirements here and does not
+restate them.
 
 ## Views
 
@@ -80,6 +85,36 @@ _Why_: the long label wasted width and the figure was not explorable.
 _Observed_: a remote-proxy Claude Code session shows a nonzero `N% ctx` that
 opens the breakdown.
 
+**As implemented (M3, 2026-11-09).** The usage source is the session's
+usage records (LLM-Request-Capture.md LRC-AREQ1), which reach every view as
+session events (`llm_usage`, bridged into the core session event
+`LlmUsage`) and feed one usage ledger per view:
+
+- the native live recorder attaches its feed from the first frame, so the
+  segment reads `0% ctx` until the first main request completes;
+- the native post-record viewer reads the records of the recording it just
+  finalized, and the `.ahr` replay viewer (`ah agent replay --viewer`, which
+  the dashboard opens for a finished session) those of the recording it
+  replays;
+- `ah session view` reads them from the session's event stream (its history,
+  then live), from the daemon or the hub.
+
+A view with no records (a recording made before the recorder wrote them, a
+structured-only ACP session, which runs outside the recorder) shows no
+segment. The `.ahr` replay viewer, which is not a switchable view, opens the
+same popup from its row's `N% ctx` cells and from `keys:toggle-context-sidebar`
+(`F2`, a bare key there), and closes it on `Esc` or a click outside.
+`ah session attach` draws its own one-line
+chrome (Live-Upgrades-M3-Snapshot-Attach-Design.md § The viewer), not this
+row; its `Ctrl+^ F4` opens the AH TUI.
+
+The follower is `keys:toggle-context-sidebar` (`F2`), the binding that
+Agent-Activity-TUI-PRD.md § Context Sidebar gives the same content, pending
+the operator's confirmation
+(issues/2026-11-09-the-status-bar-spec-does-not-name-the-keys-that-follow-the-leader-to-open-its-popups.org).
+The command palette lists it as "Show the context breakdown". A click on the
+segment opens the popup in either view of the live recorder.
+
 <a id="svsb-areq4"></a>
 
 ### SVSB-AREQ4: No switch affordance in the native live recorder
@@ -116,14 +151,20 @@ viewer, and the popup shows both figures.
 
 <a id="svsb-areq7"></a>
 
-### SVSB-AREQ7: Runway to rotation, with rotate-now
+### SVSB-AREQ7: Runway to rotation, with Switch Account
 
 The row shows how long the session's current account lasts before a rotation
 is needed. Clicking it opens the [account popup](#account-popup), which shows
-the active account and lets the operator rotate the session's credential now.
-_Why_: the operator wants to anticipate and steer rotations. _Observed_: the
-segment counts down with the fleet's burn rate; **Rotate now** moves the
-session's next request to another account.
+the active account and has a **Switch Account** button. The button opens the
+[account picker](Credentials-Management.md#account-picker) (ACCP-AREQ1,
+ACCP-AREQ3); choosing an item opens a confirmation that names the target and
+states what the switch costs, and confirming performs the operator-initiated
+switch. _Why_: the operator wants to anticipate and steer rotations, and to
+choose either an account or how Agent Harbor chooses one. _Observed_: the
+segment counts down with the fleet's burn rate; **Switch Account**, an account
+chosen and the confirmation accepted, moves the session's next request to that
+account, and an **Auto** entry moves it to the account its strategy picks.
+The Switch Account design is approved by the operator on 2026-11-12.
 
 <a id="svsb-areq8"></a>
 
@@ -355,18 +396,93 @@ Serves: SVSB-AREQ6.
   `tui.status-bar.cost = "real" | "api-equivalent"` (default `"real"`,
   [Configuration](#configuration)), and is also a command-palette entry.
 
+**As implemented (M5, 2026-11-10).**
+
+- The checkbox is the popup's first row (`[x] Show real cost`), so it stays
+  reachable on a short screen; `Space` or `Enter` toggles it, and so does a
+  click on it. Below it come the two figures, the shown one first, each with
+  its basis (the real figure: how many requests were served on an API key,
+  whose real cost is the API-equivalent, and how many on a plan without a
+  plan-cost estimate yet or by an unknown account, which make it `~`; the
+  API-equivalent figure: the price table's version), the lineage total and
+  the agent's own total when known, the spending rate in both figures over
+  the configured window, the sparkline, then the breakdowns by model, role,
+  token kind (API-equivalent) and account in the shown figure, and notes for
+  unpriced, partial or estimated figures.
+- The choice is written to the user configuration file through the
+  configuration writer, keeping the file's other keys and comments; a viewer
+  whose settings did not come from configuration keeps it for its life.
+- The command palette offers "Show the session cost" (opens the popup) and
+  "Show real cost" (toggles the checkbox). The popup's reach as a leader
+  follower ([Click targets and mouse](#click-targets-and-mouse)) is not
+  delivered yet: this section names no follower key for it, and the leader
+  itself is outside this campaign until LRK-AREQ2 is decided
+  (issues/2026-11-09-the-status-bar-spec-does-not-name-the-keys-that-follow-the-leader-to-open-its-popups.org).
+- The lineage total is shown in every view when the conversation continues
+  earlier sessions this machine recorded (LLM-Request-Capture.md LRC-AREQ2,
+  as implemented), with a note when some earlier session's cost could not be
+  read (a resumed recording viewed away from its daemon reads partial); Claude Code's own total, from its status line, is shown below it as
+  the cross-check, with a note that it is one. The plan-cost basis (`prior`,
+  `blended`, `measured`) arrives with the plan-cost estimate.
+
 ### Context breakdown
 
 Serves: SVSB-AREQ3.
 
-Shows, for the last main-conversation request, what
+Approved by the operator on 2026-11-11. Shows, for the last main-conversation
+request, what
 [LLM-Request-Capture.md § The context breakdown](LLM-Request-Capture.md#lrc-areq4)
-provides: occupancy against the window; the cached, written and uncached
-shares; the size of each part (system prompt, tool definitions per source,
-memory files, conversation messages, largest tool results and attachments),
-labelled as estimates; the cache lifetime, expiry and cost if cold; and the
-session's compactions with occupancy before and after. The Agent Activity
-view's `F2` context sidebar shows the same content.
+provides. The breakdown is **asked for, not pushed**: it is not carried on the
+event stream and the viewer never requests it per record. Two kinds of rows
+therefore appear:
+
+- **From the usage records the viewer already holds, at once:** occupancy
+  against the window (the record's `contextWindowTokens` when it has one), the
+  cached, written and uncached shares and the output, and the session's
+  compactions with occupancy before and after (the viewer derives them from
+  the records whose role is `compaction`).
+- **From the breakdown endpoint, when the operator opens the popup (a click on
+  `N% ctx`, the leader followed by its key) or the Agent Activity view's `F2`
+  sidebar:** the files still in the context with their line ranges and tokens
+  (the primary list: `src/foo.rs 1-200, 410-460  3.1K`), the parts (system
+  prompt, tool definitions per set, memory files, conversation messages), the
+  largest tool results and attachments (named by tool and turn, never by
+  content), the cache lifetime, the time left before it expires and the cost if
+  cold. The cost if cold also prices an account switch (see the [account popup](#account-popup)).
+
+The viewer asks `GET /api/v1/sessions/{id}/context-breakdown`
+([REST API § Context Breakdown](REST-Service/API.md#context-breakdown)) for the
+request whose figure it shows, naming it by `requestId`. The answer may take
+seconds (the holder counts tokens), so:
+
+- the endpoint's rows show a **loading state** (`counting…`) while the
+  usage rows are already drawn;
+- an answer is kept per `(session, requestId)`, so reopening the popup for the
+  same request asks nothing; a main request that completes while the popup is
+  open marks the endpoint's rows `stale` (one request old, two, …) and offers
+  `r` to ask again. It does not ask by itself;
+- the time left before the cache expires is a duration at the moment of the
+  answer: the viewer counts it down against its own clock, corrected by the
+  answer's age, and shows `expired` at zero;
+- a count marked `estimated` is shown with a `~` and a footnote. A Claude
+  model's per-part and per-file counts are always estimates (Anthropic
+  publishes no tokenizer for current models, so each is the share of the
+  provider's exact prompt total that an offline tokenizer gives it); the parts
+  still sum to the provider's prompt tokens;
+- an error is shown in place of the endpoint's rows, in words, and never blocks
+  the usage rows: `the session has ended, so its request is no longer held` (a
+  recording or the replay viewer shows this at once and asks nothing for a
+  recording), `the request is no longer held` (evicted), `a newer request
+finished; press r` (the `409`), `the proxy did not answer`, `too many
+requests, try again in Ns`, and for a missing session or a user who may not
+  see it, the same `not available`.
+
+A partial or estimated ledger (LLM-Request-Capture.md LRC-AREQ1) says so at the
+bottom. The Agent Activity view's `F2` context sidebar puts the same rows above
+its list of context files; the files list of the breakdown replaces the
+sidebar's guessed grouping where an answer exists and the grouping
+(`agents_md`, `referenced_guide`, `requested`) stays as the fallback while it
+loads or when it is unavailable.
 
 ### Account popup
 
@@ -376,11 +492,36 @@ Serves: SVSB-AREQ7.
   burn rate and runway
   ([Account-Limits-Dashboard.md § Runway](Account-Limits-Dashboard.md#al-areq13)).
 - The alternates the proxy would pick next, with their headroom.
-- **Rotate now**, to the next account or to a chosen one
-  ([Remote-LLM-Proxy-Account-Selection.md § Operator-initiated switch](Remote-LLM-Proxy-Account-Selection.md#operator-initiated-switch)),
-  stating the price of switching: the next request rewrites the whole cached
-  prefix (the context breakdown's cost if cold). A pinned session shows why it
-  cannot rotate instead of the button.
+- A **Switch Account** button
+  ([Remote-LLM-Proxy-Account-Selection.md § Operator-initiated switch](Remote-LLM-Proxy-Account-Selection.md#operator-initiated-switch)).
+  It opens the [account picker](Credentials-Management.md#account-picker) with
+  the confirm step of TPK-AREQ5, so nothing is sent until the operator
+  confirms. A session launched with a named account (`pinned`) shows the button
+  disabled with that reason instead.
+
+**The confirmation** is the picker's confirm text (TPK-AREQ5) and has three
+parts:
+
+- **The target.** For an account, `Switch to <account>`; for an **Auto** entry,
+  `Switch to the account <strategy title> picks`, because the proxy host chooses when
+  it receives the request, and the confirmation says so rather than naming an
+  account it cannot promise.
+- **The cost.** The next request after a switch reads no cache the old account
+  wrote (the whole cached prefix is written again), so the confirmation says
+  `The next request rewrites the cached prefix: about <cost> if the cache is
+warm`, taking the cost from the
+  [context breakdown's](#context-breakdown) cost if cold (LRC-AREQ4), the
+  API-equivalent figure marked `~`. While the breakdown is loading it says
+  `counting…` and the operator may confirm; when it is unavailable, `cost not
+known`; when the cache has already expired, `the cache has expired: no extra
+cost`.
+- **The two actions**, **Confirm** and **Back**.
+
+Choosing the confirmed item sends `POST /api/v1/sessions/{id}/account-switch`
+with `target_account` for an account, or `strategy` for an Auto entry
+([REST API § Switch Session Account](REST-Service/API.md#switch-session-account)).
+A refusal (`pinned`, `no_alternate`, `target_not_permitted`) is shown in words
+in the popup, and the session stays on its account.
 
 ## Configuration
 
@@ -403,7 +544,11 @@ cost-rate-window = "5m"
 
 The keys live in the user configuration and follow the
 [layering of Configuration.md](Configuration.md); a repo or a session cannot
-set them. A template is the widgets' names in braces, in order, separated by
+set them. As implemented (M5): the viewer reads `cost` and
+`cost-rate-window` from the user file alone, and `ah config` validates them
+through the configuration schema (`[tui.status-bar]`, `cost` one of `real`,
+`api-equivalent`, `cost-rate-window` one of `1m` to `5m`); the template and
+drop-order keys arrive with SVSB-AREQ8. A template is the widgets' names in braces, in order, separated by
 spaces:
 
 | Widget                    | Segment                                                      |
@@ -476,8 +621,17 @@ sanitized as the host sanitizes all plugin text (no control sequences).
 
 ## Implementation
 
-- `crates/ah-tui/src/view/status_bar.rs`: the shared renderer, `SpinePlan`
-  (degradation), `RightDock` (docked segments).
+- `crates/ah-tui/src/view/status_bar.rs`: the shared renderer (`StatusRow`,
+  `NARROWING_STEPS`).
+- `crates/ah-tui/src/view_model/context_breakdown.rs` and
+  `view/context_breakdown.rs`: the context breakdown's rows, the popup and the
+  sidebar's copy of them; `crates/ah-llm-cost/src/occupancy.rs`: the
+  occupancy and the windows.
+- `crates/ah-tui/src/view_model/cost_popup.rs` and `view/cost_popup.rs`: the
+  cost popup's rows and drawing; `crates/ah-llm-cost/src/session_cost.rs`: the
+  cost ledger, both figures and the spending rate; the cost and spending-rate
+  segments come from `SessionUsage::cost_segment`
+  (`view_model/context_breakdown.rs`).
 - `crates/ah-tui/src/view_model/session_indicators.rs`: indicator labels.
 - `crates/ah-tui/src/view/session_viewer.rs` (`live_status_dock`) and
   `view/agent_session_view.rs`: hit-zone registration.

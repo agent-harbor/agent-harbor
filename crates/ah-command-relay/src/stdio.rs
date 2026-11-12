@@ -86,6 +86,10 @@ impl StdioEntry {
 
 /// Classify descriptor `fd`.
 #[must_use]
+// `dev_t` and `ino_t` differ by platform (`st_dev` is `i32` on macOS, `u64`
+// on 64-bit Linux), so the `as u64` casts below are needed on some targets
+// and redundant on others.
+#[allow(clippy::unnecessary_cast)]
 pub fn classify(fd: RawFd) -> StdioEntry {
     // SAFETY: an all-zero stat is a valid output buffer.
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };

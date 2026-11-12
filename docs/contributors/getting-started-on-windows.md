@@ -17,7 +17,8 @@ header.
 - Windows on ARM64
 - Administrator privileges (to install/modify Visual Studio Build Tools)
 - `winget` available in PowerShell
-- Git for Windows (for Git Bash)
+- Git for Windows 2.31 or later (for Git Bash; the git hooks need git 2.31, see
+  "How the git hooks are installed" in `how-to-fix-pre-commit-issues.md`)
 
 ## 1) Install Visual Studio Build Tools 2022 (ARM64 toolchain)
 

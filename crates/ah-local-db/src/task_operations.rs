@@ -787,7 +787,7 @@ pub struct LabelledSession {
 /// `sessions.status` values that end a session (the stored spellings of
 /// `SessionStatus::is_terminal` in the REST contract).
 pub(crate) const TERMINAL_SESSION_STATUSES: &str =
-    "'stopped', 'completed', 'failed', 'cancelled', 'finished', 'reclaimed'";
+    "'stopped', 'completed', 'failed', 'cancelled', 'finished', 'reclaimed', 'interrupted'";
 
 impl<'a> TaskOperationSweepReader<'a> {
     /// A reader over the background database.

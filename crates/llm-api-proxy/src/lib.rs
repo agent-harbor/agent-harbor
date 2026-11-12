@@ -14,6 +14,7 @@ pub mod capture_dir;
 pub mod collection_mode;
 pub mod compaction;
 pub mod config;
+pub mod content_coding;
 pub mod converters;
 /// TPWI M20: the credential broker as a **process**, and the
 /// `upstream_request_builder` seam the proxy reaches it through.
@@ -59,6 +60,9 @@ pub mod secret_shielding;
 /// noticed, and the silence is classified by how its last exchange ended.
 pub mod silence;
 pub mod subscription_mode;
+/// The capture wrapper's stderr reservation while the agent draws on the
+/// terminal they share, and the stops that end it.
+pub mod terminal_reservation;
 /// Prompt-engineered tool calls of the browser backend. Public so a client of
 /// the proxy can check that the tool calls it reconstructs from a model's text
 /// reach it in the same OpenAI shape as native ones (Credential-Automation M23

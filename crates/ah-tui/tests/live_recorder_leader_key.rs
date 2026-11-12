@@ -867,7 +867,7 @@ fn footer_at(session: &mut SwitchableSession, width: u16) -> String {
 }
 
 /// A live session whose status row carries every indicator: halts, recorded
-/// changes and their disk use, and `Context: N%`. The agent printed more than
+/// changes and their disk use, and `N% ctx`. The agent printed more than
 /// a screen, which adds no scroll position to the row
 /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ2).
 fn busy_live_session() -> SwitchableSession {
@@ -880,7 +880,7 @@ fn busy_live_session() -> SwitchableSession {
 }
 
 /// At 120 columns, without the inbox segment, the status row shows every
-/// indicator, `Context: N%` and the leader caption, and never a switch
+/// indicator, `N% ctx` and the leader caption, and never a switch
 /// affordance or a scroll position (SVSB-AREQ2, SVSB-AREQ4). Narrowing column
 /// by column follows `specs/Session-Viewer-Status-Bar.md` § "When the row is
 /// too narrow": the caption shortens to `<leader> AH commands` before any
@@ -891,7 +891,7 @@ fn busy_live_session() -> SwitchableSession {
 fn lrk_status_row_keeps_every_indicator_at_120_columns() {
     let mut log = TestLog::new("lrk_status_row_keeps_every_indicator_at_120_columns");
     let mut session = busy_live_session();
-    let indicators = ["halts prevented", "changes recorded", " MB", "Context: "];
+    let indicators = ["halts prevented", "changes recorded", " MB", "% ctx"];
     let shows_indicators = |row: &str| indicators.iter().all(|i| row.contains(i));
     for width in [160, 120] {
         let row = footer_at(&mut session, width);

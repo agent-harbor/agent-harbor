@@ -3066,8 +3066,12 @@ impl LlmApiProxy {
         // Record request metrics
         self.metrics.record_request_start(&request).await;
 
+        // The waits the proxy absorbs inside this request, kept here (not in
+        // the response) so a request that ends in an error still reports
+        // them on its span.
+        let mut wait_timing = RequestWaitTiming::default();
         let result = match request.mode {
-            ProxyMode::Live => self.handle_live_request(&request).await,
+            ProxyMode::Live => self.handle_live_request(&request, &mut wait_timing).await,
             ProxyMode::Scenario => self.handle_scenario_request(&request).await,
         };
 
@@ -3093,7 +3097,39 @@ impl LlmApiProxy {
             if let Ok(response) = &result {
                 span.set_attribute("http.response.status_code", i64::from(response.status));
             }
-            telemetry.emit(span);
+            // What the provider answered, before any note was added: the
+            // streamed events, or the JSON document.
+            let response_body = match &result {
+                Ok(response) => match response.provider_sse_data() {
+                    Some(sse) => sse.as_bytes().to_vec(),
+                    None => serde_json::to_vec(response.provider_payload()).unwrap_or_default(),
+                },
+                Err(_) => Vec::new(),
+            };
+            // The session's prompt-cache stream, keyed by a hash of its key:
+            // the key itself never sits in telemetry state.
+            let cache_stream = Self::extract_api_key_from_headers(&request.headers)
+                .map(|key| crate::metrics::credential_account_attribute(&key, true))
+                .unwrap_or_default();
+            let exchange = crate::metrics::LlmExchange {
+                dialect: match request.client_format {
+                    ApiFormat::Anthropic => ah_llm_cost::UsageDialect::AnthropicMessages,
+                    ApiFormat::OpenAI => ah_llm_cost::UsageDialect::OpenAiChatCompletions,
+                    ApiFormat::OpenAIResponses => ah_llm_cost::UsageDialect::OpenAiResponses,
+                },
+                provider_host: None,
+                request: Some(&request.payload),
+                request_model: request.payload.get("model").and_then(|m| m.as_str()),
+                response_body: &response_body,
+                latency: duration,
+                waits: &wait_timing.intervals,
+                credential_account: result
+                    .as_ref()
+                    .ok()
+                    .and_then(|response| response.serving_credential_account.as_deref()),
+                cache_stream: &cache_stream,
+            };
+            self.metrics.export(telemetry, span, &exchange);
         }
 
         // The metrics above describe the provider's response; the note is
@@ -3107,7 +3143,11 @@ impl LlmApiProxy {
     }
 
     /// Handle a live API request (route to real providers)
-    async fn handle_live_request(&self, request: &ProxyRequest) -> Result<ProxyResponse> {
+    async fn handle_live_request(
+        &self,
+        request: &ProxyRequest,
+        wait_timing: &mut RequestWaitTiming,
+    ) -> Result<ProxyResponse> {
         // Try local backends first (if configured).
         if let Some(backend_router) = &self.backend_router {
             if let Some(model) = request.payload.get("model").and_then(|m| m.as_str()) {
@@ -3199,7 +3239,6 @@ impl LlmApiProxy {
         // credential/rate-limit wait durations the proxy absorbs transparently
         // are accumulated here so model-wait vs proxy-wait is derivable
         // downstream (Session-Analytics M0 agent-wait-time capture).
-        let mut wait_timing = RequestWaitTiming::default();
         // Track the credentials account that actually served the request so PM1
         // per-subscription attribution is per-request (reflecting any mid-request
         // switch). Only the auto-switch path resolves an account.
@@ -3211,7 +3250,7 @@ impl LlmApiProxy {
                         &provider,
                         converted_request,
                         request.client_format,
-                        &mut wait_timing,
+                        wait_timing,
                     )
                     .await
                 {
@@ -3222,7 +3261,7 @@ impl LlmApiProxy {
                         wait,
                         ..
                     }) => {
-                        self.metrics.record_request_wait(request, &wait_timing).await;
+                        self.metrics.record_request_wait(request, wait_timing).await;
                         return Ok(session_parked_response(
                             request.client_format,
                             &account,
@@ -3242,7 +3281,7 @@ impl LlmApiProxy {
                         request.client_format,
                         OverloadAccounting {
                             budget: &mut crate::overload::OverloadRetry::new(self.overload_policy),
-                            timing: &mut wait_timing,
+                            timing: wait_timing,
                         },
                     )
                     .await?,
@@ -3253,14 +3292,15 @@ impl LlmApiProxy {
         // Surface the structured proxy-wait so it is captured (not discarded to
         // logs, the prior behavior). The metrics collector is the proxy-side
         // sink; the emitted `LlmApiCallData` carries the same fields.
-        self.metrics.record_request_wait(request, &wait_timing).await;
+        self.metrics.record_request_wait(request, wait_timing).await;
 
         // Convert response back to client's expected format
         let mut final_response = self.convert_response_for_client(response, request).await?;
         // Stamp the serving account onto the response so the capture layer can
         // emit it on the `LlmApiCallData` (Platform-Analytics PM1).
         final_response.serving_credential_account = serving_credential_account;
-        final_response.rate_limit_absorbed = wait_timing.prevented_halts.rate_limit_absorbed;
+        final_response.rate_limit_absorbed =
+            wait_timing.prevented_halts.rate_limit_absorbed.clone();
 
         Ok(final_response)
     }
@@ -5375,6 +5415,10 @@ pub struct RequestWaitTiming {
     /// counts (Session-Analytics M1, see
     /// `specs/Prevented-Halts-Metric.md`).
     pub prevented_halts: PreventedHaltEvidence,
+    /// Each wait above as a wall-clock interval, in the order it happened:
+    /// the `ah.proxy.credential_wait` / `ah.proxy.rate_limit_wait` child
+    /// spans of the request's LLM span (`specs/OpenTelemetry-Observability-Export.md`).
+    pub intervals: Vec<crate::metrics::WaitInterval>,
 }
 
 /// Objective prevented-halt evidence the proxy accumulates while recovering a
@@ -5417,14 +5461,24 @@ pub struct RateLimitAbsorbed {
 }
 
 impl RequestWaitTiming {
-    /// Record additional credential-rotation wait.
+    /// Record additional credential-rotation wait that has just ended (the
+    /// switch paths call this with the elapsed time of the switch).
     pub fn add_credential_wait(&mut self, d: Duration) {
         self.credential_wait_ms = self.credential_wait_ms.saturating_add(d.as_millis() as u64);
+        self.intervals.push(crate::metrics::WaitInterval::ended_now(
+            crate::metrics::WaitPhase::Credential,
+            d,
+        ));
     }
 
-    /// Record additional rate-limit-absorb wait.
+    /// Record additional rate-limit-absorb wait that starts now: every
+    /// caller records the hold and then sleeps for exactly `d`.
     pub fn add_rate_limit_wait(&mut self, d: Duration) {
         self.rate_limit_wait_ms = self.rate_limit_wait_ms.saturating_add(d.as_millis() as u64);
+        self.intervals.push(crate::metrics::WaitInterval::starting_now(
+            crate::metrics::WaitPhase::RateLimit,
+            d,
+        ));
     }
 
     /// Record a successful transparent credential rotation (objective evidence
@@ -8200,6 +8254,8 @@ mod otel_trace_propagation_tests {
             max_export_batch_size: 64,
             scheduled_delay: std::time::Duration::from_millis(50),
             export_timeout: std::time::Duration::from_secs(5),
+            vendor: ah_otel::VendorProfile::Generic,
+            status: None,
         })
         .unwrap();
         let emitter = TelemetryEmitter::new(

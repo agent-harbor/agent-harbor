@@ -240,6 +240,7 @@ import type {
   PlatformAnalyticsPayload,
   PromptFeedPayload,
   SessionPromptResponse,
+  DeleteSessionRequest,
   SessionRecordingQuery,
   SessionRecordingResponse,
   SessionSeekRequest,
@@ -1403,6 +1404,16 @@ export class ApiClient {
   }
 
   /**
+   * Tells the server the operator is looking at the session now
+   * (`PUT /api/v1/sessions/{id}/viewing`, no body; specs/REST-Service/API.md
+   * § Viewing heartbeat): its Manager holds the session's waiting item for 60 s
+   * after the last one. A surface sends it every 20 s while the item is visible.
+   */
+  async putSessionViewing(id: string): Promise<void> {
+    await this.request<unknown>(`/sessions/${encodeURIComponent(id)}/viewing`, { method: 'PUT' });
+  }
+
+  /**
    * Gets tracked branch maintenance status for image-backed starting points.
    *
    * This exposes configured tracked refs plus any in-flight refresh and last
@@ -1456,15 +1467,21 @@ export class ApiClient {
   }
 
   /**
-   * Cancels a session immediately.
+   * Cancels a session immediately and deletes it.
    *
-   * Terminates the session without waiting for graceful shutdown.
+   * Terminates the session without waiting for graceful shutdown. Deleting is
+   * the only way to abandon a session; for a sub-session, `reason` is
+   * delivered to the agent that launched it.
    *
    * @param id - Session ID
+   * @param reason - Optional reason, sent as the request's JSON body
    */
-  async cancelSession(id: string): Promise<void> {
+  async cancelSession(id: string, reason?: string): Promise<void> {
+    // `request` labels a body JSON; no reason sends no body at all.
+    const body: DeleteSessionRequest | undefined = reason === undefined ? undefined : { reason };
     await this.request(`/sessions/${id}`, {
       method: 'DELETE',
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
   }
 

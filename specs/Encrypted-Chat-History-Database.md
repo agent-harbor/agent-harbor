@@ -44,7 +44,11 @@ item 5 is addressed by encrypting `daemon.sqlite` (SDS3,
    are indexed.
 5. ☐ Open (SDS3). **Plaintext copies.** Coding sessions are indexed from
    `session_events.payload` and `task_launch_params.prompt`, which remain
-   plaintext in `daemon.sqlite`, as does `channel_messages.content`.
+   plaintext in `daemon.sqlite`, as do `channel_messages.content` and the
+   task prompt and first-prompt title of each recording's summary in
+   `recording_summaries`
+   ([Session-Activity-States.md § Recording summaries are kept as recordings are written](Session-Activity-States.md#recording-summaries-are-kept-as-recordings-are-written);
+   operator decision, 2026-11-11).
 
 ---
 
@@ -1007,7 +1011,11 @@ push` uses), opens it with the unlocked vault (non-interactively:
   `AH_VAULT_PASSPHRASE`, the passphrase file or the OS keystore) and reads
   its cookies' creation times. When the relay cannot be reached, the copy this
   device last synced is used and a note says so. Refresh:
-  `ah credentials pull`.
+  `ah credentials pull`. A device-bound session (Google hosts, so every
+  Gemini profile) is never pushed
+  ([Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md), sync
+  policy by tier), so the vault holds no copy of it and a note says so; its
+  only comparison is the source browser.
 - **The source browser.** `ah browser-profiles import-cookies` records where
   the cookies came from as `sourceBrowserProfile` in the profile's
   `metadata.json` ([Agent-Browser-Profiles.md](Agent-Browsers/Agent-Browser-Profiles.md)).

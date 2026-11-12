@@ -106,6 +106,7 @@ mod task_names {
     pub(super) const BRANCH_MAINTENANCE: &str = "branch maintenance worker";
     pub(super) const FEEDBACK_DELIVERY_RECOVERY: &str = "feedback delivery recovery";
     pub(super) const INBOX_CACHE_EXPIRY_NOTIFIER: &str = "inbox cache-expiry notifier";
+    pub(super) const MANAGER_EVALUATION_SCHEDULER: &str = "manager evaluation scheduler";
 }
 
 /// Prefix used when announcing the server's listening port.
@@ -370,6 +371,16 @@ impl Server {
             );
         }
 
+        // Inbox Prioritization M6: the Manager's evaluation scheduler
+        // (`specs/Manager-Agent.md` § The evaluation scheduler). Started only
+        // when the server was given a Manager LLM.
+        if let Some(scheduler) = crate::evaluation_scheduler::start_evaluation_scheduler(&state) {
+            dependency_tasks.push(
+                task_names::MANAGER_EVALUATION_SCHEDULER,
+                scheduler.abort_handle(),
+            );
+        }
+
         // Enabled-Practices EP17: the workspace feed's commit sweep. A startup
         // pass, then one per `workspace_feed_sweep_interval`: the tracked
         // branches of every enrolled workspace's repositories, from the
@@ -592,9 +603,14 @@ impl Server {
         // reaper scheduled task before constructing the Runner so the
         // dispatcher's SystemTaskHandler short-circuit kicks in on the
         // first daily fire.  Idempotent on restart.
-        if let Err(err) = crate::scheduled_task_system_handlers::ensure_audit_log_reap_seeded(
-            state.background_db.pool(),
-            crate::scheduled_task_system_handlers::DEFAULT_RETENTION_DAYS,
+        // Boxed: this boot future is built on the caller's stack before it
+        // is boxed, and every byte an inline sub-future adds to it counts
+        // against a test thread's stack.
+        if let Err(err) = Box::pin(
+            crate::scheduled_task_system_handlers::ensure_audit_log_reap_seeded(
+                state.background_db.pool(),
+                crate::scheduled_task_system_handlers::DEFAULT_RETENTION_DAYS,
+            ),
         )
         .await
         {
@@ -624,7 +640,9 @@ impl Server {
             // spawned before the server binds, so it has no port to call.
             let dispatcher = crate::scheduled_launch::AdmittingFireDispatcher::new(state.clone())
                 .with_system_task_handler(system_task_handler);
-            let clock = ah_scheduled_tasks_runtime::SystemClock::new();
+            // The handlers' clock: `next_fire_at` they write and the
+            // Runner's due query read one "now".
+            let clock = std::sync::Arc::clone(&state.scheduled_tasks_clock);
             let cfg = ah_scheduled_tasks_runtime::RunnerConfig {
                 poll_interval: std::time::Duration::from_secs(5),
                 log_tag: Some("scheduled-tasks-runner".to_string()),
@@ -1539,6 +1557,13 @@ impl Server {
             // GET /inbox - the waiting items in the next-item selector's order
             // (specs/Inbox-Prioritization.md § "Next-Item Selector")
             .route("/inbox", get(handlers::inbox::get_inbox))
+            // POST/DELETE /inbox/items/:itemId/claim - a Manager's claim on
+            // a waiting item (specs/REST-Service/API.md § Claim an inbox item)
+            .route(
+                "/inbox/items/:item_id/claim",
+                post(handlers::inbox::claim_inbox_item)
+                    .delete(handlers::inbox::release_inbox_item_claim),
+            )
             // Federated-Remote-Daemon M2: the coarse lifecycle feed a local
             // daemon follows for its index of this server's sessions.
             .route(
@@ -1605,6 +1630,17 @@ impl Server {
             )
             // Session-Analytics M5 — Analytics screen rollups
             .route("/analytics", get(handlers::analytics::get_analytics))
+            // OpenTelemetry export health (OpenTelemetry-Observability-Export
+            // M5): the host's exporter status and the canary self-test, both
+            // host-administrator only. See handlers/telemetry_otel.rs.
+            .route(
+                "/telemetry/otel/status",
+                get(handlers::telemetry_otel::get_otel_status),
+            )
+            .route(
+                "/telemetry/otel/test-export",
+                post(handlers::telemetry_otel::post_otel_test_export),
+            )
             .route(
                 "/sessions/:id/moments",
                 post(handlers::sessions::create_session_moment),
@@ -1676,6 +1712,11 @@ impl Server {
             )
             // Session control
             .route("/sessions/:id/stop", post(handlers::sessions::stop_session))
+            // The operator is looking at the session: hold its waiting item.
+            .route(
+                "/sessions/:id/viewing",
+                put(handlers::inbox::put_session_viewing),
+            )
             .route(
                 "/sessions/:id/pause",
                 post(handlers::sessions::pause_session),
@@ -1958,7 +1999,7 @@ impl Server {
                 post(handlers::executor_enrollment::self_enroll),
             )
             // Fleet Connect M1 — widen an owner-scoped enrollment to a team
-            // the caller is a live member of (`ah enroll share --team <id>`).
+            // the caller is a live member of (`ah login share --team <id>`).
             .route(
                 "/executors/:id/share",
                 post(handlers::executor_enrollment::share_executor),
@@ -4283,6 +4324,9 @@ fn llm_proxy_routes() -> Router<AppState> {
             "/llm-proxy/registration",
             get(handlers::llm_proxy::get_registration).put(handlers::llm_proxy::put_registration),
         )
+        // LRC-AREQ1: the remote proxy's usage records, forwarded on the
+        // sessions' event streams.
+        .route("/llm-proxy/usage", post(handlers::llm_proxy::post_usage))
 }
 
 /// The account limits dashboard's routes, relative to `/api/v1`

@@ -152,6 +152,10 @@ pub async fn append_recording(
     )
     .await
     .map_err(IntoResponse::into_response)?;
+    // A deleted session's recording is not taken again: `410`, which its
+    // origin daemon reads as "stop", rather than the `404` it answers by
+    // registering the session again.
+    crate::session_deletion::refuse_deleted(&state, &session_id).await?;
     require_recording_session(&state, &tenant_ctx, &session_id)
         .await
         .map_err(|e| refused_by_status(&session_id, e.into_response()))?;
@@ -659,6 +663,7 @@ pub async fn finalize_recording(
     )
     .await
     .map_err(IntoResponse::into_response)?;
+    crate::session_deletion::refuse_deleted(&state, &session_id).await?;
     require_recording_session(&state, &tenant_ctx, &session_id)
         .await
         .map_err(IntoResponse::into_response)?;
@@ -796,7 +801,8 @@ struct AppendRequest {
     expected_frame_count: Option<usize>,
 }
 
-pub(crate) struct ValidatedFrameBatch {
+/// A frame batch [`validate_length_prefixed_frames`] accepted.
+pub struct ValidatedFrameBatch {
     records: Vec<Record>,
     frame_count: usize,
     #[allow(dead_code)] // parsed for completeness; downstream consumer pending
@@ -906,8 +912,10 @@ fn parse_legacy_frames(value: serde_json::Value) -> ServerResult<Vec<u8>> {
 }
 
 /// Decode and validate a `length || record_bytes` concatenation produced by the
-/// upstream uploader. The length prefix is u32 little-endian.
-pub(crate) fn validate_length_prefixed_frames(
+/// upstream uploader. The length prefix is u32 little-endian. Public so the
+/// uploader's integration tests check their batches with the hub's own rule
+/// (the agent events of a batch run on, ending at its `last_event_seq`).
+pub fn validate_length_prefixed_frames(
     buf: &[u8],
     expected_frame_count: Option<usize>,
     expected_last_event_seq: Option<u64>,

@@ -621,6 +621,47 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
                 timestamp: 1_800_000_000_000,
             }),
         ),
+        (
+            "LlmUsage",
+            SessionEvent::LlmUsage(SessionLlmUsageEvent {
+                request_id: b"request_id".to_vec(),
+                role: b"role".to_vec(),
+                model: b"model".to_vec(),
+                usage: Some(std::sync::Arc::new(token_usage())),
+                estimated: true,
+                source: b"source".to_vec(),
+                account: Some(b"account".to_vec()),
+                window_headers: Some(b"{\"window\":\"1\"}".to_vec()),
+                session_id: Some(b"session_id".to_vec()),
+                provider_host: Some(b"provider_host".to_vec()),
+                started_at_ms: 1001,
+                completed_at_ms: 1002,
+                timestamp: 1003,
+                // JSON only: the shipped SSZ layout has no such field, so an
+                // SSZ round trip reads 0 (see
+                // `the_first_usage_time_is_json_only_and_keeps_the_pinned_layout`).
+                first_usage_at_ms: 0,
+            }),
+        ),
+        (
+            "AgentSessionReport",
+            SessionEvent::AgentSessionReport(SessionAgentSessionReportEvent {
+                agent: b"agent".to_vec(),
+                native_session_id: b"native_session_id".to_vec(),
+                total_cost_micro_usd: Some(1_234_567),
+                resumed: true,
+                timestamp: 1_800_000_000_000,
+                source: b"source".to_vec(),
+            }),
+        ),
+        (
+            "LlmUsageTiming",
+            SessionEvent::LlmUsageTiming(SessionLlmUsageTimingEvent {
+                request_id: b"request_id".to_vec(),
+                first_usage_at_ms: 1004,
+                timestamp: 1003,
+            }),
+        ),
     ]
 }
 
@@ -723,6 +764,128 @@ fn variants_the_golden_lacks_come_after_every_one_it_has() {
             );
         }
     }
+}
+
+/// `SessionLlmUsageEvent::first_usage_at_ms` (the spending rate's start,
+/// `specs/LLM-Request-Capture.md` LRC-AREQ2) was added after the variant
+/// shipped in fleet pin 48a07b0ca, so it must not change the SSZ bytes: a
+/// record that knows its first-usage time writes exactly what the pinned
+/// build wrote for the same record, and the pinned build's bytes read back
+/// with the time unknown (0). Its JSON form carries it as an optional key.
+#[test]
+fn the_first_usage_time_is_json_only_and_keeps_the_pinned_layout() {
+    let pinned = golden()
+        .into_iter()
+        .find(|(name, _)| name == "LlmUsage")
+        .map(|(_, bytes)| bytes)
+        .expect("the golden pins LlmUsage (fleet pin 48a07b0ca)");
+    let Some((_, SessionEvent::LlmUsage(mut record))) =
+        samples().into_iter().find(|(name, _)| *name == "LlmUsage")
+    else {
+        panic!("a LlmUsage sample");
+    };
+    record.first_usage_at_ms = 1004;
+    let timed = SessionEvent::LlmUsage(record.clone());
+    assert_eq!(
+        to_hex(&timed.as_ssz_bytes()),
+        to_hex(&pinned),
+        "the first-usage time changed the shipped SSZ layout"
+    );
+    let SessionEvent::LlmUsage(decoded) =
+        SessionEvent::from_ssz_bytes(&timed.as_ssz_bytes()).expect("decode")
+    else {
+        panic!("decodes as LlmUsage");
+    };
+    assert_eq!(decoded.first_usage_at_ms, 0, "SSZ does not carry it");
+
+    let json = serde_json::to_value(&timed).expect("JSON");
+    assert_eq!(json["firstUsageAtMs"], 1004);
+    let back: SessionEvent = serde_json::from_value(json.clone()).expect("JSON back");
+    assert_eq!(back, timed, "JSON carries it");
+    // A record of a producer that predates it reads with the time unknown.
+    let mut older = json;
+    older.as_object_mut().expect("object").remove("firstUsageAtMs");
+    let SessionEvent::LlmUsage(older) = serde_json::from_value(older).expect("older JSON") else {
+        panic!("decodes as LlmUsage");
+    };
+    assert_eq!(older.first_usage_at_ms, 0);
+}
+
+/// A runner's task-manager connection carries a record's first-usage time in
+/// a `LlmUsageTiming` carrier sent just before it, which the connection's
+/// reader folds into the record (`specs/LLM-Request-Capture.md` LRC-AREQ2
+/// "Spending rate"; the frame numbering that keeps an older reader from
+/// seeing it is `ah_core::task_manager_wire`'s): the record bytes stay the
+/// pinned build's, the carrier is a variant the pinned build lacks, and the
+/// reader of this build restores the time and passes no carrier on. A record
+/// without its carrier (an older runner) passes on with the time unknown,
+/// and a carrier whose record does not follow sets nothing on another
+/// record. The carrier's bytes are pinned too, for the base-build check of
+/// an older daemon.
+#[test]
+fn the_usage_timing_carrier_round_trips_over_ssz() {
+    let Some((_, SessionEvent::LlmUsage(mut record))) =
+        samples().into_iter().find(|(name, _)| *name == "LlmUsage")
+    else {
+        panic!("a LlmUsage sample");
+    };
+    record.first_usage_at_ms = 1004;
+    let timed = SessionEvent::LlmUsage(record.clone());
+    let sent = vec![timed.usage_timing_carrier().expect("a carrier"), timed];
+    assert!(
+        matches!(sent[0], SessionEvent::LlmUsageTiming(_)),
+        "{sent:?}"
+    );
+    let pinned = golden()
+        .into_iter()
+        .find(|(name, _)| name == "LlmUsage")
+        .map(|(_, bytes)| bytes)
+        .expect("the pinned LlmUsage bytes");
+    assert_eq!(
+        sent[1].as_ssz_bytes(),
+        pinned,
+        "the record keeps the pinned bytes"
+    );
+    assert!(
+        golden().iter().all(|(name, _)| name != "LlmUsageTiming"),
+        "the carrier is new since the pin, so the pinned build drops it"
+    );
+    // What the hop's reader of this build decodes and keeps.
+    let mut fold = UsageTimingFold::default();
+    let received: Vec<SessionEvent> = sent
+        .iter()
+        .map(|event| SessionEvent::from_ssz_bytes(&event.as_ssz_bytes()).expect("decode"))
+        .filter_map(|event| fold.fold(event))
+        .collect();
+    assert_eq!(received, vec![SessionEvent::LlmUsage(record.clone())]);
+    // An older runner sends the record alone.
+    let mut older = record.clone();
+    older.first_usage_at_ms = 0;
+    let alone = SessionEvent::from_ssz_bytes(&SessionEvent::LlmUsage(older.clone()).as_ssz_bytes())
+        .expect("decode");
+    assert_eq!(
+        fold.fold(alone),
+        Some(SessionEvent::LlmUsage(older.clone()))
+    );
+    // A carrier for another request sets nothing.
+    let mut other = record.clone();
+    other.request_id = b"another".to_vec();
+    let stray = SessionEvent::LlmUsage(other).usage_timing_carrier().expect("a carrier");
+    assert_eq!(fold.fold(stray), None);
+    assert_eq!(
+        fold.fold(SessionEvent::LlmUsage(older.clone())),
+        Some(SessionEvent::LlmUsage(older))
+    );
+    // A record without a time, or without a request id, goes alone.
+    let mut untimed = record.clone();
+    untimed.first_usage_at_ms = 0;
+    assert_eq!(SessionEvent::LlmUsage(untimed).usage_timing_carrier(), None);
+    let mut anonymous = record;
+    anonymous.request_id.clear();
+    assert_eq!(
+        SessionEvent::LlmUsage(anonymous).usage_timing_carrier(),
+        None
+    );
 }
 
 /// Appends the variants the golden lacks, under the header named by

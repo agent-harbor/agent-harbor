@@ -71,7 +71,7 @@ use ah_notification_routing::{
     ChildSessionStatus, STATUS_FINISHED, STATUS_RECLAIMED, SessionLifecycle, TerminalOutcome,
     lifecycle_of_status,
 };
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// The status a run's session row carries while it is going.
 const STATUS_RUNNING: &str = "running";
@@ -120,6 +120,25 @@ pub struct RunSessions {
     /// remembering to finish the children first — which is a list that grows
     /// with every `?` added between registration and the reviewer loop.
     reviewers: std::sync::Mutex<Vec<String>>,
+    /// When a write through this handle last gave up on the database's write
+    /// lock. Every later write that is not a run's end is skipped for
+    /// [`WRITE_SUSPENSION`] after it ([`Self::writes_suspended`]): each would
+    /// wait out the same bound on the same lock, and a launch that makes a
+    /// dozen writes before its agent starts would spend a dozen bounds finding
+    /// out what the first said. The suspension ends, so a lock that was only
+    /// busy for a few seconds does not cost the run its owner pid, workspace
+    /// record and status for the rest of its life.
+    lock_timed_out_at: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Launch baselines still being captured after the launch stopped waiting
+    /// for them (`specs/CLI/session.md` § "Capture cost"), by session id. The
+    /// session's end finishes its capture before it records the end.
+    pending_baselines:
+        std::sync::Mutex<HashMap<String, ah_rest_server::session_git::PendingBaseline>>,
+    /// How long a launch registered through this handle waits for its Git
+    /// baseline before its agent starts; `None` (the default) waits for all of
+    /// it. Set only by a launch that also ends its session through this
+    /// handle ([`Self::wait_for_launch_baselines_at_most`]).
+    launch_baseline_wait: Option<Duration>,
 }
 
 /// What a run's session row records about the work the run is.
@@ -183,7 +202,110 @@ pub struct LaunchRunDescriptor<'a> {
 /// lock (`docs/Database-Migrations.md` § Concurrent SQLite opens). Every
 /// `RunSessions::open` is bounded, `ah review`'s included: a first open whose
 /// genesis migration outlasts it goes on without the row and says so.
+/// How long writes that are not a run's end stay skipped after one gave up on
+/// the database lock ([`RunSessions::writes_suspended`]).
+const WRITE_SUSPENSION: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How many times a run's terminal status write is tried while the lock is
+/// held. It is the one write whose loss leaves the row `running` (and holding
+/// its `--name`) until a daemon restart, so it gets [`LAUNCH_DATABASE_LOCK_WAIT`]
+/// this many times over.
+const TERMINAL_WRITE_ATTEMPTS: usize = 3;
+
+/// How long a launch waits for the local daemon to start or accept it before it
+/// goes on without it. The underlying waits (spawn lock, readiness, connect
+/// retries) add up to two minutes, which a daemon stuck on its own database lock
+/// or migration spends in full while the user sees a blank terminal.
+pub(crate) const LAUNCH_DAEMON_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Run `wait`, a launch's wait on the local daemon, for at most
+/// [`LAUNCH_DAEMON_WAIT`]. On expiry the launch is told on the terminal and in
+/// the log which wait it gave up on and the likeliest cause, and `None` comes
+/// back so the launch goes on without the daemon.
+pub(crate) async fn within_launch_daemon_wait<T>(
+    what: &str,
+    wait: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    within_daemon_wait(LAUNCH_DAEMON_WAIT, what, wait).await
+}
+
+/// [`within_launch_daemon_wait`] with the bound given, so a test need not wait
+/// out the launch's.
+async fn within_daemon_wait<T>(
+    bound: std::time::Duration,
+    what: &str,
+    wait: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    match tokio::time::timeout(bound, wait).await {
+        Ok(done) => Some(done),
+        Err(_elapsed) => {
+            let text = format!(
+                "{what} did not finish within {}s; the daemon is probably busy on its own \
+                 database (daemon.sqlite is write-locked) or migrating it. The launch goes on \
+                 without it.",
+                bound.as_secs()
+            );
+            warn!(
+                component = "ah-cli",
+                operation = "launch_daemon_wait",
+                "{text}"
+            );
+            let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("ah: {text}\n"));
+            None
+        }
+    }
+}
+
 pub(crate) const LAUNCH_DATABASE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// [`LAUNCH_DATABASE_LOCK_WAIT`], which `AH_LAUNCH_DB_WAIT_SECS` may raise.
+///
+/// The five seconds are a decision about a person at a terminal: a launch that
+/// cannot reach the daemon database in that time goes on without it rather
+/// than appear to hang. A test suite is not a person at a terminal. Running
+/// ~22k tests in parallel, each creating and migrating *its own* database in
+/// its own temp directory, makes a first open take longer than five seconds
+/// for reasons that have nothing to do with the behaviour under test, and
+/// fourteen `ah-cli` cases failed on exactly that on a loaded runner --
+/// `Option::unwrap()` on the `None` an exhausted bound returns, not on
+/// anything the test asserts.
+///
+/// So the bound stays a product decision and the harness raises its own copy
+/// (`scripts/run-test-suite.sh`). The constant remains the default, which is
+/// what `queue_forwarder::the_forwarding_deadline_is_the_launch_bound` pins to
+/// `QUEUE_WRITE_DEADLINE`: the policy is pinned, the escape hatch is not part
+/// of it.
+pub(crate) fn launch_database_lock_wait() -> std::time::Duration {
+    std::env::var("AH_LAUNCH_DB_WAIT_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(LAUNCH_DATABASE_LOCK_WAIT)
+}
+
+/// How a run ended without reaching an outcome of its own: the two dormant
+/// statuses of `specs/Session-Activity-States.md` § A stop or a lost
+/// execution does not end a session (NI-OD5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DormantEnd {
+    /// Somebody decided the run stops (a stop signal the launch received):
+    /// `stopped`.
+    Stopped,
+    /// The run's execution was lost without anyone deciding it (the launch
+    /// lost its terminal): `interrupted`.
+    Interrupted,
+}
+
+impl DormantEnd {
+    /// The `sessions.status` this end writes.
+    pub fn status(self) -> &'static str {
+        match self {
+            Self::Stopped => "stopped",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
 
 impl RunSessions {
     /// Open the caller's daemon database, creating and migrating it if needed.
@@ -217,10 +339,10 @@ impl RunSessions {
         }
         let url = format!("sqlite:{}", path.display());
         // Bounded: the run goes on without its row rather than wait on another
-        // process's migration (`LAUNCH_DATABASE_LOCK_WAIT`).
+        // process's migration (`launch_database_lock_wait`).
         match DatabaseManager::with_path_and_migration_lock_wait(
             &url,
-            ah_local_db::MigrationLockWait::AtMost(LAUNCH_DATABASE_LOCK_WAIT),
+            ah_local_db::MigrationLockWait::AtMost(launch_database_lock_wait()),
         )
         .await
         {
@@ -229,6 +351,9 @@ impl RunSessions {
                 database_path: path.clone(),
                 run_id: run_id.to_string(),
                 reviewers: std::sync::Mutex::new(Vec::new()),
+                lock_timed_out_at: std::sync::Mutex::new(None),
+                pending_baselines: std::sync::Mutex::default(),
+                launch_baseline_wait: None,
             }),
             Err(error) => {
                 Self::complain(format_args!(
@@ -249,12 +374,22 @@ impl RunSessions {
     /// [`crate::session_progress::ProgressChannel::with_queue`].
     pub async fn with_database_path(path: &Path, run_id: &str) -> Option<Self> {
         let url = format!("sqlite:{}", path.display());
-        match DatabaseManager::with_path(&url).await {
+        // Bounded like [`Self::open`]: this is also how a run's end settles an
+        // unrecorded launch's row, which must not wait out the pool's 60 s.
+        match DatabaseManager::with_path_and_migration_lock_wait(
+            &url,
+            ah_local_db::MigrationLockWait::AtMost(launch_database_lock_wait()),
+        )
+        .await
+        {
             Ok(db) => Some(Self {
                 db,
                 database_path: path.to_path_buf(),
                 run_id: run_id.to_string(),
                 reviewers: std::sync::Mutex::new(Vec::new()),
+                lock_timed_out_at: std::sync::Mutex::new(None),
+                pending_baselines: std::sync::Mutex::default(),
+                launch_baseline_wait: None,
             }),
             Err(error) => {
                 Self::complain(format_args!(
@@ -406,11 +541,9 @@ impl RunSessions {
                     // origin its reviewers could not raise feedback requests.
                     if let Err(error) = crate::task::record_cli_task_origin(&tasks, &task_id).await
                     {
-                        warn!(
-                            component = "ah-cli",
-                            operation = "review_session",
-                            run_id = %self.run_id,
-                            "could not record the review run's origin channel: {error:#}"
+                        self.write_failed(
+                            "record the review run's origin channel",
+                            &format_args!("{error:#}"),
                         );
                     }
                     Some(self.run_id.clone())
@@ -419,11 +552,9 @@ impl RunSessions {
                     // Not fatal, and not silent: the session row is still worth
                     // writing without a task, because the id resolving matters
                     // more than the prompt being rendered.
-                    warn!(
-                        component = "ah-cli",
-                        operation = "review_session",
-                        run_id = %self.run_id,
-                        "could not record the review run's task row: {error:#}"
+                    self.write_failed(
+                        "record the review run's task row",
+                        &format_args!("{error:#}"),
                     );
                     None
                 }
@@ -441,7 +572,8 @@ impl RunSessions {
             priority: descriptor.priority,
             ..blank_record(&self.run_id)
         };
-        if let Err(error) = self.write_session(&record, "the run's parent session").await {
+        if let Err(error) = self.write_session_with(&record, "the run's parent session", true).await
+        {
             // The name was taken between the check above and this write. The
             // store wrote no session row; the task row this registration
             // created for it goes too, so a refused launch leaves nothing.
@@ -471,7 +603,7 @@ impl RunSessions {
         // autoincrement rather than the run id: a detached run registers twice
         // (launcher, then child) and an unguarded insert would leave two rows
         // for one session.
-        if has_task && !already_recorded {
+        if has_task && !already_recorded && !self.writes_suspended("the launch parameters") {
             let vcs = launch_vcs(repo_root).await;
             let launch = TaskLaunchParamsRecord {
                 id: 0,
@@ -489,11 +621,9 @@ impl RunSessions {
                 codex_workspace: None,
             };
             if let Err(error) = self.db.create_task_record(&launch).await {
-                warn!(
-                    component = "ah-cli",
-                    operation = "review_session",
-                    run_id = %self.run_id,
-                    "could not record the review run's launch parameters: {error:#}"
+                self.write_failed(
+                    "record the review run's launch parameters",
+                    &format_args!("{error:#}"),
                 );
             }
         }
@@ -852,12 +982,19 @@ impl RunSessions {
 
     /// Mark the run `stopped`: it was stopped from outside (a signal asked the
     /// process that owns it to terminate) before it could reach an outcome of
-    /// its own — the status `ah session stop` and the daemon's startup sweep
-    /// write for the same fact. Its children are settled first, as for
-    /// [`Self::finish_run`] with released resources.
+    /// its own — the status `ah session stop` writes for the same fact. Its
+    /// children are settled first, as for [`Self::finish_run`] with released
+    /// resources.
     pub async fn stop_run(&self) {
+        self.end_run_dormant(DormantEnd::Stopped).await;
+    }
+
+    /// End the run without an outcome of its own, in the dormant status
+    /// `end` names ([`DormantEnd`]). Its children are settled first, as for
+    /// [`Self::finish_run`] with released resources.
+    pub async fn end_run_dormant(&self, end: DormantEnd) {
         self.settle_unfinished_reviewers(true).await;
-        self.set_status(&self.run_id.clone(), "stopped", true).await;
+        self.set_status(&self.run_id.clone(), end.status(), true).await;
     }
 
     /// Settle every registered reviewer whose row does not yet tell the truth.
@@ -1006,6 +1143,9 @@ impl RunSessions {
     /// Record the pid of the process that owns the run, so an operator reading
     /// the session row can find the detached process the run is living in.
     pub async fn record_owner_pid(&self, pid: u32) {
+        if self.writes_suspended("recording the detached run's owner pid") {
+            return;
+        }
         let tenant = TenantContext::default();
         let sessions = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant);
         let Ok(Some(mut record)) = sessions.get(&self.run_id).await else {
@@ -1013,11 +1153,9 @@ impl RunSessions {
         };
         record.pid_agent = Some(i64::from(pid));
         if let Err(error) = sessions.update(&record).await {
-            warn!(
-                component = "ah-cli",
-                operation = "review_session",
-                run_id = %self.run_id,
-                "could not record the detached run's owner pid: {error:#}"
+            self.write_failed(
+                "record the detached run's owner pid",
+                &format_args!("{error:#}"),
             );
         }
     }
@@ -1044,6 +1182,9 @@ impl RunSessions {
         mount_path: &Path,
         bound_clone: Option<(&Path, &str)>,
     ) {
+        if self.writes_suspended("recording the resolved workspace provider") {
+            return;
+        }
         let tenant = match self.session_tenant(&self.run_id).await {
             Ok(tenant) => tenant,
             Err(error) => {
@@ -1091,13 +1232,20 @@ impl RunSessions {
         );
         record.runtime_config = Some(serde_json::Value::Object(map).to_string());
         if let Err(error) = sessions.update(&record).await {
-            warn!(
-                component = "ah-cli",
-                operation = "review_session",
-                run_id = %self.run_id,
-                "could not record the resolved workspace provider: {error:#}"
+            self.write_failed(
+                "record the resolved workspace provider",
+                &format_args!("{error:#}"),
             );
         }
+    }
+
+    /// Wait at most `wait` for the Git baseline of the launch row this handle
+    /// registers (not its reviewer rows); the rest is captured while the agent
+    /// runs, and this handle's end of the session finishes it first (`specs/CLI/session.md` § "Launch
+    /// wait"). Only for a launch that ends its session through this handle:
+    /// one ended by another process would find its baseline still capturing.
+    pub fn wait_for_launch_baselines_at_most(&mut self, wait: Duration) {
+        self.launch_baseline_wait = Some(wait);
     }
 
     async fn upsert(&self, record: &SessionRecord, what: &str) {
@@ -1112,15 +1260,38 @@ impl RunSessions {
     /// `specs/Session-Handles.md` SH-AREQ5). Every other failure is reported
     /// and the registration goes on, as it always has.
     async fn write_session(&self, record: &SessionRecord, what: &str) -> anyhow::Result<()> {
+        self.write_session_with(record, what, false).await
+    }
+
+    /// [`Self::write_session`]; `launch` is whether the row is the launch's
+    /// own, the one row whose Git baseline wait
+    /// [`Self::wait_for_launch_baselines_at_most`] bounds.
+    async fn write_session_with(
+        &self,
+        record: &SessionRecord,
+        what: &str,
+        launch: bool,
+    ) -> anyhow::Result<()> {
+        if self.writes_suspended(what) {
+            return Ok(());
+        }
         if let Err(error) = self.db.create_session(record).await {
             match error {
                 ah_core::Error::Database(held @ ah_local_db::Error::SessionNameHeld { .. }) => {
                     return Err(held.into());
                 }
-                error => Self::complain(format_args!(
-                    "could not register {what} ({}): {error:#}",
-                    record.id
-                )),
+                error => {
+                    self.note_write_error(&format!("{error:#}"));
+                    Self::complain(format_args!(
+                        "could not register {what} ({}): {error:#}",
+                        record.id
+                    ));
+                    // The row is not there: the Git baseline recorded against
+                    // it would only wait for the same lock.
+                    if self.writes_suspended("the Git baseline of the unregistered session") {
+                        return Ok(());
+                    }
+                }
             }
         }
         let tenant = match self.session_tenant(&record.id).await {
@@ -1131,16 +1302,43 @@ impl RunSessions {
             }
         };
         if let Some(workspace) = record.workspace_path.as_deref() {
-            if let Err(error) = ah_rest_server::session_git::record_start(
-                &ah_local_db::SessionStore::new(self.db.database().pool(), &tenant),
+            let store = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant);
+            // The agent starts after this returns. A launch that ends its
+            // session through this handle waits only up to the launch wait,
+            // so a workspace of hundreds of repositories is captured while
+            // its agent runs (#672); every other launch waits for all of it.
+            let Some(wait) = self.launch_baseline_wait.filter(|_| launch) else {
+                if let Err(error) = ah_rest_server::session_git::record_start(
+                    &store,
+                    Path::new(workspace),
+                    &record.id,
+                )
+                .await
+                {
+                    Self::complain(format_args!(
+                        "could not record the session's Git baseline: {error:#}"
+                    ));
+                }
+                return Ok(());
+            };
+            match ah_rest_server::session_git::record_start_for_launch(
+                store,
                 Path::new(workspace),
                 &record.id,
+                wait,
             )
             .await
             {
-                Self::complain(format_args!(
+                Ok(None) => {}
+                Ok(Some(pending)) => {
+                    self.pending_baselines
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(record.id.clone(), pending);
+                }
+                Err(error) => Self::complain(format_args!(
                     "could not record the session's Git baseline: {error:#}"
-                ));
+                )),
             }
         }
         Ok(())
@@ -1277,7 +1475,86 @@ impl RunSessions {
         }
     }
 
+    /// Record the session's Git end (`session_git::record_end`) and its badge
+    /// attribution, after finishing a launch baseline this handle stopped
+    /// waiting for: the end is diffed against that baseline.
+    async fn freeze_git_inspection(
+        &self,
+        tenant: &TenantContext,
+        store: &ah_local_db::SessionStore,
+        session_id: &str,
+    ) {
+        let pending = self
+            .pending_baselines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id);
+        if let Some(pending) = pending {
+            tracing::info!(
+                session_id,
+                "waiting for the session's Git launch baseline before recording its end"
+            );
+            // The agent has exited; say why the command has not returned yet.
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!(
+                    "ah: finishing this session's Git baseline before recording its changes \
+                     (a workspace of many repositories can take minutes)\n"
+                ),
+            );
+            if let Err(error) = pending.finish().await {
+                Self::complain(format_args!(
+                    "could not record the session's Git baseline: {error:#}"
+                ));
+            }
+        }
+        if let Ok(Some(record)) = store.get(session_id).await {
+            if let Some(workspace) = record.workspace_path.as_deref() {
+                match ah_rest_server::session_git::record_end(
+                    store,
+                    Path::new(workspace),
+                    session_id,
+                )
+                .await
+                {
+                    Ok(events) => self.record_badge_attribution(tenant, session_id, events).await,
+                    Err(error) => Self::complain(format_args!(
+                        "could not freeze the session's Git diff: {error:#}"
+                    )),
+                }
+            }
+        }
+    }
+
+    /// For a session whose terminal status someone else wrote (an operator's
+    /// `ah session stop`), which this handle therefore leaves as it is: finish
+    /// the launch baseline this handle is still capturing, if any, and record
+    /// the end against it. The daemon's own attempt at the end found the
+    /// baseline still capturing and recorded nothing.
+    pub async fn finish_launch_baseline(&self, session_id: &str) {
+        let pending = self
+            .pending_baselines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(session_id);
+        if !pending {
+            return;
+        }
+        let tenant = match self.session_tenant(session_id).await {
+            Ok(tenant) => tenant,
+            Err(error) => {
+                Self::complain(format_args!("could not resolve session tenant: {error:#}"));
+                return;
+            }
+        };
+        let store = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant);
+        self.freeze_git_inspection(&tenant, &store, session_id).await;
+    }
+
     async fn set_status(&self, session_id: &str, status: &str, ended: bool) {
+        if !ended && self.writes_suspended("a session status update") {
+            return;
+        }
         let tenant = match self.session_tenant(session_id).await {
             Ok(tenant) => tenant,
             Err(error) => {
@@ -1287,33 +1564,24 @@ impl RunSessions {
         };
         let store = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant);
         if ended {
-            if let Ok(Some(record)) = store.get(session_id).await {
-                if let Some(workspace) = record.workspace_path.as_deref() {
-                    match ah_rest_server::session_git::record_end(
-                        &store,
-                        Path::new(workspace),
-                        session_id,
-                    )
-                    .await
-                    {
-                        Ok(events) => {
-                            self.record_badge_attribution(&tenant, session_id, events).await
-                        }
-                        Err(error) => Self::complain(format_args!(
-                            "could not freeze the session's Git diff: {error:#}"
-                        )),
-                    }
-                }
-            }
+            self.freeze_git_inspection(&tenant, &store, session_id).await;
         }
         let ended_at = ended.then(|| chrono::Utc::now().to_rfc3339());
-        if let Err(error) = store.update_status(session_id, status, ended_at.as_deref()).await {
-            warn!(
-                component = "ah-cli",
-                operation = "review_session",
-                session_id,
-                status,
-                "could not update the session's status: {error:#}"
+        let mut written = store.update_status(session_id, status, ended_at.as_deref()).await;
+        // The terminal write is retried while the lock is the only thing wrong
+        // with it ([`TERMINAL_WRITE_ATTEMPTS`]); any other write is skipped.
+        for _ in 1..TERMINAL_WRITE_ATTEMPTS {
+            let locked = matches!(&written, Err(error)
+                if ah_local_db::is_lock_timeout_message(&format!("{error:#}")));
+            if !ended || !locked {
+                break;
+            }
+            written = store.update_status(session_id, status, ended_at.as_deref()).await;
+        }
+        if let Err(error) = written {
+            self.write_failed(
+                &format!("update the session's status to {status}"),
+                &format_args!("{error:#}"),
             );
             return;
         }
@@ -1347,17 +1615,86 @@ impl RunSessions {
     /// a terminal that is gone (a viewer's closed tmux pane, where every write
     /// fails with `EIO`), and a failed write must not panic, which would abort
     /// the run before it settles. `eprintln!` panics on a failed write.
+    ///
+    /// A message that carries SQLite's "database is locked" gets the cause
+    /// named ([`lock_wait_cause`]), so a launch that skipped a write says why on
+    /// the terminal and in the log rather than printing a bare SQLite code.
     fn complain(message: std::fmt::Arguments<'_>) {
+        let text = message.to_string();
+        let cause = lock_wait_cause(&text);
+        let text = text + cause.as_deref().unwrap_or_default();
+        warn!(component = "ah-cli", operation = "review_session", "{text}");
+        let _ =
+            std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("ah review: {text}\n"));
+    }
+
+    /// Remember that a write gave up on the database lock, so the writes after
+    /// it are skipped ([`Self::writes_suspended`]).
+    fn note_write_error(&self, text: &str) {
+        if ah_local_db::is_lock_timeout_message(text) {
+            if let Ok(mut at) = self.lock_timed_out_at.lock() {
+                *at = Some(std::time::Instant::now());
+            }
+        }
+    }
+
+    /// Whether a write that is not the run's end should be skipped because an
+    /// earlier one already waited out its bound on the database lock. A run's
+    /// terminal writes ([`Self::set_status`] with `ended`, `finish_run`,
+    /// `stop_run`) are never skipped: by then the lock is usually free, and the
+    /// row left `running` is what the daemon's sweep has to clean up.
+    fn writes_suspended(&self, what: &str) -> bool {
+        let suspended = self
+            .lock_timed_out_at
+            .lock()
+            .ok()
+            .and_then(|at| *at)
+            .is_some_and(|at| at.elapsed() < WRITE_SUSPENSION);
+        if suspended {
+            debug!(
+                component = "ah-cli",
+                operation = "review_session",
+                run_id = %self.run_id,
+                "skipping {what}: an earlier write gave up on the database lock"
+            );
+        }
+        suspended
+    }
+
+    /// A launch write that failed and was skipped: logged, as before, and also
+    /// said on the terminal when the cause is the daemon database's write lock,
+    /// which is the one failure a user can act on (a long-running `ah` process
+    /// holds it) and the one that used to look like a hang.
+    fn write_failed(&self, what: &str, error: &dyn std::fmt::Display) {
+        let text = error.to_string();
+        self.note_write_error(&text);
+        if lock_wait_cause(&text).is_some() {
+            Self::complain(format_args!("could not {what}: {text}"));
+            return;
+        }
         warn!(
             component = "ah-cli",
             operation = "review_session",
-            "{message}"
-        );
-        let _ = std::io::Write::write_fmt(
-            &mut std::io::stderr(),
-            format_args!("ah review: {message}\n"),
+            run_id = %self.run_id,
+            "could not {what}: {text}"
         );
     }
+}
+
+/// The cause to append to a message about a skipped launch write when the write
+/// failed on SQLite's lock: the daemon database's one writer was held by another
+/// process for the whole bound the launch gave its handle
+/// ([`LAUNCH_DATABASE_LOCK_WAIT`], applied to the handle's `busy_timeout` by the
+/// bounded open). `None` for every other failure.
+fn lock_wait_cause(message: &str) -> Option<String> {
+    ah_local_db::is_lock_timeout_message(message).then(|| {
+        format!(
+            " (cause: the daemon database, daemon.sqlite, stayed write-locked by another \
+             process for the launch's {}s bound; this write was skipped and the launch goes on. \
+             Another long-running `ah` process or the daemon holds the lock)",
+            launch_database_lock_wait().as_secs()
+        )
+    })
 }
 
 /// The `sessions` status string for a terminal outcome.
@@ -1929,6 +2266,241 @@ mod tests {
         assert!(state["repositories"][0]["end"].is_string());
     }
 
+    /// #672 (`ah claude` took 26 minutes to start its agent), at the launch
+    /// boundary `ah claude --working-copy in-place` goes through: in a
+    /// workspace whose Git baseline takes longer than the launch wait,
+    /// registering the launch returns with the baseline still being captured,
+    /// instead of holding the agent back until every repository is captured.
+    /// The session's end then finishes that baseline and records the agent's
+    /// work against it, and the repositories captured while the agent could
+    /// already run are recorded as captured after launch.
+    ///
+    /// Real SQLite, Git and logging; nothing is mocked. The workspace is many
+    /// repositories with untracked files, like the campaign roots that took
+    /// minutes (`~/ah` with 158 repositories, `~/m/dev` with 965): no host
+    /// captures it within the 100 ms launch wait the test sets.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
+    async fn in_place_launch_does_not_wait_for_a_long_git_baseline() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("launch-baseline-wait.log");
+        let writer = std::sync::Mutex::new(std::fs::File::create(&log).unwrap());
+        tracing_subscriber::fmt()
+            .with_writer(writer)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .try_init()
+            .unwrap();
+        // Not a repository itself: a campaign root holding many checkouts.
+        let workspace = directory.path().join("workspace");
+        const REPOSITORIES: usize = 24;
+        for index in 0..REPOSITORIES {
+            let repo = workspace.join(format!("repo-{index:02}"));
+            std::fs::create_dir_all(&repo).unwrap();
+            let git = |args: &[&str]| {
+                let output = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(["-c", "user.email=test@example.org", "-c", "user.name=Test"])
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "git {args:?}: {output:?}");
+            };
+            git(&["init", "-q"]);
+            std::fs::write(repo.join("tracked"), "tracked\n").unwrap();
+            git(&["add", "tracked"]);
+            git(&["commit", "-qm", "tracked"]);
+            // Untracked, unignored files have no index entry to reuse, so the
+            // baseline reads and hashes every one of them.
+            for file in 0..1500 {
+                std::fs::write(
+                    repo.join(format!("untracked-{file}")),
+                    format!("{index}-{file}\n"),
+                )
+                .unwrap();
+            }
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut runs = RunSessions::with_database_path(&directory.path().join("db.sqlite"), &id)
+            .await
+            .unwrap();
+        // As the foreground `ah <agent>` launch does (it ends the session
+        // through this same handle).
+        runs.wait_for_launch_baselines_at_most(std::time::Duration::from_millis(100));
+        let started = std::time::Instant::now();
+        runs.register_launch(&LaunchRunDescriptor {
+            unit: "claude",
+            role: "agent",
+            worker_noun: "workers",
+            prompt: "in-place launch in a large workspace".to_string(),
+            workspace_path: &workspace,
+            workspace_provider: None,
+            agent: Some(AgentSoftware::Claude),
+            workers: &[],
+            priority: ah_domain_types::SessionPriority::default(),
+            description: None,
+            name: None,
+        })
+        .await;
+        let registered_in = started.elapsed();
+        use ah_local_db::session_git_state::Store;
+        let store =
+            ah_local_db::SessionStore::new(runs.db.database().pool(), &TenantContext::default());
+        let marker = store.inspection_load(&id).await.unwrap().unwrap_or_default();
+        assert!(
+            marker.contains("\"pending_owner\""),
+            "the launch waited {registered_in:?} for the whole Git baseline; log: {}",
+            log.display()
+        );
+        assert!(
+            registered_in < std::time::Duration::from_secs(10),
+            "registering the launch took {registered_in:?}; log: {}",
+            log.display()
+        );
+        // The agent's work, after it started.
+        std::fs::write(workspace.join("repo-00/tracked"), "agent work\n").unwrap();
+        runs.set_status(&id, "completed", true).await;
+        let saved = store
+            .inspection_load(&id)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("the end recorded no baseline; log: {}", log.display()));
+        let state: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(state["finalized"], true, "log: {}", log.display());
+        let repositories = state["repositories"].as_array().unwrap();
+        assert_eq!(repositories.len(), REPOSITORIES, "log: {}", log.display());
+        // Which repositories finish within the wait depends on the host; the
+        // ones finished after it are marked.
+        assert!(
+            repositories.iter().any(|repository| repository["after_launch"] == true),
+            "no repository captured after the launch stopped waiting is marked; log: {}",
+            log.display()
+        );
+        assert!(
+            repositories.iter().all(|repository| repository.get("pending_owner").is_none()),
+            "log: {}",
+            log.display()
+        );
+        assert!(
+            state.get("pending_owner").is_none(),
+            "log: {}",
+            log.display()
+        );
+        let first = repositories.iter().find(|repository| repository["path"] == "repo-00").unwrap();
+        let end = first["end"].as_str().unwrap();
+        let shown = std::process::Command::new("git")
+            .arg("-C")
+            .arg(workspace.join("repo-00"))
+            .args(["show", &format!("{end}:tracked")])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&shown.stdout), "agent work\n");
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.contains(
+                "the agent starts while the session's Git baseline is still being captured"
+            ),
+            "{}",
+            log.display()
+        );
+    }
+
+    /// #672, the operator's stop: `ah session stop` writes `stopped` while the
+    /// launch's Git baseline is still being captured in the background, so the
+    /// launch's settlement leaves the status as it is and does not reach
+    /// `set_status`. It must still finish the baseline and record the end
+    /// against it ([`RunSessions::finish_launch_baseline`]); otherwise the
+    /// session's diff is lost and its process waits on an orphaned capture.
+    ///
+    /// Real SQLite, Git and logging; nothing is mocked.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
+    async fn a_stopped_in_place_launch_still_records_its_end_against_its_baseline() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        for index in 0..12 {
+            let repo = workspace.join(format!("repo-{index:02}"));
+            std::fs::create_dir_all(&repo).unwrap();
+            let git = |args: &[&str]| {
+                let output = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(["-c", "user.email=test@example.org", "-c", "user.name=Test"])
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "git {args:?}: {output:?}");
+            };
+            git(&["init", "-q"]);
+            std::fs::write(repo.join("tracked"), "tracked\n").unwrap();
+            git(&["add", "tracked"]);
+            git(&["commit", "-qm", "tracked"]);
+            for file in 0..1500 {
+                std::fs::write(repo.join(format!("untracked-{file}")), format!("{file}\n"))
+                    .unwrap();
+            }
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut runs = RunSessions::with_database_path(&directory.path().join("db.sqlite"), &id)
+            .await
+            .unwrap();
+        runs.wait_for_launch_baselines_at_most(std::time::Duration::from_millis(50));
+        runs.register_launch(&LaunchRunDescriptor {
+            unit: "claude",
+            role: "agent",
+            worker_noun: "workers",
+            prompt: "stopped in-place launch".to_string(),
+            workspace_path: &workspace,
+            workspace_provider: None,
+            agent: Some(AgentSoftware::Claude),
+            workers: &[],
+            priority: ah_domain_types::SessionPriority::default(),
+            description: None,
+            name: None,
+        })
+        .await;
+        use ah_local_db::session_git_state::Store;
+        let store =
+            ah_local_db::SessionStore::new(runs.db.database().pool(), &TenantContext::default());
+        let marker = store.inspection_load(&id).await.unwrap().unwrap_or_default();
+        assert!(
+            marker.contains("\"pending_owner\""),
+            "the launch waited for its baseline"
+        );
+        std::fs::write(workspace.join("repo-00/tracked"), "agent work\n").unwrap();
+        // The operator's stop, written by another process.
+        store
+            .update_status(&id, "stopped", Some(&chrono::Utc::now().to_rfc3339()))
+            .await
+            .unwrap();
+        runs.finish_launch_baseline(&id).await;
+        let saved = store.inspection_load(&id).await.unwrap().unwrap();
+        let state: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(state["finalized"], true, "{saved}");
+        assert!(state.get("pending_owner").is_none(), "{saved}");
+        let first = state["repositories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|repository| repository["path"] == "repo-00")
+            .unwrap();
+        let shown = std::process::Command::new("git")
+            .arg("-C")
+            .arg(workspace.join("repo-00"))
+            .args([
+                "show",
+                &format!("{}:tracked", first["end"].as_str().unwrap()),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&shown.stdout), "agent work\n");
+        let status = store.get(&id).await.unwrap().unwrap().status;
+        assert_eq!(status, "stopped", "the operator's status was overwritten");
+    }
+
     /// Issue 2026-11-04 (an in-place launch's Git baseline re-hashes every
     /// file), at the launch boundary `ah claude --working-copy in-place`
     /// goes through: registering the launch logs that it captures the
@@ -1936,6 +2508,7 @@ mod tests {
     /// capture still records the agent's work.
     ///
     /// Real SQLite, Git and logging; nothing is mocked.
+    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn in_place_launch_baseline_hashes_only_changed_files_and_logs_it() {
@@ -2769,5 +3342,44 @@ mod tests {
             Some(name.to_string()),
             "the replacement keeps the name"
         );
+    }
+}
+
+#[cfg(test)]
+mod daemon_wait_tests {
+    use std::time::{Duration, Instant};
+
+    /// A daemon that never answers costs the launch its bound, not the two
+    /// minutes of the waits underneath, and the launch is told (`None`).
+    #[tokio::test]
+    async fn a_daemon_wait_that_never_ends_is_given_up_on_at_its_bound() {
+        let started = Instant::now();
+        let outcome = super::within_daemon_wait(
+            Duration::from_millis(100),
+            "starting the test daemon",
+            std::future::pending::<()>(),
+        )
+        .await;
+        assert!(outcome.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_daemon_wait_that_ends_in_time_returns_its_result() {
+        let outcome =
+            super::within_daemon_wait(Duration::from_secs(30), "starting the test daemon", async {
+                7
+            })
+            .await;
+        assert_eq!(outcome, Some(7));
+    }
+
+    #[test]
+    fn the_launch_waits_for_the_daemon_far_less_than_the_discovery_timeout() {
+        assert!(super::LAUNCH_DAEMON_WAIT < Duration::from_secs(120));
     }
 }

@@ -55,7 +55,7 @@ impl EnrollmentPaths {
     /// ([`STATE_DIR_POINTER`]), then the XDG default.
     ///
     /// This is the resolver the per-user daemon's fleet reconciler, the
-    /// `ah enroll` command tree, and `ah server enrollment-agent` all go
+    /// `ah login` enrollment commands, and `ah server enrollment-agent` all go
     /// through, so an operator who relocated the enrollment state directory
     /// cannot end up with the daemon writing `auto` rows into one
     /// `enrollments.toml` while the enrollment-agent reads `operator` rows out
@@ -77,7 +77,7 @@ impl EnrollmentPaths {
         self.state_dir.join("enrollments.toml")
     }
 
-    /// LR1: per-host daemon config (`ah enroll daemon set --idle-shutdown`
+    /// LR1: per-host daemon config (`ah login service set --idle-shutdown`
     /// writes here). The daemon reads this at startup to decide whether
     /// the idle-shutdown ticker should be armed.
     pub fn daemon_config_path(&self) -> PathBuf {

@@ -288,6 +288,7 @@ impl RestHarness {
             workspace_events: Default::default(),
             side_effects: Default::default(),
             cache_warmth: cache_warmth.clone(),
+            proxy_usage: Default::default(),
             inbox: inbox.clone(),
             reconnect_window: reconnect_window.clone(),
             upgrade_marks: Default::default(),
@@ -410,6 +411,9 @@ impl RestHarness {
             delegated_agent_outbound_audit_writer: None,
             cost_budget_notifier: None,
             scheduled_tasks_wakeup_tx: None,
+            scheduled_tasks_clock: std::sync::Arc::new(
+                ah_scheduled_tasks_runtime::SystemClock::new(),
+            ),
             scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
             sandbox_jobs: None,
@@ -434,6 +438,7 @@ impl RestHarness {
             daemon_channels: Default::default(),
             session_presence: Default::default(),
         };
+        crate::recording_summaries::start(&app_state);
 
         let server = Server::with_state(config, app_state).await.expect("server");
         let bound = server.bind().await.expect("server bind");

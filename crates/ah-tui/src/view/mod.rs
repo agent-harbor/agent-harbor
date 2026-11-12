@@ -90,9 +90,10 @@ pub mod agent_session_view; // Agent Activity mock mode rendering
 pub mod analytics_view; // Analytics screen rendering (Session-Analytics M5)
 pub mod autocomplete; // Autocomplete rendering components
 pub mod branch_creation; // Branch creation dialog for creating new branches
-pub mod branch_selector; // Branch selector widget for branch management
 pub mod card_rendering; // Specialized card rendering (markdown, code blocks, diff)
 pub mod colors; // Color manipulation utilities
+pub mod context_breakdown; // The context breakdown popup and sidebar content (SVSB-AREQ3)
+pub mod cost_popup; // The session cost popup (SVSB-AREQ6, SVSB-AREQ10)
 pub mod credentials_view; // Credentials screen rendering (Credential-Automation M14, TUI parity)
 pub mod dashboard_view; // Dashboard rendering components
 pub mod dialogs;
@@ -104,9 +105,9 @@ pub mod header; // Header rendering components
 pub mod hit_test;
 pub mod launch_options_modal; // Launch options modal rendering components
 pub mod modals; // Modal rendering components
+pub mod picker; // The picker: one renderer for every single-choice selection dialog
 pub mod plugin_feed; // Experimental Plugin Framework (X8b): live TUI panel/slot feed from the running host
 pub mod plugin_panel; // Experimental Plugin Framework: composite plugin TUI frames into a Rect
-pub mod repository_selector; // Repository selector widget for multi-repo support
 pub mod session_viewer; // Session viewer rendering components
 pub mod share_view; // Share popup rendering (Session-Sharing M12)
 pub mod status_bar; // Unified footer/status-bar renderer shared by both session views

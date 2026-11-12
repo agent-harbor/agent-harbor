@@ -63,7 +63,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::broadcast;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, error, info, warn};
@@ -146,6 +146,62 @@ pub enum ExpectedEventRequest {
     /// Appended last so the SSZ union indices of the earlier variants are
     /// unchanged.
     TrafficSourceRecords(TrafficSourceRecordsData),
+    /// When the response of the [`Self::LlmApiCall`] that follows it began
+    /// streaming its usage (`specs/LLM-Request-Capture.md` LRC-AREQ2
+    /// "Spending rate"): [`LlmUsageFacts::first_usage_at_ns`], which the
+    /// shipped `LlmApiCall` layout cannot carry. Sent only on a connection
+    /// whose reader declared it reads it ([`NOTIFICATION_USAGE_TIMING_ENV`]),
+    /// immediately before its call, because a reader that predates it ends
+    /// its connection on a frame it cannot decode. Appended last so the SSZ
+    /// union indices of the earlier variants are unchanged.
+    LlmUsageTiming(LlmUsageTimingData),
+}
+
+/// See [`ExpectedEventRequest::LlmUsageTiming`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct LlmUsageTimingData {
+    /// The call's [`LlmUsageFacts::request_id`] (UTF-8), so the reader
+    /// matches the time to the call it precedes.
+    pub request_id: Vec<u8>,
+    /// [`LlmUsageFacts::first_usage_at_ns`].
+    pub first_usage_at_ns: u64,
+}
+
+/// The environment variable a recorder exports to the command it records to
+/// declare that it reads [`ExpectedEventRequest::LlmUsageTiming`]: the
+/// notification endpoints it reads (its `AH_NOTIFICATION_SOCKET` and its
+/// sink), as a platform path list ([`std::env::split_paths`]). A capture
+/// sends the frame only on an endpoint the list names, so a recorder of an
+/// older build (which exports no list, and replaces its enclosing recorder's
+/// endpoints with its own) is never sent a frame it cannot decode. The
+/// recorder's `ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV`
+/// is the same name.
+pub const NOTIFICATION_USAGE_TIMING_ENV: &str = "AH_NOTIFICATION_USAGE_TIMING";
+
+/// Whether the reader of `endpoint` declared, in `declared` (the value of
+/// [`NOTIFICATION_USAGE_TIMING_ENV`]), that it reads
+/// [`ExpectedEventRequest::LlmUsageTiming`].
+pub fn reads_usage_timing(declared: Option<&std::ffi::OsStr>, endpoint: &Path) -> bool {
+    declared.is_some_and(|declared| std::env::split_paths(declared).any(|path| path == endpoint))
+}
+
+/// The frames that deliver `request` to a reader: the request alone, or,
+/// for a reader that reads [`ExpectedEventRequest::LlmUsageTiming`], an
+/// `LlmApiCall` whose response streamed usage preceded by its time.
+fn frames_for(request: ExpectedEventRequest, usage_timing: bool) -> Vec<ExpectedEventRequest> {
+    if usage_timing {
+        if let ExpectedEventRequest::LlmApiCall(call) = &request {
+            let facts = &call.usage_facts;
+            if facts.first_usage_at_ns > 0 && !facts.request_id.is_empty() {
+                let timing = ExpectedEventRequest::LlmUsageTiming(LlmUsageTimingData {
+                    request_id: facts.request_id.clone(),
+                    first_usage_at_ns: facts.first_usage_at_ns,
+                });
+                return vec![timing, request];
+            }
+        }
+    }
+    vec![request]
 }
 
 /// One traffic-source record ([`ExpectedEventRequest::TrafficSourceRecords`]).
@@ -530,6 +586,42 @@ pub struct LlmApiCallData {
     /// [`LlmTrafficData`] chunks that hold its full request and response, when
     /// the session captures its LLM traffic; empty otherwise.
     pub exchange_id: Vec<u8>,
+    /// LRC-AREQ1 (`specs/LLM-Request-Capture.md`): what the call's usage
+    /// record needs beyond the usage. Behind an `Arc`, which SSZ encodes as
+    /// its contents, so the facts do not size every `ExpectedEventRequest`
+    /// (`clippy::large_enum_variant`).
+    pub usage_facts: std::sync::Arc<LlmUsageFacts>,
+}
+
+/// What an [`LlmApiCallData`]'s usage record needs beyond the usage
+/// (`specs/LLM-Request-Capture.md` LRC-AREQ1).
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct LlmUsageFacts {
+    /// The provider's id of the request
+    /// (`ah_llm_cost::live_usage::provider_request_id`), UTF-8; empty when
+    /// unknown. The key the usage record is de-duplicated by.
+    pub request_id: Vec<u8>,
+    /// Who made the request (`main`, `subagent`, `compaction`, `auxiliary`;
+    /// `ah_llm_cost::live_usage::classify_request_role`), UTF-8.
+    pub role: Vec<u8>,
+    /// The response's usage-window headers as a JSON object of lower-case
+    /// name to value; empty when it had none.
+    pub window_headers_json: Vec<u8>,
+    /// The usage is partly estimated (a stream cut before its final usage,
+    /// counted from `message_start` plus estimated output).
+    pub estimated: bool,
+    /// When the response's first usage event streamed through the proxy, ns
+    /// since the Unix epoch; 0 when it saw none (`RequestTiming::first_usage_at_ns`).
+    ///
+    /// Not part of the SSZ layout: the recorder resolves `llm-api-proxy`
+    /// apart from itself (`AH_LLM_API_PROXY_BIN`, `LLM_API_PROXY`, `PATH`),
+    /// so the two can be different builds, and this layout is the one both
+    /// shipped. The time reaches a reader that declared it reads it in an
+    /// [`ExpectedEventRequest::LlmUsageTiming`] frame before the call
+    /// ([`NOTIFICATION_USAGE_TIMING_ENV`]); every other reader decodes the
+    /// call as before.
+    #[ssz(skip_serializing, skip_deserializing)]
+    pub first_usage_at_ns: u64,
 }
 
 /// The typed cache counts an [`LlmApiCallData`] carries, derived from a
@@ -645,6 +737,15 @@ pub enum ExpectedEventResponse {
     ///
     /// The payload is the error message (UTF-8 encoded).
     Error(Vec<u8>),
+    /// The recorder's current `ah.turn` context, as a W3C `traceparent`
+    /// value (UTF-8): what an `ah-traceparent` request header would carry
+    /// (`specs/OpenTelemetry-Observability-Export.md` § "W3C Trace Context
+    /// Propagation Across Process Boundaries", item 2). Stored in the
+    /// server's [`crate::otel::RecorderTurn`], under which the proxy parents
+    /// the `gen_ai.*` span of a request that names no `ah-traceparent`.
+    /// Appended last so the SSZ union indices of the earlier variants are
+    /// unchanged.
+    TurnContext(Vec<u8>),
 }
 
 /// Signature type constants for `ExpectedEventData::signature_type`.
@@ -813,9 +914,18 @@ pub struct NotificationSocketServer {
     /// Sent first on every connection, before any broadcast event
     /// ([`Self::set_greeting`]).
     greeting: Option<ExpectedEventRequest>,
+    /// Where a connected recorder's [`ExpectedEventResponse::TurnContext`]
+    /// frames land ([`Self::set_recorder_turn`]).
+    recorder_turn: crate::otel::RecorderTurn,
     /// Path to the socket file (for Unix cleanup)
     #[cfg(unix)]
     socket_path: std::path::PathBuf,
+    /// The endpoint this server binds, for [`reads_usage_timing`].
+    endpoint: std::path::PathBuf,
+    /// The value of [`NOTIFICATION_USAGE_TIMING_ENV`] when the server was
+    /// bound: the endpoints whose readers read
+    /// [`ExpectedEventRequest::LlmUsageTiming`].
+    usage_timing_readers: Option<std::ffi::OsString>,
 }
 
 impl NotificationSocketServer {
@@ -866,9 +976,18 @@ impl NotificationSocketServer {
             shutdown,
             client_tracker: TaskTracker::new(),
             greeting: None,
+            recorder_turn: crate::otel::RecorderTurn::default(),
             #[cfg(unix)]
             socket_path: socket_path.to_path_buf(),
+            endpoint: socket_path.to_path_buf(),
+            usage_timing_readers: std::env::var_os(NOTIFICATION_USAGE_TIMING_ENV),
         })
+    }
+
+    /// Replace the declaration read from [`NOTIFICATION_USAGE_TIMING_ENV`]
+    /// at bind time (tests, and an embedder that knows its reader).
+    pub fn set_usage_timing_readers(&mut self, readers: Option<std::ffi::OsString>) {
+        self.usage_timing_readers = readers;
     }
 
     /// Get a handle to the per-client task tracker so callers can drain
@@ -896,6 +1015,19 @@ impl NotificationSocketServer {
     /// broadcast sent before a consumer subscribes is not delivered to it.
     pub fn set_greeting(&mut self, greeting: ExpectedEventRequest) {
         self.greeting = Some(greeting);
+    }
+
+    /// Store the `ah.turn` contexts connected recorders report
+    /// ([`ExpectedEventResponse::TurnContext`]) in `turn`, the cell the
+    /// process's [`crate::otel::ProxyTelemetry`] parents LLM spans under.
+    /// Applies to connections made from now on.
+    pub fn set_recorder_turn(&mut self, turn: crate::otel::RecorderTurn) {
+        self.recorder_turn = turn;
+    }
+
+    /// The cell recorder turn contexts are stored in.
+    pub fn recorder_turn(&self) -> crate::otel::RecorderTurn {
+        self.recorder_turn.clone()
     }
 
     /// Deliver this server's notifications over a connection to `sink`, a
@@ -933,9 +1065,16 @@ impl NotificationSocketServer {
         let event_rx = self.event_tx.subscribe();
         let greeting = self.greeting.clone();
         let shutdown = self.shutdown.clone();
+        let turn = self.recorder_turn.clone();
+        let usage_timing = reads_usage_timing(self.usage_timing_readers.as_deref(), sink);
         self.client_tracker.spawn(async move {
-            if let Err(e) = handle_client_connection(stream, greeting, event_rx, shutdown).await {
-                if e.kind() != io::ErrorKind::ConnectionReset {
+            if let Err(e) =
+                handle_client_connection(stream, greeting, event_rx, shutdown, turn, usage_timing)
+                    .await
+            {
+                if is_client_disconnect(&e) {
+                    debug!("The notification sink disconnected: {}", e);
+                } else {
                     error!("Error delivering to the notification sink: {}", e);
                 }
             }
@@ -980,11 +1119,17 @@ impl NotificationSocketServer {
                             let event_rx = self.event_tx.subscribe();
                             let greeting = self.greeting.clone();
                             let shutdown = self.shutdown.clone();
+                            let turn = self.recorder_turn.clone();
+                            let usage_timing = reads_usage_timing(
+                                self.usage_timing_readers.as_deref(),
+                                &self.endpoint,
+                            );
 
                             self.client_tracker.spawn(async move {
-                                if let Err(e) = handle_client_connection(stream, greeting, event_rx, shutdown).await {
-                                    // Don't log connection reset as error - it's normal when client disconnects
-                                    if e.kind() != io::ErrorKind::ConnectionReset {
+                                if let Err(e) = handle_client_connection(stream, greeting, event_rx, shutdown, turn, usage_timing).await {
+                                    if is_client_disconnect(&e) {
+                                        debug!("Notification client disconnected: {}", e);
+                                    } else {
                                         error!("Error handling notification client: {}", e);
                                     }
                                 }
@@ -1025,6 +1170,23 @@ impl NotificationSocketServer {
     }
 }
 
+/// Whether `error`, from writing to a notification client, means only that
+/// the client went away: it closed its end (`BrokenPipe`), reset the
+/// connection (`ConnectionReset`, `ConnectionAborted`), was no longer
+/// connected (`NotConnected`) or ended mid-message (`UnexpectedEof`). Clients
+/// connect and disconnect at will, the recorder among them, so a disconnect is
+/// logged at `debug`, not as an error of the proxy's.
+pub(crate) fn is_client_disconnect(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::UnexpectedEof
+    )
+}
+
 /// Handle a single client connection.
 ///
 /// Receives events from the broadcast channel and forwards them to the client
@@ -1038,27 +1200,41 @@ impl NotificationSocketServer {
 /// in-flight MITM handler would be lost when the tokio runtime is dropped.
 ///
 /// The server's `greeting`, when it has one, is sent first.
+///
+/// The client's own frames are read concurrently by
+/// [`read_client_responses`], which stores the recorder's turn contexts in
+/// `turn`; the write loop never waits on them.
 async fn handle_client_connection(
     stream: ah_ipc::BoxedIpcStream,
     greeting: Option<ExpectedEventRequest>,
     mut event_rx: broadcast::Receiver<ExpectedEventRequest>,
     shutdown: Arc<AtomicBool>,
+    turn: crate::otel::RecorderTurn,
+    usage_timing: bool,
 ) -> io::Result<()> {
-    let mut reader = BufReader::new(stream);
+    let (read_half, write_half) = tokio::io::split(stream);
+    let responses = tokio::spawn(read_client_responses(read_half, turn));
+    // Abort the reader when this connection's writer ends, however it ends.
+    let _responses = AbortOnDrop(responses);
+    let mut writer = write_half;
 
-    let send_request = async |stream: &mut ah_ipc::BoxedIpcStream,
+    let send_request = async |stream: &mut tokio::io::WriteHalf<ah_ipc::BoxedIpcStream>,
                               request: ExpectedEventRequest|
            -> io::Result<()> {
-        let request_bytes = request.as_ssz_bytes();
-        let request_len = request_bytes.len() as u32;
-        stream.write_all(&request_len.to_le_bytes()).await?;
-        stream.write_all(&request_bytes).await?;
+        // A call's usage time goes first, in its own frame, to a reader that
+        // declared it reads one (`frames_for`).
+        for frame in frames_for(request, usage_timing) {
+            let request_bytes = frame.as_ssz_bytes();
+            let request_len = request_bytes.len() as u32;
+            stream.write_all(&request_len.to_le_bytes()).await?;
+            stream.write_all(&request_bytes).await?;
+        }
         stream.flush().await?;
         Ok(())
     };
 
     if let Some(greeting) = greeting {
-        send_request(reader.get_mut(), greeting).await?;
+        send_request(&mut writer, greeting).await?;
     }
 
     loop {
@@ -1088,7 +1264,7 @@ async fn handle_client_connection(
             },
         };
 
-        send_request(reader.get_mut(), request).await?;
+        send_request(&mut writer, request).await?;
 
         // Optionally read acknowledgment (non-blocking with timeout)
         // For now, we use fire-and-forget semantics for performance
@@ -1101,8 +1277,13 @@ async fn handle_client_connection(
     loop {
         match event_rx.try_recv() {
             Ok(request) => {
-                if let Err(e) = send_request(reader.get_mut(), request).await {
-                    if e.kind() != io::ErrorKind::ConnectionReset {
+                if let Err(e) = send_request(&mut writer, request).await {
+                    if is_client_disconnect(&e) {
+                        debug!(
+                            "Notification client disconnected before the shutdown flush: {}",
+                            e
+                        );
+                    } else {
                         warn!("Failed to flush queued notification on shutdown: {}", e);
                     }
                     break;
@@ -1121,6 +1302,68 @@ async fn handle_client_connection(
     }
 
     Ok(())
+}
+
+/// The largest client frame read: a `TurnContext` is ~60 bytes, and an
+/// `Error` message has no business being larger.
+const MAX_CLIENT_FRAME: usize = 4096;
+
+/// Aborts a spawned task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Read the length-prefixed SSZ [`ExpectedEventResponse`] frames a client
+/// sends, until it closes the connection. A [`ExpectedEventResponse::TurnContext`]
+/// carrying a valid W3C `traceparent` becomes the current recorder turn; an
+/// invalid one is logged and ignored (never adopted as a parent). An
+/// oversized or undecodable frame ends the reading (the stream can no longer
+/// be framed) but not the connection's notifications.
+async fn read_client_responses(
+    mut read: tokio::io::ReadHalf<ah_ipc::BoxedIpcStream>,
+    turn: crate::otel::RecorderTurn,
+) {
+    use tokio::io::AsyncReadExt;
+    loop {
+        let mut len = [0u8; 4];
+        if read.read_exact(&mut len).await.is_err() {
+            return;
+        }
+        let len = u32::from_le_bytes(len) as usize;
+        if len > MAX_CLIENT_FRAME {
+            warn!(
+                len,
+                "oversized notification client frame; ignoring the client's frames"
+            );
+            return;
+        }
+        let mut frame = vec![0u8; len];
+        if read.read_exact(&mut frame).await.is_err() {
+            return;
+        }
+        match <ExpectedEventResponse as ssz::Decode>::from_ssz_bytes(&frame) {
+            Ok(ExpectedEventResponse::TurnContext(value)) => {
+                match std::str::from_utf8(&value).map_err(|e| e.to_string()).and_then(|value| {
+                    ah_otel::TraceContext::parse(value, None).map_err(|e| e.to_string())
+                }) {
+                    Ok(context) => turn.set(context),
+                    Err(error) => debug!(%error, "ignoring an invalid recorder turn context"),
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                warn!(
+                    ?error,
+                    "undecodable notification client frame; ignoring the client's frames"
+                );
+                return;
+            }
+        }
+    }
 }
 
 /// Boxed broadcast send error for expected-event notifications.
@@ -1669,6 +1912,117 @@ mod tests {
         run.abort();
     }
 
+    /// The log records of one test, captured from its own subscriber.
+    #[derive(Clone, Default)]
+    struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+        type Writer = CapturedLog;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    impl CapturedLog {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+                .into_owned()
+        }
+    }
+
+    /// A notification client that goes away before the server has written to
+    /// it is a disconnect, not an error of the proxy's: the server's greeting
+    /// write fails with `EPIPE`, and the log says so at `debug`, never at
+    /// `ERROR`. A fleet session showed `ERROR ... Error handling notification
+    /// client: Broken pipe (os error 32)`, printed into the agent's terminal.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_client_that_disconnects_is_logged_as_a_disconnect_not_an_error() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let log = CapturedLog::default();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_subscriber::filter::LevelFilter::DEBUG)
+            .with(tracing_subscriber::fmt::layer().with_ansi(false).with_writer(log.clone()));
+        let _default = tracing::subscriber::set_default(subscriber);
+
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let socket_path = temp_dir.path().join("disconnect.sock");
+        let mut server = NotificationSocketServer::bind(&socket_path).await.expect("bind");
+        server.set_greeting(ExpectedEventRequest::TrafficSourceRecords(
+            local_capture_sources_declaration(false),
+        ));
+        let clients = server.client_tracker();
+        let shutdown = server.shutdown_flag();
+        // The client connects and closes before the server runs at all, so
+        // the server's first write, the greeting, goes to a closed peer. This
+        // test's runtime has one thread: nothing below runs until it awaits.
+        drop(ah_ipc::connect(&socket_path).await.expect("connect"));
+        let run = tokio::spawn(server.run());
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !log.text().contains("disconnected") && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if log.text().contains("ERROR") {
+                break;
+            }
+        }
+        shutdown.store(true, Ordering::Relaxed);
+        clients.close();
+        clients.wait().await;
+        let _ = run.await;
+
+        let text = log.text();
+        assert!(
+            !text.lines().any(|line| line.contains("ERROR")),
+            "a client disconnect must not be logged as an error:\n{text}"
+        );
+        assert!(
+            text.lines().any(|line| line.contains("DEBUG")
+                && line.contains("Notification client disconnected")
+                && line.contains("Broken pipe")),
+            "the disconnect is logged at debug, with its cause:\n{text}"
+        );
+    }
+
+    /// Every way a write learns that the client went away is a disconnect;
+    /// anything else stays an error.
+    #[test]
+    fn client_disconnects_are_told_from_errors() {
+        for kind in [
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::NotConnected,
+            io::ErrorKind::UnexpectedEof,
+        ] {
+            assert!(is_client_disconnect(&io::Error::from(kind)), "{kind:?}");
+        }
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::Other,
+        ] {
+            assert!(!is_client_disconnect(&io::Error::from(kind)), "{kind:?}");
+        }
+    }
+
     #[tokio::test]
     async fn test_notification_socket_roundtrip() {
         let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
@@ -1770,6 +2124,14 @@ mod tests {
             cache_observation_json: br#"{"schemaVersion":1}"#.to_vec(),
             remote_compaction: b"compaction_trigger".to_vec(),
             exchange_id: b"x-7".to_vec(),
+            usage_facts: std::sync::Arc::new(LlmUsageFacts {
+                request_id: b"req_7".to_vec(),
+                role: b"subagent".to_vec(),
+                window_headers_json: br#"{"x-codex-primary-used-percent":"3"}"#.to_vec(),
+                estimated: true,
+                // Not in the SSZ layout (`usage_timing_tests`).
+                first_usage_at_ns: 0,
+            }),
         };
 
         // Encode
@@ -2175,5 +2537,161 @@ mod tests {
             }
             _ => panic!("Expected SubAgentBoundary variant"),
         }
+    }
+}
+
+/// The first-usage time crosses the socket only to a reader that declared it
+/// reads it (`specs/LLM-Request-Capture.md` LRC-AREQ2 "Spending rate"): the
+/// recorder resolves `llm-api-proxy` apart from itself, so either may be the
+/// older build, and a reader that predates the timing frame ends its
+/// connection on it.
+///
+/// No mocks: a real server on a real socket, read the way a recorder reads
+/// it.
+#[cfg(test)]
+mod usage_timing_tests {
+    use super::*;
+    use ssz::Decode;
+    use tokio::io::AsyncReadExt;
+
+    /// The bytes of the call of [`call`] as the base build 21210bc43 encodes
+    /// it: the layout every shipped proxy and recorder agree on
+    /// (`ah_core::expected_events_client`'s `SHIPPED_CALL_HEX` is the same).
+    const SHIPPED_CALL_HEX: &str = concat!(
+        "02890000009500000003000000010b000000000000000700000000000000a4000000c90000000094",
+        "efcbc259ae170000ba54c259ae17d0070000000000002c01000000000000f401000000000000cb00",
+        "0000d2000000e300000084030000000000002c010000000000006400000000000000c80000000000",
+        "0000e9000000fc0000000e0100001101000061682d73657373696f6e2d31636c617564652d6f7075",
+        "732d352d357b22696e7075745f746f6b656e73223a31312c226f75747075745f746f6b656e73223a",
+        "377d68697072696d6172796170692e616e7468726f7069632e636f6d7461736b2d317b2273636865",
+        "6d6156657273696f6e223a317d636f6d70616374696f6e5f74726967676572782d370d0000001200",
+        "000016000000007265715f376d61696e7b22782d636f6465782d7072696d6172792d757365642d70",
+        "657263656e74223a2233227d",
+    );
+
+    fn call(first_usage_at_ns: u64) -> LlmApiCallData {
+        LlmApiCallData {
+            session_id: b"ah-session-1".to_vec(),
+            model: b"claude-opus-5-5".to_vec(),
+            message_count: 3,
+            has_tool_calls: true,
+            input_tokens: 11,
+            output_tokens: 7,
+            raw_usage_json: br#"{"input_tokens":11,"output_tokens":7}"#.to_vec(),
+            response_summary: b"hi".to_vec(),
+            received_at_ns: 1_706_400_002_000_000_000,
+            request_started_at_ns: 1_706_400_000_000_000_000,
+            latency_ms: 2_000,
+            credential_wait_ms: 300,
+            rate_limit_wait_ms: 500,
+            serving_credential_account: b"primary".to_vec(),
+            provider_host: b"api.anthropic.com".to_vec(),
+            task_id: b"task-1".to_vec(),
+            cache_read_tokens: 900,
+            cache_write_tokens: 300,
+            cache_write_5m_tokens: 100,
+            cache_write_1h_tokens: 200,
+            cache_observation_json: br#"{"schemaVersion":1}"#.to_vec(),
+            remote_compaction: b"compaction_trigger".to_vec(),
+            exchange_id: b"x-7".to_vec(),
+            usage_facts: std::sync::Arc::new(LlmUsageFacts {
+                request_id: b"req_7".to_vec(),
+                role: b"main".to_vec(),
+                window_headers_json: br#"{"x-codex-primary-used-percent":"3"}"#.to_vec(),
+                estimated: false,
+                first_usage_at_ns,
+            }),
+        }
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// The frames a client of a server whose declaration lists `readers`
+    /// (`{socket}` standing for the server's own socket) receives for one
+    /// call whose usage streamed at 1 s.
+    async fn frames_received(readers: Option<&[&str]>) -> Vec<Vec<u8>> {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let socket = dir.path().join("notify.sock");
+        let mut server = NotificationSocketServer::bind(&socket).await.expect("bind");
+        server.set_usage_timing_readers(readers.map(|readers| {
+            std::env::join_paths(readers.iter().map(|reader| {
+                std::path::PathBuf::from(reader.replace("{socket}", &socket.to_string_lossy()))
+            }))
+            .expect("a path list")
+        }));
+        let events = server.event_sender();
+        let server = tokio::spawn(server.run());
+        let mut client = ah_ipc::connect(&socket).await.expect("connect");
+        // The connection's writer subscribes once the server accepted it.
+        while events.receiver_count() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        events
+            .send(ExpectedEventRequest::LlmApiCall(call(1_000_000_000)))
+            .expect("send");
+        events.send(ExpectedEventRequest::SessionEnd(b"end".to_vec())).expect("send");
+        let mut frames = Vec::new();
+        loop {
+            let mut len = [0u8; 4];
+            client.read_exact(&mut len).await.expect("length");
+            let mut frame = vec![0u8; u32::from_le_bytes(len) as usize];
+            client.read_exact(&mut frame).await.expect("frame");
+            let end = matches!(
+                ExpectedEventRequest::from_ssz_bytes(&frame),
+                Ok(ExpectedEventRequest::SessionEnd(_))
+            );
+            frames.push(frame);
+            if end {
+                break;
+            }
+        }
+        server.abort();
+        frames
+    }
+
+    /// An older recorder (it declares nothing, or an enclosing recorder's
+    /// declaration names another endpoint) receives the call alone, in the
+    /// shipped bytes, whatever the time.
+    #[tokio::test]
+    async fn a_reader_that_did_not_declare_it_gets_the_shipped_call_alone() {
+        for readers in [None, Some(&["/elsewhere/notify.sock"][..])] {
+            let frames = frames_received(readers).await;
+            assert_eq!(frames.len(), 2, "{readers:?}: the call and the end");
+            assert_eq!(hex(&frames[0]), SHIPPED_CALL_HEX, "{readers:?}");
+        }
+    }
+
+    /// A recorder that declared this socket gets the time first, then the
+    /// same shipped call.
+    #[tokio::test]
+    async fn a_reader_that_declared_it_gets_the_time_before_the_call() {
+        let frames = frames_received(Some(&["/elsewhere/notify.sock", "{socket}"])).await;
+        assert_eq!(frames.len(), 3, "the time, the call and the end");
+        assert_eq!(
+            ExpectedEventRequest::from_ssz_bytes(&frames[0]).expect("decode"),
+            ExpectedEventRequest::LlmUsageTiming(LlmUsageTimingData {
+                request_id: b"req_7".to_vec(),
+                first_usage_at_ns: 1_000_000_000,
+            })
+        );
+        assert_eq!(hex(&frames[1]), SHIPPED_CALL_HEX);
+    }
+
+    /// A call whose response streamed no usage, or that has no request id to
+    /// match, sends no time.
+    #[test]
+    fn a_call_without_a_time_or_a_request_id_sends_none() {
+        assert_eq!(
+            frames_for(ExpectedEventRequest::LlmApiCall(call(0)), true),
+            vec![ExpectedEventRequest::LlmApiCall(call(0))]
+        );
+        let mut anonymous = call(5);
+        std::sync::Arc::make_mut(&mut anonymous.usage_facts).request_id.clear();
+        assert_eq!(
+            frames_for(ExpectedEventRequest::LlmApiCall(anonymous.clone()), true).len(),
+            1
+        );
     }
 }

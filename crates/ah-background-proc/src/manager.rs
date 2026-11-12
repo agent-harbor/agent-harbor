@@ -3127,6 +3127,330 @@ exit 0;
         assert_tree_dead(root, &members, &mut log);
     }
 
+    /// A process that forks one sleeping child, writes its pid to `$pidfile`,
+    /// and once `$go` exists tries to fork 20 more, writing how many forks
+    /// succeeded and how many failed with `EAGAIN` (the `pids` controller's
+    /// refusal) or anything else to `$result`. Run under a scope with a low
+    /// `TasksMax`, the later forks fail only while the scope's limit still
+    /// applies to it.
+    #[cfg(target_os = "linux")]
+    const CAPPED_SCRIPT: &str = r#"
+my ($go, $result, $pidfile) = @ARGV;
+my $child = fork();
+die "fork: $!" unless defined $child;
+if ($child == 0) { sleep 100000; exit 0; }
+open(my $p, '>', "$pidfile.tmp") or die "pidfile: $!";
+print $p "$$\n";
+close $p;
+rename("$pidfile.tmp", $pidfile) or die "rename: $!";
+until (-e $go) { select(undef, undef, undef, 0.05); }
+my ($forked, $eagain, $other) = (0, 0, 0);
+for (1 .. 20) {
+    my $pid = fork();
+    if (!defined $pid) { if ($!{EAGAIN}) { $eagain++ } else { $other++ } }
+    elsif ($pid == 0) { sleep 100000; exit 0; }
+    else { $forked++ }
+}
+open(my $r, '>', "$result.tmp") or die "result: $!";
+print $r "forked=$forked eagain=$eagain other=$other\n";
+close $r;
+rename("$result.tmp", $result) or die "rename: $!";
+sleep 100000;
+"#;
+
+    /// The cgroup v2 directory `pid` is in, from `/proc/<pid>/cgroup`.
+    #[cfg(target_os = "linux")]
+    fn cgroup_of(pid: u32) -> Option<PathBuf> {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+        let relative = text.lines().find_map(|line| line.strip_prefix("0::"))?;
+        Some(PathBuf::from("/sys/fs/cgroup").join(relative.trim().trim_start_matches('/')))
+    }
+
+    /// Why this host cannot start a transient user scope, if it cannot.
+    #[cfg(target_os = "linux")]
+    fn user_scope_unavailable() -> Option<String> {
+        let Some(systemd_run) = crate::test_tools::on_path("systemd-run") else {
+            return Some("no `systemd-run` on PATH".to_string());
+        };
+        let probe = Command::new(systemd_run)
+            .args(["--user", "--scope", "--quiet", "--collect", "--", "true"])
+            .stdin(std::process::Stdio::null())
+            .output();
+        match probe {
+            Ok(output) if output.status.success() => None,
+            Ok(output) => Some(format!(
+                "`systemd-run --user --scope` failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )),
+            Err(error) => Some(format!("`systemd-run` cannot be run: {error}")),
+        }
+    }
+
+    /// Where [`assert_takeover_keeps_the_scope_cap`] starts the capped
+    /// process: as the taken-over command itself, or as the child of a shell
+    /// that is the command (`sh -c 'systemd-run --scope … ; …'`, as an agent
+    /// runs it).
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Copy, Debug)]
+    enum CappedAt {
+        Root,
+        Child,
+    }
+
+    /// Issue #684: an agent that runs a command in
+    /// `systemd-run --user --scope -p TasksMax=…` relies on the scope's caps,
+    /// and the takeover must not lift them. The command is started in a
+    /// scope with a low `TasksMax` and taken over; the capped process must
+    /// still be in the scope or a child of it, and forking past the limit
+    /// must still fail with `EAGAIN`.
+    #[cfg(target_os = "linux")]
+    fn assert_takeover_keeps_the_scope_cap(capped_at: CappedAt) {
+        let mut log = TestLog::new(&format!("takeover_keeps_the_scope_cap_{capped_at:?}"));
+        if let Some(reason) = user_scope_unavailable() {
+            ci_skip_tracker::skip_void!(
+                format!(
+                    "no transient user scope can be started on this host, so there is no \
+                     scope cap for the takeover to keep: {reason}"
+                )
+                .as_str()
+            );
+        }
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let go = scratch.path().join("go");
+        let result = scratch.path().join("result");
+        let pidfile = scratch.path().join("pid");
+        // A file, not `perl -e`: `systemd-run` expands `$` references in
+        // the command line it is given, which would rewrite the script.
+        let script = scratch.path().join("capped.pl");
+        std::fs::write(&script, CAPPED_SCRIPT).expect("write the capped script");
+        let systemd_run = crate::test_tools::require_on_path("systemd-run");
+        let perl = perl();
+        let mut scoped: Vec<std::ffi::OsString> = vec![
+            systemd_run.into(),
+            "--user".into(),
+            "--scope".into(),
+            "--quiet".into(),
+            "--collect".into(),
+            "-p".into(),
+            "TasksMax=8".into(),
+            "--".into(),
+            perl.into(),
+            script.into(),
+            go.clone().into(),
+            result.clone().into(),
+            pidfile.clone().into(),
+        ];
+        let mut command = match capped_at {
+            CappedAt::Root => {
+                let mut command = Command::new(scoped.remove(0));
+                command.args(scoped);
+                command
+            }
+            CappedAt::Child => {
+                // `; :` keeps the shell from exec'ing its last command, so
+                // the shell is the taken-over root and the scope is its
+                // child's.
+                let mut command = Command::new(crate::test_tools::require_on_path("sh"));
+                command.arg("-c").arg(r#""$@"; :"#).arg("sh").args(scoped);
+                command
+            }
+        };
+        let mut tree = ProcessTree::new("bgproc_scope_cap");
+        let child = tree.spawn(&mut command).expect("spawn the capped command");
+        let root = child.id();
+        let up = poll_until(Instant::now() + Duration::from_secs(10), || {
+            pidfile.exists()
+        });
+        assert!(up, "the capped process never started: {log}");
+        let text = std::fs::read_to_string(&pidfile).expect("read the pid file");
+        let capped: u32 = text
+            .trim()
+            .parse()
+            .unwrap_or_else(|error| panic!("the pid file holds {text:?}: {error} {log}"));
+        let scope = cgroup_of(capped).expect("the capped process's cgroup");
+        log.line(format!(
+            "root {root} in {:?}; capped {capped} in {}",
+            cgroup_of(root),
+            scope.display()
+        ));
+        assert!(
+            scope.extension().is_some_and(|extension| extension == "scope"),
+            "the capped process runs in its transient scope: {} {log}",
+            scope.display()
+        );
+        let members = TreeContainment::attach(root).expect("attach").members();
+        let in_scope: Vec<u32> = members
+            .iter()
+            .copied()
+            .filter(|pid| cgroup_of(*pid).is_some_and(|cgroup| cgroup == scope))
+            .collect();
+        log.line(format!("members {members:?}, in the scope {in_scope:?}"));
+        assert!(
+            in_scope.contains(&capped),
+            "the capped process is a member of the taken-over tree: {members:?} {log}"
+        );
+        // Whether the takeover can give the tree a cgroup of its own inside
+        // the scope, probed the way it would find out.
+        let probe = scope.join(format!("ah-scope-probe-{}", std::process::id()));
+        let scope_writable = std::fs::create_dir(&probe).is_ok();
+        let _ = std::fs::remove_dir(&probe);
+
+        let mut manager = BackgroundProcessManager::default();
+        manager
+            .take_over(
+                root,
+                "systemd-run --scope perl -e <capped>".to_string(),
+                None,
+            )
+            .expect("take over the capped command");
+
+        for pid in &in_scope {
+            let now = cgroup_of(*pid);
+            log.line(format!("after the takeover {pid} is in {now:?}"));
+            assert!(
+                now.as_ref().is_some_and(|cgroup| cgroup.starts_with(&scope)),
+                "the takeover moved {pid} out of the scope it was capped in ({}) to {now:?}: \
+                 {log}",
+                scope.display()
+            );
+        }
+
+        // Where the root itself is in the scope and the scope can be given
+        // children, the cgroup tier was not skipped: the tree is in a
+        // cgroup nested in the scope, so the checks above are not passing
+        // for want of a takeover cgroup.
+        if matches!(capped_at, CappedAt::Root) && scope_writable {
+            let now = cgroup_of(capped);
+            assert!(
+                now.as_ref().is_some_and(|cgroup| cgroup.parent() == Some(scope.as_path())),
+                "the takeover's cgroup is nested in the writable scope {}: {now:?} {log}",
+                scope.display()
+            );
+        }
+
+        std::fs::write(&go, b"").expect("let the capped process fork");
+        let reported = poll_until(Instant::now() + Duration::from_secs(10), || result.exists());
+        assert!(
+            reported,
+            "the capped process never reported its forks: {log}"
+        );
+        let outcome = std::fs::read_to_string(&result).expect("read the result");
+        log.line(format!("forks: {outcome}"));
+        assert!(
+            outcome.contains("other=0") && !outcome.contains("eagain=0"),
+            "forking past the scope's TasksMax must still fail with EAGAIN after the \
+             takeover: {outcome} {log}"
+        );
+
+        let survivors = manager.terminate_all();
+        assert!(
+            survivors.is_empty(),
+            "the tree is dead: {survivors:?} {log}"
+        );
+    }
+
+    /// The taken-over command is the capped process itself.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_a_takeover_keeps_a_command_inside_the_capped_scope_it_runs_in() {
+        assert_takeover_keeps_the_scope_cap(CappedAt::Root);
+    }
+
+    /// The taken-over command is a shell, and the capped process its child.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_a_takeover_leaves_a_capped_child_in_its_scope() {
+        assert_takeover_keeps_the_scope_cap(CappedAt::Child);
+    }
+
+    /// A tree that holds the root of a second takeover: the second takes no
+    /// cgroup of its own inside the first's, so session teardown removes the
+    /// first's cgroup too and reports no survivors. Nested, the first's
+    /// `rmdir` would fail on the second's directory whichever ended first.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_overlapping_takeovers_leave_no_cgroup_behind() {
+        let mut log = TestLog::new("overlapping_takeovers_leave_no_cgroup_behind");
+        let Some(own) = delegated_cgroup() else {
+            ci_skip_tracker::skip_void!(
+                "this host delegates no cgroup of its own, so a takeover makes no cgroup to leave \
+                 behind"
+            );
+        };
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let pidfile = scratch.path().join("inner");
+        let script = scratch.path().join("overlap.pl");
+        // The root forks a child that forks a grandchild; the child's pid is
+        // the second takeover's root.
+        std::fs::write(
+            &script,
+            r#"my ($pidfile) = @ARGV;
+my $child = fork();
+die "fork: $!" unless defined $child;
+if ($child == 0) {
+    my $grandchild = fork();
+    die "fork: $!" unless defined $grandchild;
+    if ($grandchild == 0) { sleep 100000; exit 0; }
+    sleep 100000;
+    exit 0;
+}
+open(my $p, '>', "$pidfile.tmp") or die "pidfile: $!";
+print $p "$child\n";
+close $p;
+rename("$pidfile.tmp", $pidfile) or die "rename: $!";
+sleep 100000;
+"#,
+        )
+        .expect("write the script");
+        let mut command = Command::new(perl());
+        command.arg(&script).arg(&pidfile);
+        let mut tree = ProcessTree::new("bgproc_overlap");
+        let root = tree.spawn(&mut command).expect("spawn the tree").id();
+        let up = poll_until(Instant::now() + Duration::from_secs(10), || {
+            pidfile.exists()
+        });
+        assert!(up, "the tree never reported its child: {log}");
+        let inner: u32 = std::fs::read_to_string(&pidfile)
+            .expect("read the pid file")
+            .trim()
+            .parse()
+            .expect("a pid");
+
+        let mut manager = BackgroundProcessManager::default();
+        manager.take_over(root, "outer".to_string(), None).expect("take over the tree");
+        let outer = cgroup_of(root).expect("the root's cgroup");
+        manager
+            .take_over(inner, "inner".to_string(), None)
+            .expect("take over its child");
+        let after = cgroup_of(inner).expect("the child's cgroup");
+        log.line(format!(
+            "own {} outer {} inner {}",
+            own.display(),
+            outer.display(),
+            after.display()
+        ));
+        assert_eq!(
+            outer.parent(),
+            Some(own.as_path()),
+            "the first takeover made a cgroup in this session's own: {log}"
+        );
+        assert_eq!(
+            after, outer,
+            "the second takeover's root stays in the first's cgroup: {log}"
+        );
+
+        let survivors = manager.terminate_all();
+        let outer_left = outer.exists();
+        // Tidy any litter before asserting, so a failure leaves no directory.
+        let _ = std::fs::remove_dir(&outer);
+        assert!(
+            survivors.is_empty() && !outer_left,
+            "teardown ends both trees and removes the cgroup: survivors={survivors:?} \
+             outer_left={outer_left} {log}"
+        );
+    }
+
     /// The id the `[AH-ANTI-HALT]` block printed is the id the `ah agent`
     /// commands take: the manager resolves the command id it was adopted
     /// under, its own registry UUID, and any unique prefix of either — and

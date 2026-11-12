@@ -396,6 +396,50 @@ async fn prepare_dispatch(
         }
     };
 
+    // Executor-Enrollment §3.1.1, D8: an `EndSession` is not sent to an
+    // executor built before it. Such an executor drops the frame, and the
+    // command would be retried until it dead-lettered; it holds nothing a
+    // session's end would release, so the command is completed without
+    // delivery. Only an inventory that positively lacks `sessions.end` says
+    // so: an empty one (cleared by an older connection's disconnect racing
+    // this one's Hello) is delivered to, since skipping it would leave a
+    // guest-mode host's guest running until its deadline, and an inventory
+    // that cannot be read now is retried.
+    if matches!(request, PullRpcRequest::EndSession { .. }) {
+        match end_session_support(pool, &cmd.executor_id, &cmd.org_id).await {
+            EndSessionSupport::Deliver => {}
+            EndSessionSupport::Predates => {
+                info!(
+                    command_id = %cmd.command_id,
+                    executor_id = %cmd.executor_id,
+                    "K2c: the executor does not advertise sessions.end; completing its \
+                     EndSession without delivery"
+                );
+                let _ = store
+                    .mark_succeeded(
+                        &cmd.command_id,
+                        Some(r#"{"skipped":"the executor does not advertise sessions.end"}"#),
+                        gateway_node,
+                    )
+                    .await;
+                return None;
+            }
+            EndSessionSupport::Unknown => {
+                let _ = store
+                    .record_failure(
+                        &cmd.command_id,
+                        ErrorClass::Retryable,
+                        ah_local_db::DEFAULT_MAX_ATTEMPTS,
+                        RETRY_BACKOFF_SECS,
+                        Some(r#"{"error":"the executor's inventory could not be read"}"#),
+                        gateway_node,
+                    )
+                    .await;
+                return None;
+            }
+        }
+    }
+
     // Executor-Enrollment §3.1.1: re-check the identity the connection answers
     // for before anything is delivered on it.
     match delivery_identity(pool, cmd, &request).await {
@@ -487,6 +531,48 @@ async fn prepare_dispatch(
     Some((conn, fencing, request))
 }
 
+/// Whether an `EndSession` is delivered to `executor_id` of `org_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndSessionSupport {
+    /// Its inventory advertises `sessions.end`, or is empty (see
+    /// [`end_session_support`]).
+    Deliver,
+    /// Its inventory is the Hello of an executor built before `EndSession`.
+    Predates,
+    /// Its inventory could not be read: retry later.
+    Unknown,
+}
+
+/// What `executor_id`'s inventory for `org_id` (what its live connection
+/// advertised at `Hello`) says about `EndSession`. Every daemon that has an
+/// inventory at all advertises several features; one that understands
+/// `EndSession` advertises `sessions.end` among them. An empty inventory is
+/// not evidence of an old executor: the disconnect of an older connection
+/// clears the rows its successor's Hello wrote when the two race, so it is
+/// delivered to (an old executor drops the frame, and the command is retried
+/// and eventually dead-lettered, which releases nothing it held).
+async fn end_session_support(pool: &AnyPool, executor_id: &str, org_id: &str) -> EndSessionSupport {
+    match ah_local_db::ExecutorFeaturesStore::new(pool)
+        .list_for_executor_of_org(executor_id, org_id)
+        .await
+    {
+        Ok(features) if features.is_empty() => EndSessionSupport::Deliver,
+        Ok(features) => {
+            if features.iter().any(|feature| {
+                feature.name.as_str() == ah_executor_control_proto::SESSION_END_FEATURE
+            }) {
+                EndSessionSupport::Deliver
+            } else {
+                EndSessionSupport::Predates
+            }
+        }
+        Err(error) => {
+            warn!(executor_id, %error, "could not read the executor's inventory");
+            EndSessionSupport::Unknown
+        }
+    }
+}
+
 /// Deliver a prepared command over `conn` and record its result.
 async fn deliver(
     pool: &AnyPool,
@@ -551,6 +637,11 @@ async fn deliver(
                 // would run the agent whenever the owner happened to end, long
                 // after the caller was told it was refused; the caller asks
                 // again instead.
+                // A guest-mode host's refusals (Batch K2c) are its configuration's
+                // answer: a redelivery is refused the same way.
+                code if ah_executor_control_proto::guest::TERMINAL_GUEST_CODES.contains(&code) => {
+                    ErrorClass::Terminal
+                }
                 code if code == ah_executor_control_proto::RESUME_AGENT_UNAVAILABLE_CODE
                     || code == ah_executor_control_proto::RESUME_SOURCE_REFUSED_CODE
                     || code == ah_executor_control_proto::RESUME_SOURCE_UNUSABLE_CODE

@@ -218,6 +218,9 @@ pub enum SessionStatusVM {
     Finished,
     /// The session's resources were released, with no outcome recorded.
     Reclaimed,
+    /// The session's execution was lost (host, recorder or agent process
+    /// gone) and nobody decided it: dormant and resumable, like `Stopped`.
+    Interrupted,
     /// Status is unknown
     #[default]
     Unknown,
@@ -240,6 +243,7 @@ impl SessionStatusVM {
             Self::Cancelled => "Cancelled",
             Self::Finished => "Finished",
             Self::Reclaimed => "Reclaimed",
+            Self::Interrupted => "Interrupted",
             Self::Unknown => "Unknown",
         }
     }
@@ -271,6 +275,8 @@ impl SessionStatusVM {
             // `[-]`, matching `Stopped`: the substrate is gone, which is a
             // dormant end rather than a successful one.
             Self::Reclaimed => "[-]",
+            // `[-]`, matching `Stopped`: dormant, not ended.
+            Self::Interrupted => "[-]",
             Self::Cancelled => "[x]",
             Self::Unknown => "[?]",
         }
@@ -291,6 +297,7 @@ impl SessionStatusVM {
                 | Self::Cancelled
                 | Self::Finished
                 | Self::Reclaimed
+                | Self::Interrupted
         )
     }
 
@@ -319,6 +326,7 @@ impl From<SessionStatus> for SessionStatusVM {
             SessionStatus::Cancelled => Self::Cancelled,
             SessionStatus::Finished => Self::Finished,
             SessionStatus::Reclaimed => Self::Reclaimed,
+            SessionStatus::Interrupted => Self::Interrupted,
         }
     }
 }
@@ -695,6 +703,7 @@ mod tests {
             SessionStatusVM::Completed,
             SessionStatusVM::Failed,
             SessionStatusVM::Cancelled,
+            SessionStatusVM::Interrupted,
             SessionStatusVM::Unknown,
         ];
 
@@ -719,6 +728,7 @@ mod tests {
         assert!(SessionStatusVM::Failed.is_terminal());
         assert!(SessionStatusVM::Cancelled.is_terminal());
         assert!(SessionStatusVM::Stopped.is_terminal());
+        assert!(SessionStatusVM::Interrupted.is_terminal());
 
         assert!(!SessionStatusVM::Running.is_terminal());
         assert!(!SessionStatusVM::Queued.is_terminal());

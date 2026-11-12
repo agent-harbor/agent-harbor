@@ -110,12 +110,14 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.plan.org`.
 
 ### R8: Repository path selector clarity
 
-✅ **Implemented (core)** — `RepositorySelectorViewModel` with fuzzy search, sort orders, and virtual scrolling.
+The repository dialog is an instance of the [picker dialog](TUI-PRD.md#picker-dialog); its filter, keys, mouse and disabled items are the picker's (TPK-AREQ1 to TPK-AREQ5), and the requirements below are what it adds.
+
+✅ **Implemented (core)** — the repository dialog as a picker instance (`repository_picker`) with fuzzy search, sort orders, and virtual scrolling.
 
 - Repository selection MUST accept manually typed directory paths.
 - While typing a filesystem path, the modal SHOULD show available child directories for the current path level.
 - Temporary/stale path noise (for example under `/tmp`) SHOULD be filtered from default enumerated repository lists.
-- ✅ **Implemented**: Fuzzy search across repository name, path, and remote URL with exact-substring and character-by-character matching. Sort orders: RecentFirst (default), Alphabetical, ByPath, ByRelevance.
+- ✅ **Implemented**: Fuzzy search across repository name, path, and remote URL (matching as TPK-AREQ2 defines it). Sort orders: RecentFirst (default), Alphabetical, ByPath, ByRelevance.
 - Pin-first sorting is implemented in metadata-backed selector paths; current dashboard integration
   uses the simple repository enumerator path where pin metadata is not yet surfaced.
 

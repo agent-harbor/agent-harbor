@@ -359,7 +359,31 @@ async fn open_session_queue(
     org_id: &str,
     session_id: &str,
 ) -> Result<SessionQueue> {
-    Ok(ah_notification_routing::open_session_queue(database, org_id, session_id).await?)
+    // The endpoint's drains, claims and cursor moves are writes of the daemon
+    // database; they go to the daemon that owns it, and are made here only when
+    // it is unavailable (`specs/Agent-Notification-Channel.md` § "The daemon is
+    // the single writer").
+    Ok(
+        match ah_notification_routing::open_session_queue(database, org_id, session_id).await? {
+            SessionQueue::Found {
+                queue,
+                target,
+                pool,
+            } => SessionQueue::Found {
+                queue: queue.with_forwarder(daemon_forwarder(database)),
+                target,
+                pool,
+            },
+            other => other,
+        },
+    )
+}
+
+/// The forwarder of this process's writes to `database` to its daemon.
+fn daemon_forwarder(database: &Path) -> Arc<crate::queue_forwarder::DaemonQueueForwarder> {
+    Arc::new(crate::queue_forwarder::DaemonQueueForwarder::for_database(
+        database,
+    ))
 }
 
 /// Everything one endpoint is scoped to, fixed when it is bound.
@@ -753,7 +777,8 @@ impl NotificationDrainScope {
             .latest_id(&target.org_id, &target.session_id)
             .await
             .map_err(|error| format!("the session queue cannot be read: {error}"))?;
-        Ok((target, MonitorPresence::new(pool), through.min(newest)))
+        let presence = MonitorPresence::new(pool).with_forwarder(daemon_forwarder(&self.database));
+        Ok((target, presence, through.min(newest)))
     }
 
     /// Record that the session's own monitor is alive, having written out
@@ -1507,5 +1532,58 @@ mod tests {
             None,
             "an endpoint scoped to another session is never used"
         );
+    }
+
+    /// A real, migrated daemon database with one recorded session.
+    async fn database_with_session(org: &str, session: &str) -> (tempfile::TempDir, PathBuf) {
+        let directory = tempfile::tempdir().expect("scratch directory");
+        let database = directory.path().join("daemon.sqlite");
+        let url = format!("sqlite:{}", database.display());
+        drop(
+            ah_local_db::Database::open(&url, &Default::default())
+                .await
+                .expect("migrate the local database"),
+        );
+        let store = ah_notification_routing::NotificationStore::open_at_url(&url)
+            .await
+            .expect("migrate notifications");
+        sqlx::query("INSERT INTO sessions (id, status, started_at, org_id) VALUES (?, ?, ?, ?)")
+            .bind(session)
+            .bind("running")
+            .bind("2026-11-08T00:00:00Z")
+            .bind(org)
+            .execute(store.pool())
+            .await
+            .expect("record the session");
+        (directory, database)
+    }
+
+    /// The drain endpoint and the hook, which share `open_session_queue`, hand
+    /// the readers' drains, claims and cursor moves to the daemon that owns the
+    /// database, and so does the monitor presence the endpoint records
+    /// (`specs/Agent-Notification-Channel.md` § "The daemon is the single
+    /// writer").
+    ///
+    /// Fails if either call site stops attaching the daemon forwarder: the
+    /// endpoint would then hold the daemon database's write lock itself on every
+    /// drain and heartbeat, which is what the single-writer rule removes.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_drain_endpoints_queue_and_presence_hand_their_writes_to_the_daemon() {
+        let (_directory, database) = database_with_session("org-wiring", "ses-wiring").await;
+
+        match open_session_queue(&database, "org-wiring", "ses-wiring").await.expect("opens") {
+            SessionQueue::Found { queue, .. } => assert!(queue.has_forwarder()),
+            _ => panic!("the recorded session was not found"),
+        }
+
+        let scope =
+            NotificationDrainScope::new("ses-wiring", "org-wiring", database, DrainReader::Monitor);
+        let (_target, presence, _through) =
+            scope.monitor_presence(0).await.expect("the monitor presence opens");
+        assert!(presence.has_forwarder());
     }
 }

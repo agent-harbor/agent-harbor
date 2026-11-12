@@ -162,11 +162,16 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 19] = [
 /// (`20261107000500_spend_ledger`), which no hosted path reads or writes
 /// yet, and the session handles
 /// (`20261107000300_session_handles`), which only SQLite stores claim until
-/// Session-Handles milestone M7. The feed log itself has hosted
+/// Session-Handles milestone M7, and the recording summaries
+/// (`20261111000100_recording_summaries`), which only a single-user server
+/// keeps, and the Manager's evaluation records
+/// (`20261112000100_manager_item_evaluations`), which only a server with a
+/// Manager installed keeps (no real-hosted server installs one yet). The
+/// feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 25] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 27] = [
     "agents",
     "runtimes",
     "operations",
@@ -192,6 +197,8 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 25] = [
     "spend_window_rollups",
     "spend_budget_overrides",
     "session_handles",
+    "recording_summaries",
+    "manager_item_evaluations",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -530,6 +537,19 @@ pub trait TaskController: Send + Sync {
         anyhow::bail!("no terminal transport is available for session {session_id}")
     }
 
+    /// Ask the runner of `session_id` to prepare an agent upgrade
+    /// (`specs/Live-Upgrades.md` § Stop and resume, step 1) over its control
+    /// connection. The default errors: a controller with no recorder
+    /// connections reaches no runner.
+    async fn prepare_upgrade(
+        &self,
+        session_id: &str,
+        _target_agent: &str,
+        _target_runner: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("no recorder control connection available for session {session_id}")
+    }
+
     /// Resize the running agent's PTY to (cols, rows): an explicit resize from
     /// a client, or the grid this server's terminal viewers settled on
     /// (`crate::terminal_viewers`, specs/WebUI-Terminal-Size.md).
@@ -766,6 +786,15 @@ impl TaskController for TaskExecutor {
 
     async fn inject_resize(&self, session_id: &str, cols: u16, rows: u16) -> anyhow::Result<()> {
         self.inject_resize(session_id, cols, rows).await
+    }
+
+    async fn prepare_upgrade(
+        &self,
+        session_id: &str,
+        target_agent: &str,
+        target_runner: &str,
+    ) -> anyhow::Result<()> {
+        TaskExecutor::prepare_upgrade(self, session_id, target_agent, target_runner).await
     }
 
     async fn session_socket_path(&self, session_id: &str) -> anyhow::Result<Option<PathBuf>> {
@@ -4093,9 +4122,10 @@ async fn build_enrollment_service(
         && crate::config::is_postgres(&config.database_path);
 
     if !real_hosted {
-        return Ok(Some(crate::enrollment::EnrollmentService::new_for_tests(
-            db,
-        )));
+        return Ok(Some(
+            crate::enrollment::EnrollmentService::new_for_tests(db)
+                .with_svid_lifetime_secs(config.platform.executor_svid_lifetime_secs()),
+        ));
     }
 
     let cert_path = config.platform.executor_svid_ca_cert_path.as_ref();
@@ -4137,7 +4167,9 @@ async fn build_enrollment_service(
                 trust_domain,
                 "hosted executor enrollment enabled with replica-stable identity"
             );
-            Ok(Some(service))
+            Ok(Some(service.with_svid_lifetime_secs(
+                config.platform.executor_svid_lifetime_secs(),
+            )))
         }
         _ => anyhow::bail!(
             "hosted executor enrollment configuration is partial: set all of \
@@ -5235,6 +5267,7 @@ impl DefaultServerDependencies {
             workspace_events: Default::default(),
             side_effects,
             cache_warmth,
+            proxy_usage: Default::default(),
             inbox,
             reconnect_window: Default::default(),
             upgrade_marks: Default::default(),
@@ -5473,6 +5506,9 @@ impl DefaultServerDependencies {
             // wake-up step when this is `None` so the Runner picks up
             // the change on its next poll instead.
             scheduled_tasks_wakeup_tx: None,
+            scheduled_tasks_clock: std::sync::Arc::new(
+                ah_scheduled_tasks_runtime::SystemClock::new(),
+            ),
             // Phase S.4 follow-on: shutdown channel for the
             // Scheduled Tasks runtime.  Wrapped in `Arc<Mutex<>>` so
             // `Server::shutdown` can `take()` the sender without
@@ -5508,6 +5544,11 @@ impl DefaultServerDependencies {
         if let Err(e) = state.ampa_manifest_store.load_from_env() {
             tracing::warn!(error = %e, "AMPA manifest discovery (env) failed");
         }
+
+        // The recording summaries the session list and the inbox read
+        // (Session-Activity-States.md § "Recording summaries are kept as
+        // recordings are written"): kept from here on, and backfilled now.
+        crate::recording_summaries::start(&state);
 
         if state.config.platform.byo_executor_enabled {
             let recovery_state = state.clone();

@@ -289,6 +289,8 @@ pub fn content_kind_of_attribute(key: &str) -> Option<ContentKind> {
         | EVENT_CONTENT_COMPLETION
         | "gen_ai.input.messages"
         | "gen_ai.output.messages"
+        | crate::vendor::LANGFUSE_OBSERVATION_INPUT
+        | crate::vendor::LANGFUSE_OBSERVATION_OUTPUT
         | "gen_ai.system_instructions" => Some(ContentKind::Prompt),
         "gen_ai.tool.call.arguments" | "gen_ai.tool.call.result" => {
             Some(ContentKind::ToolArguments)
@@ -382,6 +384,36 @@ pub fn scrub_telemetry_attributes(
         span.set_attribute(ATTR_REDACTIONS_APPLIED, report.redactions as i64);
     }
     report
+}
+
+/// Scrub the attributes of one metric measurement in place, before it is
+/// aggregated: metrics never carry content, so every content attribute is
+/// removed whatever the policy, and every remaining string runs through the
+/// shield's scanners and the URL credential stripper exactly as span
+/// strings do. Returns the number of redactions.
+///
+/// Metric attributes are metadata, which the fail-closed rule still exports
+/// (URL-stripped) when the session's shield failed; no
+/// `ah.secret_shield.*` flag is stamped, because a flag would split the
+/// metric's series.
+pub fn scrub_metric_attributes(attributes: &mut Vec<Attribute>, shield: &TelemetryShield) -> usize {
+    attributes.retain(|attr| content_kind_of_attribute(&attr.key).is_none());
+    let mut redactions = 0;
+    let mut scrub = |text: &mut String| {
+        let (scrubbed, n) = shield.scrub_text(text);
+        if let Some(scrubbed) = scrubbed {
+            *text = scrubbed;
+        }
+        redactions += n;
+    };
+    for attr in attributes.iter_mut() {
+        match &mut attr.value {
+            AttributeValue::String(text) => scrub(text),
+            AttributeValue::StringArray(items) => items.iter_mut().for_each(&mut scrub),
+            _ => {}
+        }
+    }
+    redactions
 }
 
 #[cfg(test)]

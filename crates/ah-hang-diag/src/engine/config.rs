@@ -25,6 +25,23 @@ pub const DEFAULT_EARLY_STOP_CONFIDENCE: f32 = 0.9;
 /// How many processes of a command's tree L0 classifies to find the focus.
 pub const DEFAULT_MAX_TREE_PROCESSES: usize = 16;
 
+/// The shortest span a progress-aware diagnosis observes the command over
+/// before it judges whether the command is progressing.
+///
+/// Progress is a rate (`specs/Agent-Anti-Halting.md` § "Diagnostic
+/// Escalation Ladder"), and a rate measured over a window shorter than the
+/// command's own rhythm of work reads zero for a command that is working:
+/// a download writing a chunk every 50 ms does nothing at all in any 10 ms
+/// slice between two chunks. Without a floor the window was whatever the
+/// levels happened to take -- on Linux, where L1 reads `/proc` once and L2
+/// returns at once when kernel stacks are unreadable, a few milliseconds --
+/// so the verdict on a writing command was a coin toss weighted by how long
+/// its sleeps were. 400 ms is macOS's L1 interval
+/// (`macos::L1_INTERVAL`), which already spanned this window and
+/// is why the same command was judged reliably on macOS; it fits inside
+/// L1's 1 s budget.
+pub const DEFAULT_PROGRESS_WINDOW: Duration = Duration::from_millis(400);
+
 /// Engine configuration. See the module documentation.
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -64,6 +81,10 @@ pub struct EngineConfig {
     /// against, beside the built-in ones (`[anti_halting]
     /// interactive_patterns`).
     pub interactive_patterns: Vec<String>,
+    /// The least time a progress-aware diagnosis lets pass between its
+    /// first progress sample (L0) and the one it judges progress on (L1),
+    /// clamped to L1's budget. See [`DEFAULT_PROGRESS_WINDOW`].
+    pub progress_window: Duration,
 }
 
 /// The spec's default number of identical stack samples a stable stack
@@ -91,6 +112,7 @@ impl Default for EngineConfig {
             scoring: ScoringConfig::default(),
             stable_stack_samples: DEFAULT_STABLE_STACK_SAMPLES,
             interactive_patterns: Vec::new(),
+            progress_window: DEFAULT_PROGRESS_WINDOW,
         }
     }
 }
@@ -140,6 +162,13 @@ impl EngineConfig {
     #[must_use]
     pub fn with_capture_network(mut self, enabled: bool) -> Self {
         self.capture_network = enabled;
+        self
+    }
+
+    /// Set the progress observation window.
+    #[must_use]
+    pub fn with_progress_window(mut self, window: Duration) -> Self {
+        self.progress_window = window;
         self
     }
 

@@ -64,6 +64,10 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::ScreenBacklogRequest(_) => "ScreenBacklogRequest",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
         TaskManagerMessage::RecorderControlVerdict(_) => "RecorderControlVerdict",
+        TaskManagerMessage::PrepareUpgrade(_) => "PrepareUpgrade",
+        TaskManagerMessage::RunnerReplacing(_) => "RunnerReplacing",
+        TaskManagerMessage::UpgradePrepared(_) => "UpgradePrepared",
+        TaskManagerMessage::RunnerReplacingAborted(_) => "RunnerReplacingAborted",
     }
 }
 
@@ -2694,6 +2698,15 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::AgentCacheReport(_) => {
                             "AgentCacheReport".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::LlmUsage(_) => {
+                            "LlmUsage".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::AgentSessionReport(_) => {
+                            "AgentSessionReport".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::LlmUsageTiming(_) => {
+                            "LlmUsageTiming".to_string()
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -3044,6 +3057,20 @@ impl GenericLocalTaskManager {
                     tracing::trace!(
                         session_id = %session_id,
                         "Ignoring ScreenBacklogRequest frame on local task manager socket"
+                    );
+                }
+                Ok(
+                    TaskManagerMessage::PrepareUpgrade(_)
+                    | TaskManagerMessage::RunnerReplacing(_)
+                    | TaskManagerMessage::UpgradePrepared(_)
+                    | TaskManagerMessage::RunnerReplacingAborted(_),
+                ) => {
+                    // The upgrade frames belong to the per-user daemon's
+                    // recording aggregator (Live-Upgrades "Stop and resume");
+                    // this task manager drives no upgrades.
+                    tracing::trace!(
+                        session_id = %session_id,
+                        "Ignoring an upgrade frame on local task manager socket"
                     );
                 }
                 Ok(TaskManagerMessage::RegisterRecorderControl(_)) => {
@@ -4239,6 +4266,21 @@ fn convert_api_session_event(
         | ApiSessionEvent::SessionGitCommitPatchId(_)
         | ApiSessionEvent::SessionDeepResearchCompleted(_)
         | ApiSessionEvent::AgentCacheReport(_) => None,
+        // A usage record (LRC-AREQ1) is bridged 1:1, as
+        // `rest_task_manager::session_event_from_contract` does: the views
+        // feed their usage ledger from it; it is not a timeline item.
+        ApiSessionEvent::LlmUsage(event) => Some(SessionEvent::LlmUsage {
+            record: Box::new(ah_domain_types::LlmUsageRecord::from(&event)),
+            ts: datetime_ts,
+        }),
+        // Likewise the agent's report of its own session (LRC-AREQ2).
+        ApiSessionEvent::AgentSessionReport(event) => Some(SessionEvent::AgentSessionReport {
+            report: ah_domain_types::AgentSessionReport::from(&event),
+            ts: datetime_ts,
+        }),
+        // A task-manager connection's carrier (a `SessionEventSeq` frame,
+        // which this socket ignores); never an event of its own.
+        ApiSessionEvent::LlmUsageTiming(_) => None,
         // Bridged 1:1 so in-process consumers (the TUI) see priority changes
         // the same way the REST SSE stream does.
         // The contract stamps this event in milliseconds; decode it with the

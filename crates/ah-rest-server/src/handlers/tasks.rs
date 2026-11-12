@@ -186,6 +186,7 @@ pub(crate) fn hosted_task_session(
         extras_request: crate::models::StoredExtrasRequest::from_task_request(
             request.extras.as_ref(),
         ),
+        manager_request: request.manager.clone(),
         provisioned_workspace_cleanup: None,
         session: Session {
             id: session_id.clone(),
@@ -573,6 +574,7 @@ async fn create_executor_startup_anchor_session(
         extras_request: crate::models::StoredExtrasRequest::from_task_request(
             request.extras.as_ref(),
         ),
+        manager_request: request.manager.clone(),
         provisioned_workspace_cleanup: None,
         session: Session {
             id: session_id.clone(),
@@ -3646,7 +3648,7 @@ fn reconcile_task_status_with_session_statuses(
         if session_statuses.iter().any(|session_status| {
             matches!(
                 session_status,
-                SessionStatus::Failed | SessionStatus::Stopped
+                SessionStatus::Failed | SessionStatus::Stopped | SessionStatus::Interrupted
             )
         }) {
             ah_rest_api_contract::TaskStatus::Failed
@@ -4113,6 +4115,7 @@ fn is_terminal_session_status(status: &SessionStatus) -> bool {
             | SessionStatus::Failed
             | SessionStatus::Cancelled
             | SessionStatus::Stopped
+            | SessionStatus::Interrupted
     )
 }
 

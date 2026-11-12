@@ -1,0 +1,290 @@
+# UX-hunt queue: hand-off (2026-11-08, updated 2026-11-10 twice and 2026-11-12)
+
+State of the UX-hunt queue when its session stopped at its context limit,
+for the session that picks it up. Each item is an open issue under
+`issues/` or a question that still needs a product decision.
+
+## How the queue works
+
+The manager posts findings. For each one:
+
+1. Confirm the gap on `origin/agents` and file an issue under `issues/`.
+2. An implementer writes the failing tests first, then the fix and spec.
+3. A separate adversarial reviewer:
+   - reproduces the failing (red) run;
+   - rejects weakened tests;
+   - commits.
+4. The session pushes straight to `agents`. There is no PR and no force-push.
+5. The session closes the issue with
+   `git rm` and `docs(issues): close ..., fixed by <sha>`.
+
+The things that kept biting:
+
+- Rust tests go through `scripts/run-test-suite.sh` or
+  `just test-rust-package-focused`. A resource guard rejects a bare
+  `cargo nextest`.
+- Run every command in a ux-hunt worktree with
+  `AH_GIT_HOOK_IN_DEV_SHELL=1`, so entering the dev shell does not run the
+  hook installer against the shared git config.
+- After `git rebase`, run `git submodule update --init platform` before
+  pushing. A stale `platform` makes the clippy push gate lint the whole
+  workspace and record nothing.
+- Run long builds and pushes as `systemd-run --user` units that log to a
+  file ending in an `EXIT` line. The host is often loaded, so builds are
+  slow but not hung.
+- Write each mutation or red-proof step as a small script file and run it
+  with `bash <file>`. An `rm` inside a long `sh -c` string triggers an
+  approval prompt that blocks on a human.
+- When the prebuilt `skia-bindings` download from GitHub returns 504,
+  every push that lints the whole workspace fails. Wait until the URL
+  answers 200, then retry.
+
+## Landed this session
+
+| Item                                                                                                                    | Commits on `agents`                                                      |
+| ----------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| g48: the capture wrapper's log and panics are kept off the agent's terminal                                             | de0480c6a3, 21a7a76de9, 58ca632a9c (follow-up issue), ee83460824 (close) |
+| g50/g52: `platform` stays at its pin after a rebase; warning hook; `submodule.recurse` is opt-in only                   | ac352e2c0e, 4d301a8c57 (close), 3365e7d7b2                               |
+| g49: test triggers compiled out of release builds; `AH_LLM_API_PROXY_LOG`; stop notices go to the log file; macOS issue | 9f76e669d0, 21f510c7d6, e050c6540c, f790e6aba7                           |
+| g51: only a stop the wrapper exits on counts; queue flush before notices; relay issue; 2026-10-21 issue narrowed        | a4e4353f2a, 86a2f7d0b4, 506a2fcbf1                                       |
+| g53: invalid-filter line scrubbed; SIGTERM then exit 137 is a stop; latency and dropped-marker docs                     | 0d677b0489                                                               |
+
+Second session (ux-hunt2, 2026-11-08/09):
+
+| Item                                                                                                    | Commits on `agents`          |
+| ------------------------------------------------------------------------------------------------------- | ---------------------------- |
+| Q1/Q7: a SIGTERM after a SIGINT makes 137 a stop; an invalid filter is said when the log cannot open    | d120cfa7c, 9699a5590 (close) |
+| Q9: the 2026-10-21 issue renamed to name `ah agent start`                                               | ff8807c4f                    |
+| Q10: the panic hook flushes the log writer's queue before the panic record                              | 45c15e300, 7e5e2be58 (close) |
+| The Linux device relay passes stops on to the agent (runs it as its stand-in)                           | 180a957bb, f6b60aec0 (close) |
+| A: a received SIGTERM or SIGHUP is always a stop; SIGINT keeps the old rule                             | 1308debbb, 29a81308d (spec)  |
+| B+C: the installer notices a stale `submodule.recurse` (marker `ah.submoduleRecurseOptIn`); opt-in docs | 58391d7a1                    |
+| D: the hooks cleanup filed outside the UX queue                                                         | 5c2da8bae                    |
+| F: `--log-file`/`--log-dir`/`--log-level` on every proxy command; `AH_LOG_FILE` only for ah's launch    | 1f44e8061, 0a5f89862 (close) |
+| rustfmt of two earlier items' tests (pushed before the hooks were installed)                            | 123f98fa1                    |
+
+Q12 was checked and is no gap: no tracing-subscriber 0.3.23 `ParseError`
+repeats the value, and the note's whole line is scrubbed.
+
+Until 2026-11-09 this checkout had no git hooks installed, so d120cfa7c to
+1daa02338 were pushed without the gates; `just lint-rust` and
+`fmt-rust-check` were run afterwards (one rustfmt fix, 123f98fa1). The hooks
+are installed now. Run fmt, clippy and every push inside `nix develop`
+(`nix develop -c bash push.sh`): outside it `cargo-clippy` and `cargo-fmt`
+are not on PATH and the gates refuse.
+
+A reviewer subagent that waits on its own background build is not woken
+when that build ends. Arm a Monitor on the repo's HEAD (it fires on the
+reviewer's commit) and, when it expires, read the reviewer's logs and
+resume it with the result.
+
+Third and fourth sessions (ux-hunt4, ux-hunt5, 2026-11-09/10):
+
+| Item                                                                                           | Commits                                                           |
+| ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| 1: one-row screen / wide-line panic                                                            | fork fb1bf65; def985f24, 0d30bdcea, fc9cabe97 (close)             |
+| 2: DCH-moved VS16 cell closed as matching tmux's client (manager decision)                     | 50d2c07c3 (record), ab8c0ce23 (close)                             |
+| 3: emoji cells written apart stay apart on replay                                              | fork 2f692e5; 134b09402, 7f3a85172 (new issue), 238b0b5ef (close) |
+| 4: plugin frames draw a wide cell whole; spec rule first, shared `cell_symbol` with the viewer | a8374c055 (spec), 644effcff, 7d0adf8d7 (close)                    |
+
+Item 3's fork change: the formatter never prints a joinable cell right
+after the cell it would join (erase, print, reprint). A pair ending in the
+last column defers its other cells until after all rows, and a pending
+cursor there is reached by line feeds from a row above. Saving and restoring the cursor is only
+the fallback, because tmux 3.6a restores a saved cursor into the last
+column (found by the reviewer replaying output into tmux).
+
+Fifth session (ux-hunt6, 2026-11-10):
+
+| Item                                                                                           | Commits on `agents`                                    |
+| ---------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| 5: snapshots cut a frame line wider than the terminal now; one `snapshot_formatted`; SGR reset | 0607bcca3, 7ad7b218d (close)                           |
+| 6: the cargo registry contract tells the shim's variables from inherited ones                  | 362c15aee, d5721d999 (close)                           |
+| 7: a cluster completed in the last column of a wrapped row is replayed                         | fork 93f3159; 697a4ef01 (bump), d268a38db (close)      |
+| 8: a row formatted on its own moves back with CHA, so snapshot lines keep their rows           | fork bdca3e6; 697a4ef01 (same bump), 78468c692 (close) |
+
+Item 8 was found by item 5's reviewer. 697a4ef01 moves Cargo.lock, the
+vt100 gitDeps rev and hash in `nix/packages.nix` and the copy in
+`tests/cargo_registry_contract.py` together; `nix build .#ah` passed.
+`nix flake prefetch --json "git+https://github.com/blocksense-network/vt100-rust?rev=<rev>"`
+gives the gitDeps hash directly (it reproduced 2f692e5's hash exactly).
+
+Known, not filed (recorded in the close messages): `Screen::rows_diff`
+positions a row whose wrap state changes with an absolute move (upstream's
+end-of-row redraw); nothing in agent-harbor calls it. A held last-column
+cell moved mid-row by DCH cannot be rebuilt (the closed DCH-moved VS16
+case). With no row above to reach a cursor waiting on a held cell's row,
+the replay saves and restores the cursor, and tmux
+restores it into the last column.
+
+## Open issues from this queue
+
+- `issues/2026-11-06-the-live-viewer-shows-scattered-letters-and-shifted-wrapped-lines-after-claude-repaints-a-long-scrollback-pane.org`
+  (g37). Two parts have landed: the emulator part (3bac70d89e) and the
+  redraw on every resize (7ed68b465). Keep it open: the fix fits the
+  symptom, but it is not confirmed as the cause of the fleet incident.
+  Recording 003 is another user's content; keep its bytes out of the repo.
+- `issues/2026-11-09-snapshot-indicator-tests-for-codex-tui-cursor-tui-and-goose-record-no-snapshots-on-unchanged-code.org`.
+- `issues/2026-11-08-llm-api-proxy-commands-other-than-the-terminal-sharing-launch-log-to-their-own-stdout.org`.
+  The ANSI codes in file logs stay as they are, by decision.
+- `issues/2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent.org`.
+- `issues/2026-10-21-on-macos-a-stop-signal-to-ah-agent-start-does-not-reach-the-agent.org`.
+  Now narrowed to `ah agent start`.
+
+## The g37 follow-ups (decided 2026-11-09, all landed)
+
+Each landing went: issue, failing test, fix, separate reviewer, push. The
+vt100 fork is blocksense-network/vt100-rust, branch `agent-harbor`, and is
+pushed directly; it has no CI. To change it: commit in a clone, push, then
+`cargo update -p vt100 --precise <rev>` in agent-harbor, **and** update
+the vt100 entry of the cargo `outputHashes` in `nix/packages.nix` and its
+copy in `tests/cargo_registry_contract.py`. Landings 1, 3 and 4 missed
+that, and every Nix build of the CLI failed with a hash mismatch until
+48a07b0ca fixed it. While testing, use
+a temporary `[patch]` pointing at the clone, inside a script that restores
+the tree. The spec for all of this is `specs/ah-agent-record.md` §7.2,
+"Where the parser follows xterm".
+
+1. Corrections moved into the fork; VS16 makes a real wide cell. Fork
+   b6f1208, agent-harbor 7255edc55.
+2. A non-emoji VS16 keeps one column; the spec records the difference
+   from tmux. a8fa94b2b.
+3. IND and NEL. VPR and HPR stay ignored, as tmux does. Fork 3c3986d,
+   agent-harbor 963f6fe2e.
+4. Emoji ZWJ, modifier and flag clusters in one cell. Fork 449605d (it
+   adds `unicode-segmentation`, pinned at 1.12.0 for the fork's MSRV),
+   agent-harbor 8dfc372d3.
+5. The headless mirror, the follower snapshot and the attach repaint are
+   tested against tmux. cadb09e81.
+6. The viewer's dead narrow-VS16 heuristic is removed. ba4547a9a.
+
+The umbrella issue (2026-11-07) is closed. The dashboard has no
+same-size-resize bug: its full-area RGB background repaints every cell
+(recorded in the g37 issue).
+
+## Notes for the next session
+
+- Most of the agent-harbor test run's time is spent in ah-cli. Its whole
+  package takes more than 3 hours, mostly on unrelated server tests that
+  each hit a 180 s readiness timeout. Use `-E` filters.
+- For the crates that use vt100, these fail on unchanged code: ah-recorder
+  `every_enumerated_settings_source_is_still_in_the_pinned_claude_code` and
+  `test_enforcement_self_test_reports_veto_live`; in ah-tui, the
+  model-default tests, `native_question_answer_followups` and the
+  snapshot_indicator tests.
+- Commit inside `nix develop` (`AH_GIT_HOOK_IN_DEV_SHELL=1 nix develop -c
+git commit ...`). Outside the dev shell the clippy hook fails with
+  "cargo-clippy is not on PATH". The hook runs clippy for about 5 minutes.
+- Pushes race with other agents on `agents`. On a rejection, rebase (no
+  conflicts so far) and amend the close commit's "fixed by" hash.
+- Next in the queue: the open issues above, in the order listed.
+
+### For the session after ux-hunt6 (2026-11-10)
+
+- Next: the open issues above, from the g37 issue down. The snapshot,
+  cargo-contract and last-column items are landed (table above).
+- The vt100 fork's own tests run through agent-harbor's wrapper from the
+  agent-harbor checkout:
+  `nix develop -c env CARGO_TARGET_DIR=<own> scripts/run-test-suite.sh cargo nextest run --manifest-path <fork clone>/Cargo.toml`
+  (`cargo test` is disabled in the dev shell, and the dev shell refuses to
+  start outside the checkout).
+- The pre-commit `cargo fmt` hook rewrites unformatted test code and
+  refuses the commit; a script that commits several times in a row must
+  stop at the first refusal.
+- To compare against a second checkout of the vt100 fork, give it its own
+  `CARGO_TARGET_DIR`. The shared one hands it the other tree's artifacts:
+  cargo hashes both as root package `vt100 0.16.2` at `.`.
+- More tests fail on unchanged code, checked at the old pin on 2026-11-10:
+  - in ah-tui, `dashboard_integration_tests` (ds011_draft_card_text_entry,
+    e2e_tui_analytics_screen_from_dashboard, settings_dialog_via_options_click,
+    shift_enter_multiline_pty), `prd_input_tests`
+    mouse::deselect_agent_enter_preserves_remaining_selection and
+    `test_grok_monitoring_capability_full`;
+  - in ah-cli,
+    `direct_launch_is_listed_shown_logged_diffed_and_attached_through_the_hub`.
+- A plugin PTY test in a git worktree needs `node_modules` linked in, or
+  the plugin host cannot start.
+- Shell waits: the anti-halt wrapper detaches a foreground `until` loop
+  that runs too long. Wait on a Monitor instead.
+
+Sixth session (ux-hunt7, 2026-11-10):
+
+| Item                                                                                             | Commits on `agents` |
+| ------------------------------------------------------------------------------------------------ | ------------------- |
+| snapshot-indicator issue: three causes found; the Goose cause filed apart, fix awaits a decision | 04e5bd74f (issues)  |
+| the scenario proxy's request log is kept on a snapshot-indicator failure                         | 0fcb21758           |
+
+- **The queue's state.** The llm-api-proxy stdout-logging issue in the
+  list above was already closed (b50a38729). g37 stays parked: its last
+  step needs the fleet host's tmux settings and attach history, and the
+  host is not named in the issue. On 2026-11-11 the manager answered that
+  g37 stays parked until the incident recurs, as the operator decided.
+- **Goose (issue 2026-11-10, the recorder does not find the agent's
+  commands)** is a real recorder bug, and is now decided (the issue's
+  "Decision (2026-11-11)"): snapshots follow the anti-halting monitor's
+  definition of a command (a command-string shell the agent starts).
+  Next: amend `specs/AHR-Event-Fusion.md` in its own commit, then the fix
+  with its failing test and a review. This is the next item. A name-based classifier
+  (`AgentProcessTree`) was written, made the cell pass, and was rejected
+  by its reviewer: it misreads the command supervisor as the launcher, and
+  it misses the stdin-prompt wrapper, `.ah-wrapped` and the capture
+  wrapper under the supervisor. The fix should reuse the anti-halting
+  monitor's specified agent-side rule (`AH_AGENT_LAUNCHED_BY`).
+- **Cursor TUI** is still open in the 2026-11-09 issue: the scenario
+  proxy's Cursor mock cannot parse cursor-agent 2026.09.28's BidiAppend
+  (`unsupported protobuf wire type 7`) and decodes every shell result as
+  `Failed { reason: "tool_result failure field 2" }`. It follows Goose.
+- **Codex TUI is not a defect:** it fails only without
+  `__NIXOS_SET_ENVIRONMENT_DONE` in the environment.
+- **Run tests in a systemd unit with
+  `--setenv=__NIXOS_SET_ENVIRONMENT_DONE=1`.** A `systemd-run --user` unit
+  lacks that variable, so NixOS's `/etc/zshenv` resets an agent shell's
+  PATH under the harness's isolated HOME. That fails any test whose agent
+  runs a dev-shell tool (`python3`). Background Bash runs were interrupted
+  with exit 130 mid-build, so units remain the way to run.
+- **Cells that spawn `ah` need `just test-rust-package <crate> -E ...`.**
+  `just test-rust-package-focused` does not rebuild the helper binaries, so
+  such a cell runs a stale `ah`, whatever the tree says.
+- **Getting the proxy's own log for one run:** add
+  `--log-file <path> --log-level debug` to the harness's proxy spawn, in a
+  script that restores the file. The proxy's stderr is discarded.
+
+Seventh session (ux-hunt8, 2026-11-11 to 2026-11-12):
+
+| Item                                                                                           | Commits on `agents`                                         |
+| ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| Goose: snapshots and spans follow the anti-halting definition of a command (operator decision) | 43aa1523c (spec), 06e0339e7 (fix), 73ccf53f6 (issue closed) |
+| #684: a takeover keeps a command inside its cgroup's caps (GitHub issue closed)                | 2a243a7d8                                                   |
+| four crash-recovery tests expect orphans at pid 1 (filed, not fixed)                           | f4505e530                                                   |
+| snapshot-indicator issue: the Cursor TUI cause re-examined                                     | this commit                                                 |
+
+- **The queue's state.** Next: the Cursor TUI's intermittent never-submitted
+  prompt (2026-11-09 issue, section "Cursor TUI on 2026-11-12"), then the
+  macOS capture-wrapper stop signals, then the 2026-10-21 macOS
+  `ah agent start` stop. g37 stays parked. The orphan-at-pid-1 issue
+  (f4505e530) is new and not in the queue's order yet.
+- **Cursor TUI:** the BidiAppend parse failure no longer reproduces on the
+  same cursor-agent. One run in three fails because the prompt is never
+  submitted; the proxy log of that run has no BidiAppend at all.
+- **Goose fix's shape:** the placement the anti-halting monitor did
+  (`LiveCommands`) is now `command_trace_bridge::command_placement`,
+  shared by the monitor and the recorder's `AgentCommands` feed. A fork
+  is recognised by its argv fingerprint only (all of a pid's reports are
+  kept), because a process's reports spell its image differently.
+- **#684's shape:** `AdoptedCgroup::adopt` nests the takeover's cgroup
+  under the root's own cgroup and moves only processes in that cgroup; a
+  root already inside an earlier takeover's cgroup gets none.
+- **`systemd-run` expands `$` in its command line**: a test that runs
+  `perl -e '<script>'` under it gets a rewritten script. Pass a script
+  file.
+- **Under a `systemd-run --user` unit, four ah-background-proc tests
+  fail on unchanged code** (orphans go to the user manager, not pid 1):
+  f4505e530.
+- **`crates/ah-tui/src/record.rs` is close to the 1 MiB
+  `check-added-large-files` limit.** Move a test module into `record/`
+  when it grows (the OTel tests are in `record/passthrough_otel_tests.rs`).
+- **The pre-push gate takes about ten minutes**, and `agents` moves in
+  that time: push from a script that fetches, rebases and retries.
+- **`fleet-campaign send` to agent-upgrades failed all session** with "a
+  dialog or menu is open on agent-upgrades"; reports were left in the
+  session's own pane.

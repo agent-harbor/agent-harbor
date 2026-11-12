@@ -1,4 +1,4 @@
-3677
+3717
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -25,6 +25,8 @@ APFSX
 APISID
 APIs
 APKINDEX
+APPDIR
+APPIMAGELAUNCHER
 ASAN
 ASKPASS
 ASVS
@@ -177,6 +179,7 @@ DPAPI
 DPIA
 DQEBAQU
 DQUOTE
+DTSTART
 DUPFD
 DWORD
 DYLD
@@ -420,6 +423,7 @@ Kolla
 Kubeconfig
 Kubecost
 Kyutai
+LECHO
 LIBVA
 LLDB
 LMDB
@@ -724,6 +728,7 @@ SPIFFE
 SPKI
 SPSC
 SQLWAL
+SRTT
 SRUN
 SSHFS
 SSLEEP
@@ -885,6 +890,7 @@ Vimscript
 Virt
 Viterbi
 Vivafolio
+Vixie
 Vnic
 Volkalex
 Vtpm
@@ -908,6 +914,7 @@ WNOWAIT
 WRONLY
 WSAEACCES
 WSAEPROVIDERFAILEDINIT
+WSID
 WSIGN
 WSIM
 WTERMSIG
@@ -1057,6 +1064,7 @@ astropy
 asuser
 asyncio
 atexit
+atfork
 attrset
 auditd
 authapi
@@ -1134,6 +1142,7 @@ bikeshed
 bikeshedding
 binarycookies
 bindir
+binfmt
 binutils
 binwrite
 birthtime
@@ -1185,6 +1194,7 @@ busyloop
 buttram
 bwrap
 byteorder
+bytesread
 bytestreams
 cacache
 cachix
@@ -1257,6 +1267,7 @@ chowning
 chowns
 chromedriver
 chromeless
+chromewebdata
 chrono
 chrooted
 chrooting
@@ -1308,6 +1319,7 @@ collab
 colorschemes
 colorspace
 colour
+colours
 combinatorially
 commentstring
 commoditized
@@ -1472,6 +1484,7 @@ disambiguators
 discardable
 diskarbitrationd
 diskimage
+diskio
 diskutil
 dispatchable
 dispay
@@ -1593,6 +1606,9 @@ ewma
 exampleagentrules
 execdir
 execing
+execl
+execle
+execlp
 execpolicy
 executeautomation
 execv
@@ -1648,7 +1664,9 @@ fdtype
 fediverse
 femi
 fenix
+fetchgit
 fetchurl
+fexecve
 fflags
 ffprobe
 fgcolor
@@ -1781,6 +1799,7 @@ getppid
 getpwuid
 getrandom
 getrusage
+getsectiondata
 getsid
 getsize
 getsockopt
@@ -1903,6 +1922,7 @@ imagekey
 imds
 implemetning
 impls
+importmap
 incovenient
 incrementality
 incusbr
@@ -1965,6 +1985,7 @@ jefzda
 jetbox
 jetski
 jiggler
+jobserver
 johal
 joshka
 journalctl
@@ -1979,6 +2000,7 @@ kakaotalk
 karabiner
 kata
 kbwe
+kdialog
 kdkgi
 kebab
 keepalive
@@ -2062,6 +2084,7 @@ libglvnd
 libgmp
 libguestfs
 libiconv
+libmalloc
 libmyfs
 libp
 libpq
@@ -2087,6 +2110,7 @@ libwayland
 libx
 libxcb
 libxkbcommon
+libz
 licence
 lifecycles
 limactl
@@ -2144,6 +2168,7 @@ lscp
 lseek
 lsetxattr
 lsign
+lstart
 luaeval
 luarocks
 lume
@@ -2220,6 +2245,7 @@ misattributes
 misconfig
 misframing
 misorder
+mispredicted
 misroute
 missingok
 mizzah
@@ -2511,6 +2537,7 @@ ovhcloud
 ovsx
 packument
 pacman
+pageperf
 pandoc
 parallelizable
 parameterised
@@ -2534,6 +2561,7 @@ pathing
 pathlib
 pathspec
 pathspecs
+paunov
 pbzx
 pcrs
 pdpe
@@ -2717,6 +2745,7 @@ quiescing
 quotactl
 qwen
 ramdisk
+ramfs
 randread
 rasterizes
 ratatui
@@ -2725,6 +2754,7 @@ rawvideo
 rcapture
 rcfgijxcjgaa
 rcgen
+rchar
 rclone
 rcodesign
 rdbg
@@ -2794,6 +2824,8 @@ relname
 reloadable
 remarshals
 remediations
+remint
+remints
 remoteexec
 removexattr
 remsky
@@ -3051,6 +3083,7 @@ splittable
 sqlalchemy
 sqlx
 squashfs
+squashfuse
 sres
 srwxr
 srwxrwx
@@ -3259,6 +3292,7 @@ tmpa
 tmpfiles
 tmpfs
 tmuxinator
+toggleable
 tokeninfo
 tokenisation
 tokenise
@@ -3376,6 +3410,7 @@ unlistable
 unloadable
 unlogged
 unmapping
+unmaps
 unmigrated
 unmodeled
 unopenable
@@ -3398,6 +3433,7 @@ unsanitized
 unscannable
 unscanned
 unsealer
+unsetenv
 unsets
 unshareable
 unshares
@@ -3550,6 +3586,7 @@ wavs
 wayvnc
 wcap
 wchan
+wchar
 wchmod
 wcifs
 wdio
@@ -3598,6 +3635,7 @@ wmkdir
 wokey
 woolba
 wopen
+wordexp
 workdirs
 worklist
 worktree
@@ -3611,6 +3649,7 @@ writeups
 writev
 wrmdir
 wsav
+wsid
 wslconfig
 wsopen
 wstat
@@ -3661,6 +3700,7 @@ zahary
 zameermanji
 zbus
 zellij
+zenity
 zeroization
 zeroize
 zfsprops

@@ -1,0 +1,378 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Recording summaries (`specs/Session-Activity-States.md` § "Recording
+//! summaries are kept as recordings are written"; migration
+//! `20261111000100_recording_summaries`; agent-harbor#673).
+//!
+//! One row per session that has an `events.ahr`: the fold the session list
+//! and the inbox project from the recording, and where in the recording the
+//! fold stopped. The REST server's maintainer
+//! (`ah_rest_server::recording_summaries`) writes them as recordings are
+//! written and decides what the fold holds; this module only stores it.
+//!
+//! Only a single-user server keeps these rows, so every function runs on the
+//! pool of the local database, outside any tenant transaction, except
+//! [`RecordingSummaries::delete_on`], which a re-import runs in the
+//! transaction that truncates the recording.
+
+use sqlx::Row;
+
+use crate::dialect::{portable, portable_conn};
+
+/// One stored summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordingSummaryRecord {
+    pub session_id: String,
+    /// The version of the fold's rules that wrote the row.
+    pub fold_version: i64,
+    /// The identity of the recording file folded (device and inode, or
+    /// volume and file id), as the maintainer encodes it.
+    pub file_identity: String,
+    /// The recording's first bytes when it was folded.
+    pub head_bytes: Vec<u8>,
+    /// The bytes just before [`Self::folded_offset`].
+    pub boundary_bytes: Vec<u8>,
+    /// The end of the last complete block folded.
+    pub folded_offset: i64,
+    /// Whether the block at [`Self::folded_offset`] could not be decoded.
+    pub stalled: bool,
+    /// The recording's length when it was folded.
+    pub recording_len: i64,
+    /// The recording's modification time when it was folded, in
+    /// milliseconds since the epoch.
+    pub recording_modified_ms: i64,
+    /// The agent events of every kind folded.
+    pub agent_event_count: i64,
+    pub status: Option<String>,
+    pub status_at: Option<String>,
+    pub started_at: Option<String>,
+    pub latest_event_at: Option<String>,
+    pub task_prompt: Option<String>,
+    pub first_prompt_title: Option<String>,
+    /// The JSON of the rest of the fold.
+    pub fold_state: String,
+}
+
+impl RecordingSummaryRecord {
+    /// Whether the row summarizes its recording: it is not stopped at an
+    /// undecodable block, and it folded at least one agent event.
+    pub fn is_listable(&self) -> bool {
+        !self.stalled && self.agent_event_count > 0
+    }
+}
+
+/// What the backfill compares a recording with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordingSummaryPosition {
+    pub session_id: String,
+    pub fold_version: i64,
+    pub file_identity: String,
+    pub recording_len: i64,
+    pub recording_modified_ms: i64,
+}
+
+/// The `recording_summaries` table.
+pub struct RecordingSummaries;
+
+const COLUMNS: &str = "session_id, fold_version, file_identity, head_bytes, boundary_bytes, \
+     folded_offset, stalled, recording_len, recording_modified_ms, agent_event_count, status, \
+     status_at, started_at, latest_event_at, task_prompt, first_prompt_title, fold_state";
+
+/// The listable rows: [`RecordingSummaryRecord::is_listable`].
+const LISTABLE: &str = "stalled = 0 AND agent_event_count > 0";
+
+/// Ids per `IN (...)` statement, under SQLite's oldest bound-parameter limit.
+const IDS_PER_STATEMENT: usize = 500;
+
+impl RecordingSummaries {
+    fn map(row: &sqlx::any::AnyRow) -> crate::Result<RecordingSummaryRecord> {
+        Ok(RecordingSummaryRecord {
+            session_id: row.try_get("session_id")?,
+            fold_version: row.try_get("fold_version")?,
+            file_identity: row.try_get("file_identity")?,
+            head_bytes: row.try_get("head_bytes")?,
+            boundary_bytes: row.try_get("boundary_bytes")?,
+            folded_offset: row.try_get("folded_offset")?,
+            stalled: row.try_get::<i64, _>("stalled")? != 0,
+            recording_len: row.try_get("recording_len")?,
+            recording_modified_ms: row.try_get("recording_modified_ms")?,
+            agent_event_count: row.try_get("agent_event_count")?,
+            status: row.try_get("status")?,
+            status_at: row.try_get("status_at")?,
+            started_at: row.try_get("started_at")?,
+            latest_event_at: row.try_get("latest_event_at")?,
+            task_prompt: row.try_get("task_prompt")?,
+            first_prompt_title: row.try_get("first_prompt_title")?,
+            fold_state: row.try_get("fold_state")?,
+        })
+    }
+
+    /// The row of `session_id`, listable or not.
+    pub async fn get(
+        pool: &sqlx::AnyPool,
+        session_id: &str,
+    ) -> crate::Result<Option<RecordingSummaryRecord>> {
+        let sql = portable(
+            pool,
+            &format!("SELECT {COLUMNS} FROM recording_summaries WHERE session_id = ?"),
+        )
+        .await?;
+        let row = sqlx::query(&sql).bind(session_id).fetch_optional(pool).await?;
+        row.as_ref().map(Self::map).transpose()
+    }
+
+    /// The listable rows of `session_ids`, in no particular order.
+    pub async fn listable(
+        pool: &sqlx::AnyPool,
+        session_ids: &[String],
+    ) -> crate::Result<Vec<RecordingSummaryRecord>> {
+        let mut records = Vec::new();
+        for chunk in session_ids.chunks(IDS_PER_STATEMENT) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = portable(
+                pool,
+                &format!(
+                    "SELECT {COLUMNS} FROM recording_summaries \
+                     WHERE {LISTABLE} AND session_id IN ({placeholders})"
+                ),
+            )
+            .await?;
+            let mut query = sqlx::query(&sql);
+            for session_id in chunk {
+                query = query.bind(session_id);
+            }
+            for row in query.fetch_all(pool).await? {
+                records.push(Self::map(&row)?);
+            }
+        }
+        Ok(records)
+    }
+
+    /// The ids of the listable rows, newest recording first (by the
+    /// modification time at the fold, then by id): those whose recording
+    /// was modified at or after `modified_since_ms` when it is given, at most
+    /// `limit` when it is given.
+    pub async fn listable_ids(
+        pool: &sqlx::AnyPool,
+        modified_since_ms: Option<i64>,
+        limit: Option<usize>,
+    ) -> crate::Result<Vec<String>> {
+        let since = if modified_since_ms.is_some() {
+            " AND recording_modified_ms >= ?"
+        } else {
+            ""
+        };
+        let limit = limit
+            .map(|limit| format!(" LIMIT {}", i64::try_from(limit).unwrap_or(i64::MAX)))
+            .unwrap_or_default();
+        let sql = portable(
+            pool,
+            &format!(
+                "SELECT session_id FROM recording_summaries WHERE {LISTABLE}{since} \
+                 ORDER BY recording_modified_ms DESC, session_id{limit}"
+            ),
+        )
+        .await?;
+        let mut query = sqlx::query(&sql);
+        if let Some(since) = modified_since_ms {
+            query = query.bind(since);
+        }
+        query
+            .fetch_all(pool)
+            .await?
+            .iter()
+            .map(|row| row.try_get::<String, _>("session_id").map_err(Into::into))
+            .collect()
+    }
+
+    /// The position of every row, for the backfill.
+    pub async fn positions(pool: &sqlx::AnyPool) -> crate::Result<Vec<RecordingSummaryPosition>> {
+        let rows = sqlx::query(
+            "SELECT session_id, fold_version, file_identity, recording_len, \
+             recording_modified_ms FROM recording_summaries",
+        )
+        .fetch_all(pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(RecordingSummaryPosition {
+                    session_id: row.try_get("session_id")?,
+                    fold_version: row.try_get("fold_version")?,
+                    file_identity: row.try_get("file_identity")?,
+                    recording_len: row.try_get("recording_len")?,
+                    recording_modified_ms: row.try_get("recording_modified_ms")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Write `record` as `org_id`'s, replacing the session's row, in one
+    /// statement.
+    pub async fn upsert(
+        pool: &sqlx::AnyPool,
+        org_id: &str,
+        record: &RecordingSummaryRecord,
+    ) -> crate::Result<()> {
+        let now = crate::db_time::db_now(pool).await?;
+        let sql = portable(
+            pool,
+            &format!(
+                "INSERT INTO recording_summaries ({COLUMNS}, org_id, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (session_id) DO UPDATE SET \
+                 fold_version = excluded.fold_version, \
+                 file_identity = excluded.file_identity, \
+                 head_bytes = excluded.head_bytes, \
+                 boundary_bytes = excluded.boundary_bytes, \
+                 folded_offset = excluded.folded_offset, \
+                 stalled = excluded.stalled, \
+                 recording_len = excluded.recording_len, \
+                 recording_modified_ms = excluded.recording_modified_ms, \
+                 agent_event_count = excluded.agent_event_count, \
+                 status = excluded.status, \
+                 status_at = excluded.status_at, \
+                 started_at = excluded.started_at, \
+                 latest_event_at = excluded.latest_event_at, \
+                 task_prompt = excluded.task_prompt, \
+                 first_prompt_title = excluded.first_prompt_title, \
+                 fold_state = excluded.fold_state, \
+                 org_id = excluded.org_id, \
+                 updated_at = excluded.updated_at"
+            ),
+        )
+        .await?;
+        sqlx::query(&sql)
+            .bind(&record.session_id)
+            .bind(record.fold_version)
+            .bind(&record.file_identity)
+            .bind(&record.head_bytes)
+            .bind(&record.boundary_bytes)
+            .bind(record.folded_offset)
+            .bind(i64::from(record.stalled))
+            .bind(record.recording_len)
+            .bind(record.recording_modified_ms)
+            .bind(record.agent_event_count)
+            .bind(&record.status)
+            .bind(&record.status_at)
+            .bind(&record.started_at)
+            .bind(&record.latest_event_at)
+            .bind(&record.task_prompt)
+            .bind(&record.first_prompt_title)
+            .bind(&record.fold_state)
+            .bind(org_id)
+            .bind(&now)
+            .execute(pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Remove the row of `session_id`, if any.
+    pub async fn delete(pool: &sqlx::AnyPool, session_id: &str) -> crate::Result<()> {
+        let sql = portable(pool, "DELETE FROM recording_summaries WHERE session_id = ?").await?;
+        sqlx::query(&sql).bind(session_id).execute(pool).await?;
+        Ok(())
+    }
+
+    /// [`Self::delete`] on a caller's connection, in its transaction.
+    pub async fn delete_on(conn: &mut sqlx::AnyConnection, session_id: &str) -> crate::Result<()> {
+        let sql = portable_conn(conn, "DELETE FROM recording_summaries WHERE session_id = ?");
+        sqlx::query(&sql).bind(session_id).execute(&mut *conn).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Database;
+
+    const ORG: &str = crate::tenant::DEFAULT_TENANT_ID;
+
+    fn record(session_id: &str, modified_ms: i64) -> RecordingSummaryRecord {
+        RecordingSummaryRecord {
+            session_id: session_id.to_string(),
+            fold_version: 1,
+            file_identity: "1:2".to_string(),
+            head_bytes: vec![0xAA; 16],
+            boundary_bytes: vec![0xBB; 16],
+            folded_offset: 120,
+            stalled: false,
+            recording_len: 120,
+            recording_modified_ms: modified_ms,
+            agent_event_count: 3,
+            status: Some("running".to_string()),
+            status_at: Some("2026-11-11T10:00:00Z".to_string()),
+            started_at: Some("2026-11-11T09:00:00Z".to_string()),
+            latest_event_at: Some("2026-11-11T10:00:00Z".to_string()),
+            task_prompt: Some("fix the list".to_string()),
+            first_prompt_title: Some("fix the list".to_string()),
+            fold_state: "{}".to_string(),
+        }
+    }
+
+    /// A row reads back as written, a second write replaces it, the list
+    /// order is newest recording first, and stalled or empty rows are not
+    /// listable.
+    #[tokio::test]
+    async fn rows_round_trip_replace_and_list_newest_first() {
+        let db = Database::open_in_memory().await.expect("database");
+        let pool = db.pool();
+        let first = record("s-1", 1_000);
+        RecordingSummaries::upsert(pool, ORG, &first).await.expect("insert");
+        assert_eq!(
+            RecordingSummaries::get(pool, "s-1").await.expect("get"),
+            Some(first.clone())
+        );
+
+        let grown = RecordingSummaryRecord {
+            folded_offset: 240,
+            recording_len: 240,
+            status: Some("completed".to_string()),
+            ..first
+        };
+        RecordingSummaries::upsert(pool, ORG, &grown).await.expect("replace");
+        assert_eq!(
+            RecordingSummaries::get(pool, "s-1").await.expect("get"),
+            Some(grown)
+        );
+
+        RecordingSummaries::upsert(pool, ORG, &record("s-2", 3_000)).await.expect("s-2");
+        RecordingSummaries::upsert(pool, ORG, &record("s-3", 2_000)).await.expect("s-3");
+        let stalled = RecordingSummaryRecord {
+            stalled: true,
+            ..record("s-stalled", 4_000)
+        };
+        RecordingSummaries::upsert(pool, ORG, &stalled).await.expect("stalled");
+        let empty = RecordingSummaryRecord {
+            agent_event_count: 0,
+            ..record("s-empty", 5_000)
+        };
+        RecordingSummaries::upsert(pool, ORG, &empty).await.expect("empty");
+
+        assert_eq!(
+            RecordingSummaries::listable_ids(pool, None, None).await.expect("ids"),
+            ["s-2", "s-3", "s-1"]
+        );
+        assert_eq!(
+            RecordingSummaries::listable_ids(pool, Some(2_000), Some(1)).await.expect("ids"),
+            ["s-2"]
+        );
+        let ids = ["s-1", "s-stalled", "s-empty", "s-missing"].map(str::to_string);
+        let listable = RecordingSummaries::listable(pool, &ids).await.expect("listable");
+        assert_eq!(
+            listable.iter().map(|row| row.session_id.as_str()).collect::<Vec<_>>(),
+            ["s-1"]
+        );
+        assert_eq!(
+            RecordingSummaries::positions(pool).await.expect("positions").len(),
+            5
+        );
+
+        RecordingSummaries::delete(pool, "s-1").await.expect("delete");
+        assert_eq!(
+            RecordingSummaries::get(pool, "s-1").await.expect("get"),
+            None
+        );
+    }
+}

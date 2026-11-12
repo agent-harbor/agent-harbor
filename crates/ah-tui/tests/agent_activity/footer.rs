@@ -5,7 +5,7 @@
 //!
 //! This module verifies that the unified footer renders correctly:
 //! - Left side: the session-health metrics (⛨ halts prevented, ◳ changes recorded · disk)
-//! - Right side: `Context: N%` (live token usage) + the runtime switch-affordance slot
+//! - Right side: `N% ctx` (the last main request over its window, while a usage source is attached) + the runtime switch-affordance slot
 //! - Context percentage uses color thresholds: <80% normal, 80-94% warning, >=95% error
 //!
 //! The vi-style mode indicator, the `Target: main` label, and the inline shortcut
@@ -335,7 +335,9 @@ fn find_text(buffer: &Buffer, needle: &str) -> Option<(u16, u16)> {
             line.push(symbol.chars().next().unwrap_or(' '));
         }
         if let Some(idx) = line.find(needle) {
-            return Some((idx as u16, y));
+            // One char per cell: the column is the char count before the
+            // match, not its byte offset (the row has multi-byte glyphs).
+            return Some((line[..idx].chars().count() as u16, y));
         }
     }
     None
@@ -393,7 +395,7 @@ fn test_context_percentage_normal_color() {
     let buffer = render_buffer(&vm, 80, 24, &theme);
 
     // Find the context percentage text
-    let ctx_pos = find_text(&buffer, "Context: 45%");
+    let ctx_pos = find_text(&buffer, "45% ctx");
     assert!(
         ctx_pos.is_some(),
         "Footer should display context percentage text"
@@ -425,7 +427,7 @@ fn test_context_percentage_79_normal_color() {
 
     let buffer = render_buffer(&vm, 80, 24, &theme);
 
-    let ctx_pos = find_text(&buffer, "Context: 79%");
+    let ctx_pos = find_text(&buffer, "79% ctx");
     assert!(
         ctx_pos.is_some(),
         "Footer should display context percentage text"
@@ -455,7 +457,7 @@ fn test_context_percentage_80_warning_color() {
 
     let buffer = render_buffer(&vm, 80, 24, &theme);
 
-    let ctx_pos = find_text(&buffer, "Context: 80%");
+    let ctx_pos = find_text(&buffer, "80% ctx");
     assert!(
         ctx_pos.is_some(),
         "Footer should display context percentage text"
@@ -484,7 +486,7 @@ fn test_context_percentage_warning_color() {
 
     let buffer = render_buffer(&vm, 80, 24, &theme);
 
-    let ctx_pos = find_text(&buffer, "Context: 85%");
+    let ctx_pos = find_text(&buffer, "85% ctx");
     assert!(
         ctx_pos.is_some(),
         "Footer should display context percentage text"
@@ -513,7 +515,7 @@ fn test_context_percentage_94_warning_color() {
 
     let buffer = render_buffer(&vm, 80, 24, &theme);
 
-    let ctx_pos = find_text(&buffer, "Context: 94%");
+    let ctx_pos = find_text(&buffer, "94% ctx");
     assert!(
         ctx_pos.is_some(),
         "Footer should display context percentage text"
@@ -543,7 +545,7 @@ fn test_context_percentage_95_error_color() {
 
     let buffer = render_buffer(&vm, 80, 24, &theme);
 
-    let ctx_pos = find_text(&buffer, "Context: 95%");
+    let ctx_pos = find_text(&buffer, "95% ctx");
     assert!(
         ctx_pos.is_some(),
         "Footer should display context percentage text"
@@ -572,7 +574,7 @@ fn test_context_percentage_critical_error_color() {
 
     let buffer = render_buffer(&vm, 80, 24, &theme);
 
-    let ctx_pos = find_text(&buffer, "Context: 96%");
+    let ctx_pos = find_text(&buffer, "96% ctx");
     assert!(
         ctx_pos.is_some(),
         "Footer should display context percentage text"
@@ -601,7 +603,7 @@ fn test_context_percentage_100_error_color() {
 
     let buffer = render_buffer(&vm, 80, 24, &theme);
 
-    let ctx_pos = find_text(&buffer, "Context: 100%");
+    let ctx_pos = find_text(&buffer, "100% ctx");
     assert!(
         ctx_pos.is_some(),
         "Footer should display context percentage text"
@@ -630,7 +632,7 @@ fn test_context_percentage_0_normal_color() {
 
     let buffer = render_buffer(&vm, 80, 24, &theme);
 
-    let ctx_pos = find_text(&buffer, "Context: 0%");
+    let ctx_pos = find_text(&buffer, "0% ctx");
     assert!(
         ctx_pos.is_some(),
         "Footer should display context percentage text"
@@ -662,7 +664,7 @@ fn test_context_percentage_colors_high_contrast() {
     let mut vm_normal = vm_with_events("footer-hc-normal", events.clone(), 4);
     vm_normal.set_context_percent(50);
     let buffer_normal = render_buffer(&vm_normal, 80, 24, &theme);
-    let pos_normal = find_text(&buffer_normal, "Context: 50%");
+    let pos_normal = find_text(&buffer_normal, "50% ctx");
     assert!(pos_normal.is_some(), "Should find context text (normal)");
     let (x, y) = pos_normal.unwrap();
     assert_eq!(
@@ -675,7 +677,7 @@ fn test_context_percentage_colors_high_contrast() {
     let mut vm_warning = vm_with_events("footer-hc-warning", events.clone(), 4);
     vm_warning.set_context_percent(85);
     let buffer_warning = render_buffer(&vm_warning, 80, 24, &theme);
-    let pos_warning = find_text(&buffer_warning, "Context: 85%");
+    let pos_warning = find_text(&buffer_warning, "85% ctx");
     assert!(pos_warning.is_some(), "Should find context text (warning)");
     let (x, y) = pos_warning.unwrap();
     assert_eq!(
@@ -688,7 +690,7 @@ fn test_context_percentage_colors_high_contrast() {
     let mut vm_error = vm_with_events("footer-hc-error", events.clone(), 4);
     vm_error.set_context_percent(98);
     let buffer_error = render_buffer(&vm_error, 80, 24, &theme);
-    let pos_error = find_text(&buffer_error, "Context: 98%");
+    let pos_error = find_text(&buffer_error, "98% ctx");
     assert!(pos_error.is_some(), "Should find context text (error)");
     let (x, y) = pos_error.unwrap();
     assert_eq!(
@@ -705,11 +707,14 @@ fn test_context_percentage_colors_high_contrast() {
 /// Test 11: Verify the unified footer no longer shows the target-branch label.
 ///
 /// The footer redesign dropped `Target: main` from the bar; the bar now carries
-/// only the session-health metrics (left) and `Context: N%` (right).
+/// only the session-health metrics (left) and `N% ctx` (right).
 #[test]
 fn test_footer_omits_target_branch() {
     let theme = Theme::default();
-    let vm = vm_with_events("footer-target-branch", create_sample_events(), 4);
+    let mut vm = vm_with_events("footer-target-branch", create_sample_events(), 4);
+    // The live recorder's usage feed is attached (SVSB-AREQ3: `N% ctx` is
+    // shown whenever a usage source is).
+    vm.attach_usage_source();
 
     let buffer = render_buffer(&vm, 80, 24, &theme);
 
@@ -717,10 +722,10 @@ fn test_footer_omits_target_branch() {
         find_text(&buffer, "Target: main").is_none(),
         "the unified footer must not display the target branch"
     );
-    // The health spine and Context% remain.
+    // The health spine and `N% ctx` remain.
     assert!(find_text(&buffer, "halts prevented").is_some());
     assert!(find_text(&buffer, "changes recorded").is_some());
-    assert!(find_text(&buffer, "Context:").is_some());
+    assert!(find_text(&buffer, "0% ctx").is_some());
 }
 
 /// Test 12: Verify the shortcut hints are no longer inline in the footer bar and
@@ -755,13 +760,16 @@ fn test_footer_omits_inline_shortcuts_moved_to_help_modal() {
 #[test]
 fn test_footer_position_at_bottom() {
     let theme = Theme::default();
-    let vm = vm_with_events("footer-position", create_sample_events(), 4);
+    let mut vm = vm_with_events("footer-position", create_sample_events(), 4);
+    // The live recorder's usage feed is attached (SVSB-AREQ3: `N% ctx` is
+    // shown whenever a usage source is).
+    vm.attach_usage_source();
 
     let buffer = render_buffer(&vm, 80, 24, &theme);
     let last_row = buffer.area().height - 1;
 
     // Find context percentage which should be on the footer line
-    let ctx_pos = find_text(&buffer, "Context:");
+    let ctx_pos = find_text(&buffer, "0% ctx");
     assert!(ctx_pos.is_some(), "Should find context text");
 
     let (_, y) = ctx_pos.unwrap();
@@ -807,6 +815,9 @@ fn test_footer_shortcuts_instructions_focus() {
     let theme = Theme::default();
     let events = create_sample_events();
     let mut vm = vm_with_events("footer-instructions-focus", events, 4);
+    // The live recorder's usage feed is attached (SVSB-AREQ3: `N% ctx` is
+    // shown whenever a usage source is).
+    vm.attach_usage_source();
 
     // Set focus to Instructions (default focus area)
     vm.set_focus_area(FocusArea::Instructions);
@@ -814,7 +825,7 @@ fn test_footer_shortcuts_instructions_focus() {
     let buffer = render_buffer(&vm, 80, 24, &theme);
 
     // Footer should be present regardless of focus
-    let ctx_pos = find_text(&buffer, "Context:");
+    let ctx_pos = find_text(&buffer, "0% ctx");
     assert!(
         ctx_pos.is_some(),
         "Footer should be visible when focus is on Instructions"
@@ -831,6 +842,9 @@ fn test_footer_shortcuts_control_focus() {
     let theme = Theme::default();
     let events = create_sample_events();
     let mut vm = vm_with_events("footer-control-focus", events, 4);
+    // The live recorder's usage feed is attached (SVSB-AREQ3: `N% ctx` is
+    // shown whenever a usage source is).
+    vm.attach_usage_source();
 
     // Set focus to Control (Copy button)
     vm.set_focus_area(FocusArea::Control(ControlFocus::Copy));
@@ -838,7 +852,7 @@ fn test_footer_shortcuts_control_focus() {
     let buffer = render_buffer(&vm, 80, 24, &theme);
 
     // Footer should be present regardless of focus
-    let ctx_pos = find_text(&buffer, "Context:");
+    let ctx_pos = find_text(&buffer, "0% ctx");
     assert!(
         ctx_pos.is_some(),
         "Footer should be visible when focus is on Control"

@@ -653,7 +653,7 @@ pub struct TaskCreateArgs {
     #[arg(long = "executor", value_name = "NAME")]
     pub executors: Vec<String>,
 
-    /// Control creation of metadata-only commits when task files are disabled (default: yes)
+    /// Control creation of metadata-only commits (default: yes)
     #[arg(
         long = "create-metadata-commits",
         value_name = "yes|no",
@@ -787,8 +787,9 @@ pub struct TaskCreateArgs {
     #[arg(long = "schedule-notify-on-failure")]
     pub schedule_notify_on_failure: bool,
 
-    /// Scheduled-task display name.  Defaults to the branch name when
-    /// omitted.  The host enforces uniqueness within the tenant.
+    /// Scheduled-task display name.  Defaults to the branch name, else
+    /// to `scheduled-<prompt words>-<8 hex>`.  The host enforces
+    /// uniqueness within the tenant.
     #[arg(long = "schedule-name", value_name = "NAME")]
     pub schedule_name: Option<String>,
 
@@ -888,6 +889,27 @@ impl Default for TaskCreateArgs {
             priority: None,
             auto_answer_timing: None,
         }
+    }
+}
+
+/// The name `ah task --schedule` gives a schedule created without
+/// `--schedule-name` or a branch: `scheduled-` and up to six lower-case
+/// words of the prompt, then eight hex digits of a fresh UUIDv7 so two
+/// schedules of the same prompt do not collide on the server's unique
+/// `(org, name)`.
+fn default_schedule_name(prompt: &str) -> String {
+    let words: Vec<String> = prompt
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .take(6)
+        .map(str::to_lowercase)
+        .collect();
+    let unique = uuid::Uuid::now_v7().simple().to_string();
+    let suffix = &unique[unique.len() - 8..];
+    if words.is_empty() {
+        format!("scheduled-{suffix}")
+    } else {
+        format!("scheduled-{}-{suffix}", words.join("-"))
     }
 }
 
@@ -1316,6 +1338,70 @@ impl TaskCreateArgs {
         }
     }
 
+    /// The `POST /api/v1/tasks` body this invocation sends to a server:
+    /// [`Self::build_loop_driver_task_request`] plus the configured
+    /// question-automation mode and the enrolled workspace the repository
+    /// belongs to. `local_daemon` is whether the server is this machine's
+    /// daemon, the only one told the enrollment identity.
+    ///
+    /// Both the immediate server launch and `--schedule` (whose stored
+    /// payload must be exactly what an immediate launch posts) build it here.
+    #[allow(clippy::too_many_arguments)]
+    async fn server_launch_request(
+        &self,
+        prompt: &str,
+        prepared_workspace: &PreparedWorkspace,
+        agent_choices: &[AgentChoice],
+        labels: &[(String, String)],
+        priority: ah_domain_types::SessionPriority,
+        auto_answer_timing: ah_domain_types::AutoAnswerTiming,
+        resolved_config: &serde_json::Value,
+        repo_root: &Path,
+        local_daemon: bool,
+    ) -> Result<CreateTaskRequest> {
+        let mut request = self.build_loop_driver_task_request(
+            prompt,
+            prepared_workspace,
+            agent_choices,
+            labels,
+            priority,
+            auto_answer_timing,
+        );
+        // `question_automation.mode` (written by `ah workspace init
+        // --template zero-human-*`): under `oracle-consensus` no
+        // clarifying question may wait in the human Inbox, so the mode
+        // travels with the request and widens the answerable set to
+        // cover `questions` (the server applies the same rule).
+        let question_automation =
+            crate::auto_answer::question_automation_mode_from_config(resolved_config)
+                .map_err(|e| anyhow::anyhow!("invalid configuration: {e}"))?;
+        if question_automation != ah_domain_types::QuestionAutomationMode::default() {
+            // Replacing an explicit `--auto-answer` choice must be loud.
+            if let Some(notice) = crate::auto_answer::question_mode_override_notice(
+                self.auto_answer.as_deref(),
+                question_automation,
+            ) {
+                tracing::warn!("{notice}");
+            }
+            if let Some(manager) = request.manager.as_mut() {
+                manager.auto_answer =
+                    question_automation.apply_to(std::mem::take(&mut manager.auto_answer));
+                manager.question_automation = Some(question_automation);
+            }
+        }
+        // The task names the enrolled workspace it runs in, so its
+        // sessions record it and resolve its DB workspace layer
+        // (WA5). The local daemon's catalog holds this machine's
+        // enrollment records; a remote server is not told an
+        // identity it may not hold.
+        if let Some(workspace) =
+            crate::workspace_enrollment::launch_workspace(repo_root, local_daemon).await
+        {
+            request.workspace = Some(workspace);
+        }
+        Ok(request)
+    }
+
     /// Submit the task to the REST server.
     ///
     /// Every error here propagates: a named server that cannot be reached
@@ -1520,7 +1606,7 @@ impl TaskCreateArgs {
         // local sandbox / workspace plumbing because the host stores the
         // raw `task_payload_json` and re-POSTs it on every fire.
         if self.schedule.is_some() {
-            return self.run_schedule(global_config).await;
+            return self.run_schedule(global_config, repo_override, fs_snapshots).await;
         }
 
         // Parse boolean-ish task options
@@ -1862,46 +1948,19 @@ impl TaskCreateArgs {
             // substitutes the LOCAL task manager — it cannot override an
             // explicit request for the server route.
             if let TaskExecutionRoute::Server { base_url } = &execution_route {
-                let mut request = self.build_loop_driver_task_request(
-                    &processed_prompt,
-                    &prepared_workspace,
-                    &agent_choices,
-                    &label_vec,
-                    session_priority,
-                    auto_answer_timing,
-                );
-                // `question_automation.mode` (written by `ah workspace init
-                // --template zero-human-*`): under `oracle-consensus` no
-                // clarifying question may wait in the human Inbox, so the mode
-                // travels with the request and widens the answerable set to
-                // cover `questions` (the server applies the same rule).
-                let question_automation =
-                    crate::auto_answer::question_automation_mode_from_config(&resolved_config.json)
-                        .map_err(|e| anyhow::anyhow!("invalid configuration: {e}"))?;
-                if question_automation != ah_domain_types::QuestionAutomationMode::default() {
-                    // Replacing an explicit `--auto-answer` choice must be loud.
-                    if let Some(notice) = crate::auto_answer::question_mode_override_notice(
-                        self.auto_answer.as_deref(),
-                        question_automation,
-                    ) {
-                        tracing::warn!("{notice}");
-                    }
-                    if let Some(manager) = request.manager.as_mut() {
-                        manager.auto_answer = question_automation.apply_to(std::mem::take(&mut manager.auto_answer));
-                        manager.question_automation = Some(question_automation);
-                    }
-                }
-                // The task names the enrolled workspace it runs in, so its
-                // sessions record it and resolve its DB workspace layer
-                // (WA5). The local daemon's catalog holds this machine's
-                // enrollment records; a remote server is not told an
-                // identity it may not hold.
-                if let Some(workspace) =
-                    crate::workspace_enrollment::launch_workspace(repo.root(), base_url.is_none())
-                        .await
-                {
-                    request.workspace = Some(workspace);
-                }
+                let request = self
+                    .server_launch_request(
+                        &processed_prompt,
+                        &prepared_workspace,
+                        &agent_choices,
+                        &label_vec,
+                        session_priority,
+                        auto_answer_timing,
+                        &resolved_config.json,
+                        repo.root(),
+                        base_url.is_none(),
+                    )
+                    .await?;
                 let response =
                     self.launch_task_via_rest(&request, base_url.as_deref()).await?;
 
@@ -2197,10 +2256,23 @@ impl TaskCreateArgs {
     ///
     /// Builds the wire shape of `POST /api/v1/scheduled-tasks` from the
     /// CLI flags and POSTs it.  No working-tree mutation, no editor
-    /// invocation, no local sandbox plumbing.  The stored task
-    /// payload mirrors the regular `/api/v1/tasks` body shape so the
-    /// scheduler's dispatcher can replay it verbatim on every fire.
-    async fn run_schedule(self, global_config: Option<&str>) -> Result<()> {
+    /// invocation, no local sandbox plumbing.
+    ///
+    /// The stored task payload is the request an immediate `ah task` server
+    /// launch posts ([`Self::server_launch_request`]): the same resolved
+    /// agents, labels, priority and auto-answer settings, and the
+    /// repository's working copy as the planned workspace. A fire posts it
+    /// to `POST /api/v1/tasks`, which requires `repo` and `runtime`; a
+    /// payload of only the prompt and labels was refused on every fire
+    /// (issue `2026-10-11-ah-task-schedule-stores-a-payload-the-task-endpoint-rejects`).
+    /// Without `--schedule-name` or a branch the schedule is named after its
+    /// prompt ([`default_schedule_name`]).
+    async fn run_schedule(
+        self,
+        global_config: Option<&str>,
+        repo_override: Option<String>,
+        fs_snapshots: crate::tui::FsSnapshotsType,
+    ) -> Result<()> {
         use crate::scheduled_task::{
             build_scheduled_task_create_body, misfire_policy_from_cli, schedule_spec_from_cli,
         };
@@ -2209,6 +2281,9 @@ impl TaskCreateArgs {
             .schedule
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("run_schedule called without --schedule"))?;
+        let schedule =
+            schedule_spec_from_cli(schedule_spec, &self.schedule_timezone, self.schedule_jitter)?;
+        let misfire = misfire_policy_from_cli(&self.schedule_misfire)?;
 
         // Prompt is required for the scheduled-task body (the stored
         // task_payload_json round-trips through the regular task
@@ -2217,27 +2292,61 @@ impl TaskCreateArgs {
             anyhow::anyhow!("Scheduled tasks require a prompt; pass --prompt or --prompt-file")
         })?;
 
-        let schedule =
-            schedule_spec_from_cli(schedule_spec, &self.schedule_timezone, self.schedule_jitter)?;
-        let misfire = misfire_policy_from_cli(&self.schedule_misfire)?;
-
-        // Build the regular task payload the host will replay on each
-        // fire.  We deliberately keep this minimal (prompt + labels);
-        // the spec stores it as opaque JSON and the host's
-        // `/api/v1/tasks` handler validates the shape on every fire.
-        let labels = Self::parse_labels(&self.labels)?;
-        let labels_json: serde_json::Map<String, serde_json::Value> =
-            labels.into_iter().map(|(k, v)| (k, serde_json::Value::String(v))).collect();
-        let task_payload = serde_json::json!({
-            "prompt": prompt,
-            "labels": labels_json,
-        });
-
-        let name = self.schedule_name.clone().or_else(|| self.branch.clone()).ok_or_else(|| {
-            anyhow::anyhow!(
-                "Scheduled tasks require a name; pass --schedule-name or supply a BRANCH"
+        // The repository and configuration an immediate launch resolves.
+        let registry = Self::try_create_registry(global_config).await.ok().flatten();
+        let repo_path =
+            resolve_repository_path(registry.as_ref(), repo_override.as_deref()).await?;
+        let repo = VcsRepo::new(&repo_path).with_context(|| {
+            format!(
+                "Failed to initialize VCS repository at {}",
+                repo_path.display()
             )
         })?;
+        let resolved_config = self
+            .load_config(global_config, repo.root())
+            .context("Failed to load configuration layers")?;
+        let session_priority = crate::session_priority::resolve_session_priority(
+            self.priority,
+            &resolved_config.provenance,
+        )?;
+        let auto_answer_timing = crate::auto_answer_timing::resolve_auto_answer_timing(
+            self.auto_answer_timing,
+            &resolved_config.provenance,
+        )?;
+        let agent_selections = self.resolve_agents(&resolved_config.json)?;
+        let agent_choices = self.agent_choices_from_selection(&agent_selections)?;
+        let comment_prefix = Self::resolve_comment_prefix(repo.root(), &resolved_config.json);
+        let processed_prompt = Self::process_prompt(&prompt, &comment_prefix);
+        if processed_prompt.trim().is_empty() {
+            anyhow::bail!("Aborted: empty task prompt.");
+        }
+        let labels = Self::parse_labels(&self.labels)?;
+        let mut label_vec: Vec<(String, String)> = labels.into_iter().collect();
+        label_vec.sort();
+        // Planning is side-effect free (see `plan_workspace`): each fire's
+        // workspace is allocated by the server when it launches.
+        let prepared_workspace = self.plan_workspace(repo.root(), fs_snapshots).await?;
+        let request = self
+            .server_launch_request(
+                &processed_prompt,
+                &prepared_workspace,
+                &agent_choices,
+                &label_vec,
+                session_priority,
+                auto_answer_timing,
+                &resolved_config.json,
+                repo.root(),
+                self.schedule_rest.remote_server.is_none(),
+            )
+            .await?;
+        let task_payload = serde_json::to_value(&request)
+            .context("Failed to encode the scheduled task request")?;
+
+        let name = self
+            .schedule_name
+            .clone()
+            .or_else(|| self.branch.clone().filter(|b| !b.trim().is_empty()))
+            .unwrap_or_else(|| default_schedule_name(&processed_prompt));
 
         let body = build_scheduled_task_create_body(
             &name,
@@ -2251,7 +2360,7 @@ impl TaskCreateArgs {
         );
 
         // Reuse the existing config loader -- no repo / workspace
-        // discovery needed for the schedule path.
+        // discovery needed for the REST target.
         let config_result = crate::config::load_config(None, global_config, None)?;
         let target = self.schedule_rest.client(&config_result.config)?;
         let resp: serde_json::Value = target.post_json("/api/v1/scheduled-tasks", &body).await?;
@@ -6314,6 +6423,34 @@ kind = "fixture"
         );
     }
 
+    /// `ah task --schedule` without `--schedule-name` or a branch names the
+    /// schedule after its prompt, uniquely (issue
+    /// `2026-10-11-ah-task-schedule-stores-a-payload-the-task-endpoint-rejects`:
+    /// the command demanded a name the spec's examples omit).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn default_schedule_name_is_derived_from_the_prompt() {
+        let a = default_schedule_name("Summarize the GitHub issues opened today, please!");
+        let b = default_schedule_name("Summarize the GitHub issues opened today, please!");
+        assert!(
+            a.starts_with("scheduled-summarize-the-github-issues-opened-today-"),
+            "{a}"
+        );
+        assert_eq!(
+            a.len(),
+            "scheduled-summarize-the-github-issues-opened-today-".len() + 8
+        );
+        assert_ne!(
+            a, b,
+            "two schedules of one prompt collide on the server's unique name"
+        );
+        let bare = default_schedule_name("  ...  ");
+        assert!(
+            bare.starts_with("scheduled-") && bare.len() == "scheduled-".len() + 8,
+            "{bare}"
+        );
+    }
+
     /// Tests default-agents config parsing extracts agent selections.
     #[test]
     #[serial_test::parallel(env)]
@@ -7526,14 +7663,20 @@ exit {}
     /// An explicit dirty starting point continues from the working copy as it
     /// is, staged changes included, and never sweeps them into a commit.
     ///
-    /// Since task files were retired (328e73b25) the only commit `ah task
-    /// create` makes is the metadata-only one, which is not path-limited, so
-    /// the clean-tree guard applies whenever that commit is asked for — under
-    /// a dirty starting point too. So: with metadata commits (the default) the
-    /// launch is refused before anything changes; without them it succeeds,
-    /// the task branch carries no commit, and the staged change is still
-    /// staged. This test used to expect the first case to succeed, which was
-    /// the pre-328e73b25 behaviour.
+    /// With `--create-metadata-commits no` the task branch carries no commit.
+    /// With metadata commits (the default) it carries exactly the metadata
+    /// commit, and that commit is path-limited to NOTHING
+    /// (`git commit --allow-empty --only`, 5025450ee): the staged change is
+    /// neither committed nor unstaged, which is why
+    /// `should_require_clean_working_tree` exempts an explicit dirty starting
+    /// point (`test_clean_tree_guard_preserves_explicit_dirty_metadata_mode`).
+    ///
+    /// This test once asserted the opposite -- that a metadata commit over a
+    /// dirty working copy is refused because it is "not path-limited"
+    /// (8c710eb95). That premise was written on a branch that did not yet have
+    /// 5025450ee; the two met in the 2026-10-27 merge of
+    /// `agents-to-dev-2026-10-11` and this test failed from then on, against
+    /// the product and against the unit test above.
     #[test]
     #[serial_test::serial(env)]
     fn integration_test_dirty_starting_point_preserves_staged_changes() -> Result<()> {
@@ -7604,26 +7747,8 @@ exit {}
             Ok(output.status.success())
         };
 
-        // A metadata commit is not path-limited: refused, nothing changed.
-        assert!(
-            !create(&mut evidence, "dirty-with-metadata", "yes")?,
-            "a metadata commit over a dirty working copy must be refused; log={}",
-            log_path.display()
-        );
-        assert!(
-            evidence.contains("uncommitted or staged changes"),
-            "refused for another reason; log={}",
-            log_path.display()
-        );
-        assert_eq!(git(&["status", "--porcelain"])?, status_before);
-        assert_eq!(git(&["branch", "--show-current"])?.trim(), "main");
-        assert!(
-            git(&["branch", "--list", "dirty-with-metadata"])?.trim().is_empty(),
-            "the refused launch left its branch behind; log={}",
-            log_path.display()
-        );
-
-        // Without one, the dirty starting point is accepted as it is.
+        // Without metadata commits, the dirty starting point is accepted as
+        // it is and the task branch carries no commit.
         assert!(
             create(&mut evidence, "dirty-starting-point", "no")?,
             "a dirty starting point without metadata commits must be accepted; log={}",
@@ -7646,6 +7771,45 @@ exit {}
                 .lines()
                 .all(|file| file != "foo.txt"),
             "the staged change was committed; log={}",
+            log_path.display()
+        );
+
+        // With metadata commits, the launch is accepted too, and its one
+        // commit is the metadata commit, which touches no path: the staged
+        // change stays staged and out of history.
+        let base = git(&["rev-parse", "HEAD"])?.trim().to_string();
+        assert!(
+            create(&mut evidence, "dirty-with-metadata", "yes")?,
+            "an explicit dirty starting point with metadata commits must be accepted; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            git(&["status", "--porcelain"])?,
+            status_before,
+            "the metadata commit must leave the staged change staged; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            git(&[
+                "rev-list",
+                "--count",
+                &format!("{base}..dirty-with-metadata")
+            ])?
+            .trim(),
+            "1",
+            "the task branch must carry exactly the metadata commit; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            git(&["show", "--name-only", "--format=", "dirty-with-metadata"])?.trim(),
+            "",
+            "the metadata commit must touch no path, the staged foo.txt included; log={}",
+            log_path.display()
+        );
+        assert!(
+            git(&["log", "-1", "--format=%B", "dirty-with-metadata"])?
+                .contains("Start-Agent-Branch: dirty-with-metadata"),
+            "the task branch's commit must be the metadata commit; log={}",
             log_path.display()
         );
 

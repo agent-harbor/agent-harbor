@@ -738,9 +738,16 @@ skipped in Steps 4 and 5.
      - Synced browser profiles and AI service session cookies
        (`vault_bridge::materialize_browser_profiles_from_vault`) into
        `~/.local/share/agent-browser-profiles/`.
-  3. Onboarding **re-runs** `detect_agents()`, `detect_browser_profiles()`, and `detect_modes()`
-     against the freshly materialized state and recomputes `StepPlan` so Steps 4 and 5 reflect the
-     synced vault!
+  3. Onboarding **re-runs** `detect_agents()` and `detect_browser_profiles()` against the freshly
+     materialized state, re-derives the resident modes (the run-modes step was probed while the
+     machine was signed out, and `not-signed-in` is the one unavailability reason a sign-in clears,
+     so that reason is cleared; platform support, management and policy do not change with a
+     sign-in), and recomputes `StepPlan` so Steps 2, 4 and 5 reflect the synced vault. Newly synced
+     agents are pre-selected; an agent the user had already deselected stays deselected. The
+     connect step keeps its place as Step 1 in the recomputed plan, and is not revisited by
+     Backspace once its sign-in has succeeded.
+  4. While the pull and the re-detection run, the step shows "✓ Signed in" and "Syncing your
+     account's credentials and browser sessions…" rather than the device-grant prompt.
 - On success the wizard shows what the user just gained, including synced credentials:
 
   ```text
@@ -860,7 +867,7 @@ its phrasing is normative rather than a copywriting detail:
   ([Executor-Enrollment.md §2.4.5](Executor-Enrollment.md#245-authorization-self-enrolling-your-own-machine-is-not-an-admin-action)),
   and stating it is what makes the checked-by-default choice defensible.
 - **Do not name the mechanism.** No "executor", "enrollment", "SVID", or
-  "QUIC". Those are real and specified, and they belong in `ah enroll status`
+  "QUIC". Those are real and specified, and they belong in `ah login status`
   and the fleet view — not in a consent checkbox.
 
 **Failure handling:** a failed registration or a failed reconciliation is
@@ -880,7 +887,7 @@ Both keys record the user's choice. `autostart` is the run-at-startup setting
 the startup service reads at login; `ah server autostart status` reports it
 together with the registration the platform supervisor holds. For
 `accept-remote-tasks` the live enrollment state is reported by
-`ah server remote-tasks status` and `ah enroll status`.
+`ah server remote-tasks status` and `ah login status`.
 
 #### Step 3: Terminal Multiplexer Selection (Mandatory)
 
@@ -1012,8 +1019,19 @@ multiplexer = "zellij"
    - If no local system credentials exist (`CredentialSource::None`), the user can authenticate via
      the provider web flow (`a`) or skip that agent.
 5. Multi-select with Space bar (checkboxes); at least one authenticated agent must be selected to
-   proceed.
+   proceed. The cursor rests on every installed agent, including one that is not authenticated yet
+   (so `a` can reach it), and skips agents that are not installed; Space toggles only selectable
+   agents.
 6. Backspace returns to Step 3.
+7. `i` and `a` act on the agent under the cursor, with the account name `default`. Pressing either
+   on an agent with `already_synced == true` starts nothing and says the agent is already synced
+   (or already held); `i` on an agent without local system credentials says so and points at `a`.
+   While an import or provider authentication runs, the wizard **releases the terminal** (leaves
+   the alternate screen and raw mode) and takes it back afterwards: both run the `ah credentials`
+   code, which may print its report, ask for the vault passphrase when the vault cannot be unlocked
+   without one, or explain the browser window it opened, and none of that can happen inside the
+   raw-mode alternate screen. On return the agents are re-detected, an agent that is now selectable
+   is selected, and the step shows the outcome (or the error) under the list.
 
 **Authentication Workflow (for Unsynced Agents Only):**
 
@@ -1163,8 +1181,9 @@ After selections are confirmed, the wizard shows a completion screen:
 │                                                      │
 │                                                      │
 │     Agent Harbor Account                             │
-│        alice@example.com — 4 machines in your fleet  │
-│        2 agent credentials & 1 browser profile synced│
+│        alice@example.com                             │
+│        2 agent credentials & 1 browser profile       │
+│        synced from your vault                        │
 │                                                      │
 │     This Computer                                    │
 │        Starts automatically · accepts remote tasks   │
@@ -1177,7 +1196,8 @@ After selections are confirmed, the wizard shows a completion screen:
 │        Codex (synced from vault)                     │
 │                                                      │
 │     Browser Credentials                              │
-│        Already synced from vault (0 local migrated)  │
+│        Already synced from vault: ChatGPT, Claude    │
+│        No local cookies migrated                     │
 │                                                      │
 │  Next steps:                                         │
 │     Run `ah tui`                                     │
@@ -1187,6 +1207,12 @@ After selections are confirmed, the wizard shows a completion screen:
 │  Press any key to exit...                            │
 └──────────────────────────────────────────────────────┘
 ```
+
+The account section appears only on a signed-in machine. When the vault pull after sign-in (or
+before the wizard, on a re-run) did not complete, it adds `Vault not fully synced: <reason>`
+instead of claiming a sync. The browser section lists the AI services local browsers hold that
+the vault already synced, then what was migrated (`N cookies migrated, M skipped`, and any
+warnings), or `No local cookies migrated`.
 
 **Post-Wizard Output:**
 
@@ -1239,8 +1265,12 @@ yet show the enforced value in its place.
 Running `ah onboard` after initial configuration exists:
 
 - Reads existing config and pre-selects previous choices
-- If already signed in, runs a non-blocking vault pull before entering the wizard so any credentials
-  added on other machines are reflected immediately, and skips Step 1 (Connect)
+- If already signed in, runs a best-effort vault pull with the stored platform session before
+  detection and before entering the wizard, so any credentials added on other machines are
+  reflected immediately, and skips Step 1 (Connect). The pull never fails onboarding: a locked
+  vault, an unreachable relay, or a pull that does not finish within 30 seconds is recorded in the
+  connection's `vault_sync.error`, shown on the completion screen, and the wizard falls back to
+  local detection
 - Multiplexer: Pre-selected with ◉ indicator
 - Agents: Previously selected and vault-synced agents have ☑ checkboxes
 - User can change selections freely
@@ -1280,11 +1310,19 @@ The Electron GUI wizard provides a graphical onboarding experience for users who
 
 ### Wizard Module Structure
 
-**Location:** `electron-app/src/main/onboarding-wizard/` (and commercial WebUI onboarding components)
+**Location:** `electron-app/src/main/onboarding-wizard/` (main process) and
+`electron-app/src/renderer/onboarding/` (renderer). The WebUI's own
+`onboarding` route is a different wizard — the commercial organization sign-up
+flow — and does not implement this section.
 
 **Files:**
 
 - `wizard-state.ts` - Step management, state persistence (electron-store)
+- `step-plan.ts` - The login-first step plan, navigation and "Step X of Y"; the
+  one source both the main process and the renderer's header read
+- `fleet-steps.ts` - The connect and run-modes decisions
+- `vault-sync-steps.ts` - Vault-sync wording, sign-in polling, agent badges and
+  pre-selection, browser-session offers
 - `wizard-window.ts` - Dedicated wizard window (separate from main window)
 - `wizard-api-client.ts` - REST API client for backend calls
 - **Renderer components (SolidJS):**
@@ -1304,7 +1342,7 @@ The wizard adapts based on platform, login/vault-sync state, and existing config
 | Step                        | Platform | Condition                                                                    | Skippable                 |
 | --------------------------- | -------- | ---------------------------------------------------------------------------- | ------------------------- |
 | 1. Welcome                  | All      | Always shown                                                                 | No                        |
-| 2. Connect Account & Sync   | All      | If no platform session exists                                                | Yes (recommended)         |
+| 2. Connect Account & Sync   | All      | If no platform session exists and no skip is recorded (see below)            | Yes (recommended)         |
 | 3. Run Modes                | All      | If either resident-mode control is available                                 | Yes (both default **on**) |
 | 4. System Setup             | macOS    | If daemon not installed OR CLI symlink missing                               | No                        |
 | 5. FSKit Activate           | macOS    | If extension not activated                                                   | No                        |
@@ -1313,9 +1351,27 @@ The wizard adapts based on platform, login/vault-sync state, and existing config
 | 8. Manager Name & Voice     | All      | Always shown ([Manager Name and Voice Setup](#manager-name-and-voice-setup)) | No (voice parts optional) |
 | 9. Completion               | All      | Always shown                                                                 | No                        |
 
+Step 8 is not in the wizard yet: [Manager Name and Voice Setup](#manager-name-and-voice-setup)
+is planned, and until it is implemented the wizard goes from Step 7 (or the
+last step before it that runs) to Completion, and every count below is one
+lower.
+
+The connect step is not offered when `GET /api/onboard/status` carries no
+`platformConnection` block. The server leaves the block out when it has no
+onboarding backend (its sign-in endpoints then refuse) or could not resolve
+the connection, rather than report `signedIn: false` for a machine that may
+already be signed in; the wizard does not ask what the server cannot tell.
+
 **Progress Indicator:**
 
 Displays "Step X of Y" where Y is calculated dynamically based on platform and skip conditions (and updated after Step 2's vault sync if synced browser sessions make Step 7 unnecessary).
+
+The plan is the wizard's one record of which steps run. Whether Step 2 is asked
+is decided once per run, so Step 2 keeps its number after its own sign-in.
+When the wizard re-reads the status (after the sign-in, an import or a
+migration), only steps still ahead of the current one are re-decided: a step
+the user is on or has passed keeps its number. "Back" passes over a Step 2
+whose sign-in succeeded, as Backspace does in the TUI.
 
 Example:
 
@@ -1384,16 +1440,29 @@ skips directly to Step 3.
    sign-in page (the same primitive and profile rules as
    §_Provider Auth Windows and Browser Profiles_); in `device-code` mode the
    wizard displays the verification URL and user code with a copy button.
-3. Renderer polls `GET /api/onboard/sign-in/status` until `signed_in` or the
-   flow expires, showing a spinner and a "Cancel" affordance.
+3. Renderer polls `GET /api/onboard/sign-in/status` (once a second) until
+   `signedIn` or the flow expires, showing a spinner and a "Cancel"
+   affordance. The prompt carries no expiry, so the wizard bounds the wait at
+   10 minutes, the life of the device codes the platform issues. `signedIn`
+   alone does not end the wait: `vaultSync` is absent until the post-sign-in
+   pull finishes, and meanwhile the step shows "✓ Signed in" and "Syncing your
+   account's credentials and browser sessions…", as the TUI's Step 1 does. A
+   pull that has not reported after 30 seconds (the TUI's pre-wizard pull
+   bound) no longer holds the step; the wizard re-reads the status and moves
+   on.
 4. As soon as sign-in completes, the backend unlocks the vault (using OS keystore / passkey /
    passphrase) and executes `sync_account_vault_after_sign_in()`, pulling and materializing all
    synced agent credentials (`accounts.toml` + `keys/`) and browser session bundles (`default` and
    named Agent Browser Profiles).
-5. On success, the step swaps to a confirmation panel reporting the account, the fleet state, and
-   the vault sync summary:
+5. On success, the wizard re-reads `GET /api/onboard/status` and
+   `GET /api/onboard/browser-profiles`, recomputing the plan, and the step
+   swaps to a confirmation panel with a "Continue" button reporting the
+   account, the fleet state, and the vault sync summary:
    - `Signed in as <account> — this machine joined your fleet (N machines connected).`
-   - `Synced M agent credentials (Codex, Claude Code) and K browser sessions from your vault.`
+   - `Synced M agent credentials (Codex, Claude Code) and K browser profiles from your vault.`
+     K counts browser profiles, as the TUI's line and the completion screen
+     do. A `vaultSync.error` is shown as a warning beside it, never as a
+     failed sign-in: the later steps still offer the local imports.
 6. If `enrollment.state` is `denied`, show the policy explanation
    (see the TUI step above) and continue; sign-in and vault sync still succeeded.
 7. If `enrollment.state` is `connecting` after ~10 s, continue anyway and let
@@ -1653,7 +1722,9 @@ credential imports.
   **Status Indicators:**
   - **Synced from Vault ✓** (`credential_source == "vault-synced"`, green): Agent installed and credentials already synchronized from the user's vault; **Import Credentials** is hidden/skipped automatically
   - **Authenticated ✓** (`credential_source == "local-registry"`, green): Agent installed and credentials already present in local AH registry; **Import Credentials** is hidden/skipped automatically
-  - **Not authenticated**: Agent installed but not yet in Agent Harbor's credential registry
+  - **Not authenticated**: Agent installed but not yet in Agent Harbor's credential registry. A
+    `system-importable` agent is reported `authenticated` (its own login works), so it can be
+    selected, but it is not pre-selected; importing it is what makes it Agent Harbor's.
   - **Not installed** (gray): Agent binary not found on system
 
 - **Action Buttons (Per Unsynced Agent Only):**
@@ -1667,7 +1738,8 @@ credential imports.
   - **Authenticate**: Shown when `already_synced == false` (or as secondary "Add another account"
     action):
     - Starts `ah credentials reauth <account> --method web --browser-profile <profile>` through
-      `POST /api/onboard/reauth-provider`
+      `POST /api/onboard/reauth-provider`; the wizard uses the account name `default` and the
+      `default` browser profile, as the TUI's `a` does
     - Shows a provider-auth browser window when the user is not logged in or a 2FA/CAPTCHA/account
       selection step is required
 
@@ -1680,8 +1752,11 @@ credential imports.
 
 1. On load: Call `GET /api/onboard/status` to populate the agent list (which reflects any
    credentials materialized during Step 2's vault sync)
-2. Pre-select agents that are already authenticated (`already_synced == true`)
-3. User toggles checkboxes to select agents
+2. Pre-select agents that are already authenticated (`already_synced == true`), plus the agents the
+   saved configuration selected
+3. User toggles checkboxes to select agents. When the list is re-read (after an import or an
+   authentication), the user's choices stand: only an agent that became synced in that re-read is
+   newly ticked, and one the user unticked stays unticked
 4. For agents not yet synced (`already_synced == false`):
    - **Import Credentials** button: Calls `POST /api/onboard/import-credentials`, which imports the
      local credential into `accounts.toml` and seals it into the vault (`seal_account_after_store`)
@@ -1763,9 +1838,12 @@ cookies are already covered by synced vault browser profiles, **this step is ski
 
 1. Displays discovered browser profiles and highlights only unsynced AI services (while noting any
    services already synced from the vault).
-2. Confirming calls `POST /api/onboard/migrate-cookies` for selected profiles, which migrates only
-   unsynced service cookies and seals the updated browser profile into the vault.
-3. "Skip" advances directly to Step 8 (Manager Name & Voice).
+2. No profile is chosen up front. "Migrate selected" calls `POST /api/onboard/migrate-cookies`
+   for the chosen profiles, which migrates only unsynced service cookies and seals the updated
+   browser profile into the vault. A profile whose every session is already synced is never sent.
+   The step reports the cookies written and any warnings, then offers "Continue".
+3. "Skip" advances directly to Step 8 (Manager Name & Voice), or to Completion while Step 8 is not
+   implemented.
 
 #### Step 8: Manager Name & Voice
 
@@ -1807,6 +1885,13 @@ offer. "Next" confirms the selected name; the step has no "Skip" button.
 - **Buttons:**
   - "Launch Agent Harbor" (primary action, calls `POST /api/onboard/complete` and opens main window)
   - "Close" (secondary action, calls `POST /api/onboard/complete` and closes wizard window)
+
+The account line reads `<account> (M agent credentials & K browser profiles synced)`, followed by
+`Vault not fully synced: <error>` when the pull reported one; a machine that is not signed in has no
+account section. A selected agent is marked `(synced from vault)` when the vault provided its
+credential and `(authenticated)` otherwise. If `POST /api/onboard/complete` fails, the wizard stays
+open with the reason rather than closing: closing would bring it back on the next launch with no
+explanation.
 
 **Behavior:**
 
@@ -1884,8 +1969,10 @@ The wizard launches automatically when:
 
 ```typescript
 interface WizardState {
-  currentStep: number;
-  totalSteps: number;
+  currentStep: WizardStep; // 'welcome' | 'connect-account' | 'run-modes' | ... | 'completion'
+  steps: WizardStep[]; // the plan "Step X of Y" is read from
+  totalSteps: number; // steps.length
+  askConnect: boolean; // decided once per run
   completed: boolean;
   completedAt?: string;
   signInAttempted: boolean;
@@ -1925,16 +2012,17 @@ this section on 2026-11-03 with the answers recorded under
 VMP-M9 of
 [2026-11-02-Voice-Mode-Prototypes](../milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org)).
 The scope choice in step 1 was written on 2026-11-04 to carry out the answer
-to MN-Q8 and awaits the operator's review. Suggesting all 20 admitted names
-now was decided 2026-11-04 by Zahary Karadjov (MN-Q17). How step 1 offers
-them, the Category and Name dropdowns with a default selection the user
-confirms, is MN-Q18 (decided 2026-11-03 and 2026-11-06 by Zahary Karadjov);
+to MN-Q8 and awaits the operator's review. Suggesting all the admitted names
+now was decided 2026-11-04 by Zahary Karadjov (MN-Q17); there were 20 then,
+and 17 since MN-Q19 (decided 2026-11-12 by Zahary Karadjov) removed Hermes,
+Onyx and Marbles. How step 1 offers them, the Category and Name dropdowns
+with a default selection the user confirms, is MN-Q18 (decided 2026-11-03 and 2026-11-06 by Zahary Karadjov);
 it replaced the 2026-11-04 wording, which showed the pool as a grid grouped by
 style with nothing preselected. MN-Q18 supersedes no earlier decision: MN-Q10
 still holds, because the default selection is not a configuration default.
-The default name itself, Vega, awaits the operator's confirmation. The
-questions raised while writing it (MN-Q14 to MN-Q17) were decided 2026-11-04 by
-Zahary Karadjov; [Onboarding without a person to answer](#manager-name-non-interactive)
+The default name itself, Vega, was confirmed 2026-11-12 by Zahary Karadjov.
+The questions raised while writing it (MN-Q14 to MN-Q17) were decided
+2026-11-04 by Zahary Karadjov; [Onboarding without a person to answer](#manager-name-non-interactive)
 carries out MN-Q15.
 
 This step asks the user to name their Manager and to set up voice. The rules
@@ -1972,10 +2060,10 @@ reaches it through the onboarding REST API
      pick another (MN-Q4).
 
    When the step opens, **Classical and stars → Vega** is selected (MN-Q18;
-   the default name awaits the operator's confirmation, see the decision). If
-   the default name is not available, because it left the pool or the user
-   already gives it to another Manager, the first name of the default
-   category is selected instead. Changing the category selects that
+   the default name was confirmed 2026-11-12 by Zahary Karadjov, see the
+   decision). If the default name is not available, because it left the pool
+   or the user already gives it to another Manager, the first name of the
+   default category is selected instead. Changing the category selects that
    category's first name. The selection is only a starting point: nothing is
    saved until the user confirms the step, and the step cannot be skipped
    (MN-Q10). `voice.desktop.leader` still has no configuration default, and a
@@ -2219,10 +2307,11 @@ MN-Q15 was decided 2026-11-04 by Zahary Karadjov, and MN-Q18 was decided
   name from that category's list, with a default selection already made. The
   operator chose Classical → Lyra on 2026-11-03. Lyra then failed its second
   ranking run on 2026-11-04 (12/24 detected, 13/16 heard, transcribed as
-  "Lara") and left the pool, so this spec proposes **Vega**, the only
-  classical name measured twice and admitted both times. Vega as the default
-  awaits the operator's confirmation. The default selection is not a configuration
-  default: MN-Q10 holds, the step still has to be confirmed, and nothing is
+  "Lara") and left the pool, so this spec proposed **Vega**, the only
+  classical name then measured twice and admitted both times. The default
+  selection is **Classical and stars → Vega**, confirmed 2026-11-12 by Zahary
+  Karadjov, replacing the earlier Lyra choice; the user must still confirm
+  it. The default selection is not a configuration default: MN-Q10 holds, the step still has to be confirmed, and nothing is
   saved without that confirmation.
 
 The other questions raised while carrying these out, MN-Q14, MN-Q16 and
@@ -2446,7 +2535,7 @@ In Step 6 (Agent Setup):
 - `e2e_onboard_sign_in_enrolls_machine` — drives the wizard against a **real**
   `ah server` and a real daemon (only the LLM is mocked), completes the device
   flow, and asserts the machine appears in `GET /api/v1/executors` without any
-  `ah enroll` invocation anywhere in the test
+  operator enrollment (no unattended `ah login`) anywhere in the test
 - `e2e_onboard_default_modes_take_effect` — asserts that after a default-path
   run the login registration exists and points at the current binary, that the
   machine accepts remote tasks (it appears in `GET /api/v1/executors`), and
@@ -2469,12 +2558,24 @@ In Step 6 (Agent Setup):
 
 ### GUI Onboarding Tests
 
-**Unit Tests** (TypeScript):
+**Unit Tests** (TypeScript, the `unit` Playwright project):
 
-- `wizard-state.test.ts` - Login-first step ordering, dynamic skip after vault sync, persistence
-- `wizard-api-client.test.ts` - API client calls, `vault_sync` status handling, error handling
+- `electron-app/src/main/onboarding-wizard/__tests__/login-first-wizard.test.ts` - Login-first step
+  ordering and numbering, dynamic skip after vault sync, sign-in polling, agent badges and
+  pre-selection, browser-session offers (`onboarding wizard runs connect and vault sync before agent
+and browser setup`)
+- `electron-app/src/main/onboarding-wizard/__tests__/fleet-steps.test.ts` - Connect and run-modes
+  decisions
 
-**Integration Tests** (Playwright E2E):
+**Integration Tests** (Playwright E2E, the `electron` project):
+
+- `electron-app/tests/e2e/onboarding-login-first.spec.ts` -
+  `e2e onboarding flow auto-launches on first use and skips vault-synced credentials`: against a
+  real `ah server`, the wizard opens on first use, signs in on Step 2, waits for the vault pull,
+  pre-selects the synced agent without an import (offering one only for the agent with a local
+  login), offers only the local browser session the vault does not hold and migrates it without
+  overwriting the synced one, and the completion persists (`config.toml`, and no wizard on the next
+  launch)
 
 - `test_wizard_flow_macos_fresh_install`
   - Launch app → Wizard opens automatically

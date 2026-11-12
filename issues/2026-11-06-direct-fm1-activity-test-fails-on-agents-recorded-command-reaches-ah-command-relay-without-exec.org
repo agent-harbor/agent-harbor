@@ -45,3 +45,25 @@
 
   Run the test from a plain shell (no inherited =AH_*= relay variables) to
   split host environment from code, then bisect 4a415cbd7d..c12740ab72.
+
+* Findings (2026-11-08)
+
+  The split the next step asks for, on agents 652af78ba plus the NI-M3
+  commits (which do not touch the command relay or the shim), on the same
+  host, by =just test-rust-package ah-cli -E
+  'test(=direct_fm1_activity_reaches_history_logs_and_conversation)'=:
+
+  - From an agent shell that carries an outer Agent Harbor session's
+    command-trace environment (=LD_PRELOAD= = the installed 0.6.16
+    =libah_command_trace_shim.so=, =AH_CMDTRACE_SOCKET=, =AH_CMDTRACE_LOG=):
+    it fails as observed above, twice in a row, and also with d6c1c654e
+    (the shim's rewrite skip guard) reverted.
+  - The same command under =env -u LD_PRELOAD -u AH_CMDTRACE_SOCKET -u
+    AH_CMDTRACE_LOG=: it passes.
+
+  So the failure needs the inherited outer shim; the code under test alone
+  runs the recorded command. The open question is whether the test should
+  hold up under an inherited shim (a launch from an agent session is a
+  supported way to run these tests), which makes this a defect in how the
+  recorded launch or the relay handles an outer shim, or whether the test
+  harness should clear the outer session's command-trace environment.

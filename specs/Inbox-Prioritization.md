@@ -321,16 +321,45 @@ How the REST server does it (`crates/ah-rest-server/src/cache_warmth.rs`):
   A captured `LlmRequest` adds a request (its timestamp is the request's start,
   where the capture measured it); an agent activity event (thought, tool call or
   result, file edit or read, plan update, turn completion, or the agent parking
-  for the user at the end of its turn) moves the activity-only anchor; a status change recomputes. A session the tracker has
+  for the user at the end of its turn) moves the activity-only anchor; a
+  `model_selected` records the model the session selected at that time; a status
+  change recomputes. A session the tracker has
   not seen is rebuilt from its history (the store's events and its recording)
   on its first event or read.
 - **Surface identification inputs.** The host is the one the capture reported
   for the session, else the host of the session's own endpoint
   (`llmProvider.baseUrl`), else its agent's provider host. The model is the
-  request's, or for activity alone the session's configured model. The auth
+  request's. For activity alone it is the model the session ran at its last
+  activity: the last `model_selected` at or before it, else the session's
+  configured model, else the first `model_selected` after it (a Claude Code
+  launch that named no model reports its model from its transcript, once its
+  first turn is under way). A `model_selected` the tracker sees after it first
+  read the session counts like any other. A selection of another model after
+  the anchor is a model switch (§ Invalidation), unless a later one returns to
+  the anchor's model before now. Models are compared without a date snapshot,
+  a routing prefix, a Bedrock region or a reasoning-effort suffix
+  (`gpt-5.2-codex/high`): a change of effort is not a switch. An ACP agent
+  acknowledges a selection when it is made, so its switch is seen while the
+  session waits. Claude Code writes no transcript record for `/model`, so a
+  native session's switch is seen only on its next turn's first answer, stamped
+  when the recorder read that record. The auth
   mode is API key when the session names its own endpoint and key, else the mode
   of the request's serving credentials account, else API key when the server
-  hands the agent its provider's API-key variable. The account's mode is its
+  hands the agent its provider's API-key variable. A direct session (one a
+  daemon registers, AD-AREQ6) takes its mode from its registration's
+  `authMode` (operator decision, 2026-11-10). The registration carries no plan
+  or plan state: the server takes those from its account-limits ledger. A
+  direct session whose registration names no mode has an unknown mode, and so
+  an `unknown` estimate. The server does not infer one from the agent, host or
+  model. No account is fixed for a direct session (operator decision,
+  2026-11-10): any account may serve it, and the repository and other resource
+  access rules govern which accounts take part. Its plan and plan state are
+  those of the account that served its latest request, as the proxy's usage
+  feed records it (the serving credentials account of the latest captured
+  `LlmRequest`), and they follow that account when a later request is served
+  by another. Until a request is recorded, the estimate uses the registered
+  mode alone, with no plan state. The serving account supplies the plan, not
+  the mode: the registration's `authMode` stays the session's mode. The account's mode is its
   limit provider: in the server's own credential registry, else in the account
   limits its database holds. On a hub the second covers the accounts a
   remote proxy host pushed ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md),
@@ -448,26 +477,61 @@ A session is a candidate only in the `waiting_on_operator` state of
 [WebUI-PRD.md](WebUI-PRD.md#needs-input-authoritative-requirements)): a
 turn end while sub-agents or background work run is not a wait. The
 recorder emits the park only in that state, and a `session.activity.state`
-other than `waiting_on_operator` releases a wait (☐ NI-M3).
+other than `waiting_on_operator` releases a wait (☐ NI-M3), except that an
+open question outlives its agent: a published `ended` does not release it
+([Session-Activity-States.md § A question outlives its agent](Session-Activity-States.md#a-question-outlives-its-agent),
+operator decision, 2026-11-10). On a single-user server the session view
+reads the same fold, so a session stopped on a question is an inbox item
+when the session view shows it waiting, with the exceptions that section
+names.
 
 `GET /api/v1/inbox` ([REST-Service/API.md](REST-Service/API.md#inbox)) is computed
 in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inbox`:
 
 - **Candidates.** Every session the caller may list (the session list's scoping)
-  whose work has no final outcome and whose timeline says it waits. A `stopped`
-  session is not final: one that stopped or went dormant on an unanswered question
-  stays in the inbox, as
+  whose work has no final outcome and whose timeline says it waits. That
+  includes a session the list shows from its recording alone, with no store
+  row (single-user mode, under the list's filter rules): the inbox lists what
+  the session list lists. It reads every recording, not the list's page window
+  of the newest ones: the inbox has no pages, and a parked session stops writing
+  to its recording. For sessions the store does not hold it reads each
+  recording's stored summary, never the recording itself
+  ([Session-Activity-States.md § Recording summaries are kept as recordings are written](Session-Activity-States.md#recording-summaries-are-kept-as-recordings-are-written)),
+  so neither thousands of recordings nor the active sessions' growing ones
+  are decoded on each park and release. An agent's exit is not final for an unanswered question: a
+  session that stopped, exited or went dormant on one stays in the inbox, as
   [Agent-Question-Automation.md](Agent-Question-Automation.md#human-fallback-inline-card--inbox-on-stop)
-  requires. No event marks a wait answered, so a fold
+  requires, until it is answered, dismissed (`cancelled`, `reclaimed`) or
+  the session is deleted. The inbox has no dismiss action and no age limit:
+  abandoning a session is deleting it (operator decision NI-OD6,
+  2026-11-10;
+  [Session-Activity-States.md § Abandoning a session is deleting it](Session-Activity-States.md#abandoning-a-session-is-deleting-it))
+  ([Session-Activity-States.md § A question outlives its agent](Session-Activity-States.md#a-question-outlives-its-agent)).
+  An ended turn leaves the inbox on any final status but `stopped` and
+  `interrupted`, not on the agent's published `ended`: neither a deliberate
+  stop nor a lost host, recorder or agent process ends a session, and the
+  session view shows the same wait
+  ([Session-Activity-States.md § A stop or a lost execution does not end a session](Session-Activity-States.md#a-stop-or-a-lost-execution-does-not-end-a-session),
+  operator decision NI-OD5, 2026-11-10).
+  No event marks a wait answered, so a fold
   over the timeline decides it: the agent parks (`session_awaiting_input`, its
   `session_awaiting_input_kind` refinement, `agent_question`, `login_required`) and
-  is released by a resume, user input, a tool call or a final status. The fold is
+  is released by a resume, a `session.activity.state` other than
+  `waiting_on_operator` and `ended`, or a final status (for a question, only
+  `cancelled` or `reclaimed`; for a turn end, any but `stopped` and
+  `interrupted`), and, for a session
+  whose recorder publishes no state, by user input or a tool call too
+  ([Session-Activity-States.md](Session-Activity-States.md#where-the-state-is-computed-and-how-it-travels)). The fold is
   kept per session, hydrated from the session's history (store and recording) the
-  first time the inbox reads it and then fed the store's live events.
-- **Kinds.** A question or a pending-question refinement is a blocked question; a
-  login request is a login request; any other park is an ended turn. A native
-  agent's permission prompt reaches the server as a pending question, so it is
-  listed as a blocked question: no timeline event tells a permission gate apart yet.
+  first time the inbox reads it and then fed each live event: the store's, and
+  for a recorded session the events the daemon's recording aggregator writes.
+- **Kinds.** A question whose options carry ACP permission kinds is a permission
+  gate ([Agent-Question-Automation.md → Answering a permission gate](Agent-Question-Automation.md#answering-a-permission-gate));
+  any other question or a pending-question refinement is a blocked question; a
+  login request is a login request; any other park is an ended turn. A pending
+  question no question event explains is listed as a blocked question, and the
+  Manager treats it as a gate. A native agent's tool-approval dialog the recorder
+  recognizes is listed as a blocked question until its options are marked.
   Async feedback requests are not collected yet.
 - **Entered time.** The first park of the wait; the item's id is the session and
   that time, so it stays the same while the wait is refined.
@@ -502,6 +566,15 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   for two items of one server with "the older first" across servers could
   loop). `position` is renumbered over the merged list, and `nextChangeAt` is
   the earliest of the servers'.
+- **Only items the daemon can open.** The daemon opens a server's session
+  through its index of the fleet's sessions (the lifecycle feed of
+  [Remote-Mode.md §3.2](Remote-Mode.md#32-adaptive-traffic-throttling-smart-subscriptions)), while
+  the server's inbox reads the server's own database. An item whose session
+  the index does not list yet would open as "not found", so it is left out
+  until the index lists it. The response does not count such items yet
+  (`degraded` names a server that could not be read, which this one was);
+  `issues/2026-11-06-the-daemon-inbox-serves-hub-items-whose-session-it-answers-404-for.org`
+  records the open question.
 - **An unreachable server.** Its items are left out and the response lists it
   in `degraded` (`{ "server": "<name>", "reason": "..." }`), so a client can
   say that the inbox is incomplete instead of showing the items as answered.
@@ -541,7 +614,7 @@ ready, so a page is never replaced while being read (the [Stability](#stability)
 rule). Keyboard: `]` for Next and `[` for Prev when no text field has focus. The TUI
 dashboard gets the same two actions.
 
-**Instant Next** (☐ [TDP-AREQ1](WebUI-Task-Details-Page.md#tdp-areq1-next-is-a-visibility-swap),
+**Instant Next** (✓ Implemented 2026-11-08: the warm pages and the route change in WebUI-Task-Details-Page M5 and M9, the navigator's answers in Inbox Prioritization M5 and M10; [TDP-AREQ1](WebUI-Task-Details-Page.md#tdp-areq1-next-is-a-visibility-swap),
 stated by the operator on 2026-11-05: "The UI should perform some pre-loading
 and off-screen rendering, so when I click the Next button, this is an immediate
 change (just something in the DOM gets hidden and another thing gets
@@ -550,17 +623,20 @@ task-details page owns the warm pages (its `WarmItemCache`);
 the inbox owns which items they are:
 
 - The navigator answers, without moving, which item **Next** and **Prev** would
-  open now (`peek()`): Next's is the selector's top item excluding the one on
+  open now (`peekNext()`, `peekPrev()`): Next's is the selector's top item excluding the one on
   screen, Prev's the previous visited item. The cache warms exactly those and
   re-warms when the answer changes; the inbox never orders the cache, and the
   cache never orders the inbox.
 - **Next** and **Prev** do not load a page. They move the navigator, and the
   page shows the entry the cache already holds for that session; the address
   bar follows with `history.pushState`, so reload and the browser's Back still
-  open the same item. When the cache holds no entry for it (the order changed
-  in the same instant, or the item is a feedback request screen), the page
-  opens it as any link would.
-- Preloading changes when an item shows, never which item: `peek()` is what
+  open the same item, with the place Prev walks back through. When the cache
+  holds no entry for it (the order changed in the same instant), the page opens
+  it as any link would. A feedback request screen would open the same way; no
+  such screen exists yet, and async feedback requests are not collected into
+  the inbox yet ([How the server serves it](#how-the-server-serves-it)), so
+  every item today is a task page.
+- Preloading changes when an item shows, never which item: `peekNext()` is what
   Next would open under [Order](#order) and [Stability](#stability) (priority,
   boosts, the top of the recomputed order excluding the item on screen, so an
   item already visited is offered again when it is on top). The operator
@@ -712,13 +788,21 @@ knows about the cache.
 ### Deadline-anchored timing
 
 `--auto-answer-timing` selects when the Manager's decision for a waiting item is
-evaluated:
+evaluated by the server's
+[evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler) (operator
+decision, 2026-11-10):
 
-| Value            | Evaluated                                                                                                                                                                                       |
-| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `elapsed`        | At `time-to-answer` after the item entered the inbox, or when an explicit autonomy curve schedules it ([answering timeline](Agent-Question-Automation.md#the-answering-timeline)). The default. |
-| `cache-deadline` | At `deadline − fire margin` if the user has not answered by then; otherwise as `elapsed`.                                                                                                       |
-| `earliest`       | At whichever of the two comes first.                                                                                                                                                            |
+| Value            | Evaluated                                                                                                                                                                                                                                       |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `elapsed`        | First at the acting point ([Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler)); after an evaluation that defers, where the autonomy curve reaches the acting bias, and at its later changes. The default. |
+| `cache-deadline` | At `deadline − fire margin` if the user has not answered by then and that is no later than the acting point; otherwise as `elapsed`, and a later deadline is still evaluated if the item still waits.                                           |
+| `earliest`       | At whichever of the two comes first.                                                                                                                                                                                                            |
+
+In every mode the item's first evaluation is planned no later than its acting
+point, within `manager.acting-lifetime` of its entry on the elapsed schedule (time
+held excluded) (operator decision, 2026-11-12;
+[Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler)):
+a cache deadline later than that is not waited for.
 
 The cache deadline is used only when the session is `warm`, the confidence is
 `exact` or `estimated`, and the stake is at least `boost-threshold`. On other

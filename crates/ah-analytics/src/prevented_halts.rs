@@ -80,76 +80,47 @@ impl PreventedHaltsDerivation {
         Self::default()
     }
 
-    /// Record one episode of `kind` identified by `dedup_key`, incrementing the
-    /// per-session `PreventedHalt` counter only on the first sighting of the key.
-    /// Returns `true` when this call counted a new episode (first sighting).
-    fn count_episode(
-        &self,
-        ctx: &SessionContext,
-        kind: &'static str,
-        dedup_key: &str,
-        store: &mut AnalyticsStore,
-    ) -> bool {
-        // The session id is part of every dedup key (the spec keys are all
-        // `(session_id, …)`), so cross-session episodes never collide.
-        let full_key = format!("{kind}\u{1f}{}\u{1f}{dedup_key}", ctx.session_id);
-        let is_new = {
-            let mut seen = match self.seen.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            seen.insert(full_key)
-        };
-        if is_new {
-            store.add_counter(
-                Scope::Session(ctx.session_id.clone()),
-                Metric::PreventedHalt,
-                format!("kind={kind}"),
-                1,
-            );
-        }
-        is_new
-    }
-}
-
-impl Derivation for PreventedHaltsDerivation {
-    fn name(&self) -> &'static str {
-        "prevented_halts"
-    }
-
-    fn observe(&self, ctx: &SessionContext, event: &SessionEvent, store: &mut AnalyticsStore) {
+    /// The prevented-halt episode `event` reports, if it is one: the source
+    /// `kind` and the episode's identity within the session (the "dedup key"
+    /// column of the `specs/Prevented-Halts-Metric.md` Counted-Events table,
+    /// without the session id, which [`Self::first_sighting`] adds).
+    ///
+    /// What does **not** count returns `None`: a non-Manager resume (a human
+    /// answered a real halt, or a system continuation that is the
+    /// `dispatcher_restart` row when it applies), and every other event.
+    pub fn episode_of(event: &SessionEvent) -> Option<(&'static str, String)> {
         match event {
             // Credential rotation succeeded — dedup
             // `(session_id, upstream_request_id, account_rotated_to)`.
-            SessionEvent::ProxyCredentialRotated(e) => {
-                let key = format!(
+            SessionEvent::ProxyCredentialRotated(e) => Some((
+                kind::PROXY_ROTATION,
+                format!(
                     "{}\u{1f}{}",
                     String::from_utf8_lossy(&e.upstream_request_id),
                     String::from_utf8_lossy(&e.account_rotated_to),
-                );
-                self.count_episode(ctx, kind::PROXY_ROTATION, &key, store);
-            }
+                ),
+            )),
             // Rate-limit absorbed — dedup `(session_id, upstream_request_id)`;
             // every retry of one request records the same id and folds into one.
-            SessionEvent::ProxyRateLimitAbsorbed(e) => {
-                let key = String::from_utf8_lossy(&e.upstream_request_id).to_string();
-                self.count_episode(ctx, kind::PROXY_RATE_LIMIT, &key, store);
-            }
+            SessionEvent::ProxyRateLimitAbsorbed(e) => Some((
+                kind::PROXY_RATE_LIMIT,
+                String::from_utf8_lossy(&e.upstream_request_id).to_string(),
+            )),
             // Dispatcher restarted — dedup `(session_id, campaign_id, restart_seq)`.
-            SessionEvent::DispatcherRestarted(e) => {
-                let key = format!(
+            SessionEvent::DispatcherRestarted(e) => Some((
+                kind::DISPATCHER_RESTART,
+                format!(
                     "{}\u{1f}{}",
                     String::from_utf8_lossy(&e.campaign_id),
                     e.restart_seq,
-                );
-                self.count_episode(ctx, kind::DISPATCHER_RESTART, &key, store);
-            }
+                ),
+            )),
             // Anti-halting intervention resumed progress — dedup
             // `(session_id, intervention_id)`; one count per stall incident.
-            SessionEvent::AntiHaltingResumeConfirmed(e) => {
-                let key = String::from_utf8_lossy(&e.intervention_id).to_string();
-                self.count_episode(ctx, kind::ANTI_HALTING, &key, store);
-            }
+            SessionEvent::AntiHaltingResumeConfirmed(e) => Some((
+                kind::ANTI_HALTING,
+                String::from_utf8_lossy(&e.intervention_id).to_string(),
+            )),
             // Session continued by the Manager — the existing lifecycle event
             // with `deliverer = Manager`. This covers BOTH forms the metric
             // counts (`specs/Prevented-Halts-Metric.md`): answering a
@@ -171,9 +142,162 @@ impl Derivation for PreventedHaltsDerivation {
             // (each Manager continuation is emitted at a distinct instant). This
             // is stable under replay, unlike a running count of prior resumes.
             SessionEvent::SessionResumed(e) if e.deliverer == SessionDeliverer::Manager => {
-                self.count_episode(ctx, kind::MANAGER_RESUME, &e.timestamp.to_string(), store);
+                Some((kind::MANAGER_RESUME, e.timestamp.to_string()))
             }
-            _ => {}
+            _ => None,
+        }
+    }
+
+    /// The source `kind` of the episode `event` reports when this is the
+    /// **first** sighting of its dedup key in this derivation's lifetime;
+    /// `None` for a repeated or retried record of an episode already seen,
+    /// and for an event that is no prevented halt.
+    ///
+    /// This is the one counting rule: [`Derivation::observe`] writes the
+    /// `PreventedHalt` store counter from it, and the OpenTelemetry bridge
+    /// (`PreventedHaltsExporter`, feature `otel`) the `ah.prevented_halts.count` counter,
+    /// so both count exactly the same episodes.
+    pub fn first_sighting(
+        &self,
+        ctx: &SessionContext,
+        event: &SessionEvent,
+    ) -> Option<&'static str> {
+        let (kind, dedup_key) = Self::episode_of(event)?;
+        // The session id is part of every dedup key (the spec keys are all
+        // `(session_id, …)`), so cross-session episodes never collide.
+        let full_key = format!("{kind}\u{1f}{}\u{1f}{dedup_key}", ctx.session_id);
+        let mut seen = match self.seen.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        seen.insert(full_key).then_some(kind)
+    }
+}
+
+impl Derivation for PreventedHaltsDerivation {
+    fn name(&self) -> &'static str {
+        "prevented_halts"
+    }
+
+    fn observe(&self, ctx: &SessionContext, event: &SessionEvent, store: &mut AnalyticsStore) {
+        if let Some(kind) = self.first_sighting(ctx, event) {
+            store.add_counter(
+                Scope::Session(ctx.session_id.clone()),
+                Metric::PreventedHalt,
+                format!("kind={kind}"),
+                1,
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OpenTelemetry export (OpenTelemetry-Observability-Export milestone M3)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "otel")]
+pub use otel_export::*;
+
+/// The `ah.prevented_halts.count` export (feature `otel`).
+#[cfg(feature = "otel")]
+mod otel_export {
+    use super::*;
+
+    /// The `ah.prevented_halts.count` instrument
+    /// (`specs/OpenTelemetry-Observability-Export.md` § "OpenTelemetry Metrics"):
+    /// a monotonic counter of deduplicated prevented-halt episodes, by
+    /// `ah.recovery.source` and `ah.role`.
+    pub const PREVENTED_HALTS_COUNT: ah_otel::Instrument = ah_otel::Instrument {
+        name: "ah.prevented_halts.count",
+        description: "Prevented-halt recoveries: episodes in which Agent Harbor kept a session working \
+                      instead of letting it stall",
+        unit: "{recovery}",
+        kind: ah_otel::InstrumentKind::Counter,
+        value_type: ah_otel::ValueType::Int,
+    };
+
+    /// Session span attribute: the cumulative prevented-halts count of the
+    /// session.
+    pub const ATTR_ANTI_HALTING_RECOVERIES: &str = "ah.anti_halting.recoveries";
+    /// Metric attribute: the recovery source.
+    pub const ATTR_RECOVERY_SOURCE: &str = "ah.recovery.source";
+
+    /// The exported `ah.recovery.source` value of a derivation source `kind`.
+    ///
+    /// The OTel source names are the spec's metrics-table values; the analytics
+    /// store keeps its own (older) `kind` labels, which the Analytics views
+    /// already bucket by, so the two are mapped here rather than renamed.
+    pub fn recovery_source(kind: &str) -> &'static str {
+        match kind {
+            kind::PROXY_ROTATION => "proxy_credential_rotation",
+            kind::PROXY_RATE_LIMIT => "proxy_rate_limit_absorb",
+            kind::ANTI_HALTING => "anti_halting_resume",
+            kind::DISPATCHER_RESTART => "dispatcher_restart",
+            kind::MANAGER_RESUME => "manager_reply",
+            _ => "unknown",
+        }
+    }
+
+    /// Exports one session's prevented halts to OpenTelemetry: each episode the
+    /// [`PreventedHaltsDerivation`] counts (its dedup key seen for the first
+    /// time) increments `ah.prevented_halts.count` once and the session's
+    /// cumulative `ah.anti_halting.recoveries`; a retried record of the same
+    /// episode increments neither.
+    #[derive(Default)]
+    pub struct PreventedHaltsExporter {
+        derivation: PreventedHaltsDerivation,
+        recoveries: std::sync::atomic::AtomicU64,
+    }
+
+    impl PreventedHaltsExporter {
+        /// A fresh exporter (empty dedup set, zero recoveries) for one session.
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        /// Observe one recorded event. When it is a new episode, record it on
+        /// `emitter` (when exporting) and return its `ah.recovery.source`.
+        pub fn observe(
+            &self,
+            ctx: &SessionContext,
+            event: &SessionEvent,
+            emitter: Option<&ah_otel::TelemetryEmitter>,
+        ) -> Option<&'static str> {
+            self.observe_in(ctx, event, emitter, None)
+        }
+
+        /// [`Self::observe`] for an event recorded inside the trace
+        /// `exemplar` (the session's current turn): presets that ask for
+        /// exemplars attach it to the counter's point.
+        pub fn observe_in(
+            &self,
+            ctx: &SessionContext,
+            event: &SessionEvent,
+            emitter: Option<&ah_otel::TelemetryEmitter>,
+            exemplar: Option<&ah_otel::TraceContext>,
+        ) -> Option<&'static str> {
+            let kind = self.derivation.first_sighting(ctx, event)?;
+            let source = recovery_source(kind);
+            self.recoveries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(emitter) = emitter {
+                let mut attributes = vec![ah_otel::Attribute::new(ATTR_RECOVERY_SOURCE, source)];
+                if let Some(role) = &ctx.role {
+                    attributes.push(ah_otel::Attribute::new("ah.role", role.as_str()));
+                }
+                emitter.record_metric_in(&PREVENTED_HALTS_COUNT, 1.0, attributes, exemplar);
+            }
+            Some(source)
+        }
+
+        /// The session's cumulative prevented-halts count so far.
+        pub fn recoveries(&self) -> u64 {
+            self.recoveries.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        /// Stamp `ah.anti_halting.recoveries` (the cumulative count) on the
+        /// session's `ah.session` span.
+        pub fn stamp_session_span(&self, span: &mut ah_otel::SpanRecord) {
+            span.set_attribute(ATTR_ANTI_HALTING_RECOVERIES, self.recoveries());
         }
     }
 }
@@ -232,5 +356,255 @@ mod tests {
         let mut store = AnalyticsStore::new();
         processor.process(&ctx, &events, &mut store);
         assert_eq!(count(&store, "s1", kind::MANAGER_RESUME), 2);
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "otel")]
+mod otel_verification {
+    //! OpenTelemetry-Observability-Export M3 verification: the prevented-halts
+    //! counter, the session span's `ah.anti_halting.recoveries`, and the
+    //! resource / token / cost metrics, as an OTLP collector receives them.
+    //!
+    //! Mocks, and why: the only stand-in is the in-process OTLP/HTTP
+    //! collector (`ah_otel::test_support::OtlpHttpReceiver`). The assertions
+    //! are about what a collector actually receives — the decoded metric
+    //! points and spans of the requests the real exporter sent over a real
+    //! socket — and tests have no network or vendor account. It speaks the
+    //! real OTLP/HTTP contract with the official protobuf messages. The
+    //! events are the real `SessionEvent` constructors the source subsystems
+    //! record with; the derivation, the bridge, the scrubbing emitter and the
+    //! exporter run unmodified.
+
+    use super::*;
+    use crate::otel::{SessionMetricLabels, SessionMetricsBridge};
+    use ah_otel::test_support::{OtlpHttpReceiver, ReceivedPoint, TestLog, span_int_attribute};
+    use ah_otel::{ContentPolicy, ExportPipeline, SpanKind, SpanRecord, TelemetryEmitter};
+    use std::time::Duration;
+
+    fn emitter(receiver: &OtlpHttpReceiver) -> TelemetryEmitter {
+        let config = otel_config(receiver.endpoint());
+        let settings = ah_otel::ExporterSettings::from_config(&config, |_| None).expect("settings");
+        TelemetryEmitter::new(
+            ExportPipeline::start(settings).expect("pipeline"),
+            ah_otel::TelemetryShield::without_session_secrets(),
+            ContentPolicy::default(),
+        )
+    }
+
+    fn otel_config(endpoint: &str) -> ah_config_types::telemetry::OtelConfig {
+        serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "endpoint": endpoint,
+            "protocol": "otlp-http",
+            "scheduled_delay_ms": 50,
+            "export_timeout_ms": 5000,
+        }))
+        .expect("valid [telemetry.otel]")
+    }
+
+    fn llm_request(timestamp: u64) -> SessionEvent {
+        use ah_rest_api_contract::{
+            SessionLlmRequestCapture, SessionLlmRequestEvent, TokenUsage, TokenUsageSource,
+        };
+        SessionEvent::LlmRequest(SessionLlmRequestEvent {
+            model: b"claude-sonnet-4-5".to_vec(),
+            message_count: 3,
+            response_summary: b"...".to_vec(),
+            has_tool_calls: false,
+            usage: Some(std::sync::Arc::new(TokenUsage {
+                source: TokenUsageSource::ProviderReported,
+                input_tokens: Some(1000),
+                output_tokens: Some(200),
+                cache_read_input_tokens: Some(4000),
+                ..TokenUsage::default()
+            })),
+            serving_credential_account: None,
+            is_session_tied: true,
+            timestamp,
+            capture: Some(std::sync::Arc::new(SessionLlmRequestCapture {
+                provider_host: Some(b"api.anthropic.com".to_vec()),
+                ..Default::default()
+            })),
+        })
+    }
+
+    fn value(points: &[ReceivedPoint], key: &str, value: &str) -> Option<f64> {
+        points
+            .iter()
+            .find(|p| p.attributes.get(key).map(String::as_str) == Some(value))
+            .map(|p| p.value)
+    }
+
+    #[tokio::test]
+    async fn test_analytics_prevented_halts_and_resource_metrics_export_to_otlp() {
+        let mut log = TestLog::new("analytics-prevented-halts-otlp");
+        let receiver = OtlpHttpReceiver::start().await;
+        let emitter = emitter(&receiver);
+        let ctx = SessionContext {
+            session_id: "sess-otel".into(),
+            role: Some("implementer".into()),
+            project_id: None,
+            context_window_tokens: None,
+        };
+        let bridge = SessionMetricsBridge::new(
+            emitter.clone(),
+            ctx,
+            SessionMetricLabels {
+                campaign_id: Some("campaign-7".into()),
+                team_id: Some("team-a".into()),
+                sandbox_type: Some("linux-sandbox".into()),
+            },
+        );
+
+        // One recovery from each of the five sources, each followed by a
+        // retried record of the same episode (the negative control), and a
+        // human-answered resume that is no prevented halt at all.
+        let events = [
+            SessionEvent::proxy_credential_rotated("req-1", "anthropic", "acct-b", 401, 10),
+            SessionEvent::proxy_credential_rotated("req-1", "anthropic", "acct-b", 401, 11),
+            SessionEvent::proxy_rate_limit_absorbed("req-2", 1, 1000, 12),
+            SessionEvent::proxy_rate_limit_absorbed("req-2", 2, 2000, 13),
+            SessionEvent::proxy_rate_limit_absorbed("req-2", 3, 3000, 14),
+            SessionEvent::anti_halting_resume_confirmed("iv-1", "interactive", 15),
+            SessionEvent::anti_halting_resume_confirmed("iv-1", "interactive", 16),
+            SessionEvent::dispatcher_restarted("camp-1", 1, 17),
+            SessionEvent::dispatcher_restarted("camp-1", 1, 18),
+            SessionEvent::session_resumed(SessionDeliverer::Manager, 19),
+            SessionEvent::session_resumed(SessionDeliverer::Manager, 19),
+            SessionEvent::session_resumed(SessionDeliverer::Human, 20),
+            llm_request(1_792_454_400),
+        ];
+        let counted: Vec<_> = events.iter().filter_map(|event| bridge.observe(event)).collect();
+        log.record("counted", &counted);
+
+        // A two-second sampling window with one CPU-second, 64 KiB read and
+        // 4 KiB written.
+        let previous = crate::otel::ResourceSample {
+            at: std::time::Instant::now(),
+            cpu_time_us: 5_000_000,
+            read_bytes: 1_000,
+            write_bytes: 500,
+        };
+        let current = crate::otel::ResourceSample {
+            at: previous.at + Duration::from_secs(2),
+            cpu_time_us: 6_000_000,
+            read_bytes: 1_000 + 65_536,
+            write_bytes: 500 + 4_096,
+        };
+        bridge.observe_resource_window(&previous, &current);
+
+        // The session span carries the cumulative count.
+        let ids = ah_otel::SessionTraceIds::derive("campaign-7", "sess-otel");
+        let mut session = SpanRecord::with_context(
+            "ah.session",
+            SpanKind::Internal,
+            ids.session.clone(),
+            Some(ids.campaign.span_id),
+        );
+        bridge.stamp_session_span(&mut session);
+        emitter.emit(session);
+        assert!(
+            emitter.pipeline().flush(Duration::from_secs(20)).await,
+            "flush"
+        );
+
+        // --- What the collector received -----------------------------------
+        let halts = receiver.latest_points(PREVENTED_HALTS_COUNT.name);
+        log.record("ah.prevented_halts.count", &halts);
+        // Vacuity guard: five distinct labeled series, one increment each.
+        let mut sources: Vec<_> = halts
+            .iter()
+            .filter_map(|p| p.attributes.get(ATTR_RECOVERY_SOURCE).cloned())
+            .collect();
+        sources.sort();
+        assert_eq!(
+            sources,
+            [
+                "anti_halting_resume",
+                "dispatcher_restart",
+                "manager_reply",
+                "proxy_credential_rotation",
+                "proxy_rate_limit_absorb",
+            ]
+        );
+        for point in &halts {
+            // Negative control: the retried records of each episode did not
+            // increment the exported counter a second (or third) time.
+            assert_eq!(point.value, 1.0, "{point:?}");
+            assert_eq!((point.kind, point.monotonic), ("sum", true));
+            assert_eq!(point.unit, "{recovery}");
+            assert_eq!(
+                point.attributes.get("ah.role").map(String::as_str),
+                Some("implementer")
+            );
+        }
+        let spans = receiver.spans();
+        log.record("spans", &spans);
+        let session = spans.iter().find(|s| s.name == "ah.session").expect("session span");
+        assert_eq!(
+            span_int_attribute(session, ATTR_ANTI_HALTING_RECOVERIES),
+            Some(5)
+        );
+        // The bridge reported the same five episodes it exported.
+        assert_eq!(counted.len(), 5, "each episode counts once: {counted:?}");
+
+        // Token usage per type, from the derivation's dialect-independent
+        // split; the cost from the built-in price table.
+        let tokens = receiver.latest_points(crate::otel::TOKEN_USAGE.name);
+        log.record("gen_ai.client.token.usage", &tokens);
+        assert_eq!(value(&tokens, "gen_ai.token.type", "input"), Some(1000.0));
+        assert_eq!(value(&tokens, "gen_ai.token.type", "output"), Some(200.0));
+        assert_eq!(
+            value(&tokens, "gen_ai.token.type", "cache_read"),
+            Some(4000.0)
+        );
+        assert!(tokens.iter().all(|p| p.kind == "histogram"
+            && p.attributes.get("gen_ai.system").map(String::as_str) == Some("anthropic")
+            && p.attributes.get("gen_ai.request.model").map(String::as_str)
+                == Some("claude-sonnet-4-5")
+            && p.attributes.get("ah.campaign_id").map(String::as_str) == Some("campaign-7")));
+        let cost = receiver.latest_points(crate::otel::LLM_COST_USD.name);
+        log.record("ah.llm.cost.usd", &cost);
+        assert_eq!(cost.len(), 1);
+        // 1000 × $3/M + 4000 × $0.30/M + 200 × $15/M.
+        assert!((cost[0].value - 0.0072).abs() < 1e-9, "{cost:?}");
+        assert_eq!(
+            cost[0].attributes.get("ah.team_id").map(String::as_str),
+            Some("team-a")
+        );
+
+        let cpu = receiver.latest_points(crate::otel::SESSION_CPU_UTILIZATION.name);
+        log.record("ah.session.cpu.utilization", &cpu);
+        assert_eq!(cpu.len(), 1);
+        assert!((cpu[0].value - 0.5).abs() < 1e-9, "{cpu:?}");
+        assert_eq!(
+            cpu[0].attributes.get("ah.sandbox_type").map(String::as_str),
+            Some("linux-sandbox")
+        );
+        let io = receiver.latest_points(crate::otel::SESSION_IO_BYTES.name);
+        log.record("ah.session.io.bytes", &io);
+        let mut by_direction: Vec<_> = io
+            .iter()
+            .map(|point| {
+                assert_eq!(point.unit, "By");
+                assert_eq!(
+                    point.attributes.get("ah.session_id").map(String::as_str),
+                    Some("sess-otel")
+                );
+                (
+                    point.attributes.get(crate::otel::ATTR_IO_DIRECTION).cloned(),
+                    point.value,
+                )
+            })
+            .collect();
+        by_direction.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            by_direction,
+            vec![
+                (Some("read".to_string()), 65_536.0),
+                (Some("write".to_string()), 4_096.0)
+            ]
+        );
     }
 }

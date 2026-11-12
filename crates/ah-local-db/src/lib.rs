@@ -49,6 +49,7 @@ pub mod inbound_login_mailbox_owners;
 pub mod inbound_login_mailboxes;
 pub mod instance_leases;
 pub mod llm_proxy;
+pub mod manager_item_evaluations;
 pub mod migrations;
 pub mod models;
 pub mod operations;
@@ -60,6 +61,7 @@ pub mod prompt_snapshots;
 pub mod quarantine;
 pub mod rate_limit_parking;
 pub mod recording_generations;
+pub mod recording_summaries;
 pub mod resource_intents;
 pub mod safety_action_store;
 pub mod scheduled_tasks;
@@ -161,7 +163,7 @@ impl Error {
 pub use connection::{
     Database, DatabaseBackend, HealthCheckResult, MigrationLockWait, PoolConfig, PoolStats,
     PostgresConfig, ReadConsistency, RoutedReads, SslMode, TenantTransactionContext,
-    migrate_postgres_to_current,
+    is_lock_timeout_message, migrate_postgres_to_current,
 };
 
 /// Re-export of the sqlx connection-pool type the [`LeaseStore`] (and
@@ -244,9 +246,9 @@ pub use prompt_snapshots::{PromptSnapshotStore, StoredPromptSnapshot};
 /// The remote LLM proxy's tokens, device revocations and fingerprint report
 /// (specs/Remote-LLM-Proxy.md).
 pub use llm_proxy::{
-    ACCOUNT_LIMITS_WRITE_SCOPE, DeviceTokenRefusal, LlmProxyStore, NewProxyToken,
-    ProxyRegistrationRow, ProxyTokenFilter, ProxyTokenKind, ProxyTokenRow, RevokedDeviceRow,
-    SERVICE_TOKEN_SCOPES,
+    ACCOUNT_LIMITS_WRITE_SCOPE, DeviceTokenRefusal, LLM_USAGE_WRITE_SCOPE, LlmProxyStore,
+    NewProxyToken, ProxyRegistrationRow, ProxyTokenFilter, ProxyTokenKind, ProxyTokenRow,
+    RevokedDeviceRow, SERVICE_TOKEN_SCOPES,
 };
 
 /// Delegated Agent audit-log row (re-exported from the domain-types
@@ -339,7 +341,11 @@ pub use imported_sessions::{
     IMPORT_PARENT_RELATIONS, ImportKey, ImportProvenanceFields, ImportedSessionRecord,
     ImportedSessions, NativeFileState, NewImportedSession,
 };
+pub use manager_item_evaluations::{ManagerItemEvaluationRecord, ManagerItemEvaluations};
 pub use recording_generations::RecordingGenerations;
+pub use recording_summaries::{
+    RecordingSummaries, RecordingSummaryPosition, RecordingSummaryRecord,
+};
 pub use session_delivery_operations::{
     NewSessionDelivery, SessionDeliveryAuditEvent, SessionDeliveryClaim, SessionDeliveryCompletion,
     SessionDeliveryEvent, SessionDeliveryFinalization, SessionDeliveryOperation,
@@ -573,7 +579,8 @@ pub use executor_credential_grants::{
     NewCredentialGrant, SealedCredentialGrant, reference_sha256, seal_credential_grant,
 };
 pub use hosted_executor_assignments::{
-    HostedExecutorAssignment, HostedExecutorAssignmentStore, NewHostedExecutorAssignment,
+    END_SESSION_COMMAND_TTL_SECS, HostedExecutorAssignment, HostedExecutorAssignmentStore,
+    NewHostedExecutorAssignment, end_session_command_id,
 };
 
 /// Durable startup image-GC reconciliation status, and the read side of the

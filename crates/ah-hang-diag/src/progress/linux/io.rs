@@ -32,7 +32,10 @@
 //! ```
 //!
 //! We use `read_bytes` and `write_bytes` as they represent actual storage I/O,
-//! not just buffer operations.
+//! not just buffer operations. `rchar`/`wchar` would also count every pipe,
+//! terminal and socket transfer, which the progress signal must not take for
+//! file I/O. `write_bytes` is never charged for a file on tmpfs; those writes
+//! are measured separately ([`super::tmpfs_writes`]).
 //!
 //! # References
 //!

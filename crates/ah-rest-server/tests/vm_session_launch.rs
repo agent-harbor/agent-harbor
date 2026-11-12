@@ -51,9 +51,7 @@ use ah_rest_api_contract::SessionStatus as ContractSessionStatus;
 use ah_rest_server::ahr_events::AhrEventWriterRegistry;
 use ah_rest_server::enrollment::svid::SvidIssuer;
 use ah_rest_server::enrollment::tokens::BootstrapTokenIssuer;
-use ah_rest_server::enrollment::{
-    DEFAULT_BOOTSTRAP_TOKEN_TTL_SECS, DEFAULT_SVID_TTL_SECS, EnrollmentService,
-};
+use ah_rest_server::enrollment::{DEFAULT_BOOTSTRAP_TOKEN_TTL_SECS, EnrollmentService};
 use ah_rest_server::executor_presence::{ExecutorPresenceRegistry, PresenceConfig};
 use ah_rest_server::executor_routing::ExecutorSessionRouter;
 use ah_rest_server::handlers::sessions::{delete_session, stop_session};
@@ -314,7 +312,7 @@ async fn spawn_server_with_options_and_insert_failure(
         ),
         db: Arc::clone(&state.db),
         trust_domain: "ah.local".to_string(),
-        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+        svid_lifetime_secs: None,
     };
     state.enrollment_service = Some(service.clone());
 
@@ -1577,7 +1575,7 @@ async fn launch_is_shed_under_admission_saturation_but_stop_still_proceeds() {
         ),
         db: Arc::clone(&state.db),
         trust_domain: "ah.local".to_string(),
-        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+        svid_lifetime_secs: None,
     };
     state.enrollment_service = Some(service);
 
@@ -1932,7 +1930,7 @@ async fn launch_registers_active_spec_before_invoking_launcher_so_cancellation_d
         ),
         db: Arc::clone(&state.db),
         trust_domain: "ah.local".to_string(),
-        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+        svid_lifetime_secs: None,
     };
     state.enrollment_service = Some(service);
 
@@ -2166,7 +2164,7 @@ async fn concurrent_stop_session_during_launch_does_not_leak_resource_acquired_a
         ),
         db: Arc::clone(&state.db),
         trust_domain: "ah.local".to_string(),
-        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+        svid_lifetime_secs: None,
     };
     state.enrollment_service = Some(service);
 
@@ -2399,7 +2397,7 @@ async fn concurrent_delete_session_during_launch_does_not_resurrect_deleted_sess
         ),
         db: Arc::clone(&state.db),
         trust_domain: "ah.local".to_string(),
-        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+        svid_lifetime_secs: None,
     };
     state.enrollment_service = Some(service);
 
@@ -2487,8 +2485,10 @@ async fn concurrent_delete_session_during_launch_does_not_resurrect_deleted_sess
 
     delete_session(
         Extension(admission_tenant_ctx()),
+        Extension(ah_local_db::TeamContext::new(admission_tenant_ctx(), None)),
         State(state.clone()),
         Path(session_id.clone()),
+        axum::body::Bytes::new(),
     )
     .await
     .expect("delete_session must succeed against the in-flight Provisioning row");
@@ -2702,7 +2702,7 @@ async fn concurrent_delete_session_between_row_insert_and_spec_register_does_not
         ),
         db: Arc::clone(&state.db),
         trust_domain: "ah.local".to_string(),
-        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+        svid_lifetime_secs: None,
     };
     state.enrollment_service = Some(service);
 
@@ -2790,8 +2790,10 @@ async fn concurrent_delete_session_between_row_insert_and_spec_register_does_not
 
     delete_session(
         Extension(admission_tenant_ctx()),
+        Extension(ah_local_db::TeamContext::new(admission_tenant_ctx(), None)),
         State(state.clone()),
         Path(session_id.clone()),
+        axum::body::Bytes::new(),
     )
     .await
     .expect("delete_session must succeed during the insert window");
@@ -3100,7 +3102,7 @@ async fn launch_rejects_parent_session_owned_by_another_tenant() {
         ),
         db: Arc::clone(&state.db),
         trust_domain: "ah.local".to_string(),
-        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+        svid_lifetime_secs: None,
     };
     state.enrollment_service = Some(service);
 
@@ -3247,7 +3249,7 @@ async fn launch_allows_parent_session_owned_by_authenticated_tenant() {
         ),
         db: Arc::clone(&state.db),
         trust_domain: "ah.local".to_string(),
-        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+        svid_lifetime_secs: None,
     };
     state.enrollment_service = Some(service);
 
@@ -3396,7 +3398,7 @@ async fn launch_allows_single_user_parent_backed_by_empty_recordings_index() {
         ),
         db: Arc::clone(&state.db),
         trust_domain: "ah.local".to_string(),
-        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+        svid_lifetime_secs: None,
     };
     state.enrollment_service = Some(service);
 
@@ -3530,7 +3532,7 @@ async fn launch_allows_single_user_recording_parent_when_bootstrap_tenant_is_leg
         ),
         db: Arc::clone(&state.db),
         trust_domain: "ah.local".to_string(),
-        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+        svid_lifetime_secs: None,
     };
     state.enrollment_service = Some(service);
 
@@ -3648,7 +3650,7 @@ async fn launch_waits_for_single_user_parent_recordings_index_inserted_after_own
         ),
         db: Arc::clone(&state.db),
         trust_domain: "ah.local".to_string(),
-        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+        svid_lifetime_secs: None,
     };
     state.enrollment_service = Some(service);
 
@@ -3821,7 +3823,7 @@ async fn launch_rejects_single_user_parent_backed_by_out_of_root_recordings_inde
         ),
         db: Arc::clone(&state.db),
         trust_domain: "ah.local".to_string(),
-        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+        svid_lifetime_secs: None,
     };
     state.enrollment_service = Some(service);
 
@@ -3937,7 +3939,7 @@ async fn launch_rejects_recordings_index_parent_in_multi_tenant() {
         ),
         db: Arc::clone(&state.db),
         trust_domain: "ah.local".to_string(),
-        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+        svid_lifetime_secs: None,
     };
     state.enrollment_service = Some(service);
 
@@ -4063,7 +4065,7 @@ async fn launch_allows_single_user_parent_backed_only_by_recording_events() {
         ),
         db: Arc::clone(&state.db),
         trust_domain: "ah.local".to_string(),
-        svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+        svid_lifetime_secs: None,
     };
     state.enrollment_service = Some(service);
 

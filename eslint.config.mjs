@@ -68,6 +68,11 @@ export default defineConfig(
             'ah-lib/vitest.config.ts',
             'js-libs/*/tests/*.ts',
             'js-libs/*/vitest.config.ts',
+            // A package may carry a second, named vitest configuration for a
+            // suite its default run must not select -- `embed-protocol`'s
+            // `vitest.tpwi-m29-c3.config.ts` selects the one TPWI M29 C3 row,
+            // which needs a browser and the installed dev certificate.
+            'js-libs/*/vitest.*.config.ts',
             'js-libs/*/dist/*.{js,ts,tsx,jsx,cjs,mjs,d.ts}',
             'packages/*/dist/*.{js,ts,tsx,jsx,cjs,mjs,d.ts}',
             'webui/app/.storybook/*.{js,jsx,ts,tsx}',

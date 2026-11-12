@@ -18,6 +18,7 @@ test-utils = ["dep:regex"]
 exec-test-bins = []
 
 [dependencies]
+ah-domain-types = { workspace = true }
 # `redact_secrets` scrubs every log record (FOBS-AREQ4); the contract crate
 # does not depend on this one.
 ah-rest-api-contract = { workspace = true }

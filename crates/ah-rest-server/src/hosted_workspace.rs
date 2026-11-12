@@ -287,6 +287,26 @@ impl HostedWorkspace {
                 code if code == PRECONDITION_FAILED_CODE => {
                     ServerError::PreconditionFailed(message)
                 }
+                // A guest-mode executor (Executor-Enrollment §3.1.1, Batch
+                // K2c-1): the session's guest has ended, so its workspace is
+                // gone with it.
+                code if code == ah_executor_control_proto::guest::GUEST_SESSION_NOT_FOUND_CODE => {
+                    ServerError::NotFound(format!(
+                        "the session's guest on executor {} has ended: {message}",
+                        self.executor_id
+                    ))
+                }
+                // A guest-mode executor that cannot run or serve the session
+                // in a guest refuses rather than serve it on the host.
+                code if ah_executor_control_proto::guest::TERMINAL_GUEST_CODES.contains(&code) => {
+                    ServerError::ExecutorUnavailable {
+                        executor_id: self.executor_id.clone(),
+                        detail: format!(
+                            "the executor runs sessions in guests and refused the workspace \
+                             {operation} ({code}): {message}"
+                        ),
+                    }
+                }
                 code if code == TOO_LARGE_CODE => ServerError::PayloadTooLarge(message),
                 "not_implemented" => ServerError::ExecutorUnavailable {
                     executor_id: self.executor_id.clone(),

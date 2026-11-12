@@ -147,6 +147,32 @@ pub const ROTATING_CREDENTIAL_UNSUPPORTED: &str = "remote_proxy_rotating_credent
 /// secrets disagree, Q76).
 pub const HELD_CREDENTIAL_MISSING: &str = "remote_proxy_held_credential_missing";
 
+/// [`InjectionError::BoundAccountLost`] of an account no longer in the
+/// proxy host's registry.
+pub const BOUND_ACCOUNT_REMOVED: &str = "was removed";
+
+/// [`InjectionError::BoundAccountLost`] of an account that is not active.
+pub const BOUND_ACCOUNT_INACTIVE: &str = "is not active";
+
+/// Decision Q118 (`specs/Remote-LLM-Proxy-Account-Selection.md` § Which
+/// account a session gets): the switch that moves an unnamed session off
+/// its bound account when resolving that account failed with `error`, and
+/// how [`InjectionError::BoundAccountLost`] describes the loss; `None` for
+/// every other refusal, which stands.
+fn lost_binding(error: &InjectionError) -> Option<(SwitchReason, &'static str)> {
+    match error {
+        InjectionError::AccountNotFound { .. } => {
+            Some((SwitchReason::AccountRemoved, BOUND_ACCOUNT_REMOVED))
+        }
+        // Also an account whose credential another device now holds (a
+        // metadata entry), and one an interrupted handover left inactive.
+        InjectionError::AccountInactive { .. } => {
+            Some((SwitchReason::AccountInactive, BOUND_ACCOUNT_INACTIVE))
+        }
+        _ => None,
+    }
+}
+
 /// Headers the remote proxy never forwards from an agent: the account-bound
 /// headers, plus Google's API-key header, which the local account rewrite
 /// does not need to name because no local profile carries a Google key.
@@ -864,6 +890,24 @@ pub enum InjectionError {
         /// The account name.
         account: String,
     },
+    /// The account an unnamed session was bound to is gone from the proxy
+    /// host's registry ([`Self::AccountNotFound`]) or not active
+    /// ([`Self::AccountInactive`]), and no other account the session may use
+    /// can serve it (decision Q118). Answered as `remote_proxy_no_account`,
+    /// naming the account the session lost.
+    #[error(
+        "the session's {agent} account {account:?} {lost} on the proxy host, and no other \
+         account the session may use can serve it"
+    )]
+    BoundAccountLost {
+        /// The session's agent's CLI name.
+        agent: String,
+        /// The account the session was bound to.
+        account: String,
+        /// What happened to it: [`BOUND_ACCOUNT_REMOVED`] or
+        /// [`BOUND_ACCOUNT_INACTIVE`].
+        lost: &'static str,
+    },
     /// The account's credential is encrypted; the service has no passphrase.
     #[error("the proxy host's account {account:?} is encrypted and the proxy cannot unlock it")]
     AccountLocked {
@@ -1153,6 +1197,7 @@ impl InjectionError {
             Self::NoAccount { .. }
                 | Self::AccountNotFound { .. }
                 | Self::AccountInactive { .. }
+                | Self::BoundAccountLost { .. }
                 | Self::AccountLocked { .. }
                 | Self::RotatingCredentialUnsupported { .. }
                 | Self::HeldCredentialMissing { .. }
@@ -1177,6 +1222,7 @@ impl InjectionError {
                 | Self::PolicyRefused { .. }
                 | Self::NoInjectionRule { .. }
                 | Self::NoAccount { .. }
+                | Self::BoundAccountLost { .. }
                 | Self::InterventionNotRecorded { .. }
         )
     }
@@ -1217,7 +1263,7 @@ impl InjectionError {
                 ah_credentials::cursor_login::EXCHANGE_UNAVAILABLE
             }
             Self::CursorLoginExpired { .. } => ah_credentials::cursor_login::LOGIN_EXPIRED,
-            Self::NoAccount { .. } => "remote_proxy_no_account",
+            Self::NoAccount { .. } | Self::BoundAccountLost { .. } => "remote_proxy_no_account",
             Self::AccountNotFound { .. } => "remote_proxy_account_not_found",
             Self::AccountInactive { .. } => "remote_proxy_account_inactive",
             Self::AccountLocked { .. } => "remote_proxy_account_locked",
@@ -2593,6 +2639,10 @@ pub(crate) struct RemoteAccounts {
     /// What the admin surface reports of the exchanges served
     /// (`super::observability`).
     pub(crate) traffic: super::observability::TrafficCounters,
+    /// Where the usage record of every inference request goes
+    /// (`super::usage_feed`, LRC-AREQ1): the server, when the proxy verifies
+    /// tokens with one. Set once; unset, no record is emitted.
+    pub(crate) usage: std::sync::OnceLock<Arc<dyn super::usage_feed::UsageSink>>,
 }
 
 impl RemoteAccounts {
@@ -2663,14 +2713,15 @@ impl RemoteAccounts {
         self.book.report(observations);
     }
 
-    /// The credential of `session`'s bound account. A session recorded
-    /// before proxy-side selection (no bound account) is bound now.
+    /// The credential of `session`'s bound account
+    /// ([`Self::bound_credential`]). A session recorded before proxy-side
+    /// selection (no bound account) is bound now.
     pub(crate) async fn credential_for(
         &self,
         session: &CaptureSession,
     ) -> Result<UpstreamCredential, InjectionError> {
         if session.binding().account.is_some() {
-            return self.source.resolve(&session.selection()).await;
+            return self.bound_credential(session).await;
         }
         let agent = session.agent();
         let selected = self
@@ -2688,6 +2739,115 @@ impl RemoteAccounts {
         session.rebind(&account, selected.reason);
         self.sessions.record_affinity(agent, session.ah_session_id(), &account);
         Ok(selected.credential)
+    }
+
+    /// The credential of the account `session` is bound to now.
+    ///
+    /// Decision Q118 (`specs/Remote-LLM-Proxy-Account-Selection.md` § Which
+    /// account a session gets): when that account was removed from the
+    /// proxy host's registry or is not active, an unnamed session is moved
+    /// to the account a new session of its AH session would get without it
+    /// ([`Self::rebind_lost`]), so its agent is served without a relaunch;
+    /// a named session (`--account`) is never moved, and its refusal stands.
+    pub(crate) async fn bound_credential(
+        &self,
+        session: &CaptureSession,
+    ) -> Result<UpstreamCredential, InjectionError> {
+        let selection = session.selection();
+        let error = match self.source.resolve(&selection).await {
+            Ok(credential) => return Ok(credential),
+            Err(error) => error,
+        };
+        match (&selection.account, lost_binding(&error)) {
+            (Some(lost), Some((reason, how))) if !session.is_named() => {
+                self.rebind_lost(session, lost, reason, how).await
+            }
+            _ => Err(error),
+        }
+    }
+
+    /// Move `session` off `lost`, the account it was bound to, which can no
+    /// longer serve it (`reason`, `how`): to the account the scored
+    /// selection chooses for an unnamed session of its agent under its
+    /// policy, without `lost` and without any hint (decision Q118). With
+    /// none, [`InjectionError::BoundAccountLost`] names the cause.
+    ///
+    /// Unlike [`Self::alternate_for`] a limited account is not ruled out:
+    /// the session has no account to stay on, and a limited one serves it
+    /// once its window resets (the limit's own hold, switch and `429`
+    /// apply), as it would serve a new session of the same AH session.
+    ///
+    /// Serialized with the selections of new sessions, so connections of
+    /// one session that meet the loss together move it once, and the move
+    /// counts in the live load of the next selection.
+    async fn rebind_lost(
+        &self,
+        session: &CaptureSession,
+        lost: &str,
+        reason: SwitchReason,
+        how: &'static str,
+    ) -> Result<UpstreamCredential, InjectionError> {
+        let _turn = self.selection_turn.lock().await;
+        // Another connection of the session moved it while this one waited:
+        // its account serves this connection too, unless that account has
+        // been lost in turn, in which case the session moves off it here,
+        // still under the turn (no other connection can move it meanwhile).
+        let selection = session.selection();
+        let (lost, reason, how) = if selection.account.as_deref() == Some(lost) {
+            (lost.to_string(), reason, how)
+        } else {
+            let error = match self.source.resolve(&selection).await {
+                Ok(credential) => return Ok(credential),
+                Err(error) => error,
+            };
+            match (selection.account, lost_binding(&error)) {
+                (Some(now_lost), Some((reason, how))) => (now_lost, reason, how),
+                _ => return Err(error),
+            }
+        };
+        let agent = session.agent();
+        let request = SelectionRequest {
+            policy: session.llm_policy().cloned(),
+            live: self.sessions.live_bindings(chrono::Utc::now()),
+            exclude: vec![lost.clone()],
+            ..SelectionRequest::unnamed(agent)
+        };
+        let lost_error = || InjectionError::BoundAccountLost {
+            agent: agent.cli_arg().to_string(),
+            account: lost.to_string(),
+            lost: how,
+        };
+        let selected = match self.source.select(&request, &self.book).await {
+            Ok(selected) => selected,
+            // No account, or none of the others can be presented now: the
+            // loss is the cause the agent is told.
+            Err(InjectionError::NoAccount { .. }) => return Err(lost_error()),
+            Err(error) if error.is_account_specific() => return Err(lost_error()),
+            // A refusal that holds for every account (the policy, the
+            // store) names its own cause.
+            Err(error) => return Err(error),
+        };
+        self.rebind(session, selected.credential.account_name(), &lost, reason);
+        Ok(selected.credential)
+    }
+
+    /// Re-bind `session` from `from` to `to`: the durable binding, the AH
+    /// session's affinity record and the `account_switched` event (decision
+    /// Q37), counted by the switch coordinator (`specs/Remote-LLM-Proxy.md`
+    /// § Switching counters).
+    fn rebind(&self, session: &CaptureSession, to: &str, from: &str, reason: SwitchReason) {
+        session.rebind(to, SelectionReason::Switched);
+        self.sessions.record_affinity(session.agent(), session.ah_session_id(), to);
+        self.coordinator.record_switch(session.agent(), reason);
+        session.record_event(&AccountEventLine {
+            at: chrono::Utc::now(),
+            event: "account_switched".to_string(),
+            account: to.to_string(),
+            from_account: Some(from.to_string()),
+            reason: reason.as_str().to_string(),
+            reset_at_ms: None,
+            wait_seconds: None,
+        });
     }
 
     /// A permitted alternate for `session`, away from every account in
@@ -2826,7 +2986,9 @@ impl ConnectionInjection {
         if bound.as_deref().is_none_or(|bound| bound == cached.account_name()) {
             return Ok(cached);
         }
-        let fresh = self.accounts.source.resolve(&self.session.selection()).await?;
+        // Decision Q118: an account removed or made inactive since moves an
+        // unnamed session here too.
+        let fresh = self.accounts.bound_credential(&self.session).await?;
         self.set_credential(fresh.clone());
         Ok(fresh)
     }
@@ -3035,17 +3197,8 @@ impl ConnectionInjection {
     /// counters).
     fn switch_to(&self, credential: UpstreamCredential, from: &str, reason: SwitchReason) {
         let to = credential.account_name().to_string();
-        self.session.rebind(&to, SelectionReason::Switched);
-        self.accounts.sessions.record_affinity(
-            self.session.agent(),
-            self.session.ah_session_id(),
-            &to,
-        );
         self.set_credential(credential);
-        self.accounts.coordinator.record_switch(self.session.agent(), reason);
-        let mut line = self.event("account_switched", &to, reason.as_str());
-        line.from_account = Some(from.to_string());
-        self.session.record_event(&line);
+        self.accounts.rebind(&self.session, &to, from, reason);
     }
 
     /// The session was just switched to `to`'s account by a fault to a
@@ -3854,6 +4007,44 @@ impl UpstreamRequestHooks for ConnectionInjection {
         self.accounts.traffic.record_exchange(capture);
         self.session
             .record_exchange(capture, self.attempt_credential(detour).account_name());
+    }
+
+    /// LRC-AREQ1: the request's usage record, with no body, for the hub to
+    /// forward on the session's event stream; attributed to the account its
+    /// last attempt was presented as, like the log line above.
+    fn record_usage(
+        &self,
+        capture: &MitmCapture,
+        request_body: &[u8],
+        response_body: &[u8],
+        detour: Option<&str>,
+    ) {
+        let Some(sink) = self.accounts.usage.get() else {
+            return;
+        };
+        let record = self.session.record();
+        let account = self.attempt_credential(detour).account_name().to_string();
+        let call = crate::mitm::llm_api_call_data_with(capture, request_body, response_body, None);
+        let event = ah_llm_usage::usage_event(
+            &ah_llm_usage::CapturedUsage {
+                request_id: &call.usage_facts.request_id,
+                role: &call.usage_facts.role,
+                model: &call.model,
+                raw_usage_json: &call.raw_usage_json,
+                input_tokens: call.input_tokens,
+                output_tokens: call.output_tokens,
+                estimated: call.usage_facts.estimated,
+                account: account.as_bytes(),
+                window_headers_json: &call.usage_facts.window_headers_json,
+                session_id: record.ah_session_id.as_bytes(),
+                provider_host: &call.provider_host,
+                started_at_ns: call.request_started_at_ns,
+                completed_at_ns: call.received_at_ns,
+                first_usage_at_ns: call.usage_facts.first_usage_at_ns,
+            },
+            ah_llm_usage::UsageSource::RemoteProxy,
+        );
+        sink.emit(super::usage_feed::usage_item(&record, Some(event)));
     }
 }
 
@@ -4697,6 +4888,7 @@ mod tests {
             selection_turn: tokio::sync::Mutex::new(()),
             coordinator: SwitchCoordinator::default(),
             traffic: Default::default(),
+            usage: std::sync::OnceLock::new(),
         });
         let credential = |name: &str, account_id: &str| {
             let mut credential = UpstreamCredential::new(
@@ -4989,6 +5181,334 @@ mod tests {
                 .expect("descriptor")
                 .validate_for(AgentSoftware::Opencode)
                 .expect("a served provider id validates on the device");
+        }
+    }
+
+    /// A credential source whose registry is a fixed table, for the
+    /// decision-Q118 tests below. Justification: the property under test is
+    /// how [`RemoteAccounts::bound_credential`] reacts to each refusal the
+    /// registry can give for a bound account (removed, inactive, locked)
+    /// and to what selection then offers (another account, none, a policy
+    /// refusal); the real registry, its files and its selection are covered
+    /// end to end by `tests/remote_account_loss.rs` against `serve-remote`.
+    struct TableSource {
+        /// The answer for each bound account; an account missing here is
+        /// `AccountNotFound`.
+        resolved: std::collections::HashMap<String, Result<(), InjectionError>>,
+        /// What a selection gets: the first of these not excluded, else
+        /// `NoAccount`; `Err` answers every selection.
+        selectable: Result<Vec<String>, InjectionError>,
+        /// The selection requests seen.
+        requests: std::sync::Mutex<Vec<SeenSelection>>,
+    }
+
+    /// What [`TableSource`] saw of one selection request: its excluded
+    /// accounts, its affinity hint and whether it asked for alternates only.
+    type SeenSelection = (Vec<String>, Option<String>, bool);
+
+    fn claude_credential(name: &str) -> UpstreamCredential {
+        UpstreamCredential::new(
+            name,
+            AgentSoftware::Claude,
+            ProviderKind::Anthropic,
+            &CredentialInfo::api_key("fake-upstream-key"),
+        )
+        .expect("credential")
+    }
+
+    impl UpstreamCredentialSource for TableSource {
+        fn resolve<'a>(
+            &'a self,
+            selection: &'a AccountSelection,
+        ) -> BoxFuture<'a, Result<UpstreamCredential, InjectionError>> {
+            Box::pin(async move {
+                let name = selection.account.clone().unwrap_or_default();
+                match self.resolved.get(&name) {
+                    Some(Ok(())) => Ok(claude_credential(&name)),
+                    Some(Err(error)) => Err(error.clone()),
+                    None => Err(InjectionError::AccountNotFound {
+                        agent: "claude".into(),
+                        account: name,
+                    }),
+                }
+            })
+        }
+
+        fn select<'a>(
+            &'a self,
+            request: &'a SelectionRequest,
+            _book: &'a LimitBook,
+        ) -> BoxFuture<'a, Result<SelectedCredential, InjectionError>> {
+            Box::pin(async move {
+                self.requests.lock().expect("requests").push((
+                    request.exclude.clone(),
+                    request.session_affinity.clone(),
+                    request.alternates_only,
+                ));
+                let names = self.selectable.clone()?;
+                names
+                    .into_iter()
+                    .find(|name| !request.exclude.contains(name))
+                    .map(|name| SelectedCredential {
+                        credential: claude_credential(&name),
+                        reason: SelectionReason::Policy,
+                    })
+                    .ok_or(InjectionError::NoAccount {
+                        agent: "claude".into(),
+                    })
+            })
+        }
+    }
+
+    /// A Claude capture session bound to `account-a` (`reason` says how),
+    /// and the accounts of `source` around it.
+    fn session_bound_to_a(
+        state: &Path,
+        reason: SelectionReason,
+        source: TableSource,
+    ) -> (Arc<CaptureSession>, RemoteAccounts) {
+        use crate::remote::auth::{AuthenticatedDevice, DeviceIdentity};
+        let sessions = Arc::new(
+            CaptureSessions::open(
+                state,
+                super::super::capture::CaptureSessionLimits::default(),
+            )
+            .expect("sessions"),
+        );
+        let device = AuthenticatedDevice {
+            identity: DeviceIdentity {
+                device_id: "device-a".to_string(),
+            },
+            token_sha256: "aa".to_string(),
+            capture_session_id: None,
+        };
+        let request = CaptureSessions::parse_request(
+            serde_json::json!({"ah_session_id": "01J-q118", "agent": "claude"})
+                .to_string()
+                .as_bytes(),
+        )
+        .expect("request");
+        let session = sessions.issue(&device, &request, "account-a", reason).expect("session");
+        sessions.record_affinity(AgentSoftware::Claude, "01J-q118", "account-a");
+        let accounts = RemoteAccounts {
+            source: Arc::new(source),
+            book: Arc::default(),
+            sessions,
+            selection_turn: tokio::sync::Mutex::new(()),
+            coordinator: super::super::switch_coordinator::SwitchCoordinator::default(),
+            traffic: Default::default(),
+            usage: std::sync::OnceLock::new(),
+        };
+        (session, accounts)
+    }
+
+    fn table(
+        a: Option<Result<(), InjectionError>>,
+        selectable: Result<Vec<String>, InjectionError>,
+    ) -> TableSource {
+        let mut resolved: std::collections::HashMap<_, _> = [
+            ("account-b".to_string(), Ok(())),
+            ("account-c".to_string(), Ok(())),
+        ]
+        .into();
+        if let Some(a) = a {
+            resolved.insert("account-a".to_string(), a);
+        }
+        TableSource {
+            resolved,
+            selectable,
+            requests: std::sync::Mutex::default(),
+        }
+    }
+
+    fn events_of(state: &Path, session: &CaptureSession) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(
+            state
+                .join(super::super::capture::CAPTURE_SESSIONS_DIR)
+                .join(session.id())
+                .join("events.jsonl"),
+        )
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+    }
+
+    /// Decision Q118: an unnamed session whose account was removed from the
+    /// registry, or is not active, is moved to the account selection gives
+    /// it without that one: the binding (durably), the affinity record, an
+    /// `account_switched` event with the reason, and the switch counter.
+    #[tokio::test]
+    async fn an_unnamed_session_leaves_a_removed_or_inactive_account() {
+        let inactive = InjectionError::AccountInactive {
+            account: "account-a".into(),
+        };
+        for (a, reason) in [
+            (None, "account_removed"),
+            (Some(Err(inactive)), "account_inactive"),
+        ] {
+            let state = tempfile::tempdir().expect("state");
+            let source = table(a, Ok(vec!["account-a".into(), "account-b".into()]));
+            let (session, accounts) =
+                session_bound_to_a(state.path(), SelectionReason::Policy, source);
+            let credential = accounts.credential_for(&session).await.expect("served");
+            assert_eq!(credential.account_name(), "account-b", "{reason}");
+            assert_eq!(session.binding().account.as_deref(), Some("account-b"));
+            assert_eq!(session.binding().reason, Some(SelectionReason::Switched));
+            assert_eq!(
+                accounts.sessions.affinity(AgentSoftware::Claude, "01J-q118").as_deref(),
+                Some("account-b")
+            );
+            let events = events_of(state.path(), &session);
+            assert!(
+                events.iter().any(|event| event["event"] == "account_switched"
+                    && event["account"] == "account-b"
+                    && event["from_account"] == "account-a"
+                    && event["reason"] == reason),
+                "{events:?}"
+            );
+            assert_eq!(accounts.coordinator.counts().switches.len(), 1, "{reason}");
+            assert_eq!(accounts.coordinator.counts().switches[0].1.as_str(), reason);
+            // The next request is served on the new binding without moving.
+            let again = accounts.credential_for(&session).await.expect("served again");
+            assert_eq!(again.account_name(), "account-b");
+            assert_eq!(accounts.coordinator.counts().switches[0].2, 1, "moved once");
+        }
+    }
+
+    /// Decision Q118: a connection that waited for the selection turn while
+    /// another moved the session finds the session's new account lost in
+    /// turn; the session moves off that one too, from it, once.
+    #[tokio::test]
+    async fn a_session_moved_onto_an_account_lost_since_moves_again() {
+        let state = tempfile::tempdir().expect("state");
+        // `account-a` (the current binding) and `account-x` (the account
+        // this connection saw lost) are both gone; `account-b` serves.
+        let source = table(None, Ok(vec!["account-a".into(), "account-b".into()]));
+        let (session, accounts) =
+            session_bound_to_a(state.path(), SelectionReason::Switched, source);
+        let credential = accounts
+            .rebind_lost(
+                &session,
+                "account-x",
+                SwitchReason::AccountRemoved,
+                BOUND_ACCOUNT_REMOVED,
+            )
+            .await
+            .expect("served");
+        assert_eq!(credential.account_name(), "account-b");
+        assert_eq!(session.binding().account.as_deref(), Some("account-b"));
+        let events = events_of(state.path(), &session);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["from_account"], "account-a");
+        assert_eq!(events[0]["reason"], "account_removed");
+        assert_eq!(accounts.coordinator.counts().switches[0].2, 1);
+    }
+
+    /// Decision Q118: what selection is asked for when a session leaves a
+    /// lost account.
+    #[tokio::test]
+    async fn the_new_account_is_selected_without_the_lost_one_or_a_hint() {
+        let state = tempfile::tempdir().expect("state");
+        let source = Arc::new(table(None, Ok(vec!["account-b".into()])));
+        let (session, mut accounts) = session_bound_to_a(
+            state.path(),
+            SelectionReason::Policy,
+            table(None, Ok(Vec::new())),
+        );
+        accounts.source = source.clone();
+        accounts.credential_for(&session).await.expect("served");
+        assert_eq!(
+            *source.requests.lock().expect("requests"),
+            vec![(vec!["account-a".to_string()], None, false)]
+        );
+    }
+
+    /// Decision Q118 with step 1 of § Which account a session gets: a
+    /// named session is never moved, and its own refusal stands; neither is
+    /// any session over a refusal other than a removal or inactivity.
+    #[tokio::test]
+    async fn a_named_session_or_another_refusal_is_not_moved() {
+        let locked = InjectionError::AccountLocked {
+            account: "account-a".into(),
+        };
+        let cases = [
+            (
+                SelectionReason::Named,
+                None,
+                "remote_proxy_account_not_found",
+            ),
+            (
+                SelectionReason::Named,
+                Some(Err(InjectionError::AccountInactive {
+                    account: "account-a".into(),
+                })),
+                "remote_proxy_account_inactive",
+            ),
+            (
+                SelectionReason::Policy,
+                Some(Err(locked)),
+                "remote_proxy_account_locked",
+            ),
+        ];
+        for (reason, a, code) in cases {
+            let state = tempfile::tempdir().expect("state");
+            let source = table(a, Ok(vec!["account-b".into()]));
+            let (session, accounts) = session_bound_to_a(state.path(), reason, source);
+            let error = accounts.credential_for(&session).await.expect_err("refused");
+            assert_eq!(error.code(), code);
+            assert_eq!(error.http_status(), 403);
+            assert_eq!(session.binding().account.as_deref(), Some("account-a"));
+            assert!(events_of(state.path(), &session).is_empty(), "{code}");
+            assert!(accounts.coordinator.counts().switches.is_empty());
+        }
+    }
+
+    /// Decision Q118: with no other account, the refusal is the final
+    /// `403` `remote_proxy_no_account`, naming the account the session
+    /// lost and what happened to it; a refusal of every account (the
+    /// policy) names its own cause. The binding is kept.
+    #[tokio::test]
+    async fn with_no_other_account_the_loss_is_named() {
+        let policy = InjectionError::PolicyRefused {
+            message: "no account is permitted".into(),
+        };
+        let cases = [
+            (
+                None,
+                Ok(Vec::new()),
+                "remote_proxy_no_account",
+                "was removed",
+            ),
+            (
+                Some(Err(InjectionError::AccountInactive {
+                    account: "account-a".into(),
+                })),
+                Ok(vec!["account-a".to_string()]),
+                "remote_proxy_no_account",
+                "is not active",
+            ),
+            (
+                None,
+                Err(policy.clone()),
+                ah_credentials::config::DISJOINT_REPOSITORY_LLM_POLICY_CODE,
+                "no account is permitted",
+            ),
+        ];
+        for (a, selectable, code, says) in cases {
+            let state = tempfile::tempdir().expect("state");
+            let (session, accounts) =
+                session_bound_to_a(state.path(), SelectionReason::Policy, table(a, selectable));
+            let error = accounts.credential_for(&session).await.expect_err("refused");
+            assert_eq!(error.code(), code);
+            assert_eq!(error.http_status(), 403);
+            let message = error.to_string();
+            assert!(message.contains(says), "{message}");
+            if code == "remote_proxy_no_account" {
+                assert!(message.contains("\"account-a\""), "{message}");
+            }
+            assert_eq!(session.binding().account.as_deref(), Some("account-a"));
+            assert!(accounts.coordinator.counts().switches.is_empty());
         }
     }
 }

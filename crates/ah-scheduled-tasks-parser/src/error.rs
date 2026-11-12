@@ -101,6 +101,16 @@ pub enum ScheduleError {
     /// with `UNTIL` in the past, or `COUNT` exhausted).
     #[error("schedule exhausted")]
     Exhausted,
+
+    /// `jitter_secs` exceeds the host cap (spec § "Jitter"; the default
+    /// cap is [`crate::next_fire::DEFAULT_JITTER_CAP_SECS`]).
+    #[error("jitter_secs {jitter_secs} exceeds the host cap of {cap} seconds")]
+    JitterTooLarge {
+        /// The requested jitter.
+        jitter_secs: u32,
+        /// The cap it exceeds.
+        cap: u32,
+    },
 }
 
 impl ScheduleError {
@@ -110,6 +120,7 @@ impl ScheduleError {
             ScheduleError::Parse(p) => p.kind(),
             ScheduleError::UnknownTimezone(_) => "UnknownTimezone",
             ScheduleError::Exhausted => "Exhausted",
+            ScheduleError::JitterTooLarge { .. } => "JitterTooLarge",
         }
     }
 }

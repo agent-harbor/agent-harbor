@@ -438,6 +438,26 @@ fn materialize_repository(
                 child_host_path.display()
             );
         };
+        // A gitlink whose directory has no `.git` entry is a submodule that
+        // was never initialized (or was deinitialized): Git leaves an empty
+        // directory there. Without this check the recursion below asks Git
+        // for the child's root, Git walks up to the SUPERPROJECT, and the
+        // rejection reads "path must be the Git worktree root, not a nested
+        // directory", which names neither the cause nor the remedy. Still a
+        // rejection (see the function docs: uninitialized gitlinks are never
+        // silently omitted), just an actionable one. This is a diagnosis
+        // only; `ensure_repository_root` stays the authority on what counts
+        // as a repository root.
+        if fs::symlink_metadata(child_host_path.join(".git")).is_err() {
+            bail!(
+                "tracked submodule {} is not initialized (no .git in {}); run \
+                 `git submodule update --init -- {}` in {}",
+                entry.path.display(),
+                child_host_path.display(),
+                entry.path.display(),
+                source.host_path.display()
+            );
+        }
         let child_relative_path = source.relative_path.join(&entry.path);
         validate_repo_relative_path(&child_relative_path).with_context(|| {
             format!(
@@ -3668,6 +3688,72 @@ mod tests {
                     .any(|window| window == child_head.as_bytes()),
             "initialized gitlink identity was not retained; full log: {}",
             log.path().display()
+        );
+    }
+
+    /// A deinitialized (or never-initialized) submodule is refused with an
+    /// error that names the submodule and the command that fixes it, not the
+    /// misleading "nested directory" rejection Git's upward root search used
+    /// to produce (seen by the production layer-4 Dockerfile budget test in a
+    /// checkout whose `agent-harbor-public` submodule was not initialized).
+    #[test]
+    fn rejects_an_uninitialized_submodule_with_an_actionable_error() {
+        let mut log = TestLog::create("uninitialized-submodule");
+        let fixture = tempfile::Builder::new()
+            .prefix("ah-source-snapshot-uninitialized-submodule-")
+            .tempdir()
+            .expect("create uninitialized submodule fixture");
+        let child_origin = fixture.path().join("child-origin");
+        let workspace = fixture.path().join("workspace");
+
+        init_test_repository(&mut log, &child_origin, "sha1");
+        fs::write(child_origin.join("tracked.txt"), b"child tracked\n")
+            .expect("write child tracked file");
+        commit_all(&mut log, &child_origin, "child baseline");
+
+        init_test_repository(&mut log, &workspace, "sha1");
+        fs::write(workspace.join("root.txt"), b"root tracked\n").expect("write root tracked file");
+        run_git(
+            &mut log,
+            &workspace,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--quiet",
+                "--",
+                child_origin.to_str().expect("UTF-8 fixture path"),
+                "child",
+            ],
+        );
+        commit_all(&mut log, &workspace, "root baseline");
+        // `deinit` leaves the empty directory a fresh clone has before
+        // `git submodule update --init`.
+        run_git(
+            &mut log,
+            &workspace,
+            &["submodule", "deinit", "--quiet", "--force", "--", "child"],
+        );
+        assert!(
+            workspace.join("child").is_dir() && !workspace.join("child/.git").exists(),
+            "deinit must leave an empty submodule directory; full log: {}",
+            log.path().display()
+        );
+
+        let error = build_isolated_git_snapshot(&workspace)
+            .expect_err("an uninitialized submodule must be refused, not omitted");
+        let message = format!("{error:#}");
+        log.record(format!("uninitialized submodule rejection: {message}"));
+        assert!(
+            message.contains("tracked submodule child is not initialized")
+                && message.contains("git submodule update --init -- child"),
+            "the rejection must name the submodule and the remedy: {message}; full log: {}",
+            log.path().display()
+        );
+        assert!(
+            !message.contains("nested directory"),
+            "the misleading worktree-root rejection must not be what the user sees: {message}"
         );
     }
 

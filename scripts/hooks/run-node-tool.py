@@ -141,12 +141,18 @@ def main(argv: list[str]) -> int:
         # After filtering, nothing left to lint — nothing to do.
         return 0
 
+    # Every batch runs; the first failing code is returned at the end. See the
+    # same note in run-eslint.py: a batch boundary is command-line arithmetic,
+    # so stopping at the first failure hides the files behind it and skips
+    # their --fix, which makes a whole-repo run report one batch's worth of a
+    # problem that spans the tree.
+    failure = 0
     for batch in chunk(files):
         cmd = [*prefix, *cli_args, *batch]
         result = subprocess.run(cmd)
-        if result.returncode != 0:
-            return result.returncode
-    return 0
+        if result.returncode != 0 and failure == 0:
+            failure = result.returncode
+    return failure
 
 
 if __name__ == "__main__":

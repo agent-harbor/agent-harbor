@@ -19,13 +19,28 @@
 //! - **Owner.** `scripts/run-test-suite.sh` exports its own identity,
 //!   `AH_TEST_SUITE_OWNER_PID` and `AH_TEST_SUITE_OWNER_START_TIME` (on Linux
 //!   the kernel start time in clock ticks, field 22 of `/proc/<pid>/stat`;
-//!   elsewhere `ps -o lstart`). Every test process inherits them, and the
-//!   auto-daemonization spawner passes them on. A daemon that has both watches
-//!   that process; once it is gone, or a process with another start time holds
-//!   its pid, the daemon shuts down. This holds when the suite is `SIGKILL`ed:
-//!   nothing in the suite has to run. Off Linux the start time cannot be read
-//!   exactly, so only the pid's existence is checked (a reused pid keeps the
-//!   daemon alive; it never ends a daemon wrongly).
+//!   elsewhere the [`UTC_LSTART_SUFFIX`]-marked start second, see below).
+//!   Every test process inherits them, and the auto-daemonization spawner
+//!   passes them on. A daemon that has both watches that process; once it is
+//!   gone, or a process with another start time holds its pid, the daemon
+//!   shuts down. This holds when the suite is `SIGKILL`ed: nothing in the
+//!   suite has to run.
+//!
+//!   Without `/proc` (macOS) the suite records
+//!   `LC_ALL=C TZ=UTC0 ps -o lstart=` of itself followed by ` UTC`, e.g.
+//!   `Tue Nov  3 09:14:05 2026 UTC`: the C locale fixes the English names and
+//!   the field order, `TZ=UTC0` makes it independent of the time zone of
+//!   whichever process reads it, and the marker tells it apart from the
+//!   local-time `lstart` that suites before this rule recorded. The daemon
+//!   parses it into seconds since the epoch ([`parse_utc_lstart`]) and
+//!   compares it with the owner's start second from the kernel
+//!   (`proc_pidinfo(PROC_PIDTBSDINFO)`'s `pbi_start_tvsec`, the value `ps`
+//!   formats), so a reused pid ends the daemon as it does on Linux. Both sides
+//!   are whole seconds, so a pid reused within the same second as the
+//!   suite started still passes; that is the only gap. A value without the
+//!   marker, or a start time the daemon cannot read, falls back to the pid's
+//!   existence alone (a reused pid then keeps the daemon alive; a misread
+//!   never ends a daemon wrongly).
 //! - **Home.** Under the test harness only
 //!   ([`ah_domain_types::test_harness::under_test_harness`]), the daemon also
 //!   watches its `AH_HOME` and the directory holding its PID file. A test that
@@ -61,6 +76,10 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// (`daemon::shutdown::DEFAULT_SHUTDOWN_DEADLINE`, 15 s), so it only fires for
 /// a daemon that never reached its shutdown.
 pub const HARD_EXIT_AFTER: Duration = Duration::from_secs(30);
+
+/// Marks an owner start time recorded as a UTC `lstart` (see the module
+/// documentation).
+pub const UTC_LSTART_SUFFIX: &str = " UTC";
 
 /// The test-suite process a daemon belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,8 +228,114 @@ pub fn probe_owner(owner: &Owner) -> OwnerState {
                 OwnerState::Alive
             }
         }
-        Err(_) => probe_owner_without_procfs(owner.pid),
+        Err(_) => probe_owner_without_procfs(owner),
     }
+}
+
+/// Seconds since the Unix epoch of a start time recorded as
+/// `LC_ALL=C TZ=UTC0 ps -o lstart=` plus [`UTC_LSTART_SUFFIX`]
+/// (`Tue Nov  3 09:14:05 2026 UTC`). Runs of whitespace are insignificant, as
+/// `lstart` pads the day of the month. `None` for anything else, including the
+/// local-time value of a suite that predates the marker.
+pub fn parse_utc_lstart(recorded: &str) -> Option<i64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let fields: Vec<&str> = recorded.split_whitespace().collect();
+    let [weekday, month, day, time, year, zone] = fields.as_slice() else {
+        return None;
+    };
+    if *zone != UTC_LSTART_SUFFIX.trim() || !WEEKDAYS.contains(weekday) {
+        return None;
+    }
+    let month = MONTHS.iter().position(|name| name == month)? as i64 + 1;
+    let number = |text: &str| -> Option<i64> {
+        (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| text.parse().ok())
+            .flatten()
+    };
+    let day = number(day)?;
+    let year = number(year)?;
+    let [hour, minute, second] = time.split(':').collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    let (hour, minute, second) = (number(hour)?, number(minute)?, number(second)?);
+    if !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// Days from 1970-01-01 to the given proleptic Gregorian date
+/// (<https://howardhinnant.github.io/date_algorithms.html#days_from_civil>).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let month_index = (month + 9) % 12; // March = 0
+    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// The decision for a live pid without `/proc`: the recorded start against
+/// the pid's actual start second. Gone only when both are known and differ.
+pub fn owner_state_from_start(recorded: &str, actual_start_secs: Option<i64>) -> OwnerState {
+    match (parse_utc_lstart(recorded), actual_start_secs) {
+        (Some(recorded), Some(actual)) if recorded != actual => OwnerState::Gone,
+        _ => OwnerState::Alive,
+    }
+}
+
+/// The start of `pid` in whole seconds since the epoch, as the kernel
+/// records it; `None` where it cannot be read.
+#[cfg(target_os = "macos")]
+fn process_start_secs(pid: u32) -> Option<i64> {
+    let pid = libc::c_int::try_from(pid).ok()?;
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+    // SAFETY: the buffer is a `proc_bsdinfo` of the size passed; the kernel
+    // writes at most that many bytes and returns how many it wrote.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if written != size {
+        return None;
+    }
+    // SAFETY: fully written, checked above.
+    let info = unsafe { info.assume_init() };
+    i64::try_from(info.pbi_start_tvsec).ok()
+}
+
+/// The start of `pid` in whole seconds since the epoch: the boot time plus
+/// the start tick count, as procps's `lstart` computes it. Only the tests use
+/// it on Linux, where the owner is compared in ticks.
+#[cfg(all(target_os = "linux", test))]
+fn process_start_secs(pid: u32) -> Option<i64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let ticks: i64 = parse_proc_stat(&stat)?.0.parse().ok()?;
+    let boot: i64 = std::fs::read_to_string("/proc/stat")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()?;
+    // SAFETY: `sysconf` reads a constant.
+    let hertz = i64::from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as i32);
+    (hertz > 0).then(|| boot + ticks / hertz)
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", all(target_os = "linux", test)))))]
+fn process_start_secs(_pid: u32) -> Option<i64> {
+    None
 }
 
 /// `ESRCH`, the error a read of an exited process's `/proc` entry returns.
@@ -221,22 +346,22 @@ const ESRCH: i32 = libc::ESRCH;
 const ESRCH: i32 = -1;
 
 #[cfg(unix)]
-fn probe_owner_without_procfs(pid: u32) -> OwnerState {
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
+fn probe_owner_without_procfs(owner: &Owner) -> OwnerState {
+    let Ok(pid) = libc::pid_t::try_from(owner.pid) else {
         return OwnerState::Gone;
     };
     // SAFETY: signal 0 only checks that the pid exists.
     let alive = unsafe { libc::kill(pid, 0) } == 0
         || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
     if alive {
-        OwnerState::Alive
+        owner_state_from_start(&owner.start_time, process_start_secs(owner.pid))
     } else {
         OwnerState::Gone
     }
 }
 
 #[cfg(not(unix))]
-fn probe_owner_without_procfs(_pid: u32) -> OwnerState {
+fn probe_owner_without_procfs(_owner: &Owner) -> OwnerState {
     // No portable check: never end a daemon on a guess.
     OwnerState::Alive
 }
@@ -502,6 +627,92 @@ mod tests {
             start_time: start,
         };
         assert_eq!(probe_owner(&absent), OwnerState::Gone, "no such process");
+    }
+
+    /// Defect C: the macOS owner start time is a `ps -o lstart` string. It
+    /// is parsed in the C-locale UTC form the suite records, whatever the
+    /// padding, and nothing else is taken for it.
+    #[test]
+    fn a_utc_lstart_is_parsed_into_epoch_seconds() {
+        // 2026-11-03T09:14:05Z, `date -u -d … +%s`.
+        assert_eq!(
+            parse_utc_lstart("Tue Nov  3 09:14:05 2026 UTC"),
+            Some(1_793_697_245)
+        );
+        assert_eq!(
+            parse_utc_lstart(" Tue Nov 3 09:14:05 2026  UTC "),
+            Some(1_793_697_245)
+        );
+        assert_eq!(parse_utc_lstart("Thu Jan  1 00:00:00 1970 UTC"), Some(0));
+        assert_eq!(
+            parse_utc_lstart("Thu Feb 29 23:59:59 2024 UTC"),
+            Some(1_709_251_199)
+        );
+        // The local-time value of a suite before the marker: not parsed.
+        assert_eq!(parse_utc_lstart("Tue Nov  3 09:14:05 2026"), None);
+        assert_eq!(parse_utc_lstart("mar. 3 nov. 09:14:05 2026 UTC"), None);
+        assert_eq!(parse_utc_lstart("Tue Nov  3 9:14 2026 UTC"), None);
+        assert_eq!(parse_utc_lstart("Tue Nov 32 09:14:05 2026 UTC"), None);
+        assert_eq!(parse_utc_lstart("987654"), None);
+    }
+
+    /// A live pid whose start second differs is a reused pid: gone. One whose
+    /// start cannot be compared stays alive.
+    #[test]
+    fn a_macos_owner_is_compared_by_its_start_second() {
+        let recorded = "Tue Nov  3 09:14:05 2026 UTC";
+        assert_eq!(
+            owner_state_from_start(recorded, Some(1_793_697_245)),
+            OwnerState::Alive
+        );
+        assert_eq!(
+            owner_state_from_start(recorded, Some(1_793_697_246)),
+            OwnerState::Gone
+        );
+        assert_eq!(owner_state_from_start(recorded, None), OwnerState::Alive);
+        assert_eq!(
+            owner_state_from_start("Tue Nov  3 09:14:05 2026", Some(1)),
+            OwnerState::Alive,
+            "an unmarked (local-time) value is pid-only"
+        );
+    }
+
+    /// The format the suite records is the one `ps` prints: this process's
+    /// `LC_ALL=C TZ=UTC0 ps -o lstart=` plus the marker parses to its start
+    /// second as the kernel records it, and `parse_owner` accepts it off
+    /// Linux. procps on Linux prints `lstart` as BSD `ps` does. Unix only:
+    /// `process_start_secs` and `ps` exist there alone.
+    #[cfg(unix)]
+    #[test]
+    fn the_recorded_ps_lstart_of_this_process_is_its_start_second() {
+        let Some(actual) = process_start_secs(std::process::id()) else {
+            return; // no start time on this platform
+        };
+        let output = std::process::Command::new("ps")
+            .args(["-o", "lstart=", "-p", &std::process::id().to_string()])
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC0")
+            .output()
+            .expect("run ps");
+        let recorded = format!(
+            "{}{UTC_LSTART_SUFFIX}",
+            String::from_utf8_lossy(&output.stdout).trim()
+        );
+        assert_eq!(parse_utc_lstart(&recorded), Some(actual), "{recorded:?}");
+        let owner = parse_owner(
+            Some(std::ffi::OsStr::new("4242")),
+            Some(std::ffi::OsStr::new(&recorded)),
+            false,
+        )
+        .expect("a ps-recorded owner");
+        assert_eq!(
+            owner_state_from_start(&owner.start_time, Some(actual)),
+            OwnerState::Alive
+        );
+        assert_eq!(
+            owner_state_from_start(&owner.start_time, Some(actual + 1)),
+            OwnerState::Gone
+        );
     }
 
     #[test]

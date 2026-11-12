@@ -135,6 +135,9 @@ pub struct RemoteStatus {
     pub switching: SwitchingStatus,
     /// The limit reporter's buffer, when the proxy reports to a server.
     pub ingest: Option<IngestSnapshot>,
+    /// The server verifier's last good answers (decision Q117); `None`
+    /// (`null`) with a file verifier.
+    pub verifier: Option<super::auth::VerifierStatus>,
 }
 
 /// The CA in use (all public: `proxy-ca.json` carries the same).
@@ -298,6 +301,8 @@ pub(crate) struct StatusSources<'a> {
     pub accounts: &'a super::injection::RemoteAccounts,
     /// (distinct tokens, connections) of the live tokens.
     pub live_tokens: (usize, usize),
+    /// The verifier's report ([`super::auth::DeviceTokenVerifier::status`]).
+    pub verifier: Option<super::auth::VerifierStatus>,
 }
 
 /// Split `<agent>:<name>` ([`ah_account_limits::account_id`]).
@@ -450,6 +455,7 @@ impl RemoteStatus {
                 passed_on,
             },
             ingest: accounts.book.ingest_snapshot(),
+            verifier: sources.verifier.clone(),
         }
     }
 }
@@ -715,6 +721,25 @@ pub fn render_metrics(status: &RemoteStatus) -> String {
         status.ingest.iter().map(|ingest| (Vec::new(), ingest.rejected as f64)),
     );
 
+    text.family(
+        "token_verifier_last_good_tokens",
+        MetricKind::Gauge,
+        "Device tokens whose last good answer from the Agent Harbor server is held (decision Q117).",
+        status
+            .verifier
+            .iter()
+            .map(|verifier| (Vec::new(), verifier.last_good_tokens as f64)),
+    );
+    text.family(
+        "token_verifier_stale_acceptances_total",
+        MetricKind::Counter,
+        "Admissions and token rechecks answered from a last good answer because the server did not answer.",
+        status
+            .verifier
+            .iter()
+            .map(|verifier| (Vec::new(), verifier.stale_acceptances as f64)),
+    );
+
     text.single(
         "ca_not_after_timestamp_seconds",
         MetricKind::Gauge,
@@ -819,6 +844,11 @@ mod tests {
                 dropped: 1,
                 rejected: 2,
             }),
+            verifier: Some(super::super::auth::VerifierStatus {
+                last_good_tokens: 5,
+                stale_acceptances: 7,
+                unanswered_since: None,
+            }),
         }
     }
 
@@ -850,6 +880,8 @@ mod tests {
             "ah_llm_proxy_ingest_buffer_entries 4",
             "ah_llm_proxy_ingest_dropped_total 1",
             "ah_llm_proxy_ingest_rejected_total 2",
+            "ah_llm_proxy_token_verifier_last_good_tokens 5",
+            "ah_llm_proxy_token_verifier_stale_acceptances_total 7",
             "ah_llm_proxy_ca_not_after_timestamp_seconds 2082855845",
         ] {
             assert!(
@@ -869,6 +901,16 @@ mod tests {
     }
 
     #[test]
+    fn with_a_file_verifier_the_token_verifier_families_have_no_sample() {
+        let mut status = status();
+        status.verifier = None;
+        let text = render_metrics(&status);
+        assert!(text.contains("# TYPE ah_llm_proxy_token_verifier_last_good_tokens gauge"));
+        assert!(!text.lines().any(|line| line.starts_with("ah_llm_proxy_token_verifier_last")));
+        assert!(!text.lines().any(|line| line.starts_with("ah_llm_proxy_token_verifier_stale")));
+    }
+
+    #[test]
     fn traffic_counts_exchanges_by_outcome_and_requests_in_flight() {
         let counters = TrafficCounters::default();
         let capture = |status: u16, latency_ms: u64| MitmCapture {
@@ -885,6 +927,7 @@ mod tests {
                 rate_limit_wait_ms: 2,
                 ..Default::default()
             },
+            usage_headers: Default::default(),
         };
         counters.record_exchange(&capture(200, 10));
         counters.record_exchange(&capture(429, 30));

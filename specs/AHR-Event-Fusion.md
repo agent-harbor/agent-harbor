@@ -288,6 +288,36 @@ For a local launch, native discovery is fail-closed and requires all of:
    inspect. A concurrent launch against the same workspace and shared native
    home fails before spawn. Concurrent launches against different workspaces,
    or the same workspace with distinct isolated native homes, remain valid.
+   The lease is Agent Harbor state and is never written into the native home:
+   with `--home-isolation host` that home is the caller's own (Agent Harbor
+   writes nothing under it; Credentials-Management.md § "Stored accounts with
+   the host HOME"). It is a lock file in one per-user directory that no
+   environment variable moves, so recorders with different `AH_HOME`s, state
+   roots, `TMPDIR`s or build channels still contend on it (the native home it
+   guards is shared by every channel; Local-State-Channels.md § "State
+   roots"):
+   - macOS: `ah-native-session-leases/` in the per-user temporary directory
+     `confstr(_CS_DARWIN_USER_TEMP_DIR)` reports (`/var/folders/…/T/`), which
+     the system creates for that user alone;
+   - other Unix: `/tmp/ah-native-session-leases-<euid>/`, created `0700`. A
+     symlink there, or a directory another account owns, is refused and the
+     launch fails before spawn. There is no fallback location: any location
+     the user could compute instead, the other account could create first
+     too, and one that only some recorders use would not exclude the others;
+   - Windows: `<FOLDERID_LocalAppData>\ah-native-session-leases\`.
+
+   The file is named by a digest of the agent, the root's canonical path and
+   the canonical workspace. The root is keyed by path rather than filesystem
+   identity because it may not exist yet: a launch before the agent first
+   creates it and a launch after must contend on one lease. Lease files are
+   not removed on release, since removing a lock file races with the next
+   locker. Temporary-directory cleaners remove files by age
+   (`systemd-tmpfiles` at 10 days by default for `/tmp`; macOS `dirhelper` at
+   3 days), so a lease is held only while its path still names the locked
+   file: the recorder checks this after locking, and a running watcher
+   refreshes the file's times hourly and fails closed if the file was removed
+   or replaced.
+
 4. A pre-spawn baseline limits replay and descriptor use, but is only an
    additional boundary and never ownership proof by itself. Without an expected
    native session ID supplied by the launcher, every ordinary session file in
@@ -303,7 +333,18 @@ For a local launch, native discovery is fail-closed and requires all of:
    process owns it (`ah session resume --native`; Fleet-Session-Archive.md
    §5), which the launcher marks with `--follow-native-session-in-place`
    so that the recorder leaves it out of its ledger of recorded native
-   sessions (Fleet-Session-Archive.md §3 "Exclusions"). It is followed from its length when the
+   sessions (Fleet-Session-Archive.md §3 "Exclusions"). A direct launch
+   whose agent arguments resume a Claude Code session in place by its id
+   (`ah claude -- --resume <id>`, without `--fork-session`) names the id
+   instead (`ah agent record --resume-native-session <id>`): the recorder
+   takes that session's one main transcript (`<id>.jsonl`) from the
+   baseline of the launch's own native roots and follows it, as an
+   in-place resume, under the rules below, provided it declares that id
+   and no live process owns it (a Claude Code session registry entry or an
+   open descriptor). When it may not (no such transcript, several, a rule
+   below fails, a live owner), the launch is not refused, since the agent's
+   own resume is not the recorder's to stop: it records as a launch that
+   resumes nothing, with the transcript ignored, and logs why. It is followed from its length when the
    launch was prepared, so only what the child appends is forwarded and the
    history it was installed with is not. Naming it reaches that one file and
    no other: it must be a regular file with one link (never a symlink or a hard
@@ -320,15 +361,70 @@ For a local launch, native discovery is fail-closed and requires all of:
    offset, the
    same declared session and workspace (the launch time boundary does not
    apply: the session predates the launch by construction), and an event
-   whose offset is before the start fails the source closed. Every other
-   baseline file stays ineligible. Discovery evaluates a
+   whose offset is before the start fails the source closed. A second
+   exception (approved: operator, 2026-11-11) is a session the recorded
+   launch's own arguments continue: `codex resume` / `codex exec resume`
+   with a session ID (a UUID) or `--last`, and `opencode --session <id>` /
+   `-s <id>` / `--continue` / `-c` (`ah_agents::launch_resume`). The
+   recorder names it before the child starts, from the launch's own
+   arguments, so the expected native session ID is still supplied before
+   spawn: the ID the arguments give, else the launch workspace's most
+   recently updated session in the baseline among those the agent itself
+   picks from, as the agent picks it: only interactive sessions (`cli`,
+   `vscode`) for `codex resume --last` without `--include-non-interactive`
+   (with it also `exec` and `mcp`; every source for
+   `codex exec resume --last`), only top-level sessions for
+   `opencode --continue`. None is
+   named when two candidates tie, when the agent's pick is not a top-level
+   session (a Codex sub-agent's or forked thread), or when the arguments do
+   not tie the session to the workspace or to one ID (`--all`, a session
+   name, the resume picker, `--fork`, `--continue` with `--session`). The
+   named session is followed only when it is the one top-level baseline
+   session of the launch's workspace with that ID that the agent wrote to
+   after the launch started (a rollout grown past its baseline length, as
+   the same object; an OpenCode session file rewritten or given a message,
+   or a shared-store row updated or given a message since the launch), from
+   its state at launch: a rollout from its baseline length with its
+   `session_meta` header sent first (Codex appends to it without a new
+   one), an OpenCode session with only the messages created since the
+   launch started (its history boundary). Each forwarded event is
+   revalidated as for the named transcript (same object, same declared
+   session and workspace). A launch that names a transcript with
+   `--follow-native-session` follows that one instead. The lease (rule 3)
+   still excludes every other recorder of the same native home and
+   workspace, and a second launch-valid root session still fails closed.
+   What this admits that the rule otherwise excludes is an unrecorded
+   process (the user running the agent directly with the same home and
+   workspace) continuing that one session during the recording: its turns
+   are ingested into this recording. Every other baseline file stays
+   ineligible. Discovery evaluates a
    poll's candidates as a set: more than one launch-valid session ID is
    ambiguous and emits nothing. One discovered session ID is pinned for the
    lifetime of the watcher; if another launch-valid ID appears later, all
-   forwarding stops. The lease remains held until all per-file forwarders stop.
+   forwarding stops. One exception: the session a Claude Code agent goes on
+   in after `/clear`, which it writes to a new top-level transcript linked
+   to nothing (#682). The watcher reads the live-session registry entry
+   (`<config dir>/sessions/<pid>.json`, in the store of the pinned main
+   transcript) that names the pinned session, when exactly one entry of a
+   live process does and that process is the recorded agent (the PTY child)
+   or one it started. When that same entry, its process still live and
+   still the same process (the same pid, and the same start time where the
+   entry records one), names a new launch-valid session, the watcher follows
+   that one as the pinned session from then on. While such an entry is
+   known, a new session it does not name is never forwarded and stops all
+   forwarding once it has gone unnamed for 5 s; without one (another agent,
+   an older Claude Code, an agent in its own PID namespace, whose entry this
+   host cannot check), and once the agent has exited, it stops all
+   forwarding at once, as before. The lease remains held until all per-file
+   forwarders stop.
 5. Discovery canonicalizes roots, pins each root's filesystem identity while
    acquiring its lease, and rejects session-file symlinks. A replaced root
-   terminates discovery. A forwarder revalidates the pinned file identity and
+   terminates discovery. The recorder never creates a root: one that does not
+   exist yet is watched at its prospective canonical path (its deepest
+   existing ancestor, canonicalized, joined with the plain names below it),
+   has no pre-spawn baseline, and is pinned when discovery first finds it, as
+   a real directory still reached at that path; from then on it is held to
+   that identity like any other root. A forwarder revalidates the pinned file identity and
    ownership metadata before emitting each event, and stops if the path is
    replaced or its proof changes. A shared store present in the pre-spawn
    baseline must also retain that exact filesystem identity; replacing the
@@ -775,9 +871,55 @@ should be taken when `npm test` exits, not for each file write.
 
 **How the shim identifies top-level executions:**
 
-The shim tracks the process tree. The top-level execution is the process
-spawned directly by the agent (the one whose PID is the direct child of
-the agent's shell). When this process exits, the shim does not wait a fixed
+The shim tracks the process tree. The top-level execution is a **command** as
+the Anti-Halting Monitor defines one (`specs/Agent-Anti-Halting.md` § "Live
+command execution: the monitor in the recorder", "What a command is" and "Who
+the agent is"): a shell invoked on a command string (`bash -c`, `sh -c`,
+`zsh -lc`, `cmd /c`, `pwsh -Command`, also behind a wrapper such as
+`sandbox-exec … -- bash -lc`) that an agent-side process starts, outside the
+tree of another command, and not one of the agent's internal shells. The
+project keeps one definition of a command: the recorder's snapshot trigger and
+its `ah.command_exec` spans (`specs/OpenTelemetry-Observability-Export.md`)
+select the processes the monitor selects, by the same rule and the same
+implementation, whether or not the session runs the monitor.
+
+That rule finds the agent below Agent Harbor's own launch. A process is not the
+agent's command, and its exit takes no snapshot, when it is:
+
+- the recorded command, whether the recorder starts it or the command
+  supervisor the recorder starts to own it does (`ah_proc_contain::command_supervisor`),
+  and whatever its program is — `ah <agent>` itself, the `.ah-wrapped` binary a
+  Nix-installed `ah` runs, the agent recorded directly;
+- a process an Agent Harbor launcher marks as the agent or its launch wrapper
+  with `AH_AGENT_LAUNCHED_BY` (`ah <agent> --no-record`, the `sh -c`
+  stdin-prompt wrappers, the request-capture launcher, every ACP launch), and
+  every process between it and the recorder: a launch wrapper taken for a
+  command before the agent appeared stops being one, and its end takes no
+  snapshot and closes no span;
+- anything else an agent-side process starts that is not a command-string
+  shell: the agent's runtime however it is shaped, and the helpers it runs
+  directly;
+- one of the agent's internal shells (Agent Harbor's own hooks, the hooks the
+  agents mark, shell-environment snapshots and probes, a package runner's
+  script).
+
+What the monitor later stops watching because of what a command does — a
+command whose output turns out to be JSON-RPC (an MCP or language server the
+agent launched through a shell), one running `ah agent monitor` — is about
+stall detection, not about what a command is: such a command still takes its
+snapshot and has its span when it ends.
+
+So an agent that runs a program without a shell, as a tool call, takes no
+command-trace snapshot for it; the agent's hooks or its tool-result events are
+the trigger for such tools. _Operator decision (2026-11-11, recorded by the
+UX hunt's manager): snapshots follow the Anti-Halting Monitor's definition of
+a command, so the project keeps one definition. Until then this section
+selected the process "spawned directly by the agent", which the recorder read
+as a direct child of the process it started: under the command supervisor and
+`ah <agent>` that was the agent itself, so none of the commands of an
+ah-launched agent took a snapshot and the agent's own exit took one._
+
+When a command exits, the shim does not wait a fixed
 grace period — a fixed delay both over-waits the common case and under-waits a
 slow one. Instead it waits for **quiescence** of the tool's side effects:
 
@@ -802,8 +944,10 @@ before quiescence), the resulting `RecSnapshot` is marked
 snapshot** for the same tool execution when the detached writer finally quiesces,
 rather than silently capturing a torn filesystem state.
 
-The `parent_pid` field in `CommandStart` events enables this: the shim
-knows which process is the root of the tool execution tree.
+The `parent_pid` field in `CommandStart` events, with the environment the shim
+reports with each start (where `AH_AGENT_LAUNCHED_BY` and the agents' internal
+shell marks are read), enables this: the recorder knows which process is the
+root of the tool execution tree.
 
 **How hooks avoid this problem:**
 
@@ -831,10 +975,10 @@ provided to the recorder at session start.
 
 #### Summary of Snapshot Trigger Rules
 
-| Agent Has Hooks?           | Trigger Source                      | Shim Role                                       | Transitive Handling                                            |
-| -------------------------- | ----------------------------------- | ----------------------------------------------- | -------------------------------------------------------------- |
-| Yes (Claude Code)          | `ah agent fs snapshot` from hook    | Capture output/exit codes only, NO snapshots    | Hook fires once per tool, inherently correct                   |
-| No (Codex, OpenCode, etc.) | Shim detects top-level process exit | Capture output/exit codes AND trigger snapshots | Shim tracks process tree, snapshots only for root process exit |
+| Agent Has Hooks?           | Trigger Source                      | Shim Role                                       | Transitive Handling                                           |
+| -------------------------- | ----------------------------------- | ----------------------------------------------- | ------------------------------------------------------------- |
+| Yes (Claude Code)          | `ah agent fs snapshot` from hook    | Capture output/exit codes only, NO snapshots    | Hook fires once per tool, inherently correct                  |
+| No (Codex, OpenCode, etc.) | Shim detects top-level process exit | Capture output/exit codes AND trigger snapshots | Shim tracks process tree, snapshots only for a command's exit |
 
 | File Location                                           | Snapshot? |
 | ------------------------------------------------------- | --------- |

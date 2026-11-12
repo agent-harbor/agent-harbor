@@ -13,7 +13,7 @@ use ah_core::control_plane_wire::{
     ControlResponse, ERROR_KIND_LAGGED, ERROR_KIND_UNIMPLEMENTED, GetFleetEnrollmentsRequest,
     GetFleetTargetsRequest, GetInitialTasksRequest, GetServerConnectionsRequest,
     LaunchCommandsRequest, LaunchTaskRequest, OpenSessionSocketTunnelRequest,
-    PrepareSessionRequest, PrepareWorkspaceRequest, ReconcileFleetRequest,
+    PrepareSessionRequest, PrepareWorkspaceRequest, QueueWriteWireRequest, ReconcileFleetRequest,
     RegisterExternalSessionRequest, SaveDraftRequest, SendPromptRequest, SetMcpConfigPathRequest,
     StopTaskRequest, SubscribeTaskEventsRequest,
 };
@@ -219,6 +219,7 @@ fn route_response(resp: ControlResponse, pending: &Arc<Pending>, events: &Arc<Ev
                 ControlResponse::MintDesktopCapability(r) => r.request_id,
                 ControlResponse::DesktopRequestGrant(r) => r.request_id,
                 ControlResponse::GetFleetEnrollments(r) => r.request_id,
+                ControlResponse::QueueWrite(r) => r.request_id,
                 // This client opens no elevated subscription, so a frame of
                 // one is no reply to anything it waits for.
                 ControlResponse::SessionStreamFrame(_) => return,
@@ -902,6 +903,42 @@ pub async fn fleet_enrollments_on_stream(
         other => Err(format!(
             "unexpected reply to GetFleetEnrollments: {other:?}"
         )),
+    }
+}
+
+/// Daemon-as-single-writer: send `payload_json` (an
+/// `ah_notification_routing::QueueWriteRequest`) to the daemon on an
+/// already-connected control stream and return its JSON reply.
+///
+/// `Err` is a daemon that could not perform the write at all: none wired in, a
+/// sandboxed caller (refused by the steering gate), or one that predates the
+/// request, which closes the connection on it. The caller treats every `Err`
+/// as "the daemon is unavailable" and writes directly; it does not time the
+/// exchange out itself, so it must wrap this in its own deadline.
+pub async fn queue_write_on_stream(
+    stream: &mut BoxedIpcStream,
+    payload_json: Vec<u8>,
+) -> std::result::Result<serde_json::Value, String> {
+    let request_id: u64 = 1;
+    let req = ControlRequest::QueueWrite(QueueWriteWireRequest {
+        request_id,
+        payload_json,
+    });
+    req.write_to(stream).await.map_err(|e| format!("write QueueWrite: {e}"))?;
+    let resp = ControlResponse::read_from(stream)
+        .await
+        .map_err(|e| format!("read QueueWrite response: {e}"))?;
+    match resp {
+        ControlResponse::QueueWrite(r) if r.request_id == request_id => {
+            serde_json::from_slice::<std::result::Result<serde_json::Value, String>>(&r.result_json)
+                .unwrap_or_else(|e| Err(format!("decode QueueWrite result: {e}")))
+        }
+        ControlResponse::Error(e) => Err(format!(
+            "daemon error (kind={}): {}",
+            e.kind,
+            String::from_utf8_lossy(&e.message)
+        )),
+        other => Err(format!("unexpected reply to QueueWrite: {other:?}")),
     }
 }
 

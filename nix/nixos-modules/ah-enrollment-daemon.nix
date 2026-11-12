@@ -12,14 +12,15 @@
 #
 #   1. Setting `services.agent-harbor.enrollment-daemon.enable = true`
 #      in their NixOS configuration and rebuilding, OR
-#   2. Running `ah enroll daemon enable` once on the host. The unit is
+#   2. Running `ah login service enable` once on the host. The unit is
 #      installed at a deterministic path
 #      (`/etc/systemd/system/ah-enrollment-daemon.service`) so the CLI
 #      can find it without searching.
 #
 # After activation, all enrollment management is runtime-only via
-# `ah enroll {install,uninstall,pause,resume,…}` — operators never have
-# to `nixos-rebuild switch` to add or change enrollments.
+# `ah login` (`--bootstrap-token-file`, `pause`, `resume`, …) and
+# `ah logout --enrollment` — operators never have to `nixos-rebuild switch`
+# to add or change enrollments.
 #
 # See specs/Executor-Enrollment.md §2.3.2 for design details.
 
@@ -33,7 +34,7 @@
 let
   cfg = config.services.agent-harbor.enrollment-daemon;
 
-  # The systemd unit name. Keep in lockstep with `ah enroll daemon
+  # The systemd unit name. Keep in lockstep with `ah login service
   # enable`, which calls `systemctl enable ${unitName}` and expects
   # the unit at `/etc/systemd/system/${unitName}`.
   unitName = "ah-enrollment-daemon.service";
@@ -59,13 +60,13 @@ let
   # Self-Hosted-Fleet M3 / §3.2: declarative operator enrollments. Each
   # enrollment's secret file (a bootstrap token, or an API key the install
   # mints a token with) reaches the unit as a systemd credential and is read by
-  # the `ah enroll install` run below, never placed on a command line;
+  # the unattended `ah login` run below, never placed on a command line;
   # `--unless-enrolled` makes every later start a no-op for an enrollment that
   # already holds an SVID (with an API key, no mint request either).
   validEnrollmentName = name: builtins.match "[A-Za-z0-9][A-Za-z0-9._-]{0,63}" name != null;
   usesApiKey = enrollment: enrollment.apiKeyFile != null;
   # The credential name (under $CREDENTIALS_DIRECTORY), the source file systemd
-  # loads it from, and the `ah enroll install` flag that reads it.
+  # loads it from, and the `ah login` flag that reads it.
   enrollmentCredential =
     name: enrollment:
     if usesApiKey enrollment then
@@ -94,13 +95,12 @@ let
         lib.escapeShellArgs (
           [
             "${cfg.package}/bin/ah"
-            "enroll"
+            "login"
             "--state-dir"
             (toString cfg.stateDir)
-            "install"
-            "--remote-server"
+            "--server"
             enrollment.remoteServer
-            "--name"
+            "--enrollment"
             name
             "--identity-provider"
             "spiffe"
@@ -136,14 +136,14 @@ in
         `/etc/systemd/system/ah-enrollment-daemon.service` and provisions
         the service user + the three §2.3.1 groups. The unit's
         `wantedBy = [ ]` so systemd does NOT auto-start it; operators
-        opt in by running `ah enroll daemon enable` on the host, which
+        opt in by running `ah login service enable` on the host, which
         runs `systemctl enable --now ah-enrollment-daemon.service`. This
         matches the §2.3.2 "dormant package, runtime opt-in" contract.
 
         Set this option to `true` only when you want the daemon to start
-        unconditionally at every boot regardless of `ah enroll daemon`.
+        unconditionally at every boot regardless of `ah login service`.
         The recommended flow for production hosts is to leave this
-        `false` and use `ah enroll daemon enable` so the activation
+        `false` and use `ah login service enable` so the activation
         decision is captured in operational state rather than NixOS
         config (matching how Debian / RPM packages work today).
       '';
@@ -196,6 +196,28 @@ in
       '';
     };
 
+    sessionRuntime = lib.mkOption {
+      type = lib.types.nullOr (
+        lib.types.enum [
+          "host"
+          "guest"
+        ]
+      );
+      default = null;
+      example = "guest";
+      description = ''
+        Where this executor runs the sessions placed on it
+        (Executor-Enrollment.md §3.1.1, Batch K2c): `"host"` runs them on
+        the host itself, as before; `"guest"` runs each in a guest VM of its
+        own and forwards every session-scoped request into it. A guest-mode
+        host whose guest runtime is not usable refuses every session and
+        never runs one on the host (the QEMU/KVM runtime arrives with Batch
+        K2c-2). `null` (the default) leaves the `enrollment.session-runtime`
+        configuration key, unset meaning `"host"`. When set, it is passed to
+        the daemon as `AH_EXECUTOR_SESSION_RUNTIME`.
+      '';
+    };
+
     runtimeDir = lib.mkOption {
       type = lib.types.path;
       default = "/run/agent-harbor";
@@ -227,8 +249,8 @@ in
       default = "ah-enroll-admin";
       description = ''
         Unix group whose members may write `enrollments.toml` and talk
-        to the daemon's control socket (i.e. run `ah enroll install`,
-        `pause`, `resume`, `reload`). The module creates this group
+        to the daemon's control socket (i.e. run the unattended `ah login`,
+        `ah login pause`, `resume`, `reload`). The module creates this group
         idempotently.
       '';
     };
@@ -288,7 +310,7 @@ in
                 readable by root only) and never appears on a command line, in
                 the environment or in the Nix store. While the enrollment holds
                 no SVID, each start runs
-                `ah enroll install --api-key-file … --unless-enrolled`, which
+                `ah login --api-key-file … --unless-enrolled`, which
                 mints a fresh single-use token for this host (executor id: the
                 hostname) and stages it for the daemon to redeem; the minted
                 fleet URL is used when `fleetUrl` is null. Once enrolled, later
@@ -328,12 +350,12 @@ in
       '';
       description = ''
         Declarative operator enrollments (Self-Hosted-Fleet.md §3.2): each
-        entry runs `ah enroll install --bootstrap-token-file … --unless-enrolled`
-        (or, with `apiKeyFile`, `ah enroll install --api-key-file …
+        entry runs `ah login --bootstrap-token-file … --unless-enrolled`
+        (or, with `apiKeyFile`, `ah login --api-key-file …
         --unless-enrolled`, which mints the token itself) before the daemon
         starts, so a headless host enrolls with no interactive step and later
         boots leave its identity alone. Enrollments added at runtime with
-        `ah enroll install` are unaffected.
+        the unattended `ah login` are unaffected.
       '';
     };
 
@@ -371,7 +393,7 @@ in
     ];
 
     # Always provision the user + groups, even when `enable = false`,
-    # so the dormant-package contract holds: `ah enroll daemon enable`
+    # so the dormant-package contract holds: `ah login service enable`
     # can succeed without first running `nixos-rebuild switch`.
     users.users.${cfg.user} = {
       isSystemUser = true;
@@ -407,7 +429,7 @@ in
     };
     users.groups.agent = { };
 
-    # Make the `ah` binary available system-wide so `ah enroll daemon
+    # Make the `ah` binary available system-wide so `ah login service
     # enable` and the admin/client CLI flows resolve without operators
     # having to opt into a separate `environment.systemPackages` entry.
     environment.systemPackages = [ cfg.package ];
@@ -421,7 +443,7 @@ in
 
     # Install the systemd unit at the deterministic path
     # `/etc/systemd/system/ah-enrollment-daemon.service` so the
-    # `ah enroll daemon enable` CLI can find it without searching.
+    # `ah login service enable` CLI can find it without searching.
     # `wantedBy` is intentionally `[ ]` so `systemctl enable` is the
     # explicit opt-in; if the user flipped `cfg.enable = true` we add
     # `multi-user.target` so a `nixos-rebuild switch` brings the unit up.
@@ -438,7 +460,7 @@ in
         "https://github.com/agent-harbor/agent-harbor"
       ];
 
-      # Dormant by default. `ah enroll daemon enable` flips this at
+      # Dormant by default. `ah login service enable` flips this at
       # runtime via `systemctl enable --now ah-enrollment-daemon`.
       wantedBy = lib.optional cfg.enable "multi-user.target";
 
@@ -593,7 +615,7 @@ in
         # the systemd-managed `/run/agent-harbor` instead of the
         # per-user `$XDG_RUNTIME_DIR` fallback. The daemon honors
         # `XDG_RUNTIME_DIR`; setting it here keeps the dormant unit and
-        # the `ah enroll daemon enable` flow aligned without having to
+        # the `ah login service enable` flow aligned without having to
         # pass an explicit `--control-socket` flag.
         XDG_RUNTIME_DIR = cfg.runtimeDir;
         # The account this unit runs the daemon as, so the daemon knows it is
@@ -601,6 +623,10 @@ in
         # sessions as itself, even when `user` is not `ah-enroll`
         # (Executor-Enrollment.md §2.3.3).
         AH_ENROLLMENT_SERVICE_USER = cfg.user;
+      }
+      // lib.optionalAttrs (cfg.sessionRuntime != null) {
+        # Where sessions run (`sessionRuntime`, Batch K2c).
+        AH_EXECUTOR_SESSION_RUNTIME = cfg.sessionRuntime;
       }
       // lib.optionalAttrs (workspaceRoots != [ ]) {
         # The served workspace directories (`workspaceRoots`).

@@ -6,9 +6,11 @@
 //!
 //! A daemon that starts cannot tell a session whose recorder died with its
 //! predecessor from one whose recorder is alive and about to reconnect. Its
-//! start therefore stops what no recorder claims within a grace period, and
-//! marks that stop as its own: the `stopped` status event is preceded by an
-//! orchestration event of kind [`STARTUP_RECONCILIATION_KIND`]. A recorder that
+//! start therefore marks `interrupted` (a lost execution nobody decided,
+//! `specs/Session-Activity-States.md` § A stop or a lost execution does not
+//! end a session) what no recorder claims within a grace period, and marks
+//! that interruption as its own: the `interrupted` status event is preceded by
+//! an orchestration event of kind [`STARTUP_RECONCILIATION_KIND`]. A recorder that
 //! reconnects later finds that mark as its session's latest word and the
 //! daemon adopts the session again: it records `running` and clears the row's
 //! end. A session that ended any other way — its own terminal status, its
@@ -16,7 +18,8 @@
 //! recorder left — carries no such mark and is never revived.
 //!
 //! Recordings written before the mark existed read as ended by their
-//! `stopped`, as before.
+//! `stopped`, as before. Recordings a daemon before NI-OD5 marked carry a
+//! `stopped` after the mark, and stay adoptable.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -27,8 +30,10 @@ use ah_rest_api_contract::{SessionEvent, SessionLogEvent, SessionStatus};
 use ah_rest_server::ahr_events::{events_ahr_path, is_safe_session_id_component};
 use anyhow::{Context, Result};
 
-/// The orchestration event kind that marks a `stopped` written by a daemon's
-/// startup reconciliation, not by the session.
+/// The orchestration event kind that marks an `interrupted` (before NI-OD5:
+/// a `stopped`) written by a daemon's startup reconciliation, not by the
+/// session. The kind's name is kept: recordings already carry it, and a
+/// recorder reconnecting to a newer daemon must still be adopted.
 pub const STARTUP_RECONCILIATION_KIND: &str = "daemon_restart_stopped";
 
 /// The mark written just before the startup reconciliation's `stopped`.
@@ -37,7 +42,7 @@ pub fn startup_reconciliation_mark(timestamp_ms: u64) -> SessionEvent {
         STARTUP_RECONCILIATION_KIND.to_string(),
         None,
         Some(
-            "no recorder reconnected after the daemon restarted; stopped until one does"
+            "no recorder reconnected after the daemon restarted; interrupted until one does"
                 .to_string(),
         ),
         None,
@@ -71,8 +76,14 @@ impl RecordedLifecycle {
                 *pending_mark = Some(event.timestamp);
             }
             SessionEvent::Status(status) => {
-                self.stopped_by_startup_reconciliation_at =
-                    pending_mark.take().filter(|_| status.status == SessionStatus::Stopped);
+                // The reconciliation writes `interrupted` (NI-OD5); a daemon
+                // before that decision wrote `stopped` after the same mark.
+                self.stopped_by_startup_reconciliation_at = pending_mark.take().filter(|_| {
+                    matches!(
+                        status.status,
+                        SessionStatus::Interrupted | SessionStatus::Stopped
+                    )
+                });
                 self.latest_status = Some(status.status.clone());
                 self.exited = false;
             }
@@ -156,14 +167,17 @@ pub fn recording_awaits_its_recorder(recordings_dir: &Path, session_id: &str) ->
         && RecordedLifecycle::read(&events).is_ok_and(|lifecycle| lifecycle.awaits_its_recorder())
 }
 
-/// The daemon start's stop of the persisted `running` rows a previous daemon
-/// left, run before its REST endpoint is published
-/// ([`ah_local_db::SessionStore::mark_running_sessions_stopped`]), except the
+/// The daemon start's interruption of the persisted `running` rows a previous
+/// daemon left, run before its REST endpoint is published
+/// ([`ah_local_db::SessionStore::mark_running_sessions_interrupted`]), except the
 /// rows whose recording under `recordings_dir` awaits its recorder: the
-/// recording aggregator's grace-aware reconciliation decides those, and stops
-/// them, row included, only if no recorder returns. Without `recordings_dir`
-/// (the daemon runs no aggregator) every `running` row is stopped. Answers
-/// the ids of the rows it stopped, in id order.
+/// recording aggregator's grace-aware reconciliation decides those, and
+/// interrupts them, row included, only if no recorder returns. Without
+/// `recordings_dir` (the daemon runs no aggregator) every `running` row is
+/// interrupted, except
+/// those of `live_runner_sessions`, whose runner process lives
+/// (`specs/Live-Upgrades.md` § Daemon replacement). Answers the ids of the
+/// rows it interrupted, in id order.
 ///
 /// Only the recordings of `running` rows are read: this runs before the
 /// daemon serves anything, and the recordings directory also holds every
@@ -172,16 +186,17 @@ pub fn recording_awaits_its_recorder(recordings_dir: &Path, session_id: &str) ->
 /// A direct session (another machine registered it here and uploads its
 /// recording; [`ah_local_db::DirectSessions`]) is never spared: it has no
 /// recorder on this machine, the aggregator never decides it, and a spared
-/// row would stay `running` however long its origin is gone. It is stopped
-/// as before adoption existed; a live origin registers it again.
-pub async fn stop_persisted_running_sessions(
+/// row would stay `running` however long its origin is gone. It is
+/// interrupted as it was stopped before adoption existed; a live origin registers it again.
+pub async fn interrupt_persisted_running_sessions(
     pool: &ah_local_db::AnyPool,
     tenant: &ah_local_db::TenantContext,
     recordings_dir: Option<&Path>,
+    live_runner_sessions: &HashSet<String>,
     ended_at: &str,
 ) -> ah_local_db::Result<Vec<String>> {
     let sessions = ah_local_db::SessionStore::new(pool, tenant);
-    let mut spared = HashSet::new();
+    let mut spared = live_runner_sessions.clone();
     if let Some(recordings_dir) = recordings_dir {
         let direct: HashSet<String> =
             ah_local_db::DirectSessions::all_session_ids(pool).await?.into_iter().collect();
@@ -191,7 +206,7 @@ pub async fn stop_persisted_running_sessions(
             }
         }
     }
-    sessions.mark_running_sessions_stopped_except(ended_at, &spared).await
+    sessions.mark_running_sessions_interrupted_except(ended_at, &spared).await
 }
 
 /// The file in a session's recording directory naming the process of its
@@ -359,6 +374,30 @@ mod tests {
             status(SessionStatus::Completed, 11),
         ];
         assert!(!RecordedLifecycle::from_events(&revived_then_ended).adoptable());
+    }
+
+    /// NI-OD5: the startup reconciliation now writes `interrupted` after its
+    /// mark, and a recorder that reconnects revives that session exactly as
+    /// it revived a mark-preceded `stopped` (which a daemon before the
+    /// decision wrote, and which stays adoptable). The disconnect marker's
+    /// `interrupted`, with no mark, is not.
+    #[test]
+    fn test_ni_od5_a_marked_interruption_is_adoptable() {
+        let marked = [
+            status(SessionStatus::Running, 1),
+            startup_reconciliation_mark(9),
+            status(SessionStatus::Interrupted, 9),
+        ];
+        let lifecycle = RecordedLifecycle::from_events(&marked);
+        assert_eq!(lifecycle.stopped_by_startup_reconciliation_at, Some(9));
+        assert!(lifecycle.adoptable());
+        assert!(!lifecycle.awaits_its_recorder());
+
+        let disconnect_marker = [
+            status(SessionStatus::Running, 1),
+            status(SessionStatus::Interrupted, 2),
+        ];
+        assert!(!RecordedLifecycle::from_events(&disconnect_marker).adoptable());
     }
 
     #[test]

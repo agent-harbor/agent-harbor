@@ -1,0 +1,155 @@
+#+title: Four Rust-test failures block the promotion gate, and only one is the tree
+#+filetags: :ci:tests:flaky:
+
+* Issue
+  :PROPERTIES:
+  :status: TWO FIXED here; one host-induced; one already filed elsewhere
+  :gate: Rust tests (required on dev)
+  :END:
+
+  =Rust tests= is one of the ten required contexts on =dev=. On
+  =agents-to-dev-2026-10-29= head a9e5c3362f it failed, and the aggregation job
+  failed in *14 seconds* -- it is a gate over its shards, so the shards are where
+  the information is:
+
+  | shard                          | host                      | failures |
+  |--------------------------------+---------------------------+----------|
+  | =Rust tests | aarch64-darwin (1/1)= | m3-agent-harbor-002       |        3 |
+  | =Rust tests | x86_64-linux (1/1)=   | gpu-server-001-agent-harbor-002 |  4 |
+
+  Both hosts are already in this campaign's ledger as having taken required
+  gates down: m3 for disk and then for its file table, gpu-server-001 for
+  contention. That is a reason to read every failure below twice, not a reason
+  to dismiss them.
+
+* The three test fixes this campaign already landed are not these
+
+  Worth stating plainly, because I assumed otherwise for a while:
+  =always_on_stop_exits_listener_promptly=,
+  =stalled_status_response_respects_overall_deadline= and the terminal-capture
+  case were real contended-host failures on *earlier* shas, and they pass on
+  this one. They are not what is blocking the gate now. Four different tests
+  are. (=nextest= names only failures and slow tests, so "absent from the log"
+  means passed, not "did not run" -- I misread that once.)
+
+* aarch64-darwin, failure 1: a test waits for a file instead of for its contents
+
+  =ah-core task_executor::tests::wait_for_executor_command_kills_process_group_when_cancelled=
+
+  #+begin_example
+  panicked at crates/ah-core/src/task_executor.rs:1748:14:
+  grandchild pid: ParseIntError { kind: Empty }
+  #+end_example
+
+  The fixture script is =(sleep 600) & echo $! > 'file'= and the test did:
+
+  #+begin_src rust
+    for _ in 0..100 {
+        if child_pid_file.exists() { break; }
+        sleep(Duration::from_millis(10)).await;
+    }
+    let grandchild_pid: i32 = fs::read_to_string(&child_pid_file)
+        .expect("grandchild pid file").trim().parse().expect("grandchild pid");
+  #+end_src
+
+  =>= creates the file *before* =echo= writes the digits into it, so
+  =exists()= goes true on an empty file. The test then parses =""=. The window
+  between the shell's =open(O_TRUNC)= and its =write= is invisible on an idle
+  host and wide on a loaded one, which is the whole of why this only ever fails
+  on a contended runner.
+
+  *Fixed* by waiting for a value rather than for a path: read and parse in the
+  loop, and keep the first result that parses. The guard is the same length in
+  wall-clock terms but it now waits for the thing the test actually needs.
+
+  Note the failure took 0.255s. It is not a timeout; it is a race the host lost
+  instantly. Do not confuse it with the timing cases below.
+
+* aarch64-darwin, failure 2: a 2-second budget standing in for an ordering
+
+  =ah-rest-server session_git::tests::session_git_agent_lock_cannot_delay_finish=
+
+  #+begin_example
+  panicked at crates/ah-rest-server/src/session_git.rs:2480:9:
+  agent lock stalled host settlement
+  #+end_example
+
+  #+begin_src rust
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        record_end(&f.store, f.directory.path(), &f.session),
+    ).await;
+    agent.stdin.take().unwrap().write_all(b"x").unwrap();   // release, afterwards
+    assert!(result.is_ok(), "agent lock stalled host settlement");
+  #+end_src
+
+  This is the campaign's recurring shape: *an assertion that measures elapsed
+  time for a structural property.* The property is that =record_end= does not
+  wait on the agent's lock -- and the test already proves it by ordering, since
+  the release byte is written only after the await returns. If settlement did
+  wait on that lock it would never return at all.
+
+  So the two seconds measure the host, not the lock. *Fixed* by raising it to a
+  generous backstop with the reason written next to it ("A backstop, not a
+  budget"), leaving the ordering to carry the proof. This is the fourth of the
+  eight instances of this shape to be converted.
+
+* aarch64-darwin, failure 3: not the tree -- a 5s product timeout on a sick host
+
+  =ah-cli detach::tests::test_settle_stopped_launch_session_keeps_an_operators_status=
+
+  #+begin_example
+  ah review: could not open the session database at sqlite:.../daemon.sqlite:
+  opening ... took longer than 5s (the database is busy, or its migration is
+  slow); gave up
+  #+end_example
+
+  Nothing in the test is wrong. This is the *product's* own 5-second cap on
+  opening the daemon database, and it was blown on m3 at 21:53 EET -- the same
+  window in which m3's file table was full (515797 of 524288 descriptors held by
+  three orphaned =attic watch-store= processes; see the campaign ledger's
+  twentieth entry) and =cargo= was fabricating =E0463= on the same host.
+
+  Deliberately *not changed.* A 5s cap on opening a local SQLite file is a
+  reasonable product decision, and loosening it to accommodate a host that
+  cannot open files would be fixing the wrong thing. It needs a re-run on a
+  healthy host, which is also the cheapest way to confirm this reading.
+
+  Four =SLOW [> 60.000s]= devshell tests immediately follow it in the same log,
+  which is independent corroboration that the host, not the suite, was the
+  variable.
+
+* x86_64-linux: four failures, both already filed
+
+  | test | note |
+  |------+------|
+  | =recorder_daemon_channel session_view_paints_the_terminal_and_catches_up_the_activity_view= | 120.061s |
+  | =recorder_daemon_channel tmux_areq2_view_first_content_under_1s_private_tmux= | 120.123s |
+  | =recorder_daemon_channel tmux_areq3_view_matches_pane_private_tmux= | 120.142s |
+  | =unsandboxed_stop_reaps_agent_tree unsandboxed_native_stop_reaps_agent_tree= | 69.679s |
+
+  The three =recorder_daemon_channel= cases all stop within 100ms of each other
+  at *120s*, which is a shared timeout expiring, not three independent faults.
+  They are covered by =2026-10-12-session-view-never-paints-follower-output.org=
+  and =2026-10-12-a-foreground-cli-launch-has-no-session-row-so-it-cannot-be-prompted.org=,
+  and are left to those.
+
+  One caution for whoever takes them: =tmux_areq2_view_first_content_under_1s=
+  looks like this campaign's wall-clock shape but *is not*. "First content under
+  1s" is the AREQ2 requirement itself, so the budget *is* the specification and
+  converting it to an ordering check would delete the requirement. It needs a
+  host that can meet it, or an explicit decision to re-scope AREQ2 -- not a
+  rewrite of the assertion.
+
+  =unsandboxed_native_stop_reaps_agent_tree= is filed in
+  =2026-11-04-the-linux-sandbox-isolation-suites-run-three-to-five-times-longer-than-when-they-were-green.org=
+  and is the Linux face of the teardown problem whose macOS cause is recorded in
+  =2026-11-08-a-plain-process-group-member-survives-teardown-on-macos.org=.
+
+* What this means for the gate
+
+  =Rust tests= will not go green from the two fixes here alone: failure 3 needs
+  a re-run on a healthy m3, and the four Linux cases belong to their own issues.
+  The honest statement of the campaign's position is that *two more real test
+  defects are fixed and the remaining Rust-test failures are either host-induced
+  or already owned elsewhere* -- not that the gate is one push away.

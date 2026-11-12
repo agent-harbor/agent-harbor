@@ -54,6 +54,9 @@ type SessionStatus =
   // held (`finished`) or released (`reclaimed`).
   | 'finished'
   | 'reclaimed'
+  // A lost execution (host, recorder or agent process gone), dormant and
+  // resumable like `stopped`.
+  | 'interrupted'
   | string;
 
 interface SidebarSession {

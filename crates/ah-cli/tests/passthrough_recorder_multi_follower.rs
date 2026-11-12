@@ -120,6 +120,10 @@
 //! - On failure, tests print log file paths and sizes for easy debugging
 //! - Tests use realistic timing (100ms-1s delays) to avoid race conditions
 //! - Session socket paths are randomized to avoid conflicts between parallel tests
+//! - Every `ah` runs in a `ScratchWorld` of its test's own: scratch home directories
+//!   and a private daemon namespace, so no run reads or writes the developer's
+//!   home, logs or daemon — the full recorder auto-starts a daemon, which the
+//!   test-harness guard refuses to give the per-user log directory
 //!
 //! # References
 //!
@@ -136,6 +140,13 @@ use std::{
     time::Duration,
 };
 use tokio::{process::Command, time::sleep};
+
+#[path = "common/private_daemon.rs"]
+mod private_daemon;
+#[path = "common/scratch_home.rs"]
+mod scratch_home;
+
+use scratch_home::ScratchWorld;
 
 static LOG_INIT: std::sync::Once = std::sync::Once::new();
 const MULTI_FOLLOWER_PROCESS_TIMEOUT: Duration = Duration::from_secs(180);
@@ -227,9 +238,9 @@ async fn basic_multi_follower() -> Result<()> {
     std::fs::create_dir_all(&log_dir)?;
 
     let ah_bin = cargo_bin_fallback("ah");
-    let test_dir = tempfile::tempdir()?;
-    let session_socket = test_dir.path().join("session.sock");
-    let ahr_file = test_dir.path().join("recording.ahr");
+    let world = ScratchWorld::new("ah-pmf-")?;
+    let session_socket = world.path().join("session.sock");
+    let ahr_file = world.path().join("recording.ahr");
     let (recorder_log_file, recorder_log_path) = create_log_file(&log_dir, "basic_recorder");
 
     // ========================================================================
@@ -247,7 +258,7 @@ async fn basic_multi_follower() -> Result<()> {
     //
     let cmd_str = r#"for i in 1 2 3; do echo "Line $i"; sleep 0.5; done"#;
 
-    let mut recorder = Command::new(&ah_bin)
+    let mut recorder = Command::from(world.command(&ah_bin))
         .arg("agent")
         .arg("record")
         .arg("--passthrough")
@@ -287,7 +298,7 @@ async fn basic_multi_follower() -> Result<()> {
     //
     let (follower1_log_file, follower1_log_path) = create_log_file(&log_dir, "basic_follower1");
 
-    let mut follower1 = Command::new(&ah_bin)
+    let mut follower1 = Command::from(world.command(&ah_bin))
         .arg("show-sandbox-execution")
         .arg("test-command") // dummy command description
         .arg("--session-socket")
@@ -312,7 +323,7 @@ async fn basic_multi_follower() -> Result<()> {
     //
     let (follower2_log_file, follower2_log_path) = create_log_file(&log_dir, "basic_follower2");
 
-    let mut follower2 = Command::new(&ah_bin)
+    let mut follower2 = Command::from(world.command(&ah_bin))
         .arg("show-sandbox-execution")
         .arg("test-command") // dummy command description
         .arg("--session-socket")
@@ -447,15 +458,15 @@ async fn late_follower_while_running() -> Result<()> {
     std::fs::create_dir_all(&log_dir)?;
 
     let ah_bin = cargo_bin_fallback("ah");
-    let test_dir = tempfile::tempdir()?;
-    let session_socket = test_dir.path().join("session.sock");
-    let ahr_file = test_dir.path().join("recording.ahr");
+    let world = ScratchWorld::new("ah-pmf-")?;
+    let session_socket = world.path().join("session.sock");
+    let ahr_file = world.path().join("recording.ahr");
     let (recorder_log_file, recorder_log_path) = create_log_file(&log_dir, "late_running_recorder");
 
     // Command outputs 5 lines with 400ms delays (total ~2 seconds)
     let cmd_str = r#"for i in 1 2 3 4 5; do echo "Output $i"; sleep 0.4; done"#;
 
-    let mut recorder = Command::new(&ah_bin)
+    let mut recorder = Command::from(world.command(&ah_bin))
         .arg("agent")
         .arg("record")
         .arg("--passthrough")
@@ -481,7 +492,7 @@ async fn late_follower_while_running() -> Result<()> {
     let (follower1_log_file, follower1_log_path) =
         create_log_file(&log_dir, "late_running_follower1");
 
-    let mut follower1 = Command::new(&ah_bin)
+    let mut follower1 = Command::from(world.command(&ah_bin))
         .arg("show-sandbox-execution")
         .arg("test-command") // dummy command description
         .arg("--session-socket")
@@ -501,7 +512,7 @@ async fn late_follower_while_running() -> Result<()> {
     let (follower2_log_file, follower2_log_path) =
         create_log_file(&log_dir, "late_running_follower2");
 
-    let mut follower2 = Command::new(&ah_bin)
+    let mut follower2 = Command::from(world.command(&ah_bin))
         .arg("show-sandbox-execution")
         .arg("test-command") // dummy command description
         .arg("--session-socket")
@@ -596,15 +607,15 @@ async fn late_follower_after_completion() -> Result<()> {
     std::fs::create_dir_all(&log_dir)?;
 
     let ah_bin = cargo_bin_fallback("ah");
-    let test_dir = tempfile::tempdir()?;
-    let session_socket = test_dir.path().join("session.sock");
-    let ahr_file = test_dir.path().join("recording.ahr");
+    let world = ScratchWorld::new("ah-pmf-")?;
+    let session_socket = world.path().join("session.sock");
+    let ahr_file = world.path().join("recording.ahr");
     let (recorder_log_file, recorder_log_path) = create_log_file(&log_dir, "late_after_recorder");
 
     // Quick command that completes immediately
     let cmd_str = r#"echo "Quick output"; echo "Done""#;
 
-    let mut recorder = Command::new(&ah_bin)
+    let mut recorder = Command::from(world.command(&ah_bin))
         .arg("agent")
         .arg("record")
         .arg("--passthrough")
@@ -633,7 +644,7 @@ async fn late_follower_after_completion() -> Result<()> {
     // The session socket should still be accepting connections (5s backlog window)
     let (follower_log_file, follower_log_path) = create_log_file(&log_dir, "late_after_follower");
 
-    let mut follower = Command::new(&ah_bin)
+    let mut follower = Command::from(world.command(&ah_bin))
         .arg("show-sandbox-execution")
         .arg("test-command") // dummy command description
         .arg("--session-socket")
@@ -736,14 +747,14 @@ async fn a_nested_recording_never_takes_over_a_live_session_socket() -> Result<(
         ("passthrough-api", vec!["--headless"]),
         ("full-recorder", vec![]),
     ] {
-        let test_dir = tempfile::tempdir()?;
-        let socket = test_dir.path().join("enclosing.sock");
+        let world = ScratchWorld::new("ah-pmf-")?;
+        let socket = world.path().join("enclosing.sock");
         // The enclosing recorder's session socket, served for the whole test.
         let enclosing = std::os::unix::net::UnixListener::bind(&socket)?;
         enclosing.set_nonblocking(true)?;
         let (log_file, log_path) = create_log_file(&log_dir, &format!("nested_{label}"));
         let full_recorder = extra.is_empty();
-        let mut nested = Command::new(&ah_bin);
+        let mut nested = Command::from(world.command(&ah_bin));
         nested
             .args(["agent", "record", "--passthrough"])
             .args(&extra)

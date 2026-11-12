@@ -22,6 +22,8 @@ pub mod lifecycle_sync;
 pub mod paths;
 pub mod pidfile;
 pub mod port;
+pub mod primary_state_guard;
+pub mod queue_forwarder;
 pub mod recorder;
 pub mod rpc;
 pub mod server_pool;
@@ -31,9 +33,11 @@ pub mod session_router;
 pub mod spawn;
 #[cfg(feature = "test-support")]
 pub mod test_support;
+pub mod upgrade_frames;
 pub mod uploader;
 pub mod upstream;
 pub mod vault_sync;
+pub mod version_transitions;
 
 pub use client::{EnsureDaemonOptions, ensure_daemon_running};
 pub use port::{CurrentPortOptions, current_port, current_port_with_options};

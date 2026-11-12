@@ -680,7 +680,7 @@ test('bench_webui_terminal_latency_workstation', async ({ page }) => {
     await waitFor('the agent to start', 120_000, log, async () =>
       fs.existsSync(timings) ? true : undefined,
     );
-    const raw = await rawProbe(
+    await rawProbe(
       `${workstation.restUrl.replace('http', 'ws')}/api/v1/sessions/${sessionId}/terminal?mode=rw`,
       {},
       timings,

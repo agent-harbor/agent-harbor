@@ -88,6 +88,21 @@ pub struct AhrWriter {
 }
 
 impl AhrWriter {
+    /// [`Self::open_append`] when `append`, else [`Self::create`]: a runner that
+    /// adopts a session continues its recording instead of starting another
+    /// (`specs/Live-Upgrades.md` § Stop and resume, step 5).
+    pub fn create_or_append<P: AsRef<Path>>(
+        path: P,
+        config: WriterConfig,
+        append: bool,
+    ) -> Result<Self> {
+        if append {
+            Self::open_append(path, config)
+        } else {
+            Self::create(path, config)
+        }
+    }
+
     /// Open an existing AHR file in append mode, or create a new one if
     /// it doesn't exist. New blocks are written after the existing
     /// content; the AHR format treats each block as independent so this

@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: one shard APPLIED; tool-store caching still open (it needs an input
+           the dev-env action does not take)
   :recorded: 2026-10-10
   :observed_in: agent-harbor @ f4252c951
   :area: `.github/workflows/ci.yml` (test-rust-windows, choose-windows-runner), tests/e2e-tests/loop-modes
@@ -1258,3 +1259,102 @@
     owns the Windows dev environment can judge whether the store is safe to
     restore wholesale. The measurement justifying it is here; the change is
     theirs.
+
+** The strongest remedy, in the workflow's own words: run ONE Windows shard
+
+   Measured on run 42443142995 at 07:22, three hours fifty into the run:
+
+   | shard | state       | since |
+   |-------+-------------+-------|
+   | 1/3   | in_progress | 05:48 |
+   | 2/3   | *queued*    | 03:32 |
+   | 3/3   | *queued*    | 03:32 |
+
+   Twelve runners were idle org-wide at that moment. The queueing is not
+   scarcity of machines in general: =gh api /orgs/agent-harbor/actions/runners=
+   shows exactly *two* runners carrying the =windows= label, both busy. Three
+   shards, two runners, so one shard always waits a whole wave -- and a wave is
+   ~200 minutes (45.6 dev env + 27.9 JS deps + <=12 Playwright + >=115 cold
+   build), which makes the gate's floor two waves, near seven hours, with no
+   failures at all.
+
+*** ci.yml already made this decision for the other two platforms
+
+    The =test-matrix= generator sets =LINUX_SHARDS=1= and =MACOS_SHARDS=1=, and
+    says why:
+
+    #+begin_quote
+    The current one-shot GARM scale set is backed by one 32-core host. A
+    workspace build happens in every nextest partition, so launching three
+    partitions together triples compilation and oversubscribes the host without
+    increasing test coverage. Scale this back out once the ephemeral pool spans
+    multiple capacity providers.
+    #+end_quote
+
+    Windows never got that treatment. Its shard count is not in the generator
+    at all -- it is hard-coded in the job, =matrix: shard: [1, 2, 3]= with
+    =name: Rust tests | windows-x64 (${{ matrix.shard }}/3)= -- under a comment
+    that already concedes the premise: "Windows capacity is scarce; bound a hung
+    shard instead of holding a runner."
+
+    Every word of the generator's argument applies here, and harder. Windows
+    runners are *ephemeral*, so no shard inherits anything: three shards do
+    three full cold workspace builds of the same tree, ">=115 minutes" each,
+    "without increasing test coverage". On Linux the same reasoning was worth
+    one shard when the host was merely shared; on Windows it buys three cold
+    builds competing for two runners.
+
+*** What one shard changes
+
+    | property                  | 3 shards (now)                | 1 shard                    |
+    |---------------------------+-------------------------------+----------------------------|
+    | waves on 2 runners        | 2                             | 1                          |
+    | cold workspace builds     | 3                             | 1                          |
+    | budget per shard          | 240 min, >=115 of it building | 240 min, >=115 of it building |
+    | tests sharing that budget | a third of them               | all of them                |
+
+    The last row is the one to think about: a single shard must fit *all* the
+    Windows tests into what remains of 240 minutes after a >=115-minute build,
+    where today each shard fits a third into the same remainder. That is the
+    real trade, and it is measurable the moment one shard reaches
+    =just test-rust-shard= -- which no shard has yet done. Until then, three
+    shards guarantee the gate cannot finish in under two waves while reaching
+    no tests at all; one shard at least makes the question answerable.
+
+    Combined with caching the repro tool store (above), which removes most of
+    the 45.6-minute dev environment and the 504 class of failure, one shard
+    looks sufficient rather than tight. The one-shard half is now applied (see
+    below); the tool store still belongs to whoever owns this job, because it
+    needs an input =setup-dev-env= does not take.
+
+* Applied: one shard
+
+  =test-rust-windows= now runs a single shard, and the =3= that was written in
+  three places is one =matrix.total=:
+
+  #+begin_src yaml
+    name: Rust tests | windows-x64 (${{ matrix.shard }}/${{ matrix.total }})
+    ...
+    matrix:
+      include:
+        - shard: 1
+          total: 1
+    ...
+    - name: Run Rust tests (shard ${{ matrix.shard }}/${{ matrix.total }})
+      run: dev-exec just test-rust-shard ${{ matrix.shard }} ${{ matrix.total }}
+  #+end_src
+
+  Nothing outside the job named the old count: =test-rust-windows= appears in no
+  =needs:=, the gate's name never changes (ci.yml says so where LINUX_SHARDS is
+  set), and no contract test asserts a Windows shard count. The job also keeps
+  =continue-on-error: true=, so this cannot move a required check either way --
+  it is there to let the Windows leg reach its tests for the first time.
+
+  What it does not fix: substitution on these guests. The job's own comment is
+  the evidence -- "the Reprobuild caches are not configured for them, and this
+  action takes no input that would configure them" -- so each run still pays
+  ~22 minutes of uncached preparation. One shard pays it once instead of three
+  times, and leaves the second runner free for
+  =cache-substitution-windows=, which is the job that would end the uncached
+  preparation for good and which has been starved by the shards it queues
+  behind.

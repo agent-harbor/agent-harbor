@@ -260,6 +260,14 @@ pub struct PlatformConfig {
     /// above [`ah_local_db::MAX_SESSION_LIFETIME_CEILING_SECS`] (366 days) is
     /// capped there ([`Self::max_session_lifetime_secs()`]).
     pub max_session_lifetime_secs: Option<u64>,
+
+    /// How long an executor SVID lives, in seconds. `None` (the default):
+    /// SVIDs do not expire, and revocation ends an identity
+    /// (`specs/Identity-Lifetimes.md`, operator decision 2026-11-10). TOML
+    /// `executor_svid_lifetime_secs`, environment
+    /// `AH_EXECUTOR_SVID_LIFETIME_SECS`. A configured `0` is not a lifetime
+    /// and reads as none ([`Self::executor_svid_lifetime_secs()`]).
+    pub executor_svid_lifetime_secs: Option<u64>,
 }
 
 /// Whether an environment flag spells "on".
@@ -320,6 +328,15 @@ impl PlatformConfig {
         {
             self.self_enroll_mints_per_minute = Some(budget);
         }
+        if let Ok(value) = std::env::var(EXECUTOR_SVID_LIFETIME_ENV) {
+            match value.trim().parse::<u64>() {
+                Ok(secs) => self.executor_svid_lifetime_secs = Some(secs),
+                Err(_) => tracing::warn!(
+                    value = %value,
+                    "{EXECUTOR_SVID_LIFETIME_ENV} is not a number of seconds; ignoring it"
+                ),
+            }
+        }
         if let Ok(value) = std::env::var(MAX_SESSION_LIFETIME_ENV) {
             match parse_max_session_lifetime(&value) {
                 Some(secs) => {
@@ -346,6 +363,15 @@ impl PlatformConfig {
             .unwrap_or(DEFAULT_SELF_ENROLL_MINTS_PER_MINUTE)
     }
 
+    /// The executor SVID lifetime the enrollment service issues with
+    /// ([`Self::executor_svid_lifetime_secs`]), or `None` for SVIDs that do
+    /// not expire. A configured `0` reads as none.
+    pub fn executor_svid_lifetime_secs(&self) -> Option<i64> {
+        self.executor_svid_lifetime_secs
+            .filter(|secs| *secs > 0)
+            .map(|secs| i64::try_from(secs).unwrap_or(i64::MAX))
+    }
+
     /// The effective maximum session lifetime in seconds
     /// ([`Self::max_session_lifetime_secs`]; 24 hours by default). A
     /// configured `0` is not a lifetime and reads as the default, and a
@@ -362,6 +388,10 @@ impl PlatformConfig {
 
 /// The environment override of [`PlatformConfig::max_session_lifetime_secs`].
 pub const MAX_SESSION_LIFETIME_ENV: &str = "AH_MAX_SESSION_LIFETIME_SECS";
+
+/// The environment variable setting
+/// [`PlatformConfig::executor_svid_lifetime_secs`].
+pub const EXECUTOR_SVID_LIFETIME_ENV: &str = "AH_EXECUTOR_SVID_LIFETIME_SECS";
 
 /// Parse a maximum session lifetime: a positive whole number of seconds.
 pub fn parse_max_session_lifetime(value: &str) -> Option<u64> {
@@ -680,6 +710,18 @@ pub struct ServerConfig {
     /// default: a server connected to no other lists none and refuses a task
     /// that names one.
     pub fleet_upstream: crate::fleet_upstream::FleetUpstreamSlot,
+
+    /// The Manager LLM and schedule the evaluation scheduler runs with
+    /// (`specs/Manager-Agent.md` § The evaluation scheduler). A shared
+    /// handle, like [`Self::fleet_upstream`], read when the server starts.
+    /// Empty by default: a server with no Manager LLM evaluates nothing.
+    pub manager_evaluation: crate::evaluation_scheduler::ManagerEvaluationSlot,
+
+    /// The Managers' claims on inbox items (`specs/Manager-Agent.md` § The
+    /// evaluation scheduler, "No double decisions"): taken through
+    /// `POST /api/v1/inbox/items/{itemId}/claim` and by the evaluation
+    /// scheduler. A shared handle, empty when the server starts.
+    pub inbox_claims: crate::inbox_claims::InboxClaims,
 
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
@@ -1123,6 +1165,17 @@ pub struct ServerConfig {
     /// (`specs/Inbox-Prioritization.md` § "Configuration"); the embedding
     /// daemon resolves them from its configuration layers.
     pub inbox: crate::inbox::InboxSettings,
+
+    /// The environment the OpenTelemetry health endpoints read
+    /// (`GET /api/v1/telemetry/otel/status`, `POST
+    /// /api/v1/telemetry/otel/test-export`): the server's own
+    /// `AH_TELEMETRY_OTEL` table (which the embedding daemon exports from the
+    /// host's layers at startup), the status directory
+    /// (`AH_TELEMETRY_STATUS_DIR`, `XDG_STATE_HOME`, `HOME`) and the
+    /// variables its credential references name. `None` (the default): the
+    /// process environment. Embedders and tests set it to read another
+    /// environment without mutating the process's.
+    pub telemetry_environment: Option<std::collections::BTreeMap<String, String>>,
 }
 
 impl ServerConfig {
@@ -1309,6 +1362,8 @@ impl Default for ServerConfig {
             account_limits_sync: Default::default(),
             account_limits_hub: None,
             fleet_upstream: Default::default(),
+            manager_evaluation: Default::default(),
+            inbox_claims: Default::default(),
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,
@@ -1391,6 +1446,7 @@ impl Default for ServerConfig {
             #[cfg(feature = "test-support")]
             feedback_respond_probe: None,
             inbox: crate::inbox::InboxSettings::default(),
+            telemetry_environment: None,
         }
     }
 }
@@ -2233,6 +2289,9 @@ pub struct TomlPlatformConfig {
 
     /// Maximum session-instance lifetime in seconds (K2, decision D5).
     pub max_session_lifetime_secs: Option<u64>,
+
+    /// Executor SVID lifetime in seconds; absent, SVIDs do not expire.
+    pub executor_svid_lifetime_secs: Option<u64>,
 }
 
 /// Rendezvous section of TOML config
@@ -2579,6 +2638,10 @@ impl ServerConfig {
 
         if let Some(budget) = toml.platform.self_enroll_mints_per_minute {
             config.platform.self_enroll_mints_per_minute = Some(budget);
+        }
+
+        if let Some(secs) = toml.platform.executor_svid_lifetime_secs {
+            config.platform.executor_svid_lifetime_secs = Some(secs);
         }
 
         if let Some(secs) = toml.platform.max_session_lifetime_secs {

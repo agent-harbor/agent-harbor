@@ -12,8 +12,9 @@
 //! the WebUI words them (`webui/shared/src/viewmodel/inbox-vm.ts`), so the
 //! two surfaces say the same thing about the same item.
 //!
-//! [`InboxApi`] is where the dashboard reads the inbox and changes a
-//! session's priority (`PATCH /api/v1/sessions/{id}`): the remote server's
+//! [`InboxApi`] is where the dashboard reads the inbox, changes a session's
+//! priority (`PATCH /api/v1/sessions/{id}`) and sends the focused card's
+//! viewing heartbeat (`PUT /api/v1/sessions/{id}/viewing`): the remote server's
 //! REST API, or the local daemon's, which merges its fleet's inboxes into its
 //! own.
 
@@ -27,7 +28,8 @@ use ah_rest_api_contract::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
-/// Where the dashboard reads the inbox and changes a session's priority.
+/// Where the dashboard reads the inbox, changes a session's priority and
+/// says which session the operator is looking at.
 #[async_trait]
 pub trait InboxApi: Send + Sync {
     /// The items waiting for the operator, in the server's order.
@@ -36,6 +38,11 @@ pub trait InboxApi: Send + Sync {
     /// Set `session_id`'s user-set priority.
     async fn set_priority(&self, session_id: &str, priority: SessionPriority)
     -> Result<(), String>;
+
+    /// Send `session_id`'s viewing heartbeat (`PUT /api/v1/sessions/{id}/viewing`,
+    /// `specs/REST-Service/API.md` § Viewing heartbeat): the operator is
+    /// looking at the session's waiting item, so the Manager holds it.
+    async fn viewing(&self, session_id: &str) -> Result<(), String>;
 }
 
 #[async_trait]
@@ -53,6 +60,10 @@ impl InboxApi for ah_rest_client::RestClient {
             .await
             .map(|_| ())
             .map_err(|error| error.to_string())
+    }
+
+    async fn viewing(&self, session_id: &str) -> Result<(), String> {
+        self.put_session_viewing(session_id).await.map_err(|error| error.to_string())
     }
 }
 

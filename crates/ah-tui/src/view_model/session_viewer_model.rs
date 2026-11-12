@@ -259,6 +259,12 @@ pub enum SessionViewerMouseAction {
     /// Click on the inbox segment's `‹` / `›` (LRK-AREQ7).
     InboxPrev,
     InboxNext,
+    /// Click on `N% ctx`: open the context breakdown popup
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3).
+    OpenContextBreakdown,
+    /// Click on the cost or the spending-rate segment: open the cost popup
+    /// (SVSB-AREQ6, SVSB-AREQ10).
+    OpenCostPopup,
 }
 
 /// What the live recorder's native status row shows besides the session
@@ -617,9 +623,15 @@ pub struct SessionViewerViewModel {
 
     /// Context-window usage percentage for the unified footer, propagated from
     /// the co-owned Agent Activity model by the switchable session loop (which is
-    /// the only component with a live token source). `None` when no token source
-    /// is attached (standalone native renders), which hides `Context: N%`.
+    /// the only component with a live usage source). `None` when no token source
+    /// is attached (standalone native renders), which hides `N% ctx`.
     pub footer_context_percent: Option<u8>,
+
+    /// The cost and spending-rate segments (SVSB-AREQ6, SVSB-AREQ10), set like
+    /// [`Self::footer_context_percent`] from the co-owned Agent Activity
+    /// model's usage source, each frame (the rate moves with the clock).
+    /// `None` hides both.
+    pub footer_cost: Option<crate::view_model::context_breakdown::CostSegment>,
 
     /// Whether the `?` keyboard-shortcut help modal is open. Mirrors the Agent
     /// Activity view so both views expose the same `?` help affordance.
@@ -754,6 +766,7 @@ impl SessionViewerViewModel {
             pending_seek: None,
             scrub_grid: None,
             footer_context_percent: None,
+            footer_cost: None,
             show_shortcut_help: false,
             moment_fs_correlation: Vec::new(),
         }
@@ -1777,8 +1790,8 @@ impl SessionViewerViewModel {
     }
 
     /// Context-window usage percentage for the unified footer, or `None` to hide
-    /// `Context: N%` (no token source attached). Set by the switchable session
-    /// loop from the co-owned Agent Activity model's live token usage.
+    /// `N% ctx` (no usage source attached). Set by the switchable session
+    /// loop from the co-owned Agent Activity model's `N% ctx` (LRC-AREQ3).
     pub fn footer_context_percent(&self) -> Option<u8> {
         self.footer_context_percent
     }
@@ -1786,6 +1799,19 @@ impl SessionViewerViewModel {
     /// Set (or clear) the unified footer's context percentage.
     pub fn set_footer_context_percent(&mut self, pct: Option<u8>) {
         self.footer_context_percent = pct;
+    }
+
+    /// The cost and spending-rate segments, or `None` to hide them.
+    pub fn footer_cost(&self) -> Option<&crate::view_model::context_breakdown::CostSegment> {
+        self.footer_cost.as_ref()
+    }
+
+    /// Set (or clear) the cost and spending-rate segments.
+    pub fn set_footer_cost(
+        &mut self,
+        cost: Option<crate::view_model::context_breakdown::CostSegment>,
+    ) {
+        self.footer_cost = cost;
     }
 
     /// Whether the `?` shortcut-help modal is open.

@@ -186,6 +186,7 @@ members = [
   # versioned price table. Leaf library shared by the proxy, recorder and server.
   "crates/ah-llm-cost",
   "crates/ah-llm-traffic",
+  "crates/ah-llm-usage",
   "crates/ah-local-db",
   "crates/ah-logging",
   # Agent loop detection for anti-halting system
@@ -268,6 +269,9 @@ members = [
   "crates/ah-proxy-ca-custody",
   # Recording and replay
   "crates/ah-recorder",
+  # Agent Session Supervision §6: the versioned recovery capability registry
+  # and structured resume recipes, a leaf crate every launch surface can share.
+  "crates/ah-recovery-capability",
   "crates/ah-remote-build",
   "crates/ah-remote-exec",
   # SDS20 Remote key holders: client/holder pairing, split read keys, the
@@ -463,7 +467,7 @@ exclude = ["PoC", "tests/agentharborfs-daemon-backstore-integration", "vendor"]
 resolver = "2"
 
 [workspace.package]
-version = "0.6.16"
+version = "0.6.17"
 # TODO: upgrade to "2024"
 edition = "2021"
 license = "AGPL-3.0-only"
@@ -581,6 +585,7 @@ ah-key-custody = { path = "./crates/ah-key-custody" }
 ah-lib-loader = { path = "./crates/ah-lib-loader" }
 ah-llm-cost = { path = "./crates/ah-llm-cost" }
 ah-llm-traffic = { path = "./crates/ah-llm-traffic" }
+ah-llm-usage = { path = "./crates/ah-llm-usage" }
 ah-local-db = { path = "./crates/ah-local-db" }
 ah-logging = { path = "./crates/ah-logging" }
 ah-loop-detector = { path = "./crates/ah-loop-detector" }
@@ -608,6 +613,7 @@ ah-project-materializer = { path = "./crates/ah-project-materializer" }
 ah-prompt-assembly = { path = "./crates/ah-prompt-assembly" }
 ah-proxy-ca-custody = { path = "./crates/ah-proxy-ca-custody" }
 ah-recorder = { path = "./crates/ah-recorder" }
+ah-recovery-capability = { path = "./crates/ah-recovery-capability" }
 ah-remote-build = { path = "./crates/ah-remote-build" }
 ah-remote-exec = { path = "./crates/ah-remote-exec" }
 ah-remote-holder = { path = "./crates/ah-remote-holder" }

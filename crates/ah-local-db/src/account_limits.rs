@@ -695,7 +695,15 @@ fn bind_values<'q>(query: AnyQuery<'q>, values: &'q WindowValues) -> AnyQuery<'q
 /// for the banked-reset row only, an equal `limit_value` (milestone AL27);
 /// and, for a 5-hour-limit marker row only, an equal `label`, its verdict
 /// (milestone AL48), so that a flip reaches the history and the other
-/// devices at once.
+/// devices at once; and a reading whose probe-ness differs (the setup-token
+/// probe's `source_detail` tag against the proxy's) is never a duplicate, so
+/// that every probe call reaches history, where the operator counts them
+/// (`specs/Account-Limits-Dashboard.md` § "Counting probe calls"). Two probes
+/// of equal values less than [`HISTORY_DEDUP_PERIOD_MS`] apart (a
+/// `min-interval` under ten minutes, or two devices probing one account) are
+/// still one history row, which that section says undercounts. The rule
+/// appends at most one row per window per probe call and one per flip back to
+/// the proxy.
 ///
 /// The banked-reset count changes only in `limit_value`, and rarely (a reset
 /// earned or spent), so a changed count is a new value: it reaches the
@@ -720,6 +728,8 @@ pub fn same_window_values(current: &WindowValues, incoming: &WindowValues) -> bo
             || current.label == incoming.label)
         && current.status == incoming.status
         && resets_match
+        && ah_account_limits::is_probe_source_detail(current.source_detail.as_deref())
+            == ah_account_limits::is_probe_source_detail(incoming.source_detail.as_deref())
 }
 
 /// Whether `error` is a unique-key violation, the signal of a lost race that

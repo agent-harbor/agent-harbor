@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: needs product decision
+  :status: decided (operator, 2026-11-10); implementation pending
   :recorded: 2026-11-05
   :observed_in: agent-harbor @ b69192bfa2 (agents)
   :area: crates/ah-rest-api-contract/src/direct_sessions.rs (DirectSessionRegistration), specs/REST-Service/API.md (PUT /api/v1/sessions/{id}/direct), specs/Auto-Daemonization.md AD-AREQ6, specs/Inbox-Prioritization.md § Cache Warmth
@@ -50,3 +50,18 @@
   - the same field in the API.md and AD-AREQ6 lists;
   - on the hub, the warmth tracker reads the field as the "serving
     account" input.
+
+* Decision (2026-11-10)
+
+  The operator decided that a direct-session registration may carry an
+  optional =authMode= (=subscription= or =api_key=). It is added to
+  =DirectSessionRegistration=, to its =identity()=, to API.md and to the
+  AD-AREQ6 lists. The registration does not carry the plan or the plan
+  state: the hub takes them from the account-limits ledger. A launch that
+  picked no account reports no mode, and its estimate stays unknown. The
+  mode is never inferred. This is written into
+  =specs/Auto-Daemonization.md= AD-AREQ6 and § AHR streaming upstream, into
+  =specs/REST-Service/API.md= under =PUT /api/v1/sessions/{id}/direct=, and
+  into =specs/Inbox-Prioritization.md= § Surface identification. One question
+  is still open there: which ledger account a direct session's plan is read
+  from.

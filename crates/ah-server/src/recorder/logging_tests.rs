@@ -138,7 +138,10 @@ async fn the_startup_pass_logs_each_session_it_stops() {
         tmp.path().to_path_buf(),
         Duration::ZERO,
     );
-    assert_eq!(restarted.mark_stale_recordings_stopped_for_tests().await, 2);
+    assert_eq!(
+        restarted.mark_stale_recordings_interrupted_for_tests().await,
+        2
+    );
 
     let stopped = log.lines("INFO", "event=\"daemon_startup_session_marked_stale\"");
     assert_eq!(stopped.len(), 2, "one line per session: {stopped:?}");
@@ -422,7 +425,10 @@ async fn a_revival_after_a_restart_is_logged() {
         tmp.path().to_path_buf(),
         Duration::from_secs(60),
     );
-    assert_eq!(restarted.mark_stale_recordings_stopped_for_tests().await, 1);
+    assert_eq!(
+        restarted.mark_stale_recordings_interrupted_for_tests().await,
+        1
+    );
     assert!(log.lines("INFO", "event=\"daemon_restart_session_adopted\"").is_empty());
 
     let socket = tmp.path().join("agg.sock");

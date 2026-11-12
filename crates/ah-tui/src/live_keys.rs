@@ -85,8 +85,11 @@ const fn follower(operation: KeyboardOperation, label: &'static str) -> LiveComm
 /// palette order: every command the session viewer's native view bound to a
 /// bare key before §6.0.5, except the ones that stayed the agent's (the
 /// arrows, `Tab`, `Enter`: `AGENT_PTY_PASSTHROUGH_OPERATIONS`) and `Esc`,
-/// which cancels leader mode. A follower is resolved against this table only,
-/// so a command missing here is unreachable in the live recorder. The
+/// which cancels leader mode; and the context breakdown
+/// (`keys:toggle-context-sidebar`, `specs/Session-Viewer-Status-Bar.md`
+/// SVSB-AREQ3), which opens its popup over the native view. A follower is
+/// resolved against this table only, so a command missing here is
+/// unreachable in the live recorder. The
 /// leader-mode status row lists the ones with a [`FollowerHint`], in this
 /// order (LRK-AREQ5: toggle, close, views, scroll).
 ///
@@ -118,6 +121,9 @@ pub const LIVE_RECORDER_COMMANDS: &[LiveCommand] = &[
     command(KeyboardOperation::ScrollDownThreeLines),
     command(KeyboardOperation::DraftNewTask),
     command(KeyboardOperation::ShowExecutionFollower),
+    command(KeyboardOperation::ToggleContextSidebar),
+    command(KeyboardOperation::ShowCostBreakdown),
+    command(KeyboardOperation::ToggleRealCost),
 ];
 
 /// The inbox commands, offered without the leader while an inbox source is
@@ -454,8 +460,16 @@ mod tests {
         let keymap = KeymapConfig::default();
         let without = palette_entries(&keymap, NO_INBOX);
         assert_eq!(without.len(), LIVE_RECORDER_COMMANDS.len());
+        // Every bound command is the leader and its key; the cost popup's
+        // two commands have no default key (SVSB-AREQ6 names none) and are
+        // listed with none.
         assert!(
-            without.iter().all(|e| e.keys.starts_with("Ctrl+^ ")),
+            without.iter().all(|e| e.keys.starts_with("Ctrl+^ ")
+                || (e.keys.is_empty()
+                    && matches!(
+                        e.operation,
+                        KeyboardOperation::ShowCostBreakdown | KeyboardOperation::ToggleRealCost
+                    ))),
             "{without:#?}"
         );
         let with = palette_entries(&keymap, ALL);

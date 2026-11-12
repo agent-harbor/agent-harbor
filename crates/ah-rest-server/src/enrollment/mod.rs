@@ -43,10 +43,6 @@ use self::tokens::BootstrapTokenIssuer;
 
 pub use self::managed::ManagedHostTokenMinter;
 
-/// Default TTL applied to issued SVID leaf certs (1 hour, matching the
-/// "≤ 1h" budget the verification test asserts on).
-pub const DEFAULT_SVID_TTL_SECS: i64 = 3600;
-
 /// Default TTL applied to minted bootstrap tokens.
 ///
 /// The spec caps these at 15 minutes (Executor-Enrollment.md §3.7); we
@@ -84,8 +80,12 @@ pub struct EnrollmentService {
     /// SAN URIs (e.g. `"example.org"` →
     /// `spiffe://example.org/ah/executor/<vm_id>`).
     pub trust_domain: String,
-    /// Issued-SVID TTL in seconds.
-    pub svid_ttl_secs: i64,
+    /// How long an issued SVID lives, in seconds; `None` (the default) issues
+    /// SVIDs that do not expire (`specs/Identity-Lifetimes.md`, operator
+    /// decision 2026-11-10). Revocation ends an identity either way. Set from
+    /// `platform.executor_svid_lifetime_secs`
+    /// ([`Self::with_svid_lifetime_secs`]).
+    pub svid_lifetime_secs: Option<i64>,
 }
 
 /// In-memory projection of one `issued_svids` row. Used by the
@@ -119,7 +119,7 @@ impl EnrollmentService {
             nomad_workload_verifier: Arc::new(GenericIidVerifier::new()),
             db,
             trust_domain: "ah.local".to_string(),
-            svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+            svid_lifetime_secs: None,
         }
     }
 
@@ -167,7 +167,7 @@ impl EnrollmentService {
             nomad_workload_verifier: Arc::new(GenericIidVerifier::new()),
             db,
             trust_domain,
-            svid_ttl_secs: DEFAULT_SVID_TTL_SECS,
+            svid_lifetime_secs: None,
         })
     }
 
@@ -184,6 +184,13 @@ impl EnrollmentService {
     /// handing the service to [`crate::state::AppState`].
     pub fn with_svid_issuer(mut self, svid_issuer: Arc<SvidIssuer>) -> Self {
         self.svid_issuer = svid_issuer;
+        self
+    }
+
+    /// Give issued SVIDs a lifetime of `lifetime_secs` (`None`: they do not
+    /// expire). See [`Self::svid_lifetime_secs`].
+    pub fn with_svid_lifetime_secs(mut self, lifetime_secs: Option<i64>) -> Self {
+        self.svid_lifetime_secs = lifetime_secs;
         self
     }
 

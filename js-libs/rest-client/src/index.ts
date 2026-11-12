@@ -448,6 +448,7 @@ export type {
   TaskSessionInfo,
   TaskSessionsResponse,
   SessionPromptRequest,
+  DeleteSessionRequest,
   SessionPromptResponse,
   // Task diff types
   TaskDiffResponse,

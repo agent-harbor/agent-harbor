@@ -2,6 +2,50 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Tests for dashboard selector workflows (repository path + branch modal).
+//!
+//! The repository and branch dialogs are instances of the picker (TPK-AREQ1 to
+//! TPK-AREQ5 of `specs/TUI-PRD.md`, "Picker Dialog"; milestone M13 of the
+//! status-row plan). The assertions that existed before pass unchanged except
+//! where the spec changed them. Those, and only those, are:
+//!
+//! - **The in-place restriction is now disabled rows with a reason.** The
+//!   branch dialog used to list only the checked-out branch in `in-place`
+//!   working copy mode, which is the default; it now lists the other branches
+//!   too, disabled with the reason of `specs/Task-Entry-TUI-PRD.md` §6.3.2, so
+//!   `Enter` on one of them chooses nothing (TPK-AREQ4).
+//!   `test_branch_modal_full_keyboard_workflow` chooses a branch other than the
+//!   checked-out one, so it now sets the working copy mode to `worktree`, where
+//!   every branch can be chosen. `test_branch_dialog_in_place_*` covers the
+//!   in-place behaviour itself.
+//! - **The fallback list is now fuzzy.** The typed-text fallback beside the
+//!   pickers filtered by substring only; it now uses the picker's matcher
+//!   (TPK-AREQ2), so a filter such as `ftr` finds subsequence matches there
+//!   too. No assertion of this file depended on the old behaviour.
+//! - **Mouse and keys of the picker.** A click on a row chooses that row of the
+//!   picker (it used to choose the row of the fallback list with the same
+//!   index), `Tab` moves focus between the filter and the list, and `j` and `k`
+//!   are text with focus on the filter (TPK-AREQ3). New tests below cover them.
+//!
+//! The dashboard rendering goldens of these dialogs are unchanged byte for
+//! byte (`tests/dashboard_view_render/*branch_selector_modal*`): the picker
+//! draws the dialogs as the selectors did. No golden line differs, so none is
+//! named here. The repository dialog has no golden; its row layout is the
+//! same function as the branch dialog's.
+//!
+//! Negative controls, each verified by breaking the code and watching the named
+//! test fail (the breakage was then reverted):
+//! - listing the in-place mode's other branches enabled fails
+//!   `test_branch_dialog_in_place_lists_other_branches_disabled_with_reason`;
+//! - the old generic substring fallback for the text-entry list beside the
+//!   picker fails `test_branch_dialog_ranks_ftr_by_the_pickers_matcher_and_enter_chooses_the_best_match`;
+//! - a repository dialog that filters by a rule of its own fails
+//!   `test_one_matcher_serves_both_dialogs_and_the_agent_selector` (and
+//!   `test_repository_dialog_click_chooses_the_clicked_row`).
+//!
+//! No mock is used for the dialogs: they run in the real `ViewModel`. The
+//! enumerators the module defines below are fixed-data enumerators standing in
+//! for the filesystem and git, which these tests do not exercise (the
+//! enumerators' own tests do).
 
 mod common;
 
@@ -11,9 +55,11 @@ use std::sync::Arc;
 use ah_core::{BranchesEnumerator, RepositoriesEnumerator};
 use ah_domain_types::{Branch, Repository};
 use ah_tui::settings::KeyboardOperation;
-use ah_tui::view_model::agents_selector_model::{FilteredOption, LaunchOptionsColumn, MouseAction};
+use ah_tui::view_model::agents_selector_model::{
+    AdvancedLaunchOptions, FilteredOption, LaunchOptionsColumn, MouseAction,
+};
 use ah_tui::view_model::task_entry::CardFocusElement;
-use ah_tui::view_model::{DashboardFocusState, ModalState, ModalType};
+use ah_tui::view_model::{DashboardFocusState, ModalState, ModalType, PickerFocus};
 use async_trait::async_trait;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -797,6 +843,10 @@ fn test_branch_modal_full_keyboard_workflow() {
     let mut vm = common::build_view_model_with_repos();
     vm.change_focus(DashboardFocusState::DraftTask(0));
 
+    // In the default `in-place` working copy mode only the checked-out branch can
+    // be chosen (TPK-AREQ4, listed in the header), and this test chooses another.
+    set_working_copy_mode(&mut vm, "worktree");
+
     // Record initial branch
     let initial_branch = vm.draft_cards[0].branch.clone();
     writeln!(log, "initial_branch={initial_branch}").expect("write log");
@@ -1020,4 +1070,526 @@ fn test_branch_modal_opens_via_mouse() {
     );
 
     tracing::info!("OK. Log: {log_hint}");
+}
+
+// ---------------------------------------------------------------------------
+// The dialogs as picker instances (TPK-AREQ1 to TPK-AREQ4)
+// ---------------------------------------------------------------------------
+
+/// Names used by the cross-dialog tests: `ftr` is a substring of `ftr-config`
+/// only, a subsequence of `fix/tracker`, `frozen-tree` and `feature/new-ui`
+/// (scores 35, 35, 30) and not in `main` or `zzz`.
+const NAMES: [&str; 6] = [
+    "main",
+    "feature/new-ui",
+    "fix/tracker",
+    "ftr-config",
+    "frozen-tree",
+    "zzz",
+];
+/// What the filter `ftr` lists over `NAMES`, best match first.
+const FTR_ORDER: [&str; 4] = ["ftr-config", "fix/tracker", "frozen-tree", "feature/new-ui"];
+
+fn set_working_copy_mode(vm: &mut ah_tui::view_model::ViewModel, mode: &str) {
+    vm.draft_cards[0].advanced_options = Some(AdvancedLaunchOptions {
+        working_copy_mode: mode.to_string(),
+        ..AdvancedLaunchOptions::default()
+    });
+}
+
+fn domain_branch(name: &str, is_current: bool) -> Branch {
+    Branch {
+        name: name.to_string(),
+        is_default: name == "main",
+        is_current,
+        is_protected: false,
+        state: "active".to_string(),
+        ahead_count: None,
+        behind_count: None,
+        tip_commit_time: None,
+        tip_commit_message: None,
+        last_commit: None,
+    }
+}
+
+fn repository(index: usize, name: &str) -> Repository {
+    Repository {
+        id: format!("repo-{index}"),
+        name: name.to_string(),
+        // Nothing of the path or URL may match `ftr` differently from the name.
+        path: format!("/p/{index}"),
+        url: String::new(),
+        default_branch: "main".to_string(),
+        last_accessed: 0,
+    }
+}
+
+fn type_text(vm: &mut ah_tui::view_model::ViewModel, text: &str) {
+    for ch in text.chars() {
+        assert!(vm.handle_char_input(ch), "typing {ch:?} into the dialog");
+    }
+}
+
+fn key(vm: &mut ah_tui::view_model::ViewModel, code: KeyCode) -> bool {
+    vm.handle_key_event(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+/// The labels of the rows the picker of the open repository or branch dialog shows.
+fn picker_labels(vm: &ah_tui::view_model::ViewModel) -> Vec<String> {
+    let picker = match vm.modal_state {
+        ModalState::RepositorySearch => vm.repository_selector.as_ref(),
+        ModalState::BranchSearch => vm.branch_selector.as_ref(),
+        other => panic!("no picker dialog open: {other:?}"),
+    }
+    .expect("the picker of the open dialog");
+    picker.visible_items().map(|item| item.label.clone()).collect()
+}
+
+/// The names the fallback list beside the picker holds.
+fn fallback_labels(vm: &ah_tui::view_model::ViewModel) -> Vec<String> {
+    vm.active_modal
+        .as_ref()
+        .expect("the modal beside the picker")
+        .filtered_options
+        .iter()
+        .filter_map(|opt| match opt {
+            FilteredOption::Option { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The dashboard with its modal overlay, as the event loop draws it
+/// (`view::render`, then `modals::render_modals`).
+fn render_with_modals(
+    vm: &mut ah_tui::view_model::ViewModel,
+    width: u16,
+    height: u16,
+) -> ratatui::buffer::Buffer {
+    use ah_tui::view::{HitTestRegistry, ViewCache, modals, render};
+
+    let theme = ah_tui::theme::Theme::default();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+        .expect("terminal");
+    let mut cache = ViewCache::default();
+    let mut hits = HitTestRegistry::<MouseAction>::new();
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            render(frame, vm, &mut cache, &mut hits, &theme);
+            modals::render_modals(frame, vm, area, &theme, &mut hits);
+        })
+        .expect("render");
+    terminal.backend().buffer().clone()
+}
+
+fn vm_with_branches(names: &[&str], current: &str) -> ah_tui::view_model::ViewModel {
+    let mut vm = common::build_view_model();
+    vm.available_branches = names.iter().map(|n| domain_branch(n, *n == current)).collect();
+    vm.change_focus(DashboardFocusState::DraftTask(0));
+    vm.draft_cards[0].repository = "/tmp/example-repo".to_string();
+    // Every branch can be chosen, as outside the in-place mode.
+    set_working_copy_mode(&mut vm, "worktree");
+    vm
+}
+
+fn vm_with_repositories(names: &[&str]) -> ah_tui::view_model::ViewModel {
+    let mut vm = common::build_view_model();
+    vm.raw_repositories = names.iter().enumerate().map(|(i, n)| repository(i, n)).collect();
+    vm.available_repositories = names.iter().map(|n| n.to_string()).collect();
+    vm.repository_display_to_info = vm
+        .raw_repositories
+        .iter()
+        .map(|r| (r.name.clone(), (r.path.clone(), r.id.clone())))
+        .collect();
+    vm.change_focus(DashboardFocusState::DraftTask(0));
+    vm
+}
+
+/// A dashboard whose agent multi-selector is open over models with these names
+/// (one agent group, so the rows are comparable with the other dialogs').
+fn vm_with_agent_selector(names: &[&str]) -> ah_tui::view_model::ViewModel {
+    use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+    use std::collections::HashMap;
+
+    let mut vm = common::build_view_model();
+    vm.available_models = names
+        .iter()
+        .map(|name| AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: name.to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: Some(name.to_string()),
+            acp_stdio_launch_command: None,
+            tier: None,
+        })
+        .collect();
+    vm.change_focus(DashboardFocusState::DraftTask(0));
+    vm.open_modal(ModalState::ModelSearch);
+    vm
+}
+
+/// The names of the rows of the agent multi-selector (headers left out).
+fn agent_selector_labels(vm: &ah_tui::view_model::ViewModel) -> Vec<String> {
+    fallback_labels(vm).into_iter().map(|text| text.trim().to_string()).collect()
+}
+
+/// The name of the row the agent multi-selector's highlight is on.
+fn agent_selector_highlighted(vm: &ah_tui::view_model::ViewModel) -> String {
+    let modal = vm.active_modal.as_ref().expect("the agent selector");
+    match &modal.filtered_options[modal.selected_index] {
+        FilteredOption::Option { text, .. } => text.trim().to_string(),
+        FilteredOption::Separator { label } => format!("header {label:?}"),
+    }
+}
+
+/// `ftr` lists `fix/tracker` and `feature/new-ui` with `f`, `t` and `r`
+/// highlighted (TPK-AREQ2), best match first, and `Enter` chooses the first.
+#[test]
+fn test_branch_dialog_ranks_ftr_by_the_pickers_matcher_and_enter_chooses_the_best_match() {
+    let (mut log, log_path) = common::create_test_log("branch_dialog_ftr");
+    let mut vm = vm_with_branches(&NAMES, "main");
+    vm.open_modal(ModalState::BranchSearch);
+
+    // Vacuity guard: before typing, every branch is listed, so the filter is
+    // what hides `main` and `zzz`.
+    assert_eq!(picker_labels(&vm).len(), NAMES.len());
+
+    type_text(&mut vm, "ftr");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+    assert_eq!(
+        picker_labels(&vm),
+        FTR_ORDER,
+        "picker rows for `ftr` (log: {log_hint})"
+    );
+
+    // The highlighted ranges: f, t and r of the first subsequence match.
+    let picker = vm.branch_selector.as_ref().unwrap();
+    assert_eq!(
+        picker.rows()[0].label_ranges,
+        vec![(0, 3)],
+        "ftr-config: the substring"
+    );
+    assert_eq!(
+        picker.rows()[1].label_ranges,
+        vec![(0, 1), (4, 6)],
+        "fix/tracker: f, tr"
+    );
+    assert_eq!(
+        picker.rows()[3].label_ranges,
+        vec![(0, 1), (3, 4), (5, 6)],
+        "feature/new-ui"
+    );
+
+    // The typed-text fallback beside the picker ranks the same way (it used to
+    // filter by substring and would list `ftr-config` alone).
+    assert_eq!(
+        fallback_labels(&vm),
+        FTR_ORDER,
+        "fallback list (log: {log_hint})"
+    );
+
+    // Enter chooses the highlighted best match; focus returns to the description.
+    assert!(vm.handle_keyboard_operation(
+        KeyboardOperation::ActivateCurrentItem,
+        &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    ));
+    assert_eq!(vm.draft_cards[0].branch, "ftr-config", "(log: {log_hint})");
+    assert_eq!(vm.modal_state, ModalState::None);
+    assert_eq!(
+        vm.draft_cards[0].focus_element,
+        CardFocusElement::TaskDescription
+    );
+}
+
+/// One matcher serves the repository dialog, the branch dialog and the agent
+/// multi-selector: the same fixture, run through each, ranks identically.
+#[test]
+fn test_one_matcher_serves_both_dialogs_and_the_agent_selector() {
+    let mut repositories = vm_with_repositories(&NAMES);
+    repositories.open_modal(ModalState::RepositorySearch);
+    let mut branches = vm_with_branches(&NAMES, "main");
+    branches.open_modal(ModalState::BranchSearch);
+
+    // Vacuity guard: all six are listed before the filter narrows them.
+    assert_eq!(picker_labels(&repositories).len(), NAMES.len());
+    assert_eq!(picker_labels(&branches).len(), NAMES.len());
+
+    type_text(&mut repositories, "ftr");
+    type_text(&mut branches, "ftr");
+    let from_repositories = picker_labels(&repositories);
+    let from_branches = picker_labels(&branches);
+    let mut agents = vm_with_agent_selector(&NAMES);
+    type_text(&mut agents, "ftr");
+    let from_agents = agent_selector_labels(&agents);
+
+    assert_eq!(from_repositories, FTR_ORDER, "repository dialog");
+    assert_eq!(
+        from_repositories, from_branches,
+        "the two dialogs rank the fixture alike"
+    );
+    assert_eq!(
+        from_repositories, from_agents,
+        "the agent multi-selector ranks it alike too"
+    );
+}
+
+/// In `in-place` working copy mode the branch dialog lists the other branches,
+/// disabled with the reason of Task-Entry-TUI-PRD.md §6.3.2 (TPK-AREQ4).
+#[test]
+fn test_branch_dialog_in_place_lists_other_branches_disabled_with_reason() {
+    let (mut log, log_path) = common::create_test_log("branch_dialog_in_place");
+    let mut vm = vm_with_branches(&["main", "develop", "feature/auth"], "main");
+    set_working_copy_mode(&mut vm, "in-place");
+    vm.draft_cards[0].branch = "main".to_string();
+    vm.open_modal(ModalState::BranchSearch);
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    let picker = vm.branch_selector.as_ref().expect("the branch picker");
+    let rows: Vec<(String, Option<String>)> = picker
+        .visible_items()
+        .map(|item| (item.label.clone(), item.disabled_reason.clone()))
+        .collect();
+    let reason = Some("in-place mode works on the checked-out branch".to_string());
+    assert_eq!(
+        rows,
+        vec![
+            ("main".to_string(), None),
+            ("develop".to_string(), reason.clone()),
+            ("feature/auth".to_string(), reason),
+        ],
+        "rows in in-place mode (log: {log_hint})"
+    );
+    assert_eq!(picker.options().title, "Branch Selection (In-Place Mode)");
+    assert_eq!(
+        picker.highlighted_item().unwrap().label,
+        "main",
+        "the highlight starts on the checked-out branch"
+    );
+
+    // The reason shows in the dialog's hint line while the highlight rests on a
+    // disabled branch (rendered through the dashboard).
+    let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+    assert!(vm.handle_keyboard_operation(KeyboardOperation::MoveToNextLine, &down));
+    assert_eq!(
+        vm.branch_selector.as_ref().unwrap().highlighted_item().unwrap().label,
+        "develop"
+    );
+    let buffer = render_with_modals(&mut vm, 100, 28);
+    let screen: String = (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol().to_string())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        screen.contains("in-place mode works on the checked-out branch"),
+        "the hint line names the reason (log: {log_hint})\n{screen}"
+    );
+
+    // Enter on the disabled branch chooses nothing and the dialog stays open ...
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(vm.handle_keyboard_operation(KeyboardOperation::ActivateCurrentItem, &enter));
+    assert_eq!(
+        vm.modal_state,
+        ModalState::BranchSearch,
+        "(log: {log_hint})"
+    );
+    assert_eq!(vm.draft_cards[0].branch, "main");
+
+    // ... and so does a click on it.
+    vm.perform_mouse_action(MouseAction::ModalSelectOption(1));
+    assert_eq!(
+        vm.modal_state,
+        ModalState::BranchSearch,
+        "(log: {log_hint})"
+    );
+    assert_eq!(vm.draft_cards[0].branch, "main");
+
+    // The checked-out branch can still be chosen.
+    assert!(vm.handle_keyboard_operation(KeyboardOperation::MoveToPreviousLine, &down));
+    assert!(vm.handle_keyboard_operation(KeyboardOperation::ActivateCurrentItem, &enter));
+    assert_eq!(vm.modal_state, ModalState::None, "(log: {log_hint})");
+    assert_eq!(vm.draft_cards[0].branch, "main");
+}
+
+/// A click on a row of the repository dialog chooses that row of the picker,
+/// whatever the order of the typed-text list beside it.
+#[test]
+fn test_repository_dialog_click_chooses_the_clicked_row() {
+    let mut vm = vm_with_repositories(&NAMES);
+    vm.open_modal(ModalState::RepositorySearch);
+    type_text(&mut vm, "ftr");
+    assert_eq!(picker_labels(&vm), FTR_ORDER);
+
+    // The third row of the picker is `frozen-tree` (index 2), not what the
+    // unfiltered list beside it has third.
+    vm.perform_mouse_action(MouseAction::ModalSelectOption(2));
+    assert_eq!(
+        vm.draft_cards[0].repository, "/p/4",
+        "frozen-tree is the fifth repository"
+    );
+    assert_eq!(vm.modal_state, ModalState::None);
+}
+
+/// `j` is text while the filter has focus; after `Tab` it moves the highlight
+/// and `/` returns to the filter (TPK-AREQ3).
+#[test]
+fn test_dialog_tab_moves_focus_and_j_is_text_only_in_the_filter() {
+    let mut vm = vm_with_branches(&NAMES, "main");
+    vm.open_modal(ModalState::BranchSearch);
+
+    assert!(key(&mut vm, KeyCode::Char('j')));
+    assert_eq!(
+        vm.branch_selector.as_ref().unwrap().filter(),
+        "j",
+        "j is text with focus on the filter"
+    );
+    assert_eq!(vm.active_modal.as_ref().unwrap().input_value, "j");
+    assert!(key(&mut vm, KeyCode::Backspace));
+    assert_eq!(vm.branch_selector.as_ref().unwrap().filter(), "");
+
+    // Tab moves focus to the list; there j and k move the highlight.
+    assert!(key(&mut vm, KeyCode::Tab));
+    assert!(key(&mut vm, KeyCode::Char('j')));
+    assert_eq!(vm.branch_selector.as_ref().unwrap().highlight(), 1);
+    assert!(key(&mut vm, KeyCode::Char('j')));
+    assert!(key(&mut vm, KeyCode::Char('k')));
+    assert_eq!(vm.branch_selector.as_ref().unwrap().highlight(), 1);
+    assert_eq!(
+        vm.branch_selector.as_ref().unwrap().filter(),
+        "",
+        "no j or k reached the filter"
+    );
+
+    // `/` returns focus to the filter; Home, End and PageDown move the highlight.
+    assert!(key(&mut vm, KeyCode::Char('/')));
+    assert!(key(&mut vm, KeyCode::End));
+    assert_eq!(
+        vm.branch_selector.as_ref().unwrap().highlight(),
+        NAMES.len() - 1
+    );
+    assert!(key(&mut vm, KeyCode::Home));
+    assert_eq!(vm.branch_selector.as_ref().unwrap().highlight(), 0);
+    assert!(key(&mut vm, KeyCode::PageDown));
+    assert_eq!(
+        vm.branch_selector.as_ref().unwrap().highlight(),
+        NAMES.len() - 1,
+        "a page stops at the end"
+    );
+    assert!(key(&mut vm, KeyCode::Char('j')));
+    assert_eq!(
+        vm.branch_selector.as_ref().unwrap().filter(),
+        "j",
+        "j is text again after `/`"
+    );
+}
+
+/// The agent multi-selector takes the picker's filter, focus and list keys; its
+/// counts stay its own (TPK-AREQ1 table, "Agent multi-selector").
+#[test]
+fn test_agent_selector_takes_the_pickers_focus_and_list_keys() {
+    let mut vm = vm_with_agent_selector(&NAMES);
+    assert_eq!(
+        vm.agent_selector_focus,
+        PickerFocus::Filter,
+        "the filter has focus on opening"
+    );
+
+    // With focus on the filter, j is text.
+    assert!(key(&mut vm, KeyCode::Char('j')));
+    assert_eq!(vm.active_modal.as_ref().unwrap().input_value, "j");
+    assert!(key(&mut vm, KeyCode::Backspace));
+    assert_eq!(vm.active_modal.as_ref().unwrap().input_value, "");
+
+    // Tab moves focus to the list: j and k move the highlight (over models, not
+    // the group header) and are not text.
+    assert!(key(&mut vm, KeyCode::Tab));
+    assert_eq!(vm.agent_selector_focus, PickerFocus::List);
+    let first = agent_selector_highlighted(&vm);
+    assert!(key(&mut vm, KeyCode::Char('j')));
+    let second = agent_selector_highlighted(&vm);
+    assert_ne!(first, second);
+    assert!(key(&mut vm, KeyCode::Char('j')));
+    assert!(key(&mut vm, KeyCode::Char('k')));
+    assert_eq!(agent_selector_highlighted(&vm), second);
+    assert_eq!(
+        vm.active_modal.as_ref().unwrap().input_value,
+        "",
+        "no j or k reached the filter"
+    );
+    // Other characters and Backspace are not text with focus on the list.
+    assert!(key(&mut vm, KeyCode::Char('x')));
+    assert!(key(&mut vm, KeyCode::Backspace));
+    assert_eq!(vm.active_modal.as_ref().unwrap().input_value, "");
+
+    // End and Home go to the last and the first model.
+    assert!(key(&mut vm, KeyCode::End));
+    assert_eq!(agent_selector_highlighted(&vm), "zzz");
+    assert!(key(&mut vm, KeyCode::Home));
+    assert_eq!(agent_selector_highlighted(&vm), "main");
+
+    // `/` returns to the filter, where typing filters (and ranks) again.
+    assert!(key(&mut vm, KeyCode::Char('/')));
+    assert_eq!(vm.agent_selector_focus, PickerFocus::Filter);
+    type_text(&mut vm, "ftr");
+    assert_eq!(agent_selector_labels(&vm), FTR_ORDER);
+
+    // The counts are the selector's own: Right still raises the highlighted count.
+    let count_of = |vm: &ah_tui::view_model::ViewModel, name: &str| -> usize {
+        match &vm.active_modal.as_ref().unwrap().modal_type {
+            ModalType::AgentSelection { options, .. } => {
+                options.iter().find(|o| o.name == name).expect("the model").count
+            }
+            other => panic!("not the agent selector: {other:?}"),
+        }
+    };
+    let name = agent_selector_highlighted(&vm);
+    assert_eq!(name, "ftr-config", "the best match is highlighted");
+    let before = count_of(&vm, &name);
+    assert!(key(&mut vm, KeyCode::Right));
+    assert_eq!(count_of(&vm, &name), before + 1);
+}
+
+/// The characters the filter matched are highlighted in the agent
+/// multi-selector as in every picker (TPK-AREQ2).
+#[test]
+fn test_agent_selector_highlights_the_matched_characters() {
+    let mut vm = vm_with_agent_selector(&NAMES);
+    type_text(&mut vm, "ftr");
+    let buffer = render_with_modals(&mut vm, 100, 28);
+    let yellow_bold = |cell: &ratatui::buffer::Cell| {
+        cell.fg == ratatui::style::Color::Yellow
+            && cell.modifier.contains(ratatui::style::Modifier::BOLD)
+    };
+    // Per row of the screen: the highlighted characters of the rows that hold a model name.
+    let mut highlighted_per_row: Vec<(String, String)> = Vec::new();
+    for y in 0..buffer.area.height {
+        let text: String =
+            (0..buffer.area.width).map(|x| buffer[(x, y)].symbol().to_string()).collect();
+        let marked: String = (0..buffer.area.width)
+            .filter(|&x| yellow_bold(&buffer[(x, y)]))
+            .map(|x| buffer[(x, y)].symbol().to_string())
+            .collect();
+        if !marked.is_empty() {
+            highlighted_per_row.push((text, marked));
+        }
+    }
+    // Four models match; the first row is the highlighted one (underlined, not yellow),
+    // so three rows carry yellow characters: f, tr / f, tr / f, t, r.
+    let marked: Vec<&str> = highlighted_per_row.iter().map(|(_, m)| m.as_str()).collect();
+    assert_eq!(
+        marked,
+        vec!["ftr", "ftr", "ftr"],
+        "{highlighted_per_row:#?}"
+    );
+    assert!(highlighted_per_row[0].0.contains("fix/tracker"));
+    assert!(highlighted_per_row[1].0.contains("frozen-tree"));
+    assert!(highlighted_per_row[2].0.contains("feature/new-ui"));
 }

@@ -15,7 +15,12 @@ the crate our change touches, `gamma` depends on it, `beta` is unrelated. The
 remote rejects a push on demand, which stands in for losing the race to
 another pusher; a second clone plays that other pusher. Every push compiles
 into a fresh target directory, so cargo's `Checking <crate>` lines name
-exactly the crates the gate asked clippy to lint.
+exactly the crates the gate asked clippy to lint. `RetryNarrowingTests` push
+the same way in a fixture shaped like the repository where it once defeated
+the narrowing (a run-time `..` path, a dev-dependency chain), and
+`DecisionReportTests` with the repository's own hook configuration, whose
+report shows the gate's decision on a passing push too.
+`CompileTimeReaderTests` pin which `..` literals count as compile-time reads.
 """
 
 from __future__ import annotations
@@ -57,7 +62,12 @@ EXTRA = "pub fn extra() -> i32 {\n    2\n}\n"
 EXTRA_LINT = "pub fn extra() -> i32 {\n    return 2;\n}\n"
 LINT = re.compile(r"needless[-_]return")
 CHECKING = re.compile(r"Checking (\w+) v0\.1\.0")
-ALL = {"alpha", "beta", "gamma"}
+#: Untouched crates. A selection of half the lintable members or more lints
+#: the whole workspace (scripts/hooks/clippy-scope.py, PROMOTION_SHARE), so
+#: without them alpha and its dependent gamma (2 of 3) would lint everything
+#: and a narrowed run could not be told from a full one.
+SPARES = ("delta", "epsilon", "zeta", "eta")
+ALL = {"alpha", "beta", "gamma", *SPARES}
 
 #: The scripts the hook entry runs, copied into the fixture from this checkout.
 #: `dev-bin/cargo` is not on the fixture's PATH; it is there so that a push
@@ -65,6 +75,7 @@ ALL = {"alpha", "beta", "gamma"}
 HOOK_SCRIPTS = (
     "scripts/hooks/clippy-scope.py",
     "scripts/hooks/clippy-push-gate.py",
+    "scripts/hooks/cargo_disk_guard.py",
     "scripts/check-cargo-subcommand-toolchain.sh",
     "dev-bin/cargo",
 )
@@ -281,6 +292,82 @@ class HookInputTests(unittest.TestCase):
         self.assertIn(".pre-commit-config.yaml", gate.HOOK_INPUTS)
 
 
+class CompileTimeReaderTests(unittest.TestCase):
+    """Which `..` literals in a member's sources count as reads at compile time.
+
+    A literal counts when it is an argument of a macro that may read a file,
+    or of an attribute. One that only builds a path at run time does not: the
+    repository's `Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")` once
+    made 13 members, ah-cli among them, read every file under `crates/`, so
+    every incoming Rust change selected them all (issue #688).
+    """
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="clippy-push-gate-readers-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        patcher = mock.patch.dict(os.environ, scrubbed_git_env(), clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.gate = load_gate()
+        self.scope = self.gate._load_scope()
+        # The gate runs git in its own checkout; here that is the fixture.
+        root_patch = mock.patch.object(self.gate, "ROOT", self.tmp)
+        root_patch.start()
+        self.addCleanup(root_patch.stop)
+        from scripts.test_clippy_scope import fixture_metadata
+
+        self.metadata = fixture_metadata(self.tmp, {"user": {"dir": "crates/user"}})
+        self.packages = self.scope.packages_from_metadata(self.metadata)
+
+    def reads(self, line: str) -> set[str]:
+        """What `user` reads at compile time when its source holds ``line``."""
+
+        source = self.tmp / "crates" / "user" / "src" / "lib.rs"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text(f"pub fn f() {{\n    {line}\n}}\n")
+        git = ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"]
+        subprocess.run([*git, "init", "-q"], cwd=self.tmp, check=True)
+        subprocess.run([*git, "add", "-A"], cwd=self.tmp, check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "fixture"], cwd=self.tmp, check=True)
+        tree = subprocess.run(
+            ["git", "rev-parse", "HEAD^{tree}"], cwd=self.tmp, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        readers = self.gate.compile_time_readers(self.tmp, self.metadata, self.packages, tree)
+        return {target for reader in readers if reader.package == "user" for target in reader.targets}
+
+    def test_a_path_built_at_run_time_next_to_env_is_not_a_read(self) -> None:
+        self.assertEqual(self.reads('let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");'), set())
+
+    def test_a_dotdot_in_a_printed_message_is_not_a_read(self) -> None:
+        self.assertEqual(self.reads('println!("Test 2: \\".\\" and \\"..\\" resolve correctly");'), set())
+
+    def test_a_dotdot_in_an_assertion_is_not_a_read(self) -> None:
+        self.assertEqual(self.reads('assert_eq!(sanitize("../.."), "buffer");'), set())
+
+    def test_a_dotdot_in_a_trailing_comment_is_not_a_read(self) -> None:
+        self.assertEqual(self.reads('let x = 1; // include_str!("../../shared/x.txt")'), set())
+
+    def test_an_include_through_concat_and_env_is_still_a_read(self) -> None:
+        line = 'let _ = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../shared/x.txt"));'
+        self.assertIn("crates/shared/x.txt", self.reads(line))
+
+    def test_a_macro_not_known_to_only_format_is_still_a_read(self) -> None:
+        self.assertIn("assets", self.reads('let _ = embed_dir!("../../../assets");'))
+
+    def test_an_attribute_is_still_a_read(self) -> None:
+        self.assertIn("web/dist", self.reads('#[folder = "../../../web/dist"] struct Assets;'))
+
+    def test_an_include_split_over_lines_is_a_read(self) -> None:
+        # rustfmt puts a long path on its own line; a line-by-line scan, which
+        # wanted a macro on the literal's line, never saw these reads.
+        self.assertIn("crates/shared/multi.txt", self.reads('let _ = include_str!(\n        "../../shared/multi.txt"\n    );'))
+        line = 'let _ = include_str!(\n        concat!(env!("CARGO_MANIFEST_DIR"), "/../shared/y.json"));'
+        self.assertIn("crates/shared/y.json", self.reads(line))
+
+    def test_a_path_built_at_run_time_over_lines_is_not_a_read(self) -> None:
+        self.assertEqual(self.reads('let root = Path::new(env!("CARGO_MANIFEST_DIR"))\n        .join("../..");'), set())
+
+
 class MetadataFailureTests(unittest.TestCase):
     """What the gate tells the user when `cargo metadata` fails."""
 
@@ -385,8 +472,13 @@ class MetadataFailureTests(unittest.TestCase):
         self.assertEqual(self.hint(""), "cargo metadata failed with no error output")
 
 
-class PushGateTests(unittest.TestCase):
-    """The real pre-push hook, through `git push`, in a three-crate workspace."""
+class PushGateFixture:
+    """The real pre-push hook, through `git push`, in a seven-crate workspace.
+
+    A mixin: each test class built on it adds its tests, and may change the
+    seeded files (``seed_overrides``) and the hook configuration
+    (``hook_config``).
+    """
 
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="clippy-push-gate-e2e-"))
@@ -432,7 +524,17 @@ class PushGateTests(unittest.TestCase):
         seed = self.tmp / "seed"
         seed.mkdir()
         files = {
-            "Cargo.toml": '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n',
+            # `schema` is a non-member under vendor/, patched in by path as the
+            # workspace patches agent-client-protocol-schema; delta compiles
+            # it. `unused` is a non-member no member compiles.
+            "Cargo.toml": (
+                '[workspace]\nmembers = ["crates/*"]\nexclude = ["vendor"]\nresolver = "2"\n\n'
+                '[patch.crates-io]\nschema = { path = "vendor/schema" }\n'
+            ),
+            "vendor/schema/Cargo.toml": '[package]\nname = "schema"\nversion = "0.4.0"\nedition = "2021"\n',
+            "vendor/schema/src/lib.rs": CLEAN,
+            "vendor/unused/Cargo.toml": '[package]\nname = "unused"\nversion = "0.1.0"\nedition = "2021"\n',
+            "vendor/unused/src/lib.rs": CLEAN,
             "crates/alpha/Cargo.toml": '[package]\nname = "alpha"\nversion = "0.1.0"\nedition = "2021"\n',
             "crates/beta/Cargo.toml": '[package]\nname = "beta"\nversion = "0.1.0"\nedition = "2021"\n',
             "crates/gamma/Cargo.toml": (
@@ -445,8 +547,21 @@ class PushGateTests(unittest.TestCase):
             "shared/extra.in": EXTRA,
             "crates/alpha/src/notes.rs": "// Not a module of alpha.\n",
             "crates/gamma/src/lib.rs": GAMMA,
+            **{
+                path: text
+                for name in SPARES
+                for path, text in (
+                    (
+                        f"crates/{name}/Cargo.toml",
+                        f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n'
+                        + ('\n[dependencies]\nschema = "0.4"\n' if name == "delta" else ""),
+                    ),
+                    (f"crates/{name}/src/lib.rs", CLEAN),
+                )
+            },
             ".gitignore": "/target/\n",
             ".pre-commit-config.yaml": self.hook_config(),
+            **self.seed_overrides(),
         }
         for relative, text in files.items():
             self.write(seed, relative, text)
@@ -465,6 +580,11 @@ class PushGateTests(unittest.TestCase):
         self.other = self.clone("other")
 
     # -- fixture helpers ---------------------------------------------------
+
+    def seed_overrides(self) -> dict[str, str]:
+        """Seeded files that replace or add to the default fixture's."""
+
+        return {}
 
     def hook_config(self) -> str:
         """The repository's `clippy-workspace` hook, alone, verbose so a pass shows its output."""
@@ -535,6 +655,9 @@ class PushGateTests(unittest.TestCase):
     def cache_dir(self) -> Path:
         common = self.git(self.us, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
         return Path(common) / "ah-clippy-push-gate"
+
+class PushGateTests(PushGateFixture, unittest.TestCase):
+    """The gate's rules, through `git push`, in the default fixture."""
 
     # -- the gate ----------------------------------------------------------
 
@@ -609,6 +732,23 @@ class PushGateTests(unittest.TestCase):
         status, output, linted = self.push()
         self.assertEqual(status, 0, output)
         self.assertEqual(linted, {"alpha", "gamma"}, output)
+
+    def test_a_widened_selection_of_half_the_members_lints_the_whole_workspace(self) -> None:
+        # The crate selection takes alpha, gamma and delta (3 of 7); beta's
+        # compile-time read of body.in widens it to 4 of 7.
+        self.change_ours_and_lose_the_race()
+        self.other_pushes(
+            {
+                "crates/alpha/src/extra.rs": CLEAN,
+                "crates/delta/src/lib.rs": "pub fn value() -> i32 {\n    3\n}\n",
+                "crates/beta/src/body.in": "pub fn value() -> i32 {\n    3\n}\n",
+            }
+        )
+        self.rebase_onto_remote()
+        status, output, linted = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertIn("whole workspace", output)
+        self.assertEqual(linted, ALL, output)
 
     def test_a_conflict_resolved_by_hand_lints_the_whole_workspace(self) -> None:
         self.change_ours_and_lose_the_race()
@@ -778,6 +918,21 @@ class PushGateTests(unittest.TestCase):
         self.assertIn("notes.rs", output)
         self.assertIn("beta", linted, output)
 
+    def test_a_push_changing_only_a_vendored_path_dependency_lints(self) -> None:
+        # delta compiles vendor/schema through the [patch]. The push touches
+        # a `.rs` path, so it lints the whole workspace.
+        self.commit(self.us, {"vendor/schema/src/lib.rs": "pub fn value() -> i32 {\n    7\n}\n"}, "vendored fix")
+        status, output, linted = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertEqual(linted, ALL, output)
+
+    def test_a_push_changing_only_a_crate_no_member_compiles_lints_nothing(self) -> None:
+        self.commit(self.us, {"vendor/unused/src/lib.rs": NEEDLESS_RETURN}, "unused crate")
+        status, output, linted = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertEqual(linted, set(), output)
+        self.assertIn("nothing to lint", output)
+
     def test_a_push_changing_no_file_a_crate_compiles_lints_nothing(self) -> None:
         self.commit(self.us, {"docs/notes.md": "notes\n"}, "docs")
         # The working tree is not what is pushed; that does not matter when
@@ -787,9 +942,10 @@ class PushGateTests(unittest.TestCase):
         self.assertEqual(status, 0, output)
         self.assertEqual(linted, set(), output)
         self.assertIn("nothing to lint", output)
-        # Nothing was checked, so nothing is recorded as passed.
+        # Nothing was checked, so nothing is recorded as passed (the push's
+        # report, which this fixture has no hook to print, is not a pass).
         cache = self.cache_dir()
-        self.assertEqual(sorted(cache.iterdir()) if cache.exists() else [], [], output)
+        self.assertEqual(sorted(cache.glob("*.json")) if cache.exists() else [], [], output)
 
     def test_a_push_of_a_ref_other_than_head_is_not_read_as_reaching_nothing(self) -> None:
         # The pushed `beta` includes shared/extra.in; the checked-out one does
@@ -864,6 +1020,7 @@ class PushGateTests(unittest.TestCase):
         for relative in (
             ".pre-commit-config.yaml",
             "scripts/hooks/clippy-push-gate.py",
+            "scripts/hooks/cargo_disk_guard.py",
             "scripts/hooks/clippy-scope.py",
             "scripts/check-cargo-subcommand-toolchain.sh",
             "dev-bin/cargo",
@@ -993,6 +1150,457 @@ class PushGateTests(unittest.TestCase):
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
         self.assertEqual(set(CHECKING.findall(output)), ALL, output)
+
+
+#: The id of the pre-push hook that runs the gate's stale-submodule check.
+STALE_HOOK_ID = "submodule-checkout-current"
+STALE_FIX = "git submodule update --init platform"
+OPT_IN_DOC = ROOT / "docs" / "contributors" / "how-to-fix-pre-commit-issues.md"
+
+
+def documented_opt_in() -> str:
+    """The `sh` block of the contributor docs that opts in to `submodule.recurse`."""
+
+    blocks = re.findall(r"^```sh\n(.*?)^```$", OPT_IN_DOC.read_text(encoding="utf-8"), re.M | re.S)
+    found = [block for block in blocks if "submodule.recurse true" in block]
+    if len(found) != 1:
+        raise AssertionError(f"exactly one `sh` block of {OPT_IN_DOC.name} is expected to opt in, found {len(found)}")
+    return found[0]
+
+
+def repository_hook(config_text: str, hook_id: str) -> dict:
+    config = yaml.safe_load(config_text)
+    hooks = [hook for repo in config["repos"] for hook in repo.get("hooks", []) if hook.get("id") == hook_id]
+    if len(hooks) != 1:
+        raise AssertionError(f"exactly one `{hook_id}` hook is expected, found {len(hooks)}")
+    return hooks[0]
+
+
+#: A member that builds a path at run time next to a macro, as dozens of the
+#: repository's sources do: not a compile-time read of anything.
+RUNTIME_PATH = (
+    "pub fn repository() -> std::path::PathBuf {\n"
+    '    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")\n'
+    "}\n"
+)
+
+
+class RetryNarrowingTests(PushGateFixture, unittest.TestCase):
+    """A retry after a clean rebase or merge lints only the incoming change, in the repository's shape.
+
+    The default fixture lacks two things the repository has, and each made
+    every retry lint about as much as the whole workspace (issue #688):
+    `epsilon` builds a path at run time with a `..` literal next to `env!`,
+    which was read as compiling every file under `crates/`, and `zeta`
+    dev-depends on `beta` while `eta` depends on `zeta`, an edge the closure
+    followed on to `eta`. An incoming change to `beta` selects `beta` and
+    `zeta`, whose tests compile it; it selected four of the seven members,
+    which the promotion share turns into the whole workspace.
+    """
+
+    def seed_overrides(self) -> dict[str, str]:
+        return {
+            "crates/epsilon/src/lib.rs": RUNTIME_PATH,
+            "crates/zeta/Cargo.toml": (
+                '[package]\nname = "zeta"\nversion = "0.1.0"\nedition = "2021"\n\n'
+                '[dev-dependencies]\nbeta = { path = "../beta" }\n'
+            ),
+            "crates/eta/Cargo.toml": (
+                '[package]\nname = "eta"\nversion = "0.1.0"\nedition = "2021"\n\n'
+                '[dependencies]\nzeta = { path = "../zeta" }\n'
+            ),
+        }
+
+    INCOMING = {"crates/beta/src/body.in": "pub fn value() -> i32 {\n    3\n}\n"}
+
+    def test_a_clean_rebase_retry_lints_only_the_incoming_crate_and_its_test_users(self) -> None:
+        self.change_ours_and_lose_the_race()
+        self.other_pushes(self.INCOMING)
+        self.rebase_onto_remote()
+        status, output, linted = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertEqual(linted, {"beta", "zeta"}, output)
+
+    def test_a_clean_merge_retry_lints_only_the_incoming_crate_and_its_test_users(self) -> None:
+        self.change_ours_and_lose_the_race()
+        self.other_pushes(self.INCOMING)
+        self.git(self.us, "pull", "-q", "--no-rebase", "--no-edit")
+        status, output, linted = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertEqual(linted, {"beta", "zeta"}, output)
+
+    def test_a_merge_retry_narrows_when_the_remote_moved_again_before_the_push(self) -> None:
+        # The remote's new tip is not in our clone, so prek reports the base
+        # of our oldest commit not yet pushed as the remote side, not the tip we
+        # merged; the merge's own parent still is that tip.
+        self.change_ours_and_lose_the_race()
+        self.other_pushes(self.INCOMING)
+        self.git(self.us, "pull", "-q", "--no-rebase", "--no-edit")
+        self.other_pushes({"docs/notes.md": "Another session's notes.\n"})
+        status, output, linted = self.push()
+        self.assertNotEqual(status, 0, "the remote moved, so git rejects the push after the hook")
+        self.assertEqual(linted, {"beta", "zeta"}, output)
+        self.assertIn("clean merge of", output)
+
+
+class DecisionReportTests(PushGateFixture, unittest.TestCase):
+    """Every push shows what the gate decided, with the repository's own hook configuration.
+
+    prek shows a hook's output only when the hook fails or is `verbose`, and
+    `clippy-workspace` is not (a passing lint would print every crate cargo
+    checked), so a push whose lint passed and that the remote then rejected
+    showed no decision at all (issue #688). The `clippy-push-gate-report`
+    hook, verbose, prints the decision and how long clippy took.
+    """
+
+    def hook_config(self) -> str:
+        config = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"))
+        wanted = ("clippy-workspace", "clippy-push-gate-report")
+        hooks = [hook for repo in config["repos"] for hook in repo.get("hooks", []) if hook.get("id") in wanted]
+        self.assertEqual([hook["id"] for hook in hooks], list(wanted), "the report must run after the lint")
+        return yaml.safe_dump({"repos": [{"repo": "local", "hooks": hooks}]}, sort_keys=False)
+
+    def test_a_passing_lint_of_a_rejected_push_shows_the_decision_and_the_time(self) -> None:
+        self.commit(self.us, {"crates/alpha/src/lib.rs": "pub fn value() -> i32 {\n    2\n}\n"}, "our change")
+        status, output, _ = self.push(lose_race=True)
+        self.assertNotEqual(status, 0, output)
+        self.assertIn("-> whole workspace", output)
+        self.assertRegex(output, r"clippy-push-gate: clippy passed on the whole workspace in \d+ s")
+
+    def test_a_narrowed_retry_shows_why_and_what_it_linted(self) -> None:
+        self.change_ours_and_lose_the_race()
+        self.other_pushes({"crates/beta/src/lib.rs": "pub fn value() -> i32 {\n    3\n}\n"})
+        self.rebase_onto_remote()
+        status, output, _ = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertIn("is the clean merge of", output)
+        self.assertRegex(output, r"clippy-push-gate: clippy passed on 1 package\(s\) in \d+ s")
+
+    def test_a_skipped_retry_shows_why(self) -> None:
+        self.change_ours_and_lose_the_race()
+        status, output, _ = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertIn("already passed with these lint inputs", output)
+
+    def change_ours_and_lose_the_race(self) -> None:
+        # The repository's `clippy-workspace` is not verbose, so a passing
+        # lint names no crate here; that it ran is in the report.
+        self.commit(self.us, {"crates/alpha/src/lib.rs": "pub fn value() -> i32 {\n    2\n}\n"}, "our change")
+        status, output, _ = self.push(lose_race=True)
+        self.assertNotEqual(status, 0, output)
+        self.assertIn("cannot lock ref", output)
+
+
+class StalePlatformCheckoutTests(unittest.TestCase):
+    """A rebase that moves the `platform` pin, then a push, through the real hooks.
+
+    `git rebase` and `git pull --rebase` leave a submodule's checkout where it
+    was unless `submodule.recurse` is set, so after a rebase onto a commit that
+    moves the pin the working tree differs from HEAD at `platform`. The
+    clippy gate then lints the whole workspace against the old sources and
+    records nothing; prek shows a passing hook's output only on failure, so
+    the gate's own lines say so to nobody. The repository's
+    `submodule-checkout-current` hook (verbose, so prek prints it on a pass)
+    says it, and names the command; the push still goes through.
+
+    No cargo is involved: the fixture's `.pre-commit-config.yaml` holds only
+    that hook, and the gate's plan is run directly.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="clippy-push-gate-submodule-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        home = self.tmp / "home"
+        home.mkdir()
+        global_config = self.tmp / "gitconfig"
+        # Submodules are cloned from local paths, which git refuses by default.
+        global_config.write_text('[protocol "file"]\n\tallow = always\n', encoding="utf-8")
+        env = scrubbed_git_env()
+        env.pop("GITHUB_ACTIONS", None)
+        env.update(
+            {
+                "HOME": str(home),
+                "XDG_CACHE_HOME": str(home / ".cache"),
+                "NO_COLOR": "1",
+                "GIT_CONFIG_GLOBAL": str(global_config),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_AUTHOR_NAME": "Fixture",
+                "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+                "GIT_COMMITTER_NAME": "Fixture",
+                "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+                "GIT_EDITOR": "true",
+            }
+        )
+        self.env = env
+        self.prek = _tool("prek")
+
+        # The platform repository and the superproject's remote.
+        self.platform_remote = self.tmp / "platform.git"
+        self.git(self.tmp, "init", "-q", "--bare", "-b", "main", str(self.platform_remote))
+        self.platform_dev = self.tmp / "platform-dev"
+        self.git(self.tmp, "clone", "-q", str(self.platform_remote), str(self.platform_dev))
+        self.write(self.platform_dev, "README", "platform one\n")
+        self.git(self.platform_dev, "add", "-A")
+        self.git(self.platform_dev, "commit", "-q", "-m", "platform one")
+        self.git(self.platform_dev, "push", "-q", "origin", "HEAD:refs/heads/main")
+
+        self.remote = self.tmp / "remote.git"
+        self.git(self.tmp, "init", "-q", "--bare", "-b", "agents", str(self.remote))
+        seed = self.tmp / "seed"
+        self.git(self.tmp, "init", "-q", "-b", "agents", str(seed))
+        # The repository's hook as it is configured. A checkout without it
+        # (the tests' red run) gets a hook that does nothing, so its pushes
+        # still go through and the missing warning is what fails.
+        config_text = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+        if f"id: {STALE_HOOK_ID}\n" in config_text:
+            hooks = [repository_hook(config_text, STALE_HOOK_ID)]
+        else:
+            hooks = [{"id": "nothing", "name": "nothing", "entry": "true", "language": "system",
+                      "always_run": True, "pass_filenames": False, "stages": ["pre-push"]}]
+        self.write(seed, ".pre-commit-config.yaml", yaml.safe_dump({"repos": [{"repo": "local", "hooks": hooks}]}, sort_keys=False))
+        for relative in HOOK_SCRIPTS:
+            if (ROOT / relative).exists():
+                (seed / relative).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / relative, seed / relative)
+        self.write(seed, "notes.txt", "one\n")
+        self.git(seed, "submodule", "add", "-q", str(self.platform_remote), "platform")
+        self.git(seed, "add", "-A")
+        self.git(seed, "commit", "-q", "-m", "fixture")
+        self.git(seed, "push", "-q", "--no-verify", str(self.remote), "agents")
+
+        self.us = self.clone("us")
+        self.sh(self.us, self.prek, "install", "--hook-type", "pre-push")
+        self.other = self.clone("other")
+
+    # -- helpers -----------------------------------------------------------
+
+    @staticmethod
+    def write(repo: Path, relative: str, text: str) -> None:
+        path = repo / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def sh(self, cwd: Path, *argv: str, check: bool = True, env: dict[str, str] | None = None):
+        result = subprocess.run(list(argv), cwd=cwd, env=env or self.env, capture_output=True, text=True, timeout=300)
+        if check and result.returncode != 0:
+            self.fail(f"{argv} failed ({result.returncode}):\n{result.stdout}\n{result.stderr}")
+        return result
+
+    def git(self, cwd: Path, *args: str, check: bool = True):
+        return self.sh(cwd, "git", *args, check=check)
+
+    def clone(self, name: str) -> Path:
+        path = self.tmp / name
+        self.git(self.tmp, "clone", "-q", "-b", "agents", str(self.remote), str(path))
+        self.git(path, "submodule", "update", "-q", "--init", "platform")
+        return path
+
+    def head(self, repo: Path) -> str:
+        return self.git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    def other_moves_the_pin(self) -> str:
+        """Platform gets a new commit and another session pushes a pin to it; returns it."""
+
+        self.write(self.platform_dev, "README", "platform two\n")
+        self.git(self.platform_dev, "commit", "-q", "-am", "platform two")
+        self.git(self.platform_dev, "push", "-q", "origin", "HEAD:refs/heads/main")
+        new_pin = self.head(self.platform_dev)
+        platform = self.other / "platform"
+        self.git(platform, "fetch", "-q", "origin")
+        self.git(platform, "checkout", "-q", new_pin)
+        self.git(self.other, "add", "platform")
+        self.git(self.other, "commit", "-q", "-m", "move the platform pin")
+        self.git(self.other, "push", "-q", "--no-verify", "origin", "agents")
+        return new_pin
+
+    def our_change_rebased_onto_the_new_pin(self) -> tuple[str, str]:
+        """Our commit, then `git pull --rebase` onto the moved pin; returns (old, new) pins."""
+
+        old_pin = self.head(self.us / "platform")
+        new_pin = self.other_moves_the_pin()
+        self.write(self.us, "notes.txt", "ours\n")
+        self.git(self.us, "commit", "-q", "-am", "our change")
+        self.git(self.us, "pull", "-q", "--rebase", "origin", "agents")
+        return old_pin, new_pin
+
+    def push(self) -> tuple[int, str]:
+        result = self.sh(self.us, "git", "push", "origin", "HEAD:refs/heads/agents", check=False)
+        return result.returncode, result.stdout + result.stderr
+
+    def plan(self) -> subprocess.CompletedProcess[str]:
+        env = {**self.env, "PRE_COMMIT_FROM_REF": "origin/agents", "PRE_COMMIT_TO_REF": "HEAD"}
+        return self.sh(
+            self.us, sys.executable, "scripts/hooks/clippy-push-gate.py", "plan", "--", "workspace", env=env
+        )
+
+    # -- tests ---------------------------------------------------------------
+
+    def test_the_repository_runs_the_check_on_every_push_and_shows_its_output(self) -> None:
+        hook = repository_hook((ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"), STALE_HOOK_ID)
+        self.assertIn("scripts/hooks/clippy-push-gate.py", hook["entry"])
+        self.assertEqual(hook.get("stages"), ["pre-push"])
+        self.assertTrue(hook.get("always_run"))
+        # prek prints a passing hook's output only when the hook is verbose.
+        self.assertTrue(hook.get("verbose"))
+
+    def test_control_a_rebase_leaves_platform_at_the_old_pin(self) -> None:
+        old_pin, new_pin = self.our_change_rebased_onto_the_new_pin()
+        self.assertNotEqual(old_pin, new_pin)
+        self.assertEqual(self.head(self.us / "platform"), old_pin)
+        self.assertEqual(self.git(self.us, "rev-parse", "HEAD:platform").stdout.strip(), new_pin)
+        self.assertEqual(self.git(self.us, "status", "--porcelain").stdout, " M platform\n")
+
+    def test_the_push_warns_visibly_and_still_goes_through(self) -> None:
+        old_pin, new_pin = self.our_change_rebased_onto_the_new_pin()
+        status, output = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertIn("WARNING", output)
+        self.assertIn(STALE_FIX, output)
+        self.assertIn(f"platform is checked out at {old_pin[:12]}", output)
+        self.assertIn(f"HEAD pins {new_pin[:12]}", output)
+        self.assertEqual(self.git(self.remote, "rev-parse", "agents").stdout.strip(), self.head(self.us))
+
+    def test_the_named_command_clears_the_warning(self) -> None:
+        self.our_change_rebased_onto_the_new_pin()
+        self.git(self.us, *STALE_FIX.split()[1:])
+        self.assertEqual(self.git(self.us, "status", "--porcelain").stdout, "")
+        status, output = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertNotIn(STALE_FIX, output)
+        self.assertNotIn("WARNING", output)
+
+    def opt_in(self, *, earlier_push_section: bool = False, cwd: Path | None = None) -> None:
+        """The opt-in docs/contributors/how-to-fix-pre-commit-issues.md gives, run as written.
+
+        The installer sets neither key (scripts/test_install_git_hooks.py,
+        `SubmoduleRecurseConfigTests`). With `earlier_push_section`, the
+        repository's `.git/config` already has a `[push]` section, where a
+        plain `git config push.recurseSubmodules no` would land: ahead of the
+        new `[submodule]` section, so git would read submodule.recurse last.
+        It runs under `sh -eu`, as a script that copies it would: a step that
+        stops it after `submodule.recurse` leaves every push pushing
+        `platform`. ``cwd`` is where it runs (the checkout by default).
+        """
+
+        if earlier_push_section:
+            self.git(self.us, "config", "--local", "push.followTags", "false")
+        self.sh(cwd or self.us, "sh", "-euc", documented_opt_in())
+        # git reads both keys, and the later one decides the push.
+        order = self.git(self.us, "config", "--get-regexp", r"^(submodule\.recurse|push\.recursesubmodules)$").stdout
+        self.assertEqual(order.splitlines()[-1:], ["push.recursesubmodules no"], order)
+
+    def pushes_an_unpushed_platform_pin(self) -> tuple[int, str, bool]:
+        """Pin a platform commit its remote lacks and push; returns (status, output, platform remote moved)."""
+
+        platform = self.us / "platform"
+        self.git(platform, "commit", "-q", "--allow-empty", "-m", "not for the platform remote")
+        self.git(self.us, "add", "platform")
+        self.git(self.us, "commit", "-q", "-m", "pin an unpushed platform commit")
+        before = self.git(self.platform_remote, "for-each-ref").stdout
+        status, output = self.push()
+        return status, output, self.git(self.platform_remote, "for-each-ref").stdout != before
+
+    def test_with_the_opt_in_the_rebase_moves_platform_and_nothing_warns(self) -> None:
+        self.opt_in()
+        _, new_pin = self.our_change_rebased_onto_the_new_pin()
+        self.assertEqual(self.head(self.us / "platform"), new_pin)
+        self.assertEqual(self.git(self.us, "status", "--porcelain").stdout, "")
+        status, output = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertNotIn("WARNING", output)
+
+    def test_with_the_opt_in_a_push_does_not_push_platform(self) -> None:
+        # submodule.recurse alone makes `git push` push the commits the pin
+        # needs, from platform's detached HEAD to its remote's branch.
+        self.opt_in()
+        status, output, moved = self.pushes_an_unpushed_platform_pin()
+        self.assertEqual(status, 0, output)
+        self.assertNotIn("Pushing submodule", output)
+        self.assertFalse(moved, output)
+
+    def test_with_the_opt_in_and_an_earlier_push_section_a_push_does_not_push_platform(self) -> None:
+        self.opt_in(earlier_push_section=True)
+        status, output, moved = self.pushes_an_unpushed_platform_pin()
+        self.assertEqual(status, 0, output)
+        self.assertNotIn("Pushing submodule", output)
+        self.assertFalse(moved, output)
+
+    def test_the_opt_in_from_a_linked_worktree_subdirectory_keeps_the_push(self) -> None:
+        # The repository's local configuration is the one its linked
+        # worktrees share; the opt-in has to write that one from anywhere.
+        worktree = self.tmp / "linked"
+        self.git(self.us, "worktree", "add", "-q", "-b", "linked", str(worktree))
+        (worktree / "sub").mkdir()
+        self.opt_in(earlier_push_section=True, cwd=worktree / "sub")
+        self.assertEqual(self.git(self.us, "config", "--local", "--get", "submodule.recurse").stdout.strip(), "true")
+        status, output, moved = self.pushes_an_unpushed_platform_pin()
+        self.assertEqual(status, 0, output)
+        self.assertNotIn("Pushing submodule", output)
+        self.assertFalse(moved, output)
+
+    def test_control_two_plain_settings_after_a_push_section_recurse_the_push(self) -> None:
+        # Why the documented opt-in does not simply run `git config` twice:
+        # push.recurseSubmodules goes into the existing [push] section, the new
+        # [submodule] section follows it, and git reads submodule.recurse last.
+        # Setting push.recurseSubmodules=no ahead of a later opt-in, as an
+        # installer could, ends the same way.
+        self.git(self.us, "config", "--local", "push.followTags", "false")
+        self.git(self.us, "config", "--local", "push.recurseSubmodules", "no")
+        self.git(self.us, "config", "--local", "submodule.recurse", "true")
+        status, output, moved = self.pushes_an_unpushed_platform_pin()
+        self.assertTrue(status != 0 or moved or "Pushing submodule" in output, output)
+        self.assertIn("platform", output)
+
+    def test_an_uninitialised_submodule_is_not_reported_as_stale(self) -> None:
+        # A fresh clone that never ran `git submodule update --init` has an
+        # empty `platform` directory: absent, not at the wrong commit, and
+        # nothing the push lints reads from it.
+        fresh = self.tmp / "fresh"
+        self.git(self.tmp, "clone", "-q", "-b", "agents", str(self.remote), str(fresh))
+        self.sh(fresh, self.prek, "install", "--hook-type", "pre-push")
+        self.other_moves_the_pin()
+        self.write(fresh, "notes.txt", "fresh\n")
+        self.git(fresh, "commit", "-q", "-am", "a change from a fresh clone")
+        self.git(fresh, "pull", "-q", "--rebase", "origin", "agents")
+        self.assertEqual(list((fresh / "platform").iterdir()), [])
+        result = self.sh(fresh, "git", "push", "origin", "HEAD:refs/heads/agents", check=False)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("Passed", output)
+        self.assertNotIn("WARNING", output)
+        self.assertNotIn(STALE_FIX, output)
+
+    def test_a_repository_without_submodules_or_commits_gets_no_warning(self) -> None:
+        bare = self.tmp / "plain"
+        self.git(self.tmp, "init", "-q", "-b", "agents", str(bare))
+        for relative in HOOK_SCRIPTS:
+            (bare / relative).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / relative, bare / relative)
+        check = [sys.executable, "scripts/hooks/clippy-push-gate.py", "warn-stale-submodules"]
+        # An unborn HEAD, then a commit with no gitlink and no .gitmodules.
+        for _ in range(2):
+            result = self.sh(bare, *check)
+            self.assertEqual((result.stdout, result.stderr), ("", ""))
+            self.git(bare, "add", "-A")
+            self.git(bare, "commit", "-q", "--allow-empty", "-m", "no submodules")
+
+    def test_an_ordinary_edit_is_not_reported_as_a_stale_submodule(self) -> None:
+        self.write(self.us, "notes.txt", "committed\n")
+        self.git(self.us, "commit", "-q", "-am", "our change")
+        self.write(self.us, "notes.txt", "edited, not committed\n")
+        status, output = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertNotIn("WARNING", output)
+        self.assertNotIn(STALE_FIX, output)
+
+    def test_the_gate_names_the_stale_submodule_and_keeps_its_plan(self) -> None:
+        old_pin, new_pin = self.our_change_rebased_onto_the_new_pin()
+        result = self.plan()
+        # The plan is what it was: the whole workspace, not recorded.
+        self.assertEqual(result.stdout.strip(), "- --workspace", result.stderr)
+        self.assertIn(f"platform is checked out at {old_pin[:12]}", result.stderr)
+        self.assertIn(STALE_FIX, result.stderr)
+        self.assertIn("the working tree differs from HEAD -> whole workspace, not recorded", result.stderr)
 
 
 if __name__ == "__main__":

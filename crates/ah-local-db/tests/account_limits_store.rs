@@ -3845,3 +3845,195 @@ async fn test_al39_a_database_before_the_hub_view_tables_has_no_roster_or_status
             .is_empty()
     );
 }
+
+// ---------------------------------------------------------------------------
+// Counting the setup-token probe's calls
+// ---------------------------------------------------------------------------
+
+/// The counting queries the spec documents (`specs/Account-Limits-Dashboard.md`
+/// § "Counting probe calls"), one per dialect. A probe stamps every window it
+/// reads with the one `observed_at_raw_ms` of the call, so a call is a
+/// distinct `(device_id, observed_at_raw_ms)`.
+const PROBE_CALLS_SQLITE: &str = "SELECT account_id, date(observed_at_ms / 1000, 'unixepoch') AS day, \
+COUNT(DISTINCT device_id || ':' || observed_at_raw_ms) AS probe_calls \
+FROM account_limit_observations WHERE source_detail = 'setup-token-probe' \
+GROUP BY account_id, day ORDER BY account_id, day";
+const PROBE_CALLS_POSTGRES: &str = "SELECT account_id, to_char(to_timestamp(observed_at_ms / 1000) AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day, \
+COUNT(DISTINCT device_id || ':' || observed_at_raw_ms) AS probe_calls \
+FROM account_limit_observations WHERE source_detail = 'setup-token-probe' \
+GROUP BY account_id, day ORDER BY account_id, day";
+
+/// A reading of `kind` made by the probe (`proxy_header`, tagged
+/// `setup-token-probe`), with the values of [`observation`].
+fn probe_reading(
+    account_id: &str,
+    kind: WindowKind,
+    used_percent: f64,
+    reset_at_ms: i64,
+    observed_at_ms: i64,
+) -> WindowObservation {
+    let mut reading = observation(
+        account_id,
+        kind,
+        WindowStatus::Ok,
+        Some(used_percent),
+        Some(reset_at_ms),
+        observed_at_ms,
+    );
+    reading.values.source_detail = Some(ah_account_limits::SETUP_TOKEN_PROBE_SOURCE_DETAIL.into());
+    reading
+}
+
+async fn probe_calls(db: &Database, org_account_prefix: &str) -> Vec<(String, String, i64)> {
+    let sql = match db.backend() {
+        ah_local_db::DatabaseBackend::Sqlite => PROBE_CALLS_SQLITE,
+        ah_local_db::DatabaseBackend::Postgres => PROBE_CALLS_POSTGRES,
+    };
+    sqlx::query(sql)
+        .fetch_all(db.pool())
+        .await
+        .expect("the documented counting query runs")
+        .iter()
+        .map(|row| {
+            (
+                row.try_get::<String, _>("account_id").expect("account"),
+                row.try_get::<String, _>("day").expect("day"),
+                row.try_get::<i64, _>("probe_calls").expect("count"),
+            )
+        })
+        .filter(|(account, _, _)| account.starts_with(org_account_prefix))
+        .collect()
+}
+
+async fn exercise_probe_counting(log: &mut TestLog, db: &Database) {
+    let store = AccountLimitStore::new(db.pool());
+    let org = fresh("org");
+    // Accounts unique to this run: the PostgreSQL cluster is shared.
+    let prefix = fresh("claude:probe-count");
+    let probed = format!("{prefix}-probed");
+    let proxied = format!("{prefix}-proxied");
+    let reset = NOW + 3 * HOUR_MS;
+    let weekly_reset = NOW + 4 * 24 * HOUR_MS;
+
+    // The proxy sees the probed account's traffic, then a probe reads the
+    // very same values 5 minutes later: inside the deduplication period, yet
+    // a probe call must reach history or it cannot be counted.
+    let proxy_reading = observation(
+        &probed,
+        WindowKind::Rolling5h,
+        WindowStatus::Ok,
+        Some(41.0),
+        Some(reset),
+        NOW,
+    );
+    store.record_observation(&org, &proxy_reading, None, NOW).await.expect("proxy");
+    for (call, at) in [NOW + 5 * MINUTE_MS, NOW + 20 * MINUTE_MS].into_iter().enumerate() {
+        // Each call reads two windows, stamped with the call's one time.
+        for (kind, used, window_reset) in [
+            (WindowKind::Rolling5h, 41.0, reset),
+            (WindowKind::Weekly, 10.0, weekly_reset),
+        ] {
+            let reading = probe_reading(&probed, kind, used, window_reset, at);
+            let outcome = store.record_observation(&org, &reading, None, at).await.expect("probe");
+            assert!(
+                matches!(
+                    outcome,
+                    RecordOutcome::Recorded {
+                        appended_local_seq: Some(_),
+                        ..
+                    }
+                ),
+                "probe call {call} ({kind:?}) reaches history: {outcome:?}"
+            );
+        }
+    }
+    // The other direction: the proxy reads the very values the last probe
+    // recorded, a minute later. It is not a duplicate either, so the history
+    // says who read what; and it is never counted as a probe call.
+    let after_probe = observation(
+        &probed,
+        WindowKind::Rolling5h,
+        WindowStatus::Ok,
+        Some(41.0),
+        Some(reset),
+        NOW + 21 * MINUTE_MS,
+    );
+    let outcome = store
+        .record_observation(&org, &after_probe, None, NOW + 21 * MINUTE_MS)
+        .await
+        .expect("proxy after probe");
+    assert!(
+        matches!(
+            outcome,
+            RecordOutcome::Recorded {
+                appended_local_seq: Some(_),
+                ..
+            }
+        ),
+        "a proxy reading after a probe reaches history: {outcome:?}"
+    );
+
+    // The proxy's own traffic on another account, many readings: never counted.
+    for index in 0..5i64 {
+        let at = NOW + index * 11 * MINUTE_MS;
+        let reading = observation(
+            &proxied,
+            WindowKind::Rolling5h,
+            WindowStatus::Ok,
+            Some(index as f64),
+            Some(reset),
+            at,
+        );
+        store.record_observation(&org, &reading, None, at).await.expect("proxy traffic");
+    }
+
+    let counted = probe_calls(db, &prefix).await;
+    log.record(format!("probe calls per account per day: {counted:?}"));
+    assert_eq!(
+        counted.len(),
+        1,
+        "only the probed account has probe rows: {counted:?}"
+    );
+    assert_eq!(counted[0].0, probed);
+    assert_eq!(counted[0].1, "2027-01-15", "the UTC day of NOW");
+    assert_eq!(counted[0].2, 2, "two probe calls, each of two windows");
+
+    // The proxy rows are still there, under their own tag.
+    let proxy_rows: i64 = sqlx::query(&format!(
+        "SELECT COUNT(*) AS n FROM account_limit_observations \
+         WHERE account_id = '{proxied}' AND source_detail = 'anthropic-ratelimit-unified'"
+    ))
+    .fetch_one(db.pool())
+    .await
+    .expect("proxy rows")
+    .try_get("n")
+    .expect("n");
+    assert_eq!(proxy_rows, 5);
+}
+
+#[tokio::test]
+async fn test_probe_calls_are_countable_per_account_per_day_on_both_backends() {
+    let mut log = TestLog::new("account-limits-probe-count");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite = open_sqlite(&dir.path().join("daemon.sqlite")).await;
+    exercise_probe_counting(&mut log, &sqlite).await;
+    let postgres = open_postgres().await;
+    exercise_probe_counting(&mut log, &postgres).await;
+}
+
+/// The queries the operator reads are the ones tested: both spellings appear
+/// verbatim (whitespace-normalised) in the spec.
+#[test]
+fn test_the_spec_documents_the_tested_counting_queries() {
+    let spec = include_str!("../../../specs/Account-Limits-Dashboard.md");
+    let normalise = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let spec = normalise(spec);
+    for query in [PROBE_CALLS_SQLITE, PROBE_CALLS_POSTGRES] {
+        // The spec spells the query without the trailing ORDER BY terms'
+        // line breaks only; compare the normalised text.
+        assert!(
+            spec.contains(&normalise(query)),
+            "the spec does not contain the tested query: {query}"
+        );
+    }
+}

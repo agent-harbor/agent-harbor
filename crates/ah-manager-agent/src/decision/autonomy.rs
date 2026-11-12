@@ -157,6 +157,28 @@ impl AutonomyCurve {
         None
     }
 
+    /// The first point after `elapsed` at which the curve changes shape: the
+    /// end of its defer window or the end of its ramp. The evaluation
+    /// scheduler re-plans an item that deferred at this point
+    /// (`specs/Manager-Agent.md` § The evaluation scheduler, "An evaluation
+    /// that defers"). A curve without a ramp steps to its plateau just after
+    /// the defer window, so its one change is the millisecond after it. `None`
+    /// for a flat curve (`initial` equals `plateau`, after clamping), past the
+    /// last change, or beyond `Duration`'s range.
+    pub fn next_change_after(&self, elapsed: Duration) -> Option<Duration> {
+        let initial = self.initial.clamp(0.0, 1.0);
+        let plateau = self.plateau.clamp(0.0, 1.0);
+        if !(initial.is_finite() && plateau.is_finite()) || initial == plateau {
+            return None;
+        }
+        let changes = if self.ramp.is_zero() {
+            [self.defer_for.checked_add(Duration::from_millis(1)), None]
+        } else {
+            [Some(self.defer_for), self.defer_for.checked_add(self.ramp)]
+        };
+        changes.into_iter().flatten().find(|change| *change > elapsed)
+    }
+
     /// The effective bias for `elapsed_ms` milliseconds of elapsed time (the
     /// wire form the per-request decision state carries).
     pub fn bias_at_ms(&self, elapsed_ms: u64) -> f64 {
@@ -229,6 +251,33 @@ mod tests {
         approx(
             c.bias_at_ms(2 * 60 * 60 * 1000),
             c.bias_at(Duration::from_secs(2 * 60 * 60)),
+        );
+    }
+
+    #[test]
+    fn next_change_is_the_end_of_the_defer_window_then_of_the_ramp() {
+        let c = AutonomyCurve::default_curve();
+        let hour = Duration::from_secs(60 * 60);
+        assert_eq!(c.next_change_after(Duration::ZERO), Some(hour));
+        assert_eq!(c.next_change_after(hour), Some(3 * hour), "strictly after");
+        assert_eq!(c.next_change_after(2 * hour), Some(3 * hour));
+        assert_eq!(c.next_change_after(3 * hour), None, "past the plateau");
+        assert_eq!(
+            AutonomyCurve::flat(0.5).next_change_after(Duration::ZERO),
+            None
+        );
+        let step = AutonomyCurve {
+            ramp: Duration::ZERO,
+            ..c
+        };
+        assert_eq!(
+            step.next_change_after(hour),
+            Some(hour + Duration::from_millis(1)),
+            "a step curve changes just after its defer window"
+        );
+        assert_eq!(
+            step.next_change_after(hour + Duration::from_millis(1)),
+            None
         );
     }
 
