@@ -959,6 +959,15 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         ],
     },
     CoveredPtySource {
+        // `ah agent record --headless` types its initial input into a stand-in
+        // agent on the recorder's real PTY.
+        path: "crates/ah-cli/tests/recorder_initial_input_waits_for_the_prompt.rs",
+        filter_fragments: &[
+            "package(ah-cli)",
+            "binary(recorder_initial_input_waits_for_the_prompt)",
+        ],
+    },
+    CoveredPtySource {
         // `run_ah_on_pty` drives the held-login prompts on an openpty pair.
         path: "crates/ah-cli/tests/held_login_custody_e2e.rs",
         filter_fragments: &[
