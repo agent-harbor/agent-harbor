@@ -1590,6 +1590,24 @@ cap on an estimate's lifetime when it has one: a longer estimate acts at `acting
 2026-11-12). `acting-bias` applies only to re-planning an item after an evaluation that deferred; the
 first evaluation is always at the acting point.
 
+`manager.self-answer` is an experiment, off by default (operator decision, 2026-11-12;
+[Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler), "The
+Manager's own waits"):
+
+```toml
+[manager]
+self-answer = false   # true: the baseline Manager may answer its forks' questions
+```
+
+- **Flag**: `--manager-self-answer`. **ENV**: `AH_MANAGER_SELF_ANSWER`.
+- **Precedence**: the standard chain; the server and the daemon read it from the host's layers.
+
+The Manager's own questions, from the canonical session and from its forks, go to the
+operator's inbox and are not auto-answered. With `self-answer = true` the canonical session
+(the baseline) may answer a question raised by one of its forks when the fork has diverged
+from it no further than the threshold. Every such answer is recorded with the fork's
+divergence.
+
 ☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in
 [Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):
 

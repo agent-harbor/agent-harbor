@@ -1560,6 +1560,41 @@ was given, and so it does not schedule evaluations.
     hub, each workspace's items go to that workspace's Manager and to no
     other. "The global Manager" in the table above is that workspace's
     Manager.
+  - **The Manager's own waits** (operator decision, 2026-11-12). The
+    canonical Manager session and its forks park like any session, so their
+    questions and ended turns become inbox items too.
+    - **Every item is evaluated from the baseline.** The baseline is the
+      canonical session. An evaluation always runs in a fork of the
+      baseline, never in the fork in which a question was raised.
+    - **The Manager's own questions go to the operator.** A question the
+      canonical session or one of its forks raises is shown in the
+      operator's inbox and is **not auto-answered** by default. The
+      scheduler does not evaluate it.
+    - **Opt-in experiment: the baseline answers a fork's question.** The
+      key `manager.self-answer` (default `false`;
+      [Configuration.md → `[manager]` Section](Configuration.md#manager-section))
+      lets the baseline auto-answer a question raised by a Manager fork, as
+      it evaluates any other session's item. It never applies to a question
+      the canonical session raises itself, which has no baseline to answer
+      it. It is gated by how far the fork has diverged from the baseline; a
+      fork past the threshold has its question go to the operator as above.
+      - ☐ Proposed, for the operator: **the divergence measure** is the
+        context the fork has added since its fork point (its own turns and
+        tool output, in tokens), as a share of the baseline's context at
+        that point. The scheduler reads both from the sessions' token
+        counts, which every supported agent reports.
+      - ☐ Proposed, for the operator: **the threshold** is **10%**. A fork
+        at or below it may be answered by the baseline; above it the
+        question goes to the operator. An evaluation fork answers within
+        a turn or two, so a fork within 10% has done about one exchange;
+        one that has worked through several has context the baseline cannot
+        see, and its question is better put to the operator.
+      - **Every self-answer is recorded with its divergence measure**:
+        the question, the fork, the measure and the threshold in force, and
+        the answer delivered. The operator's reason: so that the policy's
+        performance can be judged over real tasks.
+      - The operator enables it on their own fleet through a recorded task
+        in their dotfiles, set up once the code lands.
 - **What holds an item: viewer heartbeats** (operator decision, 2026-11-10).
   Every surface that shows an item to the operator sends the server a short-lived
   "viewing" heartbeat for the item's session while it shows it: the WebUI task
