@@ -59,6 +59,16 @@ pub struct Adopted {
     /// The previous generation's final manifest, which goes with this
     /// runner's own when the session's last runner exits.
     pub previous_manifest: PathBuf,
+    /// Set when this runner is the **rollback** of a failed upgrade
+    /// (`specs/Live-Upgrades.md` § Failure and rollback): the failure's code.
+    /// Its predecessor is two generations back, and it reports the rollback
+    /// (`session.upgrade.rolled_back`) where an ordinary new runner reports
+    /// `session.upgrade.completed`.
+    pub rollback_reason: Option<String>,
+    /// The agent executable this runner's launch is pinned to (a rollback's).
+    /// Its `NAME=value` entries are in the launch environment and are left
+    /// out of the environment this runner hands on.
+    pub agent_pin: Option<ah_agents::runner_handoff::AgentPin>,
 }
 
 /// Apply the recorder settings the old runner handed over to `args`: the
@@ -160,6 +170,11 @@ pub fn apply(args: &mut RecordArgs) -> Result<()> {
             .filter(|(key, _)| key != ah_agents::agent_record::AGENT_FILE_ENV)
             .map(|(key, value)| format!("{key}={value}")),
     );
+    // A rollback runs the previous executable: the pin comes last, so it wins
+    // over a launch override the environment carried.
+    if let Some(pin) = &handoff.agent_pin {
+        args.env_vars.extend(pin.assignments());
+    }
     args.session_socket = Some(handoff.session_socket.to_string_lossy().into_owned());
     args.out_file = handoff.recording;
     args.cols = Some(handoff.pty_cols);
@@ -182,10 +197,18 @@ pub fn apply(args: &mut RecordArgs) -> Result<()> {
         runner_generation: handoff.runner_generation,
         predecessor_manifest: handoff.predecessor_manifest,
         resources: handoff.adopted,
-        last_emitted_frame_seq: predecessor.last_emitted_frame_seq,
+        // A rollback names where the numbering resumes itself: the runner it
+        // follows may have used numbers after its predecessor's last.
+        last_emitted_frame_seq: handoff
+            .continue_after
+            .into_iter()
+            .chain(predecessor.last_emitted_frame_seq)
+            .max(),
         claim,
         handoff_file: file,
         previous_manifest,
+        rollback_reason: handoff.rollback_reason,
+        agent_pin: handoff.agent_pin,
     });
     Ok(())
 }

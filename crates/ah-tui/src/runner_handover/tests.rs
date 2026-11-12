@@ -54,6 +54,7 @@ fn context(dir: &Path) -> HandoverContext {
         },
         resume_launch: Some(fake_resume),
         own_exe: Some(PathBuf::from("/old/ah")),
+        rollback: false,
     }
 }
 
@@ -481,9 +482,12 @@ async fn an_unconfirmed_new_runner_is_stopped_with_its_group() {
         let pid = child.id();
         tokio::time::sleep(Duration::from_millis(200)).await;
         let started = std::time::Instant::now();
-        stop_successor(pid, Duration::from_millis(500), || {
-            matches!(child.try_wait(), Ok(Some(_)))
-        })
+        stop_successor(
+            pid,
+            Duration::from_millis(500),
+            || matches!(child.try_wait(), Ok(Some(_))),
+            &mut SuccessorTree::new(pid),
+        )
         .await;
         assert!(
             child.try_wait().unwrap().is_some() || child.wait().is_ok(),
@@ -859,9 +863,12 @@ async fn a_member_that_ignores_sigterm_is_killed_after_its_leader_has_gone() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     tokio::time::sleep(Duration::from_millis(200)).await;
-    stop_successor(pid, Duration::from_millis(500), || {
-        matches!(leader.try_wait(), Ok(Some(_)))
-    })
+    stop_successor(
+        pid,
+        Duration::from_millis(500),
+        || matches!(leader.try_wait(), Ok(Some(_))),
+        &mut SuccessorTree::new(pid),
+    )
     .await;
     let _ = leader.wait();
     // Reaped by init or by this test's subreaper-less parent: wait for it to go.
@@ -962,4 +969,537 @@ fn an_abort_that_keeps_the_draft_deletes_everything_else() {
         DraftStore::new(state.join(DRAFT_DIR)).read("s1").unwrap(),
         "the text that was cleared"
     );
+}
+
+// ---- The rollback (`specs/Live-Upgrades.md` § Failure and rollback) ----------
+
+/// The agent file's record of an executable, as a launch writes it.
+fn record_of(executable: &Path) -> ah_agents::agent_record::AgentRecord {
+    let canonical = executable.canonicalize().unwrap();
+    ah_agents::agent_record::AgentRecord {
+        software: "claude".into(),
+        executable: executable.to_path_buf(),
+        identity: ah_agents::agent_record::FileIdentity::of(&canonical).unwrap(),
+        canonical_executable: canonical,
+        version: Some("2.1.312".into()),
+        resolution: ah_agents::agent_record::RecordedResolution {
+            override_env_var: "AH_CLAUDE_BINARY".into(),
+            override_value: Some("/the/override".into()),
+            home: None,
+            path: None,
+        },
+    }
+}
+
+/// A session at the failed hand-over: the hand-off written by the stop, the
+/// native session files saved at the checkpoint (and the new executable having
+/// migrated the original), and the executable the agent ran.
+struct Failed {
+    dir: tempfile::TempDir,
+    context: HandoverContext,
+    plan: StopPlan,
+    transcript: PathBuf,
+}
+
+fn failed_handover() -> Failed {
+    let dir = tempfile::tempdir().unwrap();
+    let context = context(dir.path());
+    write_manifest(dir.path());
+    let transcript = dir.path().join("native-1.jsonl");
+    std::fs::write(&transcript, "before the upgrade\n").unwrap();
+    // The state directory the checkpoint left, listing the copy it made.
+    let state = context.upgrade_state_dir();
+    std::fs::create_dir_all(state.join("native")).unwrap();
+    let copy = state.join("native/native-1.jsonl");
+    std::fs::copy(&transcript, &copy).unwrap();
+    std::fs::write(
+        state.join(crate::runner_upgrade::NATIVE_COPY_MANIFEST),
+        serde_json::to_vec(&SavedNativeSession {
+            agent: "claude-code".into(),
+            native_session_id: "native-1".into(),
+            files: vec![crate::runner_upgrade::SavedFile {
+                original: transcript.clone(),
+                copy,
+            }],
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let mut plan = context.plan_stop(&fenced(dir.path(), "/new/ah")).unwrap();
+    // What the new executable did to the session while it failed to resume it.
+    std::fs::write(&transcript, "migrated by the new executable\n").unwrap();
+    let previous = dir.path().join("claude-1");
+    ah_test_process_tree::write_executable(&previous, "#!/bin/sh\nexit 0\n").unwrap();
+    plan.previous_agent = Some(record_of(&previous));
+    Failed {
+        dir,
+        context,
+        plan,
+        transcript,
+    }
+}
+
+/// The rollback restores the files saved at the checkpoint and rewrites the
+/// hand-off for the previous build: generation `+2`, the old runner's own
+/// executable, the same resume argv and environment, the previous agent
+/// executable as a pin (its canonical path, with the override it hides), the
+/// reason, and the numbering to continue after.
+#[test]
+fn the_rollback_restores_the_session_files_and_rewrites_the_handoff_for_the_previous_build() {
+    let failed = failed_handover();
+    let before = Handoff::read(&failed.plan.handoff_file).unwrap();
+    let rollback = failed
+        .context
+        .plan_rollback(&failed.plan, &HandoverFailure::SuccessorExited, Some(77))
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(&failed.transcript).unwrap(),
+        "before the upgrade\n",
+        "what the new executable migrated is overwritten by the copy"
+    );
+    assert_eq!(rollback.generation, 3);
+    assert_eq!(rollback.program, "/old/ah", "the previous build's runner");
+    assert_eq!(rollback.manifest, failed.dir.path().join("s1.3.json"));
+    let handoff = Handoff::read(&rollback.handoff_file).unwrap();
+    assert_eq!(handoff.runner_generation, 3);
+    assert_eq!(handoff.command, "/old/ah");
+    assert_eq!(
+        handoff.predecessor_manifest,
+        failed.dir.path().join("s1.json")
+    );
+    assert_eq!(handoff.runner_manifest, Some(rollback.manifest.clone()));
+    assert_eq!(handoff.rollback_reason.as_deref(), Some("successor-exited"));
+    assert_eq!(handoff.continue_after, Some(77));
+    assert_eq!(handoff.args, before.args, "the same resume argv");
+    assert_eq!(handoff.environment, before.environment, "and environment");
+    let pin = handoff.agent_pin.expect("the previous executable is pinned");
+    assert_eq!(pin.env_var, "AH_CLAUDE_BINARY");
+    assert_eq!(
+        PathBuf::from(&pin.value),
+        failed.dir.path().join("claude-1").canonicalize().unwrap()
+    );
+    assert_eq!(pin.original.as_deref(), Some("/the/override"));
+    // The hand-off names a rollback two generations back, which the adoption
+    // accepts (the old runner's manifest is `final`).
+    ah_agents::runner_handoff::finalize_manifest(&failed.context.manifest_path, Some(5), 1)
+        .unwrap();
+    assert!(
+        Handoff::read(&rollback.handoff_file)
+            .unwrap()
+            .check_predecessor(|_, _| false)
+            .is_ok()
+    );
+
+    // The rollback runner is started with the adoption argv.
+    let started = failed
+        .context
+        .start_rollback(&rollback, |argv| {
+            assert_eq!(
+                argv,
+                vec![
+                    OsString::from("/old/ah"),
+                    OsString::from("agent"),
+                    OsString::from("record"),
+                    OsString::from("--adopt"),
+                    rollback.handoff_file.clone().into_os_string(),
+                ]
+            );
+            Ok(4242)
+        })
+        .unwrap();
+    assert_eq!(started.pid, 4242);
+    assert_eq!(started.manifest, rollback.manifest);
+}
+
+/// A rollback that cannot put the session back as it was does not start the
+/// previous executable on what is left: it fails with a reason that names why,
+/// and the executable it would run is checked first for being the file that ran
+/// (gone, replaced in place, or never recorded).
+#[test]
+fn a_rollback_that_cannot_restore_or_find_the_previous_executable_fails_with_a_reason() {
+    // The saved files cannot be read back.
+    let failed = failed_handover();
+    std::fs::remove_file(
+        failed
+            .context
+            .upgrade_state_dir()
+            .join(crate::runner_upgrade::NATIVE_COPY_MANIFEST),
+    )
+    .unwrap();
+    let why = failed
+        .context
+        .plan_rollback(&failed.plan, &HandoverFailure::ResumeNotConfirmed, None)
+        .unwrap_err();
+    assert_eq!(why.code(), "native-files-not-restored", "{why:?}");
+
+    // The executable is gone.
+    let failed = failed_handover();
+    std::fs::remove_file(failed.dir.path().join("claude-1")).unwrap();
+    let why = failed
+        .context
+        .plan_rollback(&failed.plan, &HandoverFailure::ResumeNotConfirmed, None)
+        .unwrap_err();
+    assert_eq!(why.code(), "previous-executable-unusable", "{why:?}");
+
+    // An install replaced the file in place: it is not what ran.
+    let failed = failed_handover();
+    std::fs::write(
+        failed.dir.path().join("claude-1"),
+        "#!/bin/sh\n# a newer one\nexit 0\n",
+    )
+    .unwrap();
+    let why = failed
+        .context
+        .plan_rollback(&failed.plan, &HandoverFailure::ResumeNotConfirmed, None)
+        .unwrap_err();
+    assert_eq!(why.code(), "previous-executable-unusable", "{why:?}");
+    assert!(
+        why.detail().contains("replaced in place"),
+        "{}",
+        why.detail()
+    );
+
+    // The record names no override variable to pin the executable through.
+    let mut failed = failed_handover();
+    failed.plan.previous_agent.as_mut().unwrap().resolution.override_env_var.clear();
+    let why = failed
+        .context
+        .plan_rollback(&failed.plan, &HandoverFailure::ResumeNotConfirmed, None)
+        .unwrap_err();
+    assert_eq!(why.code(), "previous-executable-unusable", "{why:?}");
+
+    // The agent file recorded nothing.
+    let mut failed = failed_handover();
+    failed.plan.previous_agent = None;
+    let why = failed
+        .context
+        .plan_rollback(&failed.plan, &HandoverFailure::ResumeNotConfirmed, None)
+        .unwrap_err();
+    assert_eq!(why.code(), "previous-executable-unusable", "{why:?}");
+}
+
+/// The rollback runner continues the frame numbering after every number used:
+/// the old runner's own, the stood-down new runner's (its final manifest says),
+/// and, for a new runner that was killed and so could not say, past a block
+/// that runner cannot have used up; with no new runner, the old runner's own.
+#[test]
+fn the_rollback_continues_the_frame_numbering_past_every_number_used() {
+    let failed = failed_handover();
+    let context = &failed.context;
+    assert_eq!(context.rollback_continue_after(Some(10), false), Some(10));
+    assert_eq!(
+        context.rollback_continue_after(None, true),
+        Some(SEQUENCE_GAP_AFTER_KILL),
+        "a runner with no numbering of its own still skips past a new runner that may have used some"
+    );
+    assert_eq!(context.rollback_continue_after(None, false), None);
+    assert_eq!(
+        context.rollback_continue_after(Some(10), true),
+        Some(10 + SEQUENCE_GAP_AFTER_KILL),
+        "a new runner that left no final manifest may have used any number"
+    );
+    // The new runner stood down and said where it ended.
+    let successor = failed.dir.path().join("s1.2.json");
+    std::fs::write(
+        &successor,
+        serde_json::json!({
+            "pid": 1, "state": "running", "session_id": "s1",
+            "session_socket": failed.dir.path().join("s1.sock"), "runner_generation": 2,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        context.rollback_continue_after(Some(10), true),
+        Some(10 + SEQUENCE_GAP_AFTER_KILL),
+        "a manifest that is not final says nothing"
+    );
+    ah_agents::runner_handoff::finalize_manifest(&successor, Some(31), 1).unwrap();
+    assert_eq!(context.rollback_continue_after(Some(10), true), Some(31));
+    assert_eq!(context.successor_last_emitted(), Some(31));
+}
+
+/// A new runner that obeys the request to stand down ends, with its agent's
+/// group; one that does not is killed with its group after the grace.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_runner_is_asked_to_stand_down_and_killed_with_its_group_when_it_does_not() {
+    use std::os::unix::process::CommandExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    for obeys in [true, false] {
+        let seen = dir.path().join(format!("asked-{obeys}"));
+        let script = if obeys {
+            format!(
+                "trap 'echo asked > {}; exit 0' USR1; sleep 60 & wait",
+                seen.display()
+            )
+        } else {
+            "trap '' USR1; sleep 60 & wait".to_string()
+        };
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        stand_down_successor(
+            pid,
+            Duration::from_secs(2),
+            || matches!(child.try_wait(), Ok(Some(_))),
+            || false,
+            &mut SuccessorTree::new(pid),
+        )
+        .await;
+        let _ = child.wait();
+        assert_eq!(
+            seen.exists(),
+            obeys,
+            "a runner that obeys is asked with SIGUSR1, and not told to end the session"
+        );
+        // The member of the group (the agent) is gone with it either way.
+        let started = std::time::Instant::now();
+        // SAFETY: signal 0 only asks whether the group has a member.
+        while unsafe { libc::kill(-(pid as i32), 0) } == 0
+            && started.elapsed() < Duration::from_secs(5)
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            // SAFETY: as above.
+            unsafe { libc::kill(-(pid as i32), 0) } != 0,
+            "the group is gone (obeys: {obeys})"
+        );
+    }
+}
+
+#[test]
+fn the_native_resume_command_is_the_agents_own() {
+    assert_eq!(
+        native_resume_command("claude", "abc"),
+        "claude --resume abc"
+    );
+    assert_eq!(native_resume_command("codex", "abc"), "codex resume abc");
+    assert!(native_resume_command("goose", "abc").contains("abc"));
+}
+
+/// A rollback runner's pin is its own: the environment it hands on to a later
+/// upgrade carries neither the pin nor the original it hides, but keeps what
+/// else the launch had.
+#[test]
+fn the_pin_of_a_rollback_runner_is_not_handed_on() {
+    let mut args = crate::record::RecordArgs::parse_from([
+        "record",
+        "--session-id",
+        "s1",
+        "--session-socket",
+        "/s1.sock",
+        "--runner-manifest",
+        "/s1.3.json",
+        "--env",
+        "KEEP=1",
+        "--env",
+        "AH_CLAUDE_BINARY=/the/override",
+        "--env",
+        "AH_CLAUDE_BINARY=/pinned/claude",
+        "--env",
+        "AH_RUNNER_AGENT_PIN_ORIGINAL=/the/override",
+        "--",
+        "ah",
+        "claude",
+    ]);
+    args.adoption.adopted = Some(crate::runner_adopt::Adopted {
+        runner_generation: 3,
+        predecessor_manifest: PathBuf::from("/s1.json"),
+        resources: Default::default(),
+        last_emitted_frame_seq: None,
+        claim: PathBuf::from("/s1.3.claim"),
+        handoff_file: PathBuf::from("/s1.handoff.json"),
+        previous_manifest: PathBuf::from("/s1.json"),
+        rollback_reason: Some("successor-exited".into()),
+        agent_pin: Some(ah_agents::runner_handoff::AgentPin {
+            env_var: "AH_CLAUDE_BINARY".into(),
+            value: "/pinned/claude".into(),
+            original: Some("/the/override".into()),
+        }),
+    });
+    let context = HandoverContext::from_args(&args, (80, 24)).unwrap();
+    assert!(context.rollback);
+    assert_eq!(context.generation, 3);
+    assert_eq!(
+        context.environment,
+        vec![
+            ("KEEP".to_string(), "1".to_string()),
+            ("AH_CLAUDE_BINARY".to_string(), "/the/override".to_string()),
+        ],
+        "the launch's own override stays; the pin and the note of it go"
+    );
+    assert_eq!(
+        context.predecessor_state_dir(),
+        crate::runner_upgrade::upgrade_state_dir(Path::new("/"), "s1", 1),
+        "a rollback reads the capture and the draft of the old runner, two generations back"
+    );
+}
+
+/// A new runner that never started never ran the new executable: the rollback
+/// does not touch the session files (there is nothing to put back), where for
+/// every other failure it restores them.
+#[test]
+fn a_new_runner_that_never_started_leaves_the_session_files_alone() {
+    let failed = failed_handover();
+    failed
+        .context
+        .plan_rollback(
+            &failed.plan,
+            &HandoverFailure::SpawnFailed("no such file".into()),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&failed.transcript).unwrap(),
+        "migrated by the new executable\n",
+        "nothing was restored"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn process_runs(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        !stat
+            .rsplit_once(')')
+            .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+    })
+}
+
+/// The agent is not in the new runner's process group: the recorder starts it
+/// as the leader of a session of its own, so killing the runner's group leaves
+/// it alive. A runner that ignores the request to stand down is killed with its
+/// tree, the agent in its own session included, and the stop reports it gone;
+/// without that, a rollback would restore the files under a live agent and start
+/// a second one.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_in_a_session_of_its_own_is_killed_with_a_new_runner_that_ignores_the_request() {
+    use std::os::unix::process::CommandExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let agent_pid = dir.path().join("agent.pid");
+    // The runner starts its "agent" as a session leader (what the PTY spawn
+    // does) and ignores SIGUSR1.
+    let script = format!(
+        "trap '' USR1; setsid sleep 60 & echo $! > '{}'; wait",
+        agent_pid.display()
+    );
+    let mut runner = std::process::Command::new("sh")
+        .args(["-c", &script])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = runner.id();
+    let agent: u32 = loop {
+        if let Some(agent) =
+            std::fs::read_to_string(&agent_pid).ok().and_then(|t| t.trim().parse().ok())
+        {
+            break agent;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // SAFETY: reads the session id of the process this test started.
+    assert_ne!(
+        unsafe { libc::getsid(agent as i32) },
+        unsafe { libc::getsid(pid as i32) },
+        "the stand-in agent leads a session of its own, as a PTY agent does"
+    );
+    let mut tree = SuccessorTree::new(pid);
+    let ended = stand_down_successor(
+        pid,
+        Duration::from_secs(1),
+        || matches!(runner.try_wait(), Ok(Some(_))),
+        || false,
+        &mut tree,
+    )
+    .await;
+    let _ = runner.wait();
+    assert_eq!(ended, StopEnd::Gone, "{ended:?}");
+    assert!(!process_runs(agent), "the agent in its own session is gone");
+}
+
+/// The same for a new runner that ended by itself and left its agent behind:
+/// what was seen of its tree while it was waited on is killed.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_a_dead_new_runner_left_behind_is_found_by_what_was_seen_of_its_tree() {
+    use std::os::unix::process::CommandExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let agent_pid = dir.path().join("agent.pid");
+    let script = format!(
+        "setsid sleep 60 & echo $! > '{}'; sleep 1; kill -9 $$",
+        agent_pid.display()
+    );
+    let mut runner = std::process::Command::new("sh")
+        .args(["-c", &script])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = runner.id();
+    let mut tree = SuccessorTree::new(pid);
+    let agent: u32 = loop {
+        tree.tick();
+        if let Some(agent) =
+            std::fs::read_to_string(&agent_pid).ok().and_then(|t| t.trim().parse().ok())
+        {
+            break agent;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    tree.refresh();
+    let _ = runner.wait();
+    assert!(
+        process_runs(agent),
+        "the agent outlives the runner that was killed"
+    );
+    let ended = stop_successor(pid, Duration::from_millis(200), || true, &mut tree).await;
+    assert_eq!(ended, StopEnd::Gone, "{ended:?}");
+    assert!(!process_runs(agent));
+}
+
+/// A new runner that confirms its resume during the stand-down grace is not
+/// killed: the manifest is read again before every signal that kills, and the
+/// answer is `Resumed`.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_runner_that_confirms_during_the_grace_is_not_killed() {
+    use std::os::unix::process::CommandExt as _;
+    let mut runner = std::process::Command::new("sh")
+        .args(["-c", "trap '' USR1; sleep 60 & wait"])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = runner.id();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let started = std::time::Instant::now();
+    let mut tree = SuccessorTree::new(pid);
+    let ended = stand_down_successor(
+        pid,
+        Duration::from_secs(5),
+        || matches!(runner.try_wait(), Ok(Some(_))),
+        // It confirms half a second into the grace.
+        || started.elapsed() > Duration::from_millis(500),
+        &mut tree,
+    )
+    .await;
+    assert_eq!(ended, StopEnd::Resumed);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "it did not wait out the grace"
+    );
+    assert!(
+        runner.try_wait().unwrap().is_none(),
+        "the runner that confirmed was not killed"
+    );
+    // SAFETY: ends the runner this test started.
+    unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+    let _ = runner.wait();
 }

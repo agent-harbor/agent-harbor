@@ -406,6 +406,13 @@ async fn a_rolled_back_transition_adds_an_epoch_and_a_rollback_event_and_a_late_
     .await;
     daemon.wait_epoch(2).await;
     daemon.wait_observations(SESSION_EXECUTION_PROFILE_CHANGED_EVENT, 1).await;
+    // The session shows the failed upgrade (`failed (<reason>)`) once the
+    // rollback is accepted, until a new request or fence clears it.
+    assert_eq!(
+        daemon.aggregator.upgrade_frames().failure(SESSION).as_deref(),
+        Some("resume-not-confirmed"),
+        "a rolled-back session reads as a failed upgrade"
+    );
     let changes = profile_changes(&daemon);
     let rollback = changes.iter().find(|c| c.rollback).expect("a rollback event");
     assert_eq!(rollback.epoch, 2);
