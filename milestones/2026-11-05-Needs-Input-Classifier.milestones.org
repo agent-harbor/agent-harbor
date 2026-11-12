@@ -260,6 +260,16 @@
     - NI-M6's AFTER half, once the manager says pin 21 is deployed, by the same route: the read-only relay, at least 30 screens, each screen's capture time recorded, and a drop for any upload older than 10 minutes.
     Tools from the BEFORE sample, in that session's scratchpad (not committed): =ni-m6/screen.py=, the read-only screen reader (run under =python3.withPackages (p: [p.websockets p.pyte])=), and the capture loop, 8 sessions in parallel.
 
+*** Hand-off (2026-11-12, ledger-miss)
+    State: the ledger-sourced misses are understood and fixed (issue file, § Cause and § Fix). All six sessions were =ah claude -- --resume <id>= launches on builds before c628f94e5b6: the resumed transcript stayed in the watcher's pre-spawn baseline, no line reached the ledger, and the feed still claimed every class known and empty. c628f94e5b6 (pin 21) hands the resumed transcript over; rule T0 (Session-Activity-States.md, manager decision 2026-11-12) makes the ledger's classes known only while the watcher follows the agent's current main transcript, unobservable otherwise. Pushed to =agents=, with revert checks and two adversarial reviews.
+    Open from that work: classes known stay known when the watcher later stops following (issue § Open); not a regression.
+    Next, in the order the manager gave (2026-11-12), each to the session the manager assigns:
+    - The root cause of recordings without a ledger (operator decision 2026-11-12, =ni-decisions-20261112.md= in the manager's scratchpad): the native session lease is exclusive per agent home and workspace (=prepare_recorder_session_watcher_resuming=, =ownership_lease_path=, =NativeSessionOwnershipLease::acquire= returning =WouldBlock=). Every recording must run its own ledger on its own transcript, agent-independently, through the session-watcher abstraction. ni-m3c's amendment (sub-agents counted through Claude Code's hooks where the recorder uses them) is rejected by the operator and must be marked so in the spec and here. What the lease guarantees: discovery attributes each new transcript to exactly one recording, so one native session is never recorded or uploaded twice; keep that by another means (the watch loop already resolves a Claude Code registration by =agent_pid=, #682). Tests: two concurrent recordings in one repository each count their own sub-agents; an agent other than Claude with a readable transcript behaves the same.
+    - The six session-ending decisions (same file): spec first, each in its own commit, then failing test, fix, revert check, reviewer.
+    - NI-M5, the real Claude Code lab test (=crates/ah-agent-activity/tests/probe_lab_agents.rs= is the pattern: real agent, =llm-api-proxy test-server= as the only mock; compare its transcript lines with =ah_scenario_format::session_state::ClaudeTranscript=).
+    - NI-M6's AFTER half once pin 21 is deployed, as above.
+    Tests that already fail on origin/agents e6c89c0c302 on nixos-ci-bare-001 (not this work's): 19 in ah-tui (model defaults, dashboard integration, native_question_answer_followups, prd_input mouse, snapshot_indicator codex/cursor/goose) and 4 in ah-cli direct_sessions_reach_hub_m20 (the hub's files/diff/screen relays).
+
 ** NI-M5: Real Claude Code confirms the shapes
    :PROPERTIES:
    :status: planned
