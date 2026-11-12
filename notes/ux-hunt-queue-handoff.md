@@ -251,21 +251,33 @@ Sixth session (ux-hunt7, 2026-11-10):
 
 Seventh session (ux-hunt8, 2026-11-11 to 2026-11-12):
 
-| Item                                                                                           | Commits on `agents`                                         |
-| ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
-| Goose: snapshots and spans follow the anti-halting definition of a command (operator decision) | 43aa1523c (spec), 06e0339e7 (fix), 73ccf53f6 (issue closed) |
-| #684: a takeover keeps a command inside its cgroup's caps (GitHub issue closed)                | 2a243a7d8                                                   |
-| four crash-recovery tests expect orphans at pid 1 (filed, not fixed)                           | f4505e530                                                   |
-| snapshot-indicator issue: the Cursor TUI cause re-examined                                     | this commit                                                 |
+| Item                                                                                           | Commits on `agents`                                                     |
+| ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| Goose: snapshots and spans follow the anti-halting definition of a command (operator decision) | 43aa1523c (spec), 06e0339e7 (fix), 73ccf53f6 (issue closed)             |
+| #684: a takeover keeps a command inside its cgroup's caps (GitHub issue closed)                | 2a243a7d8                                                               |
+| four crash-recovery tests expect orphans at pid 1 (filed, not fixed)                           | f4505e530                                                               |
+| snapshot-indicator issue: the Cursor TUI cause re-examined                                     | f3665c57b                                                               |
+| Cursor TUI: `--initial-input` waits for the agent's prompt (never-submitted prompt)            | `fix(recorder): type the initial input once the agent's prompt listens` |
+| the PTY resource gate flags the attach-viewer test helper (filed, not fixed)                   | this commit                                                             |
 
-- **The queue's state.** Next: the Cursor TUI's intermittent never-submitted
-  prompt (2026-11-09 issue, section "Cursor TUI on 2026-11-12"), then the
-  macOS capture-wrapper stop signals, then the 2026-10-21 macOS
-  `ah agent start` stop. g37 stays parked. The orphan-at-pid-1 issue
-  (f4505e530) is new and not in the queue's order yet.
-- **Cursor TUI:** the BidiAppend parse failure no longer reproduces on the
-  same cursor-agent. One run in three fails because the prompt is never
-  submitted; the proxy log of that run has no BidiAppend at all.
+- **The queue's state.** Next, on m1 (the operator's choice: 10 cores,
+  build with 6 jobs; not m1-mini, m4 or m3): #686 (`ah ask` looks for
+  `AgentHarbor.app`, the bundle is `Agent Harbor.app`; the name is in
+  `electron-app/electron-builder.yml` and `nix/macos-app.nix`), the macOS
+  capture-wrapper stop signals, then the 2026-10-21 macOS `ah agent
+start` stop. g37 stays parked. The orphan-at-pid-1 issue (f4505e530)
+  and the PTY-gate issue (2026-11-12) are not in the queue's order yet.
+- **Cursor TUI: fixed.** The prompt was typed before Cursor read keys
+  itself (the terminal echoed it and made its Enter a line feed) or
+  before its composer listened. `--initial-input` now waits for a raw
+  terminal and bracketed paste on (the composer turns it on when it
+  mounts). The harness's fallback Enter fires after 15 s and can fire on
+  an agent still on its first turn; it prints the screen when it does.
+  The Claude config's 10 s submit delay and welcome-screen resubmit look
+  like workarounds for the same cause and were left alone.
+- **On this host the ah-tui test binary takes 30 to 45 minutes to build**
+  at load 60 to 130, and the cargo-target prune after a run often removes
+  enough that the next run rebuilds it: batch every run into one unit.
 - **Goose fix's shape:** the placement the anti-halting monitor did
   (`LiveCommands`) is now `command_trace_bridge::command_placement`,
   shared by the monitor and the recorder's `AgentCommands` feed. A fork
