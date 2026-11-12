@@ -1,0 +1,43 @@
+#+TITLE: A viewer attached when the new runner fails and stands down ends with the session
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor lu-m6c (LU-M6 slice 3c)
+  :area: crates/ah-cli/src/session_attach_terminal.rs, crates/ah-tui/src/record.rs (stand-down), specs/Live-Upgrades.md § Stop and resume step 3 (viewer amendment), § Failure and rollback
+  :END:
+
+* Observed
+
+  =eager_upgrade_rolls_back_when_the_new_agent_cannot_resume= (real daemon, real
+  runners) with a real viewer (=ah session attach --launched=) attached through
+  the upgrade, and a new agent that migrates the native session file and exits
+  at once: the rollback itself succeeds (the old agent resumes under a runner of
+  generation +2, the files are restored), but the viewer does not ride through.
+  In one run it ended with ="Error: Process exited with non-zero status: 1"= and
+  ="Session <id> ended."= on its screen, and in another it never drew the
+  rollback runner's screen within 150 s.
+
+  The new runner (generation 2) binds the session socket as soon as it adopts
+  the session, so the viewer, told =RunnerReplacing= by the old runner,
+  reconnects to it. When its agent then exits before =resumed=, the new runner
+  stands down (§ Failure and rollback, "Stand down"): it tells no follower that
+  the session ended and releases the socket, so the viewer's stream ends with no
+  exit frame and with no =RunnerReplacing= since the viewer last connected to a
+  runner that served it. Step 3's viewer amendment reads that as the session
+  having ended without a reported status.
+
+  The cause was read from the viewer rule and the logs of the failing runs
+  (generation 2 logged =stood down: the resume was not confirmed= about 0.3 s
+  before the rollback runner was started), not isolated by a smaller
+  reproduction.
+
+* Expected
+
+  § Failure and rollback: a rollback that succeeds leaves the session running
+  and "the viewers that were waiting" end only when the rollback fails. A viewer
+  that reached a new runner which then stands down must go on waiting for the
+  runner the rollback starts. The runner that stands down could send its
+  followers =RunnerReplacing= (it is going away, the session continues under
+  another runner) before it closes the socket, which the viewer already handles
+  with the placeholder, the held keystrokes and the 150 s reconnect window.

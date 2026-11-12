@@ -9932,6 +9932,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             handover_signal.clone(),
             event_forwarder,
             runner_files.as_mut(),
+            terminal_status_sink.as_ref(),
         )
         .await;
     }
@@ -15746,8 +15747,15 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             return Ok(());
         };
         let outcome = run_successor(context, plan, last_emitted, &leftovers).await;
-        return conclude_native_handover(context, plan, &leftovers, held_daemon_client, outcome)
-            .await;
+        return conclude_native_handover(
+            context,
+            plan,
+            &leftovers,
+            held_daemon_client,
+            outcome,
+            terminal_status_sink.as_ref(),
+        )
+        .await;
     }
 
     // The agent was stopped at its login prompt, or after a long silence in a
@@ -20030,9 +20038,10 @@ mod daemon_session_client_migration_tests {
             native_session_id: "native-1".into(),
             previous_agent: None,
         };
-        let error = super::conclude_native_handover(&context, &plan, &[], Some(forwarder), outcome)
-            .await
-            .expect_err("a failed hand-over is an error");
+        let error =
+            super::conclude_native_handover(&context, &plan, &[], Some(forwarder), outcome, None)
+                .await
+                .expect_err("a failed hand-over is an error");
         let exit = error
             .downcast_ref::<crate::runner_handover::RunnerExit>()
             .expect("it ends the runner with EX_TEMPFAIL");

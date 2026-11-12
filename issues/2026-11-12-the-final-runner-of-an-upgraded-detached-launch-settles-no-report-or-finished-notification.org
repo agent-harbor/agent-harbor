@@ -1,0 +1,45 @@
+#+TITLE: The final runner of an upgraded detached launch settles no report or finished notification
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor lu-m6c (LU-M6 slice 3c)
+  :area: crates/ah-cli/src/detach.rs (=LaunchSettlement=), crates/ah-tui/src/runner_adopt.rs, specs/Live-Upgrades.md § Stop and resume step 3, specs/Sub-Session-Reporting.md
+  :END:
+
+* Observed
+
+  A detached launch (=ah <agent> --detach=, and the reviewers and sub-sessions
+  that =ah review= and =ah implement= start the same way) runs its runner inside
+  the launch process: =run_detachable= settles the session when the recorder
+  returns (the row's status, the stored report, =session.finished= to the parent,
+  the release of the run directory's owner marker).
+
+  Found by =eager_upgrade_resumes_conversation_claude= (real daemon): the old
+  runner's exit after a confirmed hand-over made that settlement end the row
+  =completed= while the conversation ran on under the new runner, so
+  =ah upgrade status= and =ah session list --running= lost the session and
+  =ah session prompt= tried to resume it by forking its workspace. Slice 3c
+  fixes that part: a recorder whose agent's exit was a hand-over leaves its
+  launch nothing to settle (=RecorderTerminalStatus::mark_handed_over=).
+
+  What is left, found by reading the code (not measured): the new runner is
+  =ah agent record --adopt <hand-off>=, not a launch. It has no
+  =LaunchSettlement=, so when the session ends under it nothing settles the
+  stored report (it stays as the launch wrote it), no =session.finished= reaches
+  a parent that is waiting for the sub-session's result, and the run directory's
+  owner marker keeps naming the old runner's dead pid. The row itself still
+  reaches its terminal status, through the recorder's terminal status event and
+  the daemon's own settlement of a drained recorder.
+
+* Expected
+
+  Sub-Session-Reporting.md § "How the result reaches the parent": a detached
+  run's end is reported once, to the parent that is waiting for it, whichever
+  runner the session ended under. An agent upgrade is not the end of the run, and
+  must not lose its report. The adopted runner would take over the launch's
+  settlement (the report store, the parent notification channel and the run
+  directory are named by the hand-off's environment, =AH_DETACHED_SESSION_ID=
+  among them) and write the run directory's owner marker with its own pid when it
+  adopts, so that =ah review cleanup= does not read a live reviewer's run as
+  finished.
