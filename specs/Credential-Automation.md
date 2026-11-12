@@ -167,6 +167,95 @@ sessions; batch import creates distinct accounts and vault-sealed `SessionBundle
 token-mint and email-forwarding playbooks complete against hermetic multi-profile and web-mail
 fixtures.
 
+### CRED-AREQ10: Test/automation isolation from the real on-device credential store
+
+A process identifiable as a test run or automated harness — not an interactive human invocation —
+MUST be refused, loudly and before any file is written, if resolving the credential-storage
+directory would fall through to the OS-default on-device location (`~/.config/agent-harbor/credentials`
+on Linux, `~/Library/Application Support/agent-harbor/credentials` on macOS, and the Windows
+equivalent; see [Credentials-Management.md § Storage Structure](Credentials-Management.md#storage-structure)
+for the exact paths this requirement must match), unless an explicit, narrow allowlist override is
+set. The refusal applies to the one path this falls through with **nothing at all** redirecting
+it — no `credentials.storage-path`, no `AH_HOME`, no resolved base configuration directory — because
+that is the one shape every caller, isolated test or not, can unambiguously be distinguished by: a
+caller that supplied any of those, even one whose supplied value happens to coincide with the
+OS-default path, made a deliberate resolution decision this requirement does not second-guess.
+
+"Identifiable as a test/automation harness" is read from the same environment markers the rest of
+the codebase already uses for this class of guard (`ah_domain_types::test_harness::under_test_harness`,
+landed for the ZFS host-dataset leak this requirement's failure is the credentials-store analogue of
+— milestone HSL1, `specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Tests never reach a real
+dataset"): cargo-nextest's own `NEXTEST` variable, set in every test process and inherited by any
+`ah` subprocess it drives, or the explicit `AH_TEST_HARNESS` marker `scripts/run-test-suite.sh` and
+non-Rust harnesses export. A developer's interactive dev shell (`AH_DEV_MODE=1`) is deliberately
+**not** one of these markers — dev mode and "running under an automated harness" are orthogonal
+facts (one names a build/runtime posture, the other names who is driving the process), and
+conflating them would fire this guard on every normal interactive `ah` invocation in a dev shell.
+
+The override is a dedicated environment variable that only takes effect when set to one exact
+sentinel value — not merely present, and not a generic truthy spelling such as `"1"` or `"true"` —
+so that no test's ambient environment can satisfy it by accident, mirroring the exact-value /
+prefix check `ah_mux::tmux::resolve_tmux_socket`'s own `TMUX_TEST_SOCKET` guard already uses for the
+same reason (a harness-leaked, truthy-looking variable must not silently disarm a safety check).
+
+Rationale: an automated process (most likely a test harness or an `ah review`-style CI invocation)
+that drove `ah` as a subprocess, or otherwise constructed its credentials configuration directly,
+without redirecting `HOME`/`AH_HOME`/the credential-storage path away from the real default wrote
+six placeholder, stub-sized accounts across two fleet devices' real, on-device credential stores —
+several created within a fraction of a second of each other, none pushed to the shared vault, none
+used by any real session, and none mentioned in either device's shell history or `ah` logs, which
+is itself evidence of a non-interactive write rather than a forgotten manual command. This is the
+credentials-store
+counterpart of the convention this workspace's shared agent instructions already state for
+third-party agent homes (never touch a real `~/.codex`, `~/.claude`, `~/.grok` or `~/.gemini`;
+real-agent invocations get a temp `HOME` and a cleared environment) — except here it was Agent
+Harbor's own credential store that leaked, not a third-party agent's.
+
+The fix is **structural, not a convention a future test can forget to follow**, at two layers:
+
+1. `ah_credentials::CredentialsConfig::storage_dir()` itself refuses its OS-default fallback under a
+   detected test/automation context — the branch reached when nothing at all (no `storage_path`, no
+   `AH_HOME`, no `base_config_dir`) was supplied. This covers every caller shaped like that,
+   independent of which one reaches it: today, three non-CLI call sites that construct
+   `CredentialsConfig::default()` directly (the daemon's background vault-sync startup, `ah session
+cost`'s account-quota lookup, and `ah extras options --resolve`'s vault open).
+2. `ah-cli`'s `credentials_config_for` — the one function every real `ah credentials`/`ah accounts`
+   invocation resolves its `CredentialsConfig` through — carries the same refusal at its own
+   resolution point, because it always supplies a `base_config_dir` (derived from config-core's
+   resolved user config path) and so never reaches `storage_dir()`'s guarded branch at all: it lands
+   one priority level higher. The condition is the CLI-shaped equivalent of "nothing redirected it":
+   no `credentials.storage-path`, no `AH_HOME`, and config-core's own resolution reason for the user
+   config path is `PlatformDefault` (neither `AH_USER_CONFIG_LOCATION` nor the system config's
+   `user-config-location` key chose it). This is the layer the real incident's trigger path — `ah
+credentials add`/`ah credentials import` run as a subprocess — actually goes through.
+
+Both refusals fail the call outright (an error) rather than silently substituting an isolated
+directory, because a silent substitution would behave correctly for the one invocation that tripped
+it while hiding the fact that nothing redirected it in the first place — masking exactly the defect
+class this requirement exists to surface to whoever wrote the harness.
+
+**Residual scope**: a handful of other `ah-cli`/`ah-rest-server` call sites resolve their own
+`CredentialsConfig` independently of `credentials_config_for` — `ah login`'s `credentials_dir`
+helper, `ah review`'s LLM-policy resolution, `ah agent start`'s policy resolution, the chat-history
+bundle command, `ah health`'s credentials check, and the REST server's OS-switch handler among them
+— and are not covered by either layer yet. Each constructs `CredentialsConfig` via its own
+`ah_core::ah_base_config_dir()`/`config::base_config_dir()` call, the same shape
+`credentials_config_for` has now had hardened; applying the same check at each of those call sites,
+or centralizing it once inside `config::base_config_dir()` itself, is left for a follow-up (tracked
+in the CSTI1 milestone's Outstanding Tasks) rather than attempted here, since none of them is the
+confirmed incident vector.
+
+Observed: a process bearing `NEXTEST=1` or `AH_TEST_HARNESS=1`, with nothing set to redirect the
+credential-storage path, is refused before any file is written when it resolves the storage
+directory **and** when it runs `ah credentials add`/`ah credentials import` as a real subprocess
+against an ordinary-looking, unredirected `HOME` (reproduced empirically: the unpatched
+`storage_dir()`-only guard let such an invocation proceed all the way to launching the provider login
+flow and creating `$HOME/.config/agent-harbor/credentials/temp/`, exactly the incident's shape; the
+`credentials_config_for`-level refusal above closes that); a normal interactive dev-shell invocation
+(`AH_DEV_MODE=1`, no test-harness marker) is not refused; and the invocation is not refused once the
+narrow override is set to its exact sentinel value, but remains refused when the override variable is
+set to some other, accidentally-plausible value.
+
 ## The Soft and Hard Credential Model
 
 Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ4, CRED-AREQ6, CRED-AREQ9.
