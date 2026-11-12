@@ -227,6 +227,7 @@ fn sync_dir(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use ah_process_output::ReliableOutput;
 
     #[test]

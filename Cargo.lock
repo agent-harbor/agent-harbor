@@ -162,6 +162,7 @@ dependencies = [
  "ah-command-trace-e2e-tests",
  "ah-core",
  "ah-domain-types",
+ "ah-process-output",
  "ah-tui",
  "anyhow",
  "assert_cmd",
@@ -238,6 +239,7 @@ dependencies = [
 name = "agent-matrix-sandbox-modes"
 version = "0.1.0"
 dependencies = [
+ "ah-process-output",
  "ah-test-paths",
  "anyhow",
  "ci-skip-tracker",
@@ -325,6 +327,7 @@ name = "agentharborfs-backstore-macos"
 version = "0.6.17"
 dependencies = [
  "agentharborfs-core",
+ "ah-process-output",
  "criterion",
  "libc",
  "proptest",
@@ -410,6 +413,7 @@ name = "agentharborfs-core"
 version = "0.6.17"
 dependencies = [
  "agentharborfs-proto",
+ "ah-process-output",
  "ah-win-short-names",
  "ahash",
  "anyhow",
@@ -503,6 +507,7 @@ dependencies = [
  "agentharborfs-test-helper",
  "ah-fs-snapshots",
  "ah-passthrough-protocol",
+ "ah-process-output",
  "ah-recorder",
  "ah-remote-exec",
  "ah-remote-session",
@@ -623,6 +628,7 @@ dependencies = [
  "agentharborfs-core",
  "agentharborfs-proto",
  "ah-fs-snapshots-daemon",
+ "ah-process-output",
  "ah-test-paths",
  "ahash",
  "anyhow",
@@ -668,6 +674,7 @@ dependencies = [
  "agentharborfs-daemon",
  "agentharborfs-proto",
  "ah-ipc",
+ "ah-process-output",
  "ah-win-device-map",
  "ah-win-image",
  "ah-win-short-names",
@@ -731,6 +738,7 @@ version = "0.6.17"
 dependencies = [
  "agentharborfs-core",
  "agentharborfs-proto",
+ "ah-process-output",
  "ah-win-short-names",
  "anyhow",
  "clap",
@@ -1717,6 +1725,7 @@ dependencies = [
  "ah-ipc",
  "ah-llm-cost",
  "ah-local-db",
+ "ah-process-output",
  "ah-recorder",
  "ah-rest-api-contract",
  "ah-safety-harness",
@@ -1798,6 +1807,7 @@ dependencies = [
  "ah-command-trace-client",
  "ah-command-trace-proto",
  "ah-command-trace-server",
+ "ah-process-output",
  "ah-safety-harness",
  "cc",
  "core-foundation 0.10.1",
@@ -2267,6 +2277,7 @@ version = "0.6.17"
 dependencies = [
  "ah-cmdtrace-allowlist",
  "ah-command-trace-proto",
+ "ah-process-output",
  "cc",
 ]
 
@@ -2782,6 +2793,7 @@ version = "0.6.17"
 dependencies = [
  "ah-iwa-executor",
  "ah-native-root",
+ "ah-process-output",
  "ed25519-dalek",
  "serde",
  "sha2 0.10.9",
@@ -3320,6 +3332,7 @@ dependencies = [
  "ah-local-db",
  "ah-mcp-egress",
  "ah-platform-api",
+ "ah-process-output",
  "ah-third-party-sinks",
  "ah-transparency-log",
  "ah-vault-sync",
@@ -4061,6 +4074,7 @@ dependencies = [
 name = "ah-sandbox-macos"
 version = "0.6.17"
 dependencies = [
+ "ah-process-output",
  "anyhow",
  "nix 0.30.1",
  "tempfile",
@@ -4100,6 +4114,7 @@ dependencies = [
 name = "ah-sandbox-windows-e2e-tests"
 version = "0.6.17"
 dependencies = [
+ "ah-process-output",
  "ah-sandbox-supervisor-proto",
  "ah-sandbox-windows",
  "ci-skip-tracker",
@@ -4435,6 +4450,7 @@ dependencies = [
  "ah-cmdtrace-allowlist",
  "ah-command-trace-proto",
  "ah-proc-contain",
+ "ah-process-output",
  "ah-remote-session-daemon",
  "cc",
  "libc",
@@ -4812,6 +4828,7 @@ name = "ah-vm-provision"
 version = "0.6.17"
 dependencies = [
  "ah-domain-types",
+ "ah-process-output",
  "ah-remote-exec",
  "anyhow",
  "async-trait",
@@ -6968,6 +6985,7 @@ name = "cargo-test-catalog"
 version = "0.6.17"
 dependencies = [
  "ah-domain-types",
+ "ah-process-output",
  "anyhow",
  "assert_cmd",
  "cargo_metadata",
@@ -12686,6 +12704,7 @@ dependencies = [
  "ah-fs-snapshots-traits",
  "ah-lib-loader",
  "ah-otel",
+ "ah-process-output",
  "ah-rest-api-contract",
  "anyhow",
  "chrono",
@@ -13056,6 +13075,7 @@ dependencies = [
  "agent-client-protocol-schema",
  "ah-core",
  "ah-logging",
+ "ah-process-output",
  "ah-scenario-format",
  "ah-test-paths",
  "anyhow",
@@ -16832,6 +16852,7 @@ dependencies = [
 name = "sandbox-integration"
 version = "0.6.17"
 dependencies = [
+ "ah-process-output",
  "ah-sandbox-macos",
  "ah-snapshot-service",
  "anyhow",

@@ -657,6 +657,7 @@ pub(crate) mod tests {
     use super::*;
     use ah_otel::TelemetryShield;
     use ah_otel::test_support::OtlpHttpReceiver;
+    #[cfg(unix)]
     use ah_process_output::ReliableOutput;
 
     fn env_of(pairs: Vec<(String, String)>) -> impl Fn(&str) -> Option<String> {

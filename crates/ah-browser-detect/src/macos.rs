@@ -327,11 +327,12 @@ fn detect_version(binary_path: &Path) -> Result<String, DetectError> {
 
 #[cfg(target_os = "macos")]
 fn probe_plist_version_with_plutil(plist_path: &Path) -> Result<String, DetectError> {
+    use ah_process_output::ReliableOutput;
     let output = Command::new("/usr/bin/plutil")
         .env_clear()
         .args(["-convert", "json", "-o", "-"])
         .arg(plist_path)
-        .output()
+        .reliable_output()
         .map_err(DetectError::Io)?;
     if !output.status.success() {
         return Err(DetectError::Config(format!(

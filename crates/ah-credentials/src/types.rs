@@ -1061,7 +1061,7 @@ process.stdout.write(JSON.stringify(record));
             }
         }
         let output = cmd
-            .output()
+            .reliable_output()
             .unwrap_or_else(|err| panic!("run {} {}: {err}", node.display(), tsx_cli.display()));
         let mut log_file = std::fs::OpenOptions::new().append(true).open(&log).expect("open log");
         writeln!(log_file, "node={}", node.display()).unwrap();

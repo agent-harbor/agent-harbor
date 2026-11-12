@@ -1688,6 +1688,7 @@ pub fn task_manager_socket_path() -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use ah_process_output::ReliableOutput;
     use std::io::Write;
 

@@ -1417,8 +1417,10 @@ mod tests {
                     break;
                 }
                 if std::path::Path::new(&socket_path).exists() {
-                    let probe =
-                        wezterm_command().args(["cli", "--prefer-mux", "list"]).output().ok();
+                    let probe = wezterm_command()
+                        .args(["cli", "--prefer-mux", "list"])
+                        .reliable_output()
+                        .ok();
                     if probe.is_some_and(|o| o.status.success()) {
                         ready = true;
                         break;
@@ -1456,7 +1458,7 @@ mod tests {
         if !crate::detection::is_in_wezterm() {
             let pane_id = wezterm_command()
                 .args(["cli", "list", "--format", "json"])
-                .output()
+                .reliable_output()
                 .ok()
                 .and_then(|output| {
                     if output.status.success() {
@@ -1521,7 +1523,7 @@ mod tests {
             if Path::new(socket).exists() {
                 let mut probe = Command::new("wezterm");
                 configure_wezterm_child_environment(&mut probe, Some(socket), Some(runtime_dir));
-                match probe.args(["cli", "--prefer-mux", "list"]).output() {
+                match probe.args(["cli", "--prefer-mux", "list"]).reliable_output() {
                     Ok(output) if output.status.success() => {
                         let _ = writeln!(log, "ready: socket={socket} runtime={runtime_dir}");
                         return true;
@@ -1568,16 +1570,15 @@ mod tests {
             "starting concurrent WezTerm runtime isolation regression"
         )
         .expect("write regression log header");
-        let version =
-            Command::new("wezterm-mux-server")
-                .arg("--version")
-                .output()
-                .unwrap_or_else(|err| {
-                    panic!(
-                        "wezterm-mux-server must be available: {err}; log={}",
-                        log_path.display()
-                    )
-                });
+        let version = Command::new("wezterm-mux-server")
+            .arg("--version")
+            .reliable_output()
+            .unwrap_or_else(|err| {
+                panic!(
+                    "wezterm-mux-server must be available: {err}; log={}",
+                    log_path.display()
+                )
+            });
         assert!(
             version.status.success(),
             "wezterm-mux-server --version failed with {}; log={}",

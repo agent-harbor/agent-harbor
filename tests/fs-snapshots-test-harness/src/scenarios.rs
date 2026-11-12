@@ -7,6 +7,7 @@
 //! code paths.
 
 use ah_fs_snapshots_traits::{FsSnapshotProvider, SnapshotProviderKind, WorkingCopyMode};
+#[cfg(any(feature = "git", feature = "zfs"))]
 use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::fs;

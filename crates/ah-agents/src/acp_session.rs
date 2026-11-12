@@ -4086,6 +4086,7 @@ impl AgentActivitySource<SessionEvent> for AcpAgentSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use ah_process_output::ReliableWaitWithOutput;
     use serde_json::json;
     use std::io::Write as _;

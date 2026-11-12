@@ -1251,6 +1251,7 @@ fn test_session_supervision_tlc_model_and_negative_controls() {
 #[cfg(windows)]
 #[test]
 fn test_session_supervision_windows_atomic_tool_cache_publication() {
+    use ah_process_output::ReliableOutput;
     let log = unique_log("test_session_supervision_windows_atomic_tool_cache_publication");
     let root = repository_root();
     // Windows PowerShell 5.1 does not populate `$PSScriptRoot` when `-File`
@@ -1287,7 +1288,7 @@ fn test_session_supervision_windows_atomic_tool_cache_publication() {
         .arg(&harness)
         .arg("-LogRoot")
         .arg(&harness_log_root)
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| {
             panic!(
                 "launch atomic-cache harness: {error}; log={}",

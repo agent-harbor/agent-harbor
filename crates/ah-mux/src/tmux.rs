@@ -242,6 +242,8 @@ pub fn tmux_command() -> Command {
 /// to inspect the attachment count. Returns `false` if the socket doesn't
 /// exist, the session doesn't exist, or tmux is not installed.
 pub fn is_session_attached(socket: &str, session_name: &str) -> bool {
+    #[cfg(windows)]
+    use ah_process_output::ReliableOutput;
     #[cfg(not(windows))]
     let output = {
         let args = ["list-sessions", "-F", "#{session_name}:#{session_attached}"];
@@ -259,7 +261,7 @@ pub fn is_session_attached(socket: &str, session_name: &str) -> bool {
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output();
+        .reliable_output();
 
     let output = match output {
         Ok(o) if o.status.success() => o,
@@ -1815,6 +1817,8 @@ impl Multiplexer for TmuxMultiplexer {
 
 impl TestMultiplexer for TmuxMultiplexer {
     fn start_session(name: &str) -> Option<(String, Vec<(String, String)>)> {
+        #[cfg(windows)]
+        use ah_process_output::ReliableOutput;
         use std::thread;
         use std::time::Duration;
 
@@ -1857,7 +1861,7 @@ impl TestMultiplexer for TmuxMultiplexer {
         #[cfg(windows)]
         let _ = new_tmux_command()
             .args(["-L", &socket_name, "kill-session", "-t", name])
-            .output();
+            .reliable_output();
 
         // Give it a moment to clean up
         thread::sleep(Duration::from_millis(100));
@@ -1898,7 +1902,7 @@ impl TestMultiplexer for TmuxMultiplexer {
                 "-y",
                 &size_rows,
             ])
-            .output()
+            .reliable_output()
             .ok()?;
 
         if !create_output.status.success() {
@@ -1922,7 +1926,7 @@ impl TestMultiplexer for TmuxMultiplexer {
         #[cfg(windows)]
         let verify_output = new_tmux_command()
             .args(["-L", &socket_name, "has-session", "-t", name])
-            .output()
+            .reliable_output()
             .ok()?;
 
         if verify_output.status.success() {
@@ -1940,6 +1944,8 @@ impl TestMultiplexer for TmuxMultiplexer {
     }
 
     fn stop_session(session_id: &str) {
+        #[cfg(windows)]
+        use ah_process_output::ReliableOutput;
         // Determine the socket name: prefer TMUX_TEST_SOCKET env var (set by
         // start_session), fall back to the convention "test-<session_id>".
         // IMPORTANT: We NEVER target the default tmux server — only isolated
@@ -1957,7 +1963,7 @@ impl TestMultiplexer for TmuxMultiplexer {
         #[cfg(windows)]
         let _ = new_tmux_command()
             .args(["-L", &socket_name, "kill-session", "-t", session_id])
-            .output();
+            .reliable_output();
 
         // Reap the tmux server on the isolated test socket. `kill-session`
         // alone leaves the server process running until it auto-exits, and
@@ -2045,9 +2051,10 @@ mod tests {
 
             #[cfg(windows)]
             {
+                use ah_process_output::ReliableOutput;
                 let _ = new_tmux_command()
                     .args(["-L", &self.socket, "kill-session", "-t", &self.session_name])
-                    .output();
+                    .reliable_output();
             }
         }
 
@@ -2140,6 +2147,8 @@ mod tests {
     /// All steps tolerate failure: `kill-server` is a no-op when no server is
     /// running, and the poll simply exits once the socket is dead.
     fn reap_tmux_server(socket: &str) {
+        #[cfg(windows)]
+        use ah_process_output::ReliableOutput;
         // Capture the server PID up-front for the Windows force-kill backstop
         // below. If the server is already gone, this fails harmlessly. The
         // PID is only consulted if the polite kill-server below doesn't take
@@ -2149,7 +2158,7 @@ mod tests {
             .args(["-L", socket, "display-message", "-p", "#{pid}"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
-            .output()
+            .reliable_output()
             .ok()
             .and_then(|o| {
                 if o.status.success() {

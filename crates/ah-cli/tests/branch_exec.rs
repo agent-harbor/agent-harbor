@@ -23,6 +23,8 @@
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods)] // tests print diagnostics (repo convention)
 
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -101,7 +103,7 @@ fn insulate(command: &mut Command) {
 
 fn run_ah(args: &[&str]) -> Output {
     ah().args(args)
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("failed to run `ah {}`: {error}", args.join(" ")))
 }
 
@@ -159,7 +161,7 @@ fn init_git_repo(path: &Path) {
         let out = git()
             .args(args)
             .current_dir(path)
-            .output()
+            .reliable_output()
             .unwrap_or_else(|error| panic!("git {args:?} in {}: {error}", path.display()));
         assert!(
             out.status.success(),
@@ -180,7 +182,7 @@ fn git_worktree_count(repo: &Path) -> usize {
     let out = git()
         .args(["worktree", "list"])
         .current_dir(repo)
-        .output()
+        .reliable_output()
         .expect("git worktree list");
     String::from_utf8_lossy(&out.stdout)
         .lines()
@@ -601,7 +603,7 @@ fn branch_exec_create_exec_exports_spec_names() {
             "-c",
             r#"printf '%s\n' "$AH_BRANCH_PATH" "$AH_SNAPSHOT_PROVIDER"; pwd -P"#,
         ])
-        .output()
+        .reliable_output()
         .expect("run create --exec");
     log.output("create --exec", &out);
     // Reclaim whatever it created, by name, whatever the assertions do next.
@@ -695,7 +697,7 @@ fn branch_rm_reclaims_a_git_worktree_branch() {
     let removed = ah()
         .args(["branch", "rm", "--yes", &guard.id])
         .stdin(Stdio::null())
-        .output()
+        .reliable_output()
         .expect("run `ah branch rm --yes`");
     log.output("branch rm --yes", &removed);
     assert!(
@@ -735,7 +737,7 @@ fn branch_rm_without_confirmation_fails_and_removes_nothing() {
     let refused = ah()
         .args(["branch", "rm", &guard.id])
         .stdin(Stdio::null())
-        .output()
+        .reliable_output()
         .expect("run `ah branch rm`");
     log.output("branch rm (unconfirmed)", &refused);
     assert!(
@@ -833,7 +835,7 @@ fn branch_enter_runs_default_shell_in_branch() {
         .expect("stdin pipe")
         .write_all(b"pwd -P > entered\nexit 3\n")
         .expect("write shell script");
-    let out = child.wait_with_output().expect("wait for branch enter");
+    let out = child.reliable_wait_with_output().expect("wait for branch enter");
     log.output("branch enter", &out);
 
     assert_eq!(
@@ -890,7 +892,7 @@ fn branch_enter_bare_without_terminal_explains_itself() {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .reliable_output()
         .expect("run bare ah branch");
     log.output("bare ah branch", &out);
     assert!(
@@ -983,7 +985,7 @@ fn branch_exec_runs_in_zfs_cow_overlay_branch() -> anyhow::Result<()> {
         // The daemon socket is worktree-scoped in dev mode; forward whatever the
         // test runner resolved so the child talks to the same daemon.
         .env("XDG_RUNTIME_DIR", xdg_runtime_dir())
-        .output()
+        .reliable_output()
         .context("run `ah branch create --fs-snapshots zfs`")?;
     log.output("branch create zfs", &created);
     anyhow::ensure!(
@@ -1025,7 +1027,7 @@ fn branch_exec_runs_in_zfs_cow_overlay_branch() -> anyhow::Result<()> {
             r#"pwd -P; printf '%s\n' "$AH_SNAPSHOT_PROVIDER" "$AH_BRANCH_PATH"; echo z > exec_zfs_marker"#,
         ])
         .env("XDG_RUNTIME_DIR", xdg_runtime_dir())
-        .output()
+        .reliable_output()
         .context("run `ah branch exec` in the ZFS branch")?;
     log.output("branch exec zfs", &out);
     anyhow::ensure!(
@@ -1073,7 +1075,7 @@ fn branch_exec_runs_in_zfs_cow_overlay_branch() -> anyhow::Result<()> {
     let deleted = ah()
         .args(["branch", "delete", &guard.id])
         .env("XDG_RUNTIME_DIR", xdg_runtime_dir())
-        .output()
+        .reliable_output()
         .context("run `ah branch delete`")?;
     log.output("branch delete zfs", &deleted);
     anyhow::ensure!(
@@ -1142,7 +1144,7 @@ fn observations(path: &Path) -> std::collections::HashMap<String, String> {
 fn unshare_available() -> Result<(), String> {
     let probe = Command::new("unshare")
         .args(["-Urm", "--propagation", "private", "true"])
-        .output()
+        .reliable_output()
         .map_err(|error| format!("`unshare` cannot be run: {error}"))?;
     if probe.status.success() {
         Ok(())
@@ -1219,7 +1221,7 @@ fn staged_branch_launch(base: &Path, agent: &Path, scenario: &str) -> Output {
         .env("AGENT", agent)
         .env("AFTER", base.join("after.txt"))
         .env_remove("IN_AGENT_SHELL")
-        .output()
+        .reliable_output()
         .expect("run the staged launch")
 }
 
@@ -1886,7 +1888,7 @@ fn a_branch_claimed_only_by_name_is_refused_and_a_fingerprinted_one_runs() {
         if let Some(fingerprint) = fingerprint {
             command.env("AH_BRANCH_EXEC_INODE", fingerprint);
         }
-        command.output().expect("run ah claude")
+        command.reliable_output().expect("run ah claude")
     };
 
     let refused = launch(None);
@@ -1958,7 +1960,7 @@ fn a_launch_that_cannot_confirm_its_branch_view_refuses() {
         .env("AH_CLAUDE_BINARY", &agent)
         .env("AH_SOCKET_DIR", &base)
         .env_remove("IN_AGENT_SHELL")
-        .output()
+        .reliable_output()
         .expect("run ah claude");
     log.output("unverifiable launch", &out);
 
@@ -2020,7 +2022,7 @@ fn create_zfs_branch(
             name,
         ])
         .env("XDG_RUNTIME_DIR", xdg_runtime_dir())
-        .output()?;
+        .reliable_output()?;
     log.output("branch create zfs", &created);
     anyhow::ensure!(
         created.status.success(),
@@ -2127,7 +2129,7 @@ echo agent > launcher_zfs_marker"#,
         .env("AH", ah_bin())
         .env("AH_NESTED_STDERR", &nested_stderr)
         .env_remove("IN_AGENT_SHELL")
-        .output()?;
+        .reliable_output()?;
     log.output("ah claude --branch zfs", &out);
     log.note(&format!(
         "clone {} = {clone_id}, source {} = {source_id}, nested sandbox stderr: {}",
@@ -2186,7 +2188,7 @@ echo agent > launcher_zfs_marker"#,
         .env("AH_BRANCH_ID", &guard.id)
         .env("AH_BRANCH_PATH", &repo)
         .env("AH_BRANCH_EXEC_PATH", &exec_path)
-        .output()?;
+        .reliable_output()?;
     log.output("ah sandbox outside the view", &outside);
     let landed = stdout_of(&outside).lines().last().unwrap_or_default().trim().to_string();
     assert!(
@@ -2253,7 +2255,7 @@ fn sandbox_on_zfs_sees_a_git_dir_outside_the_launch_directory_in_the_snapshot() 
     // §5.4.1), so the snapshot's dataset-wide bind must not cover it.
     let shared = workspace.join("shared-cache");
     std::fs::create_dir_all(&shared)?;
-    let head_before = git().args(["rev-parse", "HEAD"]).current_dir(&member).output()?;
+    let head_before = git().args(["rev-parse", "HEAD"]).current_dir(&member).reliable_output()?;
 
     let out = ah()
         .args([
@@ -2272,14 +2274,14 @@ fn sandbox_on_zfs_sees_a_git_dir_outside_the_launch_directory_in_the_snapshot() 
         .current_dir(&member)
         .env("XDG_RUNTIME_DIR", xdg_runtime_dir())
         .env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &daemon_socket)
-        .output()?;
+        .reliable_output()?;
     log.output("ah sandbox --fs-snapshots zfs", &out);
     assert!(
         out.status.success(),
         "git and the sibling must both work inside the sandbox:\n{}",
         stderr_of(&out)
     );
-    let head_after = git().args(["rev-parse", "HEAD"]).current_dir(&member).output()?;
+    let head_after = git().args(["rev-parse", "HEAD"]).current_dir(&member).reliable_output()?;
     assert_eq!(
         stdout_of(&head_before),
         stdout_of(&head_after),
@@ -2377,7 +2379,7 @@ wait"#,
         // SAFETY: plain kill(2) on our own child.
         unsafe { libc::kill(launcher.id() as i32, libc::SIGTERM) };
     }
-    let out = launcher.wait_with_output()?;
+    let out = launcher.reliable_wait_with_output()?;
     log.output("ah claude in its own ZFS clone, then SIGTERM", &out);
     let seen = observations(&observed);
     anyhow::ensure!(
@@ -2444,7 +2446,9 @@ fn xdg_runtime_dir() -> PathBuf {
 /// Every ZFS dataset or snapshot whose name mentions `needle` — the leak scan for
 /// the branch this test created.
 fn zfs_datasets_mentioning(needle: &str) -> anyhow::Result<Vec<String>> {
-    let out = Command::new("zfs").args(["list", "-H", "-t", "all", "-o", "name"]).output()?;
+    let out = Command::new("zfs")
+        .args(["list", "-H", "-t", "all", "-o", "name"])
+        .reliable_output()?;
     anyhow::ensure!(
         out.status.success(),
         "`zfs list` failed: {}",
@@ -2956,7 +2960,7 @@ echo "recorder_status=$status" > "$AFTER"
     } else {
         WhileRunning::default()
     };
-    let out = staged.wait_with_output()?;
+    let out = staged.reliable_wait_with_output()?;
     log.output(
         &format!("recorder-wrapped launch in the staged view, ended by {ending:?}"),
         &out,
@@ -3180,7 +3184,7 @@ fn zfs_recorded_run(
     } else {
         WhileRunning::default()
     };
-    let out = recorder.wait_with_output()?;
+    let out = recorder.reliable_wait_with_output()?;
     log.output(
         &format!("recorder-wrapped launch in its own ZFS clone, ended by {ending:?}"),
         &out,

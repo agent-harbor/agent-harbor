@@ -4339,6 +4339,7 @@ mod tests {
     use crate::task_manager_wire::{TASK_MANAGER_REGISTRATION_TIMEOUT, TaskManagerMessage};
     use ah_domain_types::TaskState;
     use ah_domain_types::{AgentChoice, AgentSoftware, WorkspacePrepareOutput};
+    #[cfg(unix)]
     use ah_process_output::ReliableOutput;
     use std::io::Write;
     use std::path::{Path, PathBuf};

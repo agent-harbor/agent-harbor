@@ -12,6 +12,7 @@
 //! These tests verify that the sandbox infrastructure properly isolates branches
 //! and prevents escape to other branches or the host filesystem.
 
+#[cfg(target_os = "linux")]
 use ah_process_output::ReliableOutput;
 #[cfg(target_os = "linux")]
 use std::fs;

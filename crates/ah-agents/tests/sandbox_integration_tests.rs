@@ -26,6 +26,7 @@
 //! just test-rust-single test_sandboxed_terminal_network_isolation
 //! ```
 
+#[cfg(target_os = "linux")]
 use ah_process_output::ReliableOutput;
 #[cfg(unix)]
 use std::time::Duration;

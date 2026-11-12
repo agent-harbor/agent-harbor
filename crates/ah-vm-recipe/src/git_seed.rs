@@ -1766,6 +1766,7 @@ ah_publish_materialization_marker() {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use ah_process_output::ReliableOutput;
     use ah_process_output::ReliableWaitWithOutput;
     use std::any::Any;

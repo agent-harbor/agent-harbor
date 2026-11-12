@@ -618,6 +618,7 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use ah_process_output::ReliableOutput;
 
     /// The listing the executor images produce for the `agent` account
@@ -866,6 +867,7 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn the_windows_probe_matches_the_administrators_membership() {
+        use ah_process_output::ReliableOutput;
         let report = probe_session_root();
         let Some(account) = report.account.clone() else {
             // A service test runner: the account is decided per request.
@@ -878,7 +880,7 @@ mod tests {
             .unwrap_or_else(|_| std::path::PathBuf::from("whoami.exe"));
         let groups = std::process::Command::new(whoami)
             .args(["/groups", "/fo", "csv", "/nh"])
-            .output()
+            .reliable_output()
             .expect("run whoami /groups");
         let groups = String::from_utf8_lossy(&groups.stdout);
         let member = groups.contains("S-1-5-32-544");

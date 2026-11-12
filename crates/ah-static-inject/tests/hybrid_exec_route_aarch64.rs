@@ -52,8 +52,9 @@ fn ptrace_scope() -> i32 {
 
 /// A musl-gcc that can produce a static-pie aarch64 ELF, or `None`.
 fn find_musl_gcc() -> Option<String> {
+    use ah_process_output::ReliableOutput;
     if let Ok(cc) = std::env::var("MUSL_CC") {
-        if Command::new(&cc).arg("--version").output().is_ok() {
+        if Command::new(&cc).arg("--version").reliable_output().is_ok() {
             return Some(cc);
         }
     }
@@ -64,7 +65,7 @@ fn find_musl_gcc() -> Option<String> {
     ] {
         if Command::new(cand)
             .arg("--version")
-            .output()
+            .reliable_output()
             .map(|o| o.status.success())
             .unwrap_or(false)
         {
@@ -76,12 +77,14 @@ fn find_musl_gcc() -> Option<String> {
 
 /// Resolve a real `echo`/`sh` binary path.
 fn resolve_bin(name: &str, fallbacks: &[&str]) -> String {
+    use ah_process_output::ReliableOutput;
     for cand in fallbacks {
         if Path::new(cand).exists() {
             return cand.to_string();
         }
     }
-    if let Ok(o) = Command::new("sh").arg("-c").arg(format!("command -v {name}")).output() {
+    if let Ok(o) = Command::new("sh").arg("-c").arg(format!("command -v {name}")).reliable_output()
+    {
         let p = String::from_utf8_lossy(&o.stdout).trim().to_string();
         if !p.is_empty() && Path::new(&p).exists() {
             return p;
@@ -97,6 +100,7 @@ fn resolve_bin(name: &str, fallbacks: &[&str]) -> String {
 /// rendered command. The 4 trailing `nop`s give the 16-byte A64 abs-jump patch
 /// its relocatable post-`svc` tail.
 fn build_fixture(dir: &Path, musl: &str, sh: &str, echo: &str) -> Option<PathBuf> {
+    use ah_process_output::ReliableOutput;
     let src = dir.join("a5a_fixture.c");
     let bin = dir.join("a5a_fixture");
     let source = format!(
@@ -176,7 +180,7 @@ int main(void){{
         .args(["-static-pie", "-fPIE", "-O0", "-fno-stack-protector", "-o"])
         .arg(&bin)
         .arg(&src)
-        .output();
+        .reliable_output();
     match out {
         Ok(o) if o.status.success() => Some(bin),
         Ok(o) => {
@@ -197,6 +201,7 @@ int main(void){{
 /// freestanding libc shims), `-nostdlib` → zero DT_NEEDED. Same recipe build.rs
 /// uses for `AH_HYBRID_SHIM_SO`.
 fn build_shim(dir: &Path) -> Option<PathBuf> {
+    use ah_process_output::ReliableOutput;
     let csrc = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc");
     let so = dir.join("libah_a5a_shim.so");
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
@@ -216,7 +221,7 @@ fn build_shim(dir: &Path) -> Option<PathBuf> {
         .arg(csrc.join("agentharborfs_fs_client_aarch64.c"))
         .arg(csrc.join("stackable_linux_bodypatch_aarch64.c"))
         .arg(csrc.join("h1_freestanding.c"))
-        .output();
+        .reliable_output();
     match out {
         Ok(o) if o.status.success() => Some(so),
         Ok(o) => {
@@ -235,11 +240,12 @@ fn build_shim(dir: &Path) -> Option<PathBuf> {
 
 /// Assert the shim is zero-DT_NEEDED / zero-undefined-dynsym.
 fn assert_shim_self_contained(so: &Path) {
-    if let Ok(out) = Command::new("readelf").arg("-d").arg(so).output() {
+    use ah_process_output::ReliableOutput;
+    if let Ok(out) = Command::new("readelf").arg("-d").arg(so).reliable_output() {
         let t = String::from_utf8_lossy(&out.stdout);
         assert!(!t.contains("(NEEDED)"), "aarch64 shim has DT_NEEDED:\n{t}");
     }
-    if let Ok(out) = Command::new("readelf").arg("--dyn-syms").arg(so).output() {
+    if let Ok(out) = Command::new("readelf").arg("--dyn-syms").arg(so).reliable_output() {
         let t = String::from_utf8_lossy(&out.stdout);
         let undef: Vec<&str> = t
             .lines()

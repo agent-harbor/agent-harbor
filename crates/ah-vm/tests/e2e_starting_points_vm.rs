@@ -43,6 +43,7 @@
 
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -121,7 +122,7 @@ fn run_git(dir: &Path, args: &[&str]) {
         .current_dir(dir)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .output()
+        .reliable_output()
         .expect("git command failed to execute");
     assert!(
         output.status.success(),

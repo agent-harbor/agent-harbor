@@ -767,7 +767,9 @@ mod fuse_impl {
 
     #[cfg(target_os = "macos")]
     fn macos_mount_helper_pids(mount_point: &Path) -> Vec<u32> {
-        let Ok(output) = StdCommand::new("ps").args(["-axo", "pid=,command="]).output() else {
+        use ah_process_output::ReliableOutput;
+        let Ok(output) = StdCommand::new("ps").args(["-axo", "pid=,command="]).reliable_output()
+        else {
             return Vec::new();
         };
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1209,11 +1211,12 @@ mod tests {
             }
             #[cfg(target_os = "macos")]
             {
+                use ah_process_output::ReliableOutput;
                 let kext_check = std::process::Command::new("kextstat")
                     .arg("-l")
                     .arg("-b")
                     .arg("io.macfuse.filesystems.macfuse")
-                    .output();
+                    .reliable_output();
                 if let Ok(output) = kext_check {
                     if !output.status.success() || output.stdout.is_empty() {
                         return Some("macFUSE kernel extension not loaded".into());

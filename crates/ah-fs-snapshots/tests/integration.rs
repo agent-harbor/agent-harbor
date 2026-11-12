@@ -330,6 +330,7 @@ fn test_btrfs_provider_matrix() {
 #[serial_test::file_serial(agentharborfs)]
 #[test]
 fn test_agentharborfs_provider_matrix() {
+    use ah_process_output::ReliableOutput;
     // Check if daemon socket exists before running test
     use ah_fs_snapshots_daemon::client::DaemonClient;
     let client = DaemonClient::new();
@@ -397,7 +398,7 @@ fn test_agentharborfs_provider_matrix() {
         .env("DYLD_INSERT_LIBRARIES", shim_path);
     let _socket_dir = configure_agentharborfs_env(&mut command, driver.as_path());
     let output = command
-        .output()
+        .reliable_output()
         .expect("failed to execute fs-snapshots harness provider-matrix agentharborfs scenario");
 
     assert!(
@@ -420,6 +421,7 @@ fn test_agentharborfs_provider_matrix() {
 #[cfg(target_os = "windows")]
 #[test]
 fn test_agentharborfs_provider_matrix_windows() {
+    use ah_process_output::ReliableOutput;
     use std::path::PathBuf;
 
     let cwd = std::env::current_dir().expect("current_dir");
@@ -454,7 +456,7 @@ Set AGENTHARBORFS_CONTROL_PATH to a WinFSP mount control path.",
         .arg("agentharborfs")
         .env("AGENTHARBORFS_TRANSPORT", "fuse")
         .env("AGENTHARBORFS_CONTROL_PATH", control_path.as_os_str())
-        .output()
+        .reliable_output()
         .expect("failed to execute fs-snapshots harness provider-matrix agentharborfs scenario");
 
     assert!(

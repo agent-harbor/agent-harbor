@@ -1836,6 +1836,7 @@ async fn run_agent_activity_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use ah_process_output::ReliableOutput;
     // `decide` is provided by the `ApprovalDecider` trait; bring it into scope so
     // the tests can drive the real blocking decider on `PendingRegistry`.

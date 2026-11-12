@@ -2410,6 +2410,7 @@ impl SessionViewerViewModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use ah_process_output::ReliableOutput;
     // Only the Unix-gated tmux tests below spawn external processes.
     #[cfg(unix)]

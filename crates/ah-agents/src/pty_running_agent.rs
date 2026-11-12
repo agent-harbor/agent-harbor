@@ -1467,6 +1467,7 @@ impl Drop for PtyRunningAgent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use ah_process_output::ReliableOutput;
     use std::time::Duration;
     use tokio::io::DuplexStream;

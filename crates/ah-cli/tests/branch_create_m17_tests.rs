@@ -16,6 +16,7 @@
 //! - `e2e_branch_untrusted_post_create_confined_macos` (macOS only)
 //! - `test_workspace_prepare_compatibility_and_callers_migrated`
 
+use ah_process_output::ReliableOutput;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -44,7 +45,7 @@ fn create_temp_git_repo() -> TempDir {
         let out = Command::new("git")
             .args(args)
             .current_dir(temp_dir.path())
-            .output()
+            .reliable_output()
             .expect("git");
         assert!(
             out.status.success(),
@@ -80,14 +81,14 @@ fn cleanup_workspace(json: &serde_json::Value) {
             "--exec-path",
             exec_path,
         ])
-        .output();
+        .reliable_output();
 }
 
 fn git_worktree_count(repo: &Path) -> usize {
     let out = Command::new("git")
         .args(["worktree", "list"])
         .current_dir(repo)
-        .output()
+        .reliable_output()
         .expect("git worktree list");
     String::from_utf8_lossy(&out.stdout)
         .lines()
@@ -141,7 +142,7 @@ fn e2e_branch_create_matches_removed_prepare_contract() {
         .arg("--cwd")
         .arg(&repo_path)
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("run branch create git");
     assert!(
         output.status.success(),
@@ -194,7 +195,7 @@ fn e2e_branch_create_matches_removed_prepare_contract() {
         .arg("--cwd")
         .arg(&repo_path)
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("run branch create agentharborfs");
     if agentharborfs.status.success() {
         let ajson = parse_json(&agentharborfs);
@@ -252,7 +253,7 @@ fn e2e_branch_hooks_run_and_consent_gate() {
         // post-create runs INSIDE the branch (cwd = exec_path, after allocation)
         .env("AH_BRANCH_POST_CREATE", touch_hook("post_marker.txt"))
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("run branch create with hooks");
     assert!(
         out.status.success(),
@@ -297,7 +298,7 @@ fn e2e_branch_hooks_run_and_consent_gate() {
         .env("AH_HOME", home.path())
         .env("AH_BRANCH_PRE_CREATE", "exit 7")
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("run failing pre-create");
     assert!(
         !fail.status.success(),
@@ -343,7 +344,7 @@ fn e2e_branch_hooks_run_and_consent_gate() {
         .env("HOME", home.path())
         .env("AH_HOME", home.path())
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("run repo-hook without consent");
     assert!(
         !denied.status.success(),
@@ -379,7 +380,7 @@ fn e2e_branch_hooks_run_and_consent_gate() {
         .env("AH_HOME", home.path())
         .env("AH_BRANCH_TRUST_REPO_HOOKS", "1")
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("run repo-hook with consent");
     assert!(
         allowed.status.success(),
@@ -425,7 +426,7 @@ fn test_workspace_prepare_removed_and_callers_migrated() {
         .arg("--cwd")
         .arg(&repo_path)
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("run removed subcommand");
     assert!(
         !prepare.status.success(),
@@ -435,8 +436,10 @@ fn test_workspace_prepare_removed_and_callers_migrated() {
     );
 
     // The teardown counterpart `ah agent workspace cleanup` is retained.
-    let cleanup_help =
-        ah().args(["agent", "workspace", "cleanup", "--help"]).output().expect("run");
+    let cleanup_help = ah()
+        .args(["agent", "workspace", "cleanup", "--help"])
+        .reliable_output()
+        .expect("run");
     assert!(
         cleanup_help.status.success(),
         "`ah agent workspace cleanup` must still exist"
@@ -457,7 +460,7 @@ fn test_workspace_prepare_removed_and_callers_migrated() {
         .arg("--cwd")
         .arg(&repo_path)
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("run migrated command");
     assert!(
         out.status.success(),
@@ -520,7 +523,7 @@ fn branch_create_with_repo_hook(repo_path: &Path, home: &Path, consent_env: bool
     if consent_env {
         cmd.env("AH_BRANCH_TRUST_REPO_HOOKS", "1");
     }
-    cmd.output().expect("run branch create with repo hook")
+    cmd.reliable_output().expect("run branch create with repo hook")
 }
 
 /// A once-consented repo hook is NOT re-prompted (consent persisted in the local
@@ -617,7 +620,7 @@ fn e2e_branch_hook_third_party_grant_refused() {
         .env("AH_THIRD_PARTY_GRANT", "1")
         .env("AH_BRANCH_TRUST_REPO_HOOKS", "1")
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("run repo hook under third-party grant");
     assert!(
         !out.status.success(),
@@ -654,7 +657,7 @@ fn e2e_config_explain_security_reports_branch_hooks() {
             .env("AH_HOME", home)
             .env("AH_DAEMON_DB_PATH", home.join("daemon.sqlite"))
             .current_dir(&repo_path)
-            .output()
+            .reliable_output()
             .expect("run config --explain-security")
     };
 
@@ -715,6 +718,7 @@ fn e2e_config_explain_security_reports_branch_hooks() {
 #[cfg(target_os = "macos")]
 #[test]
 fn e2e_branch_untrusted_post_create_confined_macos() {
+    use ah_process_output::ReliableOutput;
     if !Path::new("/usr/bin/sandbox-exec").exists() {
         let _ = writeln!(
             std::io::stderr(),
@@ -760,7 +764,7 @@ fn e2e_branch_untrusted_post_create_confined_macos() {
         .env("AH_BRANCH_TRUST_REPO_HOOKS", "1") // consent so the hook runs
         .env("AH_SANDBOX_MODE", "local") // activate session-sandbox confinement
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("run confined post-create");
     assert!(
         out.status.success(),

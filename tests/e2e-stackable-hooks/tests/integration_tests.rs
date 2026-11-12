@@ -41,6 +41,7 @@ fn test_program_runs_without_hooks() {
 #[test]
 #[cfg(target_os = "macos")]
 fn test_shim_library_a_loading() {
+    use ah_process_output::ReliableOutput;
     let test_program = get_test_program_path();
     let shim_library_a = get_shim_library_a_path();
 
@@ -49,7 +50,7 @@ fn test_shim_library_a_loading() {
         .with_shim_libraries(&[shim_library_a])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .reliable_output()
         .expect("Failed to run test program with hooks");
 
     assert!(
@@ -69,6 +70,7 @@ fn test_shim_library_a_loading() {
 #[test]
 #[cfg(target_os = "macos")]
 fn test_shim_library_b_loading() {
+    use ah_process_output::ReliableOutput;
     let test_program = get_test_program_path();
     let shim_library_b = get_shim_library_b_path();
 
@@ -77,7 +79,7 @@ fn test_shim_library_b_loading() {
         .with_shim_libraries(&[shim_library_b])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .reliable_output()
         .expect("Failed to run test program with hooks");
 
     assert!(
@@ -99,6 +101,7 @@ fn test_shim_library_b_loading() {
 #[test]
 #[cfg(target_os = "macos")]
 fn test_priority_system_demonstration() {
+    use ah_process_output::ReliableOutput;
     let test_program = get_test_program_path();
     let shim_library_a = get_shim_library_a_path();
     let shim_library_b = get_shim_library_b_path();
@@ -109,7 +112,7 @@ fn test_priority_system_demonstration() {
         .with_shim_libraries(&[shim_library_a, shim_library_b])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .reliable_output()
         .expect("Failed to run test program with priority hooks");
 
     assert!(
@@ -161,6 +164,7 @@ fn test_priority_system_demonstration() {
 #[test]
 #[cfg(target_os = "macos")]
 fn test_call_real_bypasses_hooks() {
+    use ah_process_output::ReliableOutput;
     let test_program = get_test_program_path();
     let shim_library_a = get_shim_library_a_path();
     let shim_library_b = get_shim_library_b_path();
@@ -172,7 +176,7 @@ fn test_call_real_bypasses_hooks() {
         .env("TEST_CALL_REAL", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .reliable_output()
         .expect("Failed to run test program with call_real test");
 
     assert!(
@@ -216,6 +220,7 @@ fn test_call_real_bypasses_hooks() {
 #[test]
 #[cfg(target_os = "macos")]
 fn test_call_real_from_application_bypasses_hooks() {
+    use ah_process_output::ReliableOutput;
     let demo_program = get_call_real_demo_path();
     let shim_library = get_call_real_shim_path();
 
@@ -224,7 +229,7 @@ fn test_call_real_from_application_bypasses_hooks() {
         .with_shim_libraries(&[shim_library])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .reliable_output()
         .expect("Failed to run call_real demo");
 
     assert!(output.status.success(), "Demo program failed: {:?}", output);
@@ -342,6 +347,7 @@ fn get_auto_propagation_shim_path() -> PathBuf {
 #[test]
 #[cfg(target_os = "macos")]
 fn test_auto_propagation_enabled() {
+    use ah_process_output::ReliableOutput;
     let test_program = get_propagation_test_path();
     let shim_library = get_auto_propagation_shim_path();
 
@@ -350,7 +356,7 @@ fn test_auto_propagation_enabled() {
         .env("TEST_AUTO_PROPAGATION", "1") // Enable auto-propagation
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .reliable_output()
         .expect("Failed to run propagation test");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -404,6 +410,7 @@ fn test_auto_propagation_enabled() {
 #[test]
 #[cfg(target_os = "macos")]
 fn test_auto_propagation_disabled() {
+    use ah_process_output::ReliableOutput;
     let test_program = get_propagation_test_path();
     let shim_library = get_auto_propagation_shim_path();
 
@@ -412,7 +419,7 @@ fn test_auto_propagation_disabled() {
         // Don't set TEST_AUTO_PROPAGATION, so it remains disabled
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .reliable_output()
         .expect("Failed to run propagation test");
 
     let stderr = String::from_utf8_lossy(&output.stderr);

@@ -17,6 +17,7 @@
 
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -128,7 +129,7 @@ fn e2e_absolute_path_sudo_intercepted() {
         .env("PATH", host_path)
         // Ensure command-tracing stays disabled (no recorder needed).
         .env_remove("AH_CMDTRACE_SOCKET")
-        .output()
+        .reliable_output()
         .expect("run child");
 
     // The broker client must have been invoked with the forwarded sudo args.

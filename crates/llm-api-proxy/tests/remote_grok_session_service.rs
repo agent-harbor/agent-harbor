@@ -55,6 +55,7 @@
 //!
 //! Every token, key and account here is a fake test value.
 
+use ah_process_output::ReliableOutput;
 #[path = "support/rotating_provider.rs"]
 mod rotating_provider;
 #[path = "support/remote_proxy.rs"]
@@ -578,7 +579,7 @@ fn gated_real_grok() -> Option<(PathBuf, String)> {
         .env("GROK_DISABLE_AUTOUPDATER", "1")
         .current_dir(probe_home.path())
         .stdin(Stdio::null())
-        .output()
+        .reliable_output()
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
         .unwrap_or_default();
     let major = version

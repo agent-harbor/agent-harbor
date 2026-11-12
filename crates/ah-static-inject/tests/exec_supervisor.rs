@@ -43,6 +43,7 @@
 // child output so the SBI-M4a supervise proof is visible under --nocapture.
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 use std::ffi::CString;
 use std::fs;
 use std::io::Read;
@@ -478,7 +479,7 @@ fn build_fixture(dir: &Path, name: &str, body: &str) -> Option<PathBuf> {
         ])
         .arg(&bin)
         .arg(&src)
-        .output();
+        .reliable_output();
     let log = unique_test_log(&format!("{name}-fixture-build"));
     match out {
         Ok(o) if o.status.success() => {
@@ -550,7 +551,7 @@ fn build_threaded_exec_fixture(dir: &Path) -> PathBuf {
         .args(["-pthread", "-O0", "-o"])
         .arg(&bin)
         .arg(&src)
-        .output()
+        .reliable_output()
         .expect("run C compiler for threaded exec fixture");
     let log = unique_test_log("threaded-exec-fixture-build");
     fs::write(
@@ -584,7 +585,7 @@ fn build_dynamic_substitute_fixture(dir: &Path) -> PathBuf {
         .args(["-fPIE", "-pie", "-O0", "-o"])
         .arg(&bin)
         .arg(&src)
-        .output()
+        .reliable_output()
         .expect("run C compiler for dynamic substitute fixture");
     let log = unique_test_log("dynamic-substitute-fixture-build");
     fs::write(
@@ -609,7 +610,7 @@ fn build_dynamic_substitute_fixture(dir: &Path) -> PathBuf {
 }
 
 fn assert_no_pt_interp(bin: &Path) {
-    if let Ok(out) = Command::new("readelf").arg("-l").arg(bin).output() {
+    if let Ok(out) = Command::new("readelf").arg("-l").arg(bin).reliable_output() {
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(
             !text.contains("INTERP") && !text.to_lowercase().contains("interpreter"),

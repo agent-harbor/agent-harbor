@@ -11,6 +11,7 @@ use ah_activation_store::{
     ActivationStore, ActivationStoreError, CleanupOutcome, LiveReference, LiveReferenceKind,
     VersionId,
 };
+#[cfg(unix)]
 use ah_process_output::ReliableOutput;
 use serde_yaml::{Mapping, Value};
 use std::fs::{self, File, OpenOptions};

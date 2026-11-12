@@ -1011,10 +1011,11 @@ fn assert_recorded_children_reaped(
         )?;
         #[cfg(target_os = "windows")]
         {
+            use ah_process_output::ReliableOutput;
             let filter = format!("PID eq {pid}");
             let output = Command::new("tasklist.exe")
                 .args(["/FI", &filter, "/FO", "CSV", "/NH"])
-                .output()?;
+                .reliable_output()?;
             writeln!(
                 log,
                 "tasklist_pid={pid} status={} stdout={} stderr={}",

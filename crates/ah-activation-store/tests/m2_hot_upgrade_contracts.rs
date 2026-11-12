@@ -11,6 +11,7 @@ use ah_activation_store::{
     ActivationStore, ActivationStoreError, CleanupOutcome, ImmutableLiveReferenceRecord,
     LiveReference, LiveReferenceKind, RuntimeRootSource, VersionId,
 };
+#[cfg(unix)]
 use ah_process_output::ReliableOutput;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};

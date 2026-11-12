@@ -1052,6 +1052,7 @@ async fn verify_claude_resume_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use ah_process_output::ReliableOutput;
 
     fn entry(kind: &str, content: Value) -> String {

@@ -232,9 +232,10 @@ fn write_sandbox_capture_log(test_name: &str, stdout: &str, stderr: &str) -> Pat
 /// voided.  See `sandbox_path_classes::resolve_test_bash` for the sibling
 /// suite's identical guard.
 fn resolve_test_bash() -> String {
+    use ah_process_output::ReliableOutput;
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
     let wsl_bash = PathBuf::from(&system_root).join("System32").join("bash.exe");
-    if let Ok(git_out) = Command::new("git").arg("--exec-path").output() {
+    if let Ok(git_out) = Command::new("git").arg("--exec-path").reliable_output() {
         if git_out.status.success() {
             if let Ok(exec_path) = String::from_utf8(git_out.stdout) {
                 let git_libexec = PathBuf::from(exec_path.trim());
@@ -267,7 +268,7 @@ fn resolve_test_bash() -> String {
             }
         }
     }
-    if let Ok(out) = Command::new("where").arg("bash.exe").output() {
+    if let Ok(out) = Command::new("where").arg("bash.exe").reliable_output() {
         if out.status.success() {
             for line in String::from_utf8_lossy(&out.stdout).lines() {
                 let cand = PathBuf::from(line.trim());
@@ -2620,6 +2621,7 @@ fn e2e_windows_sandbox_interpose_hook_coverage_complete() {
 #[test]
 #[serial_test::parallel(env)]
 fn e2e_windows_sandbox_interpose_loader_can_find_runtime_dlls() {
+    use ah_process_output::ReliableOutput;
     let Some(control_path) = resolve_agentharborfs_control_path() else {
         tracing::warn!(
             "[skip] AgentHarborFS WinFsp mount not available — set AGENTHARBORFS_CONTROL_PATH \
@@ -2634,7 +2636,7 @@ fn e2e_windows_sandbox_interpose_loader_can_find_runtime_dlls() {
     // available on stock Windows.
     let bash_check = Command::new("where")
         .arg("bash")
-        .output()
+        .reliable_output()
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !bash_check {
@@ -15996,12 +15998,13 @@ fn zero_extended_id128(id: &str) -> Option<String> {
 /// `os.stat` asks `GetFileInformationByName` — from `AH_TEST_PYTHON` or
 /// `PATH`, or `None`.
 fn python_312_or_later() -> Option<PathBuf> {
+    use ah_process_output::ReliableOutput;
     let candidate = std::env::var_os("AH_TEST_PYTHON")
         .map(PathBuf::from)
         .or_else(|| which::which("python").ok())?;
     let output = Command::new(&candidate)
         .args(["-I", "-c", "import sys; print(sys.version_info >= (3, 12))"])
-        .output()
+        .reliable_output()
         .ok()?;
     (String::from_utf8_lossy(&output.stdout).trim() == "True").then_some(candidate)
 }

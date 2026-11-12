@@ -10321,13 +10321,14 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn the_macos_lease_directory_ignores_tmpdir() -> Result<()> {
+        use ah_process_output::ReliableOutput;
         let log = RecorderIngestTestLog::new("the-macos-lease-directory-ignores-tmpdir")?;
         let lease_dir = native_session_lease_dir()?;
         let elsewhere = tempfile::TempDir::new().context("create alternative TMPDIR")?;
         let output = std::process::Command::new("/usr/bin/getconf")
             .arg("DARWIN_USER_TEMP_DIR")
             .env("TMPDIR", elsewhere.path())
-            .output()
+            .reliable_output()
             .context("run getconf DARWIN_USER_TEMP_DIR")?;
         anyhow::ensure!(output.status.success(), "getconf failed: {output:?}");
         let reported = PathBuf::from(String::from_utf8(output.stdout)?.trim_end());

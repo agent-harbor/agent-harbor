@@ -6533,7 +6533,7 @@ exit 1
         let fifo = source.join("unsupported fifo");
         let mkfifo = Command::new("mkfifo")
             .arg(&fifo)
-            .output()
+            .reliable_output()
             .expect("invoke mkfifo for special-file fixture");
         assert!(mkfifo.status.success(), "mkfifo fixture failed: {mkfifo:?}");
         let fifo_error = orchestrator
@@ -6747,7 +6747,7 @@ write_files:
         fs::write(&wrapper_path, &rewritten).expect("write isolated wrapper");
         let output = Command::new("/bin/sh")
             .arg(&wrapper_path)
-            .output()
+            .reliable_output()
             .expect("execute isolated bootstrap wrapper");
         append_qemu_test_log(
             &log,
@@ -7053,7 +7053,7 @@ users:
         let syntax = Command::new("/bin/sh")
             .arg("-n")
             .arg(&syntax_file)
-            .output()
+            .reliable_output()
             .expect("run pinned cloud-init /bin/sh execution shape");
         assert!(
             syntax.status.success(),

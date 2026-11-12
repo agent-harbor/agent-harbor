@@ -3902,6 +3902,7 @@ pub mod production_connector {
 
     #[cfg(test)]
     mod tests {
+        #[cfg(unix)]
         use ah_process_output::ReliableOutput;
         use std::path::{Path, PathBuf};
 

@@ -7,6 +7,7 @@
 // to keep the Windows workspace build green.
 #![cfg(unix)]
 
+#[cfg(unix)]
 use ah_process_output::ReliableOutput;
 #[cfg(unix)]
 use std::fs;

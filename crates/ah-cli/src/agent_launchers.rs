@@ -3969,6 +3969,7 @@ define_agent_launcher!(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use ah_process_output::ReliableOutput;
 
     use std::path::{Path, PathBuf};

@@ -18,6 +18,7 @@ mod fuse_tests {
         AgentHarborFsFuseBackstore, AgentHarborFsFuseMountRequest, AgentHarborFsHostFsBackstore,
         AgentHarborFsMaterializationMode, DaemonClient,
     };
+    use ah_process_output::ReliableWaitWithOutput;
     use std::fs::{self, File, OpenOptions};
     use std::io::Write as _;
     use std::os::unix::process::CommandExt as _;
@@ -510,7 +511,7 @@ done
         let mut failures = Vec::new();
         for (process, child) in children {
             let output = child
-                .wait_with_output()
+                .reliable_wait_with_output()
                 .map_err(|error| format!("wait for stress subprocess {process}: {error}"))?;
             if !output.status.success() {
                 failures.push(format!(

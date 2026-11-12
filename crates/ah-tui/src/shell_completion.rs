@@ -174,6 +174,7 @@ fn detect_shell_from_process_tree() -> Option<ShellInfo> {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn detect_shell_from_process_tree() -> Option<ShellInfo> {
+    use ah_process_output::ReliableOutput;
     use std::process::Command;
 
     let parent_pid = unsafe { libc::getppid() as u32 };
@@ -186,7 +187,7 @@ fn detect_shell_from_process_tree() -> Option<ShellInfo> {
         .arg(parent_pid.to_string())
         .arg("-o")
         .arg("comm=")
-        .output()
+        .reliable_output()
         .ok()?;
 
     if !output.status.success() {

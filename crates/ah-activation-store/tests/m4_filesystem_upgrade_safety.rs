@@ -13,6 +13,7 @@ use ah_activation_store::{
 };
 #[cfg(target_os = "linux")]
 use ah_activation_store::{ProcessFileReferenceKind, collect_process_file_references_under_root};
+#[cfg(unix)]
 use ah_process_output::ReliableOutput;
 #[cfg(target_os = "linux")]
 use serde::Deserialize;

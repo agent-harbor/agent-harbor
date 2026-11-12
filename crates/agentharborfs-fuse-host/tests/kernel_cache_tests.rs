@@ -39,6 +39,8 @@
 #[cfg(all(feature = "fuse", any(target_os = "linux", target_os = "macos")))]
 mod fuse_tests {
     use agentharborfs_proto::{Request, Response};
+    use ah_process_output::ReliableOutput;
+    use ah_process_output::ReliableWaitWithOutput;
     use ssz::{Decode, Encode};
     use std::fs::{self, File, OpenOptions};
     use std::io::Write;
@@ -356,8 +358,8 @@ mod fuse_tests {
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn branch B writer");
-        let output_a = writer_a.wait_with_output().expect("wait for branch A writer");
-        let output_b = writer_b.wait_with_output().expect("wait for branch B writer");
+        let output_a = writer_a.reliable_wait_with_output().expect("wait for branch A writer");
+        let output_b = writer_b.reliable_wait_with_output().expect("wait for branch B writer");
         assert!(
             output_a.status.success(),
             "branch A writer failed: {}",
@@ -369,8 +371,10 @@ mod fuse_tests {
             String::from_utf8_lossy(&output_b.stderr)
         );
 
-        let reader_a = Command::new("cat").arg(&path_a).output().expect("run branch A reader");
-        let reader_b = Command::new("cat").arg(&path_b).output().expect("run branch B reader");
+        let reader_a =
+            Command::new("cat").arg(&path_a).reliable_output().expect("run branch A reader");
+        let reader_b =
+            Command::new("cat").arg(&path_b).reliable_output().expect("run branch B reader");
         assert!(
             reader_a.status.success(),
             "branch A reader failed: {}",
@@ -451,8 +455,8 @@ mod fuse_tests {
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn branch B mmap reader");
-        let output_a = reader_a.wait_with_output().expect("wait for branch A mmap reader");
-        let output_b = reader_b.wait_with_output().expect("wait for branch B mmap reader");
+        let output_a = reader_a.reliable_wait_with_output().expect("wait for branch A mmap reader");
+        let output_b = reader_b.reliable_wait_with_output().expect("wait for branch B mmap reader");
         assert!(
             output_a.status.success(),
             "branch A mmap reader failed: {}",

@@ -7,6 +7,7 @@
 //! dismissal behavior, and explicit measurement modes. Later M12 milestones add
 //! the form, tray, and Tier-2 RPC integration.
 
+#[cfg(target_os = "linux")]
 use ah_process_output::ReliableOutput;
 use std::{
     env,
@@ -3208,6 +3209,7 @@ fn app_handles_url(url: &str) -> bool {
 
 #[cfg(windows)]
 fn app_handles_url(url: &str) -> bool {
+    use ah_process_output::ReliableOutput;
     let Some((scheme, _)) = url.split_once(':') else {
         return false;
     };
@@ -3216,7 +3218,7 @@ fn app_handles_url(url: &str) -> bool {
     Command::new("reg")
         .args(["query", &format!("HKCR\\{scheme}"), "/v", "URL Protocol"])
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
+        .reliable_output()
         .is_ok_and(|output| output.status.success())
 }
 

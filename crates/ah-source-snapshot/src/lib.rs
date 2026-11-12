@@ -2788,6 +2788,7 @@ mod tests {
         mode: &str,
         contents: &[u8],
     ) -> String {
+        use ah_process_output::ReliableWaitWithOutput;
         let mut command = sanitized_git_command();
         command
             .arg("-C")
@@ -2803,7 +2804,7 @@ mod tests {
             .expect("open git hash-object stdin")
             .write_all(contents)
             .expect("write git hash-object stdin");
-        let output = child.wait_with_output().expect("wait for git hash-object");
+        let output = child.reliable_wait_with_output().expect("wait for git hash-object");
         assert!(
             output.status.success(),
             "git hash-object failed: {}; full log: {}",

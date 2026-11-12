@@ -29,6 +29,7 @@
 //! - On success: minimal output to keep logs out of AI context windows.
 //! - On failure: print path and size of relevant log(s).
 
+use ah_process_output::ReliableOutput;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -83,7 +84,7 @@ fn find_workspace_root() -> anyhow::Result<PathBuf> {
 
 /// Check if the `just` command is available.
 fn just_is_available() -> bool {
-    Command::new("just").arg("--version").output().is_ok()
+    Command::new("just").arg("--version").reliable_output().is_ok()
 }
 
 /// Evaluate a Justfile variable from the workspace root.
@@ -92,7 +93,7 @@ fn just_evaluate(workspace_root: &Path, variable: &str) -> anyhow::Result<String
         .arg("--evaluate")
         .arg(variable)
         .current_dir(workspace_root)
-        .output()?;
+        .reliable_output()?;
 
     if !output.status.success() {
         anyhow::bail!(
@@ -339,7 +340,7 @@ fn rust_test_binary_env_respects_cargo_target_dir() -> anyhow::Result<()> {
             .arg("env")
             .env("CARGO_TARGET_DIR", &target_dir)
             .current_dir(tmp.path())
-            .output()?;
+            .reliable_output()?;
         append_to_log(
             &log,
             &format!(
@@ -470,7 +471,7 @@ fn parse_test_results_ignores_relocated_cargo_artifact_dir() -> anyhow::Result<(
             .args(["--profile", profile, "summary"])
             .env("CARGO_TARGET_DIR", &external_target)
             .current_dir(&fake_workspace)
-            .output()?;
+            .reliable_output()?;
         append_to_log(
             &log,
             &format!(
@@ -701,7 +702,7 @@ fn e2e_just_lint_test_catalog_works() -> anyhow::Result<()> {
     let output = Command::new(cargo_test_catalog_bin())
         .arg("lint")
         .current_dir(&workspace_root)
-        .output()?;
+        .reliable_output()?;
 
     append_to_log(&log, &format!("Exit code: {:?}", output.status.code()))?;
     append_to_log(
@@ -789,7 +790,7 @@ fn e2e_ci_lint_includes_test_catalog() -> anyhow::Result<()> {
     let output = Command::new(cargo_test_catalog_bin())
         .arg("lint")
         .current_dir(&workspace_root)
-        .output()?;
+        .reliable_output()?;
 
     append_to_log(&log, &format!("Exit code: {:?}", output.status.code()))?;
     append_to_log(
@@ -858,7 +859,7 @@ fn e2e_just_list_test_catalog_works() -> anyhow::Result<()> {
     let output = Command::new(cargo_test_catalog_bin())
         .arg("list")
         .current_dir(&workspace_root)
-        .output()?;
+        .reliable_output()?;
 
     append_to_log(&log, &format!("Exit code: {:?}", output.status.code()))?;
     let stdout_size = output.stdout.len();
@@ -915,7 +916,7 @@ fn e2e_just_export_test_catalog_works() -> anyhow::Result<()> {
     let output = Command::new(cargo_test_catalog_bin())
         .arg("export")
         .current_dir(&workspace_root)
-        .output()?;
+        .reliable_output()?;
 
     append_to_log(&log, &format!("Exit code: {:?}", output.status.code()))?;
 

@@ -11567,11 +11567,12 @@ mod tests {
         std::os::unix::fs::symlink(&daemon, &link).expect("link");
         #[cfg(windows)]
         {
+            use ah_process_output::ReliableOutput;
             let made = std::process::Command::new("cmd")
                 .args(["/C", "mklink", "/J"])
                 .arg(&link)
                 .arg(&daemon)
-                .output()
+                .reliable_output()
                 .expect("run mklink");
             assert!(made.status.success(), "mklink /J failed");
         }

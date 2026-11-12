@@ -38,7 +38,9 @@
 
 #![cfg(unix)]
 
+#[cfg(target_os = "linux")]
 use ah_process_output::ReliableOutput;
+#[cfg(target_os = "linux")]
 use ah_process_output::ReliableWaitWithOutput;
 #[path = "common/env_snapshot.rs"]
 mod env_snapshot;

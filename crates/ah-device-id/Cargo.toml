@@ -11,6 +11,7 @@ repository.workspace = true
 description = "Stable per-host, per-user device identity for Agent Harbor fleet membership (Executor-Enrollment.md §2.4.3)"
 
 [dependencies]
+ah-process-output = { workspace = true }
 # The derivation is `blake3(host_machine_id ‖ os_user_id ‖
 # "agent-harbor/device/v1")` truncated to 128 bits and hex-rendered.
 blake3 = { workspace = true }

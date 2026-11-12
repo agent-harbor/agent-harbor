@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
+#[cfg(target_os = "linux")]
 use ah_process_output::ReliableOutput;
 use clap::Parser;
 use std::collections::HashMap;

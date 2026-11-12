@@ -49,6 +49,7 @@
 // Test code is allowed to use println! for skip messages per Logging-Guidelines.md.
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -428,7 +429,7 @@ fn test_vm_macos_lima() {
     writeln!(log_file, "Lima orchestrator: available").ok();
 
     // Log Lima version for diagnostic purposes.
-    let version_output = std::process::Command::new("limactl").arg("--version").output();
+    let version_output = std::process::Command::new("limactl").arg("--version").reliable_output();
     if let Ok(output) = version_output {
         let version = String::from_utf8_lossy(&output.stdout);
         writeln!(log_file, "limactl version: {}", version.trim()).ok();
@@ -728,7 +729,8 @@ fn test_vm_linux_qemu() {
     // Log QEMU version for diagnostic purposes.
     let arch = std::env::consts::ARCH;
     let qemu_binary = format!("qemu-system-{arch}");
-    let version_output = std::process::Command::new(&qemu_binary).arg("--version").output();
+    let version_output =
+        std::process::Command::new(&qemu_binary).arg("--version").reliable_output();
     if let Ok(output) = version_output {
         let version = String::from_utf8_lossy(&output.stdout);
         writeln!(

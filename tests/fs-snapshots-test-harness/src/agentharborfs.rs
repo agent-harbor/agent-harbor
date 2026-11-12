@@ -8,6 +8,7 @@
 
 // Re-export transport types from the agentharborfs crate
 pub use agentharborfs::{ENV_TRANSPORT, Transport, requested_transport};
+#[cfg(target_os = "linux")]
 use ah_process_output::ReliableOutput;
 
 // Re-export mode types from the agentharborfs crate for use in tests

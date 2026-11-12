@@ -507,6 +507,7 @@ impl TestRunRelease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use ah_process_output::ReliableOutput;
     use std::cell::Cell;
     use std::collections::HashMap;

@@ -31,6 +31,7 @@
 //!
 //! Each test logs to its own file and prints the path only on failure.
 
+#[cfg(unix)]
 use ah_process_output::ReliableOutput;
 #[path = "support/remote_proxy.rs"]
 mod support;

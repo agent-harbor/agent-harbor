@@ -3549,6 +3549,7 @@ mod exit_watch {
 mod tests {
     use super::*;
     use crate::command_trace_bridge::command_placement::{AgentSide, MAX_AGENT_SIDE};
+    #[cfg(unix)]
     use ah_process_output::ReliableOutput;
     // Every test that uses it is `cfg(unix)`.
     #[cfg(unix)]
@@ -6056,6 +6057,7 @@ mod tests {
         }
         #[cfg(not(target_os = "linux"))]
         {
+            use ah_process_output::ReliableOutput;
             // `/bin/ps` where the system has one (macOS, the BSDs), else
             // whichever `ps` is on `PATH`. The process exists (`kill`
             // succeeded), so a `ps` that cannot run says nothing about a
@@ -6067,7 +6069,7 @@ mod tests {
             };
             match std::process::Command::new(ps)
                 .args(["-o", "stat=", "-p", &pid.to_string()])
-                .output()
+                .reliable_output()
             {
                 Ok(output) => {
                     let state = String::from_utf8_lossy(&output.stdout);

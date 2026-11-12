@@ -97,8 +97,9 @@ fn parse_agentharborfs_fskit_mounts(mount_output: &str) -> Vec<String> {
 
 #[cfg(target_os = "macos")]
 fn agentharborfs_fskit_mounts() -> anyhow::Result<Vec<String>> {
+    use ah_process_output::ReliableOutput;
     let output = StdCommand::new("mount")
-        .output()
+        .reliable_output()
         .context("failed to enumerate mounted filesystems")?;
     anyhow::ensure!(
         output.status.success(),
@@ -1111,6 +1112,7 @@ fn agentharborfs_interpose_provider_matrix_linux() -> anyhow::Result<()> {
 #[cfg(target_os = "windows")]
 #[test]
 fn agentharborfs_provider_matrix_windows() -> anyhow::Result<()> {
+    use ah_process_output::ReliableOutput;
     use std::path::PathBuf;
 
     let cwd = std::env::current_dir().context("failed to resolve current directory")?;
@@ -1133,7 +1135,7 @@ fn agentharborfs_provider_matrix_windows() -> anyhow::Result<()> {
         .arg("agentharborfs")
         .env("AGENTHARBORFS_TRANSPORT", "fuse")
         .env("AGENTHARBORFS_CONTROL_PATH", control_path.as_os_str())
-        .output()
+        .reliable_output()
         .context("failed to run harness driver provider-matrix agentharborfs (windows)")?;
 
     assert!(

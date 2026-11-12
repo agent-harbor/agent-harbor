@@ -114,6 +114,7 @@ ah-core = { workspace = true }
 ah-credentials = { workspace = true }
 ah-llm-cost = { workspace = true }
 ah-local-db = { workspace = true }
+ah-process-output = { workspace = true }
 ah-recorder = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 # Agent-Safety-Prompts H1: `shim_propagation_cannot_be_escaped` runs every

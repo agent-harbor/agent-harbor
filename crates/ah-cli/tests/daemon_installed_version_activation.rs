@@ -1142,6 +1142,7 @@ fn nix_modules_install_the_startup_service_the_cli_manages() {
 #[cfg(target_os = "macos")]
 #[test]
 fn darwin_activation_uses_launch_agent_without_rust_nix_logic() {
+    use ah_process_output::ReliableOutput;
     let mut log = TestLog::new("darwin_activation_uses_launch_agent_without_rust_nix_logic");
     let repo = repo_root();
     let module_path = repo.join("nix/darwin-module.nix");
@@ -1154,7 +1155,7 @@ fn darwin_activation_uses_launch_agent_without_rust_nix_logic() {
         .arg("--strict")
         .arg("--expr")
         .arg(DARWIN_EVAL_EXPR)
-        .output()
+        .reliable_output()
         .expect("run nix-instantiate --eval on Darwin module");
     write_output(&mut log, "darwin_eval", &eval);
     assert!(

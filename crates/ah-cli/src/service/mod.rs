@@ -30,6 +30,7 @@
 //! [`crate::server::service_activator::WindowsScmActivator`] wakes up
 //! when a dispatch would otherwise return `503 executor_unreachable`.
 
+#[cfg(unix)]
 use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 

@@ -3511,9 +3511,10 @@ fn agentharborfs_import_mounts_available_platform() -> bool {
 
 #[cfg(all(target_os = "macos", agentharborfs_fuse))]
 fn macos_command_output_contains_macfuse(program: &str, args: &[&str]) -> bool {
+    use ah_process_output::ReliableOutput;
     Command::new(program)
         .args(args)
-        .output()
+        .reliable_output()
         .map(|output| {
             macos_loaded_extensions_include_macfuse(&String::from_utf8_lossy(&output.stdout))
         })

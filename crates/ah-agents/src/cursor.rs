@@ -234,6 +234,7 @@ childProcess.execFileSync = function patchedExecFileSync(file, args, options) {
 
     #[cfg(target_os = "macos")]
     fn read_macos_keychain_secret(service: &str) -> Option<String> {
+        use ah_process_output::ReliableOutput;
         let mut command = std::process::Command::new("/usr/bin/security");
         command.args([
             "find-generic-password",
@@ -259,7 +260,7 @@ childProcess.execFileSync = function patchedExecFileSync(file, args, options) {
             command.env_remove(name);
         }
 
-        let output = command.output().ok()?;
+        let output = command.reliable_output().ok()?;
         if !output.status.success() {
             return None;
         }

@@ -5,6 +5,7 @@
 //! checks below prove the requested open modes, not reproduction of Darwin's
 //! scheduler-dependent kernel defect on another OS.
 
+#[cfg(unix)]
 use ah_process_output::ReliableOutput;
 #[path = "../tests/support/mod.rs"]
 mod support;

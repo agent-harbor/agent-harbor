@@ -5480,7 +5480,7 @@ kind = "fixture"
             Command::new("git")
                 .args(args)
                 .current_dir(repo_dir.path())
-                .output()
+                .reliable_output()
                 .expect("git invocation")
         };
         git(&["init", "-b", "main"]);
@@ -6598,7 +6598,7 @@ kind = "fixture"
         std::process::Command::new("git")
             .args(["config", "core.commentString", "// "])
             .current_dir(repo_root)
-            .output()?;
+            .reliable_output()?;
         let prefix_git = TaskCreateArgs::resolve_comment_prefix(repo_root, &serde_json::json!({}));
         assert_eq!(prefix_git, "//");
 
@@ -6671,24 +6671,24 @@ Ensure MFA is enforced
         std::process::Command::new("git")
             .args(["init"])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
 
         std::process::Command::new("git")
             .args(["config", "user.email", "test@example.com"])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
 
         std::process::Command::new("git")
             .args(["config", "user.name", "Test User"])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
 
         // Create initial commit
         fs::write(repo_path.join("test.txt"), "test")?;
         std::process::Command::new("git")
             .args(["add", "."])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
 
         std::process::Command::new("git")
             .args([
@@ -6701,7 +6701,7 @@ Ensure MFA is enforced
                 "initial",
             ])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
 
         // Manually construct TaskCreateArgs with tilde path
         let args = TaskCreateArgs {
@@ -6831,24 +6831,24 @@ Ensure MFA is enforced
         std::process::Command::new("git")
             .args(["init"])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
 
         std::process::Command::new("git")
             .args(["config", "user.email", "test@example.com"])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
 
         std::process::Command::new("git")
             .args(["config", "user.name", "Test User"])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
 
         // Create initial commit
         fs::write(repo_path.join("test.txt"), "test")?;
         std::process::Command::new("git")
             .args(["add", "."])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
 
         std::process::Command::new("git")
             .args([
@@ -6861,7 +6861,7 @@ Ensure MFA is enforced
                 "initial",
             ])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
 
         // Manually construct TaskCreateArgs with absolute path
         let args = TaskCreateArgs {
@@ -7174,31 +7174,37 @@ Ensure MFA is enforced
         };
 
         // Create bare remote repository
-        Command::new("git").args(["init", "--bare"]).current_dir(&remote_dir).output()?;
+        Command::new("git")
+            .args(["init", "--bare"])
+            .current_dir(&remote_dir)
+            .reliable_output()?;
 
         // Create local repository
         Command::new("git")
             .args(["init", "-b", "main"])
             .current_dir(&repo_dir)
-            .output()?;
+            .reliable_output()?;
 
         // Configure git
         Command::new("git")
             .args(["config", "user.email", "tester@example.com"])
             .current_dir(&repo_dir)
-            .output()?;
+            .reliable_output()?;
         Command::new("git")
             .args(["config", "user.name", "Tester"])
             .current_dir(&repo_dir)
-            .output()?;
+            .reliable_output()?;
 
         // Create initial commit
         fs::write(repo_dir.path().join("README.md"), "initial")?;
-        Command::new("git").args(["add", "README.md"]).current_dir(&repo_dir).output()?;
+        Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(&repo_dir)
+            .reliable_output()?;
         Command::new("git")
             .args(["commit", "-m", "initial"])
             .current_dir(&repo_dir)
-            .output()?;
+            .reliable_output()?;
 
         // Add remote
         Command::new("git")
@@ -7209,7 +7215,7 @@ Ensure MFA is enforced
                 &remote_dir.path().to_string_lossy(),
             ])
             .current_dir(&repo_dir)
-            .output()?;
+            .reliable_output()?;
 
         Ok((temp_home, repo_dir, remote_dir))
     }
@@ -7359,7 +7365,7 @@ exit {}
             }
         }
 
-        let output = cmd.output()?;
+        let output = cmd.reliable_output()?;
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         let full_output = format!("{}{}", stdout, stderr);
@@ -7386,13 +7392,13 @@ exit {}
         let tip_commit_output = Command::new("git")
             .args(["rev-parse", branch])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
         let tip_commit = String::from_utf8(tip_commit_output.stdout)?.trim().to_string();
 
         let commit_count_output = Command::new("git")
             .args(["rev-list", "--count", &format!("main..{}", branch)])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
         let commit_count = String::from_utf8(commit_count_output.stdout)?.trim().parse::<i32>()?;
         assert_eq!(commit_count, 1);
 
@@ -7404,7 +7410,7 @@ exit {}
         let files_output = Command::new("git")
             .args(["show", "--name-only", "--format=", &tip_commit])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
         let files_output_str = String::from_utf8(files_output.stdout)?;
         let files: Vec<&str> = files_output_str.lines().filter(|l| !l.is_empty()).collect();
         assert!(
@@ -7415,7 +7421,7 @@ exit {}
         let message_output = Command::new("git")
             .args(["log", "-1", "--format=%B", &tip_commit])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
         let message = String::from_utf8(message_output.stdout)?;
         assert!(
             message.contains("Start-Agent-Branch:"),
@@ -7431,7 +7437,7 @@ exit {}
             let remote_commit_output = Command::new("git")
                 .args(["rev-parse", branch])
                 .current_dir(remote_path)
-                .output()?;
+                .reliable_output()?;
             let remote_commit = String::from_utf8(remote_commit_output.stdout)?.trim().to_string();
             assert_eq!(remote_commit, tip_commit);
         }
@@ -7451,7 +7457,10 @@ exit {}
 
         // Create staged changes in a clean repo to verify staging is preserved
         fs::write(repo_dir.path().join("foo.txt"), "foo")?;
-        Command::new("git").args(["add", "foo.txt"]).current_dir(&repo_dir).output()?;
+        Command::new("git")
+            .args(["add", "foo.txt"])
+            .current_dir(&repo_dir)
+            .reliable_output()?;
 
         let (status, _output, _editor_called) = run_ah_task_create_integration(
             repo_dir.path(),
@@ -7607,13 +7616,16 @@ exit {}
 
         // Create staged changes
         fs::write(repo_dir.path().join("foo.txt"), "foo")?;
-        Command::new("git").args(["add", "foo.txt"]).current_dir(&repo_dir).output()?;
+        Command::new("git")
+            .args(["add", "foo.txt"])
+            .current_dir(&repo_dir)
+            .reliable_output()?;
 
         // Check that we have staged changes
         let status_output = Command::new("git")
             .args(["status", "--porcelain"])
             .current_dir(&repo_dir)
-            .output()?;
+            .reliable_output()?;
         let status_before = String::from_utf8(status_output.stdout)?;
 
         let (status, _output, _editor_called) = run_ah_task_create_integration(
@@ -7635,14 +7647,14 @@ exit {}
         let status_output_after = Command::new("git")
             .args(["status", "--porcelain"])
             .current_dir(&repo_dir)
-            .output()?;
+            .reliable_output()?;
         let status_after = String::from_utf8(status_output_after.stdout)?;
         assert_eq!(status_before, status_after);
 
         let current_branch = Command::new("git")
             .args(["branch", "--show-current"])
             .current_dir(&repo_dir)
-            .output()?;
+            .reliable_output()?;
         assert_eq!(
             String::from_utf8(current_branch.stdout)?.trim(),
             "main",
@@ -7652,7 +7664,7 @@ exit {}
         let leftover_branch = Command::new("git")
             .args(["branch", "--list", "s1"])
             .current_dir(&repo_dir)
-            .output()?;
+            .reliable_output()?;
         assert!(
             String::from_utf8(leftover_branch.stdout)?.trim().is_empty(),
             "failed task creation should delete the empty task branch"
@@ -7701,10 +7713,13 @@ exit {}
         let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
 
         fs::write(repo_dir.path().join("foo.txt"), "foo")?;
-        Command::new("git").args(["add", "foo.txt"]).current_dir(&repo_dir).output()?;
+        Command::new("git")
+            .args(["add", "foo.txt"])
+            .current_dir(&repo_dir)
+            .reliable_output()?;
 
         let git = |args: &[&str]| -> Result<String> {
-            let output = Command::new("git").args(args).current_dir(&repo_dir).output()?;
+            let output = Command::new("git").args(args).current_dir(&repo_dir).reliable_output()?;
             Ok(String::from_utf8(output.stdout)?)
         };
         let status_before = git(&["status", "--porcelain"])?;
@@ -7737,7 +7752,7 @@ exit {}
                 .env("GIT_ASKPASS", "echo")
                 .env("SSH_ASKPASS", "echo")
                 .env("AH_HOME", ah_home_dir.path())
-                .output()?;
+                .reliable_output()?;
             evidence.push_str(&format!(
                 "== {branch} (metadata commits: {metadata_commits}) status={:?}\nstdout:\n{}\nstderr:\n{}\n",
                 output.status,
@@ -7833,7 +7848,7 @@ exit {}
         let status_output = Command::new("git")
             .args(["status", "--porcelain"])
             .current_dir(&repo_dir)
-            .output()?;
+            .reliable_output()?;
         let status_before = String::from_utf8(status_output.stdout)?;
 
         let (status, _output, _editor_called) = run_ah_task_create_integration(
@@ -7855,7 +7870,7 @@ exit {}
         let status_output_after = Command::new("git")
             .args(["status", "--porcelain"])
             .current_dir(&repo_dir)
-            .output()?;
+            .reliable_output()?;
         let status_after = String::from_utf8(status_output_after.stdout)?;
         assert_eq!(status_before, status_after);
 
@@ -7913,11 +7928,11 @@ exit {}
         Command::new("git")
             .args(["add", "flake.nix"])
             .current_dir(repo_dir.path())
-            .output()?;
+            .reliable_output()?;
         Command::new("git")
             .args(["commit", "-m", "add flake"])
             .current_dir(repo_dir.path())
-            .output()?;
+            .reliable_output()?;
 
         let (status, _output, _editor_called) = run_ah_task_create_integration(
             repo_dir.path(),
@@ -7960,11 +7975,11 @@ exit {}
         Command::new("git")
             .args(["add", "flake.nix"])
             .current_dir(repo_dir.path())
-            .output()?;
+            .reliable_output()?;
         Command::new("git")
             .args(["commit", "-m", "add flake"])
             .current_dir(repo_dir.path())
-            .output()?;
+            .reliable_output()?;
 
         let (status, _output, _editor_called) = run_ah_task_create_integration(
             repo_dir.path(),
@@ -8483,7 +8498,7 @@ exit {}
             daemon.log_path().display()
         );
 
-        let output = cmd.output()?;
+        let output = cmd.reliable_output()?;
         let status = output.status;
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         let stdout_log = log_dir.join("mock-agent.stdout.log");
@@ -8995,7 +9010,7 @@ exit {}
             .args(["-axo", "pid="])
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .output()
+            .reliable_output()
         else {
             return vec![root_pid];
         };
@@ -9428,7 +9443,7 @@ expect:
             .env("HOME", home)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
-            .output()
+            .reliable_output()
             .with_context(|| format!("run git {}", args.join(" ")))?;
         anyhow::ensure!(
             output.status.success(),
@@ -9590,7 +9605,7 @@ expect:
             .current_dir(context.repo.path())
             .env("HOME", context._home.path())
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()?;
+            .reliable_output()?;
         anyhow::ensure!(
             worktree_list.status.success(),
             "list registered Git worktrees; {}",
@@ -9773,7 +9788,7 @@ expect:
                 .stderr(std::process::Stdio::piped());
 
             eprintln!("Running AH CLI agent record with mock agent...");
-            let output = cmd.output()?;
+            let output = cmd.reliable_output()?;
 
             eprintln!("AH CLI exit code: {}", output.status);
 
@@ -9802,7 +9817,7 @@ expect:
                 .arg("replay")
                 .arg("--print-meta")
                 .arg(&recording_file)
-                .output()?;
+                .reliable_output()?;
 
             if replay_cmd.status.success() {
                 let stdout = String::from_utf8_lossy(&replay_cmd.stdout);
@@ -9820,7 +9835,7 @@ expect:
                 .arg(&recording_file)
                 .arg("--format")
                 .arg("json")
-                .output()?;
+                .reliable_output()?;
 
             if bp_cmd.status.success() {
                 eprintln!("✓ Branch-points extraction successful");
@@ -9901,7 +9916,7 @@ expect:
                 .stderr(std::process::Stdio::piped());
 
             eprintln!("Running AH CLI agent record with Codex CLI...");
-            let output = cmd.output()?;
+            let output = cmd.reliable_output()?;
 
             eprintln!("AH CLI exit code: {}", output.status);
 
@@ -9932,7 +9947,7 @@ expect:
                     .arg("replay")
                     .arg("--print-meta")
                     .arg(&recording_file)
-                    .output()?;
+                    .reliable_output()?;
 
                 if replay_cmd.status.success() {
                     let stdout = String::from_utf8_lossy(&replay_cmd.stdout);
@@ -9950,7 +9965,7 @@ expect:
                     .arg(&recording_file)
                     .arg("--format")
                     .arg("json")
-                    .output()?;
+                    .reliable_output()?;
 
                 if bp_cmd.status.success() {
                     eprintln!("✓ Branch-points extraction successful");

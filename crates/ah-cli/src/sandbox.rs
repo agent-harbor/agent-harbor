@@ -21,6 +21,7 @@ use ah_fs_snapshots::{
 };
 #[cfg(target_os = "macos")]
 use ah_fs_snapshots_daemon::client::{DaemonClient, MacosLaunchRequest};
+#[cfg(target_os = "linux")]
 use ah_process_output::ReliableOutput;
 #[cfg(target_os = "macos")]
 use ah_sandbox_macos::SbplBuilder;
@@ -10131,6 +10132,7 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn test_sandbox_workspace_agentharborfs() {
+        use ah_process_output::ReliableOutput;
         // Test the new --fs-provider and --agentharborfs-socket flags
         // This test exercises the end-to-end sandbox command with AgentHarborFS provider
         use std::process::Command;
@@ -10171,7 +10173,9 @@ mod tests {
             "agentharborfs test",
         ]);
 
-        let output = cmd.output().expect("Failed to run ah sandbox with agentharborfs command");
+        let output = cmd
+            .reliable_output()
+            .expect("Failed to run ah sandbox with agentharborfs command");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -10222,8 +10226,9 @@ mod tests {
             "disable test",
         ]);
 
-        let output_disable =
-            cmd_disable.output().expect("Failed to run ah sandbox with disable command");
+        let output_disable = cmd_disable
+            .reliable_output()
+            .expect("Failed to run ah sandbox with disable command");
         let stdout_disable = String::from_utf8_lossy(&output_disable.stdout);
         let stderr_disable = String::from_utf8_lossy(&output_disable.stderr);
 

@@ -758,13 +758,14 @@ mod windows_impl {
 
         #[tokio::test]
         async fn another_process_cannot_read_the_credential_once_the_relay_has() {
+            use ah_process_output::ReliableOutput;
             let name = create_credential_pipe(ID, "ahpx_fake_secret", None).expect("create");
             read_credential_pipe(&name).await.expect("read");
             // Another process of the same user, after the relay: `cmd /c
             // type` opens the pipe by name like any program would.
             let output = std::process::Command::new("cmd.exe")
                 .args(["/d", "/c", "type", &name])
-                .output()
+                .reliable_output()
                 .expect("cmd.exe");
             assert!(!output.status.success(), "the pipe must be gone");
             assert!(

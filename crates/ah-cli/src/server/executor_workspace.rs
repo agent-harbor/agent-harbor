@@ -2352,6 +2352,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn a_junction_out_of_the_workspace_is_never_followed() {
+        use ah_process_output::ReliableOutput;
         let outer = tempfile::tempdir().expect("outer");
         let workspace = outer.path().join("workspace");
         let elsewhere = outer.path().join("elsewhere");
@@ -2363,7 +2364,7 @@ mod tests {
             .args(["/C", "mklink", "/J"])
             .arg(&junction)
             .arg(&elsewhere)
-            .output()
+            .reliable_output()
             .expect("run mklink");
         assert!(
             made.status.success(),
@@ -3228,11 +3229,12 @@ mod tests {
         std::os::unix::fs::symlink(target, link).expect("dir link");
         #[cfg(windows)]
         {
+            use ah_process_output::ReliableOutput;
             let made = std::process::Command::new("cmd")
                 .args(["/C", "mklink", "/J"])
                 .arg(link)
                 .arg(target)
-                .output()
+                .reliable_output()
                 .expect("run mklink");
             assert!(
                 made.status.success(),

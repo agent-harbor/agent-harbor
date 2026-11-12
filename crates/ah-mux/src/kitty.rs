@@ -1229,8 +1229,9 @@ mod tests {
         }
         #[cfg(not(target_os = "linux"))]
         {
+            use ah_process_output::ReliableOutput;
             let pattern = format!("kitty --listen-on unix:{}", socket_path);
-            let _ = std::process::Command::new("pkill").args(["-f", &pattern]).output();
+            let _ = std::process::Command::new("pkill").args(["-f", &pattern]).reliable_output();
         }
         let _ = std::fs::remove_file(socket_path);
         tracing::debug!(socket = socket_path, "Cleaned up stale kitty test instance");

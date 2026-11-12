@@ -2832,7 +2832,8 @@ fn select_live_codex_session_file(
 
 #[cfg(not(target_os = "linux"))]
 fn session_has_live_agent_record_process_impl(session_id: &str) -> bool {
-    let Ok(output) = Command::new("ps").args(["-axo", "command="]).output() else {
+    use ah_process_output::ReliableOutput;
+    let Ok(output) = Command::new("ps").args(["-axo", "command="]).reliable_output() else {
         return false;
     };
     if !output.status.success() {
@@ -2847,7 +2848,8 @@ fn session_has_live_agent_record_process_impl(session_id: &str) -> bool {
 
 #[cfg(not(target_os = "linux"))]
 fn live_agent_record_out_file_impl(session_id: &str) -> Option<PathBuf> {
-    let Ok(output) = Command::new("ps").args(["-axo", "command="]).output() else {
+    use ah_process_output::ReliableOutput;
+    let Ok(output) = Command::new("ps").args(["-axo", "command="]).reliable_output() else {
         return None;
     };
     if !output.status.success() {
@@ -2862,7 +2864,8 @@ fn live_agent_record_out_file_impl(session_id: &str) -> Option<PathBuf> {
 
 #[cfg(not(target_os = "linux"))]
 fn live_agent_record_session_ids_impl() -> HashSet<String> {
-    let Ok(output) = Command::new("ps").args(["-axo", "command="]).output() else {
+    use ah_process_output::ReliableOutput;
+    let Ok(output) = Command::new("ps").args(["-axo", "command="]).reliable_output() else {
         return HashSet::new();
     };
     if !output.status.success() {
