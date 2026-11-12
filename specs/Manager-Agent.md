@@ -1468,7 +1468,10 @@ was given, and so it does not schedule evaluations.
     scheduler claims before it evaluates and passes over a claimed item. A
     claim lapses on its own after **10 minutes** (operator decision,
     2026-11-11), so a Manager
-    that died while deciding does not hold the item for good. The loop
+    that died while deciding does not hold the item for good. The lifetime
+    is a setting, `manager.claim-lifetime` (default `10m`; operator decision,
+    2026-11-12;
+    [Configuration.md → `[manager]` Section](Configuration.md#manager-section)). The loop
     driver's decision point (`smart`) and an agentic campaign manager claim
     through the same endpoint.
   - **Delivery to the same wait.** A decision is delivered only while the
@@ -1650,6 +1653,12 @@ These points the decisions above leave to the implementation:
   schedule is not used up: it is retried a minute later (or when the item is
   released), unlike an evaluation that defers. An ended turn is shown to the
   Manager with no outstanding request: only a question is one.
+- **How long it waits for the Manager's reply** (operator decision,
+  2026-11-12). The scheduler waits for the fork's reply for exactly the claim
+  lifetime, `manager.claim-lifetime`. At expiry it cancels the fork and
+  retries the item as an evaluation that does not decide (above), so a stalled
+  fork neither holds the item past its claim nor delivers a decision after
+  the claim lapsed.
 - **Its claim.** The scheduler claims an item just before it evaluates it,
   as `evaluation-scheduler` while its Manager is not a session with an id of
   its own, and releases the claim when the evaluation ends, whatever its
@@ -1680,7 +1689,11 @@ These points the decisions above leave to the implementation:
   five agent messages; the autonomy bias at the time on the elapsed schedule,
   which a hold does not advance; and for a deadline evaluation, the deadline it
   was planned on. The server does not know where a session's specs are, so it
-  injects no spec root.
+  injects no spec root. What the evaluation prompt asks of the Manager (no
+  stalling, further questions to the operator, what it weighs, the context it
+  gives, and the feedback mechanisms it may use) is specified in
+  [Manager-Agent-Invocations.md → The evaluation prompt](Manager-Agent-Invocations.md#the-evaluation-prompt)
+  (operator decision, 2026-11-12).
 
 ### How a decision is delivered
 

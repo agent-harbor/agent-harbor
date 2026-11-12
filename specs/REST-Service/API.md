@@ -2128,7 +2128,8 @@ loop's decision point and an agentic campaign manager all claim here.
   decision is delivered or it defers. It is idempotent: releasing a claim the
   claimant does not hold (it lapsed, was released, or another Manager holds
   it) changes nothing and still answers `204`. A claim lapses on its own after
-  10 minutes (operator decision, 2026-11-11).
+  `manager.claim-lifetime`, 10 minutes by default (operator decisions,
+  2026-11-11 and 2026-11-12).
 - The item ids are the ones `GET /api/v1/inbox` lists for this server's own
   items; claims are kept in memory, so a server restart, which ends every
   evaluation in flight, ends every claim too.
