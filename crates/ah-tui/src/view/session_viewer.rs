@@ -64,6 +64,7 @@ fn ansi_content_to_spans(content: &str, default_bg: Color) -> Vec<Span<'static>>
 
     // Process each cell in the first row
     let (_rows, cols) = screen.size();
+    let mut covered = false;
     for col in 0..cols {
         if let Some(cell) = screen.cell(0, col) {
             // The second cell of a wide character (CJK, most emoji) holds
@@ -71,12 +72,37 @@ fn ansi_content_to_spans(content: &str, default_bg: Color) -> Vec<Span<'static>>
             // ratatui's buffer does. Drawing a space for it would push every
             // later cell of the line one column right of the agent's grid,
             // and of its cursor (`specs/ah-agent-record.md` §6.0.6).
-            if cell.is_wide_continuation() {
+            if cell.is_wide_continuation() || std::mem::take(&mut covered) {
                 continue;
             }
-            let ch = match cell.contents().chars().next() {
-                Some(c) if !c.is_control() => c,
-                _ => ' ',
+            let contents = cell.contents();
+            let mut chars = contents.chars();
+            let symbol = match chars.next() {
+                // A character with VARIATION SELECTOR-16 that the recorder
+                // made two columns wide (`specs/ah-agent-record.md` § 7.2,
+                // "Where the parser follows xterm") is drawn with its
+                // selector, which ratatui lays out two columns wide, over the
+                // cell the recorder gave it after it. In the last column it
+                // has no such cell, and is drawn one column wide without it.
+                // When the program has written over that cell since, tmux
+                // blanks the character, as it does any wide character whose
+                // second column is written over, and so does the viewer.
+                Some(c)
+                    if !cell.is_wide()
+                        && contents.ends_with('\u{fe0f}')
+                        && unicode_width::UnicodeWidthStr::width(contents) == 2 =>
+                {
+                    match screen.cell(0, col + 1).map(vt100::Cell::contents) {
+                        Some(next) if next.starts_with(' ') => {
+                            covered = true;
+                            contents
+                        }
+                        Some(next) if !next.is_empty() => " ",
+                        _ => &contents[..c.len_utf8()],
+                    }
+                }
+                Some(c) if !c.is_control() => &contents[..c.len_utf8()],
+                _ => " ",
             };
 
             // Build the style for this cell
@@ -104,7 +130,7 @@ fn ansi_content_to_spans(content: &str, default_bg: Color) -> Vec<Span<'static>>
             }
 
             current_style = cell_style;
-            current_text.push(ch);
+            current_text.push_str(symbol);
         }
     }
 

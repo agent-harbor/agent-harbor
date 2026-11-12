@@ -374,7 +374,10 @@ impl OnboardArgs {
         info!("Running tool detection for onboarding");
 
         let multiplexers = detection::detect_multiplexers();
-        let agents = detection::detect_agents().await;
+        // Detection reads the registry and vault this configuration names, the
+        // ones the wizard's sign-in sync and imports write.
+        let credentials = crate::credentials::commands::credentials_config_for(config)?;
+        let agents = detection::detect_agents_in(&credentials).await;
 
         // Check preconditions: at least one multiplexer must be installed.
         let has_available_mux = multiplexers.iter().any(|m| m.available);
@@ -448,6 +451,7 @@ impl OnboardArgs {
                 connection,
                 modes,
                 credentials_dir: crate::login::credentials_dir(config)?,
+                credentials: credentials.clone(),
                 sign_in_previously_skipped: sign_in_previously_skipped(config),
             },
             default_mux.as_deref(),
@@ -471,6 +475,22 @@ impl OnboardArgs {
         // `daemon.accept-remote-tasks` is refused by the toggle itself, with the
         // pin named.)
         apply_mode_answers(&backend, outcome.mode_answers).await;
+
+        // ---- Push what the browser step sealed ----
+        //
+        // The wizard seals migrated cookies into the vault but cannot push
+        // from inside its synchronous event loop. A failed push loses nothing:
+        // the sealed profile stays in the vault for the next push.
+        if outcome.sealed_into_vault {
+            let server = outcome.signed_in_to.clone().unwrap_or_else(|| backend.platform_server());
+            if let Err(error) = backend::push_sealed_changes(&credentials, &server).await {
+                debug!(%error, "could not push the sealed browser profile");
+                println!(
+                    "The migrated browser cookies are sealed into your vault but were not \
+                     uploaded ({error:#}); `ah credentials push` uploads them."
+                );
+            }
+        }
 
         // ---- Persist every answer, each behind the pin check ----
         //

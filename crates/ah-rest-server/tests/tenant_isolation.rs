@@ -739,6 +739,7 @@ async fn insert_poisoned_task_session_with_branch(
         head_snapshot: None,
         activity: Default::default(),
         description: None,
+        handle: None,
         withheld: Vec::new(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),

@@ -11,6 +11,8 @@
 
 import { Show, type JSX } from 'solid-js';
 
+import type { SessionHandleDisplay } from '../../lib/session-handle.js';
+
 export interface TaskListItemProps {
   /** Unique session identifier */
   sessionId: string;
@@ -34,6 +36,8 @@ export interface TaskListItemProps {
   progressLabel?: string;
   /** Agent software label, when known */
   agentName?: string;
+  /** The handle the server sent, shown as a second muted line (WSID-AREQ1). */
+  handle?: SessionHandleDisplay;
   /** Callback when clicked */
   onClick?: (sessionId: string) => void;
 }
@@ -93,6 +97,20 @@ export function TaskListItem(props: TaskListItemProps): JSX.Element {
           </span>
         </Show>
       </div>
+
+      <Show when={props.handle}>
+        {handle => (
+          <div
+            class={`ml-4 mt-0.5 truncate font-mono text-[10px] text-muted ${
+              handle().superseded ? 'line-through opacity-70' : ''
+            }`}
+            title={handle().text}
+            data-testid={`task-list-item-handle-${props.sessionId}`}
+          >
+            {handle().text}
+          </div>
+        )}
+      </Show>
 
       {/* Progress bar (shown for running tasks with milestone data) */}
       <Show when={props.progressPercent != null}>

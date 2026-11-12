@@ -1,0 +1,343 @@
+#+TITLE: Session Handles Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: M3 launch flags and M4 REST and hub in parallel, then M5 CLI resolution, display and rename; tell tmux-ah-buttons the commit that ships --name.
+  :last_updated: 2026-11-06
+  :current_milestone: M5
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make the identifier people quote (host:window on a home fleet, a memorable slug on the hosted platform) a first-class session handle that every surface shows and every session-id argument and route accepts (operator request R32, 2026-11-06).
+  :related_specs: [[file:../specs/Session-Handles.md][Session-Handles.md]], [[file:../specs/CLI/session.md][CLI/session.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/Persistent-Agents.md][Persistent-Agents.md]], [[file:../specs/WebUI-Terminal-Links.md][WebUI-Terminal-Links.md]]
+  :END:
+
+  Each milestone cites the SH-AREQn it delivers. Order of work per
+  milestone: failing tests, implementation, adversarial review, push to
+  agents. Tests are named =sh_areqN_*= so they can be found with grep.
+
+  Ownership. This initiative delivers the handle in the CLI, the daemon's
+  registration and the hub (REST), and the TUI. Other sessions own the
+  consumers:
+  - webui-taskpage (nixos-ci-bare-004): WebUI cards, the task page and the
+    inbox display (SH-AREQ6);
+  - webui-term-links (nixos-ci-bare-002): the terminal link provider
+    resolves handles through the resolve route (TLINK-AREQ1 and 2);
+  - tmux-ah-buttons (nixos-ci-bare-002): ai --ah-lite passes the tmux
+    window as --name, fleet-campaign launch, and the manager guide.
+
+* Milestones
+
+** M0: Spec
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] Session-Handles.md SH-AREQ1 to SH-AREQ8 with decisions D1 to D4 (agent-upgrades manager, 2026-11-06, under R32)
+    - [x] CLI/session.md: Which name; the planned alias item becomes names and handles
+    - [x] Persistent-Agents.md, CLI/manager.md, Glossary.md, Fleet-Monitoring.md: the alias becomes the handle (D1)
+    - [x] Auto-Daemonization.md AD-AREQ6: the registration carries the name and --replace
+
+*** Verification
+    - test_name: just lint-specs
+      description: Markdown, spelling and link lint of the changed specs passes (run on the changed files: the full run stops first on docs/audits/Activity-View-Fidelity-Audit-2026-11-05.md, which activity-fidelity was asked to fix)
+      status: passing
+
+** M1: Names and references (SH-AREQ2, SH-AREQ3, SH-AREQ7)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [x] crates/ah-domain-types/src/session_handle.rs: SessionName (grammar), HandleScope, SessionHandle (full and short display), name generator, SessionRef parsing
+
+*** Verification
+    - test_name: sh_areq2_name_grammar_accepts_and_refuses
+      description: Fleet window names and slugs are accepted; uppercase, spaces, ':', '/', a leading or trailing '@', two '@' and 65 characters are refused with the rule named
+      status: passing
+      file: crates/ah-domain-types/src/session_handle.rs
+    - test_name: sh_areq3_generated_names_match_the_grammar
+      description: Every generated name parses as a SessionName and has the adjective-noun-nn form
+      status: passing
+      file: crates/ah-domain-types/src/session_handle.rs
+    - test_name: sh_areq7_reference_parse_distinguishes_full_short_and_bare
+      description: host:name is full, @name is short, a bare name holding '@' is short, anything else is left to id lookup
+      status: passing
+      file: crates/ah-domain-types/src/session_handle.rs
+    - test_name: sh_areq1_child_ids_split_into_parent_and_suffix
+      description: <parent>.<suffix> splits into parent and suffix; ids without both halves do not
+      status: passing
+      file: crates/ah-domain-types/src/session_handle.rs
+    - test_name: sh_areq6_full_and_short_display
+      description: A handle prints as qualifier:name and @name; scope kinds round-trip; qualifiers refuse whitespace, :, /, ~ and @
+      status: passing
+      file: crates/ah-domain-types/src/session_handle.rs
+
+** M2: The handle store (SH-AREQ1, SH-AREQ3, SH-AREQ5)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [x] session_handles table, SQLite and Postgres twins: one row per binding, at most one unreleased row per (org, scope, qualifier, name)
+    - [x] SessionHandles store: claim on insert (requested or generated), replace, lazy release of an ended holder, binding history, rename
+    - [x] SessionStore::insert_on claims the handle in the same transaction; a re-insert of the same session keeps its handle; a child session claims none
+    - [x] Postgres twin classified unserved (ah-migrate UNSERVED_TENANT_TABLES, the real-hosted boot posture check); only SQLite stores claim until M7
+
+*** Verification
+    - test_name: sh_areq1_insert_claims_the_requested_name
+      description: A session inserted with a requested name holds host:name
+      status: passing
+      file: crates/ah-local-db/tests/session_handles.rs
+    - test_name: sh_areq1_unnamed_insert_gets_a_generated_name
+      description: A session inserted without a name holds a generated one
+      status: passing
+      file: crates/ah-local-db/tests/session_handles.rs
+    - test_name: sh_areq1_reinsert_keeps_the_handle
+      description: The detached launch's second registration of a session neither changes nor duplicates its handle
+      status: passing
+      file: crates/ah-local-db/tests/session_handles.rs
+    - test_name: sh_areq1_child_session_has_no_handle_of_its_own
+      description: A <parent>.<suffix> session claims nothing and displays as the parent's handle plus the suffix
+      status: passing
+      file: crates/ah-local-db/tests/session_handles.rs
+    - test_name: sh_areq3_generated_names_are_unique_in_scope
+      description: Many unnamed sessions in one scope never share a name
+      status: passing
+      file: crates/ah-local-db/tests/session_handles.rs
+    - test_name: sh_areq5_live_duplicate_is_refused
+      description: A second live session asking for a held name is refused, naming the holder, and nothing is written
+      status: passing
+      file: crates/ah-local-db/tests/session_handles.rs
+    - test_name: sh_areq5_replace_moves_the_handle_and_records_history
+      description: With replace the handle moves; the old session keeps it marked superseded; both bindings are in the history
+      status: passing
+      file: crates/ah-local-db/tests/session_handles.rs
+    - test_name: sh_areq5_ended_holder_releases_its_name
+      description: A name whose holder has ended is claimed by a new session without replace
+      status: passing
+      file: crates/ah-local-db/tests/session_handles.rs
+    - test_name: sh_areq8_rename_moves_the_handle_in_the_store
+      description: The store renames a session, keeps the old name in history, and leaves a refused rename unchanged
+      status: passing
+      file: crates/ah-local-db/tests/session_handles.rs
+    - test_name: sh_areq5_reupsert_of_a_superseded_session_neither_fails_nor_steals
+      description: A superseded session's later row writes neither fail nor take its name back (review finding 1)
+      status: passing
+      file: crates/ah-local-db/tests/session_handles.rs
+    - test_name: sh_areq1_requested_name_upgrades_an_earlier_generated_one
+      description: A blank row written first gets a generated name that the launch's requested name replaces; a requested name is never replaced by a later write (review finding 2)
+      status: passing
+      file: crates/ah-local-db/tests/session_handles.rs
+    - test_name: sh_areq7_short_handle_prefers_live_holders_and_flags_superseded
+      description: Only live holders make a short handle ambiguous; an ended holder resolves flagged superseded; qualifiers match case-insensitively (review findings 4 and 5)
+      status: passing
+      file: crates/ah-local-db/tests/session_handles.rs
+    - test_name: sh_areq1_dotted_id_without_a_parent_is_not_a_child
+      description: A dotted id whose head is not a session gets its own handle
+      status: passing
+      file: crates/ah-local-db/tests/session_handles.rs
+    - test_name: sh_areq3_production_entropy_reaches_odd_numbers
+      description: The production entropy reaches the whole number range (review finding 3)
+      status: passing
+      file: crates/ah-local-db/tests/session_handles.rs
+    - test_name: sh_areq3_generated_names_avoid_names_with_history
+      description: A generated draw skips a name bound before in the scope
+      status: passing
+      file: crates/ah-local-db/tests/session_handles.rs
+    - test_name: sh_areq8_rename_of_a_superseded_live_session_claims_a_name
+      description: A live session whose handle moved can be renamed; an ended one cannot
+      status: passing
+      file: crates/ah-local-db/tests/session_handles.rs
+
+** M3: Launch flags (SH-AREQ1, SH-AREQ2, SH-AREQ5)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [x] --name and --replace on ah session new and every direct launcher (CommonAgentFlags), carried to the session's record
+
+*** Verification
+    - test_name: sh_areq2_invalid_name_is_refused_before_launch
+      description: ah claude --name Foo exits non-zero naming the rule, and no session is recorded
+      status: passing
+      file: crates/ah-cli/tests/session_handles_launch.rs
+    - test_name: sh_areq1_every_launcher_accepts_name_and_replace
+      description: Each direct launcher and ah session new parse --name and --replace
+      status: passing
+      file: crates/ah-cli/src/agent_launchers.rs
+    - test_name: sh_areq5_launch_with_held_name_names_the_holder
+      description: A second launch with a held name is refused before the agent starts, naming the holder; with --replace it proceeds
+      status: passing
+      file: crates/ah-cli/tests/session_handles_launch.rs
+
+    - test_name: sh_areq5_foreground_launch_with_held_name_is_refused_before_its_setup
+      description: A foreground launch with a held name is refused before it prepares the LLM proxy or any other setup
+      status: passing
+      file: crates/ah-cli/tests/session_handles_launch.rs
+    - test_name: sh_areq5_a_name_taken_in_the_race_refuses_the_write_and_leaves_no_task_row
+      description: A name claimed between the check and the insert fails the launch's write and deletes the task row it created
+      status: passing
+      file: crates/ah-cli/src/run_sessions.rs
+    - test_name: sh_areq5_a_registered_launch_registers_again_after_its_name_moves
+      description: A second registration of an already-registered launch is not refused after its name moved away
+      status: passing
+      file: crates/ah-cli/src/run_sessions.rs
+** M4: REST and the hub (SH-AREQ1, SH-AREQ5, SH-AREQ6, SH-AREQ7)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [x] Session and InboxSessionSummary carry handle {scope, qualifier, name, display}; OpenAPI and the TS client types
+    - [x] GET /api/v1/sessions/resolve?ref= (one session, 404, or 409 with candidates)
+    - [x] The {id} session routes accept a handle
+    - [x] DirectSessionRegistration carries name and replace; the hub claims in the registration's host scope and answers with the name it gave
+    - [x] The daemon's registration sends the local session's name
+    - [x] The daemon adopts the name the hub answers with (SH-AREQ3), at most once per session
+
+*** Verification
+    - test_name: sh_areq6_rest_session_carries_the_handle
+      description: GET /sessions and /sessions/{id} return handle with display host:name
+      status: passing
+      file: crates/ah-rest-server/tests/session_handles.rs
+    - test_name: sh_areq7_resolve_route_full_short_and_ambiguous
+      description: The resolve route answers a full handle, a unique short handle, 409 with both candidates for a short handle held on two hosts, and 404
+      status: passing
+      file: crates/ah-rest-server/tests/session_handles.rs
+    - test_name: sh_areq7_rest_routes_accept_a_handle
+      description: GET /sessions/{handle} returns the session the handle names
+      status: passing
+      file: crates/ah-rest-server/tests/session_handles.rs
+    - test_name: sh_areq5_registration_conflict_gets_a_generated_name
+      description: A second host session registering a held name without replace is stored under a generated name, which the answer carries
+      status: passing
+      file: crates/ah-rest-server/tests/session_handles.rs
+    - test_name: sh_areq5_registration_replace_moves_the_handle
+      description: A registration with replace moves the hub's handle to it
+      status: passing
+      file: crates/ah-rest-server/tests/session_handles.rs
+    - test_name: sh_areq1_named_launch_registers_its_handle
+      description: A daemon registering a named local session upstream makes the hub show host:name
+      status: passing
+      file: crates/ah-server/src/direct_upstream.rs
+    - test_name: sh_areq7_refused_path_reference_is_named_as_sent
+      description: A team-refused {id} reference is answered with a 404 naming the reference as sent, never the id it resolved to
+      status: passing
+      file: crates/ah-rest-server/tests/session_handles.rs
+    - test_name: sh_areq7_path_reference_counts_only_visible_candidates
+      description: An {id} reference is decided among the sessions the caller may address: one is served, several are 409
+      status: passing
+      file: crates/ah-rest-server/tests/session_handles.rs
+    - test_name: sh_areq7_prefix_stays_ambiguous_beside_many_children
+      description: An id prefix matching two top-level sessions stays ambiguous when one of them has many children
+      status: passing
+      file: crates/ah-rest-server/tests/session_handles.rs
+    - test_name: sh_areq6_dotted_id_that_is_not_a_child_keeps_its_handle
+      description: A dotted id whose parent is not a session shows its own handle
+      status: passing
+      file: crates/ah-rest-server/tests/session_handles.rs
+    - test_name: sh_areq5_registration_store_failure_is_a_server_error
+      description: A registration write failure other than a conflict is a 500, never a 409
+      status: passing
+      file: crates/ah-rest-server/tests/session_handles.rs
+    - test_name: sh_areq5_hostless_registration_cannot_replace_a_hub_session
+      description: A registration naming no host is claimed in the hub's scope and cannot take a hub session's handle with replace
+      status: passing
+      file: crates/ah-rest-server/tests/session_handles.rs
+    - test_name: sh_areq5_create_with_a_held_name_names_the_holder
+      description: POST /sessions with a held name is a 409 naming the holder
+      status: passing
+      file: crates/ah-rest-server/tests/session_handles.rs
+    - test_name: sh_areq7_sub_routes_reach_the_session_through_a_handle
+      description: Sub-routes of {id} reached by handle serve the session the handle names
+      status: passing
+      file: crates/ah-rest-server/tests/session_handles.rs
+    - test_name: sh_areq7_resolve_on_postgres_reads_exact_ids_and_prefixes
+      description: On PostgreSQL the resolve route answers exact ids and id prefixes
+      status: passing
+      file: crates/ah-rest-server/tests/session_handles_pg.rs
+    - test_name: sh_areq7_only_upload_routes_keep_the_id_as_sent
+      description: Only /direct and the recording uploads keep the id as sent
+      status: passing
+      file: crates/ah-rest-server/src/session_handles.rs
+    - test_name: sh_areq3_daemon_adopts_the_name_the_hub_gives
+      description: The daemon adopts the hub's name once, only in its own host scope, and keeps its name when the adopted one is held locally
+      status: passing
+      file: crates/ah-server/src/direct_upstream.rs
+    - test_name: sh_areq1_child_and_superseded_sessions_send_no_name
+      description: The daemon registers child and superseded sessions without a name
+      status: passing
+      file: crates/ah-server/src/direct_upstream.rs
+
+** M5: CLI resolution, display and rename (SH-AREQ6, SH-AREQ7, SH-AREQ8)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3, M4
+   :END:
+
+*** Deliverables
+    - [ ] session_id_resolve: handles resolved through the resolve route, before id prefixes
+    - [ ] ah session list NAME column and --name filter; ah session show Name and handle history
+    - [ ] ah session rename and PATCH /sessions/{id} name
+    - [ ] CreateTaskRequest carries name and replace (the `ah task` and daemon-routed `ah session new` path); M4 put them on CreateSessionRequest only, because CreateTaskRequest has about 150 exhaustive struct literals across eight crates
+
+*** Verification
+    - test_name: sh_areq7_cli_resolves_full_and_short_handles
+      description: ah session show host:name and @name reach the session
+      status: pending
+      file: crates/ah-cli/src/session_id_resolve.rs
+    - test_name: sh_areq7_ambiguous_short_handle_lists_candidates
+      description: An ambiguous @name fails listing each host:name with its id
+      status: pending
+      file: crates/ah-cli/src/session_id_resolve.rs
+    - test_name: sh_areq6_list_and_show_print_the_name
+      description: list prints the name column (short form when the page has one scope) and show prints Name, both marking a superseded name
+      status: passing
+      file: crates/ah-cli/src/session_cmd.rs
+    - test_name: sh_areq6_show_prints_the_handle_history
+      description: show prints the handle history from the hub
+      status: pending
+      file: crates/ah-cli/src/session_cmd.rs
+    - test_name: sh_areq8_rename_moves_the_handle
+      description: rename changes the name, keeps the old one in history, and refuses a held name
+      status: pending
+      file: crates/ah-rest-server/tests/session_handles.rs
+
+** M6: TUI display (SH-AREQ6)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4
+   :END:
+
+*** Deliverables
+    - [ ] The TUI dashboard names each session by its handle
+
+*** Verification
+    - test_name: sh_areq6_tui_dashboard_shows_the_handle
+      description: A dashboard render of a named session shows host:name
+      status: pending
+      file: crates/ah-tui
+
+** M7: Configured scopes (SH-AREQ4)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4
+   :END:
+
+*** Deliverables
+    - [ ] session.handle-scope (host, workspace, project, org) read by the server that registers a session; default host on a daemon and a single-user hub, project on a multi-tenant server
+
+*** Verification
+    - test_name: sh_areq4_scope_follows_configuration
+      description: With project scope, two hosts' sessions cannot share a name in one project, and the display omits the host
+      status: pending
+      file: crates/ah-rest-server/tests/session_handles.rs

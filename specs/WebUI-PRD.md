@@ -1968,42 +1968,55 @@ Design:
   events of each outcome and asserts the fields and the absence of the
   password) and `sign_in_stats_count_each_outcome` (`webui_sessions.rs`).
 
-### WSID-AREQ1: A session shows its `<host>:<name>` handle, the one agents quote `[status:proposed]`
+### WSID-AREQ1: A session shows its handle, the name agents quote `[status:implemented in part]`
 
-Operator decision, 2026-11-06 (ledger R32): the WebUI shows the tmux
-`host:window` slug as the session's identifier, the same string agents quote in
-terminal output. The handle itself (its grammar, its uniqueness, its
-resolution from terminal output) belongs to hub-session-identity and
-webui-term-links; this requirement is only how the WebUI shows it.
+Operator decision, 2026-11-06 (ledger R32): the WebUI shows a session's handle,
+the same string agents quote in terminal output. The handle itself (grammar,
+uniqueness, resolution) belongs to [Session-Handles.md](Session-Handles.md)
+(SH-AREQ1 to 7); this requirement is only how the WebUI shows it.
+Amended 2026-11-07 from the proposed `host:name` string to the shape the hub
+now sends (SH-AREQ6): the first draft assumed `handle` was a string and the
+scope always a host.
 
-- _Source:_ the page never builds a handle. It shows the string the server sends
-  on the session record as `handle` (`<host>:<name>`, for example
-  `nixos-ci-bare-001:webui-pageperf`), exactly as sent, character for
-  character: no trimming of the host, no case change. A session without one (an
-  older server, a session with no terminal) shows no handle and no placeholder;
-  the page does not fall back to the raw session id as a "handle".
+- _Source:_ the page never builds a handle. The server sends
+  `handle: { scope, qualifier, name, display }` on the REST `Session` and on
+  inbox items, and `superseded: true` when the session no longer holds it. The
+  page shows `handle.display` (`<qualifier>:<name>`, for example
+  `nixos-ci-bare-001:webui-pageperf`) exactly as sent, character for character:
+  no trimming, no case change. A child session's `name` is already its
+  parent's name plus `.<suffix>`; the page does not compose it. A session
+  without a handle (an older server, a session written before handles) shows no
+  handle and no placeholder, and never its raw id as a "handle". A superseded
+  handle is shown struck through with a title that says the session no longer
+  holds it.
+- _Full or short:_ SH-AREQ6 has the full form shown when the viewer can see
+  sessions of more than one scope, and a short form otherwise. The page shows
+  the full `display` always until the hub names the short form on the wire
+  (not built).
 - _Task details page:_ the handle is a monospace chip in the header's info row,
-  next to the agent label, with a copy button ("Copy handle", `aria-label`
-  naming the handle) and the full handle as its text, never truncated in the
-  middle (on a phone the info row wraps, TDP-AREQ9). The page title and the
-  breadcrumb's current segment stay as they are.
-- _Session list and cards:_ the sidebar's session rows and the dashboard's
-  session cards show the handle as a second, muted monospace line under the
-  title (cards: in the meta line); a long handle truncates at its end with the
-  whole handle in the `title` attribute.
-- _Search:_ the sidebar search matches the handle (a substring of
-  `host:name`, or the `handle:` filter of the history query), so a handle
-  copied from terminal output finds its session.
-- _Test:_ `wsid_areq1_displayed_handle_equals_the_tmux_slug`. Unit/component
-  level: for a fixture whose `handle` is `host:name` the chip, the list row and
-  the card each render that exact text, and a session without `handle` renders
-  none of the three. End to end (real daemon, as in
-  `e2e_task_details_terminal_view.spec.ts`): start a session, read the tmux
-  window name the daemon created (`tmux list-windows -F '#{window_name}'` on
-  the host, joined to the host name as hub-session-identity defines it) and
-  assert the chip's text equals it.
-- _Depends on:_ the `handle` field of the session record (hub-session-identity
-  owns it; field name proposed here, to be confirmed in its spec).
+  next to the agent label, with a copy button (`aria-label` "Copy handle
+  <handle>") and the full handle as its text, never truncated in the middle (on
+  a phone the info row wraps, TDP-AREQ9). The page title and the breadcrumb's
+  current segment stay as they are. The chip follows the focused session.
+- _Session list and cards:_ the sidebar's session rows show the handle as a
+  second, muted monospace line under the title; the dashboard's session cards
+  show it first in the meta line. A long handle truncates at its end with the
+  whole handle in the `title` attribute. The description stays the title.
+- _Sidebar rows and the server:_ a row shows its handle when its record carries
+  one. `GET /tasks/{id}/sessions` does not carry `handle` yet, so on a task
+  route only the focused session's row shows it; on a standalone session route,
+  whose graph is built from `GET /sessions`, every row does.
+- _Search (not built):_ the sidebar search matching a handle (a substring of the
+  display, or a `handle:` filter of the history query) needs the history query
+  to know the field; it is open.
+- _Test:_ `wsid_areq1_*` in `webui/shared/src/lib/session-handle.test.ts`
+  (display as sent, child, superseded, none), `SessionCard.test.tsx` (card),
+  `SessionHandleChip.test.tsx` (chip and copy), `TaskListItem.test.tsx` (row),
+  `task-details-session-resolution-vm.test.ts` (standalone graph) and
+  `task-details-mock-services.test.tsx` (the page: chip and focused row, none
+  without a handle). End to end against a real hub: open a session whose
+  `GET /sessions/{id}` carries `handle` and read the chip.
+- _Depends on:_ SH-AREQ6 (landed on `agents` in 179b4ed2d).
 
 ### Health Page (Electron only) `(proposed)`
 

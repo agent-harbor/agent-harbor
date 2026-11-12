@@ -157,9 +157,9 @@
       approval: pending
     - spec: specs/Spend-Circuit-Breakers.md
       sections: Precision and Accounting Rules (item 3, no reading)
-      summary: FAIL-OPEN, NEEDS OPERATOR DECISION. When the window cap applies and the account limits store holds no percentage, the turn is ADMITTED with a subscription_window_unknown notice (no estimate). The spec's fail-closed stance elsewhere argues for refusing instead; the operator must confirm or change this.
+      summary: FAIL-OPEN. When the window cap applies and the account limits store holds no percentage, the turn is ADMITTED with a subscription_window_unknown notice (no estimate). Operator decision 2026-11-08: keep this fail-open behaviour; the fail-closed stance elsewhere in the spec does not apply to this case.
       commits: pending (the M2 commit)
-      approval: pending
+      approval: approved 2026-11-08 by operator (relayed by fm-mgr)
     - spec: specs/Spend-Circuit-Breakers.md
       sections: Precision and Accounting Rules (item 3, quota_only and token caps)
       summary: Under quota_only a subscription-backed turn is not held to any USD cap, so the unpriced-model rule does not apply to it. Token caps apply in every mode.
@@ -177,7 +177,7 @@
       approval: pending
     - spec: specs/Spend-Circuit-Breakers.md
       sections: Database Tables (crates/ah-local-db), M2 status note
-      summary: Records crate placement. Migration 20261107000200_spend_ledger creates the three tables; SpendLedgerStore takes the caller-computed microdollar cost, because ah-local-db has no normal dependency on ah-llm-cost (dev-dependency only, to keep platform/Cargo.lock unchanged). The shared vocabulary lives in ah_domain_types::spend. Hosted posture: all tables keyed by org_id, class U (no serving authority).
+      summary: Records crate placement. Migration 20261107000500_spend_ledger creates the three tables; SpendLedgerStore takes the caller-computed microdollar cost, because ah-local-db has no normal dependency on ah-llm-cost (dev-dependency only, to keep platform/Cargo.lock unchanged). The shared vocabulary lives in ah_domain_types::spend. Hosted posture: all tables keyed by org_id, class U (no serving authority).
       commits: pending (the M2 commit)
       approval: pending
     - spec: specs/Spend-Circuit-Breakers.md
@@ -229,7 +229,7 @@
 *** Implementation Details
     Built:
     - =crates/ah-domain-types/src/spend.rs= (new): the shared vocabulary =SpendScopeKind=, =SpendWindowKind= (UTC calendar =window_start_ms=), =SpendUnit=, =SpendTurnUsage= (the six =UsageBreakdown= categories), and =SubscriptionAccountingMode= / =UnpricedModelPolicy=, moved here from =ah-config-types::spend=, which re-exports them under the same names (its =utoipa= feature now also enables =ah-domain-types/utoipa=).
-    - Migration =20261107000200_spend_ledger= (SQLite and PostgreSQL): =spend_ledger_entries= (=UNIQUE (session_id, request_id)=), =spend_window_rollups=, =spend_budget_overrides=, all keyed by =org_id=. Pinned in =tests/fixtures/migration_checksums.sha384= with the new manifest hash in =tests/migration_policy.rs=. Org-keyed RLS on PostgreSQL follows the established pattern: =ah-migrate= converges the three tables to the forced tenant floor (=ah_tenant_isolation= on =org_id=) as class U (=UNSERVED_TENANT_TABLES=, now 24), and the real-hosted boot check lists them too (=REAL_HOSTED_UNSERVED_TENANT_TABLES= in =crates/ah-rest-server/src/dependencies.rs=). The migration itself creates no policy, like every other product migration. RLS coverage gap: no test asserts cross-org denial on these three tables. The forced floor is checked by the real-hosted boot posture check over =REAL_HOSTED_UNSERVED_TENANT_TABLES= (=validate_real_hosted_signed_request_tenant_relation=), which =hosted_server_boots_against_forced_rls_postgres= runs on PostgreSQL and passed (=pkg-ah-rest-server.log=). No hosted path serves these tables, so the gap does not block M2; it is recorded for the milestone that first serves them.
+    - Migration =20261107000500_spend_ledger= (SQLite and PostgreSQL): =spend_ledger_entries= (=UNIQUE (session_id, request_id)=), =spend_window_rollups=, =spend_budget_overrides=, all keyed by =org_id=. Pinned in =tests/fixtures/migration_checksums.sha384= with the new manifest hash in =tests/migration_policy.rs=. Org-keyed RLS on PostgreSQL follows the established pattern: =ah-migrate= converges the three tables to the forced tenant floor (=ah_tenant_isolation= on =org_id=) as class U (=UNSERVED_TENANT_TABLES=, now 25), and the real-hosted boot check lists them too (=REAL_HOSTED_UNSERVED_TENANT_TABLES= in =crates/ah-rest-server/src/dependencies.rs=). The migration itself creates no policy, like every other product migration. RLS coverage gap: no test asserts cross-org denial on these three tables. The forced floor is checked by the real-hosted boot posture check over =REAL_HOSTED_UNSERVED_TENANT_TABLES= (=validate_real_hosted_signed_request_tenant_relation=), which =hosted_server_boots_against_forced_rls_postgres= runs on PostgreSQL and passed (=pkg-ah-rest-server.log=). No hosted path serves these tables, so the gap does not block M2; it is recorded for the milestone that first serves them.
     - =crates/ah-local-db/src/spend_ledger.rs= (new): =SpendLedgerStore= (=record_turn=, =rollup=, =turn_rollups=, =session_entries=), =SpendTurn=, =SpendTurnScopes=, =SpendRollupKey=, =SpendWindowRollup=, =SpendRecordOutcome=. =record_turn= inserts the entry with =ON CONFLICT (session_id, request_id) DO NOTHING= and, only when a row was written, upserts every rollup (5 scopes x 5 windows, 25 rows for a turn with a campaign and a team, the row set the named ledger test checks against =rollup_keys=, =final-localdb-named.log=) in one multi-row statement in the same transaction, in key order. The cost is the caller's =PriceTable::cost_microdollars= (new in =prices.rs=, with =CostBreakdown::total_microdollars=; this is a deviation from the deliverable's wording "computed via PriceTable::cost": the store never prices a turn itself, see the Spec Changes entry on the M2 status note); =ah-local-db= takes it as an argument because a normal dependency on =ah-llm-cost= would change =platform/Cargo.lock= (=ah-llm-cost= is a dev-dependency only).
     - Integration scope: the enforcer takes the window reading as an argument and the ledger test reads the real =AccountLimitStore=; the production call that builds a live turn's reading is M3's gate.
     - =AccountLimitStore::subscription_window_used_percent= (=crates/ah-local-db/src/account_limits.rs=): the account's most used account-wide plan window (=rolling_5h=, =daily=, =weekly=, =monthly=, scope ""), via =ah_account_limits::peak_used_percent=.
@@ -252,8 +252,8 @@
 *** Key Source Files
     - =crates/ah-domain-types/src/spend.rs= — the shared spend vocabulary (scope, window, unit, modes, turn usage)
     - =crates/ah-local-db/src/spend_ledger.rs= — =SpendLedgerStore=: turn recording, atomic rollups, rollup reads
-    - =crates/ah-local-db/migrations/20261107000200_spend_ledger.{up,down}.sql= — SQLite migration
-    - =crates/ah-local-db/migrations/postgres/20261107000200_spend_ledger.{up,down}.sql= — PostgreSQL migration
+    - =crates/ah-local-db/migrations/20261107000500_spend_ledger.{up,down}.sql= — SQLite migration
+    - =crates/ah-local-db/migrations/postgres/20261107000500_spend_ledger.{up,down}.sql= — PostgreSQL migration
     - =crates/ah-local-db/src/account_limits.rs= — =AccountLimitStore::subscription_window_used_percent= (primary window)
     - =crates/ah-llm-cost/src/spend.rs= — =SpendEnforcer::check_turn_admission= (pure pre-turn decision)
     - =crates/ah-llm-cost/src/prices.rs= — =PriceTable::cost_microdollars=, =CostBreakdown::total_microdollars=, the enforcer test

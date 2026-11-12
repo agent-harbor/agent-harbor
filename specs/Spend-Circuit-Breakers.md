@@ -618,7 +618,7 @@ a single database transaction:
 
 ### Database Tables (`crates/ah-local-db`)
 
-**M2 status.** Migration `20261107000200_spend_ledger` creates the three
+**M2 status.** Migration `20261107000500_spend_ledger` creates the three
 tables on SQLite and PostgreSQL, and `ah_local_db::SpendLedgerStore` records a
 turn (`record_turn`) and reads the rollups (`rollup`, `turn_rollups`). The
 store takes the turn's cost as an argument, computed by the caller with

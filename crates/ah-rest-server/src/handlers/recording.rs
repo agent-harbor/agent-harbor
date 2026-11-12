@@ -154,9 +154,10 @@ pub async fn append_recording(
     .map_err(IntoResponse::into_response)?;
     require_recording_session(&state, &tenant_ctx, &session_id)
         .await
-        .map_err(IntoResponse::into_response)?;
+        .map_err(|e| refused_by_status(&session_id, e.into_response()))?;
     // A direct session's recording is uploaded by its origin only (M20,
-    // `PUT /api/v1/sessions/{id}/direct`).
+    // `PUT /api/v1/sessions/{id}/direct`). Its refusal is logged under its own
+    // name (`direct_session_upload_refused`).
     crate::handlers::direct_sessions::require_direct_upload_origin(
         &state,
         &tenant_ctx,
@@ -166,30 +167,43 @@ pub async fn append_recording(
     .await?;
 
     let registry = state.ahr_event_writers.as_ref().ok_or_else(|| {
-        ServerError::NotImplemented("AHR event writer not configured on this server".into())
-            .into_response()
+        append_refused(
+            &session_id,
+            "not_configured",
+            ServerError::NotImplemented("AHR event writer not configured on this server".into())
+                .into_response(),
+        )
     })?;
 
     // Parse + validate the wire body first.  We want 400-class errors
     // (bad framing, header mismatches) to take precedence over
     // index-row state — and we don't want to materialize a
     // recordings_index row on garbage input.
-    let request = parse_append_request(&headers, &body).map_err(IntoResponse::into_response)?;
+    let request = parse_append_request(&headers, &body)
+        .map_err(|e| append_refused(&session_id, "framing", e.into_response()))?;
     let batch = validate_length_prefixed_frames(
         &request.frames,
         request.expected_frame_count,
         request.expected_last_event_seq,
     )
-    .map_err(|e| ServerError::BadRequest(format!("invalid frame buffer: {e}")).into_response())?;
+    .map_err(|e| {
+        append_refused(
+            &session_id,
+            "framing",
+            ServerError::BadRequest(format!("invalid frame buffer: {e}")).into_response(),
+        )
+    })?;
 
     match session_recording_generation(&state, &tenant_ctx, &session_id)
         .await
         .map_err(IntoResponse::into_response)?
     {
-        None => append_live(&state, &tenant_ctx, registry, &session_id, &request, batch).await,
+        None => append_live(&state, &tenant_ctx, registry, &session_id, &request, batch)
+            .await
+            .map_err(|response| refused_by_status(&session_id, response)),
         Some(_) => {
-            let presented =
-                required_recording_generation(&headers).map_err(IntoResponse::into_response)?;
+            let presented = required_recording_generation(&headers)
+                .map_err(|e| append_refused(&session_id, "framing", e.into_response()))?;
             append_under_generation(
                 &state,
                 &tenant_ctx,
@@ -200,6 +214,7 @@ pub async fn append_recording(
                 batch,
             )
             .await
+            .map_err(|response| refused_by_status(&session_id, response))
         }
     }
 }
@@ -221,7 +236,7 @@ async fn append_live(
     let (_events_path, row) = ensure_recordings_index_row(state, session_id)
         .await
         .map_err(IntoResponse::into_response)?;
-    let hwm = refuse_finalized(&row)?;
+    let hwm = refuse_finalized(&row).map_err(|r| append_refused(session_id, "finalized", r))?;
     let persisted = persist_frames(
         state,
         session_id,
@@ -264,7 +279,17 @@ async fn append_under_generation(
     let guard = registry.lock_session(session_id).await.map_err(|e| {
         ServerError::Internal(format!("locking the recording failed: {e}")).into_response()
     })?;
-    require_current_generation(state, tenant_ctx, session_id, presented_generation).await?;
+    require_current_generation(state, tenant_ctx, session_id, presented_generation)
+        .await
+        .map_err(|response| {
+            // A 409 is a superseded generation; anything else is classified
+            // by the caller from its status.
+            if response.status() == StatusCode::CONFLICT {
+                append_refused(session_id, "stale_generation", response)
+            } else {
+                response
+            }
+        })?;
     // Read under the lock: a re-import that committed before it reset the
     // row.
     let row = RecordingsIndexStore::new(state.db.pool())
@@ -274,7 +299,7 @@ async fn append_under_generation(
         .ok_or_else(|| {
             ServerError::Internal("recordings_index row vanished".to_string()).into_response()
         })?;
-    let hwm = refuse_finalized(&row)?;
+    let hwm = refuse_finalized(&row).map_err(|r| append_refused(session_id, "finalized", r))?;
     let persisted = persist_frames(
         state,
         session_id,
@@ -292,6 +317,40 @@ async fn append_under_generation(
     // lock is ever held while another is taken.
     publish_events(state, session_id, persisted.deferred).await;
     response
+}
+
+/// Log a refused append as `recording_append_refused` (Fleet-Observability.md
+/// § 3.3), with the status it is answered and `reason`, and hand the answer
+/// back. A server failure (`5xx` other than `501`) is not a refusal and is not
+/// logged here. The refusal's text is not logged: the reason names the case,
+/// and a framing error quotes what the client sent.
+fn append_refused(session_id: &str, reason: &'static str, response: Response) -> Response {
+    let status = response.status();
+    if status.is_client_error() || status == StatusCode::NOT_IMPLEMENTED {
+        warn!(
+            target: "ah_audit",
+            event = "recording_append_refused",
+            session_id = %crate::handlers::direct_sessions::loggable_id(session_id),
+            status = status.as_u16(),
+            reason,
+            "a recording append was refused"
+        );
+    }
+    response
+}
+
+/// [`append_refused`] for a refusal whose status alone names its reason: a
+/// `400` is the request's framing, a `404` an unknown session, a `501` a
+/// server without a recordings store. Any other answer (a `409` is logged
+/// where it is made, with its reason) is handed back unlogged.
+fn refused_by_status(session_id: &str, response: Response) -> Response {
+    let reason = match response.status() {
+        StatusCode::BAD_REQUEST => "framing",
+        StatusCode::NOT_FOUND => "unknown_session",
+        StatusCode::NOT_IMPLEMENTED => "not_configured",
+        _ => return response,
+    };
+    append_refused(session_id, reason, response)
 }
 
 /// Gap 4 — reject post-finalize appends with a structured 409 body carrying

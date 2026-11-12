@@ -44,6 +44,9 @@ use tracing::{info, warn};
 use crate::enroll::bootstrap_token::{
     BootstrapTokenIdentity, compatible_org_id, decode_bootstrap_token_identity,
 };
+use crate::enroll::control_protocol::{
+    EnrollmentConnection, EnrollmentStatus, EnrollmentStatusState,
+};
 use ah_connectivity::control_messages::ControlMessage;
 use ah_enroll_config::{EnrollmentEntry, EnrollmentRegistry, EnrollmentState};
 
@@ -97,6 +100,17 @@ pub struct EnrollmentRuntimeStatus {
     /// reported by `ah enroll status`: `attempts` without `succeeded`
     /// is a mint the server keeps refusing.
     pub remints_succeeded: u64,
+    /// Login-First-Onboarding M6: when the current connecting episode began
+    /// — the loop's start, or the end of its last connection — and `None`
+    /// while a connection is up. Reported by `ah login status` as
+    /// `connecting_since` (Fleet-Observability.md §4.2).
+    pub connecting_since: Option<chrono::DateTime<chrono::Utc>>,
+    /// Login-First-Onboarding M6: the number of the connect attempt in
+    /// progress, or last made, in the current connecting episode (1 for the
+    /// first; 0 before any). Unlike [`Self::reconnect_attempts`] it is not
+    /// reset by a successful connect, so a connected row still says which
+    /// attempt got it there.
+    pub attempt: u32,
 }
 
 impl EnrollmentRuntimeStatus {
@@ -867,6 +881,10 @@ impl EnrollmentPool {
             EnrollmentState::Paused => RuntimeState::Paused,
             EnrollmentState::Active => RuntimeState::Connecting,
         };
+        // A paused loop is not connecting; resuming starts a fresh episode.
+        if matches!(state, EnrollmentState::Paused) {
+            status.connecting_since = None;
+        }
         handle.notify_reload.notify_one();
         Some(())
     }
@@ -877,6 +895,60 @@ impl EnrollmentPool {
         let map = self.handles.read().await;
         let mut out: Vec<_> = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// One status row per enrollment this pool runs, as the control-socket
+    /// `status` verb (`ah server enrollment-agent`) and the per-user daemon's
+    /// `GetFleetEnrollments` RPC both answer it (`ah login status`,
+    /// Fleet-Observability.md §4.2).
+    ///
+    /// The runtime [`RuntimeState`] is squashed into the M9 `Active|Paused`
+    /// `state` older clients decode, and reported in full as `connection`.
+    pub async fn snapshot_status(&self) -> Vec<EnrollmentStatus> {
+        let default = self.current_default().await;
+        let entries = self.list().await;
+        let now = chrono::Utc::now();
+        let mut out = Vec::with_capacity(entries.len());
+        for (name, handle) in entries {
+            let status = handle.current_status().await;
+            let not_after = crate::enroll::identity_not_after(&handle.entry);
+            out.push(EnrollmentStatus {
+                name: name.clone(),
+                remote_server: handle.entry.remote_server.clone(),
+                state: match status.state {
+                    RuntimeState::Paused => EnrollmentStatusState::Paused,
+                    _ => EnrollmentStatusState::Active,
+                },
+                spawned_secs: handle.spawned_secs(),
+                is_default: default.as_deref() == Some(name.as_str()),
+                last_error: status.last_error,
+                // §2.4.4: the row's provenance travels with its status so the
+                // CLI can distinguish daemon-owned rows from operator rows.
+                source: handle.entry.source,
+                // Fleet Connect M3: re-mint activity travels with the status for
+                // the same reason the error does — it is the difference between
+                // "not connected and doing something about it" and "not
+                // connected and not".
+                remint_attempts: status.remint_attempts,
+                remints_succeeded: status.remints_succeeded,
+                connection: Some(match status.state {
+                    RuntimeState::Connecting => EnrollmentConnection::Connecting,
+                    RuntimeState::Available => EnrollmentConnection::Connected,
+                    RuntimeState::Degraded => EnrollmentConnection::Degraded,
+                    RuntimeState::Lost => EnrollmentConnection::Lost,
+                    RuntimeState::Paused => EnrollmentConnection::Paused,
+                }),
+                dialed_address: Some(crate::enroll::dialed_address(&handle.entry)),
+                connecting_since: status
+                    .connecting_since
+                    .map(|since| since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+                attempt: status.attempt,
+                not_after: not_after
+                    .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+                expired: not_after.map(|at| at <= now),
+            });
+        }
         out
     }
 
@@ -925,6 +997,8 @@ impl EnrollmentPool {
             svid_revoked: false,
             remint_attempts: 0,
             remints_succeeded: 0,
+            connecting_since: Some(chrono::Utc::now()),
+            attempt: 0,
         }));
         let notify_reload = Arc::new(Notify::new());
 
@@ -1131,6 +1205,16 @@ async fn run_enrollment_task(
             let mut s = status.write().await;
             s.state = RuntimeState::Connecting;
             s.stable_id = None;
+            // A new episode starts at the first attempt after a connection (or at
+            // the loop's start); every later attempt of the same episode counts
+            // on from there, so `ah login status` can say "attempt 4 since
+            // 10:02" rather than only "not connected".
+            if s.connecting_since.is_none() {
+                s.connecting_since = Some(chrono::Utc::now());
+                s.attempt = 1;
+            } else {
+                s.attempt = s.attempt.saturating_add(1);
+            }
         }
 
         match config.connector.connect(&entry).await {
@@ -1142,6 +1226,7 @@ async fn run_enrollment_task(
                     s.stable_id = Some(stable_id);
                     s.last_error = None;
                     s.reconnect_attempts = 0;
+                    s.connecting_since = None;
                     // NOTE: we deliberately do NOT clear
                     // `backoff_trace` on a successful reconnect. The
                     // trace is a forensic record of what the §6.7.1

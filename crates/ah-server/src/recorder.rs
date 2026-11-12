@@ -110,6 +110,10 @@ pub struct RecordingAggregator {
     /// registers or exits, or that is stopped. See
     /// [`Self::with_reconnect_window`].
     reconnect_window: ReconnectWindow,
+    /// The REST server's session event observers (its cache-warmth and inbox
+    /// trackers), told of every event this aggregator writes. See
+    /// [`Self::with_session_observers`].
+    session_observers: Vec<Arc<dyn ah_rest_server::models::SessionEventObserver>>,
 }
 
 struct RecordingAggregatorInner {
@@ -291,6 +295,7 @@ impl RecordingAggregator {
             prompt_controller: None,
             direct_upstream: None,
             reconnect_window: ReconnectWindow::default(),
+            session_observers: Vec::new(),
         }
     }
 
@@ -310,6 +315,21 @@ impl RecordingAggregator {
         controller: Option<Arc<dyn ah_rest_server::dependencies::TaskController>>,
     ) -> Self {
         self.prompt_controller = controller;
+        self
+    }
+
+    /// Tell `observers` of every event this aggregator writes: the REST
+    /// server's session event observers (its cache-warmth and inbox trackers).
+    /// A recorder's events land in its recording, not in the REST session
+    /// store whose writes notify them, so without this the server learns of
+    /// them only when it next installs the session from its recording
+    /// (`specs/Inbox-Prioritization.md` § "Where it lives").
+    #[must_use]
+    pub fn with_session_observers(
+        mut self,
+        observers: Vec<Arc<dyn ah_rest_server::models::SessionEventObserver>>,
+    ) -> Self {
+        self.session_observers = observers;
         self
     }
 
@@ -1679,6 +1699,11 @@ impl RecordingAggregator {
                 let acknowledged_seq = self.increment_session_event_count(session_id);
                 if let Some(upstream) = self.direct_upstream.as_ref() {
                     upstream.events_written(session_id);
+                }
+                // The REST server's trackers learn of the event as they learn
+                // of a REST session's (each observer only queues it).
+                for observer in &self.session_observers {
+                    observer.observe(session_id, event);
                 }
                 self.spawn_recordings_index_ack_update(session_id, acknowledged_seq);
             }
@@ -3618,6 +3643,71 @@ mod tests {
             "input kept being accepted for a recorder that reads nothing ({accepted} chunks)"
         );
         daemon.abort();
+    }
+
+    /// What a session event observer saw, in order.
+    #[derive(Default)]
+    struct SeenEvents(std::sync::Mutex<Vec<(String, SessionEvent)>>);
+
+    impl ah_rest_server::models::SessionEventObserver for SeenEvents {
+        fn observe(&self, session_id: &str, event: &SessionEvent) {
+            self.0.lock().unwrap().push((session_id.to_string(), event.clone()));
+        }
+    }
+
+    /// The REST server's session event observers (its cache-warmth and inbox
+    /// trackers) see every event a recorder writes through this aggregator:
+    /// those events land in the recording, not in the REST session store whose
+    /// writes notify the observers, so without this a session the server read
+    /// before its recorder reported kept the estimate of its first read
+    /// (`issues/2026-11-07-a-local-daemon-session-read-before-its-recorder-reports-keeps-no-cache-warmth.org`).
+    ///
+    /// The observer here records what it is told: it is the observer
+    /// interface itself, the one the trackers implement.
+    #[tokio::test]
+    async fn written_events_reach_the_session_event_observers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let seen = Arc::new(SeenEvents::default());
+        let agg = RecordingAggregator::new(tmp.path().to_path_buf()).with_session_observers(vec![
+            seen.clone() as Arc<dyn ah_rest_server::models::SessionEventObserver>,
+        ]);
+        let sock_path = tmp.path().join("agg.sock");
+        let mut listener = IpcListener::bind(&sock_path).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, peer) = listener.accept_with_peer().await.unwrap();
+            agg.handle_connection_from(stream, peer).await
+        });
+        let mut client = ah_ipc::connect(&sock_path).await.unwrap();
+        let report =
+            SessionEvent::AgentCacheReport(ah_rest_api_contract::SessionAgentCacheReportEvent {
+                warm: true,
+                ttl_secs: Some(300),
+                expires_at: Some(1_800_000_300),
+                recache_tokens_if_cold: Some(30_000),
+                timestamp: 1_800_000_000_000,
+            });
+        for frame in [
+            TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+                session_id: b"ses-observed".to_vec(),
+                last_event_seq: 0,
+            }),
+            TaskManagerMessage::SessionEvent(SessionEvent::status(SessionStatus::Running, 1)),
+            TaskManagerMessage::SessionEvent(report.clone()),
+        ] {
+            frame.write_to(&mut client).await.unwrap();
+        }
+        client.shutdown().await.ok();
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+        let seen = seen.0.lock().unwrap().clone();
+        assert!(
+            seen.iter().any(|(id, event)| id == "ses-observed" && event == &report),
+            "the observers saw the recorder's event: {seen:?}"
+        );
+        assert!(
+            seen.iter().all(|(id, _)| id == "ses-observed"),
+            "every event is attributed to its session: {seen:?}"
+        );
     }
 
     /// An event producer's connection (`RegisterSession`) proves nothing about

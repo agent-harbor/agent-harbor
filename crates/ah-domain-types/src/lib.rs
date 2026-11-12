@@ -53,6 +53,7 @@ pub mod secret_patterns;
 pub mod session;
 pub mod session_account;
 pub mod session_event;
+pub mod session_handle;
 pub mod session_priority;
 pub mod session_spec;
 pub mod session_supervision;

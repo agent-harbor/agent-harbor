@@ -4,7 +4,7 @@
 //! The spend ledger (`specs/Spend-Circuit-Breakers.md` § "Database Tables";
 //! milestone M2 of `milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org`).
 //!
-//! Backs the tables of migration `20261107000200_spend_ledger`:
+//! Backs the tables of migration `20261107000500_spend_ledger`:
 //!
 //! * `spend_ledger_entries`: one row per settled LLM turn, with its six token
 //!   categories and its API-equivalent cost in integer microdollars;

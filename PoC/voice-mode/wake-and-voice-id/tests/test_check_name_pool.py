@@ -14,7 +14,8 @@ checker does not.)
 Doubles, and why they are justified: the texts here are synthetic markdown
 written by the test, because the real name-selection.md passes and so
 cannot show that the checker rejects a failing admitted name, a dropped
-passing name, an admitted "Harbor" or a stated pool size that disagrees.
+passing name, an admitted "Harbor", a stated pool size that disagrees, or a
+spec pool table whose names, categories or measurements disagree.
 The real files are checked by the command in VMP-M9's Verification entry,
 and the last test runs the checker on them too.
 """
@@ -55,10 +56,10 @@ CANDIDATES = """\
 POOL = """\
 ## Admitted suggestion pool
 
-| Name | Style               | Detected     | Whisper      |
-| ---- | ------------------- | ------------ | ------------ |
-| Vega | classical and stars | 19/24, 24/24 | 15/16, 16/16 |
-| Onyx | classical and stars | 21/24        | 16/16        |
+| Name | Category            | Detected     | Whisper      | Real speech  |
+| ---- | ------------------- | ------------ | ------------ | ------------ |
+| Vega | Classical and stars | 19/24, 24/24 | 15/16, 16/16 | none on 41   |
+| Onyx | Classical and stars | 21/24        | 16/16        | not measured |
 
 ### Left out by rule 1
 
@@ -69,11 +70,33 @@ POOL = """\
 Text.
 """
 
-SPEC = "The admitted pool holds 2 names (2026-11-04)."
+SPEC_TABLE = """\
+| Category            | Name | Syllables | Detected     | Heard        | Real speech  |
+| ------------------- | ---- | --------- | ------------ | ------------ | ------------ |
+| Classical and stars | Onyx | 2         | 21/24        | 16/16        | not measured |
+| Classical and stars | Vega | 2         | 19/24, 24/24 | 15/16, 16/16 | none         |
+"""
+
+
+def spec(size_sentence="The admitted pool holds 2 names (2026-11-04).", table=SPEC_TABLE):
+    """A synthetic Voice-Channel.md: the pool-size sentence and the pool
+    table, as "The suggestion pool" states them."""
+    return f"{size_sentence}\n\n{table}\n"
+
+
+SPEC = spec()
 
 
 def run(selection, spec=SPEC):
     return checker.check(selection, spec)[0]
+
+
+def run_pool(selection):
+    """The failures of checks 1 to 5 only. A test that swaps a name in the
+    pool table also makes the synthetic spec's pool table disagree with it
+    (check 6); that disagreement has its own tests below, so it is left
+    out here to keep each test's expected list about one check."""
+    return [f for f in run(selection) if "the spec's" not in f]
 
 
 class CheckNamePool(unittest.TestCase):
@@ -86,7 +109,7 @@ class CheckNamePool(unittest.TestCase):
     def test_an_admitted_name_below_the_bar_fails(self):
         # Jarvis replaces Onyx, so Onyx, which passes, is now dropped too.
         pool = POOL.replace("| Onyx |", "| Jarvis |")
-        failures = run(CANDIDATES + pool)
+        failures = run_pool(CANDIDATES + pool)
         self.assertEqual(len(failures), 2, failures)
         self.assertTrue(failures[0].startswith("Jarvis: admitted but below the bar"), failures)
         self.assertEqual(failures[1], "onyx: meets the bar but is neither admitted nor left out by rule 1")
@@ -95,7 +118,7 @@ class CheckNamePool(unittest.TestCase):
         # Lyra passes run one and fails run two: it must meet the bar in
         # every run that measured it.
         pool = POOL.replace("| Onyx |", "| Lyra |")
-        failures = run(CANDIDATES + pool)
+        failures = run_pool(CANDIDATES + pool)
         self.assertEqual(len(failures), 2, failures)
         self.assertTrue(failures[0].startswith("Lyra: admitted but below the bar in a run"), failures)
         self.assertEqual(failures[1], "onyx: meets the bar but is neither admitted nor left out by rule 1")
@@ -121,22 +144,22 @@ class CheckNamePool(unittest.TestCase):
         candidates = CANDIDATES.replace("| Harbor  | 18/24    | 5 on real speech | 10/16   |",
                                         "| Harbor  | 24/24    | none             | 16/16   |")
         pool = POOL.replace("| Onyx |", "| Harbor |").replace("- **Drake**", "- **Onyx**: test.\n- **Drake**")
-        failures = run(candidates + pool)
+        failures = run_pool(candidates + pool)
         self.assertEqual(failures, ["Harbor is admitted"])
-        failures = run(CANDIDATES + POOL.replace("| Onyx |", "| Harbor |"))
+        failures = run_pool(CANDIDATES + POOL.replace("| Onyx |", "| Harbor |"))
         self.assertIn("Harbor is admitted", failures)
         self.assertTrue(any(f.startswith("Harbor: admitted but below the bar") for f in failures), failures)
 
     def test_a_pool_size_that_disagrees_with_the_spec_fails(self):
-        failures = run(CANDIDATES + POOL, "The admitted pool holds 3 names (2026-11-04).")
+        failures = run(CANDIDATES + POOL, spec("The admitted pool holds 3 names (2026-11-04)."))
         self.assertEqual(failures, ["specs/Voice-Channel.md says 3 names, the pool has 2"])
 
     def test_a_spec_that_states_no_pool_size_fails(self):
-        failures = run(CANDIDATES + POOL, "The admitted pool holds many names.")
+        failures = run(CANDIDATES + POOL, spec("The admitted pool holds many names."))
         self.assertEqual(failures, ["specs/Voice-Channel.md does not state the pool size"])
 
     def test_a_missing_pool_table_fails(self):
-        failures = run(CANDIDATES, "The admitted pool holds 0 names.")
+        failures = run(CANDIDATES, spec("The admitted pool holds 0 names."))
         self.assertIn("name-selection.md has no 'Admitted suggestion pool' table", failures)
 
     def test_a_name_admitted_twice_fails(self):
@@ -160,6 +183,64 @@ class CheckNamePool(unittest.TestCase):
                                                                       "| 19/24    | none             | 14/16")):
             failures = run(CANDIDATES.replace(old, new, 1) + POOL)
             self.assertTrue(any(f.startswith("Vega: admitted but below the bar") for f in failures), (old, failures))
+
+    def test_a_spec_without_a_pool_table_fails(self):
+        failures = run(CANDIDATES + POOL, spec(table=""))
+        self.assertEqual(failures, ["specs/Voice-Channel.md has no pool table "
+                                    "(Category, Name, Detected, Heard, Real speech)"])
+
+    def test_a_name_missing_from_the_spec_table_fails(self):
+        table = SPEC_TABLE.replace("| Classical and stars | Onyx | 2         | 21/24        | 16/16        "
+                                   "| not measured |\n", "")
+        failures = run(CANDIDATES + POOL, spec(table=table))
+        self.assertEqual(failures, ["Onyx: admitted in name-selection.md but not in the spec's pool table"])
+
+    def test_a_spec_name_that_is_not_admitted_fails(self):
+        # Lyra, measured and below the bar in its second run, in the spec's
+        # table and not in the pool: the spec may not suggest it.
+        table = SPEC_TABLE + "| Classical and stars | Lyra | 2         | 21/24, 12/24 | 16/16, 13/16 | none         |\n"
+        failures = run(CANDIDATES + POOL, spec(table=table))
+        self.assertEqual(failures, ["Lyra: in the spec's pool table but not admitted in name-selection.md"])
+
+    def test_a_name_listed_twice_in_the_spec_table_fails(self):
+        table = SPEC_TABLE + "| Maritime            | Onyx | 2         | 21/24        | 16/16        | not measured |\n"
+        failures = run(CANDIDATES + POOL, spec(table=table))
+        self.assertEqual(failures, ["Onyx: listed twice in the spec's pool table"])
+
+    def test_a_category_that_disagrees_fails(self):
+        table = SPEC_TABLE.replace("| Classical and stars | Onyx |", "| Maritime            | Onyx |")
+        failures = run(CANDIDATES + POOL, spec(table=table))
+        self.assertEqual(failures, ["Onyx: the spec's category is 'Maritime', name-selection.md's is 'Classical and stars'"])
+
+    def test_a_category_that_differs_only_in_case_fails(self):
+        # Onboarding shows the spec's category labels, so the two files must
+        # spell them the same way.
+        pool = POOL.replace("| Onyx | Classical and stars |", "| Onyx | classical and stars |")
+        failures = run(CANDIDATES + pool)
+        self.assertEqual(failures, ["Onyx: the spec's category is 'Classical and stars', "
+                                    "name-selection.md's is 'classical and stars'"])
+
+    def test_a_measurement_that_disagrees_with_the_runs_fails(self):
+        for old, new, expected in (
+            ("| 21/24        | 16/16        | not measured |", "| 24/24        | 16/16        | not measured |",
+             "Onyx: the spec's detected is 24/24, the runs measured 21/24"),
+            # A run left out: Vega was measured twice and the spec must show both.
+            ("| 19/24, 24/24 | 15/16, 16/16 |", "| 24/24        | 15/16, 16/16 |",
+             "Vega: the spec's detected is 24/24, the runs measured 19/24, 24/24"),
+            # The later run left out: the first value alone is not enough.
+            ("| 19/24, 24/24 | 15/16, 16/16 |", "| 19/24        | 15/16, 16/16 |",
+             "Vega: the spec's detected is 19/24, the runs measured 19/24, 24/24"),
+            # The runs in the wrong order.
+            ("| 19/24, 24/24 | 15/16, 16/16 |", "| 19/24, 24/24 | 16/16, 15/16 |",
+             "Vega: the spec's heard is 16/16, 15/16, the runs measured 15/16, 16/16"),
+        ):
+            failures = run(CANDIDATES + POOL, spec(table=SPEC_TABLE.replace(old, new)))
+            self.assertEqual(failures, [expected], (old, new))
+
+    def test_a_real_speech_result_that_disagrees_fails(self):
+        table = SPEC_TABLE.replace("| 16/16        | not measured |", "| 16/16        | none         |")
+        failures = run(CANDIDATES + POOL, spec(table=table))
+        self.assertEqual(failures, ["Onyx: the spec's real speech is 'none', name-selection.md's is 'not measured'"])
 
     def test_the_real_files_pass(self):
         self.assertEqual(checker.main([]), 0)

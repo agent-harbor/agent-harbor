@@ -9,7 +9,7 @@
 
 ## Observed
 
-Migration `20261107000200_spend_ledger` (PostgreSQL half) creates
+Migration `20261107000500_spend_ledger` (PostgreSQL half) creates
 `spend_ledger_entries`, `spend_window_rollups` and `spend_budget_overrides`,
 all keyed by `org_id`. `ah-migrate` puts them under the forced tenant floor
 (`UNSERVED_TENANT_TABLES`, `crates/ah-migrate/src/lib.rs`), and the real-hosted

@@ -3773,6 +3773,11 @@ pub async fn follow_session_view_stream(
             prediction_threshold,
             backlog_floor_tx: Some(backlog_floor_tx),
             resize_sink,
+            // The view draws into a terminal model of its own, so it is
+            // painted from the runner's screen snapshot on a local socket, as
+            // it is from the daemon's (`backlog=screen` above): the retained
+            // frames start mid-stream once the early ones were evicted.
+            request_screen_backlog: true,
             ..FollowerOptions::default()
         },
     )
@@ -3824,17 +3829,32 @@ impl tokio::io::AsyncWrite for ChunkChannelWriter {
     }
 }
 
+/// The directory a session's follower sockets live in on this machine:
+/// `$XDG_RUNTIME_DIR/ah-sess/<short-session-id>/` (`/tmp` without a runtime
+/// directory). Short, to keep socket paths inside the platforms' `sun_path`
+/// limits.
+pub fn local_session_socket_dir(session_id: &str) -> PathBuf {
+    let short = crate::session_id_resolve::short_session_id(session_id);
+    let runtime_base = std::env::var("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp"));
+    runtime_base.join("ah-sess").join(short)
+}
+
+/// The follower socket the runner of an interactive launch (`ah claude`, …)
+/// serves its viewers on (`specs/Live-Upgrades.md` § The runner's duties,
+/// duty 3). `ah session attach` finds it with [`discover_session_socket`].
+pub fn launch_runner_session_socket(session_id: &str) -> PathBuf {
+    local_session_socket_dir(session_id).join("runner.sock")
+}
+
 /// Discover the recorder session socket for `session_id` under the runtime
 /// directory `$XDG_RUNTIME_DIR/ah-sess/<short-session-id>/` (Session-Sharing
 /// M12). The per-execution socket is `<execution-id>.sock`; when `execution_id`
 /// is `None`, pick the single socket, or the most-recently-modified one if
 /// several executions are present.
 pub fn discover_session_socket(session_id: &str, execution_id: Option<&str>) -> Result<PathBuf> {
-    let short = crate::session_id_resolve::short_session_id(session_id);
-    let runtime_base = std::env::var("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp"));
-    let dir = runtime_base.join("ah-sess").join(short);
+    let dir = local_session_socket_dir(session_id);
 
     if let Some(exec) = execution_id {
         let candidate = dir.join(format!("{exec}.sock"));
@@ -3857,7 +3877,14 @@ pub fn discover_session_socket(session_id: &str, execution_id: Option<&str>) -> 
     let mut socks: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("sock") {
+        // A socket file no live recorder serves (its runner was killed before
+        // it could remove it) is passed over, so the caller falls back to the
+        // daemon instead of failing to connect to a leftover. (The probe is
+        // Unix-only; elsewhere it always answers "not served".)
+        if path.extension().and_then(|e| e.to_str()) == Some("sock")
+            && (cfg!(not(unix))
+                || ah_recorder::passthrough_recorder::session_socket_is_served(&path))
+        {
             let mtime =
                 entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
             socks.push((mtime, path));
@@ -5526,13 +5553,14 @@ fn session_list_lines(sessions: &[Session]) -> Vec<String> {
     // The ids of the whole page, so each row's short id is unambiguous among
     // the rows the user sees.
     let listed: Vec<&str> = sessions.iter().map(|session| session.id.as_str()).collect();
+    let form = HandleForm::for_listing(sessions);
     fold_session_list(sessions)
         .into_iter()
         .map(|(depth, session)| {
             format!(
                 "{}{}",
                 "  ".repeat(depth),
-                format_session_list_row(session, &listed)
+                format_session_list_row(session, &listed, form)
             )
         })
         .collect()
@@ -5600,7 +5628,7 @@ fn fold_session_list(sessions: &[Session]) -> Vec<(usize, &Session)> {
 /// the list prints can be typed back into any `ah session` verb; `listed` is
 /// the ids of the same listing, which keeps that short form unambiguous among
 /// the rows shown. `--json` carries the full id.
-fn format_session_list_row(session: &Session, listed: &[&str]) -> String {
+fn format_session_list_row(session: &Session, listed: &[&str], form: HandleForm) -> String {
     format!(
         "{}\t{}{}{}{}{}{}",
         listed_session_id(&session.id, listed),
@@ -5624,7 +5652,7 @@ fn format_session_list_row(session: &Session, listed: &[&str]) -> String {
         format_upgrade_column(session)
             .map(|phrase| format!("\t{phrase}"))
             .unwrap_or_default(),
-        format_session_identity_columns(session),
+        format_session_identity_columns(session, form),
     )
 }
 
@@ -5643,12 +5671,59 @@ fn format_upgrade_column(session: &Session) -> Option<String> {
     session.activity.runner_behind.then(|| "runner behind".to_string())
 }
 
-/// The trailing `ah session list` columns that tell sessions apart: the host
-/// the session runs on (`host: <name>`) when the server names one, then the
-/// operator's `--description`. Both are text another machine supplied, so
-/// they are printed inert.
-fn format_session_identity_columns(session: &Session) -> String {
+/// How a listing writes each session's handle (`specs/Session-Handles.md`
+/// SH-AREQ6): in full, `<qualifier>:<name>`, when the sessions shown are of
+/// more than one scope, and in short, `@<name>`, when they share one — a
+/// short handle is then as unambiguous and is what people type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandleForm {
+    Full,
+    Short,
+}
+
+impl HandleForm {
+    /// The form for a page of `sessions`: short only when every handle on it
+    /// is in one scope. Judged by the page shown, which is all the scopes
+    /// the reader of this listing can see.
+    fn for_listing(sessions: &[Session]) -> Self {
+        let mut scopes = sessions
+            .iter()
+            .filter_map(|session| session.handle.as_ref())
+            .map(|handle| (handle.scope, handle.qualifier.as_str()));
+        match scopes.next() {
+            Some(first) if scopes.any(|scope| scope != first) => Self::Full,
+            _ => Self::Short,
+        }
+    }
+
+    /// `handle` in this form, marked `(superseded)` when the session no
+    /// longer holds it (SH-AREQ5: it keeps the name in its record).
+    fn show(self, handle: &ah_rest_api_contract::SessionHandleView) -> String {
+        let written = match self {
+            Self::Full => handle.display.clone(),
+            Self::Short => handle.short(),
+        };
+        if handle.superseded {
+            format!("{written} (superseded)")
+        } else {
+            written
+        }
+    }
+}
+
+/// The trailing `ah session list` columns that tell sessions apart: the
+/// session's handle (`name: <handle>`, `specs/Session-Handles.md` SH-AREQ6)
+/// when it has one, the host the session runs on (`host: <name>`) when the
+/// server names one, then the operator's `--description`. All are text
+/// another machine supplied, so they are printed inert.
+fn format_session_identity_columns(session: &Session, form: HandleForm) -> String {
     let mut columns = String::new();
+    if let Some(handle) = session.handle.as_ref() {
+        columns.push_str(&format!(
+            "\tname: {}",
+            crate::session_report::inert_text(&form.show(handle))
+        ));
+    }
     if let Some(host) = session.workspace.host.as_deref().filter(|host| !host.is_empty()) {
         columns.push_str(&format!(
             "\thost: {}",
@@ -5809,6 +5884,15 @@ fn format_awaiting_input(session: &Session) -> Option<&'static str> {
 fn format_session_detail(session: &Session) -> String {
     let mut out = String::new();
     out.push_str(&format!("ID:        {}\n", session.id));
+    // The handle in full (`specs/Session-Handles.md` SH-AREQ6): `show` names
+    // one session, with nothing beside it to say which scope a short handle
+    // would be read in.
+    if let Some(handle) = &session.handle {
+        out.push_str(&format!(
+            "Name:      {}\n",
+            crate::session_report::inert_text(&HandleForm::Full.show(handle))
+        ));
+    }
     out.push_str(&format!("Status:    {}\n", session.status));
     // The daemon restarted and the session's recorder has not reconnected yet
     // (`specs/Live-Upgrades.md` § Display, OD-5).
@@ -6649,6 +6733,7 @@ pub(crate) mod tests {
             head_snapshot: None,
             activity: Default::default(),
             description: None,
+            handle: None,
             withheld: Vec::new(),
             links: SessionLinks {
                 self_link: "/api/v1/sessions/demo-repo/feature".to_string(),
@@ -6669,13 +6754,13 @@ pub(crate) mod tests {
     fn session_list_rows_carry_the_reported_outcome() {
         let mut session = sample_session();
         assert!(
-            !format_session_list_row(&session, &[]).contains("outcome"),
+            !format_session_list_row(&session, &[], HandleForm::Short).contains("outcome"),
             "{}",
-            format_session_list_row(&session, &[])
+            format_session_list_row(&session, &[], HandleForm::Short)
         );
         session.activity.reported_outcome = Some("partial".to_string());
         assert_eq!(
-            format_session_list_row(&session, &[]),
+            format_session_list_row(&session, &[], HandleForm::Short),
             "demo-repo/feature\trunning\toutcome: partial\thost: executor-7"
         );
         assert!(format_session_detail(&session).contains("Reported:  outcome partial"));
@@ -6791,7 +6876,7 @@ pub(crate) mod tests {
         }
         assert!(!detail.contains("Repo:"), "{detail}\n{}", log_hint(&log));
         assert_eq!(
-            format_session_list_row(&session, &[]),
+            format_session_list_row(&session, &[], HandleForm::Short),
             "demo-repo/feature\trunning\thost: build-07\tnightly flaky-test triage",
             "{}",
             log_hint(&log)
@@ -6817,6 +6902,88 @@ pub(crate) mod tests {
                 && !detail.contains("Description:"),
             "{detail}\n{}",
             log_hint(&log)
+        );
+    }
+
+    /// SH-AREQ6 (the part that needs no route): `ah session list` writes a
+    /// session's handle as a `name:` column, short (`@<name>`) when the page
+    /// holds one scope and in full (`<qualifier>:<name>`) when it holds
+    /// more, and `ah session show` prints `Name:` in full. A session with no
+    /// handle (a server that predates them) prints neither. The handle
+    /// history `show` is also to print is not here yet: it needs the hub's
+    /// history route (milestone M5).
+    ///
+    /// Fails if either surface drops the handle, prints the short form where
+    /// two scopes would make it ambiguous, or invents one.
+    ///
+    /// @tag ah-cli
+    /// @tag cli
+    /// @tag unit
+    #[test]
+    #[serial_test::parallel(env)]
+    fn sh_areq6_list_and_show_print_the_name() {
+        let view = |qualifier: &str, name: &str| {
+            ah_rest_api_contract::SessionHandleView::of(
+                &ah_domain_types::session_handle::SessionHandle {
+                    scope: ah_domain_types::session_handle::HandleScopeKind::Host,
+                    qualifier: qualifier.to_string(),
+                    name: ah_domain_types::session_handle::SessionName::parse(name)
+                        .expect("a name"),
+                },
+            )
+        };
+        let mut named = sample_session();
+        named.handle = Some(view("nixos-ci-bare-002", "webui-term-links@agent-upgrades"));
+        let unnamed = sample_session();
+
+        // One scope on the page: the short form.
+        let lines = session_list_lines(std::slice::from_ref(&named));
+        assert!(
+            lines[0].contains("\tname: @webui-term-links@agent-upgrades"),
+            "{lines:?}"
+        );
+        // Two scopes: the full form, for every row.
+        let mut other = sample_session();
+        other.id = "other-session".to_string();
+        other.handle = Some(view("nixos-ci-bare-004", "brisk-otter-42"));
+        let lines = session_list_lines(&[named.clone(), other]);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line
+                    .contains("\tname: nixos-ci-bare-002:webui-term-links@agent-upgrades")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("\tname: nixos-ci-bare-004:brisk-otter-42")),
+            "{lines:?}"
+        );
+        // No handle, no column and no line.
+        assert!(!session_list_lines(std::slice::from_ref(&unnamed))[0].contains("name:"));
+        assert!(!format_session_detail(&unnamed).contains("Name:"));
+
+        let detail = format_session_detail(&named);
+        assert!(
+            detail.contains("Name:      nixos-ci-bare-002:webui-term-links@agent-upgrades\n"),
+            "{detail}"
+        );
+        // A session that gave its handle up keeps it, marked superseded.
+        let mut superseded = named.clone();
+        if let Some(handle) = superseded.handle.as_mut() {
+            handle.superseded = true;
+        }
+        assert!(
+            format_session_detail(&superseded).contains(
+                "Name:      nixos-ci-bare-002:webui-term-links@agent-upgrades (superseded)\n"
+            ),
+            "{}",
+            format_session_detail(&superseded)
+        );
+        assert!(
+            session_list_lines(std::slice::from_ref(&superseded))[0]
+                .contains("\tname: @webui-term-links@agent-upgrades (superseded)"),
         );
     }
 
@@ -6853,7 +7020,7 @@ pub(crate) mod tests {
         let printed: Vec<String> = sessions
             .iter()
             .map(|session| {
-                let row = format_session_list_row(session, &listed);
+                let row = format_session_list_row(session, &listed, HandleForm::Short);
                 row.split('\t').next().expect("the row has an id column").to_string()
             })
             .collect();
@@ -6936,7 +7103,7 @@ pub(crate) mod tests {
         ] {
             let mut session = sample_session();
             session.status = status.clone();
-            let row = format_session_list_row(&session, &[]);
+            let row = format_session_list_row(&session, &[], HandleForm::Short);
             let listed = row.split('\t').nth(1).expect("the row has a status column");
             let detail = format_session_detail(&session);
             let shown = detail
@@ -6972,7 +7139,7 @@ pub(crate) mod tests {
             session.activity.awaiting_input = true;
             session.activity.awaiting_input_source = Some(source.to_string());
 
-            let row = format_session_list_row(&session, &[]);
+            let row = format_session_list_row(&session, &[], HandleForm::Short);
             let listed = row.split('\t').nth(2).expect("the row has an awaiting-input column");
             assert_eq!(listed, phrase, "{row}");
 
@@ -7005,7 +7172,9 @@ pub(crate) mod tests {
 
         // A session that does not await input says nothing about it in either.
         let session = sample_session();
-        assert!(!format_session_list_row(&session, &[]).contains("awaiting input"));
+        assert!(
+            !format_session_list_row(&session, &[], HandleForm::Short).contains("awaiting input")
+        );
         assert!(!format_session_detail(&session).contains("awaiting input"));
         assert!(!format_session_detail(&session).contains("Awaiting input:"));
     }
@@ -7022,7 +7191,7 @@ pub(crate) mod tests {
         session.status = SessionStatus::Running;
         session.activity.reconnecting = true;
 
-        let row = format_session_list_row(&session, &[]);
+        let row = format_session_list_row(&session, &[], HandleForm::Short);
         let columns: Vec<&str> = row.split('\t').collect();
         assert_eq!(
             columns[1], "running",
@@ -7041,7 +7210,9 @@ pub(crate) mod tests {
         assert!(!detail.contains("stopped"), "{detail}");
 
         session.activity.reconnecting = false;
-        assert!(!format_session_list_row(&session, &[]).contains("reconnecting"));
+        assert!(
+            !format_session_list_row(&session, &[], HandleForm::Short).contains("reconnecting")
+        );
         assert!(!format_session_detail(&session).contains("Recorder:"));
     }
 
@@ -7058,7 +7229,7 @@ pub(crate) mod tests {
         pending.agent.agent.version = "2.1.312".to_string();
         pending.activity.agent_upgrade_pending = true;
         pending.activity.runner_behind = true;
-        let row = format_session_list_row(&pending, &[]);
+        let row = format_session_list_row(&pending, &[], HandleForm::Short);
         let columns: Vec<&str> = row.split('\t').collect();
         assert_eq!(
             columns[2], "pending agent 2.1.312→?",
@@ -7068,7 +7239,8 @@ pub(crate) mod tests {
         unreported.id = "unreported".to_string();
         unreported.agent.agent.version = "latest".to_string();
         assert!(
-            format_session_list_row(&unreported, &[]).contains("\tpending agent ?→?"),
+            format_session_list_row(&unreported, &[], HandleForm::Short)
+                .contains("\tpending agent ?→?"),
             "a session that reported no version reads ?"
         );
         let mut behind = pending.clone();
@@ -7118,7 +7290,7 @@ pub(crate) mod tests {
         behind.id = "behind".to_string();
         behind.status = SessionStatus::Running;
         behind.activity.runner_behind = true;
-        let row = format_session_list_row(&behind, &[]);
+        let row = format_session_list_row(&behind, &[], HandleForm::Short);
         let columns: Vec<&str> = row.split('\t').collect();
         assert_eq!(columns[1], "running", "{row}");
         assert_eq!(columns[2], "runner behind", "{row}");
@@ -7126,7 +7298,9 @@ pub(crate) mod tests {
         let mut current = behind.clone();
         current.id = "current".to_string();
         current.activity.runner_behind = false;
-        assert!(!format_session_list_row(&current, &[]).contains("runner behind"));
+        assert!(
+            !format_session_list_row(&current, &[], HandleForm::Short).contains("runner behind")
+        );
 
         let mut args = unfiltered_list_args();
         args.runner_behind = true;
@@ -7815,13 +7989,16 @@ pub(crate) mod tests {
         let listed: Vec<&str> = page.iter().map(|session| session.id.as_str()).collect();
         let lines = session_list_lines(&page);
         assert_eq!(lines.len(), page.len(), "{lines:#?}");
-        let row = format_session_list_row(&page[3], &listed);
+        let row = format_session_list_row(&page[3], &listed, HandleForm::Short);
         assert_eq!(
             lines[3],
             format!("    {row}"),
             "the grandchild, two levels deep"
         );
-        assert_eq!(lines[0], format_session_list_row(&page[1], &listed));
+        assert_eq!(
+            lines[0],
+            format_session_list_row(&page[1], &listed, HandleForm::Short)
+        );
         assert_eq!(
             lines[3].split_whitespace().collect::<Vec<_>>(),
             row.split_whitespace().collect::<Vec<_>>()

@@ -62,6 +62,12 @@ pub enum Request {
     /// `ah_agent_activity::tool_use_id_for_agent`). Appended after the deep-research
     /// variant, so the selectors of the variants above do not change.
     SubAgent(SubAgentPayload),
+    /// The agent reported its main conversation's prompt cache (Claude Code's
+    /// status line, forwarded by `ah agent status-line`). The recorder records
+    /// it as its own session's `AgentCacheReport` event: the sender never
+    /// names the session. Appended last, so every earlier variant keeps its
+    /// union index.
+    CacheReport(ah_rest_api_contract::SessionAgentCacheReportEvent),
 }
 
 /// Payload of [`Request::DeepResearchCompleted`]: the provider, the blinded
@@ -107,6 +113,29 @@ impl Request {
             tool_use_id: tool_use_id.into_bytes(),
         })
     }
+}
+
+/// Whether `report` says something the last recorded report did not, its
+/// time aside. Claude Code runs its status line on every event, and on a timer
+/// when one is configured, so a report is usually a repeat; only a change is
+/// recorded.
+pub fn cache_report_changed(
+    last: Option<&ah_rest_api_contract::SessionAgentCacheReportEvent>,
+    report: &ah_rest_api_contract::SessionAgentCacheReportEvent,
+) -> bool {
+    last.is_none_or(|last| {
+        (
+            last.warm,
+            last.ttl_secs,
+            last.expires_at,
+            last.recache_tokens_if_cold,
+        ) != (
+            report.warm,
+            report.ttl_secs,
+            report.expires_at,
+            report.recache_tokens_if_cold,
+        )
+    })
 }
 
 /// IPC response messages (SSZ union enum)
@@ -208,6 +237,11 @@ pub enum IpcCommand {
         /// a confused sender put there is ever recorded.
         brief_id: String,
         completed_at: u64,
+        response_tx: tokio::sync::oneshot::Sender<Response>,
+    },
+    /// Record the agent's cache report ([`Request::CacheReport`]).
+    CacheReport {
+        report: ah_rest_api_contract::SessionAgentCacheReportEvent,
         response_tx: tokio::sync::oneshot::Sender<Response>,
     },
     /// Shutdown the IPC server
@@ -459,6 +493,10 @@ async fn handle_connection(
             tool_use_id: String::from_utf8_lossy(&payload.tool_use_id).into_owned(),
             response_tx,
         },
+        Request::CacheReport(report) => IpcCommand::CacheReport {
+            report,
+            response_tx,
+        },
         Request::EnsureDaemon(_) => unreachable!("answered above"),
     };
     command_tx
@@ -576,6 +614,15 @@ impl IpcClient {
         .await
     }
 
+    /// Tell the recorder what the agent reported about its prompt cache
+    /// ([`Request::CacheReport`]).
+    pub async fn notify_cache_report(
+        &self,
+        report: ah_rest_api_contract::SessionAgentCacheReportEvent,
+    ) -> io::Result<Response> {
+        self.send_request(Request::CacheReport(report)).await
+    }
+
     async fn send_request(&self, request: Request) -> io::Result<Response> {
         let stream = ah_ipc::connect(&self.socket_path).await?;
         let mut reader = BufReader::new(stream);
@@ -666,6 +713,63 @@ mod tests {
                 );
             }
             other => panic!("Expected SnapshotWithToolUseId, got {:?}", other),
+        }
+    }
+
+    /// A cache report request round-trips and comes after every earlier
+    /// variant; only a report that says something new counts as a change.
+    #[test]
+    fn test_cache_report_round_trips_is_appended_and_only_a_change_counts() {
+        let report = ah_rest_api_contract::SessionAgentCacheReportEvent {
+            warm: true,
+            ttl_secs: Some(300),
+            expires_at: Some(1_800_000_300),
+            recache_tokens_if_cold: Some(30_000),
+            timestamp: 1_800_000_000_000,
+        };
+        let request = Request::CacheReport(report.clone());
+        let bytes = request.as_ssz_bytes();
+        assert_eq!(Request::from_ssz_bytes(&bytes).unwrap(), request);
+        let subagent = Request::SubAgent(SubAgentPayload {
+            started: true,
+            tool_use_id: Vec::new(),
+        });
+        assert!(
+            bytes[0] > subagent.as_ssz_bytes()[0],
+            "the new variant is appended after SubAgent"
+        );
+
+        assert!(
+            cache_report_changed(None, &report),
+            "the first report is a change"
+        );
+        let later = ah_rest_api_contract::SessionAgentCacheReportEvent {
+            timestamp: report.timestamp + 5_000,
+            ..report.clone()
+        };
+        assert!(
+            !cache_report_changed(Some(&report), &later),
+            "the same report made later is a repeat"
+        );
+        for changed in [
+            ah_rest_api_contract::SessionAgentCacheReportEvent {
+                warm: false,
+                ..later.clone()
+            },
+            ah_rest_api_contract::SessionAgentCacheReportEvent {
+                ttl_secs: Some(3_600),
+                ..later.clone()
+            },
+            ah_rest_api_contract::SessionAgentCacheReportEvent {
+                expires_at: Some(1_800_000_400),
+                ..later.clone()
+            },
+            ah_rest_api_contract::SessionAgentCacheReportEvent {
+                recache_tokens_if_cold: None,
+                ..later.clone()
+            },
+        ] {
+            assert!(cache_report_changed(Some(&report), &changed), "{changed:?}");
         }
     }
 

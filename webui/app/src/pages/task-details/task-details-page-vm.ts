@@ -34,6 +34,7 @@ import { historyQueryAdmitsLocalCodingSession } from '@agent-harbor/webui-shared
 import { isServer } from 'solid-js/web';
 import { isTerminalStatus } from '@agent-harbor/sse-client';
 import { normalizeLinkSpans } from '@agent-harbor/webui-shared/lib/linkify';
+import { sessionHandleDisplay } from '@agent-harbor/webui-shared/lib/session-handle';
 import {
   SPAN_TERMINAL,
   type LinkSpan,
@@ -725,6 +726,9 @@ export function createTaskDetailsPageVM(
   );
   const task = () => taskData.latest ?? standaloneSessionData.latest;
 
+  // WSID-AREQ1: the handle the server sent on the focused session's record, shown as sent.
+  const focusedSessionHandle = createMemo(() => sessionHandleDisplay(task()));
+
   // M8 — terminal panel is read-only (observer) for finished/recorded sessions
   // (replay), interactive for live sessions. Defined here so it can read the
   // resolved `task`/`focusedSessionId` without a temporal-dead-zone hazard.
@@ -1194,6 +1198,14 @@ export function createTaskDetailsPageVM(
         const agentName = formatAgentLabel(taskSessionAgent(session));
         if (agentName) {
           item.agentName = agentName;
+        }
+        // WSID-AREQ1: the row's own record when it carries one, else (for the focused
+        // row) the focused session's record.
+        const handle =
+          sessionHandleDisplay(session) ??
+          (session.id === focused ? focusedSessionHandle() : undefined);
+        if (handle) {
+          item.handle = handle;
         }
         if (session.id === focused && progress) {
           item.progressPercent = progress.percent;
@@ -2259,6 +2271,7 @@ export function createTaskDetailsPageVM(
     focusedSessionIsTerminal,
     focusedSessionStatus,
     focusedTaskSession,
+    focusedSessionHandle,
     getDiffForFile,
     getDiffStateForFile,
     handleBranchSelection,

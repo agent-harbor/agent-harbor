@@ -274,6 +274,19 @@ pub struct DirectSessionRegistration {
     /// identifies it on the server in place of the withheld working directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// The session's name on its machine (`--name`, or the name its daemon
+    /// generated), a slug of `specs/Session-Handles.md` SH-AREQ2. The server
+    /// claims it in the registration's host scope; when a live session there
+    /// holds it and [`Self::replace`] is not set, it gives the session a
+    /// generated name instead and answers with that one (SH-AREQ5). Only the
+    /// first registration claims a name: a re-registration never changes the
+    /// handle the server gave.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The launch passed `--replace`: take the name over from the live
+    /// session holding it in the server's scope (SH-AREQ5).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace: bool,
     /// The session's status on its machine.
     pub status: SessionStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -310,6 +323,8 @@ impl DirectSessionRegistration {
             model: None,
             host: None,
             description: None,
+            name: None,
+            replace: false,
             status,
             started_at: None,
             ended_at: None,
@@ -351,6 +366,12 @@ impl DirectSessionRegistration {
                 ));
             }
         }
+        if let Some(name) = self.name.as_deref() {
+            // The rule broken, never the value sent (it is logged).
+            if let Err(error) = ah_domain_types::session_handle::SessionName::parse(name) {
+                return Err(format!("name is not a session name: {error}"));
+            }
+        }
         self.daemon.validate()
     }
 
@@ -377,6 +398,11 @@ impl DirectSessionRegistration {
             .filter(|host| valid_host_name(host));
         self.description =
             self.description.and_then(|text| normalize_session_description(&text).ok());
+        // A name that is not a slug is never rewritten (SH-AREQ2): it is
+        // dropped, and the server gives the session a generated name.
+        self.name = self
+            .name
+            .filter(|name| ah_domain_types::session_handle::SessionName::parse(name).is_ok());
         self.daemon = self.daemon.sanitized();
         self.without_marks_unless_running()
     }
@@ -500,6 +526,13 @@ pub struct DirectSessionRegistered {
     pub session_id: String,
     /// The device id the session is registered from.
     pub origin: String,
+    /// The handle the server gave the session (`specs/Session-Handles.md`
+    /// SH-AREQ5): the registration's `name` when it was free or taken over
+    /// with `replace`, else a generated one. A daemon adopts this name
+    /// (SH-AREQ3). Absent from a server that predates handles, and on a
+    /// server that does not claim them (a hosted store, until milestone M7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<crate::SessionHandleView>,
 }
 
 /// The answer of a reverse-stream `diff`, `logs`, `files`, `fileMetadata`,
@@ -981,5 +1014,50 @@ mod tests {
             hint(&log)
         );
         assert_eq!(reported_agent_detail("Latest"), None, "{}", hint(&log));
+    }
+
+    /// SH-AREQ2, SH-AREQ5: a registration's name is a slug; the refusal
+    /// names the rule, never the name sent, and a daemon drops a name that
+    /// would be refused rather than rewriting it. `replace` is on the wire
+    /// only when set.
+    #[test]
+    fn sh_areq5_registration_name_is_validated_and_replace_is_omitted_when_false() {
+        let log = write_test_log(
+            "direct-registration-name",
+            "verifies a registration's name is checked against the slug grammar without echoing \
+             it, dropped by sanitized() when invalid, and replace serializes only when true\n",
+        );
+        let named = |name: &str| DirectSessionRegistration {
+            name: Some(name.to_string()),
+            ..DirectSessionRegistration::bare(SessionStatus::Running)
+        };
+        assert_eq!(
+            named("webui-term-links@agent-upgrades").validate(),
+            Ok(()),
+            "{}",
+            hint(&log)
+        );
+        let refusal = named("Secret Name").validate().expect_err("an invalid name is refused");
+        assert!(refusal.starts_with("name "), "{refusal}; {}", hint(&log));
+        assert!(!refusal.contains("Secret"), "{refusal}; {}", hint(&log));
+        assert_eq!(
+            named("Secret Name").sanitized().name,
+            None,
+            "{}",
+            hint(&log)
+        );
+        let wire = serde_json::to_value(named("review-2")).unwrap();
+        assert_eq!(wire["name"], "review-2", "{}", hint(&log));
+        assert!(wire.get("replace").is_none(), "{wire}; {}", hint(&log));
+        let replacing = DirectSessionRegistration {
+            replace: true,
+            ..named("review-2")
+        };
+        assert_eq!(
+            serde_json::to_value(replacing).unwrap()["replace"],
+            true,
+            "{}",
+            hint(&log)
+        );
     }
 }

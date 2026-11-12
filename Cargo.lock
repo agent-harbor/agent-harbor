@@ -2844,6 +2844,7 @@ version = "0.6.16"
 dependencies = [
  "ah-rest-api-contract",
  "anyhow",
+ "chrono",
  "clap",
  "dirs 5.0.1",
  "fs2",
@@ -3191,6 +3192,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-otel"
+version = "0.6.16"
+dependencies = [
+ "ah-config-types",
+ "ah-otel",
+ "aho-corasick",
+ "axum 0.8.9",
+ "hex",
+ "opentelemetry-proto",
+ "prost",
+ "rand 0.9.4",
+ "reqwest 0.12.28",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-stream",
+ "toml 0.8.2",
+ "tonic",
+ "tracing",
+]
+
+[[package]]
 name = "ah-output-guard"
 version = "0.6.16"
 dependencies = [
@@ -3409,6 +3433,7 @@ dependencies = [
  "ah-core",
  "ah-domain-types",
  "ah-ipc",
+ "ah-otel",
  "ah-passthrough-protocol",
  "ah-proc-contain",
  "ah-rest-api-contract",
@@ -3436,6 +3461,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tui-textarea",
+ "unicode-width 0.2.0",
  "vt100",
  "winapi",
 ]
@@ -3685,6 +3711,7 @@ dependencies = [
 name = "ah-rest-server"
 version = "0.6.16"
 dependencies = [
+ "agent-browser-profiles",
  "agent-client-protocol",
  "agent-client-protocol-schema",
  "agentharborfs",
@@ -3738,6 +3765,7 @@ dependencies = [
  "ah-migrate",
  "ah-notification-routing",
  "ah-org-context",
+ "ah-otel",
  "ah-passthrough-protocol",
  "ah-platform-api",
  "ah-plugin-protocol",
@@ -3765,6 +3793,7 @@ dependencies = [
  "ah-third-party-sinks",
  "ah-user-presence",
  "ah-vault",
+ "ah-vault-sync-client",
  "ah-vm",
  "ah-voice",
  "ah-workflows",
@@ -3776,6 +3805,7 @@ dependencies = [
  "axum-extra",
  "base64 0.22.1",
  "blake3",
+ "browser-credentials-migration",
  "cfdkim",
  "chrono",
  "ci-skip-tracker",
@@ -12422,8 +12452,10 @@ dependencies = [
  "ah-local-db",
  "ah-logging",
  "ah-notification-routing",
+ "ah-otel",
  "ah-proc-contain",
  "ah-proxy-ca-custody",
+ "ah-recorder",
  "ah-rest-api-contract",
  "ah-rest-server",
  "ah-scenario-format",
@@ -14244,6 +14276,48 @@ dependencies = [
  "openssl-src",
  "pkg-config",
  "vcpkg",
+]
+
+[[package]]
+name = "opentelemetry"
+version = "0.33.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c1f1a6ac9c875a4941e4c7c085b61e8f4daa326de03b4701768c3491a6ad9ee"
+dependencies = [
+ "futures-core",
+ "futures-sink",
+ "js-sys",
+ "pin-project-lite",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "opentelemetry-proto"
+version = "0.33.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d576f5dddc3299341bcd85a04be17b2564844c0c9563214f02d85f2524d1afae"
+dependencies = [
+ "opentelemetry",
+ "opentelemetry_sdk",
+ "prost",
+ "tonic",
+ "tonic-prost",
+]
+
+[[package]]
+name = "opentelemetry_sdk"
+version = "0.33.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "372a912db2974d1990207006fd0e3aa0ef3fd4ad3be43c65cfaadf2206866061"
+dependencies = [
+ "futures-channel",
+ "futures-executor",
+ "futures-util",
+ "opentelemetry",
+ "percent-encoding",
+ "portable-atomic",
+ "rand 0.9.4",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -18903,9 +18977,11 @@ dependencies = [
  "hyper-util",
  "percent-encoding",
  "pin-project",
+ "rustls-native-certs 0.8.4",
  "socket2 0.6.4",
  "sync_wrapper 1.0.2",
  "tokio",
+ "tokio-rustls 0.26.4",
  "tokio-stream",
  "tower",
  "tower-layer",

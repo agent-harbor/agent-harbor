@@ -159,12 +159,14 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 19] = [
 /// tracker persists only off the real-hosted plane, and the direct sessions'
 /// origins (`20261029000100_direct_sessions`), whose registration route
 /// single-user servers alone serve. So is the spend ledger
-/// (`20261107000200_spend_ledger`), which no hosted path reads or writes
-/// yet. The feed log itself has hosted
+/// (`20261107000500_spend_ledger`), which no hosted path reads or writes
+/// yet, and the session handles
+/// (`20261107000300_session_handles`), which only SQLite stores claim until
+/// Session-Handles milestone M7. The feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 24] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 25] = [
     "agents",
     "runtimes",
     "operations",
@@ -189,6 +191,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 24] = [
     "spend_ledger_entries",
     "spend_window_rollups",
     "spend_budget_overrides",
+    "session_handles",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -2207,6 +2210,27 @@ async fn validate_real_hosted_session_delivery_posture(
         validate_real_hosted_vault_relation(pool, names, delivery_worker_role, relation).await?;
     }
 
+    // The public telemetry badge relations (Hosted-Tenant-Isolation.md class
+    // B): user-scoped data that spans organizations, reachable only by the
+    // badge service role, which the request login assumes explicitly and
+    // never inherits. A request privilege, an inherited badge membership, a
+    // widened policy or any worker authority refuses startup rather than let
+    // an ordinary request read one user's badge ledger or settings, or
+    // another organization's.
+    let badge_role = ah_local_db::hosted_badge_service_role(&names.request)
+        .context("derive hosted badge service role")?;
+    validate_real_hosted_badge_service_role(pool, names, &badge_role).await?;
+    for relation in ah_local_db::HOSTED_BADGE_RELATIONS {
+        validate_real_hosted_badge_relation(
+            pool,
+            names,
+            delivery_worker_role,
+            &badge_role,
+            relation,
+        )
+        .await?;
+    }
+
     // `executor_features` (the executor capability inventory) is keyed by
     // the org of each executor's issued SVID. Hosted placement reads it in
     // the signed org transaction and the executor gateway writes it through
@@ -3559,52 +3583,16 @@ async fn validate_real_hosted_signed_request_tenant_relation(
     Ok(())
 }
 
-/// Text columns returned by the vault relation posture probe: RLS enabled,
-/// RLS forced, safe owner, the policy set, the request role's and the
+/// The posture probe of one product relation that a single principal kind
+/// serves: RLS enabled and forced, an owner that is no serving or worker
+/// principal ($2 request, $3 delivery worker, $4 maintenance, $5 platform
+/// worker), the policy set as `name|command|kind|roles|USING|WITH CHECK`
+/// with spaces and parentheses removed, the request role's and the
 /// maintenance role's effective table privileges, whether either worker
-/// principal holds anything, the direct table ACL and the column ACL (see
-/// [`validate_real_hosted_vault_relation`]).
-type VaultRelationPosture = (
-    bool,
-    bool,
-    bool,
-    String,
-    String,
-    String,
-    bool,
-    String,
-    String,
-);
-
-/// Assert one vault-sync relation carries exactly the posture ah-migrate
-/// converges for it (`converge_vault_relations` in
-/// `crates/ah-migrate/src/lib.rs`, from the shared
-/// [`ah_local_db::HOSTED_VAULT_RELATIONS`]):
-///
-/// * ENABLE + FORCE row-level security, and an owner that is no serving or
-///   worker principal;
-/// * exactly these policies, compared as `name|command|kind|roles|USING|WITH
-///   CHECK` with each expression's spaces and parentheses removed: the gated,
-///   SELECT-only `ah_maintenance_read` policy for maintenance; for a personal
-///   relation the PUBLIC `ah_user_isolation` policy keyed on
-///   `user_id = current_user_id()`; for an organization relation the PUBLIC
-///   `ah_tenant_isolation` policy keyed on `org_id`, plus each RESTRICTIVE
-///   owner policy scoped to the request role alone;
-/// * the request role's effective table privileges are exactly the
-///   relation's, maintenance's exactly SELECT, and neither the platform
-///   worker nor the delivery worker holds any table or column privilege;
-/// * the direct table ACL is exactly those grants, without grant option, and
-///   no other grantee (PUBLIC included); the column ACL is exactly the request
-///   role's UPDATE of the relation's listed columns, without grant option.
-async fn validate_real_hosted_vault_relation(
-    pool: &sqlx::AnyPool,
-    names: &ah_platform_api::schema::PgNames,
-    delivery_worker_role: &str,
-    relation: ah_local_db::HostedVaultRelation,
-) -> Result<()> {
-    let table = relation.table;
-    let posture: Option<VaultRelationPosture> = sqlx::query_as(
-        "SELECT relation.relrowsecurity, relation.relforcerowsecurity, \
+/// holds anything, the direct table ACL and the column ACL. Shared by the
+/// vault ([`validate_real_hosted_vault_relation`]) and badge
+/// ([`validate_real_hosted_badge_relation`]) checks; `$1` is the relation.
+const RELATION_POSTURE_SQL: &str = "SELECT relation.relrowsecurity, relation.relforcerowsecurity, \
            relation_owner.rolname NOT IN ($2, $3, $4, $5), \
            COALESCE((SELECT string_agg(entry, ',' ORDER BY entry COLLATE \"C\") FROM ( \
              SELECT policy.polname::text || '|' || policy.polcmd::text || '|' \
@@ -3654,16 +3642,61 @@ async fn validate_real_hosted_vault_relation(
          JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace \
          JOIN pg_catalog.pg_roles relation_owner ON relation_owner.oid = relation.relowner \
          WHERE namespace.nspname = 'public' AND relation.relname = $1 \
-           AND relation.relkind IN ('r', 'p')",
-    )
-    .bind(table)
-    .bind(&names.request)
-    .bind(delivery_worker_role)
-    .bind(&names.maintenance)
-    .bind(&names.worker)
-    .fetch_optional(pool)
-    .await
-    .with_context(|| format!("inspect vault relation posture for {table}"))?;
+           AND relation.relkind IN ('r', 'p')";
+
+/// Text columns returned by the vault relation posture probe: RLS enabled,
+/// RLS forced, safe owner, the policy set, the request role's and the
+/// maintenance role's effective table privileges, whether either worker
+/// principal holds anything, the direct table ACL and the column ACL (see
+/// [`validate_real_hosted_vault_relation`]).
+type VaultRelationPosture = (
+    bool,
+    bool,
+    bool,
+    String,
+    String,
+    String,
+    bool,
+    String,
+    String,
+);
+
+/// Assert one vault-sync relation carries exactly the posture ah-migrate
+/// converges for it (`converge_vault_relations` in
+/// `crates/ah-migrate/src/lib.rs`, from the shared
+/// [`ah_local_db::HOSTED_VAULT_RELATIONS`]):
+///
+/// * ENABLE + FORCE row-level security, and an owner that is no serving or
+///   worker principal;
+/// * exactly these policies, compared as `name|command|kind|roles|USING|WITH
+///   CHECK` with each expression's spaces and parentheses removed: the gated,
+///   SELECT-only `ah_maintenance_read` policy for maintenance; for a personal
+///   relation the PUBLIC `ah_user_isolation` policy keyed on
+///   `user_id = current_user_id()`; for an organization relation the PUBLIC
+///   `ah_tenant_isolation` policy keyed on `org_id`, plus each RESTRICTIVE
+///   owner policy scoped to the request role alone;
+/// * the request role's effective table privileges are exactly the
+///   relation's, maintenance's exactly SELECT, and neither the platform
+///   worker nor the delivery worker holds any table or column privilege;
+/// * the direct table ACL is exactly those grants, without grant option, and
+///   no other grantee (PUBLIC included); the column ACL is exactly the request
+///   role's UPDATE of the relation's listed columns, without grant option.
+async fn validate_real_hosted_vault_relation(
+    pool: &sqlx::AnyPool,
+    names: &ah_platform_api::schema::PgNames,
+    delivery_worker_role: &str,
+    relation: ah_local_db::HostedVaultRelation,
+) -> Result<()> {
+    let table = relation.table;
+    let posture: Option<VaultRelationPosture> = sqlx::query_as(RELATION_POSTURE_SQL)
+        .bind(table)
+        .bind(&names.request)
+        .bind(delivery_worker_role)
+        .bind(&names.maintenance)
+        .bind(&names.worker)
+        .fetch_optional(pool)
+        .await
+        .with_context(|| format!("inspect vault relation posture for {table}"))?;
     let Some((
         rls,
         forced,
@@ -3717,6 +3750,177 @@ async fn validate_real_hosted_vault_relation(
             "real-hosted vault relation `{table}` lacks its exact forced-RLS posture ({}); \
              refusing production startup",
             mismatches.join("; ")
+        );
+    }
+    Ok(())
+}
+
+/// Assert one badge relation ([`ah_local_db::HOSTED_BADGE_RELATIONS`],
+/// `specs/Hosted-Tenant-Isolation.md` class B) carries exactly the posture
+/// `converge_badge_service` in `crates/ah-migrate/src/lib.rs` gives it:
+///
+/// * ENABLE + FORCE row-level security, and an owner that is no serving or
+///   worker principal;
+/// * exactly three policies: the gated, SELECT-only `ah_maintenance_read`;
+///   the PUBLIC floor of its scope (`ah_tenant_isolation` on `org_id`, or
+///   `ah_user_isolation` on `user_id`); and the badge service role's
+///   constant-`true` `ah_badge_service`;
+/// * the request role holds no table or column privilege at all (the badge
+///   role's privileges do not reach it: its membership has no INHERIT),
+///   maintenance exactly SELECT, and neither worker anything;
+/// * the direct table ACL is exactly the badge role's privileges and
+///   maintenance's SELECT, without grant option, and there is no column ACL.
+async fn validate_real_hosted_badge_relation(
+    pool: &sqlx::AnyPool,
+    names: &ah_platform_api::schema::PgNames,
+    delivery_worker_role: &str,
+    badge_role: &str,
+    relation: ah_local_db::HostedBadgeRelation,
+) -> Result<()> {
+    let table = relation.table;
+    let posture: Option<VaultRelationPosture> = sqlx::query_as(RELATION_POSTURE_SQL)
+        .bind(table)
+        .bind(&names.request)
+        .bind(delivery_worker_role)
+        .bind(&names.maintenance)
+        .bind(&names.worker)
+        .fetch_optional(pool)
+        .await
+        .with_context(|| format!("inspect badge relation posture for {table}"))?;
+    let Some((
+        rls,
+        forced,
+        owner_safe,
+        policies,
+        request_privileges,
+        maintenance_privileges,
+        worker_authority,
+        table_acl,
+        column_acl,
+    )) = posture
+    else {
+        anyhow::bail!(
+            "real-hosted badge relation `{table}` is absent; refusing production startup"
+        );
+    };
+    let sec = &names.sec_schema;
+    let maintenance_expr = "current_setting'ah.maintenance'::text,true='on'::text";
+    let floor = match relation.scope {
+        ah_local_db::HostedBadgeScope::Org => {
+            let expr = format!("org_id={sec}.current_org_id");
+            format!("ah_tenant_isolation|*|permissive|public|{expr}|{expr}")
+        }
+        ah_local_db::HostedBadgeScope::User => {
+            let expr = format!("user_id={sec}.current_user_id");
+            format!(
+                "{}|*|permissive|public|{expr}|{expr}",
+                ah_local_db::HOSTED_VAULT_USER_POLICY
+            )
+        }
+    };
+    let mut expected_policies = [
+        format!(
+            "ah_maintenance_read|r|permissive|{}|{maintenance_expr}|-",
+            names.maintenance
+        ),
+        floor,
+        format!(
+            "{}|*|permissive|{badge_role}|true|true",
+            ah_local_db::HOSTED_BADGE_SERVICE_POLICY
+        ),
+    ];
+    expected_policies.sort();
+    let mut expected_acl: Vec<String> = relation
+        .service_privileges
+        .split(", ")
+        .map(|privilege| format!("{badge_role}:{privilege}"))
+        .collect();
+    expected_acl.push(format!("{}:SELECT", names.maintenance));
+    expected_acl.sort();
+    let policies = policies.replace("org_id::text=", "org_id=");
+    let mismatches: Vec<String> = [
+        ("rls", rls.to_string(), "true".to_string()),
+        ("forced", forced.to_string(), "true".to_string()),
+        ("owner_safe", owner_safe.to_string(), "true".to_string()),
+        ("policies", policies, expected_policies.join(",")),
+        ("request_privileges", request_privileges, String::new()),
+        (
+            "maintenance_privileges",
+            maintenance_privileges,
+            "SELECT".to_string(),
+        ),
+        (
+            "worker_authority",
+            worker_authority.to_string(),
+            "false".to_string(),
+        ),
+        ("table_acl", table_acl, expected_acl.join(",")),
+        ("column_acl", column_acl, String::new()),
+    ]
+    .into_iter()
+    .filter(|(_, actual, wanted)| actual != wanted)
+    .map(|(field, actual, wanted)| format!("{field}={actual:?} (expected {wanted:?})"))
+    .collect();
+    if !mismatches.is_empty() {
+        anyhow::bail!(
+            "real-hosted badge relation `{table}` lacks its exact posture ({}); refusing \
+             production startup",
+            mismatches.join("; ")
+        );
+    }
+    Ok(())
+}
+
+/// Assert the badge service role (`specs/Hosted-Tenant-Isolation.md`, class
+/// B) is what `badge_service_role_sql` in `crates/ah-migrate/src/lib.rs`
+/// converges: NOLOGIN, NOINHERIT, no privileged attribute, no parent role,
+/// owning nothing, and with exactly one member edge besides PostgreSQL 16's
+/// implicit superuser-granted creator edge: the request role, with SET but
+/// neither INHERIT nor ADMIN. A request role that inherited the badge role's
+/// privileges would reach the badge relations from every request statement,
+/// which is exactly what the class forbids.
+async fn validate_real_hosted_badge_service_role(
+    pool: &sqlx::AnyPool,
+    names: &ah_platform_api::schema::PgNames,
+    badge_role: &str,
+) -> Result<()> {
+    let posture: Option<(bool, bool, bool, String)> = sqlx::query_as(
+        "SELECT NOT badge.rolcanlogin AND NOT badge.rolinherit AND NOT badge.rolsuper \
+                  AND NOT badge.rolcreatedb AND NOT badge.rolcreaterole \
+                  AND NOT badge.rolreplication AND NOT badge.rolbypassrls, \
+                NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members membership \
+                            WHERE membership.member = badge.oid), \
+                NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class WHERE relowner = badge.oid) \
+                  AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_proc WHERE proowner = badge.oid) \
+                  AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace \
+                                  WHERE nspowner = badge.oid), \
+                COALESCE((SELECT string_agg(member.rolname::text || ':' \
+                    || membership.admin_option::text || ':' \
+                    || membership.inherit_option::text || ':' \
+                    || membership.set_option::text, ',' ORDER BY member.rolname) \
+                  FROM pg_catalog.pg_auth_members membership \
+                  JOIN pg_catalog.pg_roles member ON member.oid = membership.member \
+                  JOIN pg_catalog.pg_roles grantor ON grantor.oid = membership.grantor \
+                  WHERE membership.roleid = badge.oid \
+                    AND NOT (membership.admin_option AND NOT membership.inherit_option \
+                             AND NOT membership.set_option AND grantor.rolsuper)), '') \
+         FROM pg_catalog.pg_roles badge WHERE badge.rolname = $1",
+    )
+    .bind(badge_role)
+    .fetch_optional(pool)
+    .await
+    .context("inspect the badge service role")?;
+    let Some((safe_bits, no_parents, owns_nothing, members)) = posture else {
+        anyhow::bail!(
+            "real-hosted badge service role `{badge_role}` is absent; refusing production startup"
+        );
+    };
+    let expected_members = format!("{}:false:false:true", names.request);
+    if !(safe_bits && no_parents && owns_nothing && members == expected_members) {
+        anyhow::bail!(
+            "real-hosted badge service role `{badge_role}` drifted (safe_bits={safe_bits}, \
+             no_parents={no_parents}, owns_nothing={owns_nothing}, members={members:?}, \
+             expected members {expected_members:?}); refusing production startup"
         );
     }
     Ok(())

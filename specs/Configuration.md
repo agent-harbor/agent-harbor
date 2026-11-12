@@ -1580,7 +1580,12 @@ leader_suffix = ""      # optional word required after the name; default empty
   by `ah onboard --manager-name <NAME>` for a script (MN-Q15, decided
   2026-11-04 by Zahary Karadjov; that it writes the user scope awaits the
   operator's review).
-  No built-in value takes its place: `Harbor` is not a default. Two workspaces
+  No built-in value takes its place: `Harbor` is not a default, and the
+  naming step's default selection (MN-Q18, decided 2026-11-03 and 2026-11-06
+  by Zahary Karadjov;
+  [User-Onboarding.md → Manager Name and Voice Setup](User-Onboarding.md#manager-name-and-voice-setup))
+  is only a starting point in the picker, written only when the user confirms
+  the step. Two workspaces
   may not resolve to the same name
   ([Voice-Channel.md → How the listener learns every name](Voice-Channel.md#how-the-listener-learns-every-name)).
 - `voice.desktop.leader_suffix`: string, default empty — a word the listener

@@ -25,6 +25,7 @@ ah-command-trace-proto = { workspace = true }
 ah-core = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-ipc = { workspace = true }
+ah-otel = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 # SDS4: the `AHRE` recipient envelope seals an `.ahr` recording to the history
@@ -64,6 +65,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = "0.3"
 tui-textarea = { workspace = true }
+unicode-width = { workspace = true }
 vt100 = { workspace = true }
 
 [dev-dependencies]

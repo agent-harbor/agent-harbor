@@ -394,6 +394,12 @@ pub struct TlsMitmConfig {
     /// with `request_shield_runtime`, so a request-minted placeholder reverses
     /// exactly.
     pub response_rehydrator: Option<Arc<ResponseRehydrator>>,
+    /// Optional OpenTelemetry export of the MITM's LLM spans. When set, every
+    /// inference exchange emits a span parented under the session trace, with
+    /// shielded prompt/completion content when the session opted in; the
+    /// completion is tapped before rehydration
+    /// (`specs/OpenTelemetry-Observability-Export.md`).
+    pub telemetry: Option<Arc<crate::otel::ProxyTelemetry>>,
     /// Optional `SecretShielded` event sink. When set together with
     /// `request_shield_runtime`, the MITM emits one event per replaced secret for
     /// the request direction.
@@ -799,6 +805,7 @@ impl MitmInterceptor {
                 event_tx: config.event_tx,
                 request_shield_runtime: config.request_shield_runtime,
                 response_rehydrator: config.response_rehydrator,
+                telemetry: config.telemetry,
                 shield_event_tx: config.shield_event_tx,
                 pattern_event_tx: config.pattern_event_tx,
                 expected_tools: Arc::new(Mutex::new(HashMap::new())),
@@ -880,6 +887,7 @@ impl MitmInterceptor {
                 event_tx: config.event_tx,
                 request_shield_runtime: config.request_shield_runtime,
                 response_rehydrator: config.response_rehydrator,
+                telemetry: config.telemetry,
                 shield_event_tx: config.shield_event_tx,
                 pattern_event_tx: config.pattern_event_tx,
                 expected_tools: Arc::new(Mutex::new(HashMap::new())),
@@ -1344,6 +1352,7 @@ struct MitmProxyContext {
     event_tx: Option<broadcast::Sender<ExpectedEventRequest>>,
     request_shield_runtime: Option<Arc<RequestShieldRuntime>>,
     response_rehydrator: Option<Arc<ResponseRehydrator>>,
+    telemetry: Option<Arc<crate::otel::ProxyTelemetry>>,
     shield_event_tx: Option<broadcast::Sender<SecretShieldedEvent>>,
     pattern_event_tx: Option<broadcast::Sender<PatternDetectionEvent>>,
     expected_tools: Arc<Mutex<HashMap<String, ExpectedEventData>>>,
@@ -2840,6 +2849,16 @@ where
         }
     };
 
+    // OpenTelemetry (M1): the exchange's LLM span, started on the shielded body.
+    let (otel_span, mut content_tap) = start_mitm_llm_span(
+        &context,
+        inference_endpoint,
+        &request.headers,
+        &request.method,
+        &request.target,
+        &request_body,
+    );
+
     // RAR1: present the active account's credential material in place of the
     // agent's account-bound headers. A rewrite that cannot be applied (an
     // active-account file naming an unknown profile) fails the request closed
@@ -2970,8 +2989,10 @@ where
         context.allowlist.as_ref().filter(|_| inference_endpoint),
         &context,
         &origin_host,
+        content_tap.as_mut(),
     )
     .await?;
+    finish_mitm_llm_span(&context, otel_span, status.as_u16(), content_tap);
     let latency_ms = request_started.elapsed().as_millis() as u64;
 
     let capture = MitmCapture {
@@ -3206,6 +3227,16 @@ async fn handle_h2_request(
         }
     };
 
+    // OpenTelemetry (M1): see the HTTP/1.1 path.
+    let (otel_span, mut content_tap) = start_mitm_llm_span(
+        &context,
+        inference_endpoint,
+        &request_headers,
+        &method,
+        target,
+        &request_body,
+    );
+
     // RAR1: see the HTTP/1.1 path.
     let first_headers =
         match forwarded_request_headers(&context, &origin_host, &request_headers).await {
@@ -3337,8 +3368,10 @@ async fn handle_h2_request(
         context.allowlist.as_ref().filter(|_| inference_endpoint),
         &context,
         &origin_host,
+        content_tap.as_mut(),
     )
     .await?;
+    finish_mitm_llm_span(&context, otel_span, status.as_u16(), content_tap);
     let latency_ms = request_started.elapsed().as_millis() as u64;
 
     let capture = MitmCapture {
@@ -3997,6 +4030,9 @@ fn upstream_websocket_request(
 }
 
 fn should_forward_websocket_request_header(name: &str) -> bool {
+    if ah_otel::trace_context::is_trace_context_header(name) {
+        return false;
+    }
     !matches!(
         name.to_ascii_lowercase().as_str(),
         "connection"
@@ -4705,6 +4741,13 @@ fn should_forward_request_header(name: &str) -> bool {
     if name.starts_with(':') {
         return false;
     }
+    // Trace context is internal: `ah-traceparent` parents the MITM's LLM span
+    // and no W3C trace id may reach the provider
+    // (`specs/OpenTelemetry-Observability-Export.md` § "Trace Context
+    // Isolation from Upstream LLM Providers").
+    if ah_otel::trace_context::is_trace_context_header(name) {
+        return false;
+    }
     !matches!(
         name.to_ascii_lowercase().as_str(),
         "connection"
@@ -4767,6 +4810,7 @@ async fn write_http11_upstream_response_stream<W>(
     allowlist: Option<&ah_command_trace_server::SharedAllowlist>,
     context: &MitmProxyContext,
     session_id: &str,
+    content_tap: Option<&mut crate::secret_shielding::ResponseContentTap>,
 ) -> Result<(usize, Vec<u8>)>
 where
     W: AsyncWrite + Unpin,
@@ -4795,7 +4839,8 @@ where
     let mut response_body_bytes = 0_usize;
     let mut response_summary = ResponseSummary::default();
     let mut upstream_stream = response.bytes_stream();
-    let mut transform = AgentFacingTransform::new(note_stage, rehydrator);
+    let mut transform =
+        AgentFacingTransform::new(note_stage, rehydrator).with_content_tap(content_tap);
     let mut terminal_detector = terminate_on_sse_terminal.then(SseTerminalDetector::default);
     let mut allowlist_scan = allowlist.map(|list| AllowlistPopulator::new(list.clone()));
     while let Some(chunk) = upstream_stream.next().await {
@@ -4855,11 +4900,13 @@ async fn send_h2_upstream_response_stream(
     allowlist: Option<&ah_command_trace_server::SharedAllowlist>,
     context: &MitmProxyContext,
     session_id: &str,
+    content_tap: Option<&mut crate::secret_shielding::ResponseContentTap>,
 ) -> Result<(usize, Vec<u8>)> {
     let mut response_body_bytes = 0_usize;
     let mut response_summary = ResponseSummary::default();
     let mut upstream_stream = response.bytes_stream();
-    let mut transform = AgentFacingTransform::new(note_stage, rehydrator);
+    let mut transform =
+        AgentFacingTransform::new(note_stage, rehydrator).with_content_tap(content_tap);
     let mut terminal_detector = terminate_on_sse_terminal.then(SseTerminalDetector::default);
     let mut allowlist_scan = allowlist.map(|list| AllowlistPopulator::new(list.clone()));
     let mut saw_sse_terminal = false;
@@ -4967,6 +5014,76 @@ async fn send_h2_upstream_response_stream(
         );
     }
     Ok((response_body_bytes, response_summary.finish()))
+}
+
+/// OpenTelemetry (M1): start the LLM span of one inference exchange, and the
+/// pre-rehydration content tap when the session exports content.
+///
+/// `shielded_request_body` is the body **after** request shielding, so the
+/// prompt event carries placeholders, not secrets. A compressed body is not
+/// valid UTF-8 and contributes no prompt event. Nothing is started for a
+/// non-inference request or when telemetry is not configured.
+fn start_mitm_llm_span(
+    context: &MitmProxyContext,
+    inference_endpoint: bool,
+    headers: &[(String, String)],
+    method: &str,
+    target: &str,
+    shielded_request_body: &[u8],
+) -> (
+    Option<ah_otel::SpanRecord>,
+    Option<crate::secret_shielding::ResponseContentTap>,
+) {
+    let Some(telemetry) = context.telemetry.as_ref().filter(|_| inference_endpoint) else {
+        return (None, None);
+    };
+    let parent = telemetry.parent_for(headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let operation = if is_responses_inference_request(method, target) {
+        "responses"
+    } else {
+        "chat"
+    };
+    let body = std::str::from_utf8(shielded_request_body).ok();
+    let model = body
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .and_then(|json| json.get("model").and_then(|m| m.as_str()).map(str::to_string));
+    let mut span = telemetry.start_llm_span(parent.as_ref(), operation, model.as_deref());
+    let tap = if telemetry.wants_content() {
+        if let Some(text) = body {
+            telemetry.add_prompt(&mut span, text);
+        }
+        Some(crate::secret_shielding::ResponseContentTap::new(
+            crate::secret_shielding::DEFAULT_CONTENT_TAP_LIMIT,
+        ))
+    } else {
+        None
+    };
+    (Some(span), tap)
+}
+
+/// OpenTelemetry (M1): finish and emit an exchange's LLM span with the
+/// completion its tap captured before rehydration.
+fn finish_mitm_llm_span(
+    context: &MitmProxyContext,
+    span: Option<ah_otel::SpanRecord>,
+    status: u16,
+    tap: Option<crate::secret_shielding::ResponseContentTap>,
+) {
+    let (Some(telemetry), Some(mut span)) = (context.telemetry.as_ref(), span) else {
+        return;
+    };
+    span.set_attribute("http.response.status_code", i64::from(status));
+    if status >= 400 {
+        span.set_error(format!("provider responded with HTTP {status}"));
+    }
+    if let Some(tap) = tap {
+        let (text, truncated) = tap.into_text();
+        telemetry.add_completion(&mut span, &text);
+        if truncated {
+            span.set_attribute("ah.otel.content_truncated", true);
+        }
+    }
+    telemetry.emit(span);
 }
 
 /// Resolve the active response-path rehydrator for this exchange, gating on the
@@ -5792,21 +5909,41 @@ fn note_stage_for(
 /// bypass rehydration — they are Agent Harbor's text, not the provider's — and
 /// the rehydrator is flushed before them, which is exact because a note only
 /// ever goes at a structured-item boundary, where no placeholder can be split.
-struct AgentFacingTransform<'a> {
+///
+/// The optional telemetry content tap (OpenTelemetry export M1) observes the
+/// provider's bytes **before** rehydration, so an exported completion carries
+/// the placeholders the provider saw, never the secrets restored for the
+/// agent (`specs/OpenTelemetry-Observability-Export.md` § "Pre-rehydration tap
+/// in `llm-api-proxy`").
+pub(crate) struct AgentFacingTransform<'a, 't> {
     notes: Option<ResponseNoteStage>,
     rehydrate: Option<StreamingRehydrator<'a>>,
+    content_tap: Option<&'t mut crate::secret_shielding::ResponseContentTap>,
 }
 
-impl<'a> AgentFacingTransform<'a> {
-    fn new(notes: Option<ResponseNoteStage>, rehydrator: Option<&'a ResponseRehydrator>) -> Self {
+impl<'a, 't> AgentFacingTransform<'a, 't> {
+    pub(crate) fn new(
+        notes: Option<ResponseNoteStage>,
+        rehydrator: Option<&'a ResponseRehydrator>,
+    ) -> Self {
         Self {
             notes,
             rehydrate: rehydrator.filter(|r| !r.is_noop()).map(|r| r.stream()),
+            content_tap: None,
         }
     }
 
+    /// Feed every provider byte to `tap` before it is rehydrated.
+    pub(crate) fn with_content_tap(
+        mut self,
+        tap: Option<&'t mut crate::secret_shielding::ResponseContentTap>,
+    ) -> Self {
+        self.content_tap = tap;
+        self
+    }
+
     /// The agent-facing bytes for the next provider chunk.
-    async fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+    pub(crate) async fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
         let Some(stage) = self.notes.as_mut() else {
             return self.provider(chunk);
         };
@@ -5815,6 +5952,11 @@ impl<'a> AgentFacingTransform<'a> {
     }
 
     fn provider(&mut self, bytes: &[u8]) -> Vec<u8> {
+        // The tap sees the provider's (tokenized) bytes; rehydration below
+        // produces the agent's copy only.
+        if let Some(tap) = self.content_tap.as_deref_mut() {
+            tap.observe(bytes);
+        }
         match self.rehydrate.as_mut() {
             Some(state) => state.push(bytes),
             None => bytes.to_vec(),
@@ -5842,7 +5984,7 @@ impl<'a> AgentFacingTransform<'a> {
 
     /// Everything still held once the provider stream ended, and the
     /// rehydration outcome when a rehydrator ran.
-    async fn finish(mut self) -> (Vec<u8>, Option<ShieldOutcome>) {
+    pub(crate) async fn finish(mut self) -> (Vec<u8>, Option<ShieldOutcome>) {
         let mut out = match self.notes.as_mut() {
             Some(stage) => {
                 let outputs = stage.finish().await;
@@ -8058,6 +8200,7 @@ mod tests {
             event_tx: None,
             request_shield_runtime: None,
             response_rehydrator: None,
+            telemetry: None,
             shield_event_tx: None,
             pattern_event_tx: None,
             expected_tools: Arc::new(Mutex::new(HashMap::new())),
@@ -8298,6 +8441,7 @@ mod tests {
             event_tx: Some(event_tx),
             request_shield_runtime: None,
             response_rehydrator: None,
+            telemetry: None,
             shield_event_tx: None,
             pattern_event_tx: None,
             expected_tools: Arc::new(Mutex::new(HashMap::new())),
@@ -10676,6 +10820,29 @@ data: [DONE]
         assert!(should_forward_request_header("x-goog-api-client"));
     }
 
+    /// OpenTelemetry M1: no trace-context header — Agent Harbor's internal
+    /// `ah-traceparent` pair or the agent's own W3C pair — leaves the MITM
+    /// for the provider, on the HTTP or the WebSocket path
+    /// (`specs/OpenTelemetry-Observability-Export.md` § "Trace Context
+    /// Isolation from Upstream LLM Providers").
+    #[test]
+    fn request_header_forwarding_drops_trace_context_headers() {
+        for header in [
+            "ah-traceparent",
+            "AH-TraceParent",
+            "ah-tracestate",
+            "traceparent",
+            "Traceparent",
+            "tracestate",
+        ] {
+            assert!(!should_forward_request_header(header), "{header}");
+            assert!(!should_forward_websocket_request_header(header), "{header}");
+        }
+        // Positive control: ordinary agent headers still pass.
+        assert!(should_forward_request_header("x-request-id"));
+        assert!(should_forward_websocket_request_header("x-request-id"));
+    }
+
     #[test]
     fn upstream_url_preserves_origin_form_paths_with_colons() {
         let url = upstream_url(
@@ -10742,6 +10909,7 @@ data: [DONE]
             event_tx: None,
             request_shield_runtime: Some(Arc::new(runtime)),
             response_rehydrator: None,
+            telemetry: None,
             shield_event_tx: None,
             pattern_event_tx: None,
             expected_tools: Arc::new(Mutex::new(HashMap::new())),
@@ -10990,6 +11158,7 @@ data: [DONE]
             event_tx: None,
             request_shield_runtime: None,
             response_rehydrator: None,
+            telemetry: None,
             shield_event_tx: None,
             pattern_event_tx: None,
             allowlist: None,
