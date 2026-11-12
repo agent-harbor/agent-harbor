@@ -774,7 +774,7 @@ async fn executor_launch_shape(mut fixture: Fixture, abort_mid_flight: bool) {
                 // The launcher marked what it started as the agent's.
                 "an Agent Harbor launcher started the agent",
                 // The `sh -c` npm ran the npx-launched server with.
-                "it is a package runner's script starting a package's program",
+                "a package runner's script starting a package's program",
                 // The server the agent launched through a shell.
                 "it speaks JSON-RPC on its standard output",
                 // The shells the agent runs for itself.
@@ -1187,7 +1187,7 @@ async fn test_an_agent_started_through_npx_is_monitored() {
                 ("npm_config_offline", "true".into()),
             ],
             stalled_command: "/bin/zsh -c",
-            monitor_said: &["it is a package runner's script starting a package's program"],
+            monitor_said: &["a package runner's script starting a package's program"],
             abort_mid_flight: false,
         },
     )
