@@ -8,6 +8,7 @@ use ah_fs_snapshots_traits::{
     FsSnapshotProvider, PreparedWorkspace, ProviderCapabilities, Result, SnapshotPresence,
     SnapshotProviderKind, SnapshotRef, WorkingCopyMode,
 };
+use ah_process_output::ReliableOutput;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -57,7 +58,7 @@ impl BtrfsProvider {
             .arg(path)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
-            .output()?;
+            .reliable_output()?;
 
         if !output.status.success() {
             return Err(ah_fs_snapshots_traits::Error::provider(
@@ -75,7 +76,7 @@ impl BtrfsProvider {
             .arg(path)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
-            .output()?;
+            .reliable_output()?;
 
         if !output.status.success() {
             return Err(ah_fs_snapshots_traits::Error::provider(format!(
@@ -257,7 +258,7 @@ impl BtrfsProvider {
             .args(["qgroup", "show", "-e", "--raw", "-f", path])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .output()
+            .reliable_output()
             .map_err(|e| format!("failed to invoke btrfs: {}", e))?;
 
         if output.status.success() {

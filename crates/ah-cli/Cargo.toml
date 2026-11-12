@@ -389,6 +389,7 @@ vault-tpm = ["ah-vault/tpm"]
 test-mock = []
 
 [dependencies]
+ah-process-output = { workspace = true }
 
 # AH core dependencies
 agent-browser-profiles = { workspace = true }

@@ -4983,6 +4983,10 @@ pub struct RecordArgs {
     /// Optional bytes to inject directly into the recorded child PTY after
     /// startup. This is a general test harness escape hatch for interactive
     /// TUIs that prefill an initial prompt but wait for explicit submission.
+    /// They are typed once the child's prompt takes keys as typed (it reads
+    /// its terminal key by key and has turned bracketed paste on), or after
+    /// 10 s for a child that never does. The headless passthrough recorder
+    /// (`--passthrough --headless`) does not type them.
     #[arg(
         long = "initial-input",
         value_name = "TEXT",
@@ -4991,7 +4995,8 @@ pub struct RecordArgs {
     )]
     pub initial_input: Option<String>,
 
-    /// Delay before injecting --initial-input.
+    /// Delay before injecting --initial-input, counted from when the child's
+    /// prompt takes keys as typed (see --initial-input).
     #[arg(
         long = "initial-input-delay-ms",
         value_name = "MS",
@@ -6828,6 +6833,58 @@ fn decode_initial_input(text: &str) -> Vec<u8> {
     }
 
     out
+}
+
+/// How long `--initial-input` waits for the recorded program to be ready for
+/// typed input (see [`wait_until_ready_for_typed_input`]). A program that
+/// reads lines (a shell's `read`) never is, and reads the input correctly as
+/// the line it is, so after this the input is typed anyway.
+const INITIAL_INPUT_READY_LIMIT: Duration = Duration::from_secs(10);
+
+/// Wait, at most `limit`, until the recorded program's prompt takes typed
+/// input as typed: it reads its terminal key by key, and it has turned
+/// bracketed paste on (`paste_mode`, which the main loop publishes).
+///
+/// Typed while the terminal is still in line mode, the input is echoed by the
+/// terminal and its submit key turned into a line feed, which a TUI's
+/// composer takes as a newline, not as Enter. And an interactive TUI takes
+/// its terminal out of line mode before its composer is up: Cursor's text
+/// input turns bracketed paste on when it mounts, Claude Code's and Codex's
+/// TUIs when they start, and keys read before that are handled by whatever
+/// was listening, or not at all. Where the terminal mode cannot be told
+/// (Windows), bracketed paste alone is waited for.
+async fn wait_until_ready_for_typed_input(
+    probe: &ah_recorder::PtyInputModeProbe,
+    mut paste_mode: tokio::sync::watch::Receiver<bool>,
+    limit: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let reads_keys = probe.reads_by_line() != Some(true);
+        let pastes = *paste_mode.borrow_and_update();
+        if reads_keys && pastes {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            // Right for a program that reads lines; for an interactive agent
+            // that is merely slow to start, the input may not be submitted.
+            warn!(
+                ?limit,
+                reads_by_line = !reads_keys,
+                bracketed_paste = pastes,
+                "--initial-input: the program is still not ready for typed input; typing anyway"
+            );
+            return;
+        }
+        // Either fact can change first; the paste mode wakes this at once,
+        // the terminal mode is polled. Once the main loop has stopped
+        // publishing, `changed` fails at once, so then only sleep.
+        if let Ok(Err(_)) =
+            tokio::time::timeout(Duration::from_millis(50), paste_mode.changed()).await
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
 }
 
 fn split_initial_input_submit(mut bytes: Vec<u8>) -> (Vec<u8>, Option<u8>) {
@@ -11904,9 +11961,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
 
     info!("Command spawned, starting capture");
 
+    // Whether the recorded program has turned bracketed paste on, published by
+    // the main loop while `--initial-input` waits for it (see
+    // `wait_until_ready_for_typed_input`).
+    let mut initial_input_paste_mode: Option<tokio::sync::watch::Sender<bool>> = None;
     if let Some(bytes) = initial_input {
         let inject_tx = tm_inject_tx.clone();
+        let input_mode = recorder.input_mode_probe();
+        let (paste_mode_tx, paste_mode_rx) = tokio::sync::watch::channel(false);
+        initial_input_paste_mode = Some(paste_mode_tx);
         tokio::spawn(async move {
+            wait_until_ready_for_typed_input(&input_mode, paste_mode_rx, INITIAL_INPUT_READY_LIMIT)
+                .await;
             tokio::time::sleep(Duration::from_millis(initial_input_delay_ms)).await;
             let (text_bytes, submit_byte) = split_initial_input_submit(bytes);
             if !text_bytes.is_empty() {
@@ -12914,6 +12980,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     let mut tui_injection = crate::notification_inject::TuiInjectionHost::default();
     let mut tui_offer_tick = tokio::time::interval(crate::notification_inject::OFFER_INTERVAL);
     tui_offer_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut initial_input_tick = tokio::time::interval(Duration::from_millis(50));
+    initial_input_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // HL11: a one-shot launch's output watch (`args.one_shot_agent`). A login
     // prompt stops the agent and fails the recording with a message saying how
@@ -13070,7 +13138,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         &mut quit_deadline,
                         &mut stand_down_cancelled,
         );
-                        recorder_stop.get_or_insert(RecorderStop::Requested);
+                        recorder_stop.get_or_insert(RecorderStop::for_lifecycle_reason("SIGTERM"));
                         arm_recorded_child_termination(
                             &mut session,
                             agent_pid,
@@ -13626,6 +13694,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             // None immediately forever. If we keep input_rx=Some(rx), the select! loop
                             // will spin on this branch and starve PTY processing + rendering.
                             input_rx = None;
+                        }
+                    }
+                    // `--initial-input` waits for the program to turn bracketed
+                    // paste on; tell it, from the screen this loop maintains.
+                    _ = initial_input_tick.tick(), if initial_input_paste_mode.is_some() => {
+                        if let Some(paste_mode) = &initial_input_paste_mode {
+                            if paste_mode.is_closed() {
+                                initial_input_paste_mode = None;
+                            } else if session.term_features().bracketed_paste_2004 {
+                                let _ = paste_mode.send(true);
+                                initial_input_paste_mode = None;
+                            }
                         }
                     }
                     // TUI injection (Agent Notification Channel M6): while the gate is

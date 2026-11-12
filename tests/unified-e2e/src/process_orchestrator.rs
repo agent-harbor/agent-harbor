@@ -12,6 +12,7 @@
 //!   workspace copied from a fixture directory.
 
 use crate::test_prereqs::{ensure_ah_binary_for_e2e, ensure_workspace_binary};
+use ah_process_output::ReliableOutput;
 use ah_rest_server::fleet_assignment::DynamicHostRegistry;
 use ah_semantic_index::{DocType, DocumentMeta, SemanticIndex, SqliteSemanticIndex};
 use anyhow::{Context, Result};
@@ -380,7 +381,7 @@ impl UltimateTestOrchestrator {
             let mutagen_start = std::process::Command::new("mutagen")
                 .args(["project", "start", "-f", "mutagen.yml"])
                 .current_dir(&workspace_dir)
-                .output()
+                .reliable_output()
                 .context("Failed to start Mutagen project")?;
             if mutagen_start.status.success() {
                 info!(
@@ -484,7 +485,7 @@ impl UltimateTestOrchestrator {
                     .file_name()
                     .unwrap_or_else(|| std::ffi::OsStr::new("workspace")),
             )
-            .output();
+            .reliable_output();
         match result {
             Ok(output) if output.status.success() => {
                 info!(
@@ -516,7 +517,7 @@ impl UltimateTestOrchestrator {
             .arg("-not")
             .arg("-path")
             .arg("*/.git/*")
-            .output()
+            .reliable_output()
         {
             listing = String::from_utf8_lossy(&output.stdout).to_string();
         }
@@ -541,7 +542,7 @@ impl UltimateTestOrchestrator {
         let _ = std::process::Command::new("mutagen")
             .args(["project", "terminate"])
             .current_dir(&self.workspace_dir)
-            .output();
+            .reliable_output();
         let _ = self.proxy.kill().await;
         for handle in &self.server_abort_handles {
             handle.abort();
@@ -716,7 +717,7 @@ fn copy_workspace_fixture(fixture_src: &Path, target_dir: &Path) -> Result<()> {
     let git_init = std::process::Command::new("git")
         .args(["init", "--initial-branch", "main"])
         .current_dir(target_dir)
-        .output()
+        .reliable_output()
         .context("Failed to run git init in workspace")?;
     anyhow::ensure!(
         git_init.status.success(),
@@ -728,7 +729,7 @@ fn copy_workspace_fixture(fixture_src: &Path, target_dir: &Path) -> Result<()> {
     let git_add = std::process::Command::new("git")
         .args(["add", "."])
         .current_dir(target_dir)
-        .output()
+        .reliable_output()
         .context("Failed to run git add in workspace")?;
     anyhow::ensure!(
         git_add.status.success(),
@@ -748,7 +749,7 @@ fn copy_workspace_fixture(fixture_src: &Path, target_dir: &Path) -> Result<()> {
             "Initial workspace from fixture",
         ])
         .current_dir(target_dir)
-        .output()
+        .reliable_output()
         .context("Failed to run git commit in workspace")?;
     anyhow::ensure!(
         git_commit.status.success(),

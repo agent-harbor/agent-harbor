@@ -32,6 +32,7 @@
 //! - `AGENTHARBORFS_FUSE_MOUNT_POINT`: Override the FUSE mount point directly
 //! - `AH_HOME`: Override the base directory for local state/databases
 
+use ah_process_output::ReliableOutput;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -129,7 +130,7 @@ static WORKTREE_ROOTS: OnceLock<Mutex<HashMap<PathBuf, Option<PathBuf>>>> = Once
 fn git_toplevel() -> Option<PathBuf> {
     std::process::Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
-        .output()
+        .reliable_output()
         .ok()
         .filter(|output| output.status.success())
         .and_then(|output| String::from_utf8(output.stdout).ok().map(|s| PathBuf::from(s.trim())))

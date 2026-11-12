@@ -32,6 +32,7 @@
 //! ```
 
 use crate::agent_types::AgentType;
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 use tracing::{debug, info, warn};
@@ -214,7 +215,7 @@ pub fn verify_ah_agent_record_available() -> Result<()> {
     // This is a lightweight check that doesn't actually start recording
     let output = std::process::Command::new(&ah_bin)
         .args(["agent", "record", "--help"])
-        .output()
+        .reliable_output()
         .context("Failed to execute 'ah agent record --help'")?;
 
     if !output.status.success() {
@@ -246,7 +247,7 @@ pub fn verify_ah_acp_available() -> Result<()> {
     // Verify the subcommand exists by checking help
     let output = std::process::Command::new(&ah_bin)
         .args(["acp", "--help"])
-        .output()
+        .reliable_output()
         .context("Failed to execute 'ah acp --help'")?;
 
     if !output.status.success() {
@@ -357,7 +358,7 @@ impl PrerequisiteReport {
                 .map(|bin| {
                     std::process::Command::new(bin)
                         .args(["agent", "record", "--help"])
-                        .output()
+                        .reliable_output()
                         .map(|o| o.status.success())
                         .unwrap_or(false)
                 })
@@ -369,7 +370,7 @@ impl PrerequisiteReport {
                 .map(|bin| {
                     std::process::Command::new(bin)
                         .args(["acp", "--help"])
-                        .output()
+                        .reliable_output()
                         .map(|o| o.status.success())
                         .unwrap_or(false)
                 })

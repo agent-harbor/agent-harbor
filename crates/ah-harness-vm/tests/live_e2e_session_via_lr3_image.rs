@@ -248,6 +248,7 @@ Expected: exit 0, stdout contains "hi from inside the VM", no
 #[test]
 #[ignore = "requires a Tart-capable macOS host; see MANUAL_VALIDATION_PROCEDURE"]
 fn live_e2e_session_runs_in_new_vm() {
+    use ah_process_output::ReliableOutput;
     use std::process::Command;
 
     // Prerequisite: `target/debug/ah` exists. We require the caller
@@ -288,7 +289,7 @@ fn live_e2e_session_runs_in_new_vm() {
         ah_bin
     );
     assert!(
-        Command::new("tart").arg("list").output().is_ok(),
+        Command::new("tart").arg("list").reliable_output().is_ok(),
         "tart CLI not on PATH"
     );
 
@@ -307,14 +308,14 @@ fn live_e2e_session_runs_in_new_vm() {
     );
 
     // Tear down any leftover VM session from a previous run.
-    let out = Command::new("tart").arg("list").output().expect("tart list");
+    let out = Command::new("tart").arg("list").reliable_output().expect("tart list");
     let listing = String::from_utf8_lossy(&out.stdout);
     for line in listing.lines() {
         if line.contains("ah-test-runner-macos-v2-s") {
             if let Some(name) = line.split_whitespace().nth(1) {
-                let _ = Command::new("tart").args(["stop", name]).output();
+                let _ = Command::new("tart").args(["stop", name]).reliable_output();
                 std::thread::sleep(std::time::Duration::from_secs(2));
-                let _ = Command::new("tart").args(["delete", name]).output();
+                let _ = Command::new("tart").args(["delete", name]).reliable_output();
             }
         }
     }
@@ -386,7 +387,7 @@ fn live_e2e_session_runs_in_new_vm() {
             "240",
         ])
         .env("AH_INSECURE_TLS", "1")
-        .output()
+        .reliable_output()
         .expect("curl launch");
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
 
@@ -394,14 +395,14 @@ fn live_e2e_session_runs_in_new_vm() {
     // because we capture in `stdout` first. Stops our server through its
     // own process handle, not every `ah server` on the host by name.
     drop(server);
-    let listing = Command::new("tart").arg("list").output().expect("tart list cleanup");
+    let listing = Command::new("tart").arg("list").reliable_output().expect("tart list cleanup");
     let listing_s = String::from_utf8_lossy(&listing.stdout);
     for line in listing_s.lines() {
         if line.contains("ah-test-runner-macos-v2-s") {
             if let Some(name) = line.split_whitespace().nth(1) {
-                let _ = Command::new("tart").args(["stop", name]).output();
+                let _ = Command::new("tart").args(["stop", name]).reliable_output();
                 std::thread::sleep(std::time::Duration::from_secs(2));
-                let _ = Command::new("tart").args(["delete", name]).output();
+                let _ = Command::new("tart").args(["delete", name]).reliable_output();
             }
         }
     }

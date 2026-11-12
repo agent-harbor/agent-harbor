@@ -11159,6 +11159,7 @@ fn extract_and_broadcast_anthropic_sse_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     use futures::{SinkExt, StreamExt};
     use std::sync::Arc;
     use tokio::sync::broadcast;
@@ -12846,7 +12847,7 @@ timeline:
         if let Some(path) = ah_log_file {
             command.env(ah_logging::AH_LOG_FILE_ENV, path);
         }
-        let output = command.output().expect("the child runs");
+        let output = command.reliable_output().expect("the child runs");
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let report = write_unit_test_log(
             "logging-child",
@@ -12932,7 +12933,7 @@ timeline:
             .env(INIT_TRACING_CHILD_LOG, log)
             .env(super::PROXY_LOG_ENV, value)
             .env_remove("RUST_LOG")
-            .output()
+            .reliable_output()
             .expect("the child runs");
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         let log_text = std::fs::read_to_string(log).unwrap_or_default();

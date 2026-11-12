@@ -45,6 +45,7 @@ harness = true
 # library every test file shares.
 [dependencies]
 ah-credentials = { workspace = true }
+ah-process-output = { workspace = true }
 anyhow = { workspace = true }
 # The mocked-LLM-provider harness (`LlmProxy`, `read_request_log`,
 # `unavailable_for`). Reused rather than re-derived: see the module docs on

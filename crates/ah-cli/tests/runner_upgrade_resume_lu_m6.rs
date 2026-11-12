@@ -52,6 +52,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -357,7 +358,7 @@ impl Drop for Fixture {
             );
             let listing = std::process::Command::new("find")
                 .arg(self.world.ah_home().join("s"))
-                .output()
+                .reliable_output()
                 .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
                 .unwrap_or_default();
             let _ = std::fs::write(

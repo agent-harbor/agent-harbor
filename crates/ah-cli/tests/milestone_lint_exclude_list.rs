@@ -54,6 +54,7 @@
 
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -155,7 +156,7 @@ fn candidate_files(root: &Path, files: &Regex) -> Vec<String> {
         .arg("-C")
         .arg(root)
         .arg("ls-files")
-        .output()
+        .reliable_output()
         .expect("run `git ls-files`; git is a prerequisite of this repository");
     assert!(
         output.status.success(),

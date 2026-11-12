@@ -83,6 +83,8 @@
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -558,7 +560,7 @@ fn git(dir: &Path, args: &[&str]) {
         .arg("-C")
         .arg(dir)
         .args(args)
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("run git {args:?}: {error}"));
     assert!(
         output.status.success(),
@@ -589,7 +591,7 @@ fn run_bounded(mut command: Command, what: &str) -> std::process::Output {
             None => std::thread::sleep(Duration::from_millis(100)),
         }
     }
-    child.wait_with_output().expect("collect the output")
+    child.reliable_wait_with_output().expect("collect the output")
 }
 
 /// Every `issue.confirmed` in `database`, whatever session it is addressed to.
@@ -1415,7 +1417,7 @@ fn test_a_confirmed_issues_follow_up_command_resolves_with_no_selector() {
             .args(argv)
             .current_dir(&repo)
             .env("NO_COLOR", "1")
-            .output()
+            .reliable_output()
             .expect("the advertised command runs");
         (
             output.status.success(),

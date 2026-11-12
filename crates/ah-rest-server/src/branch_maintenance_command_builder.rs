@@ -6,6 +6,7 @@
 use ah_domain_types::starting_point::{
     StartingPointArtifactKind, StartingPointExecutionEnvironmentKind,
 };
+use ah_process_output::ReliableOutput;
 use ah_starting_point::branch_maintenance::{
     BranchMaintenanceError, Layer4ArtifactBuilder, Layer4ArtifactSummary, Layer4BuildRequest,
 };
@@ -451,7 +452,7 @@ impl Layer4StartingPointCommandRunner for StdLayer4StartingPointCommandRunner {
                 .args(&invocation.args)
                 .envs(invocation.env.iter().map(|(key, value)| (key, value)))
                 .current_dir(&invocation.cwd)
-                .output()
+                .reliable_output()
                 .map(|output| Layer4CommandOutput {
                     success: output.status.success(),
                     status: output.status.to_string(),

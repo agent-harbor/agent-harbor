@@ -2,6 +2,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ah_process_output::ReliableOutput;
 use std::process::Command;
 
 fn project_root() -> std::path::PathBuf {
@@ -17,7 +18,7 @@ fn project_root() -> std::path::PathBuf {
 fn run_smoke_via_just() {
     // Keep this fast: it runs the predefined smoke wrapper that uses the example client.
     // Skip gracefully if `just` is unavailable in the environment.
-    if Command::new("just").arg("--version").output().is_err() {
+    if Command::new("just").arg("--version").reliable_output().is_err() {
         eprintln!("just not available; skipping smoke");
         return;
     }

@@ -16,6 +16,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -591,7 +592,7 @@ fn strict_binary_client_against_wrapper_daemon(
         .args(["sandbox", "--detach", "--ttl", "60", "--", "true"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .reliable_output()
         .context("running ah sandbox --detach")?;
     std::fs::write(env.root.join("client.stdout.log"), &output.stdout)?;
     std::fs::write(env.root.join("client.stderr.log"), &output.stderr)?;
@@ -662,7 +663,7 @@ fn activating_the_version_the_daemon_runs_keeps_the_daemon() -> Result<()> {
         .arg(&env.activation_store)
         .arg("--pid-file")
         .arg(&env.pid_file)
-        .output()
+        .reliable_output()
         .context("running activate-installed-version")?;
     std::fs::write(env.root.join("activation.stderr.log"), &output.stderr)?;
     assert!(
@@ -762,7 +763,7 @@ fn activate(env: &Env, launcher: &Path, root: &Path) -> Result<DaemonPidFile> {
         .arg(&env.activation_store)
         .arg("--pid-file")
         .arg(&env.pid_file)
-        .output()
+        .reliable_output()
         .context("running activate-installed-version")?;
     std::fs::write(env.root.join("activation.stderr.log"), &output.stderr)?;
     if !output.status.success() {

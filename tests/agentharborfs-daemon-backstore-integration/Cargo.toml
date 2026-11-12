@@ -14,6 +14,7 @@ agentharborfs-client = { workspace = true }
 agentharborfs-core = { workspace = true }
 agentharborfs-daemon = { workspace = true }
 agentharborfs-proto = { workspace = true }
+ah-process-output = { workspace = true }
 ah-test-paths = { workspace = true }
 anyhow = { workspace = true }
 libc = { workspace = true }

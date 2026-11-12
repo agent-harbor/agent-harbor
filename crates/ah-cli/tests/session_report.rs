@@ -39,6 +39,7 @@
 
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 #[path = "common/env_snapshot.rs"]
 mod env_snapshot;
 
@@ -215,7 +216,7 @@ impl ReportFixture {
         let mut command = self.command();
         command.args(["session", "report"]);
         command.args(args);
-        let output = command.output().expect("run ah session report");
+        let output = command.reliable_output().expect("run ah session report");
         self.log.record(format!(
             "ah session report {args:?} -> {:?}\nstdout: {}\nstderr: {}",
             output.status,
@@ -237,7 +238,7 @@ impl ReportFixture {
         command.env("AH_TENANT_ID", org);
         command.args(["agent", "monitor"]);
         command.args(args);
-        let output = command.output().expect("run ah agent monitor");
+        let output = command.reliable_output().expect("run ah agent monitor");
         self.log.record(format!(
             "ah agent monitor {args:?} -> {:?}\nstdout: {}\nstderr: {}",
             output.status,
@@ -1253,7 +1254,7 @@ async fn test_session_report_needs_no_run_id_special_case() {
         let mut command = fixture.command();
         command.env("AH_API_BASE_URL", &server.base_url);
         command.args(["session", verb, run_id]);
-        let output = command.output().expect("run ah session <verb>");
+        let output = command.reliable_output().expect("run ah session <verb>");
         fixture.log.record(format!(
             "ah session {verb} {run_id} -> {:?}\nstdout: {}\nstderr: {}",
             output.status,
@@ -1279,7 +1280,7 @@ async fn test_session_report_needs_no_run_id_special_case() {
     let mut command = fixture.command();
     command.env("AH_API_BASE_URL", &server.base_url);
     command.args(["--json", "session", "show", run_id]);
-    let shown = command.output().expect("run ah session show --json");
+    let shown = command.reliable_output().expect("run ah session show --json");
     let shown = stdout_of(&shown);
     fixture.log.record(format!("session show --json: {shown}"));
     let shown: serde_json::Value = serde_json::from_str(&shown).expect("session show json");
@@ -1300,7 +1301,7 @@ async fn test_session_report_needs_no_run_id_special_case() {
         let mut command = fixture.command();
         command.env("AH_API_BASE_URL", &server.base_url);
         command.args(["--json", "session", "show", &child_id]);
-        let output = command.output().expect("run ah session show --json for a child");
+        let output = command.reliable_output().expect("run ah session show --json for a child");
         fixture.log.record(format!(
             "child {child_id}: {:?} {}",
             output.status,
@@ -1391,7 +1392,7 @@ async fn test_a_session_id_prefix_resolves_like_a_git_sha() {
         let mut command = fixture.command();
         command.env("AH_API_BASE_URL", &server.base_url);
         command.args(["--json", "session", "show", &argument]);
-        let output = command.output().expect("run ah session show --json");
+        let output = command.reliable_output().expect("run ah session show --json");
         fixture.log.record(format!(
             "ah session show {argument} -> {:?}\nstderr: {}",
             output.status,
@@ -1490,7 +1491,7 @@ async fn test_an_unreachable_server_leaves_session_commands_as_they_were() {
         let mut command = fixture.command();
         command.env("AH_API_BASE_URL", &dead);
         command.args(["session", "report", id]);
-        let output = command.output().expect("run ah session report");
+        let output = command.reliable_output().expect("run ah session report");
         fixture.log.record(format!(
             "ah session report {id} (dead server) -> {:?}\nstdout: {}\nstderr: {}",
             output.status,
@@ -1517,7 +1518,7 @@ async fn test_an_unreachable_server_leaves_session_commands_as_they_were() {
     let mut command = fixture.command();
     command.env("AH_API_BASE_URL", &dead);
     command.args(["session", "show", "c0ffee21"]);
-    let shown = command.output().expect("run ah session show");
+    let shown = command.reliable_output().expect("run ah session show");
     let stderr = String::from_utf8_lossy(&shown.stderr);
     fixture.log.record(format!("ah session show c0ffee21 (dead server): {stderr}"));
     assert!(!shown.status.success());
@@ -1647,7 +1648,12 @@ async fn test_cli_launch_terminal_task_status_and_git_boundaries() {
             "base",
         ],
     ] {
-        let output = Command::new("git").arg("-C").arg(&member).args(&args).output().unwrap();
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&member)
+            .args(&args)
+            .reliable_output()
+            .unwrap();
         fixture.log.record(format!("git {args:?}: {output:?}"));
         assert!(output.status.success());
     }
@@ -1661,7 +1667,7 @@ async fn test_cli_launch_terminal_task_status_and_git_boundaries() {
         .arg("-C")
         .arg(&member)
         .args(["add", "tracked.txt"])
-        .output()
+        .reliable_output()
         .unwrap();
     fixture.log.record(format!("stage initial change: {staged:?}"));
     assert!(staged.status.success());

@@ -16,6 +16,7 @@
 //! No mocks. Every `ah` runs with an isolated HOME, XDG directories, AH_HOME
 //! and Git configuration, so nothing touches the developer's own state.
 
+use ah_process_output::ReliableOutput;
 use ah_project_materializer::conformance::{compare_fingerprints, fingerprint};
 use ah_repo::test_helpers::multi_repo::{GitLayout, WorkspaceFixture};
 use serde_json::Value;
@@ -111,7 +112,7 @@ impl IsolatedUser {
             .env("GIT_CONFIG_GLOBAL", self.home.join(".gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
-            .output()
+            .reliable_output()
             .expect("run ah");
         log.output(
             &format!("ah {} (in {})", args.join(" "), cwd.display()),

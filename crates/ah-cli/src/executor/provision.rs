@@ -38,6 +38,7 @@
 
 #![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout
 
+use ah_process_output::ReliableOutput;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -227,7 +228,7 @@ impl RemoteTransport for SshTransport {
         ssh_cmd.arg(cmd);
 
         let output = ssh_cmd
-            .output()
+            .reliable_output()
             .context("Failed to execute ssh command — is OpenSSH installed?")?;
 
         let result = RemoteExecResult {
@@ -281,7 +282,7 @@ impl RemoteTransport for SshTransport {
         scp_cmd.arg(format!("{}:{}", self.connection_string(), remote));
 
         let output = scp_cmd
-            .output()
+            .reliable_output()
             .context("Failed to execute scp command — is OpenSSH installed?")?;
 
         if !output.status.success() {
@@ -353,7 +354,7 @@ impl RemoteTransport for WinRmTransport {
                 winrs_cmd.arg("-u").arg(user);
             }
             winrs_cmd.arg(cmd);
-            winrs_cmd.output()
+            winrs_cmd.reliable_output()
         } else {
             // On non-Windows, use PowerShell's Invoke-Command over WinRM.
             // This requires PowerShell (pwsh) to be installed.
@@ -370,7 +371,7 @@ impl RemoteTransport for WinRmTransport {
                 )
             };
             ps_cmd.arg("-Command").arg(&script);
-            ps_cmd.output()
+            ps_cmd.reliable_output()
         };
 
         let output = output.context(
@@ -418,7 +419,7 @@ impl RemoteTransport for WinRmTransport {
         let output = std::process::Command::new(cmd_name)
             .arg("-Command")
             .arg(&script)
-            .output()
+            .reliable_output()
             .context("Failed to execute PowerShell for file transfer")?;
 
         if !output.status.success() {

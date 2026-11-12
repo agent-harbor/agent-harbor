@@ -13,9 +13,11 @@
 //!
 //! - A claim names its **claimant**, the session id of the deciding Manager.
 //!   Claiming an item the same claimant already holds renews it.
-//! - A claim **lapses** on its own [`CLAIM_LAPSE`] after it was taken or
-//!   last renewed (operator decision, 2026-11-11), so a Manager that died
-//!   while deciding does not hold the item for good.
+//! - A claim **lapses** on its own, `manager.claim-lifetime` after it was
+//!   taken or last renewed ([`DEFAULT_CLAIM_LIFETIME`] by default; operator
+//!   decisions, 2026-11-11 and 2026-11-12), so a Manager that died while
+//!   deciding does not hold the item for good. The evaluation scheduler
+//!   also waits for its Manager's reply for exactly that long.
 //! - A claim is **released** by its claimant when its decision is delivered
 //!   or it defers, and **ended** when the item leaves the inbox: the
 //!   operator's answer ends the item and the claim with it. A claim never
@@ -32,9 +34,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// How long a claim lasts after it was taken or last renewed (operator
-/// decision, 2026-11-11).
-pub const CLAIM_LAPSE: Duration = Duration::from_secs(10 * 60);
+/// The default of `manager.claim-lifetime`: how long a claim lasts after it
+/// was taken or last renewed (operator decision, 2026-11-11; a setting by
+/// operator decision, 2026-11-12).
+pub const DEFAULT_CLAIM_LIFETIME: Duration = Duration::from_secs(10 * 60);
 
 /// One item's claim.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,12 +55,33 @@ impl InboxClaim {
 }
 
 /// The server's claims, keyed by inbox item id. Cloning shares them.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct InboxClaims {
     claims: Arc<Mutex<HashMap<String, InboxClaim>>>,
+    /// How long a claim lasts (`manager.claim-lifetime`).
+    lifetime: Duration,
+}
+
+impl Default for InboxClaims {
+    fn default() -> Self {
+        Self::with_lifetime(DEFAULT_CLAIM_LIFETIME)
+    }
 }
 
 impl InboxClaims {
+    /// No claims yet, each lasting `lifetime` once taken.
+    pub fn with_lifetime(lifetime: Duration) -> Self {
+        Self {
+            claims: Arc::default(),
+            lifetime,
+        }
+    }
+
+    /// How long a claim lasts after it was taken or last renewed.
+    pub fn lifetime(&self) -> Duration {
+        self.lifetime
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, InboxClaim>> {
         // A claim map is valid after any panic that poisoned it: every
         // operation leaves it whole.
@@ -83,7 +107,7 @@ impl InboxClaims {
         }
         let claim = InboxClaim {
             claimant: claimant.to_string(),
-            expires_at_ms: now_ms.saturating_add(lapse_ms()),
+            expires_at_ms: now_ms.saturating_add(self.lifetime_ms()),
         };
         claims.insert(item_id.to_string(), claim.clone());
         Ok(claim)
@@ -113,14 +137,14 @@ impl InboxClaims {
         self.lock().remove(item_id);
     }
 
+    fn lifetime_ms(&self) -> u64 {
+        u64::try_from(self.lifetime.as_millis()).unwrap_or(u64::MAX)
+    }
+
     /// Drop every claim that lapsed by `now_ms`: it guards nothing.
     pub fn prune_lapsed(&self, now_ms: u64) {
         self.lock().retain(|_, claim| claim.live_at(now_ms));
     }
-}
-
-fn lapse_ms() -> u64 {
-    u64::try_from(CLAIM_LAPSE.as_millis()).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]

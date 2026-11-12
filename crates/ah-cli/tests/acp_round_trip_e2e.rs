@@ -6,6 +6,7 @@
 //! recording to ensure milestone 1 parity.
 
 use ah_core::task_manager::SessionEvent;
+use ah_process_output::ReliableOutput;
 use ah_recorder::replay::{InterleavedItem, create_branch_points};
 use serde_json::Value;
 use std::{
@@ -139,7 +140,7 @@ fn acp_round_trip_json_normalized() {
         .env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "15000");
     apply_isolated_agent_harbor_env(&mut cmd, &test_run_dir);
 
-    let output = cmd.output().expect("failed to run acp client");
+    let output = cmd.reliable_output().expect("failed to run acp client");
 
     assert!(
         output.status.success(),
@@ -224,7 +225,7 @@ fn acp_round_trip_recording() {
         .env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "60000");
     apply_isolated_agent_harbor_env(&mut cmd, &test_run_dir);
 
-    let output = cmd.output().expect("failed to run recorder");
+    let output = cmd.reliable_output().expect("failed to run recorder");
     if !output.status.success() {
         panic!(
             "acp recording failed: {:?}\nstdout:\n{}\nstderr:\n{}",

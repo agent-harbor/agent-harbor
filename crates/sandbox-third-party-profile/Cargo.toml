@@ -21,6 +21,7 @@ name = "third-party-profile-conformance-probe"
 path = "src/bin/conformance_probe.rs"
 
 [dev-dependencies]
+ah-process-output = { workspace = true }
 # The conformance test signs its measured result into a real artifact and drives
 # it through the grant router's gate (`ah_sandbox::{conformance, grant_router}`).
 ah-sandbox = { workspace = true }

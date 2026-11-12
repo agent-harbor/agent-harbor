@@ -94,6 +94,7 @@
 
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 use std::env;
 use std::path::Path;
 use std::path::PathBuf;
@@ -213,7 +214,7 @@ fn git_rev_parse(cwd: &Path, args: &[&str]) -> Option<String> {
         .arg(cwd)
         .arg("rev-parse")
         .args(args)
-        .output()
+        .reliable_output()
         .ok()?;
     if !output.status.success() {
         return None;

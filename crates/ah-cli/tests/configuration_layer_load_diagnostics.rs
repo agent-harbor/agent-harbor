@@ -24,6 +24,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -39,7 +40,7 @@ fn ah_with_user_config(home: &Path, config: &str, args: &[&str]) -> Output {
         .env("AH_HOME", home)
         .env("AH_LOG_LEVEL", "error")
         .env_remove("AH_TASK_MANAGER_SOCKET");
-    cmd.output().expect("run ah")
+    cmd.reliable_output().expect("run ah")
 }
 
 fn stdout_of(output: &Output) -> String {
@@ -159,7 +160,7 @@ fn an_explicitly_named_config_layer_is_refused_rather_than_warned_about() {
     let run = |args: &[&str]| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ah"));
         cmd.args(args).env("AH_HOME", &home).env("AH_LOG_LEVEL", "error");
-        cmd.output().expect("run ah")
+        cmd.reliable_output().expect("run ah")
     };
 
     // PREMISE: a VALID `--config` resolves through this fixture.

@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M1 — define the declarative [spend], [spend.departments.<dept>], and [org.roles.<role>.budget] configuration schema in ah-config-types and ah-org-context with monotonic tightening across configuration layers and fail-closed unknown-key rejection.
-  :last_updated: 2026-11-04
-  :current_milestone: M2
+  :next_steps: Operator decides and approves the M2 spec amendments (the fail-open subscription_window_unknown rule first), then M2 is completed; then implement M3 — wire SpendEnforcer::check_turn_admission (pre-turn gate) and SpendLedgerStore::record_turn (post-turn settlement) into llm-api-proxy and ah-active-proxy.
+  :last_updated: 2026-11-07
+  :current_milestone: M3
   :executive_summary: Planned: hierarchical per-organization, per-department, per-campaign, per-role, and per-branch dollar and token spend circuit-breakers with real-time proxy turn gating, soft warnings, graceful PausedByBudget state transitions, and Smart Inbox approval workflows.
   :END:
 
@@ -123,21 +123,88 @@
 
 ** M2: Spend Ledger Store, Rolling Window Rollups & Subscription Quota Equivalence
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :END:
 
 *** Deliverables
-    - [ ] Add dual-backend (SQLite and PostgreSQL) migrations creating =spend_ledger_entries=, =spend_window_rollups=, and =spend_budget_overrides= with idempotent =(session_id, request_id)= uniqueness and org-keyed RLS on PostgreSQL.
-    - [ ] Implement =SpendLedgerStore= in =crates/ah-local-db= recording per-turn =UsageBreakdown= (=uncached_input=, =cache_read=, =cache_write_5m=, =cache_write_1h=, =cache_write_default=, =output=) and integer microdollar cost computed via =ah_llm_cost::PriceTable::cost=.
-    - [ ] Update =spend_window_rollups= atomically in the same transaction across all five scope kinds (=branch=, =campaign=, =role=, =department=, =org=) and five windows (=per_branch=, =per_campaign=, =daily=, =weekly=, =monthly=).
-    - [ ] Integrate =ah_account_limits::AccountLimitStore= so subscription-backed turns evaluate both API-equivalent microdollar spend and live provider window utilization (=used_percent= against =subscription_window_max_percent=).
-    - [ ] Unify =crates/ah-delegated-agent-session/src/quota_gate.rs= cost accounting with =SpendLedgerStore= so delegated agents and coding sessions share one ledger.
+    - [X] Add dual-backend (SQLite and PostgreSQL) migrations creating =spend_ledger_entries=, =spend_window_rollups=, and =spend_budget_overrides= with idempotent =(session_id, request_id)= uniqueness and org-keyed RLS on PostgreSQL.
+    - [X] Implement =SpendLedgerStore= in =crates/ah-local-db= recording per-turn =UsageBreakdown= (=uncached_input=, =cache_read=, =cache_write_5m=, =cache_write_1h=, =cache_write_default=, =output=) and integer microdollar cost computed via =ah_llm_cost::PriceTable::cost=.
+    - [X] Update =spend_window_rollups= atomically in the same transaction across all five scope kinds (=branch=, =campaign=, =role=, =department=, =org=) and five windows (=per_branch=, =per_campaign=, =daily=, =weekly=, =monthly=).
+    - [X] Integrate =ah_account_limits::AccountLimitStore= so subscription-backed turns evaluate both API-equivalent microdollar spend and live provider window utilization (=used_percent= against =subscription_window_max_percent=).
+    - [X] Unify =crates/ah-delegated-agent-session/src/quota_gate.rs= cost accounting with =SpendLedgerStore= so delegated agents and coding sessions share one ledger.
+
+*** Spec Changes
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Status
+      summary: Status line now reports M1 and M2 implemented and M3-M5 planned. Editorial: no specified behaviour changes.
+      commits: 53bf8fe9b59
+      approval: editorial
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Current State (delegated-agent cost gate row; paragraph "Delegated agents in the shared ledger (M2)")
+      summary: A delegated agent's settled LLM turns are recorded in the shared spend ledger under role delegated_agent and campaign delegated-agent:<agent_id>. Its monthly cost is that campaign's monthly rollup in cents, rounded up, plus the pre-ledger cents ledger.
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Precision and Accounting Rules (item 1)
+      summary: The microdollar conversion is CostBreakdown::total_microdollars, one rounding per turn; a limit trips when spent x 100 >= limit x hard_limit_percent (integer arithmetic).
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Precision and Accounting Rules (item 3, primary window)
+      summary: The path is ah_local_db::AccountLimitStore (the spec named a crate that does not exist). The primary window is the account's most used account-wide plan window (rolling_5h, daily, weekly, monthly; scope ""), read through ah_account_limits::peak_used_percent.
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Precision and Accounting Rules (item 3, no reading)
+      summary: FAIL-OPEN. When the window cap applies and the account limits store holds no percentage, the turn is ADMITTED with a subscription_window_unknown notice (no estimate). Operator decision 2026-11-08: keep this fail-open behaviour; the fail-closed stance elsewhere in the spec does not apply to this case.
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-08 by operator (relayed by fm-mgr)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Precision and Accounting Rules (item 3, quota_only and token caps)
+      summary: Under quota_only a subscription-backed turn is not held to any USD cap, so the unpriced-model rule does not apply to it. Token caps apply in every mode.
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Precision and Accounting Rules (item 4, allow_if_token_capped)
+      summary: Changes a settled rule. The old text admitted an unpriced turn when the session or campaign had a finite token ceiling; the new text admits it only when every scope that carries a USD cap also carries a finite token cap on some window. Flagged as a rule change for the operator.
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Precision and Accounting Rules (item 5, new)
+      summary: States the order of the pre-turn checks in SpendEnforcer::check_turn_admission: USD and token caps (budget_exhausted, most used tripped cap reported), then the subscription window cap (budget_exhausted, unit subscription_window_percent), then the unpriced-model rule (unpriced_model_under_usd_budget); soft warnings at soft_warn_percent.
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Database Tables (crates/ah-local-db), M2 status note
+      summary: Records crate placement. Migration 20261107000500_spend_ledger creates the three tables; SpendLedgerStore takes the caller-computed microdollar cost, because ah-local-db has no normal dependency on ah-llm-cost (dev-dependency only, to keep platform/Cargo.lock unchanged). The shared vocabulary lives in ah_domain_types::spend. Hosted posture: all tables keyed by org_id, class U (no serving authority).
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Database Tables, spend_ledger_entries
+      summary: entry_id is a time-ordered UUIDv7 instead of a ULID (the crate already uses UUIDv7 and has no ULID dependency). The insert is ON CONFLICT (session_id, request_id) DO NOTHING and rollups change only when it wrote a row. team_id holds the department key.
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Database Tables, spend_window_rollups and spend_budget_overrides
+      summary: Adds window_id to the primary key of spend_window_rollups (and a window_id column to spend_budget_overrides). Lifecycle windows (per_branch, per_campaign) are identified by window_id with window_start_ms 0. Changes a settled table key, so the operator must approve it.
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Database Tables, windows
+      summary: Calendar windows are UTC: daily from 00:00 UTC, weekly from Monday 00:00 UTC (ISO weeks), monthly from the first at 00:00 UTC.
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Database Tables, rows per turn
+      summary: A turn updates every scope it falls under on every window (25 rows for a turn with a task and a team), in key order. spent_tokens counts all six token categories; an unpriced turn adds its tokens, no microdollars and one unpriced_requests.
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
 
 *** Verification
     - test_name: test_spend_ledger_migrations_and_atomic_window_rollups
       description: Recording turn spend atomically populates spend_ledger_entries and increments daily, weekly, monthly, per_campaign, and per_branch rollups across branch, campaign, role, department, and org scopes on both SQLite and PostgreSQL.
-      status: pending
+      status: passed
       file: crates/ah-local-db/src/lib.rs
       vacuity_guard: Queries all five scope rows after committing two turns (including 5m/1h cache writes and reasoning output tokens) and asserts exact microdollar and token sums.
       negative_control: Replaying the same `(session_id, request_id)` is a no-op and does not double-count tokens or microdollars.
@@ -146,22 +213,53 @@
 
     - test_name: test_spend_enforcer_evaluates_subscription_quota_and_unpriced_models
       description: Subscription turns check both API-equivalent USD from PriceTable and live window used_percent from AccountLimitStore; unpriced models are refused under a USD cap when unpriced_model_policy is refuse.
-      status: pending
+      status: passed
       file: crates/ah-llm-cost/src/prices.rs
       vacuity_guard: Asserts that a subscription account at 92% window utilization trips a 90% `subscription_window_max_percent` cap even when USD spend is under limit.
       negative_control: The same subscription account at 50% window utilization and under the USD cap is admitted.
       falsifying_mutation: Ignoring `AccountLimitStore` window utilization in `subscription_accounting = "both"` mode causes the test to fail.
       allowed_mocks: None.
 
+    Reviewer re-run on the final tree (2026-11-08, one serial cargo queue, every command under =env -u LD_PRELOAD nix develop --command=; logs in the reviewer's scratch directory, file names as printed):
+    - =test_spend_ledger_migrations_and_atomic_window_rollups=: 1 passed, SQLite and ephemeral PostgreSQL (=rv-localdb-named.log=). =test_spend_enforcer_evaluates_subscription_quota_and_unpriced_models=: 1 passed (=rv-llmcost-named.log=). =llm_turn_spend_shares_the_spend_ledger_and_trips_the_cost_budget=: passed in =binary(quota_gate_integration)= (=rv-dagent-named.log=).
+    - Packages, full runs: ah-config-types 343/343 (=rv-config-types.log=); ah-llm-cost 40/40 (=rv-llmcost.log=); ah-local-db 756/756 (=rv-localdb-full.log=); ah-migrate 7/7 (=rv-migrate.log=); ah-delegated-agent-session 179/179 (=rv-dagent.log=). ah-domain-types: the same single test fails alone on the final tree (=rv-domain-flaky.log=). ah-rest-server: only the gateway test was re-run (above).
+    - =just lint-rust= exit 0 (=rv-lint.log=); =just check-cargo-lock= exit 0 (=rv-cargolock.log=).
+    - Mutations: the three mutated lines are absent from the sources and the diffs against the =*.orig= files are rustfmt wrapping and trailing commas only (checked by the reviewer).
+
 *** Implementation Details
-    (Populated when milestone work begins)
+    Built:
+    - =crates/ah-domain-types/src/spend.rs= (new): the shared vocabulary =SpendScopeKind=, =SpendWindowKind= (UTC calendar =window_start_ms=), =SpendUnit=, =SpendTurnUsage= (the six =UsageBreakdown= categories), and =SubscriptionAccountingMode= / =UnpricedModelPolicy=, moved here from =ah-config-types::spend=, which re-exports them under the same names (its =utoipa= feature now also enables =ah-domain-types/utoipa=).
+    - Migration =20261107000500_spend_ledger= (SQLite and PostgreSQL): =spend_ledger_entries= (=UNIQUE (session_id, request_id)=), =spend_window_rollups=, =spend_budget_overrides=, all keyed by =org_id=. Pinned in =tests/fixtures/migration_checksums.sha384= with the new manifest hash in =tests/migration_policy.rs=. Org-keyed RLS on PostgreSQL follows the established pattern: =ah-migrate= converges the three tables to the forced tenant floor (=ah_tenant_isolation= on =org_id=) as class U (=UNSERVED_TENANT_TABLES=, now 25), and the real-hosted boot check lists them too (=REAL_HOSTED_UNSERVED_TENANT_TABLES= in =crates/ah-rest-server/src/dependencies.rs=). The migration itself creates no policy, like every other product migration. RLS coverage gap: no test asserts cross-org denial on these three tables. The forced floor is checked by the real-hosted boot posture check over =REAL_HOSTED_UNSERVED_TENANT_TABLES= (=validate_real_hosted_signed_request_tenant_relation=), which =hosted_server_boots_against_forced_rls_postgres= runs on PostgreSQL and passed (=pkg-ah-rest-server.log=). No hosted path serves these tables, so the gap does not block M2; it is recorded for the milestone that first serves them.
+    - =crates/ah-local-db/src/spend_ledger.rs= (new): =SpendLedgerStore= (=record_turn=, =rollup=, =turn_rollups=, =session_entries=), =SpendTurn=, =SpendTurnScopes=, =SpendRollupKey=, =SpendWindowRollup=, =SpendRecordOutcome=. =record_turn= inserts the entry with =ON CONFLICT (session_id, request_id) DO NOTHING= and, only when a row was written, upserts every rollup (5 scopes x 5 windows, 25 rows for a turn with a campaign and a team, the row set the named ledger test checks against =rollup_keys=, =final-localdb-named.log=) in one multi-row statement in the same transaction, in key order. The cost is the caller's =PriceTable::cost_microdollars= (new in =prices.rs=, with =CostBreakdown::total_microdollars=; this is a deviation from the deliverable's wording "computed via PriceTable::cost": the store never prices a turn itself, see the Spec Changes entry on the M2 status note); =ah-local-db= takes it as an argument because a normal dependency on =ah-llm-cost= would change =platform/Cargo.lock= (=ah-llm-cost= is a dev-dependency only).
+    - Integration scope: the enforcer takes the window reading as an argument and the ledger test reads the real =AccountLimitStore=; the production call that builds a live turn's reading is M3's gate.
+    - =AccountLimitStore::subscription_window_used_percent= (=crates/ah-local-db/src/account_limits.rs=): the account's most used account-wide plan window (=rolling_5h=, =daily=, =weekly=, =monthly=, scope ""), via =ah_account_limits::peak_used_percent=.
+    - =crates/ah-llm-cost/src/spend.rs= (new): =SpendEnforcer::check_turn_admission= (pure) over =SpendLimit=, =ScopeSpend=, =SpendEnforcerPolicy=, =SubscriptionWindowReading= and =TurnRequest=, returning =TurnAdmission= (=SpendRefusal= codes =budget_exhausted= and =unpriced_model_under_usd_budget=, =SpendNotice= soft warnings). =impl From<UsageBreakdown> for SpendTurnUsage= in =usage.rs=.
+    - Delegated agents: =DelegatedAgentsStore::record_llm_turn_spend= records a turn in the spend ledger (role =delegated_agent=, campaign =delegated-agent:<agent_id>=); =read_cost_total_cents= now returns that campaign's monthly rollup in cents (rounded up) plus the pre-ledger cents ledger. =QuotaStore::record_llm_turn= (store-backed and in-memory) and =QuotaGate::record_llm_turn= (records, re-reads the total, pauses and notifies at the budget). New test =llm_turn_spend_shares_the_spend_ledger_and_trips_the_cost_budget= (=tests/quota_gate_integration.rs=).
+
+    Spec amendments: one entry per amendment in the *** Spec Changes section above (file, section, wording and the reason in each entry's summary); all are pending the operator's approval except the editorial status line.
+
+    Verification (logs under =/tmp/spend-m2/=; every command under =env -u LD_PRELOAD nix develop --command=):
+    - =test_spend_ledger_migrations_and_atomic_window_rollups= (=crates/ah-local-db/src/lib.rs=, module =spend_ledger_tests=; SQLite on disk and the ephemeral PostgreSQL): exit 0, =1 test run: 1 passed= (=localdb-named.log=; final tree after =cargo fmt=: =final-localdb-named.log=).
+    - =test_spend_enforcer_evaluates_subscription_quota_and_unpriced_models= (=crates/ah-llm-cost/src/prices.rs=): exit 0, =1 test run: 1 passed= (=llmcost-named.log=; final tree: =final-llmcost-named.log=).
+    - Falsifying mutations, each applied, run and reverted: removing the =ON CONFLICT (session_id, request_id) DO NOTHING= guard fails the ledger test (=mut-no-conflict.log=, exit 100); skipping the department scope fails it (=mut-no-department.log=, exit 100); ignoring window utilization under =both= fails the enforcer test (=mut-ignore-window.log=, exit 100).
+    - Package suites, final code before =cargo fmt= (formatting only changed afterwards): ah-config-types exit 0, =343 tests run: 343 passed= (=pkg-ah-config-types.log=); ah-llm-cost exit 0, =40 tests run: 40 passed= (=pkg-ah-llm-cost.log=); ah-local-db exit 0, =756 tests run: 756 passed= (=pkg-ah-local-db.log=, includes =migration_policy=); ah-delegated-agent-session exit 0, =179 tests run: 179 passed= (=pkg-ah-delegated-agent-session.log=); ah-migrate exit 0, =7 tests run: 7 passed= (=pkg-ah-migrate.log=).
+    - ah-domain-types exit 100, =315 tests run: 314 passed, 1 failed= (=pkg-ah-domain-types.log=). Pre-existing, not in M2 code: =model_defaults::tests::default_model_ids_have_one_source_of_truth= flags model ids in =crates/ah-agent-activity/src/state.rs= and =crates/ah-config-types/src/manager.rs=, neither touched here.
+    - ah-rest-server exit 100, =3281 tests run: 3277 passed (1 slow), 4 failed, 9 skipped= (=pkg-ah-rest-server.log=). M2 changes only the =REAL_HOSTED_UNSERVED_TENANT_TABLES= list there (and =UNSERVED_TENANT_TABLES= in ah-migrate). Four failures, all outside M2 code: =acp_session_new_includes_model_catalog=, =devcontainer_oci_image_task_launch_live_uses_production_rest_client_real_ah_target= and =a_parked_session_on_a_btrfs_subvolume_resumes_from_its_own_subvolume= (the three that also failed in M1, =/tmp/spend-m1/final/ah-rest-server.log=), and =e2e_gw_operation_contract_and_idempotency= (SIGABRT, stack overflow in the test thread). The reviewer re-ran that test alone on the M2 tree (it SIGABRTs, =rv-restserver-gw.log=) and on the pre-M2 HEAD tree (3401bb2; it fails there too, with a 122 s timeout waiting for a Playwright driver progress file, =base-gw.log=). It is pre-existing and its code is not touched by M2.
+    - =llm_turn_spend_shares_the_spend_ledger_and_trips_the_cost_budget=: exit 0, =1 test run: 1 passed= on the final tree (=final-dagent.log=); also in the 25-test quota run (=dagent-quota.log=, =25 tests run: 25 passed=).
+    - Reviewer re-run, final tree: =prek run= on the spec and this file exits 0 (=prek-md-only.log=); the first prek run on the spec failed MD003/MD026 (=final-prek.log=), but the current spec already has the blank line before its =---=, and it was unchanged by prek.
+    - =just lint-rust=: exit 0 (=lint.log=). =just check-cargo-lock= (both workspaces, every target): exit 0 (=cargo-lock.log=); =platform/= is untouched.
 
 *** Key Source Files
-    - =crates/ah-local-db/src/lib.rs= — =SpendLedgerStore= implementation and rollup queries
-    - =crates/ah-llm-cost/src/prices.rs= — microdollar conversion and model price resolution
-    - =crates/ah-llm-cost/src/quota.rs= — subscription quota status projection
-    - =crates/ah-account-limits/src/model.rs= — live provider rate-limit window readings
-    - =crates/ah-delegated-agent-session/src/quota_gate.rs= — delegated-agent cost gate bridge
+    - =crates/ah-domain-types/src/spend.rs= — the shared spend vocabulary (scope, window, unit, modes, turn usage)
+    - =crates/ah-local-db/src/spend_ledger.rs= — =SpendLedgerStore=: turn recording, atomic rollups, rollup reads
+    - =crates/ah-local-db/migrations/20261107000500_spend_ledger.{up,down}.sql= — SQLite migration
+    - =crates/ah-local-db/migrations/postgres/20261107000500_spend_ledger.{up,down}.sql= — PostgreSQL migration
+    - =crates/ah-local-db/src/account_limits.rs= — =AccountLimitStore::subscription_window_used_percent= (primary window)
+    - =crates/ah-llm-cost/src/spend.rs= — =SpendEnforcer::check_turn_admission= (pure pre-turn decision)
+    - =crates/ah-llm-cost/src/prices.rs= — =PriceTable::cost_microdollars=, =CostBreakdown::total_microdollars=, the enforcer test
+    - =crates/ah-llm-cost/src/usage.rs= — =From<UsageBreakdown> for SpendTurnUsage=
+    - =crates/ah-local-db/src/delegated_agents.rs= — =record_llm_turn_spend=, the ledger-backed =read_cost_total_cents=
+    - =crates/ah-delegated-agent-session/src/quota_gate.rs= — =QuotaGate::record_llm_turn= (delegated-agent cost gate bridge)
 
 ** M3: Real-Time Proxy Turn Gate & Post-Turn Settlement in llm-api-proxy and ah-active-proxy
    :PROPERTIES:

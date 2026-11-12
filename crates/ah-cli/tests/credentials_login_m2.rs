@@ -46,6 +46,8 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
@@ -262,7 +264,7 @@ impl Env {
 
 async fn run(mut cmd: Command) -> Run {
     tokio::task::spawn_blocking(move || {
-        let output = cmd.output().expect("run ah");
+        let output = cmd.reliable_output().expect("run ah");
         Run {
             code: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -1195,7 +1197,7 @@ async fn login_gemini_refuses_a_browser_signed_in_as_another_account() {
     }
     OperatorInTheSameBrowser::sign_in(profile.path(), FIXTURE_EMAIL, FIXTURE_PASSWORD).await;
     child.stdin.take().unwrap().write_all(b"\n").unwrap();
-    let status = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+    let status = tokio::task::spawn_blocking(move || child.reliable_wait_with_output().unwrap())
         .await
         .unwrap();
     assert_eq!(status.status.code(), Some(1));
@@ -1345,7 +1347,7 @@ async fn login_gemini_stops_when_nobody_confirms_within_the_operator_wait() {
     let output = tokio::task::spawn_blocking(move || {
         let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         *slot.lock().unwrap() = child.stdin.take();
-        child.wait_with_output().unwrap()
+        child.reliable_wait_with_output().unwrap()
     })
     .await
     .unwrap();

@@ -55,6 +55,7 @@
 #![cfg_attr(not(unix), allow(dead_code))]
 #![allow(clippy::disallowed_methods)] // tests print diagnostics (repo convention)
 
+use ah_process_output::ReliableOutput;
 #[path = "common/failure_log.rs"]
 mod failure_log;
 
@@ -485,8 +486,12 @@ impl Launcher {
 
     /// `ah extensions <args…>` against this fixture's user scope.
     fn extensions(&self, log: &mut FailureLog, args: &[&str]) {
-        let output =
-            self.command().arg("extensions").args(args).output().expect("run ah extensions");
+        let output = self
+            .command()
+            .arg("extensions")
+            .args(args)
+            .reliable_output()
+            .expect("run ah extensions");
         log.output(&format!("ah extensions {}", args.join(" ")), &output);
         assert!(
             output.status.success(),
@@ -526,7 +531,7 @@ impl Launcher {
             .arg("EP3 fixture task")
             .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
             .env("AH_CLAUDE_BINARY", &self.agent)
-            .output()
+            .reliable_output()
             .expect("run ah claude");
         fs::write(self.user_config(), &config).expect("restore the user configuration");
         log.output(&format!("ah claude --role {role} ({tier})"), &output);
@@ -575,7 +580,7 @@ fn init_git_repo(path: &Path) {
             .current_dir(path)
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
-            .output()
+            .reliable_output()
             .unwrap_or_else(|error| panic!("git {args:?}: {error}"));
         assert!(
             out.status.success(),
@@ -1374,7 +1379,7 @@ fn refresh_branching_policy_snapshot_refuses_dirty_or_non_latest_checkouts() {
             .current_dir(&checkout)
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
-            .output()
+            .reliable_output()
             .expect("run git");
         assert!(
             out.status.success(),
@@ -1403,7 +1408,7 @@ fn refresh_branching_policy_snapshot_refuses_dirty_or_non_latest_checkouts() {
             .arg(dest)
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
-            .output()
+            .reliable_output()
             .expect("run the refresh script");
         log.output(&format!("refresh into {}", dest.display()), &output);
         (
@@ -1460,7 +1465,7 @@ fn refresh_branching_policy_snapshot_refuses_dirty_or_non_latest_checkouts() {
     let head = std::process::Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(&checkout)
-        .output()
+        .reliable_output()
         .expect("rev-parse");
     assert_eq!(
         source["commit"].as_str(),

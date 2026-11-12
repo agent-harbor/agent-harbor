@@ -59,6 +59,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use ah_local_db::{ChatHistoryKeySource, ChatHistoryResult, Database, SymmetricKey};
+use ah_process_output::ReliableOutput;
 use ah_rest_server::{
     DeploymentMode, Server, ServerConfig, dependencies::DefaultServerDependencies,
 };
@@ -613,7 +614,7 @@ async fn an_import_under_load_leaves_token_introspection_responsive() {
         .env("RUST_LOG", "warn")
         .env("NO_COLOR", "1");
     let import_started = started.elapsed();
-    let output = tokio::task::spawn_blocking(move || command.output())
+    let output = tokio::task::spawn_blocking(move || command.reliable_output())
         .await
         .expect("join")
         .expect("run ah");

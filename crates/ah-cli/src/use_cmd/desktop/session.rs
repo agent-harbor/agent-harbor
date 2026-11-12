@@ -2666,6 +2666,8 @@ pub(crate) fn exit_session_not_found(target: &str) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use ah_process_output::ReliableOutput;
 
     /// A session handle names a display only when it *is* one, and names the
     /// right kind of one.
@@ -3375,7 +3377,7 @@ mod tests {
         let spawned = Command::new("/bin/sh")
             .arg("-c")
             .arg(format!("{} >/dev/null 2>&1 & echo $!", fake.display()))
-            .output()
+            .reliable_output()
             .expect("spawn the fake session host");
         let session_host_pid: u32 = String::from_utf8_lossy(&spawned.stdout)
             .trim()

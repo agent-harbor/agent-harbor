@@ -13,6 +13,8 @@
 //! and prevents escape to other branches or the host filesystem.
 
 #[cfg(target_os = "linux")]
+use ah_process_output::ReliableOutput;
+#[cfg(target_os = "linux")]
 use std::fs;
 #[cfg(target_os = "linux")]
 use tempfile::TempDir;
@@ -336,7 +338,7 @@ fn check_user_namespace_available() -> bool {
     use std::process::Command;
 
     // Try to create a user namespace using unshare
-    let result = Command::new("unshare").args(["-U", "-r", "true"]).output();
+    let result = Command::new("unshare").args(["-U", "-r", "true"]).reliable_output();
 
     match result {
         Ok(output) => {

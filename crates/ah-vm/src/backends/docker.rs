@@ -32,6 +32,7 @@
 //! per-method error branches and we don't want to lie about what the
 //! backend supports.
 
+use ah_process_output::ReliableOutput;
 use std::path::Path;
 use std::process::Command;
 
@@ -89,7 +90,7 @@ impl DockerOrchestrator {
     fn run(&self, args: &[&str]) -> Result<std::process::Output, VmError> {
         let out = Command::new(&self.runtime_bin)
             .args(args)
-            .output()
+            .reliable_output()
             .map_err(|e| VmError::OperationFailed(format!("spawn {}: {e}", self.runtime_bin)))?;
         Ok(out)
     }
@@ -212,7 +213,7 @@ impl VmOrchestrator for DockerOrchestrator {
         // socket unset, etc.).  `docker info` is the canonical probe.
         Command::new(&self.runtime_bin)
             .args(["info", "--format", "{{.ServerVersion}}"])
-            .output()
+            .reliable_output()
             .map(|o| o.status.success())
             .unwrap_or(false)
     }

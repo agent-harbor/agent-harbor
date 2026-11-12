@@ -13,6 +13,7 @@
 //! agree about what "enabled" means, and the cheapest way to guarantee that is
 //! to have one implementation rather than two that look alike.
 
+use ah_process_output::ReliableOutput;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -145,7 +146,7 @@ fn hostname_fallback() -> String {
         .ok()
         .or_else(|| {
             std::process::Command::new("hostname")
-                .output()
+                .reliable_output()
                 .ok()
                 .filter(|out| out.status.success())
                 .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())

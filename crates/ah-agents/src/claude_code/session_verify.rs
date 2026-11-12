@@ -1052,6 +1052,8 @@ async fn verify_claude_resume_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use ah_process_output::ReliableOutput;
 
     fn entry(kind: &str, content: Value) -> String {
         json!({"type": kind, "isSidechain": false, "message": {"role": kind, "content": content}})
@@ -1576,7 +1578,7 @@ mod tests {
         loop {
             let ps = std::process::Command::new("ps")
                 .args(["-o", "stat=", "-p", pid])
-                .output()
+                .reliable_output()
                 .expect("run ps");
             let stat = String::from_utf8_lossy(&ps.stdout).trim().to_string();
             if stat.is_empty() || stat.starts_with('Z') {

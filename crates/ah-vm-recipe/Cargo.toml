@@ -20,6 +20,7 @@ live-nix-context-tests = []
 
 [dependencies]
 ah-proc-contain = { workspace = true }
+ah-process-output = { workspace = true }
 ah-source-snapshot.workspace = true
 ah-vm = { workspace = true }
 anyhow = { workspace = true }

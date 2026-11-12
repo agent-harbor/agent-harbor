@@ -101,6 +101,7 @@ fn run_sandbox(
     bash_cmd: &str,
     socket_path: &std::path::Path,
 ) -> (i32, String, String) {
+    use ah_process_output::ReliableOutput;
     let output = Command::new(ah)
         .args([
             "sandbox",
@@ -113,7 +114,7 @@ fn run_sandbox(
         ])
         .env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", socket_path)
         .current_dir(cwd)
-        .output()
+        .reliable_output()
         .expect("ah sandbox spawn");
     (
         output.status.code().unwrap_or(-1),
@@ -347,11 +348,12 @@ fn macos_sandbox_agentharborfs_interpose_git_getcwd_in_created_dir() {
 /// SIGBUS before producing the object file.
 #[test]
 fn macos_sandbox_agentharborfs_interpose_compiles_c_without_leaking_outputs() {
+    use ah_process_output::ReliableOutput;
     let Some(socket_path) = resolve_agentharborfs_socket_path() else {
         tracing::warn!("[skip] AgentHarborFS daemon socket not available for clang interpose test");
         return;
     };
-    if Command::new("cc").arg("--version").output().is_err() {
+    if Command::new("cc").arg("--version").reliable_output().is_err() {
         tracing::warn!("[skip] cc is not available for clang interpose test");
         return;
     }
@@ -418,11 +420,12 @@ int main(void) {
 /// so libc callers such as Nim's `fopen` wrappers do not observe stale errors.
 #[test]
 fn macos_sandbox_agentharborfs_interpose_open_clears_errno_for_lower_file() {
+    use ah_process_output::ReliableOutput;
     let Some(socket_path) = resolve_agentharborfs_socket_path() else {
         tracing::warn!("[skip] AgentHarborFS daemon socket not available for open errno test");
         return;
     };
-    if Command::new("cc").arg("--version").output().is_err() {
+    if Command::new("cc").arg("--version").reliable_output().is_err() {
         tracing::warn!("[skip] cc is not available for open errno test");
         return;
     }
@@ -607,6 +610,7 @@ cc "$probe_c" -o "$probe_bin"
 /// paths breaks compiled project test suites on macOS.
 #[test]
 fn macos_sandbox_disable_can_execute_workspace_built_binary() {
+    use ah_process_output::ReliableOutput;
     let ah = ah_binary_path();
     let workspace = fresh_git_workspace();
     let ws_path = workspace.path();
@@ -634,7 +638,7 @@ int main(void) {
             "cc workspace_exec_check.c -o workspace_exec_check && ./workspace_exec_check",
         ])
         .current_dir(ws_path)
-        .output()
+        .reliable_output()
         .expect("ah sandbox spawn");
 
     let stdout = String::from_utf8_lossy(&output.stdout);

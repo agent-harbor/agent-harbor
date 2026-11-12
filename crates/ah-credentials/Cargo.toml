@@ -17,6 +17,7 @@ repository.workspace = true
 test-support = []
 
 [dependencies]
+ah-process-output = { workspace = true }
 
 # Encryption & key management
 aes-gcm = { version = "0.10.3", features = ["zeroize"] }

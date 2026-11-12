@@ -18,6 +18,7 @@
 
 #![allow(clippy::disallowed_methods)] // test prints SKIP reasons / live-run diagnostics
 
+use ah_process_output::ReliableOutput;
 use ah_vm_provision::guest_readiness::Packaging;
 use ah_vm_provision::sipoff::{OrchestratorConfig, SipOffOrchestrator, SystemCommandRunner};
 
@@ -25,7 +26,7 @@ use ah_vm_provision::sipoff::{OrchestratorConfig, SipOffOrchestrator, SystemComm
 fn tart_on_path() -> bool {
     std::process::Command::new("tart")
         .arg("--version")
-        .output()
+        .reliable_output()
         .map(|o| o.status.success())
         .unwrap_or(false)
 }

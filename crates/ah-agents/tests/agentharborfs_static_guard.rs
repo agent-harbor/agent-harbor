@@ -21,6 +21,7 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -28,14 +29,14 @@ use ah_agents::pty_running_agent::agentharborfs_static_preload_guard;
 
 fn find_musl_gcc() -> Option<String> {
     if let Ok(cc) = std::env::var("MUSL_CC") {
-        if Command::new(&cc).arg("--version").output().is_ok() {
+        if Command::new(&cc).arg("--version").reliable_output().is_ok() {
             return Some(cc);
         }
     }
     for cand in ["x86_64-unknown-linux-musl-gcc", "musl-gcc"] {
         if Command::new(cand)
             .arg("--version")
-            .output()
+            .reliable_output()
             .map(|o| o.status.success())
             .unwrap_or(false)
         {
@@ -45,14 +46,14 @@ fn find_musl_gcc() -> Option<String> {
     let out = Command::new("sh")
         .arg("-c")
         .arg("ls /nix/store/*x86_64-unknown-linux-musl-gcc-wrapper*/bin/x86_64-unknown-linux-musl-gcc 2>/dev/null")
-        .output()
+        .reliable_output()
         .ok()?;
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let p = line.trim();
         if !p.is_empty()
             && Command::new(p)
                 .arg("--version")
-                .output()
+                .reliable_output()
                 .map(|o| o.status.success())
                 .unwrap_or(false)
         {
@@ -70,7 +71,7 @@ fn build_static_pie(dir: &Path, musl: &str) -> Option<PathBuf> {
         .args(["-static-pie", "-fPIE", "-O0", "-o"])
         .arg(&bin)
         .arg(&src)
-        .output()
+        .reliable_output()
         .ok()?;
     if out.status.success() {
         Some(bin)

@@ -430,6 +430,47 @@ impl PtyController {
     }
 }
 
+/// Tells whether the program in a PTY still reads its terminal line by line.
+///
+/// A terminal starts in canonical (line) mode: the line discipline echoes
+/// what is typed, holds it until a line ends, and turns a carriage return
+/// into a line feed (`ICRNL`). An interactive TUI turns canonical mode off
+/// once it reads keys itself, which is the moment input typed for it reaches
+/// it as typed (<https://man7.org/linux/man-pages/man3/termios.3.html>).
+#[derive(Clone)]
+pub struct PtyInputModeProbe {
+    // Read only where termios exists.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    master: std::sync::Arc<std::sync::Mutex<Box<dyn MasterPty + Send>>>,
+}
+
+impl PtyInputModeProbe {
+    /// `Some(true)` while the terminal is in canonical mode, `Some(false)`
+    /// once the program reads it key by key, and `None` where that cannot be
+    /// told: a platform without termios (Windows' ConPTY) or a failed query.
+    pub fn reads_by_line(&self) -> Option<bool> {
+        #[cfg(unix)]
+        {
+            let master = self.master.lock().ok()?;
+            let fd = master.as_raw_fd()?;
+            let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+            // SAFETY: `fd` is the master's open descriptor, and `termios` is
+            // valid storage for the one structure tcgetattr writes. On Linux
+            // and macOS the master reports the terminal's shared settings.
+            if unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            // SAFETY: tcgetattr returned 0, so it filled the structure.
+            let termios = unsafe { termios.assume_init() };
+            Some(termios.c_lflag & libc::ICANON != 0)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+}
+
 /// [`PtyController`]'s resize, holding the event channel weakly (see
 /// [`PtyController::downgrade`]).
 pub(crate) struct PtyResizer {
@@ -974,6 +1015,14 @@ impl PtyRecorder {
     /// or if the child has already exited.
     pub fn child_pid(&self) -> Option<u32> {
         self.child.process_id()
+    }
+
+    /// A probe of whether the recorded program still reads its terminal line
+    /// by line; it stays usable after capture starts.
+    pub fn input_mode_probe(&self) -> PtyInputModeProbe {
+        PtyInputModeProbe {
+            master: Arc::clone(&self.master),
+        }
     }
 
     /// Return the identity-pinned members of the child-owned process group.

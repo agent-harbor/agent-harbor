@@ -1,6 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 //! Smoke tests for shim injection and basic functionality
 
+use ah_process_output::ReliableOutput;
 use std::future::Future;
 use std::io::{self, Write};
 use std::path::Path;
@@ -252,7 +253,7 @@ fn run_helper_without_socket(preload: bool, log: Option<&str>) -> std::process::
     if let Some(log) = log {
         command.env("AH_CMDTRACE_LOG", log);
     }
-    command.output().expect("run the test helper")
+    command.reliable_output().expect("run the test helper")
 }
 
 /// How many lines of a process's standard error contain `marker`, and that
@@ -492,7 +493,7 @@ fn binary_matches_probe(path: &Path, probe_args: &[&str], probe_marker: &str) ->
         .args(probe_args)
         .env_remove("AH_CMDTRACE_SOCKET")
         .env_remove("AH_CMDTRACE_LOG")
-        .output()
+        .reliable_output()
     {
         Ok(output) => output,
         Err(_) => return false,

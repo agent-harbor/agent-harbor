@@ -55,7 +55,7 @@ const ALL_SERVICES: [ChatService; 4] = [
 ///
 /// When `browser_profile` is specified, only that profile is scanned.
 /// When `None`, all profiles in the base directory are scanned and the best
-/// profile for each service is returned (preferring "default", then alphabetical).
+/// profile for each service is returned (see [`discover_from_profiles_in`]).
 pub(crate) fn discover_chat_services(
     browser_profile: Option<&str>,
 ) -> Vec<(ChatService, DiscoveredProfile)> {
@@ -86,14 +86,15 @@ fn discover_from_single_profile(profile_name: &str) -> Vec<(ChatService, Discove
         }
     };
 
-    collect_services_from_profile(&profile, &mut available);
+    available.extend(
+        services_offered_by(&profile)
+            .into_iter()
+            .map(|(service, _)| (service, profile.clone())),
+    );
     available
 }
 
 /// Scan all profiles in the base directory and return the best profile per service.
-///
-/// When multiple profiles offer the same service, "default" is preferred,
-/// otherwise the first alphabetically is used.
 fn discover_from_all_profiles() -> Vec<(ChatService, DiscoveredProfile)> {
     let base_dir = match agent_browser_profiles::resolve_base_dir() {
         Ok(dir) => dir,
@@ -102,13 +103,24 @@ fn discover_from_all_profiles() -> Vec<(ChatService, DiscoveredProfile)> {
             return Vec::new();
         }
     };
+    discover_from_profiles_in(&base_dir)
+}
 
+/// Scan every profile under `base_dir` and return the best profile per service.
+///
+/// When several profiles offer the same service, one whose cookie store holds
+/// the service's session cookies wins over one that only lists the service in
+/// its metadata: a listed origin says the profile was logged in once, and
+/// `ah credentials pull` can hold a profile's cookies back (a device-bound
+/// session) while its metadata still lists the service. Among equals,
+/// "default" is preferred, then the first name alphabetically.
+fn discover_from_profiles_in(base_dir: &std::path::Path) -> Vec<(ChatService, DiscoveredProfile)> {
     if !base_dir.exists() {
         debug!("Browser profiles directory does not exist");
         return Vec::new();
     }
 
-    let entries = match std::fs::read_dir(&base_dir) {
+    let entries = match std::fs::read_dir(base_dir) {
         Ok(entries) => entries,
         Err(e) => {
             debug!(error = %e, "Failed to read browser profiles directory");
@@ -116,8 +128,8 @@ fn discover_from_all_profiles() -> Vec<(ChatService, DiscoveredProfile)> {
         }
     };
 
-    // Collect all (service, profile) pairs across all profiles
-    let mut all_pairs: Vec<(ChatService, DiscoveredProfile)> = Vec::new();
+    // Every (service, profile, holds the session cookies) found across the profiles.
+    let mut all_offers: Vec<(ChatService, DiscoveredProfile, bool)> = Vec::new();
 
     for entry in entries {
         let entry = match entry {
@@ -138,37 +150,53 @@ fn discover_from_all_profiles() -> Vec<(ChatService, DiscoveredProfile)> {
             }
         };
 
-        collect_services_from_profile(&profile, &mut all_pairs);
-    }
-
-    // Deduplicate: keep best profile per service (prefer "default", then alphabetical)
-    let mut best: HashMap<ChatService, DiscoveredProfile> = HashMap::new();
-    for (service, profile) in all_pairs {
-        let dominated = match best.get(&service) {
-            None => true,
-            Some(existing) => {
-                if existing.name == "default" {
-                    false
-                } else if profile.name == "default" {
-                    true
-                } else {
-                    profile.name < existing.name
-                }
-            }
-        };
-        if dominated {
-            best.insert(service, profile);
+        for (service, has_cookies) in services_offered_by(&profile) {
+            all_offers.push((service, profile.clone(), has_cookies));
         }
     }
 
-    best.into_iter().collect()
+    let mut best: HashMap<ChatService, (DiscoveredProfile, bool)> = HashMap::new();
+    for (service, profile, has_cookies) in all_offers {
+        let better = match best.get(&service) {
+            None => true,
+            Some((existing, existing_has_cookies)) => {
+                offer_rank(&profile, has_cookies) > offer_rank(existing, *existing_has_cookies)
+            }
+        };
+        if better {
+            best.insert(service, (profile, has_cookies));
+        }
+    }
+
+    best.into_iter()
+        .map(|(service, (profile, has_cookies))| {
+            debug!(
+                service = %service,
+                profile = %profile.name,
+                has_cookies,
+                "Chose browser profile for service"
+            );
+            (service, profile)
+        })
+        .collect()
 }
 
-/// Check which services have login expectations or verified cookies in a profile and append to results.
-fn collect_services_from_profile(
+/// How good a profile's offer of a service is; a greater rank wins.
+fn offer_rank(
     profile: &DiscoveredProfile,
-    results: &mut Vec<(ChatService, DiscoveredProfile)>,
-) {
+    has_cookies: bool,
+) -> (bool, bool, std::cmp::Reverse<&str>) {
+    (
+        has_cookies,
+        profile.name == "default",
+        std::cmp::Reverse(profile.name.as_str()),
+    )
+}
+
+/// The services a profile offers (it lists them in its metadata or holds
+/// their session cookies), each with whether its session cookies are present.
+fn services_offered_by(profile: &DiscoveredProfile) -> Vec<(ChatService, bool)> {
+    let mut offered = Vec::new();
     let service_names = ["ChatGPT", "Claude", "Gemini", "Grok"];
     let cookie_statuses =
         crate::health::cookie_check::verify_profile_cookies(&profile.path, &service_names);
@@ -197,10 +225,16 @@ fn collect_services_from_profile(
         });
 
         if has_login || has_cookies {
-            debug!(service = %service, profile = %profile.name, "Found authenticated browser profile");
-            results.push((*service, profile.clone()));
+            debug!(
+                service = %service,
+                profile = %profile.name,
+                has_cookies,
+                "Found authenticated browser profile"
+            );
+            offered.push((*service, has_cookies));
         }
     }
+    offered
 }
 
 /// What it takes for a local agent to count as usable.
@@ -341,5 +375,105 @@ fn research_service_to_chat_service(service: ResearchService) -> ChatService {
         ResearchService::Claude => ChatService::Claude,
         ResearchService::Gemini => ChatService::Gemini,
         ResearchService::Grok => ChatService::Grok,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    /// A profile directory whose metadata lists chatgpt.com, with a Chromium
+    /// cookie store holding the named ChatGPT cookies.
+    fn chatgpt_profile(base: &Path, name: &str, cookie_names: &[&str]) {
+        let dir = base.join(name);
+        let chromium = dir.join("browsers").join("chromium").join("Default");
+        std::fs::create_dir_all(&chromium).unwrap();
+        std::fs::write(
+            dir.join(agent_browser_profiles::METADATA_FILE_NAME),
+            format!(
+                r#"{{
+  "schemaVersion": 1,
+  "profileName": "{name}",
+  "createdAt": "2026-11-01T00:00:00Z",
+  "updatedAt": "2026-11-01T00:00:00Z",
+  "createdBy": ["provider-discovery-test"],
+  "loginExpectations": [{{ "origins": ["https://chatgpt.com"] }}]
+}}"#
+            ),
+        )
+        .unwrap();
+        let conn = rusqlite::Connection::open(chromium.join("Cookies")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE cookies (host_key TEXT NOT NULL, name TEXT NOT NULL, \
+             path TEXT NOT NULL DEFAULT '/', value TEXT NOT NULL DEFAULT '');",
+        )
+        .unwrap();
+        // A device-bound Google session is what keeps `default`'s ChatGPT
+        // cookies from being pulled; it is present either way.
+        conn.execute(
+            "INSERT INTO cookies (host_key, name) VALUES ('.google.com', 'SID')",
+            [],
+        )
+        .unwrap();
+        for cookie in cookie_names {
+            conn.execute(
+                "INSERT INTO cookies (host_key, name) VALUES ('.chatgpt.com', ?1)",
+                [cookie],
+            )
+            .unwrap();
+        }
+    }
+
+    fn chosen_for_chatgpt(base: &Path) -> Option<String> {
+        discover_from_profiles_in(base)
+            .into_iter()
+            .find(|(service, _)| *service == ChatService::ChatGpt)
+            .map(|(_, profile)| profile.name)
+    }
+
+    #[test]
+    fn a_default_profile_without_the_session_cookie_yields_to_one_that_has_it() {
+        let base = tempfile::tempdir().unwrap();
+        chatgpt_profile(base.path(), "default", &["oai-did"]);
+        chatgpt_profile(
+            base.path(),
+            "lim-codex-profile_1",
+            &[
+                "__Secure-next-auth.session-token.0",
+                "__Secure-next-auth.session-token.1",
+            ],
+        );
+
+        assert_eq!(
+            chosen_for_chatgpt(base.path()).as_deref(),
+            Some("lim-codex-profile_1")
+        );
+    }
+
+    #[test]
+    fn default_is_still_preferred_when_it_holds_the_session_cookie() {
+        let base = tempfile::tempdir().unwrap();
+        chatgpt_profile(
+            base.path(),
+            "default",
+            &["__Secure-next-auth.session-token"],
+        );
+        chatgpt_profile(
+            base.path(),
+            "a-profile",
+            &["__Secure-next-auth.session-token"],
+        );
+
+        assert_eq!(chosen_for_chatgpt(base.path()).as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn a_profile_that_only_lists_the_service_is_used_when_none_holds_its_cookies() {
+        let base = tempfile::tempdir().unwrap();
+        chatgpt_profile(base.path(), "default", &[]);
+        chatgpt_profile(base.path(), "a-profile", &[]);
+
+        assert_eq!(chosen_for_chatgpt(base.path()).as_deref(), Some("default"));
     }
 }

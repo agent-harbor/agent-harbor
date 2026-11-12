@@ -1419,6 +1419,7 @@ fn panic_record(
 
 #[cfg(test)]
 mod tests {
+    use ah_process_output::ReliableOutput;
     /// Set in the child of
     /// `a_panic_that_ends_the_process_is_reported_although_stderr_is_reserved`:
     /// the log file it writes.
@@ -1462,7 +1463,7 @@ mod tests {
             ])
             .env(ABORTING_CHILD_LOG, &log)
             .env_remove("RUST_LOG")
-            .output()
+            .reliable_output()
             .expect("the child runs");
         assert_eq!(output.status.code(), Some(134), "{output:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);

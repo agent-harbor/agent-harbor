@@ -61,6 +61,7 @@
 //! @tag launcher
 //! @spec specs/Auto-Daemonization.md
 
+use ah_process_output::ReliableOutput;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -108,7 +109,11 @@ fn ah_bin() -> PathBuf {
 }
 
 fn git(repo: &Path, args: &[&str]) {
-    let out = Command::new("git").args(args).current_dir(repo).output().expect("run git");
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .reliable_output()
+        .expect("run git");
     assert!(
         out.status.success(),
         "git {args:?}: {}",

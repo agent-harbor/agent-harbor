@@ -15,11 +15,14 @@ the crate our change touches, `gamma` depends on it, `beta` is unrelated. The
 remote rejects a push on demand, which stands in for losing the race to
 another pusher; a second clone plays that other pusher. Every push compiles
 into a fresh target directory, so cargo's `Checking <crate>` lines name
-exactly the crates the gate asked clippy to lint. `RetryNarrowingTests` push
+exactly the crates the gate asked clippy to lint, unless a test names a
+shared one to show what a warm target directory re-checks. `RetryReachTests` push
 the same way in a fixture shaped like the repository where it once defeated
 the narrowing (a run-time `..` path, a dev-dependency chain), and
 `DecisionReportTests` with the repository's own hook configuration, whose
-report shows the gate's decision on a passing push too.
+report shows the gate's decision on a passing push too. `RemoteMovedTests`
+pin the hook that fails, before the lint, a push the remote already moved
+past.
 `CompileTimeReaderTests` pin which `..` literals count as compile-time reads.
 """
 
@@ -62,6 +65,10 @@ EXTRA = "pub fn extra() -> i32 {\n    2\n}\n"
 EXTRA_LINT = "pub fn extra() -> i32 {\n    return 2;\n}\n"
 LINT = re.compile(r"needless[-_]return")
 CHECKING = re.compile(r"Checking (\w+) v0\.1\.0")
+#: The gate's line naming the packages a change reaches, which it no longer
+#: lints alone (issue #688: on a warm target directory a `-p` list rebuilds
+#: the members outside it, and `--workspace` re-checks only what changed).
+REACHES = re.compile(r"reaches \d+ package\(s\): ([\w, -]+?) -> whole workspace")
 #: Untouched crates. A selection of half the lintable members or more lints
 #: the whole workspace (scripts/hooks/clippy-scope.py, PROMOTION_SHARE), so
 #: without them alpha and its dependent gamma (2 of 3) would lint everything
@@ -628,14 +635,25 @@ class PushGateFixture:
         self.commit(self.other, files, "incoming change")
         self.git(self.other, "push", "-q", "--no-verify", "origin", "agents")
 
-    def push(self, *, lose_race: bool = False, extra_env: dict[str, str] | None = None) -> tuple[int, str, set[str]]:
-        """`git push` from our clone; returns its status, output and the crates clippy checked."""
+    def push(
+        self,
+        *,
+        lose_race: bool = False,
+        extra_env: dict[str, str] | None = None,
+        target: Path | None = None,
+        args: tuple[str, ...] = ("origin", "HEAD:refs/heads/agents"),
+    ) -> tuple[int, str, set[str]]:
+        """`git push` from our clone; returns its status, output and the crates clippy checked.
+
+        Each push compiles into a fresh target directory unless ``target`` names one.
+        """
 
         if lose_race:
             (self.remote / "reject-next").write_text("")
         self.pushes += 1
-        env = {**self.env, "CARGO_TARGET_DIR": str(self.tmp / f"target-{self.pushes}"), **(extra_env or {})}
-        result = self.sh(self.us, "git", "push", "origin", "HEAD:refs/heads/agents", check=False, env=env)
+        target = target or self.tmp / f"target-{self.pushes}"
+        env = {**self.env, "CARGO_TARGET_DIR": str(target), **(extra_env or {})}
+        result = self.sh(self.us, "git", "push", *args, check=False, env=env)
         output = result.stdout + result.stderr
         return result.returncode, output, set(CHECKING.findall(output))
 
@@ -651,6 +669,13 @@ class PushGateFixture:
     def rebase_onto_remote(self) -> None:
         self.git(self.us, "fetch", "-q", "origin")
         self.git(self.us, "rebase", "-q", "origin/agents")
+
+    def assertReaches(self, output: str, packages: set[str]) -> None:
+        """The gate read the change as reaching exactly ``packages``, and linted the whole workspace."""
+
+        reached = REACHES.findall(output)
+        self.assertEqual(len(reached), 1, output)
+        self.assertEqual(set(reached[0].split(", ")), packages, output)
 
     def cache_dir(self) -> Path:
         common = self.git(self.us, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
@@ -674,21 +699,52 @@ class PushGateTests(PushGateFixture, unittest.TestCase):
         self.assertEqual(linted, set(), output)
         self.assertIn("already passed", output)
 
-    def test_a_rebase_onto_an_unrelated_change_lints_only_that_crate(self) -> None:
+    def test_a_rebase_onto_an_unrelated_change_reaches_only_that_crate_and_lints_the_workspace(self) -> None:
         self.change_ours_and_lose_the_race()
         self.other_pushes({"crates/beta/src/lib.rs": "pub fn value() -> i32 {\n    3\n}\n"})
         self.rebase_onto_remote()
         status, output, linted = self.push()
         self.assertEqual(status, 0, output)
-        self.assertEqual(linted, {"beta"}, output)
+        self.assertReaches(output, {"beta"})
+        self.assertEqual(linted, ALL, output)
 
-    def test_a_narrowed_pass_is_recorded_for_the_next_retry(self) -> None:
+    def warm_retry(self, update: str) -> set[str]:
+        """The crates a whole-workspace retry re-checks in the target directory the lost lint left."""
+
+        target = self.tmp / "target-warm"
+        self.commit(self.us, {"crates/alpha/src/lib.rs": "pub fn value() -> i32 {\n    2\n}\n"}, "our change")
+        status, output, linted = self.push(lose_race=True, target=target)
+        self.assertNotEqual(status, 0, output)
+        self.assertEqual(linted, ALL, output)
+        self.other_pushes({"crates/beta/src/lib.rs": "pub fn value() -> i32 {\n    3\n}\n"})
+        if update == "merge":
+            self.git(self.us, "pull", "-q", "--no-rebase", "--no-edit")
+        else:
+            self.rebase_onto_remote()
+        status, output, linted = self.push(target=target)
+        self.assertEqual(status, 0, output)
+        self.assertIn("clippy passed on the whole workspace", output)
+        self.assertReaches(output, {"beta"})
+        return linted
+
+    def test_a_merge_retry_on_the_warm_target_directory_rechecks_only_the_incoming_crate(self) -> None:
+        # Why the retry lints the whole workspace rather than a `-p` list:
+        # cargo re-checks only the crates whose files changed on disk.
+        self.assertEqual(self.warm_retry("merge"), {"beta"})
+
+    def test_a_rebase_retry_on_the_warm_target_directory_rechecks_our_crates_too(self) -> None:
+        # A rebase writes our changed files again, and cargo goes by their
+        # modification time, so our crate and its dependents are re-checked.
+        self.assertEqual(self.warm_retry("rebase"), {"alpha", "beta", "gamma"})
+
+    def test_a_retry_pass_is_recorded_for_the_next_retry(self) -> None:
         self.change_ours_and_lose_the_race()
         self.other_pushes({"crates/beta/src/lib.rs": "pub fn value() -> i32 {\n    3\n}\n"})
         self.rebase_onto_remote()
         status, output, linted = self.push(lose_race=True)
         self.assertNotEqual(status, 0, output)
-        self.assertEqual(linted, {"beta"}, output)
+        self.assertReaches(output, {"beta"})
+        self.assertEqual(linted, ALL, output)
         self.assertNotIn("not recorded", output)
         status, output, linted = self.push()
         self.assertEqual(status, 0, output)
@@ -703,15 +759,16 @@ class PushGateTests(PushGateFixture, unittest.TestCase):
         self.assertNotEqual(status, 0, output)
         self.assertRegex(output, LINT)
         self.assertIn("crates/beta/src/lib.rs", output)
-        self.assertEqual(linted, {"beta"}, output)
+        self.assertReaches(output, {"beta"})
 
-    def test_a_merge_of_an_unrelated_change_lints_only_that_crate(self) -> None:
+    def test_a_merge_of_an_unrelated_change_reaches_only_that_crate_and_lints_the_workspace(self) -> None:
         self.change_ours_and_lose_the_race()
         self.other_pushes({"crates/beta/src/lib.rs": "pub fn value() -> i32 {\n    3\n}\n"})
         self.git(self.us, "pull", "-q", "--no-rebase", "--no-edit")
         status, output, linted = self.push()
         self.assertEqual(status, 0, output)
-        self.assertEqual(linted, {"beta"}, output)
+        self.assertReaches(output, {"beta"})
+        self.assertEqual(linted, ALL, output)
 
     def test_a_lint_the_incoming_change_puts_in_a_dependent_crate_blocks(self) -> None:
         self.change_ours_and_lose_the_race()
@@ -722,8 +779,9 @@ class PushGateTests(PushGateFixture, unittest.TestCase):
         self.assertRegex(output, LINT)
         self.assertIn("crates/gamma/src/lib.rs", output)
         self.assertIn("gamma", linted, output)
+        self.assertReaches(output, {"gamma"})
 
-    def test_an_incoming_change_to_our_crate_lints_it_and_its_dependents(self) -> None:
+    def test_an_incoming_change_to_our_crate_reaches_it_and_its_dependents(self) -> None:
         self.change_ours_and_lose_the_race()
         self.other_pushes({"crates/alpha/src/extra.rs": CLEAN, "crates/alpha/Cargo.toml": (
             '[package]\nname = "alpha"\nversion = "0.1.0"\nedition = "2021"\n\n[features]\nextra = []\n'
@@ -731,7 +789,8 @@ class PushGateTests(PushGateFixture, unittest.TestCase):
         self.rebase_onto_remote()
         status, output, linted = self.push()
         self.assertEqual(status, 0, output)
-        self.assertEqual(linted, {"alpha", "gamma"}, output)
+        self.assertReaches(output, {"alpha", "gamma"})
+        self.assertEqual(linted, ALL, output)
 
     def test_a_widened_selection_of_half_the_members_lints_the_whole_workspace(self) -> None:
         # The crate selection takes alpha, gamma and delta (3 of 7); beta's
@@ -773,7 +832,7 @@ class PushGateTests(PushGateFixture, unittest.TestCase):
         self.assertEqual(status, 0, output)
         self.assertEqual(linted, ALL, output)
 
-    def test_an_incoming_change_to_a_file_a_crate_includes_lints_that_crate(self) -> None:
+    def test_an_incoming_change_to_a_file_a_crate_includes_reaches_that_crate(self) -> None:
         # Not a `.rs` path, so the commit-scoped selection alone sees nothing.
         self.change_ours_and_lose_the_race()
         self.other_pushes({"crates/beta/src/body.in": NEEDLESS_RETURN})
@@ -781,9 +840,9 @@ class PushGateTests(PushGateFixture, unittest.TestCase):
         status, output, linted = self.push()
         self.assertNotEqual(status, 0, output)
         self.assertRegex(output, LINT)
-        self.assertEqual(linted, {"beta"}, output)
+        self.assertReaches(output, {"beta"})
 
-    def test_an_incoming_change_to_a_file_outside_every_crate_lints_its_includer(self) -> None:
+    def test_an_incoming_change_to_a_file_outside_every_crate_reaches_its_includer(self) -> None:
         self.change_ours_and_lose_the_race()
         self.other_pushes({"shared/extra.in": EXTRA_LINT})
         self.rebase_onto_remote()
@@ -791,7 +850,7 @@ class PushGateTests(PushGateFixture, unittest.TestCase):
         self.assertNotEqual(status, 0, output)
         self.assertRegex(output, LINT)
         self.assertIn("shared/extra.in", output)
-        self.assertEqual(linted, {"beta"}, output)
+        self.assertReaches(output, {"beta"})
 
     def test_an_incoming_removal_of_a_source_another_crate_includes_lints_that_crate(self) -> None:
         # `beta` is not a reverse dependency of `alpha`, so the crate
@@ -806,6 +865,7 @@ class PushGateTests(PushGateFixture, unittest.TestCase):
         self.assertNotEqual(status, 0, output)
         self.assertIn("notes.rs", output)
         self.assertIn("beta", linted, output)
+        self.assertReaches(output, {"alpha", "beta", "gamma"})
 
     def test_an_incoming_file_no_crate_compiles_lints_nothing(self) -> None:
         self.change_ours_and_lose_the_race()
@@ -838,19 +898,20 @@ class PushGateTests(PushGateFixture, unittest.TestCase):
 
     BODY = "pub fn value() -> i32 {\n    5\n}\n"
 
-    def test_a_push_changing_only_a_file_a_crate_includes_lints_only_that_crate(self) -> None:
+    def test_a_push_changing_only_a_file_a_crate_includes_reaches_only_that_crate(self) -> None:
         # Not a `.rs` path: prek's `files` pattern once skipped the hook here.
         self.commit(self.us, {"crates/beta/src/body.in": self.BODY}, "body")
         status, output, linted = self.push()
         self.assertEqual(status, 0, output)
-        self.assertEqual(linted, {"beta"}, output)
+        self.assertReaches(output, {"beta"})
+        self.assertEqual(linted, ALL, output)
 
     def test_a_lint_in_a_pushed_file_a_crate_includes_blocks(self) -> None:
         self.commit(self.us, {"crates/beta/src/body.in": NEEDLESS_RETURN}, "a lint")
         status, output, linted = self.push()
         self.assertNotEqual(status, 0, output)
         self.assertRegex(output, LINT)
-        self.assertEqual(linted, {"beta"}, output)
+        self.assertReaches(output, {"beta"})
 
     def test_a_lint_in_a_pushed_file_outside_every_crate_blocks(self) -> None:
         self.commit(self.us, {"shared/extra.in": EXTRA_LINT}, "a lint")
@@ -858,17 +919,19 @@ class PushGateTests(PushGateFixture, unittest.TestCase):
         self.assertNotEqual(status, 0, output)
         self.assertRegex(output, LINT)
         self.assertIn("shared/extra.in", output)
-        self.assertEqual(linted, {"beta"}, output)
+        self.assertReaches(output, {"beta"})
 
-    def test_a_narrowed_push_does_not_lint_an_unrelated_crate(self) -> None:
-        # A lint already on the remote, in a crate the push does not reach.
+    def test_a_lint_already_on_the_remote_blocks_a_push_that_does_not_reach_it(self) -> None:
+        # The cost of linting the whole workspace: a crate the push does not
+        # reach is checked too, as on any push that touches a Rust path.
         self.other_pushes({"crates/gamma/src/lib.rs": GAMMA_LINT})
         self.git(self.us, "pull", "-q", "--rebase")
         self.commit(self.us, {"crates/beta/src/body.in": self.BODY}, "body")
         status, output, linted = self.push()
-        self.assertEqual(status, 0, output)
-        self.assertEqual(linted, {"beta"}, output)
-        self.assertNotRegex(output, LINT)
+        self.assertNotEqual(status, 0, output)
+        self.assertReaches(output, {"beta"})
+        self.assertRegex(output, LINT)
+        self.assertIn("crates/gamma/src/lib.rs", output)
 
     def test_a_push_touching_a_rust_path_too_lints_the_whole_workspace(self) -> None:
         self.commit(
@@ -880,29 +943,15 @@ class PushGateTests(PushGateFixture, unittest.TestCase):
         self.assertEqual(status, 0, output)
         self.assertEqual(linted, ALL, output)
 
-    def test_a_narrowed_push_from_an_unrecorded_tip_is_not_recorded(self) -> None:
+    def test_a_push_reaching_some_crates_is_recorded_whatever_the_remote_tip(self) -> None:
+        # Its lint covers the whole tree, so the remote tip's tree need not
+        # be a recorded pass.
         self.commit(self.us, {"crates/beta/src/body.in": self.BODY}, "body")
         status, output, linted = self.push(lose_race=True)
         self.assertNotEqual(status, 0, output)
-        self.assertEqual(linted, {"beta"}, output)
-        self.assertIn("not recorded", output)
-        status, output, linted = self.push()
-        self.assertEqual(status, 0, output)
-        self.assertNotIn("already passed", output)
-        self.assertEqual(linted, {"beta"}, output)
-
-    def test_a_narrowed_push_from_a_recorded_tip_is_recorded(self) -> None:
-        # Our first push passes the whole lint and lands: the remote tip's
-        # tree is then a recorded pass.
-        self.commit(self.us, {"crates/alpha/src/lib.rs": "pub fn value() -> i32 {\n    2\n}\n"}, "our change")
-        status, output, linted = self.push()
-        self.assertEqual(status, 0, output)
+        self.assertReaches(output, {"beta"})
         self.assertEqual(linted, ALL, output)
-        self.git(self.us, "fetch", "-q", "origin")
-        self.commit(self.us, {"crates/beta/src/body.in": self.BODY}, "body")
-        status, output, linted = self.push(lose_race=True)
-        self.assertNotEqual(status, 0, output)
-        self.assertEqual(linted, {"beta"}, output)
+        self.assertNotIn("not recorded", output)
         status, output, linted = self.push()
         self.assertEqual(status, 0, output)
         self.assertEqual(linted, set(), output)
@@ -1001,7 +1050,7 @@ class PushGateTests(PushGateFixture, unittest.TestCase):
         hook = config["repos"][0]["hooks"][0]
         hook["entry"] = hook["entry"].replace("bash -c '\n", "bash -c '\n# an edited entry\n", 1)
         self.assertIn("an edited entry", hook["entry"])
-        # A beta change too, so a narrowed run would be visible as {beta}.
+        # A beta change too, so a run reaching only {beta} would say so.
         self.other_pushes(
             {
                 ".pre-commit-config.yaml": yaml.safe_dump(config, sort_keys=False),
@@ -1185,8 +1234,8 @@ RUNTIME_PATH = (
 )
 
 
-class RetryNarrowingTests(PushGateFixture, unittest.TestCase):
-    """A retry after a clean rebase or merge lints only the incoming change, in the repository's shape.
+class RetryReachTests(PushGateFixture, unittest.TestCase):
+    """A retry after a clean rebase or merge reaches only the incoming change, in the repository's shape.
 
     The default fixture lacks two things the repository has, and each made
     every retry lint about as much as the whole workspace (issue #688):
@@ -1195,7 +1244,10 @@ class RetryNarrowingTests(PushGateFixture, unittest.TestCase):
     dev-depends on `beta` while `eta` depends on `zeta`, an edge the closure
     followed on to `eta`. An incoming change to `beta` selects `beta` and
     `zeta`, whose tests compile it; it selected four of the seven members,
-    which the promotion share turns into the whole workspace.
+    which the promotion share turns into the whole workspace. (The retry
+    then lints the whole workspace anyway, which on the warm target
+    directory re-checks only what the change reaches; what these pin is
+    that the change is read as reaching only those.)
     """
 
     def seed_overrides(self) -> dict[str, str]:
@@ -1213,23 +1265,23 @@ class RetryNarrowingTests(PushGateFixture, unittest.TestCase):
 
     INCOMING = {"crates/beta/src/body.in": "pub fn value() -> i32 {\n    3\n}\n"}
 
-    def test_a_clean_rebase_retry_lints_only_the_incoming_crate_and_its_test_users(self) -> None:
+    def test_a_clean_rebase_retry_reaches_only_the_incoming_crate_and_its_test_users(self) -> None:
         self.change_ours_and_lose_the_race()
         self.other_pushes(self.INCOMING)
         self.rebase_onto_remote()
-        status, output, linted = self.push()
+        status, output, _ = self.push()
         self.assertEqual(status, 0, output)
-        self.assertEqual(linted, {"beta", "zeta"}, output)
+        self.assertReaches(output, {"beta", "zeta"})
 
-    def test_a_clean_merge_retry_lints_only_the_incoming_crate_and_its_test_users(self) -> None:
+    def test_a_clean_merge_retry_reaches_only_the_incoming_crate_and_its_test_users(self) -> None:
         self.change_ours_and_lose_the_race()
         self.other_pushes(self.INCOMING)
         self.git(self.us, "pull", "-q", "--no-rebase", "--no-edit")
-        status, output, linted = self.push()
+        status, output, _ = self.push()
         self.assertEqual(status, 0, output)
-        self.assertEqual(linted, {"beta", "zeta"}, output)
+        self.assertReaches(output, {"beta", "zeta"})
 
-    def test_a_merge_retry_narrows_when_the_remote_moved_again_before_the_push(self) -> None:
+    def test_a_merge_retry_is_read_when_the_remote_moved_again_before_the_push(self) -> None:
         # The remote's new tip is not in our clone, so prek reports the base
         # of our oldest commit not yet pushed as the remote side, not the tip we
         # merged; the merge's own parent still is that tip.
@@ -1237,9 +1289,9 @@ class RetryNarrowingTests(PushGateFixture, unittest.TestCase):
         self.other_pushes(self.INCOMING)
         self.git(self.us, "pull", "-q", "--no-rebase", "--no-edit")
         self.other_pushes({"docs/notes.md": "Another session's notes.\n"})
-        status, output, linted = self.push()
+        status, output, _ = self.push()
         self.assertNotEqual(status, 0, "the remote moved, so git rejects the push after the hook")
-        self.assertEqual(linted, {"beta", "zeta"}, output)
+        self.assertReaches(output, {"beta", "zeta"})
         self.assertIn("clean merge of", output)
 
 
@@ -1267,14 +1319,15 @@ class DecisionReportTests(PushGateFixture, unittest.TestCase):
         self.assertIn("-> whole workspace", output)
         self.assertRegex(output, r"clippy-push-gate: clippy passed on the whole workspace in \d+ s")
 
-    def test_a_narrowed_retry_shows_why_and_what_it_linted(self) -> None:
+    def test_a_retry_shows_why_and_what_the_change_reaches(self) -> None:
         self.change_ours_and_lose_the_race()
         self.other_pushes({"crates/beta/src/lib.rs": "pub fn value() -> i32 {\n    3\n}\n"})
         self.rebase_onto_remote()
         status, output, _ = self.push()
         self.assertEqual(status, 0, output)
         self.assertIn("is the clean merge of", output)
-        self.assertRegex(output, r"clippy-push-gate: clippy passed on 1 package\(s\) in \d+ s")
+        self.assertReaches(output, {"beta"})
+        self.assertRegex(output, r"clippy-push-gate: clippy passed on the whole workspace in \d+ s")
 
     def test_a_skipped_retry_shows_why(self) -> None:
         self.change_ours_and_lose_the_race()
@@ -1289,6 +1342,134 @@ class DecisionReportTests(PushGateFixture, unittest.TestCase):
         status, output, _ = self.push(lose_race=True)
         self.assertNotEqual(status, 0, output)
         self.assertIn("cannot lock ref", output)
+
+
+#: The pre-push hook that fails a push the remote has already moved past.
+REMOTE_TIP_HOOK_ID = "remote-tip-current"
+
+
+class RemoteMovedTests(PushGateFixture, unittest.TestCase):
+    """A push the remote will reject fails in seconds, before the lint, with the repository's hooks.
+
+    git runs the pre-push hook before it sends anything, also when the remote
+    branch moved since our fetch; the lint then ran to completion and the
+    remote rejected the push anyway (issue #688, attempt 1). The
+    `remote-tip-current` hook reads the remote's tip and fails the push when
+    it is not the one git read, and its `fail_fast` stops the hooks after it.
+    """
+
+    def hook_config(self) -> str:
+        config = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"))
+        hooks = [hook for repo in config["repos"] for hook in repo.get("hooks", [])]
+        pre_push = [hook["id"] for hook in hooks if "pre-push" in hook.get("stages", config.get("default_stages", []))]
+        self.assertEqual(pre_push[0], REMOTE_TIP_HOOK_ID, "it must run before every other pre-push hook")
+        wanted = (REMOTE_TIP_HOOK_ID, "clippy-workspace", "clippy-push-gate-report")
+        hooks = [hook for hook in hooks if hook.get("id") in wanted]
+        self.assertEqual([hook["id"] for hook in hooks], list(wanted))
+        self.assertIs(hooks[0].get("fail_fast"), True)
+        return yaml.safe_dump({"repos": [{"repo": "local", "hooks": hooks}]}, sort_keys=False)
+
+    def commit_ours(self) -> None:
+        self.commit(self.us, {"crates/alpha/src/lib.rs": "pub fn value() -> i32 {\n    2\n}\n"}, "our change")
+
+    def assertNotLinted(self, output: str) -> None:
+        self.assertFalse((self.tmp / f"target-{self.pushes}").exists(), output)
+        self.assertNotIn("clippy passed", output)
+
+    def test_a_push_the_remote_moved_past_since_the_fetch_fails_before_the_lint(self) -> None:
+        self.other_pushes({"crates/beta/src/lib.rs": "pub fn value() -> i32 {\n    3\n}\n"})
+        self.commit_ours()
+        remote_tip = self.git(self.other, "rev-parse", "HEAD").stdout.strip()
+        status, output, _ = self.push()
+        self.assertNotEqual(status, 0, output)
+        self.assertIn(f"refs/heads/agents is at {remote_tip[:12]}", output)
+        self.assertIn("git fetch", output)
+        self.assertNotLinted(output)
+
+    def test_after_fetching_and_rebasing_the_push_lints_and_lands(self) -> None:
+        self.other_pushes({"crates/beta/src/lib.rs": "pub fn value() -> i32 {\n    3\n}\n"})
+        self.commit_ours()
+        self.assertNotEqual(self.push()[0], 0)
+        self.rebase_onto_remote()
+        status, output, _ = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertIn("clippy passed", output)
+
+    def test_a_remote_that_moves_after_git_read_it_fails_the_check(self) -> None:
+        # git read the old tip (prek's PRE_COMMIT_FROM_REF), then another
+        # push landed; the remote refuses ours ("cannot lock ref"). The new
+        # tip is in our clone, as a fetch by a sibling workspace sharing the
+        # object store leaves it.
+        old_tip = self.git(self.us, "rev-parse", "HEAD").stdout.strip()
+        self.commit_ours()
+        self.other_pushes({"crates/beta/src/lib.rs": "pub fn value() -> i32 {\n    3\n}\n"})
+        self.git(self.us, "fetch", "-q", "origin")
+        status, output = self.check(PRE_COMMIT_FROM_REF=old_tip)
+        self.assertEqual(status, 1, output)
+        self.assertIn("since git read it", output)
+        status, output = self.check(PRE_COMMIT_FROM_REF=self.git(self.us, "rev-parse", "origin/agents").stdout.strip())
+        self.assertEqual(status, 0, output)
+
+    def check(self, **environ: str) -> tuple[int, str]:
+        """The hook's check alone, with prek's pre-push variables for a push of HEAD to `agents`."""
+
+        env = {
+            **self.env,
+            "PRE_COMMIT_TO_REF": self.git(self.us, "rev-parse", "HEAD").stdout.strip(),
+            "PRE_COMMIT_REMOTE_NAME": "origin",
+            "PRE_COMMIT_REMOTE_URL": str(self.remote),
+            "PRE_COMMIT_REMOTE_BRANCH": "refs/heads/agents",
+            **environ,
+        }
+        gate = self.us / "scripts" / "hooks" / "clippy-push-gate.py"
+        result = self.sh(self.us, sys.executable, str(gate), "remote-tip", check=False, env=env)
+        return result.returncode, result.stdout + result.stderr
+
+    def test_a_tip_fetched_only_by_the_check_for_it_still_fails(self) -> None:
+        # In a partial clone, prek's `git cat-file -e <tip>` fetches the tip
+        # from the promisor remote (the workspace's repro-pool) and reports
+        # it as PRE_COMMIT_FROM_REF, yet git saw it missing and rejects the
+        # push. Here a fetch into another ref stands in for that, by path:
+        # a fetch from `origin` would move origin/agents too.
+        self.commit_ours()
+        self.other_pushes({"crates/beta/src/lib.rs": "pub fn value() -> i32 {\n    3\n}\n"})
+        self.git(self.us, "fetch", "-q", str(self.remote), "agents:refs/pool/agents")
+        tip = self.git(self.us, "rev-parse", "refs/pool/agents").stdout.strip()
+        status, output = self.check(PRE_COMMIT_FROM_REF=tip)
+        self.assertEqual(status, 1, output)
+        self.assertIn(f"is at {tip[:12]}, a commit this clone had not fetched", output)
+
+    def test_an_unreachable_remote_does_not_fail_the_push(self) -> None:
+        self.commit_ours()
+        status, output = self.check(PRE_COMMIT_REMOTE_URL=str(self.tmp / "missing.git"))
+        self.assertEqual(status, 0, output)
+        self.assertIn("cannot read", output)
+
+    def test_a_fast_forward_push_and_a_new_branch_go_through(self) -> None:
+        self.commit_ours()
+        status, output, _ = self.push()
+        self.assertEqual(status, 0, output)
+        self.other_pushes({"crates/beta/src/lib.rs": "pub fn value() -> i32 {\n    3\n}\n"})
+        status, output, _ = self.push(args=("origin", "HEAD:refs/heads/topic"))
+        self.assertEqual(status, 0, output)
+
+    def test_a_force_push_over_a_tip_we_pushed_goes_through(self) -> None:
+        self.commit_ours()
+        self.assertEqual(self.push(args=("origin", "HEAD:refs/heads/topic"))[0], 0)
+        self.git(self.us, "commit", "-q", "--amend", "-m", "our change, reworded")
+        status, output, _ = self.push(args=("--force", "origin", "HEAD:refs/heads/topic"))
+        self.assertEqual(status, 0, output)
+
+    def test_a_deliberate_force_push_over_an_unfetched_tip_skips_the_check_by_name(self) -> None:
+        self.other_pushes({"crates/beta/src/lib.rs": "pub fn value() -> i32 {\n    3\n}\n"})
+        self.commit_ours()
+        status, output, _ = self.push(args=("--force", "origin", "HEAD:refs/heads/agents"))
+        self.assertNotEqual(status, 0, output)
+        self.assertIn(f"SKIP={REMOTE_TIP_HOOK_ID}", output)
+        status, output, _ = self.push(
+            args=("--force", "origin", "HEAD:refs/heads/agents"), extra_env={"SKIP": REMOTE_TIP_HOOK_ID}
+        )
+        self.assertEqual(status, 0, output)
 
 
 class StalePlatformCheckoutTests(unittest.TestCase):

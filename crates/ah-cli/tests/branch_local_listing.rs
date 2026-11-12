@@ -34,6 +34,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 #[path = "common/env_snapshot.rs"]
 mod env_snapshot;
 
@@ -103,7 +104,7 @@ fn ah_command() -> Command {
 }
 
 fn run_ah(args: &[&str]) -> Output {
-    ah_command().args(args).output().unwrap_or_else(|error| {
+    ah_command().args(args).reliable_output().unwrap_or_else(|error| {
         panic!("failed to run `ah {}`: {error}", args.join(" "));
     })
 }

@@ -10,6 +10,7 @@
 //! - GitAssertions: Check git commit messages
 //! - AcpAssertions: Check ACP session results (stop_reason, usage)
 
+use ah_process_output::ReliableOutput;
 use ah_scenario_format::{
     AcpAssertions, AcpSessionAssertion, AssertionData, FilesystemAssertions, GitAssertions,
     GitCommitAssertion, JsonAssertions, JsonFileAssertion, TextAssertions,
@@ -302,7 +303,7 @@ impl AssertionRunner {
             .arg("log")
             .arg("-1")
             .arg("--pretty=%B")
-            .output()
+            .reliable_output()
             .with_context(|| format!("Failed to execute git command in {:?}", repo_path))?;
 
         if !output.status.success() {

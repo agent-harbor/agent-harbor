@@ -28,6 +28,15 @@
 //!   per-target-day buckets) and `delegated_agent_cost_ledger`
 //!   (monthly accumulator).  See the migration
 //!   `20260611000001_add_delegated_agent_quota_state.up.sql`.
+//! - Cost accounting is shared with the fleet: an LLM turn of a
+//!   delegated agent is recorded in the spend ledger that coding
+//!   sessions and Manager loops record into
+//!   (`ah_local_db::SpendLedgerStore`; Spend-Circuit-Breakers M2), through
+//!   [`QuotaGate::record_llm_turn`].  The agent's turns form one ledger
+//!   campaign (`ah_local_db::delegated_agent_spend_campaign`), and its
+//!   monthly cost is that campaign's `monthly` rollup in cents (rounded
+//!   up), plus anything the pre-ledger cents ledger holds for the month
+//!   ([`QuotaStore::add_cost_cents`]).
 //! - Persistent pause flag: a `paused_due_to_cost_budget` boolean on
 //!   the agent row makes a cost-budget exhaustion durable across
 //!   process restarts.
@@ -45,7 +54,7 @@
 use std::sync::Arc;
 
 use ah_domain_types::delegated_agent::DelegatedAgent;
-use ah_local_db::DelegatedAgentsStore;
+use ah_local_db::{DelegatedAgentTurn, DelegatedAgentsStore, SpendRecordOutcome};
 use ah_notification_routing::{
     ContentFormat, NewNotification, NotificationKind, NotificationPayload, NotificationRecipient,
     NotificationRouter, NotificationSource, Trust, Urgency,
@@ -274,6 +283,17 @@ pub trait QuotaStore: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<i64, QuotaError>;
 
+    /// Record one settled LLM turn of the agent in the spend ledger.
+    /// Returns whether it was new: a replayed `(session_id,
+    /// request_id)` is recorded once and returns `false`.  Its cost then
+    /// counts in [`Self::read_cost_total_cents`] for the month.
+    async fn record_llm_turn(
+        &self,
+        org_id: &str,
+        agent_id: &str,
+        turn: &DelegatedAgentTurn,
+    ) -> Result<bool, QuotaError>;
+
     /// Flip the `paused_due_to_cost_budget` flag on the agent row.
     /// Idempotent.
     async fn set_paused_due_to_cost_budget(
@@ -352,6 +372,20 @@ impl QuotaStore for StoreBackedQuotaStore {
         store
             .add_cost_cents(org_id, agent_id, period_month, cents, now)
             .await
+            .map_err(|e| QuotaError::Storage(e.to_string()))
+    }
+
+    async fn record_llm_turn(
+        &self,
+        org_id: &str,
+        agent_id: &str,
+        turn: &DelegatedAgentTurn,
+    ) -> Result<bool, QuotaError> {
+        let store = DelegatedAgentsStore::new(self.pool.as_ref());
+        store
+            .record_llm_turn_spend(org_id, agent_id, turn)
+            .await
+            .map(|outcome| matches!(outcome, SpendRecordOutcome::Recorded { .. }))
             .map_err(|e| QuotaError::Storage(e.to_string()))
     }
 
@@ -796,6 +830,44 @@ impl<S: QuotaStore> QuotaGate<S> {
             .await?;
         Ok(())
     }
+
+    /// Post-turn cost settlement.  Called by the runtime when one of the
+    /// agent's LLM completions finishes: records the turn in the shared
+    /// spend ledger ([`QuotaStore::record_llm_turn`]), then re-reads the
+    /// month's total.  When the total has reached the configured budget,
+    /// flips `paused_due_to_cost_budget` (and notifies the operator once)
+    /// and returns the reject the next inbound or outbound will see; the
+    /// turn itself already ran, so nothing is undone.  A replayed turn
+    /// adds nothing.  FAILS CLOSED: a storage error surfaces as `Err`.
+    pub async fn record_llm_turn(
+        &self,
+        agent: &DelegatedAgent,
+        org_id: &str,
+        turn: &DelegatedAgentTurn,
+        now: DateTime<Utc>,
+    ) -> Result<QuotaDecision, QuotaError> {
+        self.store.record_llm_turn(org_id, &agent.id, turn).await?;
+        let budget = Self::budget_cents(agent);
+        if budget <= 0 {
+            return Ok(QuotaDecision::Allow);
+        }
+        let current = self
+            .store
+            .read_cost_total_cents(org_id, &agent.id, &month_bucket_key(now))
+            .await?;
+        if current < budget {
+            return Ok(QuotaDecision::Allow);
+        }
+        if !agent.paused_due_to_cost_budget {
+            self.flip_pause_and_notify(agent, org_id, budget, current, now).await;
+        }
+        Ok(QuotaDecision::Reject {
+            reason: QuotaRejectReason::MonthlyCostBudgetExhausted {
+                limit_cents: budget,
+                current_cents: current,
+            },
+        })
+    }
 }
 
 /// Build the `NewNotification` body for a cost-budget exhaustion
@@ -896,6 +968,10 @@ pub struct InMemoryQuotaStore {
 struct InMemoryQuotaState {
     counters: std::collections::HashMap<(String, String, String, String), u64>,
     cost: std::collections::HashMap<(String, String, String), i64>,
+    /// Spend-ledger turns, microdollars per (org, agent, `YYYY-MM`), and
+    /// the `(session_id, request_id)` keys already recorded.
+    turn_microdollars: std::collections::HashMap<(String, String, String), u64>,
+    recorded_turns: std::collections::HashSet<(String, String)>,
     paused: std::collections::HashMap<(String, String), bool>,
 }
 
@@ -1003,15 +1079,36 @@ impl QuotaStore for InMemoryQuotaStore {
     ) -> Result<i64, QuotaError> {
         self.check_storage_error()?;
         let inner = self.inner.lock().unwrap();
-        Ok(inner
-            .cost
-            .get(&(
-                org_id.to_string(),
-                agent_id.to_string(),
-                period_month.to_string(),
-            ))
-            .copied()
-            .unwrap_or(0))
+        let key = (
+            org_id.to_string(),
+            agent_id.to_string(),
+            period_month.to_string(),
+        );
+        // The same rule as the store-backed ledger: turns in cents rounded
+        // up, plus the cents ledger.
+        let turns = inner.turn_microdollars.get(&key).copied().unwrap_or(0).div_ceil(10_000);
+        Ok(inner.cost.get(&key).copied().unwrap_or(0) + turns as i64)
+    }
+
+    async fn record_llm_turn(
+        &self,
+        org_id: &str,
+        agent_id: &str,
+        turn: &DelegatedAgentTurn,
+    ) -> Result<bool, QuotaError> {
+        self.check_storage_error()?;
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.recorded_turns.insert((turn.session_id.clone(), turn.request_id.clone())) {
+            return Ok(false);
+        }
+        let month = DateTime::<Utc>::from_timestamp_millis(turn.recorded_at_ms)
+            .map(month_bucket_key)
+            .ok_or_else(|| QuotaError::Storage("turn time out of range".into()))?;
+        *inner
+            .turn_microdollars
+            .entry((org_id.to_string(), agent_id.to_string(), month))
+            .or_insert(0) += turn.cost_microdollars.unwrap_or(0);
+        Ok(true)
     }
 
     async fn add_cost_cents(

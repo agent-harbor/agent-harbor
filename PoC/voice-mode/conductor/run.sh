@@ -5,7 +5,7 @@
 # The conductor (README.md): mic -> VAD/Smart Turn -> talker + STT -> brain notes.
 #   ./run.sh                                  talker ws://127.0.0.1:8770, brain :8787, STT auto
 #   ./run.sh --talker openai                  OpenAI Realtime (OPENAI_API_KEY)
-#   ./run.sh --talker gemini                  Gemini Live (GEMINI_API_KEY, else the Keychain key: ../keys/README.md)
+#   ./run.sh --talker gemini                  Gemini Live (the dev-credentials key file: ../keys/README.md)
 #   ./run.sh --fake-talker [...]              start fake_talker.py on a free port and use it
 #   ./run.sh --fake-talker --test             silent file-mode scenarios (generated WAVs)
 #   ./run.sh --input-wav q.wav [--input-wav q2.wav] [--output-wav out.wav] [--barge-in-after 1.5]
@@ -43,10 +43,10 @@ for a in "$@"; do
   esac
 done
 
-# --talker gemini without GEMINI_API_KEY / GOOGLE_API_KEY in the environment:
-# load the key `just voice-gemini-key-setup` sealed in the Keychain
-# (../keys/gemini-key.sh, VMP-M8). It reaches conductor.py only through the
-# environment.
+# --talker gemini: export GEMINI_API_KEY from the dev-credentials key file,
+# its only source (../keys/gemini-key.sh, VMP-M8; a key already in the
+# environment is replaced). It reaches conductor.py only through the
+# environment; a missing or unsafe file stops the run before anything starts.
 PREV=""
 for a in ${ARGS[@]+"${ARGS[@]}"}; do
   if [[ "$a" == --talker=gemini || ("$PREV" == --talker && "$a" == gemini) ]]; then

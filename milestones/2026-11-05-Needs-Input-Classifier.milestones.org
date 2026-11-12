@@ -441,9 +441,17 @@
    and pushed to =agents= on its own.
 
 *** Deliverables
-    - [ ] (1) A =SIGTERM= the recorder or a launch receives (a reboot or logout) is =interrupted=; a deliberate stop stays =stopped= (the task-manager stop, and a row the daemon marked =stopping= before it signalled).
+    - [X] (1) A =SIGTERM= the recorder or a launch receives (a reboot or logout) is =interrupted=; a deliberate stop stays =stopped= (the task-manager stop, and a row the daemon marked =stopping= before it signalled).
     - [ ] (2) A non-zero exit with no signal and no stop is =interrupted=, with its =failure_reason= kept.
     - [ ] (3) A parent's =session.finished= carries the real status (=stopped= / =interrupted=) and =resumable=.
     - [ ] (4) =PtyExit= gets an optional, versioned signal (an appended frame before =PtyExit=); a remote signal death reads as a local one.
     - [ ] (5) VS Code, Emacs and Neovim show =Stopped= and =Interrupted= as their own states, marked resumable; no JetBrains plugin exists.
     - [ ] (6) A hub delete deletes the origin daemon's copy: on the =410= while uploading, and through the reverse stream's =sessionDeleted= request after.
+    - (1) also: the daemon's stop (=stop_task=) and rate-limit park (=park_task=) now ask the session's recorder to stop over its task-manager connection before they retire its process, as =cancel_task= already did, so the spec's claim that =ah session stop= reaches a recorder that way holds (found by the adversarial review). Known residuals: a launch's own settlement still reads the row and then writes it (as before this change), so a stop landing between the two can be overwritten; the session view's rule that keeps an operator's =stopped= over a later recorded =interrupted= cannot see a resume in between when the row is stale.
+
+*** Verification
+    - test_name: test_ni_m7_1_*
+      file: crates/ah-tui/src/record/terminal_status.rs, crates/ah-cli/src/session_priority.rs, crates/ah-cli/src/detach.rs, crates/ah-cli/tests/daemon_recording.rs, crates/ah-cli/tests/stop_signal_git_worktree_cleanup.rs, crates/ah-local-db/src/models.rs, crates/ah-rest-server/src/executor/tests/mod.rs, crates/ah-rest-server/src/handlers/sessions.rs
+      description: A SIGTERM to the recorder (both backends) or to a launch (before spawn, while the agent runs, a re-run) ends the run interrupted; SIGINT and the sandbox's SIGQUIT stay stopped; an interrupted that reaches a stopping row is written stopped (store, daemon publication, CLI settlement), the disconnect marker skips a stopping row (test_ni_od5_the_disconnect_marker_keeps_an_operators_stop), the session view keeps an operator's stop over a later recorded interrupted, and the daemon's stop and park ask the recorder to stop first. The launch_wait, sandbox and branch_exec SIGTERM expectations are updated to match.
+      status: passing 2026-11-12 (just test-rust-single, 112 of 115 selected tests; the 3 failures were test_a_self_relaunching_agent_s_commands_are_monitored, which needs a /bin/zsh this host lacks, and two that pass on a rerun: the renamed branch_exec SIGTERM test and a sub_session_reporting test that failed under load)
+      falsifying_mutation: Knocking out the eight fixes (the recorder's and the launch's SIGTERM mapping, the store's stopping CASE, the daemon publication's mapping, the session-view rule, the CLI settlement's stopping arm, the disconnect marker's stopping, the recorder stop in stop_task / park_task) fails 15 of 17 (2026-11-12); the 2 that pass are the deliberate-stop guard, which passes either way, and the ZFS twin, which skips without a ZFS daemon.

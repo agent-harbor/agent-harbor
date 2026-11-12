@@ -11,6 +11,7 @@ use crate::display_session::DisplaySession;
 use crate::provider_discovery::Provider;
 use ah_agents::llm_credentials::{self, AgentCredential};
 use ah_config_types::ask::ThinkingLevel;
+use ah_process_output::ReliableOutput;
 use anyhow::Result;
 use std::process::Command;
 use std::sync::Arc;
@@ -674,7 +675,7 @@ async fn run_agent_command(
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .output()
+            .reliable_output()
             .map_err(|e| anyhow::anyhow!("Failed to run {}: {}", command, e))?;
 
         if !output.status.success() {

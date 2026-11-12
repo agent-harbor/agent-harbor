@@ -33,6 +33,7 @@
 
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -147,7 +148,7 @@ if (!isMainThread) {
         .arg(&script)
         .arg(&parser)
         .arg(root.join("milestones"))
-        .output()
+        .reliable_output()
         .expect("run node; it is a prerequisite of the loop drivers this parser serves");
 
     assert!(

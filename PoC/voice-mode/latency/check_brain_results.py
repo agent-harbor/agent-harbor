@@ -30,6 +30,9 @@ It fails (exit 1, one line per problem) unless:
   facts;
 - every answering turn has model telemetry, and its model, tool, hook and
   other times add up to its wall time;
+- no run's brain turn is a provider usage-limit refusal
+  (brain_bench.run_limit, by way of brain_bench.measurement_reasons): such a
+  run failed outright, it is not an unanswered result;
 - the markdown next to the JSON has the validity section and a summary row
   per case, and the README links it.
 It prints the first useful event per case, late against early.

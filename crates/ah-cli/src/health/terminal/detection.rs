@@ -159,12 +159,13 @@ fn read_process_command(pid: u32) -> Option<(String, Option<std::path::PathBuf>)
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn read_command_via_ps(pid: u32) -> Option<String> {
+    use ah_process_output::ReliableOutput;
     let output = Command::new("ps")
         .arg("-p")
         .arg(pid.to_string())
         .arg("-o")
         .arg("comm=")
-        .output()
+        .reliable_output()
         .ok()?;
 
     if !output.status.success() {

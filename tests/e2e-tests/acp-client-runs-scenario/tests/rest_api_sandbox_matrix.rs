@@ -194,6 +194,7 @@ use acp_client_runs_scenario::test_filesystem_detection::{
 };
 use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness, TestState};
 use ah_config_types::sandbox::{SandboxConfig, stable_test_sandbox_config};
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result};
 use ci_skip_tracker::skip_in_ci_result;
 use std::path::{Path, PathBuf};
@@ -293,7 +294,7 @@ fn init_git_repo(path: &Path) -> Result<()> {
     let status = Command::new("git")
         .args(["init"])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to run git init")?;
 
     if !status.status.success() {
@@ -307,26 +308,26 @@ fn init_git_repo(path: &Path) -> Result<()> {
     Command::new("git")
         .args(["config", "user.email", "test@test.local"])
         .current_dir(path)
-        .output()?;
+        .reliable_output()?;
 
     Command::new("git")
         .args(["config", "user.name", "Test User"])
         .current_dir(path)
-        .output()?;
+        .reliable_output()?;
 
     Command::new("git")
         .args(["config", "commit.gpgsign", "false"])
         .current_dir(path)
-        .output()?;
+        .reliable_output()?;
 
     // Create initial commit
     std::fs::write(path.join("README.md"), "# Test Repository\n")?;
-    Command::new("git").args(["add", "."]).current_dir(path).output()?;
+    Command::new("git").args(["add", "."]).current_dir(path).reliable_output()?;
 
     Command::new("git")
         .args(["commit", "-m", "Initial commit"])
         .current_dir(path)
-        .output()?;
+        .reliable_output()?;
 
     Ok(())
 }
@@ -708,11 +709,11 @@ async fn test_rest_api_working_copy_mode_git_worktree() -> Result<()> {
     Command::new("git")
         .args(["add", "protected.txt"])
         .current_dir(temp_dir.path())
-        .output()?;
+        .reliable_output()?;
     Command::new("git")
         .args(["commit", "-m", "Add protected file"])
         .current_dir(temp_dir.path())
-        .output()?;
+        .reliable_output()?;
     assert!(
         !temp_dir.path().join(".seed_file").exists(),
         "this regression must exercise an isolated write scenario without matrix seed data"
@@ -1072,7 +1073,7 @@ async fn test_rest_api_combined_git_worktree_with_sandbox() -> Result<()> {
         let branch_output = Command::new("git")
             .args(["branch", "-M", "main"])
             .current_dir(temp_dir.path())
-            .output()
+            .reliable_output()
             .context("rename combined sandbox test branch to main")?;
         diagnostics.push(format!(
             "git_branch_status={:?}\ngit_branch_stdout={}\ngit_branch_stderr={}",
@@ -1090,7 +1091,7 @@ async fn test_rest_api_combined_git_worktree_with_sandbox() -> Result<()> {
         let add_output = Command::new("git")
             .args(["add", "."])
             .current_dir(temp_dir.path())
-            .output()
+            .reliable_output()
             .context("stage combined sandbox source fixture")?;
         diagnostics.push(format!(
             "git_add_status={:?}\ngit_add_stdout={}\ngit_add_stderr={}",
@@ -1103,7 +1104,7 @@ async fn test_rest_api_combined_git_worktree_with_sandbox() -> Result<()> {
         let commit_output = Command::new("git")
             .args(["commit", "-m", "Add source files"])
             .current_dir(temp_dir.path())
-            .output()
+            .reliable_output()
             .context("commit combined sandbox source fixture")?;
         diagnostics.push(format!(
             "git_commit_status={:?}\ngit_commit_stdout={}\ngit_commit_stderr={}",
@@ -1238,7 +1239,7 @@ async fn test_rest_api_combined_git_worktree_with_sandbox() -> Result<()> {
                     let status_output = Command::new("git")
                         .args(["status", "--porcelain=v1", "--untracked-files=all"])
                         .current_dir(temp_dir.path())
-                        .output()
+                        .reliable_output()
                         .context("inspect source repository after sandboxed scenario")?;
                     diagnostics.push(format!(
                         "git_status_status={:?}\ngit_status_stdout={}\ngit_status_stderr={}",
@@ -2038,11 +2039,14 @@ async fn test_rest_api_fs_verification_comprehensive() -> Result<()> {
     std::fs::write(temp_dir.path().join("protected.txt"), protected_content)?;
 
     // Commit seeded files so they're part of the repo
-    Command::new("git").args(["add", "."]).current_dir(temp_dir.path()).output()?;
+    Command::new("git")
+        .args(["add", "."])
+        .current_dir(temp_dir.path())
+        .reliable_output()?;
     Command::new("git")
         .args(["commit", "-m", "Add seed files"])
         .current_dir(temp_dir.path())
-        .output()?;
+        .reliable_output()?;
 
     let scenario_path = scenarios_dir().join("fs_verification/write_marker.yaml");
     if !scenario_path.exists() {

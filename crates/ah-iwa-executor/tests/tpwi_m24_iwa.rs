@@ -29,6 +29,7 @@ use ah_iwa_executor::monitor::{
 use ah_iwa_executor::swbn::{self, SignedWebBundleId};
 use ah_iwa_executor::test_support::{IwaFixture, fixture_root_hash};
 use ah_native_root::log::LogCheckpoint;
+use ah_process_output::ReliableOutput;
 use ed25519_dalek::SigningKey;
 
 /// The milestone's canonical bundle, built from fixed inputs.
@@ -118,7 +119,7 @@ fn rebuild_in_a_child_process() -> (String, usize, String) {
             "--nocapture",
         ])
         .env(EMIT_ENV, "1")
-        .output()
+        .reliable_output()
         .expect("the test binary re-execs");
     assert!(
         output.status.success(),
@@ -166,7 +167,7 @@ fn nix_store_paths(bytes: &[u8], runs: usize) -> Option<Vec<String>> {
         let output = std::process::Command::new(&nix)
             .args(["store", "add-path", "--name", "ah-byos-executor.swbn"])
             .arg(&file)
-            .output()
+            .reliable_output()
             .expect("nix runs");
         if !output.status.success() {
             return None;

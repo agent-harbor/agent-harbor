@@ -23,6 +23,7 @@ use crate::parallel_query::{self, QueryConfig};
 use crate::provider_discovery::{self, SelectionMode};
 use ah_config_types::ask::ThinkingLevel;
 use ah_config_types::bundles::BundlesConfig;
+use ah_process_output::ReliableOutput;
 // The convergence floors have ONE home. This module is the gate that WRITES
 // `:status: completed` into the git-tracked ledger `ah plan`'s admission gate
 // reads, so a floor restated here — as a literal `2`, or as a streak rule with
@@ -4323,7 +4324,7 @@ fn infer_refinement_repo_root(project_dir: &Path) -> Result<PathBuf> {
     let output = std::process::Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(project_dir)
-        .output()
+        .reliable_output()
         .with_context(|| {
             format!(
                 "failed to locate git repository root for refinement project {}",
@@ -5735,7 +5736,7 @@ fn default_git_commit(repo: &Path, message: &str, paths: &[&Path]) -> Result<Str
     let output = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(repo)
-        .output()
+        .reliable_output()
         .context("failed to run git rev-parse HEAD")?;
     if !output.status.success() {
         anyhow::bail!("git rev-parse HEAD failed in {}", repo.display());
@@ -5931,6 +5932,7 @@ fn launch_apply_agent(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     use std::sync::{Arc, Mutex};
 
     fn write_spec_test_log(test_name: &str, contents: &str) -> PathBuf {
@@ -9495,7 +9497,7 @@ write-off transition.\n";
     fn git_output(repo: &Path, args: &[&str]) -> String {
         use std::process::Command;
 
-        let output = Command::new("git").args(args).current_dir(repo).output().unwrap();
+        let output = Command::new("git").args(args).current_dir(repo).reliable_output().unwrap();
         assert!(output.status.success(), "git {:?} failed", args);
         String::from_utf8(output.stdout).unwrap().trim().to_string()
     }
