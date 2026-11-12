@@ -209,7 +209,7 @@ fn provider_error(operation: &str, error: impl std::fmt::Display) -> Error {
 /// Harbor must not spawn it on demand (a non-root user cannot bind that
 /// root-owned path); it points the operator at the service instead of failing
 /// with an opaque supervisor-spawn error.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 fn macos_daemon_not_running_error(system_socket: &std::path::Path) -> Error {
     Error::provider(format!(
         "the AgentHarborFS daemon is not running: no socket at {}. On macOS the \

@@ -204,6 +204,7 @@ impl LaunchFixture {
     }
 
     /// [`Self::launch`] with `extra` environment variables set.
+    #[cfg(unix)]
     fn launch_with_env(
         &self,
         log: &mut TestLog,

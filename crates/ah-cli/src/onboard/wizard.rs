@@ -3808,8 +3808,10 @@ mod tests {
     //   all detection asks of an installed agent.
 
     /// Restores every environment variable a test changed, whatever it asserts.
+    #[cfg(unix)]
     struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
 
+    #[cfg(unix)]
     impl EnvGuard {
         fn set(pairs: &[(&'static str, &std::path::Path)]) -> Self {
             let saved = pairs.iter().map(|(key, _)| (*key, std::env::var_os(key))).collect();
@@ -3820,6 +3822,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for EnvGuard {
         fn drop(&mut self) {
             for (key, value) in &self.0 {
@@ -3950,6 +3953,7 @@ mod tests {
     }
 
     /// A persistent session cookie for `domain`, valid far into the future.
+    #[cfg(unix)]
     fn session_cookie(domain: &str, name: &str) -> browser_credentials_migration::Cookie {
         use browser_credentials_migration::{Cookie, CookieExpiry, CookieValue, SameSite};
         Cookie {
