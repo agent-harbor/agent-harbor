@@ -820,7 +820,9 @@ the operator's review. Which names are suggested now and what must happen
 before onboarding ships, and the treatment of a name the user types, were
 decided 2026-11-04 by Zahary Karadjov (MN-Q17, MN-Q16). The table of admitted
 names by category and the list of names kept out were added with MN-Q18,
-decided 2026-11-06 by Zahary Karadjov._
+decided 2026-11-06 by Zahary Karadjov. The Harby entry among the names kept
+out records the ranking the operator asked for on 2026-11-12, measured
+against the approved bar._
 
 Onboarding offers the user a large set of suggested names, not a handful. A
 name enters the pool only by being measured as follows; the prototype's
@@ -872,7 +874,7 @@ admitted name had a false alarm on other names' clips. The prototype's
 `PoC/voice-mode/wake-and-voice-id/name-selection.md` keeps the raw reports and
 the commands that reproduce them.
 
-<!-- cspell:words Electra Draco Argus Caspian Marbles Rufus Cedric Leopold Silas Sparrow Sprocket Biscuit Jasper Nestor Lyra Darwin Faraday Volta Fermi Turing Gauss Selene Pallas Ceres Talos Tycho -->
+<!-- cspell:words Electra Draco Argus Caspian Marbles Rufus Cedric Leopold Silas Sparrow Sprocket Biscuit Jasper Nestor Lyra Darwin Faraday Volta Fermi Turing Gauss Selene Pallas Ceres Talos Tycho Harby -->
 
 | Category               | Name    | Syllables | Detected     | Heard        | Real speech  |
 | ---------------------- | ------- | --------- | ------------ | ------------ | ------------ |
@@ -913,6 +915,12 @@ again without new evidence:
 - **False alarms:** Rackham fired 9 times and Galleon 3 times on other names'
   clips; "Harbor" fired 5 times on real speech and was heard as the name in
   10/16 clips.
+- **Harby** (the operator's question of 2026-11-12, ranked with the whole
+  pool and the sound-alikes Harvey and Hardy as confusers): 21/24 detected,
+  but heard as the name in only 4 of 16 clips ("Harvey" 4, "hubby" 3, "hobby"
+  2, "Habi" 1, the name dropped 2), and 6 false alarms on Hardy's clips. It measures
+  worse than Vega in the same run (21/24, 16/16, no false alarm), so it is
+  neither suggested nor a candidate default.
 - **Scientists:** Faraday, Volta, Fermi, Turing, Edison and Gauss all failed
   the bar, so the helpers and scientists category has no scientist yet.
 - **Left out by rule 1 although they met the bar:** Drake (an ordinary word

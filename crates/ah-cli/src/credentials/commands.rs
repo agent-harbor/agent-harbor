@@ -1108,7 +1108,78 @@ pub(crate) fn credentials_config_for(config: &ConfigResult) -> Result<Credential
     if credentials_config.base_config_dir.is_none() {
         credentials_config.base_config_dir = Some(config::base_config_dir(&config.paths));
     }
+
+    refuse_real_credential_store_under_test_harness(&config.paths, &credentials_config)?;
+
     Ok(credentials_config)
+}
+
+/// CRED-AREQ10 (`specs/Credential-Automation.md`), extended to the CLI entry
+/// point `ah_credentials::CredentialsConfig::storage_dir()`'s own guard
+/// cannot see.
+///
+/// That guard only fires on `storage_dir()`'s *fourth* priority branch,
+/// reached only when nothing at all (no `storage_path`, no `AH_HOME`, no
+/// `base_config_dir`) was supplied. [`credentials_config_for`] — every real
+/// `ah credentials`/`ah accounts` invocation's entry point — always supplies
+/// a `base_config_dir` ([`config::base_config_dir`], derived from
+/// config-core's resolved user config path), so it always lands on the
+/// *third* priority instead and never reaches that guard. This was CSTI1's
+/// own documented gap
+/// (`milestones/2026-11-05-Fleet-Credential-Store-Test-Isolation.milestones.org`):
+/// closing it from inside `ah-credentials` itself would need a literal
+/// comparison against the real OS user's home, which that crate cannot reach
+/// without a dependency cycle on `ah-core` (`ah-core` already depends on
+/// `ah-credentials`). No such cycle exists here: `ah-cli` already depends on
+/// both `ah-domain-types` (the harness detection) and `config-core` (the
+/// classification of *why* the user config path resolved where it did), so
+/// the same refusal can be applied at this call site instead.
+///
+/// Refuses exactly when nothing redirected the resolution away from the real,
+/// on-device default: no `credentials.storage-path`, no `AH_HOME`, and
+/// config-core's own reason for `paths`'s user config location is
+/// [`PlatformDefault`][config_core::paths::UserConfigLocationReason::PlatformDefault]
+/// — neither `AH_USER_CONFIG_LOCATION` nor the system config's
+/// `user-config-location` key chose it. That mirrors exactly what
+/// `storage_dir()`'s own guard means by "nothing isolated this call": a
+/// caller that redirected any one of these made a deliberate resolution
+/// decision this does not second-guess, same as the narrower branch.
+fn refuse_real_credential_store_under_test_harness(
+    paths: &config_core::paths::Paths,
+    credentials_config: &CredentialsConfig,
+) -> Result<()> {
+    if !ah_domain_types::test_harness::under_test_harness() {
+        return Ok(());
+    }
+    if std::env::var(ah_credentials::config::REAL_CREDENTIAL_STORE_TEST_OVERRIDE_ENV).as_deref()
+        == Ok(ah_credentials::config::REAL_CREDENTIAL_STORE_TEST_OVERRIDE_SENTINEL)
+    {
+        return Ok(());
+    }
+    if credentials_config.storage_path.is_some() {
+        return Ok(()); // an explicit storage path is a deliberate redirect
+    }
+    if std::env::var("AH_HOME").is_ok_and(|v| !v.is_empty()) {
+        return Ok(()); // AH_HOME already redirects storage_dir() itself
+    }
+    let (_, reason) = config_core::paths::resolve_user_config_path_with_reason(&paths.system);
+    if !matches!(
+        reason,
+        config_core::paths::UserConfigLocationReason::PlatformDefault
+    ) {
+        return Ok(()); // AH_USER_CONFIG_LOCATION / the system key redirected it
+    }
+    anyhow::bail!(
+        "refusing to resolve the real, on-device credential store \
+         (~/.config/agent-harbor/credentials or its platform equivalent) from what looks like a \
+         test/automation harness (CRED-AREQ10, specs/Credential-Automation.md). Nothing isolated \
+         this call: set `credentials.storage-path`, `AH_HOME`, or `AH_USER_CONFIG_LOCATION` so the \
+         real on-device store is never touched by an unattended run. If this run genuinely means to \
+         use the real on-device store, set \
+         `{env}={sentinel}`.",
+        env = ah_credentials::config::REAL_CREDENTIAL_STORE_TEST_OVERRIDE_ENV,
+        sentinel = ah_credentials::config::REAL_CREDENTIAL_STORE_TEST_OVERRIDE_SENTINEL,
+    )
 }
 
 impl CredentialsArgs {

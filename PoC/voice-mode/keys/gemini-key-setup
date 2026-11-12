@@ -40,6 +40,15 @@ Options:
                          (default: zahary-sandbox).
   --no-open              Print the AI Studio URL instead of opening a browser.
 
+The gcloud route first checks, without prompting, that gcloud's login works.
+When it is missing, expired or needs reauthentication, the recipe stops
+before any other gcloud call and asks you to run `gcloud auth login` (or to
+take --route url, which needs no gcloud).
+
+Exit status: 0 when a verified key was sealed; 3 when gcloud's login is
+missing, expired or needs reauthentication (nothing was created or sealed);
+1 on any other failure.
+
 The key is read with hidden input (the gcloud route takes it straight from
 gcloud), verified by listing one model with it in the x-goog-api-key header,
 and only then sealed in your login Keychain as the generic password
@@ -259,12 +268,100 @@ EOF
   fail "no key passed verification after ${paste_attempts} attempts; nothing was sealed"
 }
 
+# Exit status when gcloud's login is missing, expired or needs
+# reauthentication. Distinct from 1 so a caller can tell "log in again, or
+# take the url route" from every other failure; nothing was created or
+# sealed when it is returned.
+EXIT_GCLOUD_LOGIN=3
+
+# Status 0 when gcloud's error output ($1) says its login cannot be used.
+# The phrases are gcloud's own: every error that asks for a new login
+# (googlecloudsdk/core/credentials/exceptions.py, AuthenticationException
+# and ReauthenticationException; store.py, PrintTokenAuthenticationException)
+# ends with "$ gcloud auth login"; a reauthentication gcloud cannot prompt for
+# is "Reauthentication failed. cannot prompt during non-interactive
+# execution." (core/credentials/google_auth_credentials.py); no account at
+# all is "You do not currently have an active account selected.". A
+# here-string, not `printf | grep -q`: under pipefail, grep -q quitting at
+# the first match could leave printf with SIGPIPE and turn a match into a
+# failure.
+gcloud_login_problem() {
+  grep -Eq 'gcloud auth login|Reauthentication failed|cannot prompt during non-interactive|do not currently have an active account|does not have any valid credentials' <<<"$1"
+}
+
+# Stop with EXIT_GCLOUD_LOGIN and say what to do. $1 is the account (may be
+# empty), $2 the step that found the problem, $3 gcloud's error output (may
+# be empty), of which the first line is shown, key strings redacted.
+gcloud_login_stop() {
+  local who="${1:+ for $1}" rerun="just voice-gemini-key-setup --route gcloud" said
+  if [[ "$project" != zahary-sandbox ]]; then
+    rerun="$rerun --project $project"
+  fi
+  # A here-string, not `printf | sed`: sed quits at the first non-blank line,
+  # and under pipefail a printf still writing a long error (gcloud's debug
+  # verbosity, say) would die of SIGPIPE, failing the assignment so that
+  # set -e exits with 141 instead of EXIT_GCLOUD_LOGIN.
+  said="$(sed -n '/[^[:space:]]/{p;q;}' <<<"${3:-}" | redact_key_strings)"
+  if [[ -n "$said" ]]; then
+    printf 'gcloud: %s\n' "$said" >&2
+  fi
+  cat >&2 <<EOF
+
+gcloud cannot use its login${who}: it is missing, has expired or needs
+reauthentication, and this recipe does not prompt for it. Stopped while
+${2}; nothing was created and nothing was sealed. Either log in again
+and run the recipe again:
+
+  gcloud auth login
+  ${rerun}
+
+or take the url route, which needs no gcloud (Google AI Studio):
+
+  just voice-gemini-key-setup --route url
+EOF
+  exit "$EXIT_GCLOUD_LOGIN"
+}
+
+# Check, before any gcloud call that could need a login, that gcloud can get
+# an access token for the active account without prompting
+# (https://cloud.google.com/sdk/gcloud/reference/auth/print-access-token).
+# `gcloud auth list` cannot tell: it reads only the local credential store
+# and shows an account as active after its login has expired or needs
+# reauthentication. print-access-token does what every later call does,
+# loading the credential and refreshing it when the cached access token has
+# expired, so it fails exactly when they would. It cannot prompt: --quiet
+# disables prompts (https://cloud.google.com/sdk/gcloud/reference#--quiet),
+# and stdin is /dev/null, which gcloud's console_io.CanPrompt also requires
+# to be a terminal. The token goes to /dev/null and only stderr is
+# captured, so it never reaches a variable, the screen or a file.
+gcloud_login_check() {
+  local err
+  if err="$(gcloud auth print-access-token --quiet </dev/null 2>&1 >/dev/null)"; then
+    return 0
+  fi
+  if gcloud_login_problem "$err"; then
+    gcloud_login_stop "$1" "checking gcloud's login" "$err"
+  fi
+  printf '%s\n' "$err" >&2
+  fail "gcloud could not get an access token, so its login could not be checked; nothing was created (or choose --route url)"
+}
+
 route_gcloud() {
   local account billing billing_state enabled answer key_id key_name out status attempt
   need gcloud
   account="$(gcloud config get-value account 2>/dev/null || true)"
-  [[ -n "$account" ]] || fail "gcloud has no active account (gcloud auth login), or choose --route url"
-  billing="$(gcloud billing projects describe "$project" --format='value(billingEnabled)' 2>/dev/null || true)"
+  [[ -n "$account" ]] || gcloud_login_stop "" "reading gcloud's active account (there is none)"
+  gcloud_login_check "$account"
+  # The billing state is informational: a failure to read it (no permission
+  # on the billing account, say) shows "unknown", but a login failure stops
+  # here the same way as the check above. stdout and stderr are both
+  # captured, so the state is the line that is exactly True or False.
+  if billing="$(gcloud billing projects describe "$project" --format='value(billingEnabled)' 2>&1)"; then
+    billing="$(printf '%s\n' "$billing" | grep -Ex 'True|true|False|false' | head -n 1 || true)"
+  else
+    gcloud_login_problem "$billing" && gcloud_login_stop "$account" "reading project ${project}'s billing state" "$billing"
+    billing=""
+  fi
   case "$billing" in
   True | true) billing_state="ENABLED" ;;
   False | false) billing_state="not enabled" ;;
@@ -283,6 +380,7 @@ Gemini API free tier applies only to projects without billing.
 EOF
   if ! enabled="$(gcloud services list --enabled --project "$project" \
     --filter="config.name=${API_SERVICE}" --format='value(config.name)' 2>&1)"; then
+    gcloud_login_problem "$enabled" && gcloud_login_stop "$account" "listing project ${project}'s enabled services" "$enabled"
     echo "$enabled" >&2
     fail "could not list the enabled services of project ${project}"
   fi
@@ -314,6 +412,9 @@ EOF
   if ! out="$(gcloud services api-keys create --project "$project" --key-id "$key_id" \
     --display-name "Agent Harbor voice PoC (VMP-M8)" \
     --api-target="service=${API_SERVICE}" 2>&1)"; then
+    # gcloud refreshes the login before it sends the request, so a login
+    # failure here means the key was not created.
+    gcloud_login_problem "$out" && gcloud_login_stop "$account" "creating the key" "$out"
     printf '%s\n' "$out" | redact_key_strings >&2
     fail "gcloud could not create the key"
   fi
