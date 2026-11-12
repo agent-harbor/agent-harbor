@@ -33,9 +33,10 @@ it idles.
 | R2  | `release.terminate`          | A rented executor has been stopped for `fleet.balance.release.stopped` (default 7 days)                                   | `recommend`                                           | Saves money       |
 | 6   | `compute.acquisition_review` | A pool was compute-bound often enough to trigger a review ([Fleet-Economics.md](Fleet-Economics.md#acquisition-reviews))  | `execute` (the review); its recommendations `prepare` | Only what follows |
 | R3  | `release.retire_owned`       | An acquisition review recommends retiring an owned machine ([Fleet-Economics.md](Fleet-Economics.md#acquisition-reviews)) | `recommend`                                           | Saves money       |
+| 7   | `compute.acquire`            | An acquisition review recommends buying, colocating or leasing a machine (FBAL-AREQ9)                                     | `prepare`: a prepared order in an approval request    | Yes               |
 
 Lasting changes to the fleet, such as buying, colocating or leasing machines,
-or retiring one (6, R3), are not generated from a single deficit. An
+or retiring one (6, 7, R3), are not generated from a single deficit. An
 [acquisition review](Fleet-Economics.md#acquisition-reviews) proposes them from
 the balance history, following the workspace's compute acquisition document,
 whose procedures say what agents prepare and what people do. The considerations
@@ -156,6 +157,19 @@ requires `crypto.secure_enclave`, it chooses one and the same
 [attestation](#attestation) applies. The price comes from the adapter when it
 reports one. Otherwise the offer says "price on the provider's page". Auto-stop
 is the adapter's idle policy, which `execute` requires.
+
+### 7. Prepared orders
+
+An acquisition review's recommendation to add compute other than renting
+becomes a prepared order (FBAL-AREQ9): vendor, lines, prices with source and
+date, delivery or hosting details from the workspace's compute acquisition
+document, and an expiry. It is an
+[approval request](../Interactive-Login-Requests.md#approval-requests-apr-areq1apr-areq4)
+needing `spend.approve` (and `legal.approve` for a contract or lease), with a
+surface prepared up to the payment. It completes on the person's confirmation
+or an order confirmation Agent Harbor can verify, and is verified when the
+machine enrolls (row 3). It never goes beyond `prepare`
+([Remedies.md → Spend authority](Remedies.md#spend-authority)).
 
 ## Rental policy
 

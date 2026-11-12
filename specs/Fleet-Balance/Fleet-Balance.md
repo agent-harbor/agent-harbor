@@ -133,6 +133,21 @@ differ (one rents only, one buys for steady demand), the same measurements lead
 to different recommendations, each citing its document. Without a document,
 Agent Harbor reports the measurements and asks for one.
 
+### FBAL-AREQ9: An acquisition recommendation becomes an order a person only has to complete
+
+When an acquisition review recommends buying, colocating or leasing a machine,
+Agent Harbor turns the recommendation into a prepared order: the vendor, the
+lines, each price with its source and date, the delivery or hosting details
+from the workspace's compute acquisition document, and an expiry. The order is
+raised as an approval request
+([Interactive-Login-Requests.md → Approval requests](../Interactive-Login-Requests.md#approval-requests-apr-areq1apr-areq4))
+that needs `spend.approve`, and `legal.approve` for a contract or lease; the
+person completes it on a surface prepared up to the payment. Rationale: the
+operator, 2026-11-12: in agent-driven acquisition the person decides and pays,
+and nothing more where possible. Observed: a review recommending a purchase
+yields one approval request with the order lines; no agent can complete it; it
+is marked verified when a machine matching the order enrolls.
+
 ## Non-Goals
 
 - **Completing payments and placing orders.** Agent Harbor never enters payment

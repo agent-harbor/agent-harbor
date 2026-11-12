@@ -99,7 +99,9 @@ person confirms they have read them before the purchase request opens.
 
 ## The purchase request
 
-A **purchase request** is a durable inbox request, modelled on the
+A **purchase request** is an
+[approval request](../Interactive-Login-Requests.md#approval-requests-apr-areq1apr-areq4)
+for a subscription purchase: a durable inbox request, modelled on the
 `LoginRequest` and built on the same substrate
 ([Interactive-Login-Requests.md → The Login-as-Inbox-Task Model](../Interactive-Login-Requests.md#the-login-as-inbox-task-model)):
 
