@@ -1,0 +1,25 @@
+#+TITLE: There is no approval request for irreversible outward steps other than logins and LLM subscription purchases
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor @ f03bd1a99ec
+  :area: specs/Interactive-Login-Requests.md (APR-AREQ1-APR-AREQ4), specs/Inbox-Prioritization.md § Inbox Items, crates/ah-inbox/src/selector.rs
+  :END:
+
+* Observed
+
+  The inbox has five item kinds (blocked question, ended turn, permission gate,
+  login request, async feedback; =InboxItemKind= in =crates/ah-inbox/src/selector.rs=).
+  Delegated agents' =DraftForApproval= covers outbound chat posts only, and the
+  Fleet Balance purchase request covers LLM subscriptions only. An agent that
+  must send a message to a new counterparty, accept an offer, accept a server
+  transfer token or prepare a payment has no request to raise.
+
+* Expected
+
+  APR-AREQ1-APR-AREQ4: an approval request kind on the login-request
+  substrate, naming the Organizational-Context grant it needs, approved only by
+  a person holding it, with a prepared live surface for steps only the person
+  may perform, and narrow standing approvals for templates and counterparties.

@@ -88,6 +88,19 @@ struct Args {
     #[arg(long)]
     unrestricted: bool,
 
+    /// Exit after this long with no live work: no client connection, no
+    /// spawned child, no AgentHarborFS mount host or interpose supervisor,
+    /// and no unconsumed elevation token. Takes seconds, or a number with an
+    /// `s`, `m`/`min` or `h` suffix.
+    ///
+    /// Only honoured under socket activation, where the service manager
+    /// keeps the socket and starts the unit's current binary on the next
+    /// connection. That is how a package upgrade replaces this daemon without
+    /// stopping it (specs/Daemon-Hot-Upgrades.md, "Privileged Snapshot Daemon
+    /// Replacement").
+    #[arg(long, value_parser = parse_idle_period)]
+    idle_exit_after: Option<std::time::Duration>,
+
     #[command(flatten)]
     logging: ah_logging::CliLoggingArgs,
 }
@@ -361,9 +374,11 @@ async fn main() -> Result<()> {
         info!(
             operation = "start_daemon",
             socket_path = %socket_path.display(),
+            version = env!("CARGO_PKG_VERSION"),
+            idle_exit_after_secs = args.idle_exit_after.map(|period| period.as_secs()),
             "Running in socket mode"
         );
-        run_socket_mode(socket_path, daemon_state, signals).await?;
+        run_socket_mode(socket_path, daemon_state, signals, args.idle_exit_after).await?;
     }
 
     Ok(())
@@ -439,6 +454,44 @@ fn notify_ready() {
     }
 }
 
+/// Tell systemd the daemon is stopping on its own (idle exit), so it does not
+/// count the exit as unexpected.
+#[cfg(unix)]
+fn notify_stopping() {
+    #[cfg(target_os = "linux")]
+    {
+        use libsystemd::daemon::{self, NotifyState};
+        let _ = daemon::notify(false, &[NotifyState::Stopping]);
+    }
+}
+
+/// Parse `--idle-exit-after`: whole seconds, or a whole number with an `s`,
+/// `m`/`min` or `h` suffix (`600`, `600s`, `10m`, `10min`, `1h`). Zero is
+/// refused, because it would exit before the first client could connect.
+fn parse_idle_period(value: &str) -> std::result::Result<std::time::Duration, String> {
+    let value = value.trim();
+    let split = value.find(|c: char| !c.is_ascii_digit()).unwrap_or(value.len());
+    let (digits, unit) = value.split_at(split);
+    let amount: u64 = digits
+        .parse()
+        .map_err(|_| format!("'{value}' is not a duration such as 600, 600s, 10min or 1h"))?;
+    let unit_secs = match unit {
+        "" | "s" => 1,
+        "m" | "min" => 60,
+        "h" => 3600,
+        other => {
+            return Err(format!(
+                "unknown unit '{other}' in '{value}' (use s, m, min or h)"
+            ));
+        }
+    };
+    let secs = amount.checked_mul(unit_secs).ok_or_else(|| format!("'{value}' is too long"))?;
+    if secs == 0 {
+        return Err("the idle period must be longer than zero".to_string());
+    }
+    Ok(std::time::Duration::from_secs(secs))
+}
+
 #[cfg(unix)]
 fn log_shutdown_signal(signal_name: &str) {
     // On Linux, capture enough process context to diagnose unexpected signal
@@ -505,6 +558,7 @@ async fn run_socket_mode(
     socket_path: PathBuf,
     state: Arc<DaemonState>,
     signals: ShutdownSignals,
+    idle_exit_after: Option<std::time::Duration>,
 ) -> Result<()> {
     debug!(operation = "server_init", socket_path = %socket_path.display(), "Initializing daemon server");
 
@@ -513,7 +567,8 @@ async fn run_socket_mode(
         DaemonServer::from_listener(listener, socket_path.clone(), state)
     } else {
         DaemonServer::new(socket_path.clone(), state)?
-    };
+    }
+    .with_idle_exit_after(idle_exit_after);
     debug!(operation = "server_created", socket_path = %socket_path.display(), "Daemon server created successfully");
 
     notify_ready();
@@ -527,6 +582,9 @@ async fn run_socket_mode(
     // polled. Keep that one future alive across ignored SIGHUPs; recreating it
     // would drop the listener and make the next call fail as uninitialized.
     let (serve_result, shutdown_signal) = run_until_shutdown(server.run(), signals).await;
+    if server.exited_idle() {
+        notify_stopping();
+    }
 
     if let Err(error) = &serve_result {
         error!(error = %error, operation = "server_run", "Server error during execution");
@@ -731,5 +789,44 @@ fn combine_results(primary: Result<()>, cleanup: Result<()>, context: &str) -> R
         (Err(primary_error), Err(cleanup_error)) => Err(anyhow!(
             "{context}: primary operation failed: {primary_error}; cleanup failed: {cleanup_error}"
         )),
+    }
+}
+
+#[cfg(test)]
+mod idle_period_tests {
+    use super::parse_idle_period;
+    use std::time::Duration;
+
+    #[test]
+    fn accepts_seconds_and_suffixed_periods() {
+        for (text, secs) in [
+            ("600", 600),
+            ("600s", 600),
+            ("10m", 600),
+            ("10min", 600),
+            ("1h", 3600),
+        ] {
+            assert_eq!(
+                parse_idle_period(text),
+                Ok(Duration::from_secs(secs)),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_zero_unknown_units_and_garbage() {
+        for text in [
+            "0",
+            "0min",
+            "10d",
+            "ten",
+            "",
+            "m",
+            "-5",
+            "99999999999999999999h",
+        ] {
+            assert!(parse_idle_period(text).is_err(), "accepted {text:?}");
+        }
     }
 }

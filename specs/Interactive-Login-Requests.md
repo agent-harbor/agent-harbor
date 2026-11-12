@@ -475,6 +475,62 @@ surface **transports** are kept; their ownership/lifetime moves to the request.
   login-surface engine is pinned to a real system Chromium, so this is always a
   cross-store carry, never an in-place read.
 
+## Approval requests (APR-AREQ1–APR-AREQ4)
+
+Stated by the operator on 2026-11-12. The motivating case: an agent that
+acquires compute for an organization searches markets, writes to sellers and
+hosting providers, and prepares orders, transfers and payments; the person
+only decides, pays and signs. Every such step that cannot be undone needs one
+kind of request the person answers in the inbox. The login request above and
+the Fleet Balance purchase request (`specs/Fleet-Balance/Inference-Remedies.md`
+§ The purchase request) are two cases of it.
+
+### APR-AREQ1: An irreversible outward step an agent prepared waits on a person's approval `[status:approved]`
+
+Before an agent takes a step whose effect outside Agent Harbor cannot be
+undone, it raises an **approval request** and waits for the decision. Such
+steps include sending a message to a counterparty the person has not
+approved, accepting an offer, committing to a seller, accepting a hosting
+provider's server-transfer token, and making a payment the agent prepared.
+The request shows exactly what will happen: the message and its recipient,
+the offer and its terms, the transfer and its price, or the payee, amount and
+reference of the payment. It also shows the evidence the agent gathered
+(captured pages, the thread so far), the session that raised it, and when it
+expires. The person approves, edits and approves (where the step is text), or
+rejects with a reason. Every decision is audited, and the agent resumes with
+it.
+
+### APR-AREQ2: One request substrate for logins, purchases and approvals `[status:approved]`
+
+An approval request is a kind of the durable inbox request this document
+defines for logins: the same lifecycle (`Pending → Completed | Expired |
+Withdrawn`), the same resume through `Session::deliver` or by long-poll, and
+an inbox card. Each request names the
+[Organizational-Context](Organizational-Context.md) category its step needs
+(`publication.approve` for a message to a new counterparty, `spend.approve`
+for an offer or a payment, `legal.approve` for a contract). Only a person
+holding that grant may approve it, and no agent approves a request it or
+another agent raised.
+
+### APR-AREQ3: The person performs the steps that must be theirs, on a prepared surface `[status:approved]`
+
+Paying, entering payment, identity or address details, accepting a transfer
+token in a provider's console, and signing are done by the person. The
+request then carries a live surface prepared up to that step, as the purchase
+request does: Agent Harbor navigates and fills in what it prepared, never
+types into payment, identity or address fields, and does not record the
+surface. Completion is the person's confirmation or a confirmation Agent
+Harbor can verify. Payment details, bank account and card numbers, and
+identity documents never enter an agent's context.
+
+### APR-AREQ4: Standing approvals are narrow, visible and revocable `[status:approved]`
+
+A person can approve a message template for a set of counterparties once, so
+the agent sends further messages from that template to those counterparties
+without a request each time. A standing approval names its template,
+counterparties and expiry, is listed where the person can revoke it, and each
+use of it is audited. Anything outside it raises a request.
+
 ## Cross-References
 
 - [Session-Lifecycle](Session-Lifecycle.md) — the `Session` park/resume seam and
