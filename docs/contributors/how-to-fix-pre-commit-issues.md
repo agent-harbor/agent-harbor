@@ -176,8 +176,14 @@ The pre-commit selection (`scripts/hooks/clippy-scope.py`):
    `git grep --recurse-submodules`, and includes of included files are
    followed. This covers the test helpers several crates share by `#[path]`
    without depending on the crate that owns them.
-3. Every member that depends on a selected one by path (normal, dev or build
-   dependency, any target) is added, transitively.
+3. Every member that depends on a selected one by path as a normal or build
+   dependency (any target) is added, transitively, and then every member
+   that has one of those as a dev-dependency. A dev-dependency ends the
+   chain: only the member's tests, examples and benches compile it, so the
+   library its own dependents compile is unchanged. Following dev edges on
+   tied the core crates into one cycle, and a change to any of them (ah-cli,
+   ah-agents, ah-rest-server, ah-tui, ...) selected the same 106 of 279
+   members (issue #688).
 4. A staged root `Cargo.lock` is compared with the one in `HEAD`, both read
    from git (`HEAD:Cargo.lock` and the index's `:Cargo.lock`). Every `[[package]]` entry the
    commit adds, removes, or changes in version, source, checksum, any other field or
@@ -455,8 +461,13 @@ every passing pre-push lint and decides what the retry lints:
    `rust-toolchain*`, a `Cargo.lock` change it cannot narrow, ...). That
    selection counts `.rs` and `Cargo.toml` paths only, so a changed non-Rust
    file also selects the package it lies in and every package that reads it
-   at compile time: through a literal with a `..` step in a macro call or an
-   attribute (`include_str!("../../x")`, `#[folder = "../../ah-lib/"]`),
+   at compile time: through a literal with a `..` step in an attribute or a
+   call of a macro that may read a file (`include_str!("../../x")`,
+   `#[folder = "../../ah-lib/"]`, also through `concat!(env!(...), "/../x")`
+   inside one; not in a call of `env!`, `format!`, `println!`, `assert*!`
+   and the other macros that only format or check, so
+   `Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")`, which builds a path
+   at run time, reads nothing),
    through a build script's literals (a build script that climbs out of its
    directory also matches a changed file by name), or through a tracked
    symlink. Those readers count for a changed `.rs` file too
@@ -465,7 +476,10 @@ every passing pre-push lint and decides what the retry lints:
    one (step 7): half the members clippy lints or more lints the whole
    workspace. An incoming change that no package compiles (`issues/`, most of
    `docs/` and `specs/`) lints nothing. The remote tip is the one git reports
-   for the ref being pushed to (prek's `PRE_COMMIT_FROM_REF`).
+   for the ref being pushed to (prek's `PRE_COMMIT_FROM_REF`), or a parent of
+   the pushed commit: when the remote moved again after the fetch, prek
+   reports the base of the oldest commit not yet pushed instead, which for a merge
+   is not the tip that was merged.
 3. **Anything else: the whole workspace**, as before: a first push, a
    conflict resolved by hand, a pushed commit that is not `HEAD` or a working
    tree that differs from `HEAD` (the hook lints the working tree; an
@@ -473,6 +487,18 @@ every passing pre-push lint and decides what the retry lints:
    that creates the branch (prek passes no remote tip), and a run outside
    `git push`. CI (`GITHUB_ACTIONS` set; the dev shell exports `CI=1` on every
    host) neither reads nor writes the cache.
+
+Every push shows what was decided. prek shows a hook's output only when the
+hook fails or is `verbose`, and `clippy-workspace` is not verbose (a passing
+lint would print every crate cargo checked), so the gate also writes each of
+its `clippy-push-gate:` lines, then `clippy passed on <N package(s) | the
+whole workspace> in <T> s` (or `failed`), to a report of the push in its
+cache directory. The `clippy-push-gate-report` hook, verbose and run right
+after `clippy-workspace`, prints that report and removes it. So a push whose
+lint passed and that the remote then rejected still says whether it skipped,
+narrowed (and to what, and why) or linted the whole workspace (and which
+fallback forced it), and how long that took. A report no hook printed (an
+interrupted push) is removed after a day.
 
 A pass is recorded only after clippy succeeds, only when the working tree was
 clean and is unchanged, and also for a narrowed run (2), whose tree then
