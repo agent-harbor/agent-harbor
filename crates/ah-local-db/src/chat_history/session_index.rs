@@ -1019,6 +1019,12 @@ impl EncryptedChatHistoryStore {
         }
         let payload = builder.finish();
         let sealed = self.seal_entry(&doc.session_id, &doc.metadata.agent, &payload)?;
+        // Computed before the first write, which takes the write lock.
+        let tokens = session_index_tokens(
+            self.keys.blind_index_key(),
+            &payload.title,
+            payload.turns.iter().map(|t| t.content.as_str()),
+        );
         self.write_entry_row(
             conn,
             &doc.org_id,
@@ -1029,21 +1035,7 @@ impl EncryptedChatHistoryStore {
             None,
         )
         .await?;
-        let sql = portable_conn(
-            conn,
-            "DELETE FROM chat_blind_index WHERE session_id = ? AND org_id = ?",
-        );
-        sqlx::query(&sql)
-            .bind(&doc.session_id)
-            .bind(&doc.org_id)
-            .execute(&mut *conn)
-            .await?;
-        let tokens = session_index_tokens(
-            self.keys.blind_index_key(),
-            &payload.title,
-            payload.turns.iter().map(|t| t.content.as_str()),
-        );
-        insert_tokens(conn, &doc.org_id, &doc.session_id, &tokens).await
+        replace_tokens(conn, &doc.org_id, &doc.session_id, &tokens).await
     }
 
     /// Add events to the entry of `append.session_id`.
@@ -1128,10 +1120,8 @@ impl EncryptedChatHistoryStore {
         org_id: &str,
         session_id: &str,
     ) -> ChatHistoryResult<()> {
-        let sql = portable_conn(
-            conn,
-            "DELETE FROM chat_blind_index WHERE session_id = ? AND org_id = ?",
-        );
+        let delete = delete_session_tokens_sql(conn);
+        let sql = portable_conn(conn, delete);
         sqlx::query(&sql).bind(session_id).bind(org_id).execute(&mut *conn).await?;
         let sql = portable_conn(
             conn,
@@ -1756,6 +1746,91 @@ async fn insert_tokens(
     Ok(())
 }
 
+/// The blind-index rows of one session, of every tenant (the caller keeps
+/// its own). Only `idx_chat_blind_index_session` can serve it.
+const SESSION_TOKENS_SQL: &str =
+    "SELECT token_hmac, token_kind, org_id FROM chat_blind_index WHERE session_id = ?";
+
+/// Delete a session's blind-index rows in its tenant (binds: session, org).
+///
+/// SQLite plans `session_id = ? AND org_id = ?` on
+/// `idx_chat_blind_index_org_token` (`org_id = ?`) unless `ANALYZE` has told it
+/// the session index is narrower, and with one tenant that is a scan of the
+/// whole index under the write lock (#676). The unary `+` keeps `org_id` out
+/// of index selection
+/// (<https://sqlite.org/optoverview.html#disqualifying_where_clause_terms_using_unary_>);
+/// PostgreSQL has no unary `+` on text and plans from its own statistics.
+fn delete_session_tokens_sql(conn: &mut sqlx::AnyConnection) -> &'static str {
+    if crate::db_time::conn_is_postgres(conn) {
+        "DELETE FROM chat_blind_index WHERE session_id = ? AND org_id = ?"
+    } else {
+        "DELETE FROM chat_blind_index WHERE session_id = ? AND +org_id = ?"
+    }
+}
+
+/// Delete `count` tokens of one kind from a session's blind index (binds:
+/// session, org, kind, then the token hashes). Each row is found by its key.
+fn delete_tokens_sql(count: usize) -> String {
+    format!(
+        "DELETE FROM chat_blind_index WHERE session_id = ? AND org_id = ? AND token_kind = ? \
+         AND token_hmac IN ({})",
+        vec!["?"; count].join(", ")
+    )
+}
+
+/// Make the blind index of `session_id` in `org_id` hold exactly `tokens`,
+/// writing only the difference from what it holds.
+///
+/// Every finalize rebuilds a session's entry, and the appends before it have
+/// usually inserted nearly all of its tokens already. Deleting every token and
+/// inserting them again rewrote tens of thousands of index entries per
+/// rebuild, each a random page of a large index, all under the database's
+/// write lock (#676). Reading the session's tokens costs a range of the
+/// session index and a table lookup per token (the index holds only the
+/// session id); only the tokens that came or went are written. On a
+/// generated 10M-row index with SQLite 3.39.4, an unchanged 50k-token rebuild
+/// went from ~30 s and 205k page writes to ~20 ms and none, and one with 5%
+/// of its tokens changed took ~4 s.
+async fn replace_tokens(
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    session_id: &str,
+    tokens: &[([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)],
+) -> ChatHistoryResult<()> {
+    let sql = portable_conn(conn, SESSION_TOKENS_SQL);
+    let rows = sqlx::query(&sql).bind(session_id).fetch_all(&mut *conn).await?;
+    let mut held: BTreeSet<(Vec<u8>, i64)> = BTreeSet::new();
+    for row in &rows {
+        // Another tenant's rows under the same id are neither kept nor
+        // removed, as the delete by session and tenant left them.
+        if row.try_get::<String, _>("org_id")? == org_id {
+            held.insert((row.try_get("token_hmac")?, row.try_get("token_kind")?));
+        }
+    }
+    let mut missing = Vec::new();
+    for (hmac, kind) in tokens {
+        if !held.remove(&(hmac.to_vec(), i64::from(kind.as_i32()))) {
+            missing.push((*hmac, *kind));
+        }
+    }
+    // What is left of `held` is no longer wanted.
+    let mut stale: BTreeMap<i64, Vec<Vec<u8>>> = BTreeMap::new();
+    for (hmac, kind) in held {
+        stale.entry(kind).or_default().push(hmac);
+    }
+    for (kind, hmacs) in &stale {
+        for chunk in hmacs.chunks(ID_CHUNK) {
+            let sql = portable_conn(conn, &delete_tokens_sql(chunk.len()));
+            let mut query = sqlx::query(&sql).bind(session_id).bind(org_id).bind(*kind);
+            for hmac in chunk {
+                query = query.bind(hmac.clone());
+            }
+            query.execute(&mut *conn).await?;
+        }
+    }
+    insert_tokens(conn, org_id, session_id, &missing).await
+}
+
 /// The sessions of `org_id` whose blind index holds every probe.
 async fn candidate_ids(
     conn: &mut sqlx::AnyConnection,
@@ -2043,6 +2118,147 @@ mod tests {
             .await
             .expect("append");
         assert_eq!(missing, SessionIndexAppendOutcome::Missing);
+    }
+
+    /// A session whose text is the distinct words `w<n>` for `n` in `words`,
+    /// a hundred words per user message.
+    fn large_doc(org: &str, session: &str, words: std::ops::Range<usize>) -> SessionIndexDocument {
+        let words: Vec<String> = words.map(|n| format!("w{n}")).collect();
+        SessionIndexDocument {
+            entries: words
+                .chunks(100)
+                .zip(1..)
+                .map(|(chunk, idx)| SessionIndexEntry {
+                    event_idx: Some(idx),
+                    kind: IndexedTurnKind::UserMessage,
+                    text: chunk.join(" "),
+                    created_at: None,
+                })
+                .collect(),
+            ..doc(org, session, "")
+        }
+    }
+
+    /// The blind-index tokens `session` holds.
+    async fn session_tokens(
+        conn: &mut sqlx::AnyConnection,
+        session: &str,
+    ) -> BTreeSet<(Vec<u8>, i64)> {
+        sqlx::query("SELECT token_hmac, token_kind FROM chat_blind_index WHERE session_id = ?")
+            .bind(session)
+            .fetch_all(&mut *conn)
+            .await
+            .expect("tokens")
+            .iter()
+            .map(|row| (row.get("token_hmac"), row.get("token_kind")))
+            .collect()
+    }
+
+    /// The rows the connection has inserted, updated or deleted so far
+    /// (<https://sqlite.org/lang_corefunc.html#total_changes>).
+    async fn rows_written(conn: &mut sqlx::AnyConnection) -> i64 {
+        sqlx::query_scalar("SELECT total_changes()")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("total_changes")
+    }
+
+    /// #676: rebuilding the entry of a large session writes only the
+    /// blind-index tokens that changed. Every finalize rebuilds the entry, and
+    /// a rebuild that deleted all of a session's tokens and inserted them again
+    /// held the database's write lock for ~10 s for 10k tokens and ~90 s for
+    /// 115k on the fleet hub, timing out every other request waiting for a
+    /// connection. The work under the lock is bounded here by the rows written,
+    /// which wall time on a shared test host cannot bound reliably.
+    #[tokio::test]
+    async fn a_rebuild_writes_only_the_tokens_that_changed() {
+        let db = crate::Database::open_in_memory().await.expect("database");
+        let store = EncryptedChatHistoryStore::open_with_master_key(
+            db.pool().clone(),
+            SymmetricKey::from_bytes([7; KEY_LEN]),
+        )
+        .await
+        .expect("store");
+        let mut conn = db.pool().acquire().await.expect("connection");
+        let first = large_doc("org-a", "s-big", 0..50_000);
+        let started = std::time::Instant::now();
+        store.replace_session_index(&mut conn, &first).await.expect("index");
+        let indexed_in = started.elapsed();
+        let held = session_tokens(&mut conn, "s-big").await;
+        assert!(held.len() >= 50_000, "{} tokens", held.len());
+
+        // A finalize after the appends indexed every event: nothing changed.
+        let before = rows_written(&mut conn).await;
+        let started = std::time::Instant::now();
+        store.replace_session_index(&mut conn, &first).await.expect("rebuild");
+        let rebuilt_in = started.elapsed();
+        let written = rows_written(&mut conn).await - before;
+        assert!(
+            written <= 1,
+            "an unchanged rebuild of {} tokens wrote {written} rows, the entry's own row \
+             being 1 (indexed in {indexed_in:?}, rebuilt in {rebuilt_in:?})",
+            held.len()
+        );
+        assert_eq!(session_tokens(&mut conn, "s-big").await, held);
+
+        // A twentieth of the words replaced: only their tokens are written,
+        // and the entry ends with exactly the tokens a fresh entry of the same
+        // events has.
+        let changed = large_doc("org-a", "s-big", 2_500..52_500);
+        let before = rows_written(&mut conn).await;
+        store.replace_session_index(&mut conn, &changed).await.expect("rebuild");
+        let written = rows_written(&mut conn).await - before;
+        store
+            .replace_session_index(&mut conn, &large_doc("org-a", "s-ref", 2_500..52_500))
+            .await
+            .expect("reference");
+        let reference = session_tokens(&mut conn, "s-ref").await;
+        assert_eq!(session_tokens(&mut conn, "s-big").await, reference);
+        let difference = held.symmetric_difference(&reference).count();
+        assert!(
+            written <= i64::try_from(difference).expect("count") + 1,
+            "a rebuild changing {difference} of {} tokens wrote {written} rows",
+            reference.len()
+        );
+    }
+
+    /// #676: without `sqlite_stat1` (every database until something runs
+    /// `ANALYZE`), the statements that read or delete one session's tokens
+    /// find them by session or by key, never by a scan of the tenant's range
+    /// of `idx_chat_blind_index_org_token` (with one tenant, the whole index).
+    #[tokio::test]
+    async fn session_token_statements_never_scan_the_tenant() {
+        let db = crate::Database::open_in_memory().await.expect("database");
+        let mut conn = db.pool().acquire().await.expect("connection");
+        let analyzed: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE name = 'sqlite_stat1'")
+                .fetch_one(&mut *conn)
+                .await
+                .expect("sqlite_stat1");
+        assert_eq!(analyzed, 0, "the planner decides without statistics");
+        let statements = [
+            SESSION_TOKENS_SQL.to_string(),
+            delete_session_tokens_sql(&mut conn).to_string(),
+            delete_tokens_sql(3),
+        ];
+        for sql in &statements {
+            let plan: Vec<String> = sqlx::query(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .fetch_all(&mut *conn)
+                .await
+                .expect("plan")
+                .iter()
+                .map(|row| row.get("detail"))
+                .collect();
+            // By session, or by every column of a token's key.
+            assert!(
+                plan.iter().all(|step| step.starts_with("SEARCH ")
+                    && (step.contains("idx_chat_blind_index_session (session_id=?)")
+                        || (step.contains("token_hmac=?")
+                            && step.contains("token_kind=?")
+                            && step.contains("session_id=?")))),
+                "{sql}\nplans as {plan:?}"
+            );
+        }
     }
 
     #[test]
