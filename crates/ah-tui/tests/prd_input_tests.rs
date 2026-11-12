@@ -21,6 +21,14 @@ active input modes, and other contextual factors. This ensures that tests verify
 end-to-end behavior as users would experience it.
 */
 
+// Changed for M13 (the picker, TPK-AREQ3 of specs/TUI-PRD.md): in the agent
+// multi-selector `Tab` moves focus between the filter box and the list, and with
+// focus on the list `j` and `k` move the highlight, where `Tab` used to move the
+// highlight to the next option. `agent_selection_modal_tab_navigation` and
+// `agent_selection_modal_tab_navigation_wraparound` follow the spec: they assert
+// the focus change and move by `j`, and wrap by `Shift+Tab` (which still moves
+// to the previous option, wrapping). Nothing else of this file changed.
+
 use ah_core::{
     BranchesEnumerator, RepositoriesEnumerator, TaskManager, WorkspaceFilesEnumerator,
     WorkspaceTermsEnumerator,
@@ -6178,13 +6186,28 @@ fi
             panic!("Modal should be open");
         };
 
-        // Test Tab (MoveToNextField) navigation
-        expect_screen_redraw(&mut vm, "pressing Tab to navigate to next option", |vm| {
+        // Tab (MoveToNextField) moves focus from the filter box to the list and
+        // leaves the highlight where it is (TPK-AREQ3).
+        assert_eq!(
+            vm.agent_selector_focus,
+            ah_tui::view_model::PickerFocus::Filter
+        );
+        expect_screen_redraw(&mut vm, "pressing Tab to move focus to the list", |vm| {
             let tab_event = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
             assert!(
                 vm.handle_key_event(tab_event),
                 "Tab should be handled by modal"
             );
+        });
+        assert_eq!(
+            vm.agent_selector_focus,
+            ah_tui::view_model::PickerFocus::List
+        );
+
+        // With focus on the list, `j` moves the highlight to the next option.
+        expect_screen_redraw(&mut vm, "pressing j to navigate to next option", |vm| {
+            let j_event = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::empty());
+            assert!(vm.handle_key_event(j_event), "j should be handled by modal");
         });
 
         // Verify selection moved to next option (by option ordinal, not raw index)
@@ -6195,10 +6218,10 @@ fi
                         .iter()
                         .position(|&idx| idx == modal.selected_index)
                         .expect("Selected index should correspond to an option row");
-                    let expected_pos = (initial_option_pos + 1) % option_indices.len();
+                    let expected_pos = (initial_option_pos + 1).min(option_indices.len() - 1);
                     assert_eq!(
                         new_pos, expected_pos,
-                        "Selection should move to next option with Tab",
+                        "Selection should move to next option with j on the list",
                     );
                 }
                 _ => panic!("Expected AgentSelection modal"),
@@ -6285,13 +6308,14 @@ fi
             panic!("Modal should be open");
         };
 
-        // Navigate to the last option
+        // Cycle through every option with Shift+Tab (Tab now moves focus, see the
+        // header note).
         for _ in 0..option_indices.len() {
-            expect_screen_redraw(&mut vm, "pressing Tab to navigate forward", |vm| {
-                let tab_event = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
+            expect_screen_redraw(&mut vm, "pressing Shift+Tab to navigate backward", |vm| {
+                let shift_tab_event = KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT);
                 assert!(
-                    vm.handle_key_event(tab_event),
-                    "Tab should be handled by modal"
+                    vm.handle_key_event(shift_tab_event),
+                    "Shift+Tab should be handled by modal"
                 );
             });
         }
