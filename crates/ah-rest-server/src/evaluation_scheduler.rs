@@ -825,7 +825,22 @@ impl ManagerItemEvaluator {
             confidence: deadline.confidence,
         });
         let deciding = Instant::now();
-        let decided = self.framework.decide(&decision_point, &context, &consent).await;
+        // The scheduler waits for the Manager's reply for exactly the claim
+        // lifetime (`manager.claim-lifetime`; operator decision,
+        // 2026-11-12). At expiry the evaluation is cancelled (dropping the
+        // future ends the Manager's request) and retried as one that did
+        // not decide; its claim, about to lapse, is released by the caller.
+        let reply_lifetime = self.state.config.inbox_claims.lifetime();
+        let Ok(decided) = tokio::time::timeout(
+            reply_lifetime,
+            self.framework.decide(&decision_point, &context, &consent),
+        )
+        .await
+        else {
+            return Ok(EvaluationOutcome::NotEvaluated(format!(
+                "the Manager did not reply within the claim lifetime ({reply_lifetime:?})"
+            )));
+        };
         *decision_time = Some(deciding.elapsed());
         let mut outcome = decided?;
         // `deadline_step`'s rule holds at every evaluation, elapsed or at a
@@ -863,7 +878,8 @@ impl ManagerItemEvaluator {
             ));
         }
         // The claim may have lapsed while the Manager decided (it lasts
-        // 10 minutes) and another Manager taken the item: then it is theirs
+        // `manager.claim-lifetime`, measured on the server's clock) and
+        // another Manager taken the item: then it is theirs
         // to decide, and delivering too would decide the wait twice.
         if self
             .state
