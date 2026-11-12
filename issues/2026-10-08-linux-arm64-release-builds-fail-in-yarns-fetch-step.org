@@ -500,3 +500,23 @@
   aarch64 portable tarball. Windows arm64 (128589866592 failed in attempt 1,
   128700177605 was cancelled in attempt 2) is a different job and is not
   analysed here.
+
+* 2026-11-12: the runner-side half is now recorded in metacraft-pm
+
+  The "Where it belongs" section above left the infra record unwritten,
+  because =metacraft-pm= was not part of this workspace. It is reachable
+  (=github.com/metacraft-labs/metacraft-pm=, mainline =latest=). The
+  2026-11-08 table and the guest shape are now appended to its existing
+  record of the same defect:
+  =metacraft-pm/issues/2026-11-11-m3-linux-arm64-runner-vms-get-4-gib-and-are-oom-killed.md=,
+  section "agent-harbor's v0.6.17 release run, 2026-11-08: five in-guest OOM
+  kills of Yarn" (=a6487a4=). That record tracks the fix: infra#2274 gives
+  the =tart-linux-arm= guests 12 GiB and 4 vCPUs, and was deployed to m3
+  on 2026-11-12 at about 00:55Z. Its 01:20Z section finds m3 itself out of
+  memory afterwards. No agent-harbor arm64 job has run since the deployment.
+
+  The Windows arm64 release jobs, which this file does not analyse, are
+  appended to
+  =metacraft-pm/issues/2026-11-12-m3-windows-arm-runner-vms-do-not-reach-ssh-in-300-s-and-eph-win-arm64-jobs-queue-for-hours.md=
+  (=cc9b142=). Their packaging side is
+  [[file:2026-11-12-the-windows-x64-release-job-also-builds-and-publishes-arm64-installers-whose-cli-binaries-are-x64.org][the Windows x64 release job also builds and publishes arm64 installers]].
