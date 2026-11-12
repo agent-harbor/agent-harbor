@@ -1,6 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ah_process_output::ReliableOutput;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -22,7 +23,7 @@ fn capture_visuals_writes_complete_nonblank_png_matrix() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
 
     let output = capture_command(&repo_root, &binary, &output_dir)
-        .output()
+        .reliable_output()
         .expect("run capture command");
     write_command_log(&log_path, &output.stdout, &output.stderr);
     if !output.status.success() {
@@ -134,7 +135,7 @@ fn tray_gallery_renders_every_state() {
     let result = Command::new(binary)
         .arg("--capture-tray-gallery")
         .arg(&output)
-        .output()
+        .reliable_output()
         .expect("run tray gallery");
     write_command_log(&log_path, &result.stdout, &result.stderr);
     if !result.status.success() {

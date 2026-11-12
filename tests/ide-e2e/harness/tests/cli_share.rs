@@ -7,6 +7,7 @@
 // import mounts land.
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::{
     fs::{self, File, metadata},
     io::Write,
@@ -246,7 +247,7 @@ fn run_ah_stdout(ah: &Path, ah_home: &Path, cwd: &Path, args: &[&str]) -> Result
         .env_remove("AH_REMOTE_SERVER")
         .env_remove("AH_REST_BASE_URL")
         .current_dir(cwd)
-        .output()
+        .reliable_output()
         .with_context(|| format!("run ah {}", args.join(" ")))?;
 
     if !output.status.success() {

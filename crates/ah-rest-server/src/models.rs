@@ -21,6 +21,24 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{debug, warn};
 
+/// The status a recorder's or launch's terminal `status` is written as on a
+/// session that reads `current`: an `interrupted` that reaches a session in
+/// `stopping` (an operator's stop in progress, written before the daemon
+/// signals the session's launch) is `stopped`, because the recorder or launch
+/// reads the stop's `SIGTERM` as a lost execution
+/// (`specs/Session-Activity-States.md` § How an execution ends, decision 1).
+/// Every other status is written as it is. The durable store decides the
+/// same in its write (`ah_local_db::SessionStore::publish_terminal_status_returning`).
+pub(crate) fn recorder_terminal_status_over(
+    current: &SessionStatus,
+    status: SessionStatus,
+) -> SessionStatus {
+    match (current, status) {
+        (SessionStatus::Stopping, SessionStatus::Interrupted) => SessionStatus::Stopped,
+        (_, status) => status,
+    }
+}
+
 /// Check if a SessionEvent is a terminal status event (completed, failed, cancelled, stopped).
 /// Used to close the session's AHR writer without sealing the recording.
 fn is_terminal_status_event(event: &SessionEvent) -> bool {
@@ -1744,7 +1762,7 @@ impl SessionStore for InMemorySessionStore {
             .ok_or_else(|| anyhow::anyhow!("unknown session {session_id}"))?;
         if !session.session.status.is_terminal() {
             let previous = session.session.status.clone();
-            session.session.status = status;
+            session.session.status = recorder_terminal_status_over(&previous, status);
             session.session.ended_at = Some(Utc::now());
             session.touch();
             self.lifecycle.session_updated(&session.session, Some(&previous), Some(None));
@@ -4741,19 +4759,24 @@ impl SessionStore for DatabaseSessionStore {
         let tenant = self.tenant_context_for_session_record(session_id, Some(&snapshot)).await?;
         let previous_status = snapshot.session.status.clone();
         let mut terminal = snapshot.session;
-        terminal.status = status.clone();
+        terminal.status = recorder_terminal_status_over(&previous_status, status.clone());
         self.record_session_git(&terminal).await;
         let ended_at = Utc::now();
-        let changed = self
+        // The status the row now reads: the store keeps an operator's stop in
+        // progress over a recorder's `interrupted`
+        // (`ah_local_db::SessionStore::publish_terminal_status_returning`).
+        let written = self
             .db_session_store(&tenant)
-            .publish_terminal_status(
+            .publish_terminal_status_returning(
                 session_id,
                 &Self::session_status_to_string(status.clone()),
                 &ended_at.to_rfc3339(),
             )
             .await?;
-        if changed {
+        if let Some(written) = written {
+            let status = Self::string_to_session_status(&written);
             let mut published = terminal;
+            published.status = status.clone();
             published.ended_at = Some(ended_at);
             if let Some(cached) = self.sessions.write().await.get_mut(session_id) {
                 cached.session.status = status;

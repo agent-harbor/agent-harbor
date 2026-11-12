@@ -21,6 +21,7 @@ const TRUST_SERVICES: [&str; 4] = [
 
 #[test]
 fn network_enabled_sandbox_evaluates_certificate_trust_offline() {
+    use ah_process_output::ReliableOutput;
     // Persist full command output and generated profiles, including on success.
     let evidence = tempfile::Builder::new()
         .prefix("ah-certificate-trust-")
@@ -39,7 +40,7 @@ fn network_enabled_sandbox_evaluates_certificate_trust_offline() {
                 "-p",
                 "/System/Library/Keychains/SystemRootCertificates.keychain",
             ])
-            .output()
+            .reliable_output()
             .unwrap();
         append_output(&log_path, "export system root", &root);
         assert!(
@@ -88,7 +89,7 @@ fn network_enabled_sandbox_evaluates_certificate_trust_offline() {
                 .arg("-r")
                 .arg(&certificate)
                 .args(["-L", "-N", "-p", "basic"])
-                .output()
+                .reliable_output()
                 .unwrap();
             append_output(&log_path, name, &output);
             assert_eq!(

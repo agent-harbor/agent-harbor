@@ -5,6 +5,7 @@
 //! surface. These tests keep mock mode explicit so a passing mock JUnit
 //! file cannot be mistaken for full AH suite verification.
 
+use ah_process_output::ReliableOutput;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -40,7 +41,7 @@ where
         .args(args)
         .env_remove("AH_TEST_IN_VM_ALLOW_MOCK")
         .env_remove("AH_TEST_IN_VM_RUNTIME_ROOT")
-        .output()
+        .reliable_output()
         .expect("run ah-harness-vm-test")
 }
 
@@ -53,7 +54,7 @@ where
         .args(args)
         .env("AH_TEST_IN_VM_ALLOW_MOCK", "1")
         .env_remove("AH_TEST_IN_VM_RUNTIME_ROOT")
-        .output()
+        .reliable_output()
         .expect("run ah-harness-vm-test")
 }
 
@@ -71,7 +72,7 @@ where
     for (key, value) in envs {
         command.env(key, value);
     }
-    command.output().expect("run ah-harness-vm-test")
+    command.reliable_output().expect("run ah-harness-vm-test")
 }
 
 fn run_just_test_in_vm_with_env(envs: &[(&str, &str)]) -> Output {
@@ -98,7 +99,7 @@ where
     for (key, value) in envs {
         command.env(key, value);
     }
-    command.output().expect("run just test-in-vm")
+    command.reliable_output().expect("run just test-in-vm")
 }
 
 fn write_command_log(test_name: &str, output: &Output) -> PathBuf {
@@ -574,7 +575,7 @@ fn required_fuse_mode_turns_shared_detector_skip_reason_into_exit_70() {
             OsStr::new("required-fuse-test"),
             detector.as_os_str(),
         ])
-        .output()
+        .reliable_output()
         .expect("execute mandatory FUSE helper");
     let log_path = write_command_log("required-fuse-exit-70", &output);
 

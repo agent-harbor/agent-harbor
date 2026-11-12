@@ -38,6 +38,10 @@
 
 #![cfg(unix)]
 
+#[cfg(target_os = "linux")]
+use ah_process_output::ReliableOutput;
+#[cfg(target_os = "linux")]
+use ah_process_output::ReliableWaitWithOutput;
 #[path = "common/env_snapshot.rs"]
 mod env_snapshot;
 
@@ -257,7 +261,7 @@ fn run_hook(
         .expect("stdin")
         .write_all(POST_TOOL_USE.as_bytes())
         .expect("write the hook payload");
-    let output = child.wait_with_output().expect("wait for the hook");
+    let output = child.reliable_wait_with_output().expect("wait for the hook");
     log.output(label, &output);
     if let Ok(trail) = std::fs::read_to_string(workspace.join(format!("{label}.log"))) {
         log.note(&format!("{label} hook log:\n{trail}"));
@@ -432,7 +436,7 @@ fn run_agent_in_static_sandbox(
     let git = Command::new("git")
         .args(["init", "-q", "."])
         .current_dir(&workspace)
-        .output()
+        .reliable_output()
         .expect("git init");
     assert!(git.status.success(), "git init failed: {git:?}");
     let codex = fake_codex(&bin);
@@ -494,7 +498,7 @@ fn run_agent_in_static_sandbox(
     if let Some(session) = ambient_session {
         command.env("AH_SESSION_ID", session);
     }
-    let output = command.output().expect("run ah sandbox");
+    let output = command.reliable_output().expect("run ah sandbox");
     log.output(label, &output);
     for name in [
         "hook-output.txt.command",
@@ -1850,7 +1854,7 @@ server.serve_forever()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let output = command.output().expect("run ah sandbox");
+    let output = command.reliable_output().expect("run ah sandbox");
     log.output(label, &output);
     if let Ok(text) = std::fs::read_to_string(workspace.join("ah.log")) {
         log.note(&format!("{label} ah.log:\n{text}"));
@@ -2160,7 +2164,7 @@ async fn test_a_statically_sandboxed_own_monitor_and_the_note_never_deliver_one_
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    let output = child.wait_with_output().expect("collect the sandbox");
+    let output = child.reliable_wait_with_output().expect("collect the sandbox");
     log.output("sandbox", &output);
     if let Ok(text) = std::fs::read_to_string(workspace.join("ah.log")) {
         log.note(&format!("ah.log:\n{text}"));
@@ -2254,7 +2258,7 @@ async fn test_a_sandboxed_monitor_following_another_session_is_refused_with_its_
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    let output = child.wait_with_output().expect("collect the sandbox");
+    let output = child.reliable_wait_with_output().expect("collect the sandbox");
     log.output("sandbox", &output);
     let ah_log = std::fs::read_to_string(workspace.join("ah.log")).unwrap_or_default();
     log.note(&format!("ah.log:\n{ah_log}"));

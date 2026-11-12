@@ -6852,6 +6852,7 @@ impl HeartbeatRejections {
 mod tests {
     use super::*;
     use ah_connectivity::control_messages::{AuthzContext, TunnelError, TunnelReady};
+    use ah_process_output::ReliableOutput;
     use clap::Parser;
     use std::io::Write;
     use std::path::Path;
@@ -7097,7 +7098,7 @@ mod tests {
             let output = std::process::Command::new("git")
                 .args(&args)
                 .current_dir(repo.path())
-                .output()
+                .reliable_output()
                 .expect("execute git fixture command");
             log.append(format!(
                 "git {args:?}: status={} stdout={:?} stderr={:?}",
@@ -7120,7 +7121,7 @@ mod tests {
             let output = std::process::Command::new("git")
                 .args(&args)
                 .current_dir(repo.path())
-                .output()
+                .reliable_output()
                 .expect("execute git fixture command");
             log.append(format!(
                 "git {args:?}: status={} stdout={:?} stderr={:?}",

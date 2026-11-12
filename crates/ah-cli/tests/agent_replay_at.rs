@@ -8,6 +8,7 @@
 //! The recording is a real AHR file written with the recorder's own writer;
 //! no mock objects.
 
+use ah_process_output::ReliableOutput;
 use std::path::Path;
 use std::process::Command;
 
@@ -58,7 +59,7 @@ fn replay(home: &Path, recording: &Path, extra: &[&str]) -> (bool, String, Strin
         .env_remove("AH_INSTANCE_NAME")
         .env_remove("TMUX")
         .env_remove("TMUX_PANE")
-        .output()
+        .reliable_output()
         .expect("run ah agent replay");
     (
         output.status.success(),

@@ -61,6 +61,7 @@ pub mod path_mapping;
 pub mod docker;
 pub mod lifecycle;
 
+use ah_process_output::ReliableOutput;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -765,14 +766,14 @@ fn exec_in_container(
         for part in cmdline {
             cmd.arg(part);
         }
-        cmd.output()?
+        cmd.reliable_output()?
     } else {
         let mut cmd = Command::new(bin);
         cmd.arg("exec").arg(&id.0);
         for part in cmdline {
             cmd.arg(part);
         }
-        cmd.output()?
+        cmd.reliable_output()?
     };
     Ok(ExecResult {
         exit_code: output.status.code().unwrap_or(-1),
@@ -868,8 +869,9 @@ fn logs_container(kind: &RuntimeKind, id: &ContainerId) -> Result<String> {
         // We need to exec into the container and read system logs.
 
         // Try syslog first (Debian/Ubuntu)
-        let syslog_result =
-            Command::new(bin).args(["exec", &id.0, "--", "cat", "/var/log/syslog"]).output();
+        let syslog_result = Command::new(bin)
+            .args(["exec", &id.0, "--", "cat", "/var/log/syslog"])
+            .reliable_output();
 
         if let Ok(output) = syslog_result {
             if output.status.success() {
@@ -888,7 +890,7 @@ fn logs_container(kind: &RuntimeKind, id: &ContainerId) -> Result<String> {
                 "-n",
                 "1000",
             ])
-            .output();
+            .reliable_output();
 
         if let Ok(output) = journal_result {
             if output.status.success() {
@@ -899,7 +901,7 @@ fn logs_container(kind: &RuntimeKind, id: &ContainerId) -> Result<String> {
         // Try /var/log/messages (Alpine, older distros)
         let messages_result = Command::new(bin)
             .args(["exec", &id.0, "--", "cat", "/var/log/messages"])
-            .output();
+            .reliable_output();
 
         if let Ok(output) = messages_result {
             if output.status.success() {
@@ -908,7 +910,7 @@ fn logs_container(kind: &RuntimeKind, id: &ContainerId) -> Result<String> {
         }
 
         // Last resort: try dmesg
-        let dmesg_result = Command::new(bin).args(["exec", &id.0, "--", "dmesg"]).output();
+        let dmesg_result = Command::new(bin).args(["exec", &id.0, "--", "dmesg"]).reliable_output();
 
         if let Ok(output) = dmesg_result {
             if output.status.success() {
@@ -925,7 +927,7 @@ fn logs_container(kind: &RuntimeKind, id: &ContainerId) -> Result<String> {
     }
 
     // Docker/Podman: use logs command
-    let output = Command::new(bin).args(["logs", &id.0]).output()?;
+    let output = Command::new(bin).args(["logs", &id.0]).reliable_output()?;
 
     if !output.status.success() {
         bail!("{bin} logs failed")
@@ -1360,7 +1362,8 @@ fn list_images_cli(kind: RuntimeKind) -> Result<Vec<String>> {
 
     if matches!(kind, RuntimeKind::Incus) {
         // incus image list --format csv returns: ALIAS,FINGERPRINT,PUBLIC,DESCRIPTION,...
-        let output = Command::new(bin).args(["image", "list", "--format", "csv"]).output()?;
+        let output =
+            Command::new(bin).args(["image", "list", "--format", "csv"]).reliable_output()?;
 
         if !output.status.success() {
             bail!("{bin} image list failed")
@@ -1392,7 +1395,7 @@ fn list_images_cli(kind: RuntimeKind) -> Result<Vec<String>> {
     // Docker/Podman: docker images --format "{{.Repository}}:{{.Tag}}"
     let output = Command::new(bin)
         .args(["images", "--format", "{{.Repository}}:{{.Tag}}"])
-        .output()?;
+        .reliable_output()?;
 
     if !output.status.success() {
         bail!("{bin} images failed")
@@ -1459,7 +1462,8 @@ fn get_container_info(kind: &RuntimeKind, id: &ContainerId) -> Result<ContainerI
 
     if matches!(kind, RuntimeKind::Incus) {
         // Use incus list with JSON format to get container state
-        let output = Command::new(bin).args(["list", &id.0, "--format", "json"]).output()?;
+        let output =
+            Command::new(bin).args(["list", &id.0, "--format", "json"]).reliable_output()?;
 
         if !output.status.success() {
             bail!("{bin} list failed")
@@ -1537,7 +1541,7 @@ fn get_container_info(kind: &RuntimeKind, id: &ContainerId) -> Result<ContainerI
             "{{.State.Status}}|{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
             &id.0,
         ])
-        .output()?;
+        .reliable_output()?;
 
     if !output.status.success() {
         bail!("{bin} inspect failed")

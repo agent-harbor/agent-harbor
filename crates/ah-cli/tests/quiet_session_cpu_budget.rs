@@ -91,10 +91,11 @@ fn cpu_time(pid: u32) -> Duration {
     }
     #[cfg(not(target_os = "linux"))]
     {
+        use ah_process_output::ReliableOutput;
         // `[[dd-]hh:]mm:ss.ss`, with hundredths on macOS.
         let output = Command::new("ps")
             .args(["-o", "time=", "-p", &pid.to_string()])
-            .output()
+            .reliable_output()
             .expect("run ps");
         let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let mut seconds = 0.0;

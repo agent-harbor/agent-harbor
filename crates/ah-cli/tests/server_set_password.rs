@@ -11,6 +11,7 @@
 //! with `AH_DAEMON_DB_PATH`, the same variable the hub reads, so the file lands
 //! where the running hub looks for it. Every password is an invented fixture.
 
+use ah_process_output::ReliableWaitWithOutput;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -69,7 +70,7 @@ impl Scratch {
                 pipe.write_all(text.as_bytes()).expect("write stdin");
             }
         }
-        child.wait_with_output().expect("wait for ah")
+        child.reliable_wait_with_output().expect("wait for ah")
     }
 }
 

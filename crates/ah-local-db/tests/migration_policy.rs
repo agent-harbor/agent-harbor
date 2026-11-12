@@ -38,6 +38,7 @@
 //!    Python half in `scripts/test_check_migrations_append_only.py`, and the
 //!    last test below closes the loop over the real migration files.
 
+use ah_process_output::ReliableOutput;
 #[path = "support/schema_snapshot.rs"]
 mod schema_snapshot;
 #[path = "support/test_log.rs"]
@@ -478,7 +479,7 @@ fn python_hook_computes_the_same_checksums_for_the_real_migration_files() {
         .arg("--checksum")
         .args(&files)
         .current_dir(&repository_root)
-        .output()
+        .reliable_output()
         .expect("run the migrations hook in --checksum mode (python3 must be on PATH)");
     log.record(String::from_utf8_lossy(&output.stderr));
     assert!(

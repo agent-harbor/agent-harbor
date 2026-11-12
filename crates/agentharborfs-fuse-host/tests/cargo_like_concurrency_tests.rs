@@ -16,6 +16,8 @@
 
 #[cfg(all(feature = "fuse", target_os = "linux"))]
 mod fuse_tests {
+    use ah_process_output::ReliableOutput;
+    use ah_process_output::ReliableWaitWithOutput;
     use std::fs::{self, File};
     use std::io::Write as _;
     use std::path::{Path, PathBuf};
@@ -515,7 +517,7 @@ mod fuse_tests {
         let reader = Command::new("bash")
             .arg("-c")
             .arg(format!("cat '{}'", file.display()))
-            .output()
+            .reliable_output()
             .expect("reader spawn");
         let stdout = String::from_utf8_lossy(&reader.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&reader.stderr).into_owned();
@@ -577,7 +579,7 @@ mod fuse_tests {
             .arg("-c")
             .arg(&reader_script)
             .stderr(Stdio::piped())
-            .output()
+            .reliable_output()
             .expect("reader output");
         let stderr = String::from_utf8_lossy(&reader.stderr).into_owned();
         assert!(
@@ -684,7 +686,7 @@ done
 
         let mut failures = Vec::new();
         for (p, child) in children {
-            let output = child.wait_with_output().expect("wait subprocess");
+            let output = child.reliable_wait_with_output().expect("wait subprocess");
             if !output.status.success() {
                 let code = output.status.code().unwrap_or(-1);
                 let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -785,7 +787,7 @@ dep_b = { path = "dep_b" }
                 .env("AH_TEST_RESOURCE_GUARD", "1")
                 .stderr(Stdio::piped())
                 .stdout(Stdio::piped())
-                .output()
+                .reliable_output()
                 .expect("spawn cargo");
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -917,7 +919,7 @@ done
 
         let mut failures = Vec::new();
         for (p, child) in children {
-            let output = child.wait_with_output().expect("wait subprocess");
+            let output = child.reliable_wait_with_output().expect("wait subprocess");
             if !output.status.success() {
                 let code = output.status.code().unwrap_or(-1);
                 let stderr = String::from_utf8_lossy(&output.stderr).into_owned();

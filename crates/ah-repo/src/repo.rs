@@ -1,6 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ah_process_output::{ReliableOutput, ReliableWaitWithOutput};
 use futures::Stream;
 use regex::Regex;
 use std::path::{Path, PathBuf};
@@ -871,7 +872,7 @@ impl VcsRepo {
             .env("GIT_ASKPASS", "echo")
             .env("SSH_ASKPASS", "echo")
             .stdin(Stdio::null())
-            .output()
+            .reliable_output()
             .map_err(|e| VcsError::CommandFailed {
                 command: cmd.join(" "),
                 exit_code: -1,
@@ -2443,7 +2444,7 @@ impl VcsRepo {
             .env("GIT_ASKPASS", "echo")
             .env("SSH_ASKPASS", "echo")
             .stdin(Stdio::null())
-            .output()
+            .reliable_output()
             .map_err(|e| VcsError::CommandFailed {
                 command: cmd.join(" "),
                 exit_code: -1,
@@ -2498,7 +2499,7 @@ impl VcsRepo {
             // stdin is dropped here, closing the pipe.
         }
 
-        let output = child.wait_with_output().map_err(|e| VcsError::CommandFailed {
+        let output = child.reliable_wait_with_output().map_err(|e| VcsError::CommandFailed {
             command: cmd.join(" "),
             exit_code: -1,
             stderr: format!("failed to wait for command: {}", e),

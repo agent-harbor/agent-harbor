@@ -60,6 +60,7 @@
 //! can reach a session placed through it. That gap is recorded in the
 //! milestone file (M14). The M5 attach suite uses this same in-process path.
 
+use ah_process_output::ReliableOutput;
 #[path = "common/attach_quic_harness.rs"]
 mod attach_quic_harness;
 #[path = "common/fleet_connect_harness.rs"]
@@ -411,7 +412,7 @@ fn run_ah_in(
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .reliable_output()
         .with_context(|| format!("run ah {}", args.join(" ")))?;
     log.record(format!(
         "$ ah {}\nstatus={:?}\n--- stdout ---\n{}\n--- stderr ---\n{}\n",
@@ -497,7 +498,7 @@ impl TmuxServer {
             .args(program)
             .args(private_tmux::owner_watchdog_args())
             .stdin(Stdio::null());
-        let output = command.output().context("start the private tmux server")?;
+        let output = command.reliable_output().context("start the private tmux server")?;
         log.record(format!(
             "tmux -L {socket} new-session: {:?} {}",
             output.status,
@@ -531,7 +532,7 @@ impl TmuxServer {
     }
 
     fn run(&self, args: &[&str]) -> Result<String> {
-        let output = self.command().args(args).output().context("run tmux")?;
+        let output = self.command().args(args).reliable_output().context("run tmux")?;
         ensure!(
             output.status.success(),
             "tmux {args:?} failed: {}",
@@ -617,7 +618,11 @@ impl TmuxServer {
 impl Drop for TmuxServer {
     fn drop(&mut self) {
         // Our own private server only (`-L <unique>` under our TMUX_TMPDIR).
-        let killed = self.command().arg("kill-server").output().is_ok_and(|o| o.status.success());
+        let killed = self
+            .command()
+            .arg("kill-server")
+            .reliable_output()
+            .is_ok_and(|o| o.status.success());
         if !killed {
             // The socket is gone (its directory was removed first): the
             // server this test started is still its own, by pid.
@@ -1310,7 +1315,7 @@ impl ZellijHost {
             .env_remove("ZELLIJ_PANE_ID")
             .args(args)
             .stdin(Stdio::null());
-        Ok(command.output()?)
+        Ok(command.reliable_output()?)
     }
 
     fn action(&self, args: &[&str]) -> Result<String> {
@@ -1640,7 +1645,7 @@ impl ScreenHost {
             .env_remove("WINDOW")
             .args(args)
             .stdin(Stdio::null());
-        Ok(command.output()?)
+        Ok(command.reliable_output()?)
     }
 
     fn inside(&self) -> Vec<(String, String)> {
@@ -1901,7 +1906,7 @@ async fn split_modes_wezterm(
             ),
             "--daemonize",
         ])
-        .output()?;
+        .reliable_output()?;
     ensure!(
         started.status.success(),
         "the private wezterm mux server did not start: {}; {}",
@@ -1913,7 +1918,7 @@ async fn split_modes_wezterm(
         wez_env(&mut command);
         let output = command
             .args(["cli", "--prefer-mux", "list", "--format", "json"])
-            .output()
+            .reliable_output()
             .ok()?;
         output
             .status

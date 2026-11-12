@@ -32,6 +32,7 @@
 //! default token-signing key for every API-key hub, so it cannot be started
 //! without one (Self-Hosted-Fleet.md §3.3).
 
+use ah_process_output::ReliableOutput;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -486,7 +487,7 @@ async fn test_login_reuses_a_running_daemon_of_another_build() -> Result<()> {
         .command()
         .env("AH_BIN", &other_build)
         .args(["login", "--server", SERVER_NAME, "--json"])
-        .output()
+        .reliable_output()
         .context("run the first ah login")?;
     log.record(format!(
         "$ AH_BIN=<other build> ah login\nstatus={:?}\n--- stderr ---\n{}\n",

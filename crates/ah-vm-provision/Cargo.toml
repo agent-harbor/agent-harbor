@@ -21,6 +21,7 @@ path = "src/bin/main.rs"
 [dependencies]
 # Workspace dependencies
 ah-domain-types = { workspace = true }
+ah-process-output = { workspace = true }
 ah-remote-exec = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }

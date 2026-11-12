@@ -17,6 +17,7 @@
 //! they run in every job (the namespace tests run only where unprivileged
 //! user namespaces are verified).
 
+use ah_process_output::ReliableWaitWithOutput;
 use std::time::Duration;
 
 use crate::test_log::{ensure, exactly_one_passed, logged};
@@ -46,7 +47,7 @@ fn rerun(test: &str) -> Result<(bool, String), String> {
     // machine; the run takes milliseconds.
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = sender.send(child.wait_with_output());
+        let _ = sender.send(child.reliable_wait_with_output());
     });
     let output = match receiver.recv_timeout(Duration::from_secs(120)) {
         Ok(output) => output.map_err(|e| e.to_string())?,

@@ -17,6 +17,7 @@ path = "src/bin/ah-materializer-conformance.rs"
 
 [dependencies]
 ah-config-types = { workspace = true }
+ah-process-output = { workspace = true }
 clap = { workspace = true }
 config-core = { workspace = true }
 dunce = "1.0"

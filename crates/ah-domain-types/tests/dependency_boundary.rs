@@ -14,6 +14,7 @@
 //! Only normal and build dependencies are walked — a dev-dependency is not
 //! linked into the crate a backend ships.
 
+use ah_process_output::ReliableOutput;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -51,7 +52,7 @@ fn load_graph() -> Graph {
             "--manifest-path",
         ])
         .arg(&workspace_manifest)
-        .output()
+        .reliable_output()
         .unwrap_or_else(|e| panic!("could not run {cargo} metadata: {e}"));
     if !output.status.success() {
         let log = std::env::temp_dir().join(format!(

@@ -32,6 +32,7 @@
 
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
@@ -108,7 +109,7 @@ fn landlock_capability() -> Result<LandlockAbi, MissingCapability> {
     // enter a network namespace. Decided by attempting it in a throwaway child, because a
     // sysctl read answers a different question on a kernel that has the knob and denies
     // anyway.
-    let probe = Command::new(PROBE_BIN).arg("abi").output();
+    let probe = Command::new(PROBE_BIN).arg("abi").reliable_output();
     match probe {
         Ok(out) if out.status.success() => Ok(abi),
         Ok(out) => Err(MissingCapability {
@@ -388,7 +389,7 @@ fn run_probe(fixture: &Fixture, role: &str, marker: &str) -> ProbeReport {
     if let Some(addr) = fixture.routable {
         command.arg("--routable-addr").arg(addr.to_string());
     }
-    let out = command.output().expect("the probe must run");
+    let out = command.reliable_output().expect("the probe must run");
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let mut observations = BTreeMap::new();
     for line in stdout.lines() {

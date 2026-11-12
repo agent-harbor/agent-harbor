@@ -45,6 +45,7 @@
 //! launch could write (HOME, AH_HOME, XDG_*, AH_SOCKET_DIR, AH_LOG_FILE) is in
 //! the test's directory.
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -304,7 +305,11 @@ fn write_script(path: &Path, body: &str) {
 }
 
 fn git(repo: &Path, args: &[&str]) {
-    let out = Command::new("git").args(args).current_dir(repo).output().expect("run git");
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .reliable_output()
+        .expect("run git");
     assert!(
         out.status.success(),
         "git {args:?}: {}",
@@ -313,7 +318,7 @@ fn git(repo: &Path, args: &[&str]) {
 }
 
 fn tmux_out(tmux: &PrivateTmux, args: &[&str]) -> String {
-    let out = tmux.command().args(args).output().expect("run tmux");
+    let out = tmux.command().args(args).reliable_output().expect("run tmux");
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
@@ -643,7 +648,7 @@ fn session_show(outcome: &Outcome, session_id: &str) -> String {
         command.env_remove(name);
     }
     command.envs(outcome.isolated_env.iter().map(|(name, value)| (name, value)));
-    let show = command.output().expect("run ah session show");
+    let show = command.reliable_output().expect("run ah session show");
     format!(
         "{}{}",
         String::from_utf8_lossy(&show.stdout),

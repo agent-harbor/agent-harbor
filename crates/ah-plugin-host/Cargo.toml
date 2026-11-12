@@ -16,6 +16,7 @@ repository.workspace = true
 # and the checked-in schema are generated from it.
 ah-config-types = { workspace = true }
 ah-proc-contain = { workspace = true }
+ah-process-output = { workspace = true }
 # Executable and plan digests. Blake3 is the digest the Extensions / Active
 # Proxy package manifests already pin executables with
 # (`specs/Extensions.md` §"Concrete Active Proxy package schema").

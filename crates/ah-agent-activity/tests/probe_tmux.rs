@@ -16,6 +16,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -344,7 +345,7 @@ fn dropping_the_terminal_ends_its_server_and_what_it_ran() {
     let still_listed = std::process::Command::new("tmux")
         .args(["-L", &socket, "list-sessions"])
         .env_remove("TMUX")
-        .output()
+        .reliable_output()
         .unwrap();
     assert!(!still_listed.status.success(), "the server is gone");
 }

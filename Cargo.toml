@@ -259,6 +259,8 @@ members = [
   "crates/ah-proc-contain",
   # Process inspection for anti-halting system
   "crates/ah-proc-inspect",
+  # Child-process output without std's poll-based reads (#681)
+  "crates/ah-process-output",
   # Project materializer protocol: client, preparer checks, conformance suite
   "crates/ah-project-materializer",
   # Enabled-Practices EP2: the one session prompt assembly (base prompt, role
@@ -609,6 +611,7 @@ ah-plugin-protocol = { path = "./crates/ah-plugin-protocol" }
 ah-private-desktop = { path = "./crates/ah-private-desktop" }
 ah-proc-contain = { path = "./crates/ah-proc-contain" }
 ah-proc-inspect = { path = "./crates/ah-proc-inspect" }
+ah-process-output = { path = "./crates/ah-process-output" }
 ah-project-materializer = { path = "./crates/ah-project-materializer" }
 ah-prompt-assembly = { path = "./crates/ah-prompt-assembly" }
 ah-proxy-ca-custody = { path = "./crates/ah-proxy-ca-custody" }

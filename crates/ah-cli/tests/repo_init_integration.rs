@@ -7,6 +7,7 @@
 // to keep the Windows workspace build green.
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use anyhow::Context;
 use std::collections::{HashMap, HashSet};
 use std::os::unix::process::CommandExt;
@@ -46,7 +47,7 @@ fn ah_cmd(home: &TempDir, test_name: &str) -> Command {
 }
 
 fn run_ah(home: &TempDir, test_name: &str, args: &[String]) -> Output {
-    let output = ah_cmd(home, test_name).args(args).output().expect("run ah command");
+    let output = ah_cmd(home, test_name).args(args).reliable_output().expect("run ah command");
     let log_path = home.path().join("logs").join(format!("{test_name}.command.log"));
     let log_content = format!(
         "args: {:?}\nstatus: {}\n\nstdout:\n{}\n\nstderr:\n{}\n",
@@ -146,7 +147,11 @@ fn init_git_repo(path: &Path) {
 
 #[cfg(unix)]
 fn run_git(path: &Path, args: &[&str]) {
-    let output = Command::new("git").current_dir(path).args(args).output().expect("run git");
+    let output = Command::new("git")
+        .current_dir(path)
+        .args(args)
+        .reliable_output()
+        .expect("run git");
     assert!(
         output.status.success(),
         "git {:?} failed\nstdout:\n{}\nstderr:\n{}",
@@ -626,7 +631,7 @@ fn process_tree_pids(root_pid: i32) -> Vec<i32> {
 
 #[cfg(unix)]
 fn collect_descendants(root_pid: i32) -> Vec<i32> {
-    let Ok(output) = Command::new("ps").args(["-eo", "pid=,ppid="]).output() else {
+    let Ok(output) = Command::new("ps").args(["-eo", "pid=,ppid="]).reliable_output() else {
         return Vec::new();
     };
     if !output.status.success() {
@@ -673,7 +678,9 @@ fn process_exists(pid: i32) -> bool {
 
 #[cfg(unix)]
 fn process_is_running(pid: i32) -> bool {
-    let Ok(output) = Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output()
+    let Ok(output) = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .reliable_output()
     else {
         return false;
     };

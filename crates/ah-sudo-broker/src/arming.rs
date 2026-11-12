@@ -10,6 +10,7 @@
 //! whole round-trip can be exercised in CI without privileges by pointing it at
 //! a fake `sudo` script.
 
+use ah_process_output::ReliableOutput;
 use std::io::Write;
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
@@ -64,7 +65,7 @@ pub fn refresh_sudo() -> std::io::Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .output()?;
+        .reliable_output()?;
     if out.status.success() {
         Ok(())
     } else {

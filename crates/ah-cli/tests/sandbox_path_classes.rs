@@ -62,6 +62,7 @@
 
 #![allow(clippy::expect_used)]
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -211,10 +212,11 @@ impl SandboxOutput {
 /// enforcement contract this suite pins is silently voided.
 #[cfg(windows)]
 fn resolve_test_bash() -> String {
+    use ah_process_output::ReliableOutput;
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
     let wsl_bash = PathBuf::from(&system_root).join("System32").join("bash.exe");
     // Prefer git-adjacent bash.exe (bin/bash.exe or usr/bin/bash.exe).
-    if let Ok(git_out) = Command::new("git").arg("--exec-path").output() {
+    if let Ok(git_out) = Command::new("git").arg("--exec-path").reliable_output() {
         if git_out.status.success() {
             if let Ok(exec_path) = String::from_utf8(git_out.stdout) {
                 let git_libexec = PathBuf::from(exec_path.trim());
@@ -235,7 +237,7 @@ fn resolve_test_bash() -> String {
         }
     }
     // Fallback: enumerate `where bash` results, skipping the WSL launcher.
-    if let Ok(out) = Command::new("where").arg("bash.exe").output() {
+    if let Ok(out) = Command::new("where").arg("bash.exe").reliable_output() {
         if out.status.success() {
             for line in String::from_utf8_lossy(&out.stdout).lines() {
                 let cand = PathBuf::from(line.trim());
@@ -328,7 +330,7 @@ fn probe_provider_availability() -> Result<(), String> {
         .arg("-c")
         .arg("echo AH_SANDBOX_PROVIDER_PROBE")
         .current_dir(workspace.path())
-        .output()
+        .reliable_output()
         .map_err(|err| format!("ah binary not runnable: {err}"))?;
 
     if probe.status.success()

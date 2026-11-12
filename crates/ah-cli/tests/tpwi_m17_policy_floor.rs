@@ -31,6 +31,7 @@
 //! 4. **the refused key has no effective value** — a refused resolution must
 //!    never fall back to the permissive one (M16 census row `LP04`).
 
+use ah_process_output::ReliableOutput;
 #[path = "common/env_snapshot.rs"]
 mod env_snapshot;
 
@@ -206,7 +207,7 @@ impl Workspace {
             Some(url) => cmd.env("AH_API_BASE_URL", url),
             None => cmd.env_remove("AH_API_BASE_URL"),
         };
-        cmd.output().expect("the ah binary runs")
+        cmd.reliable_output().expect("the ah binary runs")
     }
 }
 
@@ -1263,7 +1264,7 @@ fn t_an_unresolvable_configuration_fails_before_the_launch_gate() {
             Some(value) => cmd.env(THIRD_PARTY_GRANT_ENV, value),
             None => cmd.env_remove(THIRD_PARTY_GRANT_ENV),
         };
-        let out = cmd.output().expect("the ah binary runs");
+        let out = cmd.reliable_output().expect("the ah binary runs");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             !out.status.success(),

@@ -183,6 +183,7 @@
 //! `just test-hosted-serving-split-pg` target provisions a real ephemeral server,
 //! and per-run-unique databases / `PgNames` keep parallel runs isolated.
 
+use ah_process_output::ReliableOutput;
 use std::fs::{self, File, metadata};
 use std::io::Write;
 use std::process::Command;
@@ -1319,7 +1320,7 @@ fn run_git(repo_root: &std::path::Path, args: &[&str]) {
     let output = Command::new("git")
         .args(args)
         .current_dir(repo_root)
-        .output()
+        .reliable_output()
         .expect("run git command for hosted repository fixture");
     assert!(
         output.status.success(),
@@ -13003,7 +13004,7 @@ fn bundle_manager_harness(
         .args(["--bundle", "--platform=node", "--format=esm"])
         .arg(format!("--outfile={}", script.display()))
         .current_dir(&repository)
-        .output()
+        .reliable_output()
         .expect("run esbuild");
     assert!(
         output.status.success() && script.is_file(),
@@ -13433,7 +13434,7 @@ fn server_git_checkout() -> tempfile::TempDir {
                 "commit.gpgsign=false",
             ])
             .args(args)
-            .output()
+            .reliable_output()
             .expect("run git on the server checkout");
         assert!(output.status.success(), "git {args:?}: {output:?}");
     };
@@ -13473,7 +13474,7 @@ fn git_refs(dir: &std::path::Path) -> String {
         .arg("-C")
         .arg(dir)
         .args(["for-each-ref", "--format=%(refname) %(objectname)"])
-        .output()
+        .reliable_output()
         .expect("list the checkout's refs");
     assert!(output.status.success(), "git for-each-ref: {output:?}");
     String::from_utf8_lossy(&output.stdout).into_owned()

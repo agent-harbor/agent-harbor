@@ -38,6 +38,7 @@
 
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -439,7 +440,7 @@ fn git(dir: &Path, args: &[&str]) {
         .current_dir(dir)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("spawn git {args:?}: {error}"));
     assert!(
         output.status.success(),
@@ -620,7 +621,7 @@ fn session_view_paints_the_terminal_and_catches_up_the_activity_view() {
         fixture
             .ah(&fixture.elsewhere)
             .args(["session", "prompt", &session_id, text])
-            .output()
+            .reliable_output()
             .map(|output| output.status.success())
             .unwrap_or(false)
     };
@@ -929,7 +930,7 @@ fn a_detached_launch_streams_its_terminal_and_takes_a_prompt() {
     let prompt = fixture
         .ah(&fixture.work)
         .args(["--json", "session", "prompt", &session_id, "hello-steer"])
-        .output()
+        .reliable_output()
         .expect("run ah session prompt");
     let received = fixture.wait_for_received("hello-steer", Duration::from_secs(15));
     let replay = read_pty(
@@ -943,7 +944,7 @@ fn a_detached_launch_streams_its_terminal_and_takes_a_prompt() {
     let _ = fixture
         .ah(&fixture.work)
         .args(["session", "prompt", &session_id, "QUIT"])
-        .output();
+        .reliable_output();
     fixture.wait_for_received("QUIT", Duration::from_secs(10));
     // The detached child settles its session (row, report) after the agent
     // exits and removes its run's owner marker last; stopping before that
@@ -1121,7 +1122,7 @@ time.sleep(8)
     let prompt = fixture
         .ah(&fixture.work)
         .args(["--json", "session", "prompt", &victim, "hello-after-hijack"])
-        .output()
+        .reliable_output()
         .expect("run ah session prompt");
     let received = fixture.wait_for_received("hello-after-hijack", Duration::from_secs(15));
     let terminal = read_pty(
@@ -1131,7 +1132,10 @@ time.sleep(8)
         Duration::from_secs(15),
     );
 
-    let _ = fixture.ah(&fixture.work).args(["session", "prompt", &victim, "QUIT"]).output();
+    let _ = fixture
+        .ah(&fixture.work)
+        .args(["session", "prompt", &victim, "QUIT"])
+        .reliable_output();
     fixture.wait_for_received("QUIT", Duration::from_secs(10));
     std::thread::sleep(Duration::from_secs(2));
     fixture.stop_daemon();
@@ -1526,7 +1530,7 @@ fn tmux_areq2_view_first_content_under_1s_private_tmux() {
     let _ = fixture
         .ah(&fixture.elsewhere)
         .args(["session", "prompt", &session_id, "QUIT"])
-        .output();
+        .reliable_output();
     kill(&mut launch);
     fixture.stop_daemon();
 

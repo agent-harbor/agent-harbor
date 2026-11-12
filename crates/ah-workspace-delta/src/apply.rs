@@ -581,6 +581,7 @@ fn validate_relative_delta_path(path: &str) -> Result<(), DeltaApplyError> {
 mod tests {
     use super::*;
     use crate::compute::{DeltaConfig, compute_workspace_delta};
+    use ah_process_output::ReliableOutput;
 
     use std::path::Path;
     use std::process::Stdio;
@@ -603,7 +604,7 @@ mod tests {
             .current_dir(repo_path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
+            .reliable_output()
             .expect("failed to execute git command");
 
         assert!(
@@ -654,7 +655,7 @@ mod tests {
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
+            .reliable_output()
             .expect("failed to clone repo");
 
         assert!(
@@ -685,7 +686,7 @@ mod tests {
             .current_dir(repo_path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
+            .reliable_output()
             .expect("failed to execute git show");
 
         assert!(

@@ -61,6 +61,7 @@ fn run_agent_interpose(
     scenario: &str,
     scenario_args: &[&str],
 ) -> std::process::Output {
+    use ah_process_output::ReliableOutput;
     let mut cmd = Command::new(HELPER_BIN);
     cmd.env("LD_PRELOAD", shim)
         .env("DYLD_INSERT_LIBRARIES", shim)
@@ -72,7 +73,7 @@ fn run_agent_interpose(
     for a in scenario_args {
         cmd.arg(a);
     }
-    cmd.output().expect("run agent interpose helper")
+    cmd.reliable_output().expect("run agent interpose helper")
 }
 
 /// Run the helper as a *remote command* through the daemon's command-exec

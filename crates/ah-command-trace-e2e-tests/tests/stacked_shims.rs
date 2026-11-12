@@ -29,6 +29,7 @@
 
 #![cfg(all(target_os = "linux", target_env = "gnu"))]
 
+use ah_process_output::ReliableOutput;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
@@ -253,7 +254,7 @@ fn build_library(dir: &Path, name: &str, source: &str) -> std::path::PathBuf {
         .arg(&library)
         .arg(&source_path)
         .args(["-ldl", "-lpthread"])
-        .output()
+        .reliable_output()
         .expect("run cc");
     assert!(
         compile.status.success(),

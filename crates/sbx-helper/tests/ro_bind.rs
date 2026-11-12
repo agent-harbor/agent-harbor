@@ -15,6 +15,7 @@
 
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -114,7 +115,7 @@ probe workspace_write {workspace}/plain
         &[(&stub, &outside_tool), (&stub, &inner_tool)],
         &script,
     )
-    .output()
+    .reliable_output()
     .expect("run sbx-helper");
     let log = write_log("ro_bind_replaces_files", &output);
     assert!(
@@ -177,7 +178,7 @@ fn ro_bind_that_cannot_attach_aborts_the_launch() {
             &[(&stub, target)],
             &format!("echo ran > {}", ran.display()),
         )
-        .output()
+        .reliable_output()
         .expect("run sbx-helper");
         let log = write_log(
             &format!("ro_bind_refuses-{}", label.replace(' ', "-")),

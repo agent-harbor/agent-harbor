@@ -14,6 +14,7 @@
 //! If podman is not installed on the host, both tests are skipped with a clear
 //! message -- they never silently pass.
 
+use ah_process_output::ReliableOutput;
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
@@ -51,7 +52,7 @@ fn find_sbx_helper() -> anyhow::Result<PathBuf> {
 fn is_podman_installed() -> bool {
     Command::new("podman")
         .arg("--version")
-        .output()
+        .reliable_output()
         .map(|o| o.status.success())
         .unwrap_or(false)
 }
@@ -73,7 +74,7 @@ fn test_podman_with_allow_containers(sbx_helper: &PathBuf) -> bool {
             "echo",
             "Hello from container in sandbox!",
         ])
-        .output();
+        .reliable_output();
 
     match result {
         Ok(output) => {
@@ -125,7 +126,7 @@ fn test_podman_without_allow_containers(sbx_helper: &PathBuf) -> bool {
             "echo",
             "This should not appear",
         ])
-        .output();
+        .reliable_output();
 
     match result {
         Ok(output) => {

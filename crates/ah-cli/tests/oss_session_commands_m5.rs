@@ -36,6 +36,7 @@
 //! test's session is a real recorded PTY behind a real QUIC executor, wired
 //! to the server exactly as the Fleet-Connect M11 attach suite wires it.
 
+use ah_process_output::ReliableWaitWithOutput;
 #[path = "common/attach_quic_harness.rs"]
 mod attach_quic_harness;
 #[path = "common/fleet_connect_harness.rs"]
@@ -188,7 +189,7 @@ async fn test_session_attach_sends_authorization() -> Result<()> {
     let seen = drain(client.stdout.take().context("client stdout")?);
     let reached = wait_for(&seen, MARKER, 60).await;
     let _ = client.kill();
-    let output = client.wait_with_output().context("collect the attach client")?;
+    let output = client.reliable_wait_with_output().context("collect the attach client")?;
     log.record(format!(
         "attach --server {SERVER_NAME}: reached={reached} stdout={:?} stderr={}",
         String::from_utf8_lossy(&seen.lock().expect("seen")),

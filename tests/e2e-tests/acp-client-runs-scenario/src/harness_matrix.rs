@@ -46,6 +46,7 @@
 //! # }
 //! ```
 
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result};
 use std::path::Path;
 use std::time::Duration;
@@ -701,7 +702,7 @@ async fn run_scenario_with_harness(
             let git_init_result = std::process::Command::new("git")
                 .args(["init"])
                 .current_dir(temp_dir.path())
-                .output();
+                .reliable_output();
             if let Err(e) = git_init_result {
                 warn!("Failed to initialize git repo in temp dir: {}", e);
             }

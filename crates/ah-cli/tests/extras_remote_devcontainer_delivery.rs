@@ -26,6 +26,7 @@
 //! (`install_remote_extras_bundle`) shares the identical bundle format and is
 //! unit-tested against a temp remote HOME in `in_vm_local_services.rs`.
 
+use ah_process_output::ReliableOutput;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -193,7 +194,7 @@ fn e2e_remote_executor_materializes_extra_in_real_container() {
             "-c",
             in_container,
         ])
-        .output()
+        .reliable_output()
         .expect("spawn container runtime");
 
     let stdout = String::from_utf8_lossy(&output.stdout);

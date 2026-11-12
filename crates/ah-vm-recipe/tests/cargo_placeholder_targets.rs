@@ -3,6 +3,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::{
     any::Any,
     fs,
@@ -580,7 +581,7 @@ fn run_warmup(temp: &Path, root: &Path, fake_cargo: &Path) -> Result<Output> {
         .env("AH_TEST_CARGO_METADATA", temp.join("cargo-metadata.json"))
         .env("AH_TEST_FEATURE_LOG", temp.join("feature-probe.log"))
         .env("AH_TEST_CARGO_MARKER", temp.join("cargo-invoked"))
-        .output()
+        .reliable_output()
         .context("run production dependency warmup script")
 }
 

@@ -5,6 +5,7 @@
 //!
 //! Verifies that `--acp` appears in the `--help` output of every agent launcher.
 
+use ah_process_output::ReliableOutput;
 use std::process::Command;
 
 use launcher_commands_e2e::resolve_ah_bin;
@@ -21,7 +22,7 @@ fn test_acp_flag_in_all_launchers() {
     for agent in agents {
         let output = Command::new(&ah_bin)
             .args([agent, "--help"])
-            .output()
+            .reliable_output()
             .unwrap_or_else(|e| panic!("Failed to run ah {agent} --help: {e}"));
         assert!(output.status.success(), "ah {agent} --help failed");
         let stdout = String::from_utf8_lossy(&output.stdout);

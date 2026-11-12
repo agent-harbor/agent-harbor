@@ -36,6 +36,7 @@ tracing.workspace = true
 # the AllowlistMatchConsume wire, and cross-checks the in-tracee hand-rolled SSZ
 # encoding against the canonical proto encoder.
 ah-command-trace-proto.workspace = true
+ah-process-output = { workspace = true }
 # SBI-F1: the file-forwarding test stands up the REAL AgentHarborFS interpose FS
 # server (the in-place remote-session backend) so the in-tracee hand-rolled SSZ
 # FsRequest client's bytes land in a real overlay via the authoritative

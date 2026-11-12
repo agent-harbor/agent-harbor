@@ -38,6 +38,7 @@
 #![allow(clippy::disallowed_methods)] // tests print diagnostics (repo convention)
 
 // Its only user, the program-purity test, is Unix-only.
+use ah_process_output::ReliableOutput;
 #[cfg(unix)]
 #[path = "common/env_snapshot.rs"]
 mod env_snapshot;
@@ -270,7 +271,7 @@ impl LaunchFixture {
             command.env_remove(key);
         }
         command.envs(env.iter().copied());
-        let output = command.output().expect("run the ah binary");
+        let output = command.reliable_output().expect("run the ah binary");
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         log.record(format!(

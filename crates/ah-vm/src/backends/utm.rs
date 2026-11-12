@@ -48,6 +48,7 @@
 //! Until M3 ships, the matching test in
 //! `tests/utm_integration.rs` is `pending` (skips with a log line).
 
+use ah_process_output::{ReliableOutput, ReliableWaitWithOutput};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -741,7 +742,7 @@ fn resolve_utmctl_path() -> Result<String, VmError> {
         .arg("list")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .reliable_output()
         .map_err(|_| VmError::NotAvailable("utmctl not found in PATH"))?;
     // `utmctl list` exits non-zero if the UTM app isn't running yet on some
     // installs; the binary's mere existence is enough for `is_available()`
@@ -752,14 +753,14 @@ fn resolve_utmctl_path() -> Result<String, VmError> {
 
 fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<std::process::Output, VmError> {
     if timeout.is_zero() {
-        return cmd.output().map_err(VmError::Io);
+        return cmd.reliable_output().map_err(VmError::Io);
     }
     let mut child =
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(VmError::Io)?;
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait().map_err(VmError::Io)? {
-            Some(_status) => return child.wait_with_output().map_err(VmError::Io),
+            Some(_status) => return child.reliable_wait_with_output().map_err(VmError::Io),
             None => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();

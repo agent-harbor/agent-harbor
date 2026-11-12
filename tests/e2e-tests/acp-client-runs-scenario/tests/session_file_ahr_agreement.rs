@@ -48,6 +48,7 @@ use ah_agents::session_watchers::{
     GooseSessionWatcher, GrokSessionWatcher, SessionEntryType, SessionFileEvent,
 };
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
+use ah_process_output::ReliableOutput;
 use ah_rest_api_contract::{
     AgentChoice, CreateTaskRequest, LlmApiStyle, LlmProviderConfig, OutputConfig,
     OutputFlavorConfig, OutputFormatConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
@@ -206,12 +207,12 @@ fn init_git_repo(dir: &Path, software: AgentSoftware) -> Result<()> {
     Command::new("git")
         .args(["init", "--initial-branch=main"])
         .current_dir(dir)
-        .output()
+        .reliable_output()
         .context("git init failed")?;
     Command::new("git")
         .args(["add", "."])
         .current_dir(dir)
-        .output()
+        .reliable_output()
         .context("git add failed")?;
     Command::new("git")
         .args([
@@ -224,7 +225,7 @@ fn init_git_repo(dir: &Path, software: AgentSoftware) -> Result<()> {
             "init",
         ])
         .current_dir(dir)
-        .output()
+        .reliable_output()
         .context("git commit failed")?;
     Ok(())
 }
@@ -4503,8 +4504,10 @@ fn codex_agreement_workspace_matches_all_events_scenario() {
     let cargo_toml =
         std::fs::read_to_string(workspace.join("Cargo.toml")).expect("read seeded Cargo.toml");
     let lib_rs = std::fs::read_to_string(workspace.join("src/lib.rs")).expect("read seeded lib.rs");
-    let fmt_output =
-        Command::new("cargo").args(["fmt", "--check"]).current_dir(&workspace).output();
+    let fmt_output = Command::new("cargo")
+        .args(["fmt", "--check"])
+        .current_dir(&workspace)
+        .reliable_output();
 
     let _log = write_test_log(
         "codex_agreement_workspace_matches_all_events_scenario",
@@ -4551,7 +4554,7 @@ fn text_processor_agreement_workspace_is_cargo_standalone_when_nested() {
     let metadata_output = Command::new(cargo)
         .args(["metadata", "--no-deps", "--format-version", "1"])
         .current_dir(&workspace)
-        .output()
+        .reliable_output()
         .expect("run cargo metadata");
 
     let _log = write_test_log(

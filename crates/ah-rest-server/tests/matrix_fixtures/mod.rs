@@ -46,6 +46,7 @@
 
 #![allow(dead_code)]
 
+use ah_process_output::ReliableOutput;
 use std::fs::{File, OpenOptions};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -319,7 +320,7 @@ impl DendriteFixture {
             .arg("-server")
             .arg(FIXTURE_SERVER_NAME)
             .stderr(Stdio::null())
-            .output()
+            .reliable_output()
             .unwrap_or_else(|e| panic!("spawn generate-config: {e}"));
         if !config_out.status.success() {
             panic!("generate-config failed with status {}", config_out.status);

@@ -19,10 +19,10 @@ use crate::paths::{
     INVENTORY_DOC_PATHSPECS, VENDORED_EXCLUDE_PATHSPECS, inventory_doc_exclusions,
     is_commit_doc_path,
 };
-use std::io::{ErrorKind, Read, Write};
+use ah_process_output::ReliableWaitWithOutput;
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
 /// The most commits one attribution reads. A session that rewrote more
 /// history than this in one repository is attributed its newest commits
@@ -104,7 +104,7 @@ fn run(repo: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, GitEr
         command: name.clone(),
         source,
     };
-    let mut child = retry_transient(|| command.spawn(), std::thread::sleep).map_err(io)?;
+    let mut child = ah_process_output::spawn(&mut command).map_err(io)?;
     // rev-list reads all of stdin before it prints, so writing first cannot
     // deadlock against a full stdout pipe. A write that fails (Git exited
     // early) is reported only if Git says it succeeded: otherwise Git's own
@@ -113,89 +113,18 @@ fn run(repo: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, GitEr
         (Some(input), Some(mut pipe)) => pipe.write_all(input),
         _ => Ok(()),
     };
-    // Stdout and stderr are read on two threads rather than by
-    // `Child::wait_with_output`, which reads both through poll(2) and
-    // panics when poll fails with EAGAIN, as it does while the kernel is
-    // short of memory: that aborted the `ah` wrapper (#679).
-    // Shared with the reader thread, so a failed start keeps the pipe.
-    let stderr = std::sync::Arc::new(std::sync::Mutex::new(child.stderr.take()));
-    let stderr_reader = retry_transient(
-        || {
-            let stderr = std::sync::Arc::clone(&stderr);
-            std::thread::Builder::new()
-                .name("git-stderr".to_string())
-                .spawn(move || read_all(stderr.lock().ok().and_then(|mut pipe| pipe.take())))
-        },
-        std::thread::sleep,
-    );
-    let stderr_reader = match stderr_reader {
-        Ok(reader) => reader,
-        Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(io(error));
-        }
-    };
-    let stdout = read_all(child.stdout.take());
-    let stderr = stderr_reader
-        .join()
-        .unwrap_or_else(|_| Err(std::io::Error::other("the stderr reader stopped")));
-    let status = child.wait().map_err(io)?;
-    if status.success() {
+    // Not `Child::wait_with_output`, which reads stdout and stderr through
+    // poll(2) and panics when poll fails with EAGAIN, as it does while the
+    // kernel is short of memory: that aborted the `ah` wrapper (#679).
+    let output = child.reliable_wait_with_output().map_err(io)?;
+    if output.status.success() {
         wrote.map_err(io)?;
     }
     Ok(Output {
-        stdout: String::from_utf8_lossy(&stdout.map_err(io)?).into_owned(),
-        status,
-        stderr: String::from_utf8_lossy(&stderr.map_err(io)?).trim().to_string(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        status: output.status,
+        stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
     })
-}
-
-/// All of `pipe`, if there is one.
-fn read_all(pipe: Option<impl Read>) -> std::io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    if let Some(mut pipe) = pipe {
-        pipe.read_to_end(&mut bytes)?;
-    }
-    Ok(bytes)
-}
-
-/// How many times a process or thread is started before a transient
-/// failure is reported.
-const START_ATTEMPTS: u32 = 6;
-
-/// A fraction in [0, 1), different from call to call and process to process.
-fn jitter() -> f64 {
-    use std::hash::{BuildHasher, Hasher};
-    let random = std::collections::hash_map::RandomState::new().build_hasher().finish();
-    (random >> 11) as f64 / (1_u64 << 53) as f64
-}
-
-/// Whether `error` is one the system recovers from by itself: EAGAIN, out
-/// of processes or threads for a moment, or ENOMEM.
-fn transient(error: &std::io::Error) -> bool {
-    matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::OutOfMemory)
-}
-
-/// Run `attempt` until it succeeds, fails for good, or has failed
-/// transiently [`START_ATTEMPTS`] times, passing `pause` a jittered
-/// exponential backoff (10 ms doubling, plus up to half again: under half a
-/// second in all) between attempts (#679).
-fn retry_transient<T>(
-    mut attempt: impl FnMut() -> std::io::Result<T>,
-    mut pause: impl FnMut(Duration),
-) -> std::io::Result<T> {
-    let mut failures = 0;
-    loop {
-        match attempt() {
-            Err(error) if transient(&error) && failures + 1 < START_ATTEMPTS => {
-                let base = Duration::from_millis(10) * 2_u32.pow(failures);
-                pause(base + base.mul_f64(jitter() / 2.0));
-                failures += 1;
-            }
-            outcome => return outcome,
-        }
-    }
 }
 
 /// Run a command that must succeed.
@@ -629,74 +558,4 @@ fn grep_count(repo: &Path, tree: &str, pattern: &str, pathspecs: &[&str]) -> Res
         .lines()
         .filter_map(|line| line.rsplit_once(':')?.1.trim().parse::<u64>().ok())
         .fold(0u64, u64::saturating_add))
-}
-
-#[cfg(test)]
-mod transient_tests {
-    use super::*;
-
-    fn eagain() -> std::io::Error {
-        std::io::Error::from_raw_os_error(11)
-    }
-
-    /// A start that fails with EAGAIN a few times, then succeeds, succeeds
-    /// after a growing pause each time.
-    #[test]
-    fn a_start_failing_with_eagain_then_succeeding_succeeds() {
-        let mut calls = 0;
-        let mut pauses = Vec::new();
-        let outcome = retry_transient(
-            || {
-                calls += 1;
-                if calls <= 3 { Err(eagain()) } else { Ok(calls) }
-            },
-            |pause| pauses.push(pause),
-        );
-        assert_eq!(outcome.expect("the fourth attempt"), 4);
-        assert_eq!(pauses.len(), 3, "{pauses:?}");
-        assert!(
-            pauses.windows(2).all(|pair| pair[0] < pair[1]),
-            "backing off: {pauses:?}"
-        );
-        assert!(pauses[0] >= Duration::from_millis(10), "{pauses:?}");
-    }
-
-    /// A start that keeps failing with EAGAIN is reported as that error,
-    /// after a bounded number of attempts.
-    #[test]
-    fn a_start_that_keeps_failing_is_reported() {
-        let mut calls = 0;
-        let mut pauses = Vec::new();
-        let outcome: std::io::Result<()> = retry_transient(
-            || {
-                calls += 1;
-                Err(eagain())
-            },
-            |pause| pauses.push(pause),
-        );
-        assert_eq!(
-            outcome.expect_err("still failing").kind(),
-            ErrorKind::WouldBlock
-        );
-        assert_eq!(calls, START_ATTEMPTS);
-        assert!(
-            pauses.iter().all(|pause| *pause <= Duration::from_millis(1500)),
-            "{pauses:?}"
-        );
-    }
-
-    /// Any other failure is reported at once.
-    #[test]
-    fn a_lasting_failure_is_not_retried() {
-        let mut calls = 0;
-        let outcome: std::io::Result<()> = retry_transient(
-            || {
-                calls += 1;
-                Err(std::io::Error::from(ErrorKind::NotFound))
-            },
-            |_| panic!("no pause for a lasting failure"),
-        );
-        assert_eq!(outcome.expect_err("not found").kind(), ErrorKind::NotFound);
-        assert_eq!(calls, 1);
-    }
 }

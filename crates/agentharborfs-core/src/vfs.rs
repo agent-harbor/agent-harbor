@@ -18978,11 +18978,12 @@ mod tests {
     #[test]
     fn interpose_junction_is_classified_by_its_resolved_target_on_windows() {
         fn mklink_junction(link: &Path, target: &Path) -> bool {
+            use ah_process_output::ReliableOutput;
             std::process::Command::new("cmd")
                 .args(["/c", "mklink", "/J"])
                 .arg(link)
                 .arg(target)
-                .output()
+                .reliable_output()
                 .map(|o| o.status.success())
                 .unwrap_or(false)
         }

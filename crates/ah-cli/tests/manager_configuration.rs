@@ -8,6 +8,7 @@
 //! nested key in the otherwise valid explicit file. Each test keeps a unique
 //! full log and prints its path and size only on failure.
 
+use ah_process_output::ReliableOutput;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -67,7 +68,7 @@ fn run(home: &Path, repo: &Path, config: &Path, key: &str, log: &mut TestLog) ->
         .env("ProgramData", home.join("program-data"))
         .env_remove("TMUX")
         .args(["--config", config.to_str().unwrap(), "config", "get", key])
-        .output()
+        .reliable_output()
         .unwrap();
     log.record((
         &command,

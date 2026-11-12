@@ -35,6 +35,7 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::disallowed_methods)] // test diagnostics go to the console
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -105,7 +106,7 @@ fn ah_in(work: &Path, cwd: &Path, scene: &Scene, config: &str, args: &[&str]) ->
         .env_remove("AH_GUIASSERT_SOCKET")
         .args(["desktop"])
         .args(args)
-        .output()
+        .reliable_output()
         .expect("run ah");
     eprintln!(
         "== ah desktop {args:?}: {}\n-- stdout --\n{}\n-- stderr --\n{}",

@@ -8,6 +8,8 @@
 
 // Re-export transport types from the agentharborfs crate
 pub use agentharborfs::{ENV_TRANSPORT, Transport, requested_transport};
+#[cfg(target_os = "linux")]
+use ah_process_output::ReliableOutput;
 
 // Re-export mode types from the agentharborfs crate for use in tests
 pub use agentharborfs::modes::{FSKitMode, FuseMode, InterposeMode, is_fskit_extension_active};
@@ -890,7 +892,7 @@ fn unmount_exact_stale_mount_point(mount_point: &Path) -> Result<()> {
         ("fusermount", &["-u"][..]),
         ("umount", &[][..]),
     ] {
-        match Command::new(program).args(args).arg(mount_point).output() {
+        match Command::new(program).args(args).arg(mount_point).reliable_output() {
             Ok(output) if output.status.success() => {
                 if !is_exact_mount_point(mount_point) {
                     return Ok(());

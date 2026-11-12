@@ -33,6 +33,7 @@
 //! the server handler calls the same `apply_delta()` function that would
 //! run inside a real container or VM.
 
+use ah_process_output::ReliableOutput;
 use std::io::Write;
 use std::path::Path;
 use std::process::Stdio;
@@ -169,7 +170,7 @@ fn git_cmd(repo_path: &Path, args: &[&str]) -> String {
         .current_dir(repo_path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .reliable_output()
         .expect("failed to execute git command");
 
     assert!(
@@ -203,7 +204,7 @@ fn clone_repo(source_path: &Path) -> (tempfile::TempDir, std::path::PathBuf) {
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .reliable_output()
         .expect("failed to clone repo");
 
     assert!(
@@ -641,7 +642,7 @@ async fn test_delta_application_in_vm() {
             .current_dir(&clone_path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
+            .reliable_output()
             .expect("git show :main.rs");
         String::from_utf8_lossy(&output.stdout).to_string()
     };

@@ -14,6 +14,7 @@ use agent_browser_profiles::{
 };
 use ah_config_types::research::{ResearchConfig, ResearchService};
 use ah_core::nodejs_interpreter::{ElectronLaunchConfig, find_electron_for_automation};
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::de::DeserializeOwned;
@@ -4090,7 +4091,7 @@ async fn execute_cli_wrapper<T: for<'de> Deserialize<'de>>(args: &[String]) -> R
     let output = Command::new(npx)
         .arg("tsx")
         .args(&cmd_args)
-        .output()
+        .reliable_output()
         .context("Failed to execute npx tsx. Is Node.js installed?")?;
 
     // Parse stdout as JSON

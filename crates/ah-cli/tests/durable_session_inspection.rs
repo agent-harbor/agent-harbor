@@ -5,6 +5,7 @@
 //! inspection. The real REST server performs capture and teardown; the real
 //! `ah` binary then reads the captured state after the server is reopened.
 
+use ah_process_output::ReliableOutput;
 use std::fs::{self, File, OpenOptions, metadata};
 use std::io::Write as _;
 use std::net::SocketAddr;
@@ -935,7 +936,7 @@ fn run_ah_json(
         .env_remove("AH_REMOTE_SERVER")
         .env_remove("AH_REST_BASE_URL")
         .current_dir(cwd)
-        .output()
+        .reliable_output()
         .with_context(|| format!("run {invocation}"))?;
     log.record(format!(
         "{invocation} status={} stdout={} stderr={}",

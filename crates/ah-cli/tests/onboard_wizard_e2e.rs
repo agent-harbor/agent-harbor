@@ -26,6 +26,7 @@
 // `fleet_connect_harness` stops the daemon with `libc::kill(SIGTERM)`.
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -423,7 +424,7 @@ async fn e2e_onboard_both_modes_off_still_works() -> Result<()> {
         .args(["config", "get", "multiplexer"])
         .env("HOME", &machine.home)
         .env("AH_HOME", &machine.ah_home)
-        .output()
+        .reliable_output()
         .context("run `ah config get` against the onboarded profile")?;
     assert!(
         output.status.success(),

@@ -4962,6 +4962,7 @@ mod tests {
     use super::*;
     use crate::models::DatabaseSessionStore;
     use ah_local_db::{CreateTaskParams, models::SessionStore as DbSessionStore};
+    use ah_process_output::ReliableOutput;
 
     /// A sub-session may name its agent with the ONE WORD a loop has.
     ///
@@ -5581,7 +5582,7 @@ mod tests {
                 .arg("-C")
                 .arg(dir)
                 .args(args)
-                .output()
+                .reliable_output()
                 .expect("run git");
             assert!(output.status.success(), "git {args:?}: {output:?}");
         };
@@ -5753,7 +5754,7 @@ mod tests {
             .arg(&repo)
             .args(["worktree", "add", "-q", "-b", "ah-review/run1"])
             .arg(&worktree)
-            .output()
+            .reliable_output()
             .expect("add a worktree");
         assert!(output.status.success(), "{output:?}");
 

@@ -139,6 +139,7 @@ fn macos_safe_storage_keys() -> &'static Vec<[u8; 16]> {
         }
         #[cfg(target_os = "macos")]
         if !explicit_password {
+            use ah_process_output::ReliableOutput;
             for (account, service) in [
                 ("Chrome", "Chrome Safe Storage"),
                 ("Chromium", "Chromium Safe Storage"),
@@ -147,7 +148,7 @@ fn macos_safe_storage_keys() -> &'static Vec<[u8; 16]> {
             ] {
                 if let Ok(output) = std::process::Command::new("security")
                     .args(["find-generic-password", "-w", "-a", account, "-s", service])
-                    .output()
+                    .reliable_output()
                 {
                     if output.status.success() {
                         let pw = String::from_utf8_lossy(&output.stdout);
@@ -1114,6 +1115,8 @@ fn non_empty_str(value: Option<&serde_json::Value>) -> Option<String> {
 mod tests {
     use super::*;
     #[cfg(unix)]
+    use ah_process_output::ReliableOutput;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
@@ -1398,7 +1401,7 @@ mod tests {
             .args(["--exact", test_path, "--nocapture", "--test-threads=1"])
             .env(CHILD_ENV, test_path)
             .env(DONE_ENV, &done)
-            .output()
+            .reliable_output()
             .expect("spawn the permissive-umask child");
         assert!(
             output.status.success() && done.exists(),

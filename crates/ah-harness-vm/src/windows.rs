@@ -84,6 +84,7 @@
 //! - Windows unattended installation: <https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/automate-windows-setup>
 
 use crate::VMError;
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -1266,7 +1267,7 @@ fn send_sigkill(pid: i32) -> std::result::Result<(), String> {
 fn process_exists(pid: i32) -> bool {
     std::process::Command::new("tasklist")
         .args(["/FI", &format!("PID eq {}", pid)])
-        .output()
+        .reliable_output()
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .is_some_and(|s| s.contains(&pid.to_string()))

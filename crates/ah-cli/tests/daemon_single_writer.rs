@@ -20,6 +20,7 @@
 //! second connections holding `BEGIN IMMEDIATE` on the daemon's file, which is
 //! what a long-running `ah` process of an older build does.
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
@@ -86,7 +87,7 @@ impl Namespace {
             .env("RUST_LOG", "warn")
             .env("NO_COLOR", "1");
         self.daemon.configure(&mut command);
-        let output = command.output().expect("run ah session list");
+        let output = command.reliable_output().expect("run ah session list");
         log.output("start-daemon", &output);
         assert!(
             self.daemon.pid_file().exists() && self.database.exists(),
