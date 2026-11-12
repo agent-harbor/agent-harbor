@@ -171,7 +171,11 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 # under it gets.
 # H1's propagation matrix preloads the real artifact too, and the macOS test
 # of two shim copies in one process inserts it (and a copy of it).
-filter = 'binary(exec_check) | binary(stacked_shim_copies_macos) | binary(recorder_fd_ownership) | binary(fork_exec_window) | binary(fork_exec_environment) | binary(signal_context_wait) | binary(child_preload_preservation) | binary(ssh_under_the_shim) | binary(recorder_terminal_input_e2e) | binary(enforcement_self_test) | package(=ah-safety-harness) | binary(claude_safety_prompts_layered) | binary(shim_propagation_cannot_be_escaped)'
+# ah-cli's live Anti-Halting recording tests run their stand-in agents under
+# it: a recorder that finds no shim in the target directory (none was built,
+# since `-p ah-cli` does not build a cdylib) or a stale one would observe an
+# older shim's behaviour, or none.
+filter = 'binary(=live_anti_halting_record) | binary(exec_check) | binary(stacked_shim_copies_macos) | binary(recorder_fd_ownership) | binary(fork_exec_window) | binary(fork_exec_environment) | binary(signal_context_wait) | binary(child_preload_preservation) | binary(ssh_under_the_shim) | binary(recorder_terminal_input_e2e) | binary(enforcement_self_test) | package(=ah-safety-harness) | binary(claude_safety_prompts_layered) | binary(shim_propagation_cannot_be_escaped)'
 setup = 'build-cmdtrace-shim'
 
 # ── standalone CLI binaries (ah-cli parity tests) ────────────────────────
@@ -245,6 +249,14 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 command = ['bash', 'scripts/build-workspace-binaries-for-tests.sh', 'ah']
 slow-timeout = { period = "120s", terminate-after = 10 }
 
+[scripts.setup.build-workspace-bin-ah-command-relay]
+command = [
+  'bash',
+  'scripts/build-workspace-binaries-for-tests.sh',
+  'ah-command-relay',
+]
+slow-timeout = { period = "120s", terminate-after = 10 }
+
 [scripts.setup.build-workspace-bin-fake-agent-cli]
 command = [
   'bash',
@@ -252,6 +264,22 @@ command = [
   'fake_agent_cli',
 ]
 slow-timeout = { period = "120s", terminate-after = 10 }
+
+[[profile.default.scripts]]
+# ah-cli's live Anti-Halting recording tests launch Claude Code stand-ins
+# through `ah agent start`, which starts them under `llm-api-proxy`'s request
+# capture; without this the launcher would take whatever `llm-api-proxy` the
+# host has installed on `PATH` and the tests would judge its code.
+filter = 'package(=ah-cli) & binary(=live_anti_halting_record)'
+setup = 'build-workspace-bin-llm-api-proxy'
+
+[[profile.default.scripts]]
+# The same tests' takeover cells run the command relay from the target
+# directory (`ah_agents::find_relay_binary`), which `-p ah-cli` does not
+# build; `ah_command_relay::testing::require_fresh` fails them, naming the
+# build, when it is missing or older than its sources.
+filter = 'package(=ah-cli) & binary(=live_anti_halting_record)'
+setup = 'build-workspace-bin-ah-command-relay'
 
 [[profile.default.scripts]]
 filter = 'package(=ah-command-trace-e2e-tests) & (binary(=codex_overload_prevented_halt) | binary(=connect_redirect_mitm) | binary(=cost_accounting) | binary(=host_home_credential_capture) | binary(=launcher_reuses_loaded_shim) | binary(=llm_traffic_capture_ahr) | binary(=secret_shield_matrix) | binary(=transparent_capture_ahr))'
@@ -1543,6 +1571,57 @@ test-group = 'host-interactive-e2e'
 filter = 'package(ah-cli) & binary(recorder_relay_e2e)'
 test-group = 'host-interactive-e2e'
 
+# ── Six more pseudo-terminal binaries that landed 2026-11-08..10 ────────────
+# Same maintenance as the three above (16647b7f95b): a test source that opens
+# a pseudo-terminal, drives tmux, or launches `--passthrough` shares the host's
+# terminal state and the recorder's singleton paths, so it belongs in the PTY
+# pool. `detected_pty_test_sources_are_accounted_for_by_resource_group` had
+# been red on `agents` since 2026-11-08 naming all six.
+
+[[profile.default.overrides]]
+# Lists and kills real tmux sessions (`Command::new("tmux")`) against the
+# shared test server, so it contends with every other tmux-driving test.
+filter = 'package(ah-agent-activity) & binary(probe_tmux)'
+test-group = 'host-interactive-e2e'
+
+[[profile.default.overrides]]
+# Opens a `native_pty_system` pair AND launches `ah agent record
+# --passthrough` on it.
+filter = 'package(ah-cli) & binary(remote_llm_proxy_e2e)'
+test-group = 'host-interactive-e2e'
+
+[[profile.default.overrides]]
+# LU-M6's prepare-upgrade reproductions launch `--passthrough` and open their
+# own `nix::pty::openpty` pair.
+filter = 'package(ah-cli) & binary(runner_prepare_upgrade_lu_m6)'
+test-group = 'host-interactive-e2e'
+
+[[profile.default.overrides]]
+# LU-M6's resume reproductions launch `--passthrough`.
+filter = 'package(ah-cli) & binary(runner_upgrade_resume_lu_m6)'
+test-group = 'host-interactive-e2e'
+
+[[profile.default.overrides]]
+# The recorder's handover cases start a real `PassthroughRecorder`, which is
+# what allocates the recorder PTY.
+filter = 'package(ah-recorder) & binary(handover_lu_m6)'
+test-group = 'host-interactive-e2e'
+
+[[profile.default.overrides]]
+# M5's lineage e2e opens a `native_pty_system` pair and launches
+# `--passthrough` on it. Landed in 6432f173a6a, after the six above.
+filter = 'package(ah-cli) & binary(live_recorder_lineage_e2e)'
+test-group = 'host-interactive-e2e'
+
+[[profile.default.overrides]]
+# NI-M3's third case, `test_ni_m3_old_recorder_park_still_lists`, which the
+# scenario override further down does not match. The group is set on BOTH
+# entries rather than relying on a later override supplying a setting an
+# earlier match omitted -- the AgentHarborFS note above is the reminder that
+# first-match-per-setting is the rule here.
+filter = 'package(=ah-cli) & binary(=session_state_scenarios_e2e)'
+test-group = 'host-interactive-e2e'
+
 # The one heavy outlier in the AgentHarborFS sandbox family:
 # `e2e_windows_sandbox_interpose_write_to_parent_relative_path_materialises`
 # does a full csources_v3 git fetch + mingw gcc compile inside the sandbox and
@@ -2788,6 +2867,19 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 # 600 s (60 s x 10). Shortening the holds below the quiet period would stop
 # catching a park that should never come, which is what the test is for.
 # It runs six recorded sessions at once, so it reserves six threads.
+# It also launches `--passthrough`, so it shares the PTY pool.
+#
+# THIS IS THE ONE ENTRY IN THE TREE COMBINING `test-group` WITH
+# `threads-required`, and the combination looks wrong until you check it: 6
+# required threads inside a group capped at 2. nextest documents it as valid --
+# "Setting `threads-required` to be greater than a test group's `max-threads`
+# will not cause issues; a test that does so will take up all threads
+# available" (nexte.st/docs/configuration/test-groups, "Comparison with
+# threads-required"). The budgets are consumed from BOTH limits, so the
+# practical effect is that this test runs alone with respect to the PTY pool --
+# which is the right semantics for six recorded sessions on pseudo-terminals,
+# and is why the group is correct here rather than a mistake to undo.
 filter = 'package(=ah-cli) & binary(=session_state_scenarios_e2e) & test(/test_ni_m3_session_state_scenarios_end_to_end/)'
+test-group = 'host-interactive-e2e'
 threads-required = 6
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }

@@ -30,18 +30,29 @@
 //!
 //! # Where the cgroup goes
 //!
-//! Into the caller's **own** cgroup, read from `/proc/self/cgroup`, which is
-//! the only directory an unprivileged Agent Harbor is guaranteed to be able
-//! to create a child of: under systemd that is the session's delegated scope.
-//! `/sys/fs/cgroup/ah` — [`CgroupContainerConfig`](super::CgroupContainerConfig)'s
-//! default — needs root, so it is not what a recorder running as the
-//! developer can use.
+//! Under the cgroup the tree's **root** is in, read from its
+//! `/proc/<pid>/cgroup`, and only the processes in that same cgroup are moved.
+//! cgroup limits are hierarchical, so a child directory keeps every limit its
+//! parent and that parent's ancestors impose: the caps an agent put around a
+//! command (`systemd-run --user --scope -p TasksMax=… -p MemoryMax=…`) still
+//! apply to it after the adoption. A cgroup anywhere else would lift them
+//! (issue #684). A member the agent placed in a cgroup of its own — the
+//! scope's command under a shell that is the tree's root — is left where it
+//! is, for the same reason, and the identity-pinned walk reaches it.
+//!
+//! An agent's commands run in the session's cgroup unless the agent moved
+//! them, so that is usually where the directory goes, and it is the
+//! directory an unprivileged Agent Harbor can create a child of: under
+//! systemd, the session's delegated scope. A scope the agent made is its
+//! user's too. `/sys/fs/cgroup/ah` —
+//! [`CgroupContainerConfig`](super::CgroupContainerConfig)'s default — needs
+//! root, so it is not what a recorder running as the developer can use.
 //!
 //! Moving a process between cgroups also needs write access to the *common
-//! ancestor*'s `cgroup.procs`, which holds here because the target is a
-//! descendant of this process and so already inside the same scope. A process
-//! that is not (another user's, another session's) fails the write and is
-//! reported, never silently left behind.
+//! ancestor*'s `cgroup.procs`, which here is the root's cgroup — the one a
+//! child was just created in. A process that cannot be moved (another
+//! user's, gone) fails the write and is reported, never silently left
+//! behind.
 //!
 //! Everything here is best effort by design: a host with no cgroup v2, no
 //! delegation, or a read-only `/sys/fs/cgroup` gets [`AdoptError`] and the
@@ -60,11 +71,15 @@ use super::kill::{kill_cgroup_atomic, kill_cgroup_iterative};
 /// Why a running tree could not be adopted into a cgroup of its own.
 #[derive(Debug, thiserror::Error)]
 pub enum AdoptError {
-    /// `/proc/self/cgroup` has no cgroup v2 (`0::`) line, or the directory it
-    /// names does not exist: this process is not in a unified hierarchy.
-    #[error("this process is not in a cgroup v2 hierarchy")]
-    NoUnifiedHierarchy,
-    /// The caller's own cgroup directory cannot be given children — no
+    /// The root's `/proc/<pid>/cgroup` has no cgroup v2 (`0::`) line, or the
+    /// directory it names does not exist: it is not in a unified hierarchy
+    /// this process can see.
+    #[error("pid {pid} is not in a cgroup v2 hierarchy")]
+    NoUnifiedHierarchy {
+        /// The tree's root.
+        pid: u32,
+    },
+    /// The root's cgroup directory cannot be given children — no
     /// delegation, a read-only mount, or a container that hid the hierarchy.
     #[error("cannot create a cgroup under {parent}: {source}")]
     NotDelegated {
@@ -84,6 +99,17 @@ pub enum AdoptError {
         cgroup: PathBuf,
         /// What it holds.
         occupants: Vec<u32>,
+    },
+    /// The root is not in the cgroup the directory was to be created under:
+    /// moving it would take it out of the limits that cgroup imposes.
+    #[error("pid {pid} is in {actual:?}, not in {parent}")]
+    Elsewhere {
+        /// The tree's root.
+        pid: u32,
+        /// The cgroup it is in, if it could be read.
+        actual: Option<PathBuf>,
+        /// The cgroup the adoption was asked to create a child of.
+        parent: PathBuf,
     },
     /// The cgroup was created but the tree's root could not be moved into it.
     /// The directory has already been removed.
@@ -106,6 +132,16 @@ pub enum AdoptError {
 #[must_use]
 pub fn own_cgroup_dir() -> Option<PathBuf> {
     own_cgroup_dir_under(Path::new(CGROUP_ROOT), Path::new("/proc/self/cgroup"))
+}
+
+/// The cgroup v2 directory `pid` is in, from `/proc/<pid>/cgroup` — as
+/// [`own_cgroup_dir`] for another process.
+#[must_use]
+pub fn process_cgroup_dir(pid: u32) -> Option<PathBuf> {
+    own_cgroup_dir_under(
+        Path::new(CGROUP_ROOT),
+        Path::new(&format!("/proc/{pid}/cgroup")),
+    )
 }
 
 /// [`own_cgroup_dir`] against an explicit mount point and `cgroup` file, so
@@ -151,39 +187,53 @@ pub struct AdoptedCgroup {
 }
 
 impl AdoptedCgroup {
-    /// Create a cgroup under this process's own and move `root` plus
-    /// everything `members` yields into it.
+    /// Create a cgroup under the one `root` is in and move `root`, plus
+    /// everything `members` yields that is in that same cgroup, into it
+    /// (the module's "Where the cgroup goes").
     ///
     /// `members` is called repeatedly — the tree is re-listed after each pass
     /// — and must report the tree's current pids. Returns the adopted cgroup
-    /// and the pids it could not move (another user's, or gone); the root
-    /// failing to move is an [`AdoptError::Admit`] instead, because a cgroup
-    /// that does not hold the tree's root contains nothing.
+    /// and the pids it did not move: another user's, gone, or in a cgroup of
+    /// their own. The root failing to move is an [`AdoptError::Admit`]
+    /// instead, because a cgroup that does not hold the tree's root contains
+    /// nothing.
     ///
     /// # Errors
     ///
-    /// [`AdoptError`] if this process is not in a cgroup v2 hierarchy, its
-    /// own cgroup cannot be given children, or the root cannot be moved in.
+    /// [`AdoptError`] if the root is not in a cgroup v2 hierarchy, its cgroup
+    /// cannot be given children, or the root cannot be moved in.
     pub fn adopt(
         root: u32,
         name: &str,
         mut members: impl FnMut() -> Vec<u32>,
     ) -> Result<(Self, Vec<u32>), AdoptError> {
-        let parent = own_cgroup_dir().ok_or(AdoptError::NoUnifiedHierarchy)?;
+        let parent =
+            process_cgroup_dir(root).ok_or(AdoptError::NoUnifiedHierarchy { pid: root })?;
         Self::adopt_under(&parent, root, name, &mut members)
     }
 
-    /// [`Self::adopt`] into an explicit parent directory.
+    /// [`Self::adopt`] into an explicit parent directory, which must be the
+    /// cgroup `root` is in: only processes in `parent` itself are moved, so
+    /// that none leaves a limit it was under.
     ///
     /// # Errors
     ///
-    /// As [`Self::adopt`].
+    /// As [`Self::adopt`], and [`AdoptError::Elsewhere`] if `root` is not in
+    /// `parent`.
     pub fn adopt_under(
         parent: &Path,
         root: u32,
         name: &str,
         members: &mut impl FnMut() -> Vec<u32>,
     ) -> Result<(Self, Vec<u32>), AdoptError> {
+        let actual = process_cgroup_dir(root);
+        if actual.as_deref() != Some(parent) {
+            return Err(AdoptError::Elsewhere {
+                pid: root,
+                actual,
+                parent: parent.to_path_buf(),
+            });
+        }
         let path = parent.join(name);
         if let Err(source) = fs::create_dir(&path) {
             if source.kind() != std::io::ErrorKind::AlreadyExists {
@@ -232,6 +282,23 @@ impl AdoptedCgroup {
             let mut moved = 0usize;
             for pid in members() {
                 if pid == root || inside.contains(&pid) || refused.contains(&pid) {
+                    continue;
+                }
+                // A member in another cgroup was put there — by the agent, by
+                // systemd — and keeps that cgroup's limits only by staying.
+                // Checked just before the move. A process systemd moves
+                // into a scope in between (a `systemd-run --scope` that is
+                // still starting) would be moved out of it again: the kernel
+                // has no compare-and-move, so the window — a few syscalls,
+                // the root's including the `mkdir` — can only be kept short.
+                if process_cgroup_dir(pid).as_deref() != Some(parent) {
+                    trace!(
+                        pid,
+                        cgroup = %adopted.path.display(),
+                        "a member of the adopted tree is in a cgroup of its own and stays \
+                         there; the identity-pinned walk remains its only reach"
+                    );
+                    refused.push(pid);
                     continue;
                 }
                 match admit(&adopted.path, pid) {
@@ -765,21 +832,17 @@ mod tests {
         let _ = child.0.wait();
     }
 
-    /// A parent that cannot be given children is reported as such, rather
-    /// than leaving the caller with a handle to nothing.
+    /// A root that is not in the parent is refused before anything is
+    /// created: moving it under that parent would take it out of the limits
+    /// of the cgroup it is in (issue #684).
     #[test]
     #[serial_test::parallel(process_state)]
-    fn an_undelegated_parent_is_reported() {
-        let error = AdoptedCgroup::adopt_under(
-            Path::new("/proc/self/nonexistent-cgroup-parent"),
-            std::process::id(),
-            "ah-adopt-probe",
-            &mut Vec::new,
-        )
-        .expect_err("a path that cannot hold a cgroup");
-        assert!(
-            matches!(error, AdoptError::NotDelegated { .. }),
-            "{error:?}"
-        );
+    fn a_root_outside_the_parent_is_refused() {
+        let parent = Path::new("/proc/self/nonexistent-cgroup-parent");
+        let error =
+            AdoptedCgroup::adopt_under(parent, std::process::id(), "ah-adopt-probe", &mut Vec::new)
+                .expect_err("this process is not in that directory");
+        assert!(matches!(error, AdoptError::Elsewhere { .. }), "{error:?}");
+        assert!(!parent.join("ah-adopt-probe").exists());
     }
 }

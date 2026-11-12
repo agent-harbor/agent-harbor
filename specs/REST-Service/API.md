@@ -563,7 +563,7 @@ terminal. See [Agent-Session-Supervision.md § 2.1](../Agent-Session-Supervision
 - **Base URL**: `/api/v1`
 - **Content type**: `application/json; charset=utf-8`
 - **Idempotency**: Supported via `Idempotency-Key` header on POSTs.
-- **Pagination**: `page`, `perPage` query params; responses include `nextPage` and `total`.
+- **Pagination**: `page`, `perPage` query params; responses include `nextPage` and `total`. `GET /api/v1/sessions` also takes `offset`, where the page starts in the list (from 0, in place of `page`), and then echoes it as the response's `offset`; a reader that starts each page one session inside the one before can tell whether sessions were deleted from the pages it has read (the daemon's lifecycle resync does).
 - **Filtering**: Standard filters via query params (e.g., `status`, `agent`, `projectId`).
 - **Errors**: Problem+JSON style:
 
@@ -2032,9 +2032,16 @@ loop's decision point and an agentic campaign manager all claim here.
   already claimed by the same claimant (which renews it); `409 Conflict` with
   the current claim when another Manager holds it; `404 Not Found` when the
   item is not waiting (it was answered, or never existed).
-- `DELETE` releases the caller's claim (`204`); a Manager releases it when its
-  decision is delivered or it defers. A claim lapses on its own after
+- `400 Bad Request` when the body names no claimant.
+- `DELETE /api/v1/inbox/items/{itemId}/claim?claimant=<session id>` releases
+  the named claimant's claim and answers `204`; a Manager releases it when its
+  decision is delivered or it defers. It is idempotent: releasing a claim the
+  claimant does not hold (it lapsed, was released, or another Manager holds
+  it) changes nothing and still answers `204`. A claim lapses on its own after
   10 minutes (operator decision, 2026-11-11).
+- The item ids are the ones `GET /api/v1/inbox` lists for this server's own
+  items; claims are kept in memory, so a server restart, which ends every
+  evaluation in flight, ends every claim too.
 - A claim never refuses the operator: their answer ends the item and the
   claim with it.
 
@@ -4687,7 +4694,7 @@ Endpoints for session history navigation, branching, and time-travel functionali
   }
   ```
 
-- `POST /api/v1/sessions/{id}/fs-snapshots` → Create a manual filesystem snapshot at current time. In a hosted deployment this route, `moments`, `checkpoint`, `seek` and the `sessionId` form of `POST /api/v1/snapshots` act on the session's executor: the snapshot is taken in the executor's own AgentHarborFS snapshot service, which holds it, the server records only its registry entry (`fs_snapshots`, provider `agentharborfs-executor`), and a seek view is materialized beside the workspace on the executor (`mountPath` is the executor's). The task diff, task milestones, `resolve-path`, the editor stash and a sub-session's named worktree run on the task's or session's executor the same way. Each answers `503 {"code": "executor_unavailable"}` when that executor is not connected, never the server's own disk, and `400` ("the executor refused the workspace path") when the workspace is not one the executor serves: outside the directories it serves session workspaces from, or one of the executor daemon's own directories, a directory inside one, or one containing one ([Executor-Enrollment.md §6.9](../Executor-Enrollment.md#69-hosted-workspace-operations)); and `400` ("the executor refused the session identity …") when the workspace's configuration names an `agent-session-user` equivalent to the executor daemon itself ([Executor-Enrollment.md §2.3.3](../Executor-Enrollment.md#233-the-identity-an-agent-session-runs-as)). A hosted task's or session's `workspace_path` is checked only lexically at creation (absolute as `/…` or `C:\…`, no `..` component, no control character; otherwise `400`), since the server does not know which directories the executor serves. The session file and diff routes' local git fallback (a session with no executor placement) and the `workspacePath` list filters still answer `501` ([Hosted-Tenant-Isolation.md §The server's own filesystem](../Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
+- `POST /api/v1/sessions/{id}/fs-snapshots` → Create a manual filesystem snapshot at current time. In a hosted deployment this route, `moments`, `checkpoint`, `seek` and the `sessionId` form of `POST /api/v1/snapshots` act on the session's executor: the snapshot is taken in the executor's own AgentHarborFS snapshot service, which holds it, the server records only its registry entry (`fs_snapshots`, provider `agentharborfs-executor`), and a seek view is materialized beside the workspace on the executor (`mountPath` is the executor's). The task diff, task milestones, `resolve-path`, the editor stash and a sub-session's named worktree run on the task's or session's executor the same way. Each answers `503 {"code": "executor_unavailable"}` when that executor is not connected, never the server's own disk, and `400` ("the executor refused the workspace path") when the workspace is not one the executor serves: outside the directories it serves session workspaces from, or one of the executor daemon's own directories, a directory inside one, or one containing one ([Executor-Enrollment.md §6.9](../Executor-Enrollment.md#69-hosted-workspace-operations)); and `400` ("the executor refused the session identity …") when the workspace's configuration names an `agent-session-user` equivalent to the executor daemon itself ([Executor-Enrollment.md §2.3.3](../Executor-Enrollment.md#233-the-identity-an-agent-session-runs-as)). On an executor that runs each session in a guest of its own (`enrollment.session-runtime = "guest"`, [Executor-Enrollment.md §3.1.1](../Executor-Enrollment.md#311-identity-domains), Batch K2c-1), every one of these acts in the session's guest and never on the executor host: they answer `404` when the session's guest has ended (the executor's `guest_session_not_found`: its session ended, `EndSession`, or passed its deadline), and `503 {"code": "executor_unavailable"}` when the executor's guest runtime is not usable or the operation is not served in a guest yet (`guest_runtime_unavailable`, `guest_session_unsupported`, `guest_session_mismatch`, `guest_protocol_mismatch`). A hosted task's or session's `workspace_path` is checked only lexically at creation (absolute as `/…` or `C:\…`, no `..` component, no control character; otherwise `400`), since the server does not know which directories the executor serves. The session file and diff routes' local git fallback (a session with no executor placement) and the `workspacePath` list filters still answer `501` ([Hosted-Tenant-Isolation.md §The server's own filesystem](../Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
 
   Request:
 

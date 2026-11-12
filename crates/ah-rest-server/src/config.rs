@@ -717,6 +717,12 @@ pub struct ServerConfig {
     /// Empty by default: a server with no Manager LLM evaluates nothing.
     pub manager_evaluation: crate::evaluation_scheduler::ManagerEvaluationSlot,
 
+    /// The Managers' claims on inbox items (`specs/Manager-Agent.md` § The
+    /// evaluation scheduler, "No double decisions"): taken through
+    /// `POST /api/v1/inbox/items/{itemId}/claim` and by the evaluation
+    /// scheduler. A shared handle, empty when the server starts.
+    pub inbox_claims: crate::inbox_claims::InboxClaims,
+
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
     /// `POST /api/v1/breakage-reports/outbox` and
@@ -1357,6 +1363,7 @@ impl Default for ServerConfig {
             account_limits_hub: None,
             fleet_upstream: Default::default(),
             manager_evaluation: Default::default(),
+            inbox_claims: Default::default(),
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,

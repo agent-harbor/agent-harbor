@@ -1033,6 +1033,17 @@ impl Reconciler {
                     0
                 }
             };
+            // Batch K2c-1 (D8): the session's executor, if the session was
+            // placed on one, is told the session ended, so a guest-mode host
+            // destroys its guest. Idempotent: one command per session.
+            if let Some(session_id) = lease.session_id.as_deref() {
+                if let Err(error) = ah_local_db::HostedExecutorAssignmentStore::new(&self.pool)
+                    .end_session(session_id)
+                    .await
+                {
+                    warn!(lease_id = %lease.lease_id, session_id, error = %error, "K2c: telling the session's executor it ended failed");
+                }
+            }
             if !goal_was_set || revoked > 0 {
                 info!(
                     lease_id = %lease.lease_id,

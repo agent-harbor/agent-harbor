@@ -1557,6 +1557,13 @@ impl Server {
             // GET /inbox - the waiting items in the next-item selector's order
             // (specs/Inbox-Prioritization.md § "Next-Item Selector")
             .route("/inbox", get(handlers::inbox::get_inbox))
+            // POST/DELETE /inbox/items/:itemId/claim - a Manager's claim on
+            // a waiting item (specs/REST-Service/API.md § Claim an inbox item)
+            .route(
+                "/inbox/items/:item_id/claim",
+                post(handlers::inbox::claim_inbox_item)
+                    .delete(handlers::inbox::release_inbox_item_claim),
+            )
             // Federated-Remote-Daemon M2: the coarse lifecycle feed a local
             // daemon follows for its index of this server's sessions.
             .route(
@@ -1705,6 +1712,11 @@ impl Server {
             )
             // Session control
             .route("/sessions/:id/stop", post(handlers::sessions::stop_session))
+            // The operator is looking at the session: hold its waiting item.
+            .route(
+                "/sessions/:id/viewing",
+                put(handlers::inbox::put_session_viewing),
+            )
             .route(
                 "/sessions/:id/pause",
                 post(handlers::sessions::pause_session),

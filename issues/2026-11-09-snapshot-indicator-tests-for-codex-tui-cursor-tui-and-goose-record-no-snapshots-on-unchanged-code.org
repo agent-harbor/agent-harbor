@@ -69,8 +69,10 @@
     the agent's commands only the children of its own child, which is the
     command supervisor; goose is that child's child, so goose's shell
     tools are grandchildren and take no snapshot, and goose's own exit
-    takes one. Filed apart; its fix waits on a design decision:
-    issues/2026-11-10-the-recorder-takes-the-launcher-for-the-agent-so-commands-an-ah-launched-agent-runs-trigger-no-snapshots.org.
+    takes one. Filed apart (issue 2026-11-10, the recorder takes the
+    launcher for the agent) and fixed by 06e0339e7 after the operator
+    decision in 43aa1523c: the recorder selects the agent's commands by the
+    Anti-Halting Monitor's rule. =snapshot_indicator_goose= passes.
   - *Codex TUI: not a defect; the run's environment.* The scripted write
     runs =python3 -c ...= and Codex answered =zsh:1: command not found:
     python3= (exit 127), so the proxy rightly reported no tool result and

@@ -44,7 +44,11 @@ item 5 is addressed by encrypting `daemon.sqlite` (SDS3,
    are indexed.
 5. ☐ Open (SDS3). **Plaintext copies.** Coding sessions are indexed from
    `session_events.payload` and `task_launch_params.prompt`, which remain
-   plaintext in `daemon.sqlite`, as does `channel_messages.content`.
+   plaintext in `daemon.sqlite`, as do `channel_messages.content` and the
+   task prompt and first-prompt title of each recording's summary in
+   `recording_summaries`
+   ([Session-Activity-States.md § Recording summaries are kept as recordings are written](Session-Activity-States.md#recording-summaries-are-kept-as-recordings-are-written);
+   operator decision, 2026-11-11).
 
 ---
 

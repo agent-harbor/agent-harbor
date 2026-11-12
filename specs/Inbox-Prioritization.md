@@ -494,9 +494,11 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
   row (single-user mode, under the list's filter rules): the inbox lists what
   the session list lists. It reads every recording, not the list's page window
   of the newest ones: the inbox has no pages, and a parked session stops writing
-  to its recording. It parses only the recordings of sessions the store does
-  not hold, so the active sessions' growing recordings are not re-read on each
-  park and release. An agent's exit is not final for an unanswered question: a
+  to its recording. For sessions the store does not hold it reads each
+  recording's stored summary, never the recording itself
+  ([Session-Activity-States.md § Recording summaries are kept as recordings are written](Session-Activity-States.md#recording-summaries-are-kept-as-recordings-are-written)),
+  so neither thousands of recordings nor the active sessions' growing ones
+  are decoded on each park and release. An agent's exit is not final for an unanswered question: a
   session that stopped, exited or went dormant on one stays in the inbox, as
   [Agent-Question-Automation.md](Agent-Question-Automation.md#human-fallback-inline-card--inbox-on-stop)
   requires, until it is answered, dismissed (`cancelled`, `reclaimed`) or

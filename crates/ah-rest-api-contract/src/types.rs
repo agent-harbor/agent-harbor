@@ -3691,6 +3691,30 @@ pub struct InboxResponse {
     pub degraded: Vec<InboxDegradedServer>,
 }
 
+/// `POST /api/v1/inbox/items/{itemId}/claim`: the Manager about to decide
+/// the item (`specs/REST-Service/API.md` § Claim an inbox item).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxClaimRequest {
+    /// The session id of the deciding Manager.
+    pub claimant: String,
+}
+
+/// An inbox item's claim: who holds it and when it lapses. The answer to a
+/// claim that succeeded (`200`), and to one refused because another Manager
+/// holds the item (`409`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxClaim {
+    /// The session id of the Manager holding the claim.
+    pub claimant: String,
+    /// When the claim lapses on its own (10 minutes after it was taken or
+    /// last renewed).
+    pub expires_at: DateTime<Utc>,
+}
+
 /// A connected server missing from a merged inbox, and why.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -4008,6 +4032,10 @@ pub struct SessionListResponse {
     #[serde(rename = "nextPage", skip_serializing_if = "Option::is_none")]
     pub next_page: Option<String>,
     pub total: Option<u32>,
+    /// Where in the list `items` starts, from 0, when the request named an
+    /// `offset`. A server that leaves it out paged by `page` instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
 }
 
 // SSZ Union-based session events for IPC communication
@@ -9313,6 +9341,11 @@ pub struct FilterQuery {
     /// Number of sessions per page. `0` requests the full unbounded list.
     #[serde(rename = "perPage", skip_serializing_if = "Option::is_none")]
     pub per_page: Option<u32>,
+    /// Where in the list the page starts, from 0, in place of `page`. Lets a
+    /// reader start a page inside the one before, to see whether the list
+    /// moved between its requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
 }
 
 /// Query parameters for session logs

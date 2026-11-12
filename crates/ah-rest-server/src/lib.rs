@@ -85,6 +85,7 @@ pub mod hosted_workspace;
 pub mod inbound_email;
 pub mod inbound_messages;
 pub mod inbox;
+pub mod inbox_claims;
 pub mod irc_inbound;
 /// Stops and cancels that reach a session while its launch is in progress.
 pub mod launch_fence;
@@ -120,6 +121,7 @@ pub mod quic_recording_ingest;
 pub mod rate_limit_wake;
 /// Live-Upgrades OD-5: the sessions a restarted daemon has not heard from yet.
 pub mod reconnect_window;
+pub mod recording_summaries;
 pub mod recording_upload_auth;
 pub mod registry_credentials_provider;
 pub mod request_activity;

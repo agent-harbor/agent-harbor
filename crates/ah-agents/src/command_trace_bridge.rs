@@ -68,6 +68,7 @@
 //! the session's notification queue, and recoveries recorded as
 //! `AntiHaltingResumeConfirmed` session events.
 
+pub mod command_placement;
 pub mod live_anti_halting;
 /// The production `auto_background` takeover transport (`ah-command-relay`).
 #[cfg(unix)]
@@ -83,11 +84,13 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, oneshot};
 use tracing::{debug, error, info};
 
+pub use command_placement::{AgentCommandEvent, AgentCommands};
 pub use live_anti_halting::{
     AgentActivity, AgentActivityReader, AgentBackgroundLaunches, AgentFileWrites, BackgroundLaunch,
     CommandTakeover, EnvScriptLaunch, LiveAntiHalting, LiveAntiHaltingInput, LiveAntiHaltingSetup,
     OpenStallIncident, OpenStallIncidents, ReportedAgent, agent_shim_incompatibility,
-    env_script_launch, recorded_image_blocker, recorded_image_blocker_in,
+    env_script_launch, recorded_image_blocker, recorded_image_blocker_in, sip_replacement_env,
+    sip_replacement_launch,
 };
 #[cfg(unix)]
 pub use relay_takeover::{RelayTakeover, find_relay_binary};
@@ -119,6 +122,21 @@ pub struct CommandTraceBridgeConfig {
     /// unset, a bridge whose Anti-Halting Monitor records session events
     /// attributes through the same sink.
     pub badge_attribution: Option<BadgeAttributionSetup>,
+    /// Report the agent's commands ([`Self::with_agent_commands`]).
+    pub agent_commands: Option<AgentCommandsSetup>,
+}
+
+/// Where a bridge reports the agent's commands, and whose agent they are
+/// ([`CommandTraceBridgeConfig::with_agent_commands`]).
+#[derive(Debug, Clone)]
+pub struct AgentCommandsSetup {
+    /// The process hosting the recording (the recorder): the recorded command
+    /// is its child, or its command supervisor's.
+    pub agent_host_pid: u32,
+    /// The session, for log lines.
+    pub session_id: String,
+    /// Where the agent's commands are reported.
+    pub events: broadcast::Sender<AgentCommandEvent>,
 }
 
 /// Where a bridge records badge attribution events
@@ -144,7 +162,21 @@ impl CommandTraceBridgeConfig {
             upstream: None,
             exec_policy: None,
             badge_attribution: None,
+            agent_commands: None,
         }
+    }
+
+    /// Report the agent's commands on `setup.events`: the traced processes
+    /// the Anti-Halting Monitor would take for commands, placed by the same
+    /// rule ([`AgentCommands`]) whether or not this bridge runs the monitor.
+    /// The recorder's command-trace snapshot trigger and its
+    /// `ah.command_exec` spans are built from them
+    /// (`specs/AHR-Event-Fusion.md` § "How the shim identifies top-level
+    /// executions").
+    #[must_use]
+    pub fn with_agent_commands(mut self, setup: AgentCommandsSetup) -> Self {
+        self.agent_commands = Some(setup);
+        self
     }
 
     /// Attribute the commits and pull/merge requests the traced commands
@@ -214,9 +246,29 @@ pub struct CommandTraceBridge {
     /// The live Anti-Halting Monitor, when the bridge runs one.
     anti_halting: Option<LiveAntiHalting>,
 
+    /// The task placing the agent's commands, when the bridge reports them.
+    agent_commands: Option<AgentCommandsFeed>,
+
     /// Badge attribution jobs still reading Git, awaited at shutdown so a
     /// command that ended just before the session did is still recorded.
     badge_jobs: BadgeJobs,
+}
+
+/// The task placing the agent's commands ([`report_agent_commands`]), and its
+/// input. The bridge keeps its own sender, to stop the task: the handler's
+/// clones live as long as a traced process stays connected, which may outlast
+/// the session (a daemon the agent left running).
+struct AgentCommandsFeed {
+    input: tokio::sync::mpsc::UnboundedSender<AgentCommandsInput>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// What [`report_agent_commands`] receives.
+enum AgentCommandsInput {
+    /// A `CommandStart` or `CommandEnd`, in the order the bridge received it.
+    Request(Request),
+    /// The bridge stops: the requests queued before this are still placed.
+    Stop,
 }
 
 /// The running badge attribution jobs of one bridge.
@@ -285,6 +337,14 @@ impl CommandTraceBridge {
         });
         let anti_halting = config.anti_halting.and_then(LiveAntiHalting::start);
         let monitor_input = anti_halting.as_ref().map(LiveAntiHalting::input);
+        let agent_commands = config.agent_commands.map(|setup| {
+            let (input, requests) = tokio::sync::mpsc::unbounded_channel();
+            AgentCommandsFeed {
+                input,
+                task: tokio::spawn(report_agent_commands(setup, requests)),
+            }
+        });
+        let agent_commands_input = agent_commands.as_ref().map(|feed| feed.input.clone());
         let relay = config
             .upstream
             .filter(|upstream| *upstream != socket_path)
@@ -297,6 +357,7 @@ impl CommandTraceBridge {
                 socket_path_for_task.clone(),
                 event_tx,
                 monitor_input,
+                agent_commands_input,
                 relay,
                 exec_policy,
                 badge,
@@ -325,6 +386,7 @@ impl CommandTraceBridge {
             task_handle: Some(task_handle),
             socket_path,
             anti_halting,
+            agent_commands,
             badge_jobs,
         })
     }
@@ -359,6 +421,13 @@ impl CommandTraceBridge {
             let _ = tokio::time::timeout(tokio::time::Duration::from_secs(5), handle).await;
         }
 
+        // The server is gone: the commands that ended just before the session
+        // did are reported before this returns.
+        if let Some(feed) = self.agent_commands.take() {
+            let _ = feed.input.send(AgentCommandsInput::Stop);
+            let _ = tokio::time::timeout(tokio::time::Duration::from_secs(5), feed.task).await;
+        }
+
         // Commands that ended just before the session did are still being
         // attributed: let their Git reads finish so their events are sent.
         let jobs: Vec<_> = std::mem::take(
@@ -390,10 +459,12 @@ impl CommandTraceBridge {
     }
 
     /// Run the command trace server and convert events.
+    #[allow(clippy::too_many_arguments)]
     async fn run_server(
         socket_path: PathBuf,
         event_tx: broadcast::Sender<SessionEvent>,
         monitor_input: Option<LiveAntiHaltingInput>,
+        agent_commands: Option<tokio::sync::mpsc::UnboundedSender<AgentCommandsInput>>,
         relay: Option<UpstreamRelay>,
         exec_policy: Option<RemovalPolicy>,
         badge: Option<BadgeAttribution>,
@@ -414,6 +485,7 @@ impl CommandTraceBridge {
         let handler = move |request: Request| {
             let event_tx = Arc::clone(&event_tx);
             let monitor_input = monitor_input.clone();
+            let agent_commands = agent_commands.clone();
             let relay = relay.clone();
             let badge = badge.clone();
             async move {
@@ -424,6 +496,13 @@ impl CommandTraceBridge {
                 // process identity the shim sends as the command id.
                 if let Some(monitor_input) = &monitor_input {
                     monitor_input.observe(&request);
+                }
+                // Only starts and ends place commands; the task is gone only
+                // after shutdown.
+                if let Some(agent_commands) = &agent_commands {
+                    if matches!(request, Request::CommandStart(_) | Request::CommandEnd(_)) {
+                        let _ = agent_commands.send(AgentCommandsInput::Request(request.clone()));
+                    }
                 }
                 if let Some(relay) = &relay {
                     relay.forward(&request);
@@ -625,8 +704,29 @@ pub fn convert_request_to_session_event(request: &Request) -> Option<SessionEven
     }
 }
 
+/// Place the agent's commands from the bridge's `CommandStart`s and
+/// `CommandEnd`s, in the order the bridge received them, and report them on
+/// `setup.events` until the bridge stops.
+async fn report_agent_commands(
+    setup: AgentCommandsSetup,
+    mut requests: tokio::sync::mpsc::UnboundedReceiver<AgentCommandsInput>,
+) {
+    // The platform's process inspector places a process whose parent's own
+    // start was not reported first; nothing here diagnoses anything.
+    let engine = ah_hang_diag::HangDiagnosticEngine::for_current_platform(
+        ah_hang_diag::EngineConfig::default(),
+    );
+    let mut commands = AgentCommands::new(setup.agent_host_pid, setup.session_id);
+    while let Some(AgentCommandsInput::Request(request)) = requests.recv().await {
+        for event in commands.observe(&request, engine.inspector()) {
+            // Nobody subscribed is not an error: the consumer may have ended.
+            let _ = setup.events.send(event);
+        }
+    }
+}
+
 /// Convert a CommandStart protocol message to a SessionEvent::CommandStart.
-fn convert_command_start(start: &CommandStart) -> SessionEvent {
+pub(crate) fn convert_command_start(start: &CommandStart) -> SessionEvent {
     // Convert execution ID from command_id
     // We use the command_id (u64) as the execution_id string
     let execution_id = start.command_id.to_string();
@@ -773,10 +873,13 @@ pub fn shim_environment_vars(socket_path: &Path, shim_path: &Path) -> Vec<(Strin
     ]
 }
 
-/// Create environment variables needed for command trace shim injection (macOS).
+/// Create environment variables needed for command trace shim injection
+/// (macOS): with the shim and its socket, the directory of the drop-in
+/// replacements for the protected system binaries ([`sip_replacement_env`]),
+/// so what the agent runs through `/bin/sh` or `/bin/bash` keeps the shim.
 #[cfg(target_os = "macos")]
 pub fn shim_environment_vars(socket_path: &Path, shim_path: &Path) -> Vec<(String, String)> {
-    vec![
+    let mut vars = vec![
         (
             "DYLD_INSERT_LIBRARIES".to_string(),
             shim_path.to_string_lossy().to_string(),
@@ -785,7 +888,9 @@ pub fn shim_environment_vars(socket_path: &Path, shim_path: &Path) -> Vec<(Strin
             "AH_CMDTRACE_SOCKET".to_string(),
             socket_path.to_string_lossy().to_string(),
         ),
-    ]
+    ];
+    vars.extend(sip_replacement_env());
+    vars
 }
 
 /// Create environment variables needed for command trace shim injection (Windows).
@@ -1963,6 +2068,53 @@ mod tests {
                 "nothing is diagnosed: {log}"
             );
             bridge.shutdown().await;
+        }
+
+        /// A traced process that outlives the session (a daemon the
+        /// agent left running, a command the monitor took over) keeps its
+        /// connection, and with it the handler that feeds the agent-commands
+        /// task: the bridge's shutdown should still be prompt.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
+        async fn bridge_shutdown_is_prompt_with_a_lingering_connection() {
+            async fn shutdown_time(with_commands: bool) -> Duration {
+                let sockets = socket_dir();
+                let socket = sockets.path().join("b.sock");
+                let (event_tx, _) = broadcast::channel(16);
+                let (commands, _commands_rx) = broadcast::channel(16);
+                let mut config = CommandTraceBridgeConfig::new(&socket);
+                if with_commands {
+                    config = config.with_agent_commands(
+                        crate::command_trace_bridge::AgentCommandsSetup {
+                            agent_host_pid: std::process::id(),
+                            session_id: "ses_linger".into(),
+                            events: commands,
+                        },
+                    );
+                }
+                let bridge =
+                    CommandTraceBridge::start(config, event_tx).await.expect("start the bridge");
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let _lingering = loop {
+                    match ah_ipc::connect(&socket).await {
+                        Ok(stream) => break stream,
+                        Err(_) if Instant::now() < deadline => {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        Err(error) => panic!("connect: {error}"),
+                    }
+                };
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let started = Instant::now();
+                bridge.shutdown().await;
+                started.elapsed()
+            }
+            let without = shutdown_time(false).await;
+            let with = shutdown_time(true).await;
+            assert!(
+                with < Duration::from_secs(2),
+                "shutdown took {with:?} with the agent-commands feed, {without:?} without"
+            );
         }
     }
 }

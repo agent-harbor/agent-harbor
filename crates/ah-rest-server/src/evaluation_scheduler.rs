@@ -95,6 +95,11 @@ pub const DEFAULT_ACTING_BIAS: f64 = 0.5;
 /// history.
 pub const DEFAULT_ACTING_LIFETIME: Duration = Duration::from_secs(60 * 60);
 
+/// The claimant the scheduler claims items as (`specs/Manager-Agent.md`
+/// § The evaluation scheduler, "No double decisions") while its Manager is
+/// not a session with an id of its own.
+pub const EVALUATION_SCHEDULER_CLAIMANT: &str = "evaluation-scheduler";
+
 /// How many of the agent's latest messages an evaluation shows the Manager.
 const RECENT_MESSAGES: usize = 5;
 
@@ -128,6 +133,10 @@ pub struct ManagerEvaluationSetup {
     pub curve: AutonomyCurve,
     /// The items the operator has open.
     pub holds: EvaluationHolds,
+    /// Whom the scheduler claims an item as before it evaluates it: the
+    /// deciding Manager's session id, [`EVALUATION_SCHEDULER_CLAIMANT`] by
+    /// default.
+    pub claimant: String,
 }
 
 impl ManagerEvaluationSetup {
@@ -139,6 +148,7 @@ impl ManagerEvaluationSetup {
             acting_lifetime: DEFAULT_ACTING_LIFETIME,
             curve: AutonomyCurve::default_curve(),
             holds: EvaluationHolds::default(),
+            claimant: EVALUATION_SCHEDULER_CLAIMANT.to_string(),
         }
     }
 }
@@ -185,12 +195,28 @@ impl std::fmt::Debug for ManagerEvaluationSlot {
 // ---------------------------------------------------------------------------
 // Holds
 
+/// How long a viewing heartbeat holds its session's item: 60 s after the
+/// last one (operator decision, 2026-11-11; surfaces send one every 20 s, so
+/// two lost in a row do not release it).
+pub const VIEWING_LEASE: Duration = Duration::from_secs(60);
+
 /// The items the operator has open, which the scheduler does not evaluate
 /// while they are (`specs/Agent-Question-Automation.md` § The answering
 /// timeline). Cloning shares it.
+///
+/// Two things hold an item: an in-process [`EvaluationHold`], and a viewing
+/// heartbeat for the item's session (`PUT /api/v1/sessions/{id}/viewing`,
+/// `specs/Manager-Agent.md` § The evaluation scheduler, "What holds an item:
+/// viewer heartbeats"), which holds whichever item the session waits on
+/// until its [`VIEWING_LEASE`] runs out.
 #[derive(Clone, Default)]
 pub struct EvaluationHolds {
     held: Arc<Mutex<HashMap<String, usize>>>,
+    /// Session id → when its viewing lease ends, in Unix ms on the
+    /// scheduler's clock. An ended lease stays until the scheduler has seen
+    /// it end ([`Self::prune_viewing`]), so it releases the item at the
+    /// time the lease ended rather than whenever it next looks.
+    viewing: Arc<Mutex<HashMap<String, u64>>>,
     changed: Arc<tokio::sync::Notify>,
 }
 
@@ -222,6 +248,38 @@ impl EvaluationHolds {
         self.lock().get(item_id).is_some_and(|count| *count > 0)
     }
 
+    fn viewing_lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
+        self.viewing.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A viewing heartbeat for `session_id` at `now_ms`: its item is held
+    /// until [`VIEWING_LEASE`] after it. A heartbeat never shortens a lease.
+    pub fn viewing(&self, session_id: &str, now_ms: u64) {
+        let until = now_ms.saturating_add(millis(VIEWING_LEASE));
+        let mut viewing = self.viewing_lock();
+        let lease = viewing.entry(session_id.to_string()).or_default();
+        // Only a heartbeat that starts a hold wakes the scheduler: a renewal
+        // of a live lease changes nothing it acts on until the lease ends,
+        // which it already wakes for, and waking it re-reads the inbox.
+        let starts = *lease <= now_ms;
+        *lease = (*lease).max(until);
+        drop(viewing);
+        if starts {
+            self.changed.notify_waiters();
+        }
+    }
+
+    /// When `session_id`'s viewing lease ends, or ended if the scheduler has
+    /// not yet seen it end; `None` when there is none.
+    pub fn viewed_until(&self, session_id: &str) -> Option<u64> {
+        self.viewing_lock().get(session_id).copied()
+    }
+
+    /// Forget the leases that ended by `now_ms`.
+    fn prune_viewing(&self, now_ms: u64) {
+        self.viewing_lock().retain(|_, until| *until > now_ms);
+    }
+
     fn changed(&self) -> tokio::sync::futures::Notified<'_> {
         self.changed.notified()
     }
@@ -229,7 +287,10 @@ impl EvaluationHolds {
 
 impl std::fmt::Debug for EvaluationHolds {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EvaluationHolds").field("held", &self.lock().len()).finish()
+        f.debug_struct("EvaluationHolds")
+            .field("held", &self.lock().len())
+            .field("viewing", &self.viewing_lock().len())
+            .finish()
     }
 }
 
@@ -579,6 +640,8 @@ pub(crate) struct ManagerItemEvaluator {
     /// delivery, since the operator may open an item while the Manager
     /// decides it.
     holds: EvaluationHolds,
+    /// Whom it claims items as.
+    claimant: String,
 }
 
 /// What an evaluation made, and how long the Manager's decision took when it
@@ -603,6 +666,7 @@ impl ManagerItemEvaluator {
             ),
             curve: setup.curve,
             holds: setup.holds.clone(),
+            claimant: setup.claimant.clone(),
         }
     }
 
@@ -616,11 +680,24 @@ impl ManagerItemEvaluator {
         elapsed: Duration,
     ) -> Evaluated {
         let mut decision_time = None;
+        // No double decisions: the item is claimed before it is decided, and
+        // an item another Manager holds is passed over, to be retried like
+        // any evaluation that did not decide (`specs/Manager-Agent.md` § The
+        // evaluation scheduler). The claim is released when the evaluation
+        // ends, delivered, deferred or not.
+        let claims = &self.state.config.inbox_claims;
+        if let Err(held) = claims.claim(&item.id, &self.claimant, now_ms) {
+            return Evaluated {
+                outcome: EvaluationOutcome::NotEvaluated(format!("claimed by {}", held.claimant)),
+                decision_time,
+            };
+        }
         let outcome =
             match self.try_evaluate(item, planned, now_ms, elapsed, &mut decision_time).await {
                 Ok(outcome) => outcome,
                 Err(error) => EvaluationOutcome::NotEvaluated(format!("failed: {error}")),
             };
+        claims.release(&item.id, &self.claimant);
         Evaluated {
             outcome,
             decision_time,
@@ -725,11 +802,33 @@ impl ManagerItemEvaluator {
                 ));
             }
         }
+        let decided_at = u64::try_from(self.state.cache_warmth.clock().now().timestamp_millis())
+            .unwrap_or_default();
         // The operator may have opened the item while the Manager decided:
         // an open item is not acted on (the hold), whatever was decided.
-        if self.holds.is_held(&item.id) {
+        // Opened in-process, or on a surface whose viewing heartbeat for the
+        // item's session is live now.
+        let viewed = self
+            .holds
+            .viewed_until(&item.session_id)
+            .is_some_and(|until| until > decided_at);
+        if self.holds.is_held(&item.id) || viewed {
             return Ok(EvaluationOutcome::NotEvaluated(
                 "the operator opened the item".into(),
+            ));
+        }
+        // The claim may have lapsed while the Manager decided (it lasts
+        // 10 minutes) and another Manager taken the item: then it is theirs
+        // to decide, and delivering too would decide the wait twice.
+        if self
+            .state
+            .config
+            .inbox_claims
+            .holder(&item.id, decided_at)
+            .is_none_or(|claim| claim.claimant != self.claimant)
+        {
+            return Ok(EvaluationOutcome::NotEvaluated(
+                "the claim lapsed while the Manager decided".into(),
             ));
         }
         // The operator may have answered while the Manager decided: their
@@ -837,6 +936,10 @@ struct Tracked {
     item: WaitingItem,
     timer: ItemTimer,
     basis: Option<DeadlineBasis>,
+    /// Whether an in-process [`EvaluationHold`] held the item at the last
+    /// read, so a release can tell a hold that ended with a viewing lease
+    /// from one that ended later.
+    held_in_process: bool,
     /// The deadline as the estimate read when [`Self::basis`] last changed.
     /// Warmth is judged at planning (module docs), and only a change of the
     /// basis is a new planning: every other re-plan (a release from a hold,
@@ -861,6 +964,7 @@ impl Tracked {
             basis: basis_of(&item, selector),
             item,
             timer,
+            held_in_process: false,
             judged,
         }
     }
@@ -956,6 +1060,14 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
         // list items already answered, and the read is retried.
         let read = match crate::inbox::default_inbox_items(&state).await {
             Ok((items, read_at)) => {
+                // An item that left the inbox ends its claim: the operator's
+                // answer ends the item and the claim with it. Only the items
+                // this read covers are judged; claims on items outside its
+                // scope are left to lapse.
+                for left in tracked.keys().filter(|id| !items.iter().any(|item| &item.id == *id)) {
+                    state.config.inbox_claims.end(left);
+                }
+                state.config.inbox_claims.prune_lapsed(unix_ms(read_at));
                 sync(&mut tracked, items, &state, &schedule, &selector).await;
                 Some(unix_ms(read_at))
             }
@@ -966,13 +1078,30 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
         };
         let now_ms = read.unwrap_or_default();
         for (id, entry) in tracked.iter_mut().filter(|_| read.is_some()) {
-            let held = setup.holds.is_held(id);
+            let viewed_until = setup.holds.viewed_until(&entry.item.session_id);
+            let viewed = viewed_until.is_some_and(|until| until > now_ms);
+            let in_process = setup.holds.is_held(id);
+            let held = in_process || viewed;
             if held && !entry.timer.is_held() {
                 entry.timer.hold(now_ms);
             } else if !held && entry.timer.is_held() {
-                entry.timer.release(now_ms);
+                // A viewing lease that ran out before this read released the
+                // item when it ran out, not when the scheduler woke to see it:
+                // the elapsed schedule resumes from the lease's end. An
+                // in-process hold is not timed: one that held the item at the
+                // last read releases it at this read, as it always has.
+                let released_at = if entry.held_in_process {
+                    now_ms
+                } else {
+                    viewed_until.map_or(now_ms, |until| until.min(now_ms))
+                };
+                entry.timer.release(released_at);
                 entry.replan(&schedule);
             }
+            entry.held_in_process = in_process;
+        }
+        if read.is_some() {
+            setup.holds.prune_viewing(now_ms);
         }
         for (id, entry) in tracked.iter_mut().filter(|_| read.is_some()) {
             if !entry.timer.due(now_ms) || evaluating.contains(id) {
@@ -1020,7 +1149,7 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
         // already past would otherwise return at once and spin. An item whose
         // earlier evaluation is still running (it re-entered the inbox under
         // the same id) waits for that evaluation's end, which wakes the loop.
-        let next = tracked
+        let next_evaluation = tracked
             .iter()
             .filter(|_| read.is_some())
             .filter(|(id, _)| !evaluating.contains(*id))
@@ -1028,6 +1157,18 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
             .filter(|entry| !entry.timer.is_held() && !entry.timer.in_flight)
             .filter_map(|entry| entry.timer.planned())
             .map(|planned| planned.evaluation.at_ms)
+            .min();
+        // A held item whose viewing lease runs out is released then, which
+        // nothing else would wake the loop for.
+        let next_lease_end = tracked
+            .values()
+            .filter(|_| read.is_some())
+            .filter(|entry| entry.timer.is_held())
+            .filter_map(|entry| setup.holds.viewed_until(&entry.item.session_id))
+            .min();
+        let next = next_evaluation
+            .into_iter()
+            .chain(next_lease_end)
             .min()
             .and_then(|at_ms| i64::try_from(at_ms).ok())
             .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis);

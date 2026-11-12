@@ -2413,6 +2413,7 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
             "attached through the local daemon to a session on a connected server"
         );
         let snapshots = spawn_attach_fs_snapshot_mode(&args.rest, None, &session_id);
+        let _viewing = attach_viewing_heartbeat(&args.rest, None, &session_id);
         let exit = run_attached_terminal(
             stream,
             args.read_only,
@@ -2424,6 +2425,8 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
             },
             Some(stop_on_close(&session_id)),
             snapshots,
+            None,
+            // Through the daemon: no runner socket to find again.
             None,
         )
         .await?;
@@ -2452,6 +2455,7 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
             let socket = local_socket.context("local route without a resolved socket")?;
             let stream = crate::session_attach_terminal::connect_local(&socket).await?;
             let snapshots = spawn_attach_fs_snapshot_mode(&args.rest, None, &session_id);
+            let _viewing = attach_viewing_heartbeat(&args.rest, None, &session_id);
             // A viewer of the runner's own socket upgrades in place (LU-M4);
             // the other routes reach the session through a daemon or a server,
             // which a new build would have to resolve again.
@@ -2476,6 +2480,14 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
                 Some(stop_on_close(&session_id)),
                 snapshots,
                 upgrade,
+                // The runner's own socket: the viewer lives through the
+                // runner's replacement for an agent upgrade by connecting to
+                // the same path again (`specs/Live-Upgrades.md` § Stop and
+                // resume, steps 3 and 6).
+                Some(crate::session_attach_terminal::Reconnect::local(
+                    &session_id,
+                    &socket,
+                )),
             )
             .await?;
             if let Some(spec_file) = &respawn {
@@ -2494,6 +2506,10 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
                     .ok()
                     .map(|target| target.rest_client().clone()),
             };
+            // The heartbeat goes where the snapshot question does: to the
+            // server that holds the session, whose scheduler holds its item.
+            let _viewing =
+                attach_viewing_heartbeat(&args.rest, snapshot_client.clone(), &session_id);
             let snapshots = spawn_attach_fs_snapshot_mode(&args.rest, snapshot_client, &session_id);
             let (cols, rows) = crate::session_attach_terminal::current_viewport();
             let stream = crate::session_attach::connect_within(
@@ -2527,6 +2543,8 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
                 Some(stop_on_close(&close_target)),
                 snapshots,
                 None,
+                // Through a server: a hand-over ends the stream, as before.
+                None,
             )
             .await?
         }
@@ -2558,6 +2576,11 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
     let status = match &exit {
         crate::session_attach_terminal::AttachExit::SessionEnded { status } => {
             Some(status.unwrap_or(UNREPORTED_STATUS_EXIT))
+        }
+        // No runner took the session over: not the agent's failure, and not
+        // an end. `EX_TEMPFAIL`, like a session whose rollback failed.
+        crate::session_attach_terminal::AttachExit::ReplacementLost { .. } => {
+            Some(crate::session_attach_terminal::REPLACEMENT_LOST_EXIT)
         }
         crate::session_attach_terminal::AttachExit::Detached => None,
     };
@@ -2703,6 +2726,14 @@ fn report_attach_exit(session_id: &str, exit: crate::session_attach_terminal::At
         }
         AttachExit::SessionEnded { .. } => {
             println!("Session {session_id} ended.");
+        }
+        AttachExit::ReplacementLost { waited } => {
+            println!(
+                "Session {session_id}: its runner was replaced for an agent upgrade and no new \
+                 runner answered within {} s. The session may still be running or recoverable: \
+                 `ah session attach {session_id}` tries again.",
+                waited.as_secs()
+            );
         }
     }
 }
@@ -3622,14 +3653,7 @@ fn spawn_attach_fs_snapshot_mode(
     session_id: &str,
 ) -> crate::session_attach_terminal::SnapshotModeCell {
     let cell = crate::session_attach_terminal::SnapshotModeCell::default();
-    let client = client.or_else(|| {
-        let pid_file = crate::daemon::resolve_active_pid_file_path();
-        let base_url = crate::rest_cli::local_daemon_rest_base_url_from_pid_file(&pid_file).ok()?;
-        rest.client_for_base_url(&base_url)
-            .ok()
-            .map(|target| target.rest_client().clone())
-    });
-    let Some(client) = client else {
+    let Some(client) = attach_rest_client(rest, client) else {
         tracing::debug!("session attach: no server to ask for the snapshot mode");
         return cell;
     };
@@ -3649,6 +3673,39 @@ fn spawn_attach_fs_snapshot_mode(
         }
     });
     cell
+}
+
+/// The server an attach asks about its session: `client` when the route
+/// names the session's own server, else the local daemon, found from its pid
+/// file and never started for this. `None` when there is neither.
+fn attach_rest_client(
+    rest: &crate::rest_cli::RestTargetArgs,
+    client: Option<ah_rest_client::RestClient>,
+) -> Option<ah_rest_client::RestClient> {
+    client.or_else(|| {
+        let pid_file = crate::daemon::resolve_active_pid_file_path();
+        let base_url = crate::rest_cli::local_daemon_rest_base_url_from_pid_file(&pid_file).ok()?;
+        rest.client_for_base_url(&base_url)
+            .ok()
+            .map(|target| target.rest_client().clone())
+    })
+}
+
+/// `ah session attach`'s viewing heartbeat (`crate::viewing_heartbeat`): sent
+/// for as long as the returned guard lives, which is as long as the terminal
+/// is attached. Without a server to send it to there is none, and the attach
+/// is unaffected.
+fn attach_viewing_heartbeat(
+    rest: &crate::rest_cli::RestTargetArgs,
+    client: Option<ah_rest_client::RestClient>,
+    session_id: &str,
+) -> Option<crate::viewing_heartbeat::ViewingHeartbeat> {
+    let client = attach_rest_client(rest, client)?;
+    Some(crate::viewing_heartbeat::spawn_viewing_heartbeat(
+        client,
+        session_id,
+        crate::viewing_heartbeat::VIEWING_HEARTBEAT_INTERVAL,
+    ))
 }
 
 /// Feed `ah session view`'s Agent Activity view: the session's event stream
@@ -5066,245 +5123,10 @@ fn prompt_from_args(
 // `ah session new`: which agent (M8)
 // ---------------------------------------------------------------------------
 
-/// Why no agent could be chosen, with everything needed to choose one.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NoSessionAgent {
-    /// `default-agents` is unset or empty and `--agent` was not given.
-    NotConfigured {
-        /// The agents this host does have, so the message is actionable.
-        available: Vec<String>,
-    },
-    /// `default-agents` names agents, and none of them is installed here.
-    NoneAvailable {
-        /// What the configuration asked for, in its own order.
-        configured: Vec<String>,
-        /// What is actually here.
-        available: Vec<String>,
-    },
-    /// A spelling that is not an agent.
-    Unknown {
-        /// The value, from `--agent` or from `default-agents`.
-        value: String,
-    },
-    /// A pinned version, which a local launch cannot honour.
-    VersionPinned {
-        /// The whole `TYPE@VERSION` as given.
-        value: String,
-        /// The version part.
-        version: String,
-    },
-}
-
-impl std::fmt::Display for NoSessionAgent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let list = |names: &[String]| {
-            if names.is_empty() {
-                "none".to_string()
-            } else {
-                names.join(", ")
-            }
-        };
-        match self {
-            Self::NotConfigured { available } => write!(
-                f,
-                "`ah session new` takes its agent from the `default-agents` configuration, and \
-                 nothing configures one. Pass `--agent <TYPE>`, or set `default-agents` (see \
-                 specs/Configuration.md). Agents installed here: {}",
-                list(available)
-            ),
-            Self::NoneAvailable {
-                configured,
-                available,
-            } => write!(
-                f,
-                "`default-agents` names {}, and none of them is installed on this host. \
-                 Install one, or pass `--agent <TYPE>`. Agents installed here: {}",
-                list(configured),
-                list(available)
-            ),
-            Self::Unknown { value } => write!(
-                f,
-                "'{value}' is not an agent Agent Harbor knows. Known agents: {}",
-                AgentSoftware::all()
-                    .iter()
-                    .map(|agent| agent.cli_arg())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            Self::VersionPinned { value, version } => write!(
-                f,
-                "'{value}' pins the agent version '{version}', and a local launch runs the \
-                 agent binary that is installed — it cannot select a version. Drop the \
-                 `@{version}`, or run the session on an executor that can \
-                 (`ah task --agents {value}`)."
-            ),
-        }
-    }
-}
-
-/// Which authority reads an agent's spelling, because the two surfaces this
-/// resolution has are **not** the same document.
-///
-/// `--agent` is the command line, whose spelling is the alias registry's
-/// (`AgentSoftware::from_str_flexible`) — the same reader every other agent
-/// argument in the CLI uses, so moving it here would move it for all of them.
-/// `default-agents[].software` is a *file*, and a file is written by `ah` as
-/// often as by a person: `AgentSoftware::Cursor` serializes as `"Cursor"`,
-/// whose *normalized* spelling the registry maps to `CursorCli` — a different
-/// agent — and `AntiGravity`/`Antigravity` collide the same way, so reading a
-/// configuration document with the registry first silently renames two agents
-/// on every round trip. `specs/Configuration.md` §Keys (`default-agents`)
-/// states the file's rule: the same alias set `--agent` accepts, "with one
-/// difference that only a file needs: here the **exact variant name wins**".
-///
-/// Named rather than inlined so the distinction is a value the one parser takes
-/// instead of two parsers that can come to disagree — which is the state this
-/// replaced, where `AgentChoice`'s deserializer resolved the file's spelling
-/// with `AgentSoftware::from_config_spelling` and this resolution, reading the
-/// same key, did not.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SelectorSpelling {
-    /// `--agent <TYPE>`: the alias registry, as every launcher reads it.
-    CommandLine,
-    /// `default-agents[].software`: the exact variant name first, then the
-    /// registry ([`AgentSoftware::from_config_spelling`]).
-    Configuration,
-}
-
-impl SelectorSpelling {
-    fn resolve(self, software: &str) -> Option<AgentSoftware> {
-        match self {
-            Self::CommandLine => AgentSoftware::from_str_flexible(software),
-            Self::Configuration => AgentSoftware::from_config_spelling(software),
-        }
-    }
-}
-
-/// Parse one `TYPE[@VERSION]` selector, in the spelling its surface uses.
-///
-/// A version is *accepted* only where it means "whatever is installed"
-/// (`latest`, or empty), and refused otherwise rather than ignored: silently
-/// dropping `@0.4.1` would hand the caller an agent it did not ask for and no
-/// way to notice.
-fn parse_agent_selector(
-    value: &str,
-    spelling: SelectorSpelling,
-) -> Result<AgentSoftware, NoSessionAgent> {
-    let (software, version) = match value.split_once('@') {
-        Some((software, version)) => (software, Some(version)),
-        None => (value, None),
-    };
-    if let Some(version) = version {
-        let version = version.trim();
-        if !version.is_empty() && !version.eq_ignore_ascii_case("latest") {
-            return Err(NoSessionAgent::VersionPinned {
-                value: value.to_string(),
-                version: version.to_string(),
-            });
-        }
-    }
-    spelling.resolve(software.trim()).ok_or_else(|| NoSessionAgent::Unknown {
-        value: value.to_string(),
-    })
-}
-
-/// The `default-agents` selectors, in the configuration's own order.
-///
-/// Read off the merged document by key rather than through a typed accessor,
-/// the way `ah task`'s `default_agents_from_config` already reads it, and
-/// tolerant of both shapes in the wild: the nested `{ agent = { software } }`
-/// the deserializer expects, and the flat `{ software }` that
-/// `specs/TUI-PRD.md`'s example writes.
-fn default_agent_selectors(config: &serde_json::Value) -> Vec<String> {
-    let Some(entries) = config.get("default-agents").and_then(|value| value.as_array()) else {
-        return Vec::new();
-    };
-    entries
-        .iter()
-        .filter_map(|entry| {
-            entry
-                .get("agent")
-                .and_then(|agent| agent.get("software"))
-                .or_else(|| entry.get("software"))
-                .and_then(|software| software.as_str())
-                .map(str::to_string)
-        })
-        .collect()
-}
-
-/// Choose the agent `ah session new` runs.
-///
-/// Pure in everything that decides: the explicit selector, the merged
-/// configuration, and a predicate saying what is installed. The predicate is a
-/// parameter because availability is the one input that cannot be written down
-/// — it is `which`, a `--version` probe and three environment overrides — and a
-/// resolution that could only be tested on a host with the right agents
-/// installed is a resolution nobody tests.
-///
-/// Three rules, in order:
-///
-/// 1. `--agent` wins and is **not** availability-gated. It is the caller's own
-///    statement about which agent, and refusing it here would duplicate (and
-///    could disagree with) the launcher's own binary resolution, which honours
-///    `AH_CLAUDE_BINARY` and the preferred bin directories.
-/// 2. Otherwise the configuration chooses, and chooses *in order*: the first
-///    `default-agents` entry that is installed. Availability is consulted here
-///    precisely because the configuration lists several — "the first one" is
-///    only a choice if something decides between them. The entry's spelling is
-///    read as a **file's** spelling and not as the command line's — see
-///    [`SelectorSpelling`], which is the one place that distinction lives.
-/// 3. No configuration is **not** a hard-coded fallback. `ah task` defaults to
-///    `codex` when nothing is configured; doing that here would be the
-///    deliverable's own failure mode ("the agent-agnostic entry point
-///    hard-codes a choice the configuration is supposed to own"), so this
-///    refuses and names both remedies.
-pub fn choose_session_agent(
-    explicit: Option<&str>,
-    config: &serde_json::Value,
-    is_available: &dyn Fn(AgentSoftware) -> bool,
-) -> std::result::Result<AgentSoftware, NoSessionAgent> {
-    if let Some(explicit) = explicit {
-        return parse_agent_selector(explicit, SelectorSpelling::CommandLine);
-    }
-    let selectors = default_agent_selectors(config);
-    if selectors.is_empty() {
-        return Err(NoSessionAgent::NotConfigured {
-            available: installed_agent_names(is_available),
-        });
-    }
-    let mut configured = Vec::new();
-    for selector in &selectors {
-        let agent = parse_agent_selector(selector, SelectorSpelling::Configuration)?;
-        configured.push(agent.cli_arg().to_string());
-        if is_available(agent) {
-            return Ok(agent);
-        }
-    }
-    Err(NoSessionAgent::NoneAvailable {
-        configured,
-        available: installed_agent_names(is_available),
-    })
-}
-
-/// Every agent the predicate says is installed, for a diagnostic.
-fn installed_agent_names(is_available: &dyn Fn(AgentSoftware) -> bool) -> Vec<String> {
-    AgentSoftware::all()
-        .iter()
-        .filter(|agent| is_available(**agent))
-        .map(|agent| agent.cli_arg().to_string())
-        .collect()
-}
-
-/// Whether `agent`'s CLI is installed on this host.
-///
-/// `ah_core::agent_binary::AgentBinary::from_agent_type` and nothing else: it
-/// is what the launcher itself resolves the binary with, including the
-/// `AH_CLAUDE_BINARY`-style overrides and the `--version` probe, so "available"
-/// here means the same thing it will mean a moment later when the agent is
-/// actually started.
-fn agent_binary_is_installed(agent: AgentSoftware) -> bool {
-    ah_core::agent_binary::AgentBinary::from_agent_type(&agent).is_some()
-}
+// The rule itself lives in `ah_core::agent_selection`, where the server's
+// Manager session resolves `manager.agent` from the same `default-agents`.
+pub use ah_core::agent_selection::{NoSessionAgent, choose_session_agent};
+use ah_core::agent_selection::{agent_cli_is_installed, configured_session_model};
 
 /// [`choose_session_agent`] against this host, over **every** configuration
 /// layer this invocation has.
@@ -5327,31 +5149,8 @@ fn resolve_session_new_agent(
     let merged = crate::config::load_config(repo_path, cli_config, None)
         .map(|resolved| resolved.resolved_json)
         .unwrap_or(serde_json::Value::Null);
-    choose_session_agent(explicit, &merged, &agent_binary_is_installed)
+    choose_session_agent(explicit, &merged, &agent_cli_is_installed)
         .map_err(|error| anyhow::anyhow!("{error}"))
-}
-
-/// Preserve a model override on the selected default agent, in either supported
-/// configuration shape. A CLI --model has already taken precedence.
-fn configured_session_model(agent: AgentSoftware, config: &serde_json::Value) -> Option<String> {
-    config.get("default-agents")?.as_array()?.iter().find_map(|entry| {
-        let software = entry
-            .get("agent")
-            .and_then(|value| value.get("software"))
-            .or_else(|| entry.get("software"))?
-            .as_str()?;
-        let configured = serde_json::from_value::<AgentSoftware>(serde_json::json!(software))
-            .ok()
-            .or_else(|| AgentSoftware::from_str_flexible(software))?;
-        if configured != agent {
-            return None;
-        }
-        entry
-            .get("model")
-            .and_then(|value| value.as_str())
-            .filter(|model| !model.trim().is_empty() && *model != "default")
-            .map(str::to_string)
-    })
 }
 
 fn read_prompt(message: Option<String>, message_file: Option<&PathBuf>) -> Result<String> {
@@ -5560,6 +5359,7 @@ async fn fetch_all_sessions(target: &RestTarget) -> Result<Vec<Session>> {
         task_id: None,
         page: None,
         per_page: Some(0),
+        offset: None,
     };
     Ok(target.rest_client().list_sessions(Some(&filters)).await?.items)
 }
@@ -5845,6 +5645,7 @@ fn session_list_filters(args: &SessionListArgs) -> FilterQuery {
         task_id: args.task_id.clone(),
         page,
         per_page,
+        offset: None,
     }
 }
 
@@ -7517,6 +7318,7 @@ pub(crate) mod tests {
             items: sessions,
             next_page: None,
             total: None,
+            offset: None,
         };
         let json = serde_json::to_value(&response).unwrap();
         let json_ids: Vec<&str> = json["items"]
@@ -7711,6 +7513,7 @@ pub(crate) mod tests {
             items: vec![pending.clone(), unreported.clone(), behind.clone()],
             next_page: None,
             total: Some(3),
+            offset: None,
         };
         keep_listed_sessions(&mut response, &args);
         let ids: Vec<&str> = response.items.iter().map(|session| session.id.as_str()).collect();
@@ -7728,6 +7531,7 @@ pub(crate) mod tests {
             items: vec![pending, unreported, behind],
             next_page: None,
             total: Some(3),
+            offset: None,
         };
         keep_listed_sessions(&mut response, &args);
         let ids: Vec<&str> = response.items.iter().map(|session| session.id.as_str()).collect();
@@ -7768,6 +7572,7 @@ pub(crate) mod tests {
             items: vec![behind, current],
             next_page: None,
             total: Some(2),
+            offset: None,
         };
         keep_listed_sessions(&mut response, &args);
         let ids: Vec<&str> = response.items.iter().map(|session| session.id.as_str()).collect();

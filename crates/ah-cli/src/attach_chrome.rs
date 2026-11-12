@@ -129,6 +129,22 @@ pub fn upgrading_line(version: &str) -> String {
     format!("Upgrading the viewer to {version} — the agent keeps running")
 }
 
+/// The placeholder's line while the runner replaces the agent
+/// (`specs/Live-Upgrades.md` § Stop and resume, step 2): `Upgrading <agent>
+/// <from> → <to> — the conversation resumes`. A version the runner did not
+/// know (`?`, or empty) is left out rather than shown as a question mark. The
+/// frame does not name the agent, so the viewer says "the agent".
+pub fn replacing_line(from: &str, to: &str) -> String {
+    let known = |version: &str| !version.is_empty() && version != "?";
+    let versions = match (known(from), known(to)) {
+        (true, true) => format!(" {from} \u{2192} {to}"),
+        (true, false) => format!(" {from}"),
+        (false, true) => format!(" to {to}"),
+        (false, false) => String::new(),
+    };
+    format!("Upgrading the agent{versions} \u{2014} the conversation resumes")
+}
+
 /// Escape stream that draws the "upgrading" placeholder over the whole window
 /// while the viewer restarts (`specs/Live-Upgrades.md` § Restart in place):
 /// `agent_rows`, the text of the agent's last screen, dimmed beneath, with
@@ -143,14 +159,26 @@ pub fn placeholder(
     title: &str,
     version: &str,
 ) -> Vec<u8> {
+    placeholder_with_line(agent_rows, rows, cols, title, &upgrading_line(version))
+}
+
+/// [`placeholder`] with the line to show: the viewer's own upgrade says
+/// [`upgrading_line`], the agent's says [`replacing_line`].
+pub fn placeholder_with_line(
+    agent_rows: &[String],
+    rows: u16,
+    cols: u16,
+    title: &str,
+    line: &str,
+) -> Vec<u8> {
     let width = usize::from(cols);
     let mut bytes = b"\x1b[?25l\x1b[0m\x1b[2J".to_vec();
     let room = usize::from(rows.saturating_sub(1).max(1));
-    for (index, line) in agent_rows.iter().take(room).enumerate() {
-        let line: String = line.chars().take(width).collect();
-        bytes.extend_from_slice(format!("\x1b[{};1H\x1b[2m{line}\x1b[0m", index + 1).as_bytes());
+    for (index, row) in agent_rows.iter().take(room).enumerate() {
+        let row: String = row.chars().take(width).collect();
+        bytes.extend_from_slice(format!("\x1b[{};1H\x1b[2m{row}\x1b[0m", index + 1).as_bytes());
     }
-    let lines = [title.to_string(), upgrading_line(version)];
+    let lines = [title.to_string(), line.to_string()];
     let middle = room.saturating_sub(lines.len()) / 2 + 1;
     for (offset, line) in lines.iter().enumerate() {
         let line: String = line.chars().take(width).collect();
@@ -230,6 +258,43 @@ mod tests {
         );
         let tiny = String::from_utf8_lossy(&placeholder(&agent, 1, 10, "t", "v")).to_string();
         assert!(tiny.contains("Upgrading"), "{tiny:?}");
+    }
+
+    /// The agent's placeholder names the versions the runner knows and leaves
+    /// out the ones it does not, and is drawn like the viewer's own.
+    #[test]
+    fn replacing_line_names_the_known_versions() {
+        assert_eq!(
+            replacing_line("2.1.312", "2.1.320"),
+            "Upgrading the agent 2.1.312 \u{2192} 2.1.320 \u{2014} the conversation resumes"
+        );
+        assert_eq!(
+            replacing_line("2.1.312", "?"),
+            "Upgrading the agent 2.1.312 \u{2014} the conversation resumes"
+        );
+        assert_eq!(
+            replacing_line("", "2.1.320"),
+            "Upgrading the agent to 2.1.320 \u{2014} the conversation resumes"
+        );
+        assert_eq!(
+            replacing_line("?", "?"),
+            "Upgrading the agent \u{2014} the conversation resumes"
+        );
+        let agent = vec!["agent row".to_string()];
+        let bytes = String::from_utf8_lossy(&placeholder_with_line(
+            &agent,
+            40,
+            120,
+            "session abc",
+            &replacing_line("1", "2"),
+        ))
+        .to_string();
+        assert!(bytes.contains("\x1b[1;1H\x1b[2magent row"), "{bytes:?}");
+        assert!(
+            bytes.contains("Upgrading the agent 1 \u{2192} 2"),
+            "{bytes:?}"
+        );
+        assert!(bytes.contains(STATUS_CAPTION));
     }
 
     /// The palette names the AH TUI switch and the close command.

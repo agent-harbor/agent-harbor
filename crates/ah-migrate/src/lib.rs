@@ -641,6 +641,13 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `session_handles`: the name bindings of sessions (Session-Handles.md);
 ///   only SQLite stores claim them until milestone M7 serves them hosted.
 ///
+/// Recording summaries (Session-Activity-States.md § "Recording summaries
+/// are kept as recordings are written"; migration
+/// `20261111000100_recording_summaries`), which only a single-user server,
+/// listing sessions from their recordings, keeps:
+///
+/// * `recording_summaries`: each recording's fold and where it stopped.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -648,7 +655,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 22] = [
+const UNSERVED_TENANT_TABLES: [&str; 23] = [
     "agents",
     "runtimes",
     "operations",
@@ -671,6 +678,7 @@ const UNSERVED_TENANT_TABLES: [&str; 22] = [
     "cache_gap_samples",
     "direct_sessions",
     "session_handles",
+    "recording_summaries",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";
