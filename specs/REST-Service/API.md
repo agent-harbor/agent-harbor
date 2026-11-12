@@ -1584,23 +1584,23 @@ the machine and its last-seen time).
 
 #### Switch Session Account
 
-Approved 2026-11-05 (operator). Amended 2026-11-12 (operator): the switch can
-name an automatic strategy, because the account picker offers one **Auto** entry
-per strategy ([ASTR-AREQ1](../Remote-LLM-Proxy-Account-Selection.md#astr-areq1)).
+Approved 2026-11-05 (operator); the strategy field approved by the operator on
+2026-11-12. The switch can name an automatic strategy, because the account
+picker offers one **Auto** entry per strategy
+([ASTR-AREQ1](../Remote-LLM-Proxy-Account-Selection.md#astr-areq1)).
 
 - `POST /api/v1/sessions/{id}/account-switch` with
   `{ "target_account"?: string, "strategy"?: string }`
   → `200 { "previous_account", "account", "strategy"? }`. Switches the session's
   LLM account now. `target_account` names the account; `strategy` names the
   automatic strategy that chooses it (`strategy` is echoed when the choice was
-  automatic); with neither, the strategy is `auto`. Both together, or a
-  `strategy` the proxy host does not serve, is `400` (`unknown_strategy` lists
-  the names it serves).
+  automatic); with neither, the strategy is `balanced`, the default. `auto` is
+  accepted as an alias of `balanced` and echoed as `balanced`. Both together,
+  or a `strategy` the proxy host does not serve, is `400` (`unknown_strategy`
+  lists the names it serves, `balanced`, `highest-limit` and `round-robin`).
   `409 { "reason": "pinned" | "no_alternate" | "target_not_permitted" }`.
   Semantics in
   [Remote-LLM-Proxy-Account-Selection.md § Operator-initiated switch](../Remote-LLM-Proxy-Account-Selection.md#operator-initiated-switch).
-  The request body of a client built before this amendment (`target_account`
-  alone, or empty) means what it did.
 
 #### Account Picker Items
 
@@ -1625,7 +1625,24 @@ WebUI ([Credentials-Management.md § Account picker](../Credentials-Management.m
   "agent": "claude",
   "pinned": false,
   "strategies": [
-    { "name": "auto", "title": "Auto", "description": "Scored selection", "default": true }
+    {
+      "name": "balanced",
+      "title": "Balanced (default)",
+      "description": "Prefers preferred accounts, then weighs load, health and usage windows",
+      "default": true
+    },
+    {
+      "name": "highest-limit",
+      "title": "Highest limit",
+      "description": "The account with the most headroom first",
+      "default": false
+    },
+    {
+      "name": "round-robin",
+      "title": "Round robin",
+      "description": "The least recently used account first",
+      "default": false
+    }
   ],
   "accounts": [
     {
@@ -1655,8 +1672,7 @@ WebUI ([Credentials-Management.md § Account picker](../Credentials-Management.m
 ```
 
 - `strategies` lists the strategies the serving component offers, the default
-  first; a strategy that is only proposed is not listed until the operator
-  approves it. `accounts` lists every account of the agent the caller may
+  first, then `highest-limit` and `round-robin`. `accounts` lists every account of the agent the caller may
   see, in the order of the account limits page
   ([Account-Limits-Dashboard.md](../Account-Limits-Dashboard.md)).
 - `headroom` is the account's binding window (the one with the least remaining
@@ -1678,7 +1694,8 @@ Approved 2026-11-12 (operator). An entry of `agents[]` may carry the launch's
 account choice in its `settings` map: `account` (an account name, the REST
 counterpart of `--account NAME`, which pins the launch to it) or
 `accountsStrategy` (a strategy name, the counterpart of `--accounts-strategy`);
-at most one of them. Neither means `auto`. The choice is per entry, so a task
+at most one of them. Neither means `balanced`; `accountsStrategy: "auto"` is
+accepted as an alias of `balanced`. The choice is per entry, so a task
 with several agents can name several accounts. How the choice binds is
 [Credentials-Management.md § Account Selection in `ah agent start`](../Credentials-Management.md#account-selection-in-ah-agent-start).
 
