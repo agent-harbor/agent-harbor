@@ -275,6 +275,21 @@ start` stop. g37 stays parked. The orphan-at-pid-1 issue (f4505e530)
   an agent still on its first turn; it prints the screen when it does.
   The Claude config's 10 s submit delay and welcome-screen resubmit look
   like workarounds for the same cause and were left alone.
+- **#686, read but not started.** The Electron bundle is `Agent
+Harbor.app/Contents/MacOS/Agent Harbor` (electron-builder's default:
+  `productName: Agent Harbor` in `electron-app/electron-builder.yml`,
+  repeated in `nix/macos-app.nix`). The old `AgentHarbor.app` is still
+  produced, but by `apps/macos/AgentHarbor`, the native Swift host of the
+  FSKit extension: its `Contents/MacOS/AgentHarbor` is not Electron, so
+  `ah ask` must not use it, though the issue suggests keeping the old
+  name. The Windows candidates in `crates/ah-core/src/nodejs_interpreter.rs`
+  drift the same way: `nsis.perMachine: true` installs `Program
+Files\Agent Harbor\Agent Harbor.exe`, and the code looks for
+  `AgentHarbor\AgentHarbor.exe`. Suggested shape: one product-name
+  constant checked against the builder config by a test, and a pure
+  candidate function over a list of Applications directories, so the
+  issue's temporary-directory tests run on any host. m1 has 39 GB free
+  (2026-11-12), not 60.
 - **On this host the ah-tui test binary takes 30 to 45 minutes to build**
   at load 60 to 130, and the cargo-target prune after a run often removes
   enough that the next run rebuilds it: batch every run into one unit.
