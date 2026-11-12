@@ -1054,6 +1054,10 @@ pub(super) async fn complete_handover(
             .as_deref()
             .is_some_and(ah_recorder::handover::HandoverSignal::is_unconfirmed)
         {
+            // The session goes back to the old runner: nothing to settle.
+            if let Some(terminal) = terminal {
+                terminal.mark_handed_over();
+            }
             return stand_down(&context, forwarder).await;
         }
         anyhow::bail!("the agent ended as a hand-over, but none was planned");

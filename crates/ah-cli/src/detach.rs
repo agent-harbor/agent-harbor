@@ -1914,6 +1914,20 @@ impl LaunchSettlement {
         self.recorder_status.clone()
     }
 
+    /// Make this process the owner of the launch's run directory: its owner
+    /// marker names this process, not the runner that handed the session over
+    /// (`ah review cleanup` reads a marker that names a dead process as a
+    /// finished run, and would reclaim a live session's workspace).
+    pub fn own_run_directory(&self) {
+        if let Some(run_dir) = self.run_dir.as_deref() {
+            if let Err(error) = write_owner_marker_for_process(run_dir, std::process::id()) {
+                tracing::warn!(
+                    "could not claim the run directory for the adopting runner: {error:#}"
+                );
+            }
+        }
+    }
+
     /// `Some` when this process is the detached child of a [`run_detachable`]
     /// launch, and `None` in every other process — including the launcher
     /// itself and a foreground invocation, which settles through

@@ -111,14 +111,32 @@ enum Agent {
 }
 
 /// The stand-in `claude` of one installed version (see the header).
-fn agent_script(dir: &Path, version: &str, agent: Agent) -> String {
+///
+/// The stand-in of the version the session starts on also performs the
+/// install of the newer one (`install`: the link, and the file it moves to),
+/// as its first act. The daemon looks at a session's agent for the first time
+/// some seconds after the session registers and then holds that judgement for
+/// 10 minutes, so an install the test made after its own waits could miss the
+/// first look on a loaded host and stall the test; an install the agent makes
+/// as it starts follows the agent record (written before the agent starts) by
+/// milliseconds on any host.
+fn agent_script(
+    dir: &Path,
+    version: &str,
+    agent: Agent,
+    install: Option<(&Path, &Path)>,
+) -> String {
+    let (link, new) = match install {
+        Some((link, new)) => (link.display().to_string(), new.display().to_string()),
+        None => (String::new(), String::new()),
+    };
     let migrates = if agent == Agent::MigratesThenExits {
         "1"
     } else {
         "0"
     };
     r#"#!/usr/bin/env bash
-D='@DIR@'; V='@VERSION@'; MIGRATES='@MIGRATES@'
+D='@DIR@'; V='@VERSION@'; MIGRATES='@MIGRATES@'; LINK='@LINK@'; NEW='@NEW@'
 export TZ=UTC
 if [ "$1" = "--version" ]; then echo "$V (Claude Code)"; exit 0; fi
 echo "$$" >> "$D/agent.pids"
@@ -131,6 +149,9 @@ for a in "$@"; do
   [ "$a" = "--" ] && after=1
   prev="$a"
 done
+if [ -n "$LINK" ] && [ -z "$resume" ]; then
+  ln -s "$NEW" "$LINK.staged" && mv -T "$LINK.staged" "$LINK" && echo "installed:$NEW" >> "$D/agent.log"
+fi
 cfg="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 enc=${PWD//[^A-Za-z0-9]/-}
 if [ -n "$resume" ]; then id="$resume"; else read -r id < /proc/sys/kernel/random/uuid; fi
@@ -168,6 +189,8 @@ done
     .replace("@DIR@", &dir.display().to_string())
     .replace("@VERSION@", version)
     .replace("@MIGRATES@", migrates)
+    .replace("@LINK@", &link)
+    .replace("@NEW@", &new)
 }
 
 /// The agent's launches, as argument lists, from its log.
@@ -371,15 +394,16 @@ impl Lab {
         };
         git(&["init", "-q"]);
         git(&["commit", "-q", "--allow-empty", "-m", "init"]);
-        for (path, version, agent) in [
-            (&v1, OLD_VERSION, Agent::Good),
-            (&v2, NEW_VERSION, new_agent),
+        let link = root.join("claude");
+        for (path, version, agent, install) in [
+            (&v1, OLD_VERSION, Agent::Good, Some((&link, &v2))),
+            (&v2, NEW_VERSION, new_agent, None),
         ] {
-            std::fs::write(path, agent_script(&agent_dir, version, agent)).unwrap();
+            let install = install.map(|(link, new)| (link.as_path(), new.as_path()));
+            std::fs::write(path, agent_script(&agent_dir, version, agent, install)).unwrap();
             std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
                 .unwrap();
         }
-        let link = root.join("claude");
         std::os::unix::fs::symlink(&v1, &link).unwrap();
         // The policy the fleet sets (`specs/Configuration.md` § `[upgrades]`).
         std::fs::write(
@@ -488,14 +512,6 @@ impl Lab {
         wait_for("the old runner's manifest", PATIENCE, || {
             self.manifest_state(None, "running")
         });
-    }
-
-    /// Install the newer agent: the link moves to it, atomically, as an
-    /// installer replaces a file.
-    fn install_new_agent(&self) {
-        let staged = self.link.with_extension("staged");
-        std::os::unix::fs::symlink(&self.v2, &staged).unwrap();
-        std::fs::rename(&staged, &self.link).unwrap();
     }
 
     /// The real watcher's entry for this session's native session.
@@ -616,6 +632,63 @@ impl Lab {
         }
     }
 
+    /// The session's status as the daemon's row reads it (`ah session show`).
+    fn row_status(&self) -> String {
+        let output = self
+            .ah()
+            .args(["session", "show", &self.session])
+            .output()
+            .expect("run ah session show");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix("Status:"))
+            .map(|status| status.trim().to_string())
+            .unwrap_or_else(|| panic!("no status in: {}", String::from_utf8_lossy(&output.stdout)))
+    }
+
+    /// The launch's stored report, whose `finished` state is what
+    /// `session.finished` is published with.
+    fn report_state(&self) -> String {
+        let path = self
+            .world
+            .ah_home()
+            .join("session-reports")
+            .join(format!("{}.json", self.session));
+        manifest_json(&path).map_or_else(
+            || "unreadable".to_string(),
+            |report| report["state"].as_str().unwrap_or("none").to_string(),
+        )
+    }
+
+    /// The pid the run directory's owner marker names.
+    fn owner_marker_pid(&self) -> Option<u32> {
+        let marker = self
+            .world
+            .ah_home()
+            .join("detached-runs")
+            .join(&self.session)
+            .join("ah-review-run.owner");
+        std::fs::read_to_string(marker).ok()?.split_whitespace().next()?.parse().ok()
+    }
+
+    /// The session is still running as far as the row, the launch's report and
+    /// the run directory's owner go: nothing settled it, and the owner is a
+    /// runner that lives.
+    fn assert_still_running(&self, owner: u32) {
+        assert_eq!(self.row_status(), "running", "the session's row");
+        assert_eq!(
+            self.report_state(),
+            "running",
+            "no session.finished was published"
+        );
+        assert_eq!(
+            self.owner_marker_pid(),
+            Some(owner),
+            "the run directory's owner"
+        );
+        assert!(!process_ended(owner), "the owner lives");
+    }
+
     /// The canonical path of an installed agent file, as the daemon names it.
     fn canonical(path: &Path) -> String {
         std::fs::canonicalize(path).unwrap().display().to_string()
@@ -647,22 +720,15 @@ fn assert_indexes_continue(events: &[(u32, String)]) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn eager_upgrade_resumes_conversation_claude() {
-    // The daemon's first look at the session's agent is its second eager
-    // tick, 30 s after it started, and it looks again only every 10 minutes:
-    // the newer agent is installed within that window.
-    let window = Instant::now();
-    let mut lab = Lab::start("eager-resume", Agent::Good);
+    let lab = Lab::start("eager-resume", Agent::Good);
     let old_pid = manifest_json(&lab.manifest(None)).unwrap()["pid"].as_u64().unwrap() as u32;
-
-    // The install comes before anything reads the session through the daemon
-    // (a read, such as `ah upgrade status`, judges the session's agent and the
-    // judgement stands for 10 minutes), so the daemon's first look at the
-    // session finds the newer agent.
-    lab.install_new_agent();
-    let installed_after = window.elapsed();
-    lab.log.note(&format!(
-        "the install came {installed_after:?} after the launch began"
-    ));
+    // The agent installed the newer one as it started (see `agent_script`),
+    // before anything read the session through the daemon.
+    assert!(
+        lab.agent_log().contains("installed:"),
+        "the install happened: {}",
+        lab.agent_log()
+    );
     let pending = lab.upgrade_status();
     assert_eq!(pending["policy"], "eager", "{pending}");
     assert_eq!(
@@ -695,6 +761,13 @@ async fn eager_upgrade_resumes_conversation_claude() {
     assert_eq!(second["runner_generation"], 2);
     assert_ne!(second["pid"], first["pid"]);
     assert_eq!(first["state"], "final");
+    // The session did not end: the row and the launch's report say running,
+    // and the run directory belongs to the new runner, which lives.
+    let new_pid = second["pid"].as_u64().unwrap() as u32;
+    wait_for("the run directory to name the new runner", PATIENCE, || {
+        lab.owner_marker_pid() == Some(new_pid)
+    });
+    lab.assert_still_running(new_pid);
     let last = first["last_emitted_frame_seq"]
         .as_u64()
         .expect("the old runner's last sequence");
@@ -869,18 +942,38 @@ async fn eager_upgrade_resumes_conversation_claude() {
         events.len() > adoption + 1,
         "events of the new generation follow the adoption: {events:?}"
     );
+
+    // The runner that ends the session settles it: the agent's own exit ends
+    // the row `completed`, finishes the launch's report (`session.finished`)
+    // and releases the run directory.
+    let prompt = lab
+        .ah()
+        .args(["session", "prompt", &lab.session, "--message", "/exit"])
+        .output()
+        .expect("run ah session prompt");
+    assert!(
+        prompt.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prompt.stderr)
+    );
+    wait_for("the adopted runner to settle the launch", PATIENCE, || {
+        lab.report_state() == "finished"
+    });
+    wait_for("the run directory to be released", PATIENCE, || {
+        lab.owner_marker_pid().is_none()
+    });
+    assert_eq!(lab.row_status(), "completed");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn eager_upgrade_rolls_back_when_the_new_agent_cannot_resume() {
-    let window = Instant::now();
-    let mut lab = Lab::start("eager-rollback", Agent::MigratesThenExits);
+    let lab = Lab::start("eager-rollback", Agent::MigratesThenExits);
     let old_pid = manifest_json(&lab.manifest(None)).unwrap()["pid"].as_u64().unwrap() as u32;
-    lab.install_new_agent();
-    lab.log.note(&format!(
-        "the install came {:?} after the launch began",
-        window.elapsed()
-    ));
+    assert!(
+        lab.agent_log().contains("installed:"),
+        "the install happened: {}",
+        lab.agent_log()
+    );
     wait_for("the native session in the ledger", PATIENCE, || {
         lab.ledger_lists_the_native_session()
     });
@@ -898,6 +991,16 @@ async fn eager_upgrade_rolls_back_when_the_new_agent_cannot_resume() {
     wait_for("the old runner to exit", PATIENCE, || {
         process_ended(old_pid)
     });
+    // The rollback is not the session's end either: the row and the report say
+    // running, and the run directory belongs to the rollback runner.
+    let rollback_pid =
+        manifest_json(&lab.manifest(Some(3))).unwrap()["pid"].as_u64().unwrap() as u32;
+    wait_for(
+        "the run directory to name the rollback runner",
+        PATIENCE,
+        || lab.owner_marker_pid() == Some(rollback_pid),
+    );
+    lab.assert_still_running(rollback_pid);
 
     let log = lab.agent_log();
     assert_eq!(
