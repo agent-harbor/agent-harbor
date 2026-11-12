@@ -571,20 +571,36 @@ fn codex_writer_lock_owner(codex_home: &Path, thread_id: &str) -> Option<NativeS
 
 /// Rule 3: a process holding `transcript` open (Linux only).
 fn open_descriptor_owner(transcript: &Path) -> Option<u32> {
-    open_descriptor_holders_until(transcript, true).into_iter().next()
+    open_descriptor_holders_until(transcript, None, true).into_iter().next()
 }
 
 /// Every process this user may inspect that holds `path` open (Linux only;
-/// empty elsewhere): the session map of an agent that keeps its session file
-/// open while it runs (`crate::session_watchers::session_attribution`).
+/// empty elsewhere).
 #[must_use]
 pub fn open_descriptor_holders(path: &Path) -> Vec<u32> {
-    open_descriptor_holders_until(path, false)
+    open_descriptor_holders_until(path, None, false)
 }
 
-/// The processes holding `transcript` open, stopping at the first one when
-/// `first_only`.
-fn open_descriptor_holders_until(transcript: &Path, first_only: bool) -> Vec<u32> {
+/// The processes among `pids` that hold `path` open (Linux only; empty
+/// elsewhere): the session map of an agent that keeps its session file open
+/// while it runs, asked of the agent's own processes only
+/// (`crate::session_watchers::session_attribution`), so that only their
+/// descriptors are read.
+#[must_use]
+pub fn open_descriptor_holders_among(
+    path: &Path,
+    pids: &std::collections::HashSet<u32>,
+) -> Vec<u32> {
+    open_descriptor_holders_until(path, Some(pids), false)
+}
+
+/// The processes holding `transcript` open, among `among` when given,
+/// stopping at the first one when `first_only`.
+fn open_descriptor_holders_until(
+    transcript: &Path,
+    among: Option<&std::collections::HashSet<u32>>,
+    first_only: bool,
+) -> Vec<u32> {
     // Filled only where `/proc` lists descriptors.
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut holders = Vec::new();
@@ -605,6 +621,9 @@ fn open_descriptor_holders_until(transcript: &Path, first_only: bool) -> Vec<u32
             else {
                 continue;
             };
+            if among.is_some_and(|among| !among.contains(&pid)) {
+                continue;
+            }
             // Another account's descriptors are not readable; skipped.
             let Ok(descriptors) = std::fs::read_dir(process.path().join("fd")) else {
                 continue;
@@ -629,7 +648,7 @@ fn open_descriptor_holders_until(transcript: &Path, first_only: bool) -> Vec<u32
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (transcript, first_only);
+        let _ = (transcript, among, first_only);
     }
     holders
 }

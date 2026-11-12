@@ -42,7 +42,8 @@ use tracing::{debug, info, warn};
 
 use crate::recorded_native_sessions::RecordedNativeSessionsLedger;
 use crate::session_watchers::session_attribution::{
-    SessionAttribution, SessionAttributor, descends_from, native_session_process_map,
+    OtherRecordings, SessionAttribution, SessionAttributor, descends_from,
+    native_session_process_map,
 };
 use crate::session_watchers::{
     AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher,
@@ -285,10 +286,59 @@ impl NativeSessionWatchPlan {
     /// watcher follows the session a Claude Code agent goes on in after
     /// `/clear` only for a registration of this process or one it started
     /// (#682); without it, a second session fails closed as for every agent.
+    ///
+    /// The pid is also written into each lease file this recording holds,
+    /// so another recording of the same tuple can tell a session of a
+    /// recording run inside this one's agent from this one's own
+    /// ([`Self::other_recordings`]).
     #[must_use]
     pub fn with_agent_pid(mut self, agent_pid: Option<u32>) -> Self {
         self.agent_pid = agent_pid;
+        if let Some(pid) = agent_pid {
+            for lease in self.ownership_locks.iter() {
+                if let Err(error) = lease.record_agent(pid) {
+                    warn!(
+                        lease = %lease.path.display(),
+                        %error,
+                        "recorder session watcher: could not record the agent in its lease; \
+                         other recordings of the workspace defer to it"
+                    );
+                }
+            }
+        }
         self
+    }
+
+    /// The agents of the other live recordings of this recording's tuples:
+    /// each lease file another recording holds (the tuple's lease, or a
+    /// companion lease) names its agent once that recording has started it.
+    /// A lease nobody holds belongs to a recording that has ended. Anything
+    /// that cannot be read counts as a recording whose agent is unknown.
+    fn other_recordings(&self) -> OtherRecordings {
+        let own: HashSet<&Path> =
+            self.ownership_locks.iter().map(|lease| lease.path.as_path()).collect();
+        let mut others = OtherRecordings::default();
+        for tuple in &self.tuples {
+            let Some(lease_dir) = tuple.lease.parent() else {
+                others.unknown = true;
+                continue;
+            };
+            let mut paths = vec![tuple.lease.clone()];
+            match companion_leases_in(lease_dir, &tuple.prefix) {
+                Ok(companions) => paths.extend(companions),
+                Err(_) => others.unknown = true,
+            }
+            for path in paths.iter().filter(|path| !own.contains(path.as_path())) {
+                match held_lease_agent(path) {
+                    Ok(None) => {}
+                    Ok(Some(Some(pid))) => {
+                        others.agents.insert(pid);
+                    }
+                    Ok(Some(None)) | Err(_) => others.unknown = true,
+                }
+            }
+        }
+        others
     }
 
     /// Whether this recording may follow `session_file`, a session no
@@ -1534,6 +1584,16 @@ impl NativeSessionOwnershipLease {
         ))
     }
 
+    /// Write `pid`, the recording's agent, into the lease file, replacing
+    /// what it held ([`NativeSessionWatchPlan::other_recordings`]).
+    fn record_agent(&self, pid: u32) -> io::Result<()> {
+        use std::io::Write as _;
+        let mut file = &self.file;
+        file.set_len(0)?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(format!("{pid}\n").as_bytes())
+    }
+
     /// Set the lease file's access and modification times to now, so no
     /// temporary-directory cleaner ages it out while it is held
     /// ([`OWNERSHIP_LEASE_REFRESH_INTERVAL`]), then check that its path still
@@ -1587,6 +1647,10 @@ fn refresh_ownership_leases(leases: &[NativeSessionOwnershipLease]) -> io::Resul
 #[derive(Debug)]
 struct TupleRole {
     root: PathBuf,
+    /// The tuple's lease file, whoever holds it.
+    lease: PathBuf,
+    /// The file-name prefix of the tuple's companion leases.
+    prefix: String,
     /// The tuple's first recording: it holds the tuple's exclusive lease and
     /// reads the companion leases beside it. `None` for a companion, which
     /// holds a companion lease of its own and follows only its child's
@@ -1604,14 +1668,18 @@ struct CompanionLeases {
     /// A companion lease has existed since this recording's launch. Kept:
     /// the companion's child may have written sessions before it ended.
     joined: bool,
+    /// The agent declares a session map, so a companion can join at all.
+    /// Without one no listing is needed: a second recording is refused.
+    joinable: bool,
 }
 
 impl CompanionLeases {
-    fn of(lease: &Path) -> Option<Self> {
+    fn of(lease: &Path, joinable: bool) -> Option<Self> {
         Some(Self {
             lease_dir: lease.parent()?.to_path_buf(),
             prefix: companion_lease_prefix(lease)?,
             joined: false,
+            joinable,
         })
     }
 
@@ -1619,7 +1687,7 @@ impl CompanionLeases {
     /// its lease. A listing that fails or exceeds its bound counts as joined:
     /// a session no map names is then never followed.
     fn joined(&mut self) -> bool {
-        if !self.joined {
+        if !self.joined && self.joinable {
             self.joined = match companion_leases_in(&self.lease_dir, &self.prefix) {
                 Ok(companions) => !companions.is_empty(),
                 Err(error) => {
@@ -1688,12 +1756,58 @@ fn remove_unheld_companion_leases(companions: &CompanionLeases) {
         return;
     };
     for path in paths {
+        // A young file may be a companion's that it has created and not
+        // locked yet; only files quiet for COMPANION_LEASE_QUIET_AGE are
+        // taken for an ended recording's.
+        let quiet = std::fs::symlink_metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age >= COMPANION_LEASE_QUIET_AGE);
+        if !quiet {
+            continue;
+        }
         let Ok(file) = open_ownership_lock(&path) else {
             continue;
         };
         if file.try_lock_exclusive().is_ok() {
             let _ = std::fs::remove_file(&path);
         }
+    }
+}
+
+/// How long an unheld companion lease must have been unchanged before a first
+/// recording removes it ([`remove_unheld_companion_leases`]). A companion
+/// creates its file and locks it at once, so a minute is far longer than
+/// that gap, while a held lease is never removed whatever its age.
+const COMPANION_LEASE_QUIET_AGE: Duration = Duration::from_secs(60);
+
+/// Whether another recording holds the lease file at `path`, and the agent
+/// it names: `Ok(None)` when no one holds it (or it is gone), `Ok(Some(pid))`
+/// when someone does (`None` while it names no agent yet). The file is only
+/// opened for reading, never created.
+fn held_lease_agent(path: &Path) -> io::Result<Option<Option<u32>>> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    match file.try_lock_shared() {
+        Ok(()) => {
+            let _ = file.unlock();
+            Ok(None)
+        }
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let mut text = String::new();
+            (&file).take(64).read_to_string(&mut text)?;
+            Ok(Some(text.trim().parse::<u32>().ok()))
+        }
+        Err(std::fs::TryLockError::Error(error)) if is_lock_contention(&error) => {
+            let mut text = String::new();
+            (&file).take(64).read_to_string(&mut text)?;
+            Ok(Some(text.trim().parse::<u32>().ok()))
+        }
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
     }
 }
 
@@ -1885,8 +1999,9 @@ pub fn prepare_recorder_session_watcher_resuming(
         // so it runs without native ingestion (rule 3).
         let (lock, first) = match NativeSessionOwnershipLease::acquire(&lock_path) {
             Ok(lock) => {
-                let companions = CompanionLeases::of(&lock_path);
-                if let Some(companions) = &companions {
+                let companions =
+                    CompanionLeases::of(&lock_path, native_session_process_map(agent).is_some());
+                if let Some(companions) = companions.as_ref().filter(|leases| leases.joinable) {
                     remove_unheld_companion_leases(companions);
                 }
                 (lock, companions)
@@ -1937,6 +2052,8 @@ pub fn prepare_recorder_session_watcher_resuming(
         ownership_locks.push(lock);
         tuples.push(TupleRole {
             root: root.clone(),
+            prefix: companion_lease_prefix(&lock_path).unwrap_or_default(),
+            lease: lock_path,
             first,
         });
     }
@@ -2583,6 +2700,20 @@ enum ResumedSession {
     },
 }
 
+impl ResumedSession {
+    /// The session's file (or shared store) and its id.
+    fn path_and_id(&self) -> (&Path, &str) {
+        match self {
+            Self::Rollout {
+                path, session_id, ..
+            }
+            | Self::OpenCode {
+                path, session_id, ..
+            } => (path, session_id),
+        }
+    }
+}
+
 /// What [`resumed_session_of_launch`] found.
 #[derive(Debug)]
 enum ResumedFind {
@@ -2602,8 +2733,9 @@ enum ResumedFind {
 /// started. The naming says which session is continued; the store
 /// corroborates it, by the session's own id and workspace and by the
 /// agent's write after launch. Any other pre-launch session, however
-/// recently written, stays ineligible. The exclusive lease on the
-/// `(home, workspace)` pair keeps every other recorder out of it.
+/// recently written, stays ineligible. Whether this recording may follow it
+/// at all is rule 3's (the session map, or a first recording alone on its
+/// tuple), decided by the caller.
 fn resumed_session_of_launch(
     agent: &AgentType,
     baseline: &NativeSessionWatchBaseline,
@@ -4806,6 +4938,10 @@ async fn run_watch_loop(
             }
         }
 
+        // What the stores' session maps say now (rule 3), read on every
+        // pass so a short run's registry entry is seen while it lives.
+        attributor.observe(&plan.roots);
+
         // A launch that continues an earlier session (`codex resume`,
         // `opencode --session` / `--continue`): that session's file or row
         // predates the launch, so the baseline excludes it below. The one
@@ -4821,6 +4957,35 @@ async fn run_watch_loop(
                     &continued_session_id,
                     &found,
                 ) {
+                    // Rule 3 holds for the continued session as for a new
+                    // one: another recording of the home and workspace may
+                    // be running it (its child wrote to it since this
+                    // launch). It is followed when the agent's session map
+                    // names this recording's child for it, or, unmapped, by
+                    // a first recording still alone on its tuple.
+                    ResumedFind::One(session)
+                        if {
+                            let (path, session_id) = session.path_and_id();
+                            let attribution = attributor
+                                .attribute(path, session_id, &mut || plan.other_recordings());
+                            let follow = match attribution {
+                                SessionAttribution::Child => true,
+                                SessionAttribution::Another => false,
+                                SessionAttribution::Unmapped => plan.may_follow_unmapped(path),
+                            };
+                            if !follow && not_followed.insert(path.to_path_buf()) {
+                                info!(
+                                    ?agent,
+                                    session_file = %path.display(),
+                                    session_id,
+                                    ?attribution,
+                                    "recorder session watcher: not following the session the \
+                                     launch continues: another recording of this workspace may \
+                                     be running it"
+                                );
+                            }
+                            !follow
+                        } => {}
                     ResumedFind::One(session) => {
                         if let Some((session_file, source_proof, watcher, rx)) =
                             start_resumed_session(&agent, session, plan.launch_started_at, &tx)
@@ -4939,7 +5104,6 @@ async fn run_watch_loop(
         // are left out of the set below, so neither makes discovery
         // ambiguous or stops forwarding. A sub-agent's session joins its
         // family by lineage, as before.
-        attributor.observe(&plan.roots);
         let mut attributed = Vec::with_capacity(candidates.len());
         for candidate in candidates {
             let (session_file, session_id, proof) = &candidate;
@@ -4947,7 +5111,8 @@ async fn run_watch_loop(
                 attributed.push(candidate);
                 continue;
             }
-            let attribution = attributor.attribute(session_file, session_id);
+            let attribution =
+                attributor.attribute(session_file, session_id, &mut || plan.other_recordings());
             let follow = match attribution {
                 SessionAttribution::Child => true,
                 SessionAttribution::Another => false,
@@ -9984,6 +10149,100 @@ mod tests {
         Ok(())
     }
 
+    /// NI-M8 (review): a recording run inside another recording's agent (an
+    /// agent that runs `ah review` itself) has an agent that descends from
+    /// the outer one's. Each session goes to the nearest recording: the outer
+    /// recording forwards its own agent's session and not the inner one's,
+    /// though the inner agent is its descendant, and the inner recording
+    /// forwards its own.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_ni_m8_a_recording_inside_another_recordings_agent_keeps_its_sessions()
+    -> Result<()> {
+        let log = RecorderIngestTestLog::new("ni-m8-nested-recordings")?;
+        let temp = tempfile::TempDir::new().context("create Claude fixture")?;
+        let workspace = temp.path().join("workspace");
+        let config = temp.path().join("claude-config");
+        let project = config.join("projects/project");
+        let registry = config.join("sessions");
+        for dir in [&workspace, &project, &registry] {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+        let watcher_env = env(&[(
+            "CLAUDE_CONFIG_DIR",
+            config.to_str().context("UTF-8 Claude config path")?,
+        )]);
+        // The outer agent starts the inner one: the inner agent is the outer
+        // agent's child.
+        let pid_file = temp.path().join("inner.pid");
+        let outer_agent = StandInAgent(
+            std::process::Command::new("sh")
+                .args(["-c", "sleep 120 & echo $! > \"$1\"; wait", "stand-in"])
+                .arg(&pid_file)
+                .spawn()
+                .context("start the outer stand-in agent")?,
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let inner_pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok())
+            {
+                break pid;
+            }
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "the inner agent never started"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let outer =
+            prepare_recorder_session_watcher(&AgentType::ClaudeCode, &watcher_env, &workspace)?
+                .with_agent_pid(Some(outer_agent.pid()));
+        let inner =
+            prepare_recorder_session_watcher(&AgentType::ClaudeCode, &watcher_env, &workspace)?
+                .with_agent_pid(Some(inner_pid));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut outer_events =
+            spawn_recorder_session_watcher(AgentType::ClaudeCode, outer, stop.clone())
+                .context("Claude recorder watcher unavailable")?;
+        let mut inner_events =
+            spawn_recorder_session_watcher(AgentType::ClaudeCode, inner, stop.clone())
+                .context("Claude recorder watcher unavailable")?;
+        for (pid, content) in [
+            (outer_agent.pid(), "OUTER-AGENT"),
+            (inner_pid, "INNER-AGENT"),
+        ] {
+            let session_id = uuid::Uuid::new_v4().to_string();
+            std::fs::write(
+                registry.join(format!("{pid}.json")),
+                serde_json::json!({ "pid": pid, "sessionId": session_id }).to_string(),
+            )
+            .context("write a registry entry")?;
+            std::fs::write(
+                project.join(format!("{session_id}.jsonl")),
+                claude_user_message_with_lineage(&workspace, &session_id, false, None, content),
+            )
+            .context("write a transcript")?;
+        }
+        let window = Duration::from_secs(5);
+        let ((outer_seen, _), (inner_seen, _)) = tokio::join!(
+            forwarded_messages(&mut outer_events, window),
+            forwarded_messages(&mut inner_events, window)
+        );
+        stop.store(true, Ordering::Relaxed);
+        log.append(format!("outer={outer_seen:?} inner={inner_seen:?}"))?;
+        anyhow::ensure!(
+            outer_seen == ["OUTER-AGENT"] && inner_seen == ["INNER-AGENT"],
+            "each session goes to the nearest recording: outer {outer_seen:?}, inner \
+             {inner_seen:?}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
     /// NI-M8: a session no session map names (no registry entry) is followed
     /// by a first recording that is alone on its tuple, as before; once a
     /// second recording has joined the tuple, neither follows one, so no
@@ -10021,6 +10280,11 @@ mod tests {
         let alone =
             prepare_recorder_session_watcher(&AgentType::ClaudeCode, &watcher_env, &workspace)?
                 .with_agent_pid(Some(agent.pid()));
+        anyhow::ensure!(
+            alone.tuples.iter().all(|tuple| tuple.first.is_some()),
+            "the recording is its tuple's first; {}",
+            log.failure_hint()
+        );
         let stop = Arc::new(AtomicBool::new(false));
         let mut alone_events =
             spawn_recorder_session_watcher(AgentType::ClaudeCode, alone, stop.clone())
@@ -10040,6 +10304,12 @@ mod tests {
             prepare_recorder_session_watcher(&AgentType::ClaudeCode, &watcher_env, &workspace)
                 .context("a second recording joins the first")?
                 .with_agent_pid(Some(agent.pid()));
+        anyhow::ensure!(
+            first.tuples.iter().all(|tuple| tuple.first.is_some())
+                && second.tuples.iter().all(|tuple| tuple.first.is_none()),
+            "the first plan is its tuple's first recording and the second its companion; {}",
+            log.failure_hint()
+        );
         let stop = Arc::new(AtomicBool::new(false));
         let mut first_events =
             spawn_recorder_session_watcher(AgentType::ClaudeCode, first, stop.clone())
@@ -11743,6 +12013,85 @@ mod tests {
                 log.failure_hint()
             );
         }
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// NI-M8 (review): a companion recording whose launch continues the most
+    /// recent session (`codex resume --last`) does not follow a rollout
+    /// another recording's agent is running, though that agent writes to it
+    /// after the companion's launch; it follows one its own agent runs. Rule 3
+    /// holds for the continued session as for a new one.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_ni_m8_a_companion_continues_only_its_own_agents_session() -> Result<()> {
+        let log = RecorderIngestTestLog::new("ni-m8-companion-continuation")?;
+        let session_id = "019a3f2e-2222-7333-8444-555566667777";
+        let mut outcomes = Vec::new();
+        for own in [false, true] {
+            let fixture = ResumedRolloutFixture::new()?;
+            std::fs::write(
+                &fixture.resumed,
+                codex_session_with_lineage(&fixture.workspace, session_id, None, "HISTORY")
+                    .replace("\"source\":\"exec\"", "\"source\":\"cli\""),
+            )
+            .context("write the rollout")?;
+            // The rollout's writer: the first recording's agent, or the
+            // companion's own.
+            let writer = StandInAgent::holding_open(&fixture.resumed)?;
+            let bystander = StandInAgent::start()?;
+            let (first_agent, companion_agent) = if own {
+                (&bystander, &writer)
+            } else {
+                (&writer, &bystander)
+            };
+            let first = prepare_recorder_session_watcher(
+                &AgentType::Codex,
+                &fixture.env()?,
+                &fixture.workspace,
+            )?
+            .with_agent_pid(Some(first_agent.pid()));
+            let companion = prepare_recorder_session_watcher(
+                &AgentType::Codex,
+                &fixture.env()?,
+                &fixture.workspace,
+            )?
+            .continuing_launch(launch_resume(
+                &AgentType::Codex,
+                &strings(&["resume", "--last"]),
+            ))
+            .with_agent_pid(Some(companion_agent.pid()));
+            anyhow::ensure!(
+                companion.continued_session_id() == Some(session_id),
+                "the companion's launch continues the rollout; {}",
+                log.failure_hint()
+            );
+            let stop = Arc::new(AtomicBool::new(false));
+            let _first_events =
+                spawn_recorder_session_watcher(AgentType::Codex, first, stop.clone())
+                    .context("Codex recorder watcher unavailable")?;
+            let mut events =
+                spawn_recorder_session_watcher(AgentType::Codex, companion, stop.clone())
+                    .context("Codex recorder watcher unavailable")?;
+            append(
+                &fixture.resumed,
+                &codex_user_message("WRITTEN-AFTER-LAUNCH"),
+            )?;
+            let (seen, _) = forwarded_messages(&mut events, Duration::from_secs(4)).await;
+            stop.store(true, Ordering::Relaxed);
+            outcomes.push((own, seen));
+        }
+        log.append(format!("outcomes={outcomes:?}"))?;
+        anyhow::ensure!(
+            outcomes
+                == [
+                    (false, Vec::<String>::new()),
+                    (true, vec!["WRITTEN-AFTER-LAUNCH".to_string()])
+                ],
+            "a companion continues only the session its own agent runs: {outcomes:?}; {}",
+            log.failure_hint()
+        );
         log.append("result=ok")?;
         Ok(())
     }

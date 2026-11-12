@@ -17,8 +17,15 @@
 //! ([`native_session_process_map`]), never through one agent's hooks, and an
 //! agent whose store answers nothing gets no verdict but
 //! [`SessionAttribution::Unmapped`].
+//!
+//! A recording can run inside another's agent (an agent that runs `ah review`
+//! or `ah agent record` itself), so the inner recording's agent descends from
+//! the outer one's. A session belongs to the nearest recording: the outer
+//! recording takes a session as its child's only when the path from the
+//! session's process up to its own agent passes through no other live
+//! recording's agent ([`OtherRecordings`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -58,13 +65,27 @@ pub fn native_session_process_map(agent: &AgentType) -> Option<NativeSessionProc
 /// Whose a launch-valid native session is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SessionAttribution {
-    /// The map names the recorded agent or a process it started.
+    /// The map names the recorded agent or a process it started, and no
+    /// other recording's agent between them.
     Child,
     /// The map names another live process: it is that process's session,
     /// never this recording's.
     Another,
-    /// The map names no process.
+    /// The map names no process, or none this recording can place.
     Unmapped,
+}
+
+/// The agents of the other live recordings of this recording's tuples, as
+/// their lease files name them (`NativeSessionWatchPlan::other_recordings`).
+#[derive(Debug, Default)]
+pub(crate) struct OtherRecordings {
+    /// Their agents' pids.
+    pub(crate) agents: HashSet<u32>,
+    /// A live recording whose agent is not known yet (it has taken its lease
+    /// and not started its agent, or its lease cannot be read): no session
+    /// can be placed on this recording's side of it, so none is the child's
+    /// until it is known.
+    pub(crate) unknown: bool,
 }
 
 /// The most registry entries read from one store on one pass. A real
@@ -72,27 +93,32 @@ pub(crate) enum SessionAttribution {
 /// agent-controlled directory from stalling discovery.
 const REGISTRY_ENTRY_LIMIT: usize = 4096;
 
-/// How often a session file nobody holds open is looked for among the open
-/// descriptors again: the scan walks every process's descriptors.
+/// How often a session file no process of the agent holds open is looked for
+/// among the agent's descriptors again.
 const DESCRIPTOR_RESCAN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The processes the map named for one session: each with its chain of
+/// ancestors up to the recorded agent (the agent excluded) when it is one of
+/// the agent's descendants, `None` when it is not.
+type Named = HashMap<u32, Option<Vec<u32>>>;
 
 /// The verdicts of one recording's discovery, kept from pass to pass.
 ///
-/// A verdict once learnt is kept: a session named for a process of the
-/// recorded agent stays the child's after that process exits (a short run
-/// removes its registry entry when it ends, possibly before the transcript is
-/// first seen), and one named for another process stays another's. A
-/// session named for both is another's: a session another process also runs
-/// is not this recording's alone, so it is never forwarded.
+/// What the map said is kept: a session named for a process of the recorded
+/// agent stays named for it after that process exits (a short run removes
+/// its registry entry when it ends, possibly before the transcript is first
+/// seen), and one named for another process stays another's. A session
+/// named for both is another's: a session another process also runs is not
+/// this recording's alone, so it is never forwarded.
 #[derive(Debug)]
 pub(crate) struct SessionAttributor {
     map: Option<NativeSessionProcessMap>,
     agent_pid: Option<u32>,
-    /// Registry verdicts, by native session id.
-    sessions: HashMap<String, SessionAttribution>,
-    /// Descriptor verdicts, by session file; an unmapped file with the time
-    /// it was last looked for.
-    files: HashMap<PathBuf, (SessionAttribution, Option<Instant>)>,
+    /// Registry findings, by native session id.
+    sessions: HashMap<String, Named>,
+    /// Descriptor findings, by session file, with when an unheld file was
+    /// last looked for.
+    files: HashMap<PathBuf, (Named, Option<Instant>)>,
 }
 
 impl SessionAttributor {
@@ -132,96 +158,153 @@ impl SessionAttributor {
                 config_dir,
                 REGISTRY_ENTRY_LIMIT,
             ) {
-                let verdict = if descends_from(pid, agent_pid) {
-                    SessionAttribution::Child
-                } else {
-                    SessionAttribution::Another
-                };
-                learn(self.sessions.entry(session_id).or_insert(verdict), verdict);
+                let named = self.sessions.entry(session_id).or_default();
+                named.entry(pid).or_insert_with(|| ancestry(pid, agent_pid));
             }
         }
     }
 
-    /// The verdict on the session `session_id` in `session_file`.
+    /// The verdict on the session `session_id` in `session_file`, given the
+    /// agents of the other live recordings of this recording's tuples (asked
+    /// only when a process of the agent is named).
     pub(crate) fn attribute(
         &mut self,
         session_file: &Path,
         session_id: &str,
+        others: &mut dyn FnMut() -> OtherRecordings,
     ) -> SessionAttribution {
-        match self.map {
-            None => SessionAttribution::Unmapped,
-            Some(NativeSessionProcessMap::ClaudeRegistry) => {
-                self.sessions.get(session_id).copied().unwrap_or(SessionAttribution::Unmapped)
-            }
-            Some(NativeSessionProcessMap::OpenDescriptor) => {
-                self.attribute_by_descriptor(session_file)
-            }
-        }
+        let named = match self.map {
+            None => return SessionAttribution::Unmapped,
+            Some(NativeSessionProcessMap::ClaudeRegistry) => match self.sessions.get(session_id) {
+                Some(named) => named,
+                None => return SessionAttribution::Unmapped,
+            },
+            Some(NativeSessionProcessMap::OpenDescriptor) => self.held_by_the_agent(session_file),
+        };
+        verdict(named, others)
     }
 
-    fn attribute_by_descriptor(&mut self, session_file: &Path) -> SessionAttribution {
-        let Some(agent_pid) = self.agent_pid else {
-            return SessionAttribution::Unmapped;
-        };
+    /// The processes of the agent that hold `session_file` open. Only the
+    /// agent's own descendants are looked at: any other holder (a recorder
+    /// pinning a candidate, a tool) proves nothing.
+    fn held_by_the_agent(&mut self, session_file: &Path) -> &Named {
         let now = Instant::now();
-        if let Some((verdict, looked)) = self.files.get(session_file) {
-            let fresh =
-                looked.is_some_and(|at| now.duration_since(at) < DESCRIPTOR_RESCAN_INTERVAL);
-            if *verdict != SessionAttribution::Unmapped || fresh {
-                return *verdict;
+        let stale = match self.files.get(session_file) {
+            None => true,
+            Some((named, looked)) => {
+                named.is_empty()
+                    && looked.is_none_or(|at| now.duration_since(at) >= DESCRIPTOR_RESCAN_INTERVAL)
             }
+        };
+        if stale {
+            let mut named = Named::new();
+            if let Some(agent_pid) = self.agent_pid {
+                let descendants = descendants_of(agent_pid);
+                for pid in crate::native_session_owner::open_descriptor_holders_among(
+                    session_file,
+                    &descendants,
+                ) {
+                    named.insert(pid, ancestry(pid, agent_pid));
+                }
+            }
+            let looked = named.is_empty().then_some(now);
+            self.files.insert(session_file.to_path_buf(), (named, looked));
         }
-        // Only a holder in the agent's tree tells whose the file is. Every
-        // other holder may be a recorder (each holds a candidate open while
-        // it proves the file stable, this one included) or a tool, so it
-        // proves nothing: without the child's holder the file is unmapped.
-        let verdict = if crate::native_session_owner::open_descriptor_holders(session_file)
-            .into_iter()
-            .any(|pid| descends_from(pid, agent_pid))
-        {
-            SessionAttribution::Child
+        &self.files[session_file].0
+    }
+}
+
+/// The verdict on a session whose map named the processes in `named`.
+fn verdict(named: &Named, others: &mut dyn FnMut() -> OtherRecordings) -> SessionAttribution {
+    if named.is_empty() {
+        return SessionAttribution::Unmapped;
+    }
+    if named.values().any(Option::is_none) {
+        return if cfg!(unix) {
+            SessionAttribution::Another
         } else {
+            // Off Unix only the agent's own pid is known, not its
+            // descendants (an npm launcher's `node` is one), so a process
+            // that is not the agent cannot be placed: no verdict.
             SessionAttribution::Unmapped
         };
-        let looked = (verdict == SessionAttribution::Unmapped).then_some(now);
-        self.files.insert(session_file.to_path_buf(), (verdict, looked));
-        verdict
+    }
+    // Each named process descends from the agent: the session is the child's
+    // unless another live recording's agent lies between them (a recording
+    // run inside this one's agent).
+    let others = others();
+    if others.unknown {
+        return SessionAttribution::Unmapped;
+    }
+    let nested = named
+        .values()
+        .flatten()
+        .any(|chain| chain.iter().any(|pid| others.agents.contains(pid)));
+    if nested {
+        SessionAttribution::Another
+    } else {
+        SessionAttribution::Child
     }
 }
 
-/// Fold the verdict `seen` into `known`: another process's wins, since a
-/// session another process runs too is not this recording's alone.
-fn learn(known: &mut SessionAttribution, seen: SessionAttribution) {
-    *known = match (*known, seen) {
-        (SessionAttribution::Another, _) | (_, SessionAttribution::Another) => {
-            SessionAttribution::Another
-        }
-        (SessionAttribution::Child, _) | (_, SessionAttribution::Child) => {
-            SessionAttribution::Child
-        }
-        _ => SessionAttribution::Unmapped,
-    };
-}
-
-/// Whether `pid` is `ancestor` or a process it started, through at most 64
-/// generations of parents.
-pub(crate) fn descends_from(pid: u32, ancestor: u32) -> bool {
+/// The chain from `pid` up to `ancestor` (`pid` included, `ancestor` not),
+/// when `pid` is `ancestor` or a process it started, through at most 64
+/// generations of parents; `None` when it is not.
+pub(crate) fn ancestry(pid: u32, ancestor: u32) -> Option<Vec<u32>> {
     #[cfg(unix)]
     {
+        let mut chain = Vec::new();
         let mut current = pid;
         for _ in 0..64 {
             if current == ancestor {
-                return true;
+                return Some(chain);
             }
+            chain.push(current);
             match ah_command_relay::server::parent_of(current) {
                 Some(parent) if parent != current && parent != 0 => current = parent,
-                _ => return false,
+                _ => return None,
             }
         }
-        false
+        None
     }
     #[cfg(not(unix))]
     {
-        pid == ancestor
+        (pid == ancestor).then(Vec::new)
     }
+}
+
+/// Whether `pid` is `ancestor` or a process it started.
+pub(crate) fn descends_from(pid: u32, ancestor: u32) -> bool {
+    ancestry(pid, ancestor).is_some()
+}
+
+/// `ancestor` and every process it started that this user may inspect, from
+/// one pass over `/proc` (Linux; elsewhere `ancestor` alone).
+fn descendants_of(ancestor: u32) -> HashSet<u32> {
+    let mut found = HashSet::from([ancestor]);
+    #[cfg(target_os = "linux")]
+    {
+        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        let Ok(processes) = std::fs::read_dir("/proc") else {
+            return found;
+        };
+        for process in processes.map_while(Result::ok) {
+            let Some(pid) = process.file_name().to_str().and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if let Some(parent) = ah_command_relay::server::parent_of(pid) {
+                children.entry(parent).or_default().push(pid);
+            }
+        }
+        let mut pending = vec![ancestor];
+        while let Some(parent) = pending.pop() {
+            for &child in children.get(&parent).into_iter().flatten() {
+                if found.insert(child) {
+                    pending.push(child);
+                }
+            }
+        }
+    }
+    found
 }

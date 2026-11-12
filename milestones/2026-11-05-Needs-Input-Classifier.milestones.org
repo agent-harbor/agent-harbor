@@ -241,7 +241,7 @@
       status: passed
     - test_name: test_ni_m4_without_the_ledger_a_subagent_still_blocks_the_checkpoint
       description: A recording that loses the native session lease to another recording of the same agent and repository runs no ledger; a background sub-agent still blocks its checkpoint (through the =SubagentStart= hook in the passthrough recorder, as an unobservable class in the native one, =..._native=), and it publishes no ledger state. Red before the fix (the runner fenced at the =Stop=), green after. Rewritten for NI-M8 (2026-11-12): no recording loses the lease any more; a companion recording whose agent never registers follows no transcript, its checkpoint must not fence under a running sub-agent (=sub_agents= unobservable in both recorders), and the =SubagentStart= hook does not stand in.
-      status: failing since NI-M8 (2026-11-12): the companion's feed reads the ledger's classes as known and empty when it follows no transcript. Needs ledger-miss's change (a recording without a followed transcript reports unknown, not zero), not yet on agents; NI-M8 is not pushed until it is.
+      status: passed (2026-11-12, after rebasing NI-M8 onto ledger-miss's T0, 759ce1a27; without T0 the companion's feed read the ledger's classes as known and empty and the runner fenced, in both recorders)
 
 *** Hand-off (2026-11-11)
     State: NI-M4 completed (see § NI-M4). Where the session watcher runs, the checkpoint already read the ledger-fed tracker after NI-M3; NI-M4 adds =test_ni_m4_checkpoint_waits_for_background_subagent= (both recorders). The adversarial review found the case where it did not: a recording that loses the native session lease still built the state feed, so a running sub-agent did not block its checkpoint; fixed (the feed needs a running watcher) with =test_ni_m4_without_the_ledger_a_subagent_still_blocks_the_checkpoint=, red before and green after. Its first versions were red for a test reason, not a product one: the transcript was written outside the directory the session watcher watches, so the ledger saw nothing and the runner fenced at the first =Stop=; written where the agent's launcher puts Claude Code's config, both pass, and with the ledger cut off both fail again. The test fixture's recorder is now given =--repo=, as the launcher gives it. Not published on the wire by the passthrough recorder: =session.activity.checkpoint= (the native recorder publishes it between turns); not part of NI-M4.
@@ -456,9 +456,6 @@
       status: passing 2026-11-12 (just test-rust-single, 112 of 115 selected tests; the 3 failures were test_a_self_relaunching_agent_s_commands_are_monitored, which needs a /bin/zsh this host lacks, and two that pass on a rerun: the renamed branch_exec SIGTERM test and a sub_session_reporting test that failed under load)
       falsifying_mutation: Knocking out the eight fixes (the recorder's and the launch's SIGTERM mapping, the store's stopping CASE, the daemon publication's mapping, the session-view rule, the CLI settlement's stopping arm, the disconnect marker's stopping, the recorder stop in stop_task / park_task) fails 15 of 17 (2026-11-12); the 2 that pass are the deliberate-stop guard, which passes either way, and the ZFS twin, which skips without a ZFS daemon.
 
-*** Verification
-    Each deliverable names its test when it is built (added 2026-11-12 so the milestone linter accepts the file; no NI-M7 test exists yet).
-
 ** NI-M8: Every recording runs its own ledger (operator decision, 2026-11-12)
    :PROPERTIES:
    :status: in_progress
@@ -494,7 +491,8 @@
 *** Deliverables
     - [X] The session map per agent and the attribution in discovery (=crates/ah-agents/src/session_watchers/session_attribution.rs=, =recorder_ingest.rs=); companion leases; a recording that has a companion follows no unmapped session.
     - [X] A Claude Code recording without a ledger reads =sub_agents= as unobservable; the passthrough recorder's sub-agent hooks no longer make it observable (=activity_observability=, crates/ah-tui).
-    - [ ] A recording whose watcher follows no transcript of its own reads the ledger's classes as unobservable (ledger-miss's change; not on agents yet).
+    - [X] A recording whose watcher follows no transcript of its own reads the ledger's classes as unobservable (ledger-miss's T0, 759ce1a27, which NI-M8 is rebased onto).
+    - [X] Review fixes: each session belongs to the nearest recording (lease files name their agent; a recording run inside another's agent keeps its sessions); a session a launch continues by its arguments (=codex resume --last=) is followed only as rule 3 allows; only unheld companion leases quiet for a minute are removed; agents without a session map list no companion leases; off Unix a process other than the agent is unmapped; the open-rollout map reads only the agent's descendants' descriptors.
 
 *** Verification
     - test_name: test_ni_m8_concurrent_recordings_each_count_their_own_sub_agents
@@ -506,3 +504,9 @@
     - test_name: test_ni_m8_an_unmapped_session_is_followed_only_alone
       description: A first recording follows an unmapped session while alone, and not once a companion has joined; a companion never does; an agent without a session map (Gemini) still gets one recording per tuple.
       status: passing (2026-11-12; red with the fix disabled)
+    - test_name: test_ni_m8_a_recording_inside_another_recordings_agent_keeps_its_sessions
+      description: A recording whose agent runs inside another recording's agent forwards its own agent's session, and the outer recording does not forward it (review finding).
+      status: passing (2026-11-12; red with the nesting check disabled)
+    - test_name: test_ni_m8_a_companion_continues_only_its_own_agents_session
+      description: A companion whose launch continues the most recent Codex session (=codex resume --last=) does not follow a rollout another recording's agent runs, and follows one its own agent runs (review finding).
+      status: passing (2026-11-12; red with the rule 3 check on continued sessions disabled)
