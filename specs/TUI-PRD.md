@@ -13,7 +13,7 @@ The TUI is built with **Ratatui**, a Rust library for building terminal user int
 
 See docs/research/TUI for helpful information for developing with Ratatui.
 
-The TUI follows the WebUI's product rules where both show the same data; in particular it shows no dollar costs for sessions ([WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui), operator's decision of 2026-10-13): time-based signals only. The one exception is the session viewer status row's cost and spending-rate widgets and the cost popup they open ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md) SVSB-AREQ6 and SVSB-AREQ10), which the WebUI shows too ([WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui), as narrowed by the operator on 2026-11-12).
+The TUI follows the WebUI's product rules where both show the same data; in particular it shows no dollar costs for sessions ([WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui), operator's decision of 2026-10-13): time-based signals only. The one exception is the session viewer status row's cost and spending-rate widgets and the cost popup they open ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md) SVSB-AREQ6 and SVSB-AREQ10), which the WebUI shows too ([WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui), the exception approved by the operator on 2026-11-12).
 
 Backends:
 
@@ -746,7 +746,7 @@ The left column contains grouped configuration options organized by category and
 
 ###### Agent Configuration
 
-- **Account**: One row per agent of the draft, opening the [account picker](Credentials-Management.md#account-picker) (an instance of the [picker dialog](#picker-dialog)): an account pins the launch to it (as `--account NAME`), an `Auto` entry leaves the choice to a selection strategy (as `--accounts-strategy NAME`). The default is `Auto`, the default strategy (approved by the operator on 2026-11-12; ☐ Planned, milestone M13).
+- **Account**: One row per agent of the draft, opening the [account picker](Credentials-Management.md#account-picker) (an instance of the [picker dialog](#picker-dialog)): an account pins the launch to it (as `--account NAME`), an `Auto` entry leaves the choice to a selection strategy (as `--accounts-strategy NAME`). The default is the `balanced` Auto entry, the default strategy (approved by the operator on 2026-11-12; ☐ Planned, milestone M13).
 - **Interactive Mode**: `yes`/`no` - Launch agent in interactive mode (default: `no`)
 - **Output Format**: `text`, `text-normalized` - Control output formatting
 - **Record Session**: `yes`/`no` - Enable session recording (default: `yes`)
@@ -1140,13 +1140,11 @@ The TUI uses specialized Ratatui ecosystem crates for enhanced input handling:
 
 ##### Picker Dialog
 
-Approved by the operator on 2026-11-12. ◐ Part A of milestone M13 of
-[the status-row plan](../milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org)
-is implemented: the picker (`view_model/picker.rs`, `view/picker.rs`), the
-repository and branch dialogs as its instances, and the filter and list keys of
-the agent multi-selector. The account picker (part B) and the inline instances
-for the existing-tasks filter controls (which have no dialog yet, see
-`issues/`) are planned.
+Approved by the operator on 2026-11-12. ◐ Milestone M13 of
+[the status-row plan](../milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org):
+the picker, the repository and branch dialogs and the agent multi-selector's
+filter and list keys are implemented; the account picker and the inline
+instances for the existing-tasks filter controls are planned.
 
 One **picker** is the common definition of every single-choice selection
 dialog of the TUI: a list of items under a filter box, from which the operator
@@ -1165,8 +1163,8 @@ Every instance is drawn and behaves as the picker, in the style chosen by
 `tui.selection-dialog-style` ([Configuration option](#configuration-option)): a
 modal dialog, or an inline dialog placed over the control that opened it. An
 instance supplies its items and its options; it supplies no key handling,
-filtering or drawing of its own. _Why_: the dialogs had grown apart, with
-separate filtering, key and mouse handling in each. _Observed_: one view model
+filtering or drawing of its own. _Why_: one definition keeps filtering, key and
+mouse handling the same in every dialog. _Observed_: one view model
 and one renderer serve the repository, branch and account pickers, and a
 behaviour of the list (a key, a click, a disabled item) is changed in one place.
 
@@ -1183,9 +1181,8 @@ empty filter shows every item in the instance's default order.
 - Ranking: items whose field contains the filter as a substring come first;
   the others follow by how many characters matched, with a bonus for
   consecutive ones; equal scores keep the instance's default order. (The
-  two existing matchers compute these scores, 100 for a substring and else 10
-  per matched character plus 5 per consecutive one; the picker orders by them
-  while a filter is typed.)
+  scores are 100 for a substring and else 10 per matched character plus 5 per
+  consecutive one; the picker orders by them while a filter is typed.)
 - The matched characters are highlighted.
 - An item that does not match is hidden, except that an instance may name a
   set of **pinned** items that stay visible below the matches (the model
@@ -1247,14 +1244,14 @@ have a price the operator should read before agreeing. _Observed_: the confirm
 text of a chosen item is on screen until `Enter` or `Esc`, and nothing has
 happened before `Enter`.
 
-###### How the existing dialogs map onto the picker
+###### The dialogs that are picker instances
 
-| Dialog                           | Status today                                                                                                                                                                                                                                                                                                     | What the picker changes                                                                                                                                                                          |
-| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Repository selector              | ⚠ `RepositorySelectorViewModel` (fuzzy filter over name, path and URL with highlighting, sort orders, pinning, virtual scrolling); the dashboard falls back to the generic modal list, which filters by substring only, when it has not initialised the selector. Arrows, `Enter`, `Esc`, wheel and click work. | One implementation of the filter ([TPK-AREQ2](#tpk-areq2-a-fuzzy-filter-at-the-top)) and of `Tab` and `j`/`k` ([TPK-AREQ3](#tpk-areq3-keyboard-and-mouse)); no fallback with different matching. |
-| Branch selector                  | ⚠ `BranchSelectorViewModel` with its own copy of the filter, the same fallback, state icons and ahead/behind counts. In `in-place` working copy mode it lists only the current branch with a hint.                                                                                                              | The same filter. In `in-place` mode the other branches stay listed, disabled, with the reason "in-place mode works on the checked-out branch" ([TPK-AREQ4](#tpk-areq4)).                         |
-| Agent multi-selector, extensions | The same dialog frame with counts and checkboxes.                                                                                                                                                                                                                                                                | The filter, list keys and mouse come from the picker; the counts and checkboxes are the instance's.                                                                                              |
-| Account picker                   | ☐ New.                                                                                                                                                                                                                                                                                                           | [Credentials-Management.md § Account picker](Credentials-Management.md#account-picker).                                                                                                          |
+| Dialog                           | What the picker gives it and what the instance keeps                                                                                                                                                                                 |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Repository selector              | One implementation of the filter ([TPK-AREQ2](#tpk-areq2-a-fuzzy-filter-at-the-top)) and of `Tab` and `j`/`k` ([TPK-AREQ3](#tpk-areq3-keyboard-and-mouse)); the instance keeps its sort orders, pinning and virtual scrolling.       |
+| Branch selector                  | The same filter; the instance keeps its state icons and ahead/behind counts. In `in-place` mode the other branches stay listed, disabled, with the reason "in-place mode works on the checked-out branch" ([TPK-AREQ4](#tpk-areq4)). |
+| Agent multi-selector, extensions | The filter, list keys and mouse come from the picker; the counts and checkboxes are the instance's.                                                                                                                                  |
+| Account picker                   | [Credentials-Management.md § Account picker](Credentials-Management.md#account-picker).                                                                                                                                              |
 
 The picker is a pure view model (items, filter, highlight, focus, confirm
 state) with a pure renderer, so it is tested as the other dialogs are
