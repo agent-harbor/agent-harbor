@@ -35,6 +35,8 @@
 use ah_process_output::ReliableOutput;
 #[path = "common/env_snapshot.rs"]
 mod env_snapshot;
+#[path = "common/user_profile.rs"]
+mod user_profile;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -117,6 +119,9 @@ impl Workspace {
         cmd.args(args)
             .env("AH_HOME", &self.ah_home)
             .env("HOME", &self.ah_home)
+            .envs(user_profile::user_profile_env(
+                &self._root.path().join("profile"),
+            ))
             .current_dir(self.nested());
         match grant {
             Some(value) => cmd.env(THIRD_PARTY_GRANT_ENV, value),

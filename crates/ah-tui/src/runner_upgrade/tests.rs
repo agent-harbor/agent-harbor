@@ -828,16 +828,20 @@ fn saved_state(dir: &Path, original: &Path, copy_text: &str) -> PathBuf {
 /// puts back a file the new executable removed.
 #[test]
 fn the_saved_native_session_files_overwrite_what_the_new_executable_did() {
+    // Mode bits exist, and the restore keeps them, only on Unix.
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
     let original = dir.path().join("store/n1.jsonl");
     fs::create_dir_all(original.parent().unwrap()).unwrap();
     fs::write(&original, "migrated").unwrap();
+    #[cfg(unix)]
     fs::set_permissions(&original, fs::Permissions::from_mode(0o640)).unwrap();
     let state = saved_state(dir.path(), &original, "as it was");
 
     assert_eq!(restore_native_session(&state).unwrap(), 1);
     assert_eq!(fs::read_to_string(&original).unwrap(), "as it was");
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(&original).unwrap().permissions().mode() & 0o777,
         0o640
@@ -866,13 +870,18 @@ fn the_saved_native_session_files_overwrite_what_the_new_executable_did() {
 #[test]
 fn a_restore_refuses_links_and_listings_that_name_other_files() {
     let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("precious");
-    fs::write(&target, "mine").unwrap();
-    let original = dir.path().join("n1.jsonl");
-    std::os::unix::fs::symlink(&target, &original).unwrap();
-    let state = saved_state(dir.path(), &original, "as it was");
-    assert!(restore_native_session(&state).is_err());
-    assert_eq!(fs::read_to_string(&target).unwrap(), "mine");
+    // Creating a link needs a privilege on Windows; the listing cases below
+    // are portable.
+    #[cfg(unix)]
+    {
+        let target = dir.path().join("precious");
+        fs::write(&target, "mine").unwrap();
+        let original = dir.path().join("n1.jsonl");
+        std::os::unix::fs::symlink(&target, &original).unwrap();
+        let state = saved_state(dir.path(), &original, "as it was");
+        assert!(restore_native_session(&state).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "mine");
+    }
 
     // A copy outside the state directory.
     let elsewhere = dir.path().join("elsewhere");
@@ -902,6 +911,7 @@ fn a_restore_refuses_links_and_listings_that_name_other_files() {
 /// by what the link leads to, and a rollback restores that file and leaves the
 /// link a link: the save and the restore agree on the file, where the save used
 /// to refuse the link and the restore never wrote through one.
+#[cfg(unix)] // Creating a link needs a privilege on Windows.
 #[test]
 fn a_session_file_behind_a_link_is_saved_and_restored_by_its_target() {
     let dir = tempfile::tempdir().unwrap();
@@ -946,6 +956,7 @@ fn a_session_file_behind_a_link_is_saved_and_restored_by_its_target() {
 
 /// The temporary file is created exclusively: a link planted at its name is
 /// replaced, never written through.
+#[cfg(unix)] // Creating a link needs a privilege on Windows.
 #[test]
 fn a_link_planted_at_the_restore_temporary_name_is_not_followed() {
     let dir = tempfile::tempdir().unwrap();

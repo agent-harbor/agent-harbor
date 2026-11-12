@@ -32,6 +32,9 @@ use ah_process_output::ReliableOutput;
 use std::path::Path;
 use std::process::Command;
 
+#[path = "common/user_profile.rs"]
+mod user_profile;
+
 use ah_config_types::credential_storage::{CredentialStorageMode, PLAINTEXT_ACKNOWLEDGED_KEY};
 use ah_config_types::policy_floor::{FloorRefusalKind, SecurityCriticalKey};
 use ah_config_types::session_trust::THIRD_PARTY_GRANT_ENV;
@@ -114,6 +117,9 @@ impl Workspace {
         cmd.args(args)
             .env("AH_HOME", &self.ah_home)
             .env("HOME", &self.ah_home)
+            .envs(user_profile::user_profile_env(
+                &self._root.path().join("profile"),
+            ))
             .current_dir(cwd);
         match grant {
             Some(value) => cmd.env(THIRD_PARTY_GRANT_ENV, value),

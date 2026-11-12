@@ -54,6 +54,8 @@ use tempfile::TempDir;
 mod failure_log;
 #[path = "common/private_tmux.rs"]
 mod private_tmux;
+#[path = "common/user_profile.rs"]
+mod user_profile;
 use failure_log::FailureLog;
 
 // ===========================================================================
@@ -1192,6 +1194,7 @@ fn cleanup_git_branch(branch: &CreatedBranch, home: &Path) {
         ])
         .env("HOME", home)
         .env("AH_HOME", home)
+        .envs(user_profile::user_profile_env(&home.join("profile")))
         .reliable_output();
 }
 
@@ -1222,6 +1225,7 @@ fn e2e_branch_pre_post_create_hooks_run_and_gate() {
         .arg(&repo_path)
         .env("HOME", home.path())
         .env("AH_HOME", home.path())
+        .envs(user_profile::user_profile_env(&home.path().join("profile")))
         .env("AH_BRANCH_PRE_CREATE", touch_hook("pre_marker.txt"))
         .env("AH_BRANCH_POST_CREATE", touch_hook("post_marker.txt"))
         .current_dir(&repo_path)
@@ -1266,6 +1270,7 @@ fn e2e_branch_pre_post_create_hooks_run_and_gate() {
         .arg(&repo_path)
         .env("HOME", home.path())
         .env("AH_HOME", home.path())
+        .envs(user_profile::user_profile_env(&home.path().join("profile")))
         .env("AH_BRANCH_PRE_CREATE", "exit 7")
         .current_dir(&repo_path)
         .reliable_output()
@@ -1313,6 +1318,7 @@ fn e2e_branch_pre_post_create_hooks_run_and_gate() {
         .arg(&repo_path)
         .env("HOME", home.path())
         .env("AH_HOME", home.path())
+        .envs(user_profile::user_profile_env(&home.path().join("profile")))
         .env("AH_DAEMON_DB_PATH", home.path().join("daemon.sqlite"))
         .current_dir(&repo_path)
         .reliable_output()
@@ -1349,6 +1355,7 @@ fn e2e_branch_pre_post_create_hooks_run_and_gate() {
         .arg(&repo_path)
         .env("HOME", home.path())
         .env("AH_HOME", home.path())
+        .envs(user_profile::user_profile_env(&home.path().join("profile")))
         .env("AH_DAEMON_DB_PATH", home.path().join("daemon.sqlite"))
         .env("AH_BRANCH_TRUST_REPO_HOOKS", "1")
         .current_dir(&repo_path)

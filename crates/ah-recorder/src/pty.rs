@@ -422,6 +422,7 @@ impl PtyController {
     /// outlives the capture thread (`RecordingSession`): a strong sender kept
     /// there would stop the channel from ever closing, so a capture thread that
     /// ends without an `Exit` event would leave the recorder waiting forever.
+    #[cfg(not(windows))]
     pub(crate) fn downgrade(&self) -> PtyResizer {
         PtyResizer {
             master: std::sync::Arc::clone(&self.master),
