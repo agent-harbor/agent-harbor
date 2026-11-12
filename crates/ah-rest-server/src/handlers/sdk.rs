@@ -1574,6 +1574,7 @@ async fn admit_sub_session(
         head_snapshot: None,
         activity: Default::default(),
         description: None,
+        handle: None,
         withheld: Vec::new(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),
@@ -1613,6 +1614,7 @@ async fn admit_sub_session(
 
     let mut internal = InternalSession {
         extras_request: None,
+        manager_request: None,
         provisioned_workspace_cleanup: None,
         session: session.clone(),
         logs: Vec::new(),
@@ -1971,6 +1973,7 @@ pub async fn submit_result(
             | SessionStatus::Failed
             | SessionStatus::Cancelled
             | SessionStatus::Stopped
+            | SessionStatus::Interrupted
     ) {
         return Err(ServerError::Conflict(format!(
             "session {session_id} has already ended ({}); a result is submitted by a \
@@ -3642,6 +3645,7 @@ async fn record_ask_session(
         head_snapshot: None,
         activity: Default::default(),
         description: None,
+        handle: None,
         withheld: Vec::new(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),
@@ -3675,6 +3679,7 @@ async fn record_ask_session(
 
     let internal = InternalSession {
         extras_request: None,
+        manager_request: None,
         provisioned_workspace_cleanup: None,
         session,
         logs: Vec::new(),
@@ -4031,6 +4036,15 @@ pub(crate) fn task_workspace(
     Ok(PathBuf::from(workspace))
 }
 
+/// The sessions of task `task_id`, oldest first (creation time, then id).
+///
+/// The order is part of the contract: a sub-session that names no agent or
+/// working copy inherits the task's FIRST session's
+/// (`specs/Task-Orchestration-SDK.md` § "`spawnSession`", "Working
+/// copies of sub-sessions"), and the first is the session the task was
+/// created with. The session store answers in no defined order (its rows are
+/// merged through a map), so without this a task with two sessions inherited
+/// from either of them.
 pub(crate) async fn task_sessions(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -4060,6 +4074,10 @@ pub(crate) async fn task_sessions_in(
             false,
         )
         .await
+        .map(|mut sessions| {
+            sessions.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+            sessions
+        })
         .map_err(|err| ServerError::Internal(format!("failed to list task sessions: {err}")))
 }
 
@@ -5655,6 +5673,42 @@ mod tests {
             repo.to_string_lossy(),
             "the executor provisions FROM the task's workspace"
         );
+    }
+
+    /// A sub-session that names no agent runs the agent of the task's FIRST
+    /// session, however many sessions running other agents the task has
+    /// since: the inheritance reads the task's sessions oldest first, not in
+    /// the session store's (map) order. Found by the OpenTelemetry M5 campaign
+    /// test, whose unnamed Reviewer sometimes ran as the Codex Implementer
+    /// spawned just before it.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_unnamed_sub_session_inherits_the_first_sessions_agent() {
+        let task_id = "sdk-sub-session-inherits-first-agent";
+        let (state, tenant, _root, _repo) = workspace_fixture(task_id).await;
+        let first = spawn(&state, &tenant, task_id, spawn_request(None, "manage"))
+            .await
+            .expect("the first session");
+        // Creation times are stored to the millisecond: keep the first
+        // strictly the oldest.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        for index in 0..16 {
+            let mut sibling = spawn_request(None, &format!("implement part {index}"));
+            sibling.agent = Some(SubSessionAgent::Name("codex".to_string()));
+            spawn(&state, &tenant, task_id, sibling).await.expect("a Codex sibling");
+        }
+        for attempt in 0..3 {
+            let mut unnamed = spawn_request(None, "review");
+            unnamed.agent = None;
+            let child = spawn(&state, &tenant, task_id, unnamed).await.expect("spawn");
+            let record = state.session_store.get_session(&child.id).await.unwrap().unwrap();
+            assert_eq!(
+                record.session.agent.agent.software,
+                AgentSoftware::Claude,
+                "attempt {attempt}: the unnamed sub-session inherits {}'s agent",
+                first.id
+            );
+        }
     }
 
     /// `workingCopy` and `workspace` are refused together.

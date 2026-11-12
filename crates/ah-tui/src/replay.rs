@@ -292,11 +292,59 @@ async fn run_viewer_mode(ahr_path: &PathBuf) -> Result<()> {
     let mut event_loop =
         ViewerEventLoop::new(view_model, config.clone(), task_manager, Theme::default())
             .context("Failed to create viewer event loop")?;
+    // The recording's usage records are the view's usage source
+    // (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3): `N% ctx` is the last
+    // main request of the recording (LLM-Request-Capture.md LRC-AREQ3), and
+    // it opens the breakdown popup; the cost and spending rate are the
+    // recording's requests' (LRC-AREQ2) and open the cost popup. A recording
+    // without usage records shows none of them.
+    // The cost segments follow the user's `tui.status-bar` settings.
+    // The lineage of a resumed conversation: its earlier sessions from the
+    // local daemon's store, partial when that is out of reach (LRC-AREQ2).
+    let usage = recording_usage_with_lineage(&replay_result.events).await;
+    event_loop.set_session_usage_with_settings(
+        usage,
+        &crate::settings::Settings::from_config().unwrap_or_default(),
+    );
 
     // Run the viewer event loop
     event_loop.run().await?;
 
     Ok(())
+}
+
+/// A recording's usage source: its usage records fed through the viewers'
+/// one usage source ([`crate::view_model::context_breakdown::SessionUsage`]);
+/// not attached when the recording holds none.
+pub fn recording_usage(
+    events: &[ah_recorder::AhrEvent],
+) -> crate::view_model::context_breakdown::SessionUsage {
+    let mut usage = crate::view_model::context_breakdown::SessionUsage::default();
+    for event in crate::view_model::recorded_usage_events(events) {
+        usage.ingest_event(&event);
+    }
+    usage
+}
+
+/// The replay viewer's usage source: [`recording_usage`] and the lineage of
+/// the conversation the recording continues (LRC-AREQ2), resolved from the
+/// local daemon's store, or partial when that is out of reach and the launch
+/// resumed (`crate::lineage::recorded_lineage_event`).
+pub async fn recording_usage_with_lineage(
+    events: &[ah_recorder::AhrEvent],
+) -> crate::view_model::context_breakdown::SessionUsage {
+    let mut usage = recording_usage(events);
+    let recorded = crate::view_model::recorded_usage_events(events);
+    if let Some(lineage) = crate::lineage::recorded_lineage_event(&recorded).await {
+        usage.ingest_event(&lineage);
+    }
+    usage
+}
+
+/// The `N% ctx` of a recording ([`recording_usage`]); `None` when it holds no
+/// usage records.
+pub fn recording_context_percent(events: &[ah_recorder::AhrEvent]) -> Option<u8> {
+    recording_usage(events).context_percent()
 }
 
 /// Strip ANSI escape sequences from text

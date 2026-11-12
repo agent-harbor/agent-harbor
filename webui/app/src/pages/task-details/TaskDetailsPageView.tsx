@@ -9,7 +9,7 @@
  */
 
 import { Present } from '../../lib/Present';
-import { answerOwnedQuestion } from '../../lib/answer-owned-question';
+import { answerOwnedQuestion, sessionClosedToAnswers } from '../../lib/answer-owned-question';
 import { SIGN_IN_COMMAND } from '../../lib/chat-history-access';
 import { StepUpPrompt } from '../../components/data-access/StepUpPrompt';
 import { formatLastActivity } from '../../lib/chat-history-time';
@@ -28,6 +28,7 @@ import { TerminalPanel } from '../../components/task-details/TerminalPanel';
 import { InboxItemStrip } from '../../components/task-details/InboxItemStrip';
 import { TaskPriorityLight } from '../../components/task-details/TaskPriorityLight';
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
+import { SessionHandleChip } from '@agent-harbor/webui-shared/components/task-details/SessionHandleChip';
 import { InboxNavigation } from '../../components/common/InboxNavigation';
 import { InstructionsCard } from '../../components/task-details/InstructionsCard';
 import { FileDiff } from '../../components/task-details/FileDiff';
@@ -47,6 +48,7 @@ import { SnapshotBrowser } from '../../components/task-details/SnapshotBrowser';
 import { TaskHealthChips } from '../../components/task-details/TaskHealthChips';
 import { StartingPointSummary } from '../../components/task-details/StartingPointSummary';
 import { ContextReconstructionHint } from '../../components/task-details/ContextReconstructionHint';
+import { SessionUpgradeBadges } from '../../components/common/SessionUpgradeBadges';
 import { StartingPointMaintenanceStatus } from '../../components/task-details/StartingPointMaintenanceStatus';
 import { StartingPointImageGcStatus } from '../../components/task-details/StartingPointImageGcStatus';
 import {
@@ -76,6 +78,7 @@ function isSessionCompleted(status: string | undefined): boolean {
     status === 'failed' ||
     status === 'cancelled' ||
     status === 'stopped' ||
+    status === 'interrupted' ||
     status === 'finished' ||
     status === 'reclaimed'
   );
@@ -341,6 +344,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     filteredCodingTaskHistoryItems,
     filteredModifiedFiles,
     focusedAgentLabel,
+    focusedSessionHandle,
     focusedSessionId,
     focusedSessionIsTerminal,
     focusedSessionStatus,
@@ -446,6 +450,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     terminalWsUrl,
     timelineFocusMoment,
     timelineSeek,
+    upgradeState,
     workspacePath,
   } = props.vm;
 
@@ -608,6 +613,15 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 <span class="text-primary">{focusedAgentLabel()}</span>
               </span>
             </Show>
+
+            {/* WSID-AREQ1: the handle the server sent, beside the agent label. */}
+            <Show when={focusedSessionHandle()}>
+              {handle => <SessionHandleChip handle={handle()} />}
+            </Show>
+
+            {/* Live Upgrades: the upgrade state and `reconnecting`, as the
+                session list shows them. */}
+            <SessionUpgradeBadges state={upgradeState()} class="text-xs" />
 
             <Show when={healthChips()}>
               <TaskHealthChips chips={healthChips()!} onActivate={handleHealthChipActivate} />
@@ -1119,11 +1133,16 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           onAnswerQuestion={answerOwnedQuestion(
                             ownerSessionId,
                             focusedSessionId,
-                            // A stopped (dormant) session's question is still
-                            // answered here; answering resumes it
-                            // (Agent-Question-Automation, inbox-on-stop).
+                            // Only `cancelled` and `reclaimed` close a
+                            // question; after any other final status it is
+                            // still answered here, and answering resumes the
+                            // session (NI-OD5, § A question outlives its
+                            // agent).
                             () =>
-                              focusedSessionIsTerminal() && focusedSessionStatus() !== 'stopped',
+                              sessionClosedToAnswers(
+                                focusedSessionIsTerminal(),
+                                focusedSessionStatus(),
+                              ),
                             answerQuestion,
                           )}
                           onHeroStop={handleStopFocusedSession}

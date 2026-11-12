@@ -158,6 +158,14 @@ fn launch_browser(log: &TestLog, profile: &Path) -> Option<Arc<CdpBrowser>> {
         "{}.chromium.log",
         log.path().display()
     )));
+    // On macOS Chromium reads its Safe Storage key from the login Keychain
+    // (`--password-store` selects a Linux backend only). A test must not
+    // touch the developer's Keychain, and a locked one (an SSH or CI
+    // session) leaves a headless browser answering no CDP command; the mock
+    // keychain keeps this throw-away profile off it.
+    if cfg!(target_os = "macos") {
+        launch.extra_args.push("--use-mock-keychain".to_string());
+    }
     log.append(format!("launch {}", executable.display()));
     Some(Arc::new(
         CdpBrowser::launch(&launch).expect("launch Chromium over CDP"),

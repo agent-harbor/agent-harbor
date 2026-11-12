@@ -186,6 +186,7 @@ pub(crate) fn hosted_task_session(
         extras_request: crate::models::StoredExtrasRequest::from_task_request(
             request.extras.as_ref(),
         ),
+        manager_request: request.manager.clone(),
         provisioned_workspace_cleanup: None,
         session: Session {
             id: session_id.clone(),
@@ -238,6 +239,7 @@ pub(crate) fn hosted_task_session(
             head_snapshot: None,
             activity: Default::default(),
             description: None,
+            handle: None,
             withheld: Vec::new(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{session_id}"),
@@ -572,6 +574,7 @@ async fn create_executor_startup_anchor_session(
         extras_request: crate::models::StoredExtrasRequest::from_task_request(
             request.extras.as_ref(),
         ),
+        manager_request: request.manager.clone(),
         provisioned_workspace_cleanup: None,
         session: Session {
             id: session_id.clone(),
@@ -622,6 +625,7 @@ async fn create_executor_startup_anchor_session(
             head_snapshot: None,
             activity: Default::default(),
             description: None,
+            handle: None,
             withheld: Vec::new(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{}", session_id),
@@ -1221,6 +1225,10 @@ pub(crate) async fn create_task_from_body(
              and tell the caller nothing, which is the failure the ceiling exists to prevent"
         )));
     }
+    // The spend policy a task is created under must be fully readable. A misspelled
+    // `[spend]` or `[org.roles.*.budget]` key anywhere on the layers is refused here,
+    // not only at config load, so no task starts under a silently dropped cap.
+    crate::budget::refuse_misspelled_spend_policy(&state, &tenant_ctx, &team_ctx).await?;
     let request: CreateTaskRequest = serde_json::from_slice(body_bytes).map_err(|e| {
         tracing::error!(error = %e, body_len = body_bytes.len(), "Failed to deserialize CreateTaskRequest");
         ServerError::BadRequest(format!("Invalid request body: {e}"))
@@ -3640,7 +3648,7 @@ fn reconcile_task_status_with_session_statuses(
         if session_statuses.iter().any(|session_status| {
             matches!(
                 session_status,
-                SessionStatus::Failed | SessionStatus::Stopped
+                SessionStatus::Failed | SessionStatus::Stopped | SessionStatus::Interrupted
             )
         }) {
             ah_rest_api_contract::TaskStatus::Failed
@@ -4107,6 +4115,7 @@ fn is_terminal_session_status(status: &SessionStatus) -> bool {
             | SessionStatus::Failed
             | SessionStatus::Cancelled
             | SessionStatus::Stopped
+            | SessionStatus::Interrupted
     )
 }
 

@@ -22,7 +22,7 @@ The WebUI provides a browser-based experience for creating, monitoring, and mana
 
 - Full web IDE. The WebUI integrates with external IDEs.
 - Replacing VCS flows. It assists delivery (PR/branch/patch) but does not host repos.
-- Showing money for sessions (WUI-AREQ1).
+- Showing money for sessions, other than the status-row cost features of [WPAR-AREQ1](#wpar-areq1) (WUI-AREQ1).
 
 ### WUI-AREQ1: No dollar costs in the UI
 
@@ -38,6 +38,15 @@ price-free units such as base-input-token equivalents and used only for ranking
 and thresholds. Budget administration specs that quote dollars on user-facing
 cards ([Spend-Circuit-Breakers.md](Spend-Circuit-Breakers.md), draft) are to be
 reconciled with this requirement before they are implemented.
+
+**Exception, approved by the operator on 2026-11-12.** The session
+viewer status row's cost features, which the WebUI offers as the TUI does
+([WPAR-AREQ1](#wpar-areq1), [SVSB-AREQ6 and SVSB-AREQ10](Session-Viewer-Status-Bar.md#svsb-areq6)):
+the session cost chip, the spending-rate chip and the cost popup (with its
+API-equivalent and real figures), and the API-equivalent cost if cold that the
+account switch confirmation states
+([SVSB-AREQ7](Session-Viewer-Status-Bar.md#svsb-areq7)). Every other surface
+shows no dollar value: a task card, an inbox item, a list and every other surface.
 _Rationale:_ the operator's decision above.
 _Observed by:_ the inbox line format in
 [Inbox-Prioritization.md § Explanation](Inbox-Prioritization.md#explanation),
@@ -617,6 +626,7 @@ Accessed via an Options button, the Advanced Options Modal provides:
 - **Max iterations**: For iterative strategies
 - **Review mode**: Enabled/disabled, parallel/sequential
 - **Timeout settings**: Session duration limits
+- **Account**: one row per agent of the draft, opening the [account picker](#webui-account-picker) (WPAR-AREQ4): an account pins the launch to it, an Auto entry picks a strategy (ACCP-AREQ2). The default is the `balanced` Auto entry.
 - **Delivery options**: Target branch, PR creation settings
 - **Context attachments**: Files to include in initial context
 - **Scheduling**: Collapsed by default. See [Scheduling sub-section](#scheduling-sub-section-s8-deferred) below.
@@ -1143,6 +1153,122 @@ The status line carries two session-health chips:
   [Session-Analytics.md](Session-Analytics.md) §Snapshots & disk footprint). Clicking it
   opens the recorded-changes management surface (the [AgentHarborFS Snapshot Browser](#agentharborfs-snapshot-browser),
   which supports deleting recorded changes to reclaim disk space).
+
+<a id="webui-status-row-parity"></a>
+
+##### WebUI parity with the status row
+
+Approved by the operator on 2026-11-12. ☐ Planned (milestone M12 of
+[the status-row plan](../milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org),
+in parts M12a to M12d).
+
+The WebUI offers the features of the TUI session viewer's status row
+([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md), SVSB) with
+similar interaction. They are chips in the task details page's info row
+([Header model](WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9)),
+in the status row's order after the halts and changes chips (cost, spending
+rate, runway, then context); a chip opens a popup anchored to it, which closes
+on `Esc` or a click outside and is operable from the keyboard; the chips wrap
+with the rest of the info row and never overlap (TDP-AREQ9). A requirement here
+**references** the SVSB and
+[LLM-Request-Capture.md](LLM-Request-Capture.md) (LRC) requirements for what is
+shown and defines no figure: labels, the `~` mark, thresholds and colors,
+"shown when" conditions and every popup's content are the status row's, and a
+key or hit zone those name has a click, `Enter` or `Space` on the chip as its
+WebUI counterpart. The figures for a session equal the TUI's for the same
+usage records ([LRC-AREQ1](LLM-Request-Capture.md#lrc-areq1)); the WebUI does
+not carry its own price table or ledger rules (see
+[Open questions](#webui-parity-open-questions)).
+
+<a id="wpar-areq1"></a>
+
+###### WPAR-AREQ1: Cost and spending-rate chips, with the cost popup
+
+The info row shows the session's cost and spending rate
+([SVSB-AREQ6, SVSB-AREQ10](Session-Viewer-Status-Bar.md#svsb-areq6);
+[LRC-AREQ2](LLM-Request-Capture.md#lrc-areq2)). A click opens the
+[cost popup](Session-Viewer-Status-Bar.md#cost-popup): the **Show real cost**
+checkbox chooses which figure the chips show, the other figure (the alternative
+value) is always shown in the popup, and the popup carries the rate, the
+sparkline and the breakdowns. The checkbox choice persists across sessions as a
+per-user WebUI preference. _Why_: the operator wants the same view of cost in
+the browser as in the terminal. _Observed_: toggling the checkbox changes both
+chips and survives a reload, and the popup shows both figures. This is the
+exception to [WUI-AREQ1](#wui-areq1-no-dollar-costs-in-the-ui).
+
+<a id="wpar-areq2"></a>
+
+###### WPAR-AREQ2: The context chip, with the context-breakdown popup
+
+The info row shows `N% ctx`
+([SVSB-AREQ3](Session-Viewer-Status-Bar.md#svsb-areq3);
+[LRC-AREQ3](LLM-Request-Capture.md#lrc-areq3)). A click opens the
+[context breakdown](Session-Viewer-Status-Bar.md#context-breakdown)
+([LRC-AREQ4](LLM-Request-Capture.md#lrc-areq4)): the usage rows at once, then
+**the files still in the context with their line ranges first**, from
+`GET /api/v1/sessions/{id}/context-breakdown`, with the loading, stale (`r` or a
+Refresh button asks again), estimated (`~`) and error states that section
+defines. _Observed_: for a Claude Code session that read `src/foo.rs` lines
+1-200, the popup lists `src/foo.rs 1-200` first, below the usage rows.
+
+<a id="wpar-areq3"></a>
+
+###### WPAR-AREQ3: The runway chip, with the account popup and Switch Account
+
+The info row shows the runway
+([SVSB-AREQ7](Session-Viewer-Status-Bar.md#svsb-areq7);
+[AL-AREQ13](Account-Limits-Dashboard.md#al-areq13)). A click opens the
+[account popup](Session-Viewer-Status-Bar.md#account-popup), whose **Switch
+Account** button opens the [account picker](#webui-account-picker) with the
+confirm step, and the confirmation states the target and the cost as that
+section describes; confirming sends
+`POST /api/v1/sessions/{id}/account-switch`
+([REST API](REST-Service/API.md#switch-session-account)). A pinned session
+shows the button disabled with its reason. _Observed_: choosing another account
+and confirming moves the session's next request to it.
+
+<a id="webui-account-picker"></a>
+
+###### WPAR-AREQ4: The account picker, in Switch Account and at task launch
+
+The WebUI's account picker is the web counterpart of the TUI's
+([Credentials-Management.md § Account picker](Credentials-Management.md#account-picker),
+ACCP-AREQ1): a dialog with the same items in the same order (one **Auto** entry
+per strategy, `balanced` (the default) first, then `highest-limit` and
+`round-robin`, then every account with its plan, headroom and
+reset), read from
+[`GET /api/v1/account-picker`](REST-Service/API.md#account-picker-items). It
+behaves as the [picker dialog](TUI-PRD.md#picker-dialog) specifies, with the
+browser's keys and mouse: the filter box is focused on opening and matches as
+TPK-AREQ2 says, the arrows, `Enter`, `Esc` and a click work as in TPK-AREQ3,
+limited accounts and accounts the session's policy does not permit are shown
+disabled with the reason (TPK-AREQ4; `aria-disabled`, with the reason readable
+by a screen reader), and the confirm step is TPK-AREQ5.
+
+It is invoked from the account popup's **Switch Account** (WPAR-AREQ3, with the
+confirm step) and from the task entry card's
+[Advanced Options modal](#advanced-options-modal) (**Account**, one row per
+agent, no confirm step), where choosing an account pins the launch and choosing
+an Auto entry picks a strategy, as ACCP-AREQ2 specifies; the launch carries it
+in `agents[].settings`
+([REST API](REST-Service/API.md#create-task--session-the-account-of-a-launch)).
+
+<a id="webui-parity-open-questions"></a>
+
+###### Open questions (for the developer)
+
+1. How do the figures reach the browser? The ledger, the price table and the
+   occupancy rules live in `ah-llm-cost` (Rust). The WebUI must not copy them,
+   so the options are a server endpoint that returns the figures for a session
+   (computed with that crate from the same usage records), or that crate
+   compiled for the browser. The first is assumed by milestone M12a, which
+   starts with the spec step that settles it.
+2. Where does the per-user **Show real cost** preference live: the server's
+   per-user settings, or the browser's storage? The TUI keeps it in the user
+   configuration file.
+3. Which pages show the chips: the task details page only, or also the
+   dashboard's task cards (which WUI-AREQ1 still forbids from showing money)?
+   This section assumes the task details page only.
 
 ##### Session Tabs/Pills
 
@@ -1968,42 +2094,55 @@ Design:
   events of each outcome and asserts the fields and the absence of the
   password) and `sign_in_stats_count_each_outcome` (`webui_sessions.rs`).
 
-### WSID-AREQ1: A session shows its `<host>:<name>` handle, the one agents quote `[status:proposed]`
+### WSID-AREQ1: A session shows its handle, the name agents quote `[status:implemented in part]`
 
-Operator decision, 2026-11-06 (ledger R32): the WebUI shows the tmux
-`host:window` slug as the session's identifier, the same string agents quote in
-terminal output. The handle itself (its grammar, its uniqueness, its
-resolution from terminal output) belongs to hub-session-identity and
-webui-term-links; this requirement is only how the WebUI shows it.
+Operator decision, 2026-11-06 (ledger R32): the WebUI shows a session's handle,
+the same string agents quote in terminal output. The handle itself (grammar,
+uniqueness, resolution) belongs to [Session-Handles.md](Session-Handles.md)
+(SH-AREQ1 to 7); this requirement is only how the WebUI shows it.
+Amended 2026-11-07 from the proposed `host:name` string to the shape the hub
+now sends (SH-AREQ6): the first draft assumed `handle` was a string and the
+scope always a host.
 
-- _Source:_ the page never builds a handle. It shows the string the server sends
-  on the session record as `handle` (`<host>:<name>`, for example
-  `nixos-ci-bare-001:webui-pageperf`), exactly as sent, character for
-  character: no trimming of the host, no case change. A session without one (an
-  older server, a session with no terminal) shows no handle and no placeholder;
-  the page does not fall back to the raw session id as a "handle".
+- _Source:_ the page never builds a handle. The server sends
+  `handle: { scope, qualifier, name, display }` on the REST `Session` and on
+  inbox items, and `superseded: true` when the session no longer holds it. The
+  page shows `handle.display` (`<qualifier>:<name>`, for example
+  `nixos-ci-bare-001:webui-pageperf`) exactly as sent, character for character:
+  no trimming, no case change. A child session's `name` is already its
+  parent's name plus `.<suffix>`; the page does not compose it. A session
+  without a handle (an older server, a session written before handles) shows no
+  handle and no placeholder, and never its raw id as a "handle". A superseded
+  handle is shown struck through with a title that says the session no longer
+  holds it.
+- _Full or short:_ SH-AREQ6 has the full form shown when the viewer can see
+  sessions of more than one scope, and a short form otherwise. The page shows
+  the full `display` always until the hub names the short form on the wire
+  (not built).
 - _Task details page:_ the handle is a monospace chip in the header's info row,
-  next to the agent label, with a copy button ("Copy handle", `aria-label`
-  naming the handle) and the full handle as its text, never truncated in the
-  middle (on a phone the info row wraps, TDP-AREQ9). The page title and the
-  breadcrumb's current segment stay as they are.
-- _Session list and cards:_ the sidebar's session rows and the dashboard's
-  session cards show the handle as a second, muted monospace line under the
-  title (cards: in the meta line); a long handle truncates at its end with the
-  whole handle in the `title` attribute.
-- _Search:_ the sidebar search matches the handle (a substring of
-  `host:name`, or the `handle:` filter of the history query), so a handle
-  copied from terminal output finds its session.
-- _Test:_ `wsid_areq1_displayed_handle_equals_the_tmux_slug`. Unit/component
-  level: for a fixture whose `handle` is `host:name` the chip, the list row and
-  the card each render that exact text, and a session without `handle` renders
-  none of the three. End to end (real daemon, as in
-  `e2e_task_details_terminal_view.spec.ts`): start a session, read the tmux
-  window name the daemon created (`tmux list-windows -F '#{window_name}'` on
-  the host, joined to the host name as hub-session-identity defines it) and
-  assert the chip's text equals it.
-- _Depends on:_ the `handle` field of the session record (hub-session-identity
-  owns it; field name proposed here, to be confirmed in its spec).
+  next to the agent label, with a copy button (`aria-label` "Copy handle
+  <handle>") and the full handle as its text, never truncated in the middle (on
+  a phone the info row wraps, TDP-AREQ9). The page title and the breadcrumb's
+  current segment stay as they are. The chip follows the focused session.
+- _Session list and cards:_ the sidebar's session rows show the handle as a
+  second, muted monospace line under the title; the dashboard's session cards
+  show it first in the meta line. A long handle truncates at its end with the
+  whole handle in the `title` attribute. The description stays the title.
+- _Sidebar rows and the server:_ a row shows its handle when its record carries
+  one. `GET /tasks/{id}/sessions` does not carry `handle` yet, so on a task
+  route only the focused session's row shows it; on a standalone session route,
+  whose graph is built from `GET /sessions`, every row does.
+- _Search (not built):_ the sidebar search matching a handle (a substring of the
+  display, or a `handle:` filter of the history query) needs the history query
+  to know the field; it is open.
+- _Test:_ `wsid_areq1_*` in `webui/shared/src/lib/session-handle.test.ts`
+  (display as sent, child, superseded, none), `SessionCard.test.tsx` (card),
+  `SessionHandleChip.test.tsx` (chip and copy), `TaskListItem.test.tsx` (row),
+  `task-details-session-resolution-vm.test.ts` (standalone graph) and
+  `task-details-mock-services.test.tsx` (the page: chip and focused row, none
+  without a handle). End to end against a real hub: open a session whose
+  `GET /sessions/{id}` carries `handle` and read the chip.
+- _Depends on:_ SH-AREQ6 (landed on `agents` in 179b4ed2d).
 
 ### Health Page (Electron only) `(proposed)`
 
@@ -2708,6 +2847,28 @@ and it is unrelated to `/portal/usage` (Agent Harbor's own billing usage).
   after provider API: error (status_5xx)"). The page never asks for a refresh
   on its own (Account-Limits-Dashboard.md § "The fallback chain of an active
   refresh", "The WebUI refreshes live").
+- ☐ **Refresh on view (AL53, planned).** Once the table is drawn, the page asks
+  its daemon to refresh the rows with no reading, a rolled-over window or a
+  stale one (`POST /api/v1/account-limits/refresh:view`, trigger `view`, under
+  the unattended bounds), and each row turns "queued", "Refreshing…" and then
+  to its reading on its own; nothing waits for it, and the hub's own WebUI
+  sends nothing after its `503`. This replaces "never asks for a refresh on
+  its own" for page opens only
+  ([Account-Limits-Dashboard.md § Refresh on view](Account-Limits-Dashboard.md#refresh-on-view-al53-planned)).
+- ☐ **Numeric usage (AL54, planned).** The 5-hour and weekly cells print the
+  share (`42%`) in the severity colour of the shared thresholds (green below
+  75 %, amber from 75 %, red from 90 % and when limited), with light-theme
+  text tokens that meet 4.5:1, followed by the pace word (`42% under`). No
+  bar is drawn, in the table or the row detail, and there is no toggle (Open Question 28 is open); the pace stays in the word, the ETA and the hover
+  text. It supersedes AL44's bars and its "no printed percentage"
+  ([Account-Limits-Dashboard.md § Numeric usage coloured by severity](Account-Limits-Dashboard.md#numeric-usage-coloured-by-severity-al54-planned)).
+- ☐ **Dead accounts (AL55, planned).** Retired accounts and logins expired or
+  signed out for 7 days leave the main table for a collapsed "Dead accounts
+  (N)" group, with a "Dead" state filter and a "Show dead accounts" toggle.
+  On the hub's fleet view a retired copy cannot be told apart yet, and
+  entries that no device holds stay listed; holders and a "Forget" button
+  are AL55-hub, blocked until the operator assigns its owner
+  ([Account-Limits-Dashboard.md § Dead accounts](Account-Limits-Dashboard.md#dead-accounts-al55-planned)).
 - ☐ **Fleet view from the hub (AL41).** The page's reads return the hub's
   fleet view through the daemon's relay, and a header line or warning
   banner says where the data comes from, including when it is the local

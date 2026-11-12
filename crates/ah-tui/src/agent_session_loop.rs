@@ -63,16 +63,7 @@ pub(crate) fn spawn_activity_scheduler(
 /// co-owned native SessionViewer across the `spawn_blocking` boundary (the
 /// `Rc<RefCell<TerminalState>>` itself is not `Send`).
 fn dump_terminal_state_bytes(state: &Rc<RefCell<TerminalState>>) -> Vec<u8> {
-    let ts = state.borrow();
-    let total = ts.total_output_lines_in_memory();
-    let mut out: Vec<u8> = Vec::new();
-    for i in 0..total {
-        if i > 0 {
-            out.extend_from_slice(b"\r\n");
-        }
-        out.extend_from_slice(&ts.line_content_formatted(ah_recorder::InMemoryLineIndex(i)));
-    }
-    out
+    state.borrow().snapshot_formatted()
 }
 
 /// The view `deps.ui_mode` starts on.
@@ -1416,7 +1407,9 @@ fn run_agent_activity_loop_sync(
                         }
                     }
                     Event::Resize(width, height) => {
-                        let _ = terminal.autoresize();
+                        // A full redraw even at an unchanged size: tmux may
+                        // have changed the pane anyway (`specs/ah-agent-record.md` §6).
+                        let _ = crate::terminal::redraw_in_full_after_resize(&mut *terminal);
                         // M5: keep any live editor pane's PTY in step with the new
                         // terminal geometry (SIGWINCH).
                         session.resize_interactive_panes(width, height);

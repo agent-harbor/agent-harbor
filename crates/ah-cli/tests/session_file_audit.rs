@@ -3164,8 +3164,11 @@ fn opencode_file_parts_convert_as_attachments() {
         opencode["unknown_records"], 0,
         "the file parts convert: {report:#}"
     );
-    assert_eq!(opencode["records"], 6, "{report:#}");
-    assert_eq!(opencode["converted_records"], 6, "{report:#}");
+    // The six parts, and the session itself, which the watcher reads as its
+    // header (the native session id, `specs/LLM-Request-Capture.md`
+    // LRC-AREQ2).
+    assert_eq!(opencode["records"], 7, "{report:#}");
+    assert_eq!(opencode["converted_records"], 7, "{report:#}");
 }
 
 /// FSA2m class M6, through the real audit: Cursor's three stores (the CLI's

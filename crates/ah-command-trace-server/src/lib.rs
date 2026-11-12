@@ -385,6 +385,10 @@ pub mod test_utils {
         socket_path: std::path::PathBuf,
         shutdown: Option<oneshot::Sender<()>>,
         thread: Option<std::thread::JoinHandle<()>>,
+        /// Every request other than a handshake or an exec check, in arrival
+        /// order — the `CommandStart`s a shimmed process self-reports, so a
+        /// test can tell a hooked child from one that lost the shim.
+        received: Arc<std::sync::Mutex<Vec<Request>>>,
     }
 
     /// How long [`ExecCheckServer::stop`] waits for the server thread before
@@ -407,6 +411,8 @@ pub mod test_utils {
             let socket_path = socket_path.into();
             let (shutdown_tx, shutdown_rx) = oneshot::channel();
             let serve_path = socket_path.clone();
+            let received: Arc<std::sync::Mutex<Vec<Request>>> = Arc::default();
+            let record = Arc::clone(&received);
             let thread = std::thread::Builder::new().name("exec-check-server".to_string()).spawn(
                 move || {
                     let runtime =
@@ -421,16 +427,24 @@ pub mod test_utils {
                         let mut server =
                             CommandTraceServer::new(&serve_path).with_exec_policy(policy);
                         // Everything but ExecCheck is a notification here: the
-                        // server answers the handshake and drops the rest.
-                        let handler = |request: Request| async move {
-                            match request {
-                                Request::Handshake(_) => Some(Response::Handshake(
-                                    ah_command_trace_proto::HandshakeResponse {
-                                        success: true,
-                                        error_message: None,
-                                    },
-                                )),
-                                _ => None,
+                        // server answers the handshake and records the rest.
+                        let handler = move |request: Request| {
+                            let record = Arc::clone(&record);
+                            async move {
+                                match request {
+                                    Request::Handshake(_) => Some(Response::Handshake(
+                                        ah_command_trace_proto::HandshakeResponse {
+                                            success: true,
+                                            error_message: None,
+                                        },
+                                    )),
+                                    other => {
+                                        if let Ok(mut list) = record.lock() {
+                                            list.push(other);
+                                        }
+                                        None
+                                    }
+                                }
                             }
                         };
                         if let Err(e) = server.run(handler, shutdown_rx).await {
@@ -443,6 +457,7 @@ pub mod test_utils {
                 socket_path,
                 shutdown: Some(shutdown_tx),
                 thread: Some(thread),
+                received,
             };
             server.wait_until_listening()?;
             Ok(server)
@@ -451,6 +466,23 @@ pub mod test_utils {
         /// The socket the shim connects to (`AH_CMDTRACE_SOCKET`).
         pub fn socket_path(&self) -> &Path {
             &self.socket_path
+        }
+
+        /// A snapshot of the notifications received so far (everything but
+        /// handshakes and exec checks), in arrival order.
+        pub fn received(&self) -> Vec<Request> {
+            self.received.lock().map(|list| list.clone()).unwrap_or_default()
+        }
+
+        /// The `CommandStart`s received so far.
+        pub fn command_starts(&self) -> Vec<ah_command_trace_proto::CommandStart> {
+            self.received()
+                .into_iter()
+                .filter_map(|request| match request {
+                    Request::CommandStart(start) => Some(start),
+                    _ => None,
+                })
+                .collect()
         }
 
         /// Stop serving and wait **up to [`STOP_BUDGET`]** for the thread,
@@ -558,8 +590,25 @@ pub mod test_utils {
             self.received_requests.lock().await.clone()
         }
 
-        /// Run the server, collecting all requests and responding with success to handshakes
+        /// Run the server for 30 seconds, collecting all requests and
+        /// responding with success to handshakes. A test that needs the
+        /// recorder for longer uses [`Self::serve`]: once this returns, the
+        /// socket is gone until the server runs again, and every connection
+        /// attempted meanwhile is refused.
         pub async fn run(&self) -> Result<(), ServerError> {
+            match tokio::time::timeout(std::time::Duration::from_secs(30), self.serve()).await {
+                Ok(result) => result,
+                Err(_) => {
+                    // Give a moment for the dropped server's connections to close
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    Ok(())
+                }
+            }
+        }
+
+        /// Serve, collecting all requests and responding with success to
+        /// handshakes, until the future is dropped or the listener fails.
+        pub async fn serve(&self) -> Result<(), ServerError> {
             let mut server = CommandTraceServer::new(&self.socket_path);
             let requests = Arc::clone(&self.received_requests);
 
@@ -591,22 +640,11 @@ pub mod test_utils {
                 }
             };
 
-            // Store the shutdown sender so tests can shut down the server
-            // For now, we'll use a timeout approach
-            let server_future = server.run(handler, shutdown_rx);
-            let timeout_future =
-                tokio::time::timeout(std::time::Duration::from_secs(30), server_future);
-
-            match timeout_future.await {
-                Ok(result) => result,
-                Err(_) => {
-                    // Timeout reached, drop the shutdown sender to signal shutdown
-                    drop(shutdown_tx);
-                    // Give a moment for the server to detect shutdown
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                    Ok(())
-                }
-            }
+            // The server stops once the sender is dropped, so it is held
+            // for as long as the server runs.
+            let result = server.run(handler, shutdown_rx).await;
+            drop(shutdown_tx);
+            result
         }
     }
 }

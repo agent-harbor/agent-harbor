@@ -79,6 +79,7 @@ const COMPLETED_STATUSES = new Set([
   'failed',
   'cancelled',
   'stopped',
+  'interrupted',
   'finished',
   'reclaimed',
 ]);

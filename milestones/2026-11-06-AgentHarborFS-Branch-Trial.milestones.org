@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1: land the actionable daemon-not-running error (done, dev-mode-correct); on m4, install/apply the launchd service, confirm FSKit selection, and run the full macOS branch-create scenario.
-  :last_updated: 2026-11-06
-  :current_milestone: M1
-  :executive_summary: Trial to harden the AgentHarborFS core so AgentHarborFS branches can become a cross-platform default (ZFS/Btrfs are the proven Linux default). Three manager sessions dogfood the shared core on Linux (FUSE), macOS (FSKit/interpose) and Windows (WinFSP). M0 (plan + issues filed) is complete. M1 (macOS daemon lifecycle — the blocking defect) is partially completed: the actionable error landed and is dev-mode-correct; the launchd apply, FSKit selection and full macOS scenario remain for an m4 session. M2 (Linux mount-precondition parity) is planned (scope with operator) and M3 (Windows reachability + WinFSP) is blocked on connectivity.
+  :next_steps: M1: actionable daemon-not-running error landed, dev-mode-correct, and VERIFIED on m4 (pin 17, 2026-11-08). Remaining is an operator decision: there is no nix-darwin daemon impl and m4 is not infra-managed, so install the launchd service on m4 by manual `sudo ah-fs-snapshots-daemon install` or by implementing the nix-darwin daemon + bringing m4 under infra; FSKit needs the system extension approved on m4 (0 registered).
+  :last_updated: 2026-11-08
+  :current_milestone: M4
+  :executive_summary: Trial to harden the AgentHarborFS core so AgentHarborFS branches can become a cross-platform default (ZFS/Btrfs are the proven Linux default). Three manager sessions dogfood the shared core on Linux (FUSE), macOS (FSKit/interpose) and Windows (WinFSP). M0 (plan + issues filed) is complete. M1 (macOS daemon lifecycle — the blocking defect) is partially completed: the actionable error landed and is dev-mode-correct; the remaining launchd daemon is a nix-darwin gap in infra (the module must install it on the fleet macs), plus FSKit selection and the full macOS scenario. M2 (Linux) is a defect, not a scope question: per AgentHarborFS.md:23 the FUSE host must launch on demand and overlay the requested path, so the "control file not found" bail is a bug to fix. M3 (Windows WinFSP) is in progress: driven from the m4 bastion on eli-pc (eli-gpu-laptop is down), its blocker found and filed — the WinFSP host binary is undiscoverable for an installed ah. That blocker is now the active interim milestone M4 (scenario-first, implementer + adversarial reviewer): make the host binary discoverable beside the installed ah.exe, bundle it, and have ah health reflect its availability.
   :status: active
   :END:
 
@@ -76,16 +76,23 @@
    on-host macOS scenario remain and are flagged for the macOS dogfood session.
 
 *** Deliverables
-    - [-] **Scenario first.** A reproducing scenario/test: on macOS, with no
+    - [X] **Scenario first.** A reproducing scenario/test: on macOS, with no
       daemon running, =ah branch create --fs-snapshots agentharborfs= fails with
-      the opaque supervisor error and passes once the service is present.
-      PARTIAL: the Linux-runnable unit test pins the error contract; the full
-      macOS branch-create scenario needs m4 (flagged).
+      an actionable (no longer opaque) error. The "no daemon → actionable error"
+      half is now VERIFIED ON m4 (2026-11-08, pin 17 =agent-harbor-cli-0.6.17=) —
+      see Verification. The "passes once the service is installed" half still
+      waits on deliverable 2 (no daemon installed on m4). The Linux-runnable unit
+      test pins the error contract.
     - [-] The launchd =ah-fs-snapshots-daemon= is defined and loaded on macOS
-      hosts (fix =m4='s darwin config / the agent-harbor darwin packaging so the
-      =infra/flake.nix:2378= "missing" check passes and the service serves
-      =/var/run/agent-harbor/=). PARTIAL: the mechanisms exist (CLI installer +
-      nix-darwin daemon reference); the m4 apply is infra + on-host (flagged).
+      hosts so the service serves =/var/run/agent-harbor/=. NOT done, and the
+      2026-11-08 infra reading sharpens why: there is **no nix-darwin
+      implementation** of =launchd.daemons.ah-fs-snapshots-daemon= anywhere
+      (=infra/flake.nix:2378= only ASSERTS darwin hosts define it; only the Linux
+      systemd daemon is actually defined, =infra/modules/default-server-config/agent-harbor.nix=),
+      and **m4 is not an infra-managed host** (no =darwinConfiguration=; only =m3=
+      is an infra auto-deploy darwin target). So on m4 the only route today is the
+      manual privileged =sudo ah-fs-snapshots-daemon install= — an operator
+      decision on a FULL production host, not done unilaterally here.
     - [X] =ah='s daemon client gives an actionable "AgentHarborFS daemon not
       running — enable the launchd service" error on macOS instead of attempting
       (and failing) an on-demand privileged spawn. Landed in
@@ -124,75 +131,167 @@
       resolution and the =AH_FS_SNAPSHOTS_DAEMON_SOCKET= override) instead of the
       hardcoded constant. The unit test is unchanged (it exercises the message
       helper directly) and still passes.
-    - [-] **Deliverable 2 (launchd service) — mechanisms exist; the m4 gap is
-      infra/macOS.** The CLI installer already exists (=install.rs=: copies
-      =com.agentharbor.daemon.plist= to =/Library/LaunchDaemons=, root:wheel,
-      launchctl bootstrap, waits for the socket). The nix-darwin declarative
-      daemon is referenced (=infra= =agent-harbor.nix:15=; its :106 branch is the
-      Linux systemd socket), and =infra/flake.nix:2369,2378= ASSERTS each darwin
-      host defines =launchd.daemons.ah-fs-snapshots-daemon=. Root cause on m4
-      (daemon not running) = it is neither installed nor applied via nix-darwin
-      there. The remaining fix (define/apply the nix-darwin daemon so :2378
-      passes and it serves =/var/run/agent-harbor/=, or run
-      =ah-fs-snapshots-daemon install=) is infra + on-m4 and is FLAGGED — not
-      verifiable from this Linux worktree.
-    - [-] **Deliverable 4 (FSKit not selected) — likely environmental.** The run
-      chose Interpose, not FSKit; most likely the FSKit system extension is not
-      enabled/approved on m4 (needs on-m4 =systemextensionsctl list=). FLAGGED
-      for an m4 check + a sibling issue; no Linux fix.
-    - [-] **macOS on-host verification NOT done** (worktree is Linux; m4 raw ssh
-      drops on multi-line output). The actionable-error code is the landable,
-      Linux-verified part; launchd-apply + FSKit + the full scenario are for an m4
-      session.
+    - [X] **Deliverable 3 (actionable error) — now VERIFIED ON m4 (2026-11-08).**
+      On m4 (macOS 26.5.1, deployed =ah 0.6.17-dev=, store
+      =agent-harbor-cli-0.6.17=, i.e. pin 17 — which carries the landed fix
+      =d1ee957bc1a=), =ah branch create --fs-snapshots agentharborfs= in a fresh
+      repo returns the actionable message verbatim:
+      "the AgentHarborFS daemon is not running: no socket at
+      =/var/run/agent-harbor/ah-fs-snapshots-daemon=. On macOS the fs-snapshots
+      daemon runs as an installed, privileged launchd service and is not spawned
+      on demand. Install/enable it — =ah-fs-snapshots-daemon install=, or the
+      nix-darwin =launchd.daemons.ah-fs-snapshots-daemon= on a fleet-managed host
+      — then retry, or use =--fs-snapshots git=… See
+      specs/FS-Snapshots/FS-Snapshots-Overview.md § 'Daemon Architecture and
+      Runtime Paths'." — NOT the old "failed to launch … via supervisor". The
+      user-facing fix works in production on macOS.
+    - [-] **Deliverable 2 (launchd service) — NOT done; sharpened diagnosis
+      (2026-11-08).** Measured in the infra checkout (=infra= on =live=): there is
+      **no nix-darwin implementation** of =launchd.daemons.ah-fs-snapshots-daemon=
+      — =infra/flake.nix:2369,2378= only ASSERTS darwin hosts define it; the only
+      actual daemon definition is the Linux systemd one
+      (=infra/modules/default-server-config/agent-harbor.nix=, socket
+      =/run/agentharborfsd/=). And **m4 is not an infra-managed host** (no
+      =darwinConfiguration= in =infra/flake.nix= / =machines/=; only =m3= is an
+      infra auto-deploy darwin target). So the CLI installer path (=install.rs=
+      copies =com.agentharbor.daemon.plist= → =/Library/LaunchDaemons=, root:wheel,
+      launchctl bootstrap) is the only route on m4 today. DECIDED (operator,
+      2026-11-08): the fix is the **nix-darwin module in the infra repo** — the
+      darwin counterpart of =services.agent-harbor.snapshotDaemon= that installs
+      the privileged launchd daemon serving =/var/run/agent-harbor/= — plus
+      bringing the fleet macs under that module; not a manual per-host
+      =sudo install=. This is infra work (lands on =live=), tracked separately.
+    - [X] **Deliverable 4 (FSKit not selected) — root cause CONFIRMED on m4
+      (2026-11-08).** =systemextensionsctl list= on m4 shows **0** AgentHarborFS
+      system extensions registered, so the FSKit backend has nothing to select and
+      the provider falls back to interpose. Enabling FSKit needs the system
+      extension installed and user-approved on m4 (a sibling concern to the
+      daemon; same operator-provisioning decision).
 
-** M2: Linux — AgentHarborFS branch-create parity for an arbitrary path (mount-on-demand or documented staging)
+** M2: Linux — AgentHarborFS branch-create must launch the FUSE host on demand and overlay the requested path
    :PROPERTIES:
    :status: planned
    :depends_on: M0
    :complexity: medium
    :END:
-   Per the Linux issue: =ah branch create --fs-snapshots agentharborfs= requires
-   the workspace already inside an AgentHarborFS FUSE mount. Decide (with the
-   operator — scope) whether to mount on demand for an arbitrary path (ZFS/Btrfs
-   parity) or formalise the staging step with an actionable error. ZFS stays the
-   proven Linux default meanwhile.
+   NOT a scope decision — the spec decides it. =specs/AgentHarborFS/AgentHarborFS.md:23=
+   says the source repo "does not need to 'live inside' any platform's mount" and
+   the FUSE host is "launched on demand" (Auto-Daemonization), overlaying the path
+   as the lower layer (=:11=, =:39–40=, =Branch-Directory-Architecture.md:77=). So
+   the observed "control file not found … Ensure the path resides inside the
+   mounted filesystem" is a **defect**: the Linux provider probes for a
+   pre-existing mount and bails instead of mounting on demand. ZFS stays the proven
+   Linux default meanwhile.
 
 *** Deliverables
-    - [ ] Scope decision (operator): mount-on-demand for an arbitrary path vs a
-      documented staging step with an actionable error.
-    - [ ] Implement the chosen path in the AgentHarborFS Linux provider
+    - [ ] On a branch-create over an arbitrary path, auto-launch the user-mode FUSE
+      host (=specs/Auto-Daemonization.md=) and overlay the requested path as the
+      lower layer, rather than probing for a pre-existing mount and bailing
       (=crates/ah-fs-snapshots/src/agentharborfs.rs= control-file probe).
-    - [ ] Actionable error / docs when the path is not inside an AgentHarborFS
-      mount (parity with the ZFS/Btrfs clone-in-place semantics or the staging
-      instruction).
+    - [ ] A clear, actionable error only for genuine failures (host cannot launch,
+      FUSE unavailable), never "stage your path inside a mount first".
 
 *** Verification
-    - [ ] A Linux branch-create of an arbitrary home path either succeeds
-      (mount-on-demand) or fails with the actionable staging guidance.
+    - [ ] =ah branch create --fs-snapshots agentharborfs --cwd <arbitrary path>= on
+      a Linux host with no pre-existing AgentHarborFS mount succeeds (provider
+      =agentharborfs=, path preserved), launching the host on demand.
     - [ ] ZFS remains the default and is unaffected.
 
 ** M3: Windows — reachability from the campaign host, then WinFSP branch-create
    :PROPERTIES:
-   :status: blocked
+   :status: in_progress
    :depends_on: M0
    :complexity: medium
    :END:
-   =eli-gpu-laptop= is up (answers from =m1-mini=) but every name resets from
-   =gpu-server-002= (=eli-gpu-laptop=, =.local= → =192.168.100.31=, =.home.arpa=
-   → =10.100.0.5=): a gpu-server-002 → eli path/ssh-config connectivity issue
-   (recorded against =stow/ssh/.ssh/config=). Drive the Windows WinFSP dogfood
-   from the =m4=/=m1-mini= bastion per main-manager.md §5b, then exercise
-   =ah branch create --fs-snapshots agentharborfs= (WinFSP) there.
+   Driven from the =m4= bastion (operator-approved, 2026-11-08). The originally
+   designated host =eli-gpu-laptop= is unreachable from =m4= too (all names), so
+   it is genuinely down — the leg ran on =eli-pc=, an equivalent reachable Windows
+   host with =ah= installed. The WinFSP branch-create blocker is identified and
+   filed: like macOS/Linux, it is a setup/packaging prerequisite, not a
+   branch-semantics bug.
 
 *** Deliverables
-    - [ ] Reach =eli-gpu-laptop= for the dogfood (from the =m4=/=m1-mini= bastion,
-      per §5b) or resolve the =gpu-server-002 → eli= ssh-config connectivity issue
-      (dotfiles =issues/2026-11-06-eli-gpu-laptop-unreachable-from-gpu-server-002-every-name-and-address-resets.md=).
-    - [ ] Exercise =ah branch create --fs-snapshots agentharborfs= (WinFSP) on the
-      Windows host and record the result in the dogfood-notes channel.
+    - [X] Reach a Windows host for the dogfood from the =m4= bastion. =eli-pc= is
+      reachable from =m4= on =eli-pc= / =.home.arpa= / =.local=; =eli-gpu-laptop=
+      and =win-ci-bare-001= are unreachable from =m4= (eli-gpu-laptop was the
+      originally designated host; it is down, so the leg moved to =eli-pc=).
+    - [X] Exercise =ah branch create --fs-snapshots agentharborfs= (WinFSP) on the
+      Windows host and record the result — done on =eli-pc=; recorded in the
+      dogfood-notes channel and filed as an agent-harbor issue.
+    - [ ] Fix the WinFSP host-binary discovery/packaging defect so an installed
+      =ah= can create an AgentHarborFS/WinFSP branch (issue
+      =issues/2026-11-08-ah-branch-create-agentharborfs-on-windows-cannot-find-the-winfsp-host-binary-because-it-is-searched-only-under-the-branched-repos-target-dir.org=).
 
 *** Verification
-    - [ ] A WinFSP branch-create either succeeds (provider =agentharborfs=, path
-      preserved) or produces a recorded finding/issue.
-    - [ ] Blocked until reachability is established; the connectivity issue is
-      filed and linked.
+    - [X] A WinFSP branch-create produced a recorded finding/issue (2026-11-08,
+      =eli-pc=, =ah 0.6.16-dev=): =ah health= ranks AgentHarborFs primary
+      (score 80, "WinFsp-backed AgentHarborFS available … host lazy-spawned on
+      first use"), but =ah branch create --fs-snapshots agentharborfs= fails with
+      "locating agentharborfs-winfsp-host.exe: … not found under …\<repo>\target …
+      Build it with: cargo build --release -p agentharborfs-winfsp-host".
+      =locate_host_binary()= (=crates/ah-fs-snapshots/src/winfsp_host.rs:862-923=)
+      searches only the *branched repo's* =target/<profile>=, never beside the
+      installed =ah.exe= or on PATH — so an installed =ah= can never find it, and
+      the health "available" is a false positive. Filed; cross-referenced to the
+      macOS daemon + Linux mount siblings.
+    - [ ] A WinFSP branch-create SUCCEEDS (provider =agentharborfs=, path
+      preserved) once the host-binary discovery/packaging is fixed (M4).
+
+** M4: Windows — make the WinFsp host binary discoverable for an installed ah (BLOCKING, interim)
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: M3
+   :complexity: medium
+   :END:
+   The M3 blocker as an interim milestone (per main-manager.md D1): an installed
+   =ah= cannot create an AgentHarborFS/WinFsp branch because the host helper is
+   undiscoverable. Scenario-first, implementer + adversarial reviewer, land on
+   =agents=, verify on =eli-pc= via the =m4= bastion (build on =eli-pc=, a Windows
+   host — NOT on =m4=, whose disk is tight).
+
+   Root cause (grounded 2026-11-08): =detect_workspace_root()=
+   (=crates/ah-fs-snapshots/src/winfsp_host.rs:925-938=) walks up from
+   =current_exe()= for a =Cargo.lock=, and for an installed =ah= (no source tree)
+   **falls back to =current_dir()=** — the branched repo — so
+   =locate_host_binary()= (=:862-923=) searches =<branched-repo>/target/<profile>=
+   and never beside the installed =ah.exe=. The module is
+   =#[cfg(target_os = "windows")]= (=lib.rs:61=), so its tests are Windows-only.
+
+*** Deliverables
+    - [X] **Scenario first.** Windows-only unit tests for the extracted pure helper
+      =find_host_binary= (=crates/ah-fs-snapshots/src/winfsp_host.rs=): one places
+      the host beside a stub exe dir with NO host under the cwd target roots and
+      asserts it is found (fails against the old search order, passes with the fix);
+      others assert build-root precedence, the =None= case, and the exe-dir profile
+      fallback.
+    - [X] Extend =locate_host_binary= to also search =parentDir(current_exe())= and
+      =<that>/<profile>=, keeping =CARGO_TARGET_DIR= / =<workspace>/target= first for
+      dev/source use; the =bail!= lists every root searched.
+    - [X] Windows CLI packaging already ships =agentharborfs-winfsp-host.exe= beside
+      =ah.exe= (=scripts/stage-windows-cli-binaries.py= ARTIFACTS;
+      =electron-builder.yml=). The installed-CLI gap was the **dotfiles installer**:
+      =home-switch.ps1= =Ensure-AgentHarborCli= copied only =ah.exe= — fixed to also
+      copy the host binary from beside =AH_BIN= (dotfiles =77cb5f1=).
+    - [X] =ah health='s AgentHarborFs probe now calls =locate_host_binary()=: score
+      80 + resolved path when found, degraded score 5 + actionable note when not
+      (=crates/ah-fs-snapshots/src/agentharborfs.rs=), instead of the unconditional
+      =score 80= "available".
+
+*** Verification
+    - [X] Adversarial review completed — **LAND-WITH-NITS, no required changes**.
+      Independently verified (the Linux compiler cannot, the module being
+      Windows-only): search-order precedence + no dev regression, the unit tests
+      genuinely discriminate the fix from the old order, graceful health
+      degradation (no panic), the bundling claim, and all compile-level details
+      (signatures/coercions/=pub(crate)=/=bail!= format/=.parent()= Option) +
+      rustfmt-clean. Three non-blocking nits left as-is.
+    - [X] Landed on =agents= (=2b5b09de184=) after the clean review.
+    - [-] **On-host eli-pc verification BLOCKED on credentials (§5b).** eli-pc can
+      build (cargo 1.98.1 + =x86_64-pc-windows-msvc= target + ~855 GB free on =M:=),
+      but the detached =git fetch= of the fix branch fails non-interactively:
+      "could not read Username for https://github.com: terminal prompts disabled".
+      Fetching the branch on eli-pc needs credentials the detached bastion-driven
+      process cannot supply — the operator's credentials step. Verify instead via
+      the =agents=→=dev= promotion CI (it compiles + tests the Windows target) or an
+      on-eli-pc session where git auth is present (fetch, then
+      =cargo test -p ah-fs-snapshots find_host_binary= + the E2E branch-create).

@@ -23,6 +23,7 @@ import { FeedbackBadge } from './FeedbackBadge.js';
 import { PriorityChip, WarmthChip } from '../../inbox/InboxChips.js';
 import { Icon } from '../../common/Icon/index.js';
 import { MilestoneProgressBar } from '../../task-details/MilestoneProgress.js';
+import { SessionUpgradeBadges } from '../../common/SessionUpgradeBadges.js';
 
 /** The status pill's colours: the TaskCard's, by the family a status belongs to. */
 function statusPillClass(status: string): string {
@@ -78,7 +79,8 @@ export const SessionCardView = (props: SessionCardViewProps) => {
   const agentStopped = () =>
     Boolean(props.awaitingInput) ||
     props.sessionStatus === 'paused' ||
-    props.sessionStatus === 'stopped';
+    props.sessionStatus === 'stopped' ||
+    props.sessionStatus === 'interrupted';
 
   // The card's surface follows what the person has to do about it.
   const surfaceClass = () => {
@@ -172,6 +174,10 @@ export const SessionCardView = (props: SessionCardViewProps) => {
           </span>
         </Show>
 
+        {/* Live Upgrades: reconnecting after a daemon restart, and the
+            upgrade state `ah session list` prints in its UPGRADE column. */}
+        <SessionUpgradeBadges state={props.upgradeState} />
+
         {/* Inbox Prioritization M5: the priority chip (not for normal), and the
             cache's state while the agent is stopped, the only time it ages
             (specs/Inbox-Prioritization.md § "Inbox Items"). */}
@@ -233,6 +239,27 @@ export const SessionCardView = (props: SessionCardViewProps) => {
         class="mb-1.5 flex min-w-0 flex-wrap items-center gap-1 pl-5 text-[10px] text-muted"
         data-testid="session-card-meta"
       >
+        <Show when={props.handle}>
+          {handle => (
+            <>
+              <span
+                class={`min-w-0 max-w-full truncate font-mono text-secondary ${
+                  handle().superseded ? 'line-through opacity-70' : ''
+                }`}
+                title={
+                  handle().superseded
+                    ? `${handle().text} (this session no longer holds this handle)`
+                    : handle().text
+                }
+                data-testid="session-handle"
+                data-superseded={handle().superseded ? 'true' : 'false'}
+              >
+                {handle().text}
+              </span>
+              <span class="mx-0.5">·</span>
+            </>
+          )}
+        </Show>
         <span class="truncate text-secondary">{props.repoName}</span>
         <Show when={props.branch}>
           <span class="mx-0.5">·</span>

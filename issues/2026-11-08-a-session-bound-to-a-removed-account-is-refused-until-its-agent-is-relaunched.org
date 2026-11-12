@@ -1,0 +1,277 @@
+#+TITLE: A session bound to an account the operator removed is refused on every tunnel until its agent is relaunched
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-08
+  :observed_in: the fleet remote proxy (=llm-api-proxy serve-remote=, systemd user unit =agent-harbor-llm-proxy=) after the operator removed three organization-refused Claude accounts from its pool, and the device relays of the sessions bound to them
+  :area: crates/llm-api-proxy/src/remote/server.rs (connection_injection), crates/llm-api-proxy/src/remote/injection.rs (RemoteAccounts::credential_for, resolve_selection, named_serving_account, alternate_for), crates/llm-api-proxy/src/remote/relay.rs (refusal_names_an_unusable_capture_session, RelayInner::reopen_after, forward_to_remote, the credential shim link)
+  :related: [[file:2026-11-07-an-organization-that-disabled-claude-code-subscription-access-strands-sessions-on-its-accounts.org][the organization refusal]], [[file:2026-11-08-a-stalled-device-token-verifier-closes-the-capture-sessions-of-valid-tokens.org][a stalled verifier closes capture sessions]], [[file:../specs/LLM-Request-Capture.md::#### LRC-AREQ5: A relay whose capture session was closed opens a new one and retries][LRC-AREQ5]]
+  :END:
+
+  The operator removed three Claude accounts whose organization had refused
+  their subscription login from the fleet proxy's pool. Every running agent
+  whose capture session was bound to one of them then failed every provider
+  request: the proxy refuses each =CONNECT= of such a session =403=
+  =remote_proxy_account_not_found=, the agent shows =ERR_PROXY_TUNNEL=, and
+  only a relaunch (a new capture session, bound by selection to an account
+  that exists) recovers it.
+
+  Neither side recovers by itself. The proxy resolves a bound session's
+  account by name on every =CONNECT= and refuses when the name is gone,
+  without the re-selection it does for an unhealthy or limited account. The
+  relay re-registers (LRC-AREQ5) only after
+  =remote_proxy_capture_session_expired= or =_rejected=, so it passes this
+  refusal to the agent unchanged, hundreds of times.
+
+* Observed
+
+  As reported by the operator: a device's =relay-tunnels.jsonl= shows
+  =refused=, code =remote_proxy_account_not_found=, hundreds of times (for
+  one session, 270 refusals, the latest at 09:20:44Z); the agent sees
+  =ERR_PROXY_TUNNEL= and recovers only on relaunch.
+
+  Read-only greps on 2026-11-08 (refusal lines and counts only; no header,
+  token or state file was printed):
+
+  - *The proxy's journal* (since 2026-11-07 18:00Z): 777 lines =refused a
+    request: no upstream credential ... code="remote_proxy_account_not_found"
+    error=the proxy host has no claude account named ...=, the first at
+    02:50:50Z, between 60 and 184 an hour from then on. All 777 come from
+    that one site, =connection_injection= in =server.rs= (the =CONNECT=
+    refusal). None is an in-tunnel refusal (=refused a proxied request=).
+    They name 4 capture sessions on 3 devices.
+  - *One device's relay log* (a Claude session, launch directory
+    =request-capture/claude/<session>/=): 298 lines =CONNECT
+    api.anthropic.com:443=, =route=remote_proxy=, =outcome=refused=,
+    =status=403=, =code=remote_proxy_account_not_found=, from 02:53:03Z to
+    09:24:54Z, about 20 an hour and 141 in the 09:00Z hour. It has *no*
+    =capture_session_reopened= or =capture_session_reopen_failed= line. The
+    only tunnels it opened after the first refusal were to the hosts the
+    relay routes directly (=route=device=).
+  - That launch directory holds =capture-session-request.json= (so the
+    launching =ah= carries LRC-AREQ5, =bda8084e0=). Its =request= has only
+    =agent= and =ah_session_id=: *no =account=, no =associated_account=*. Its
+    =placeholder= has shape =claude-oauth-token=, which has no fields.
+
+  Not verified:
+  - that this relay log is the session the operator reported. It had 6
+    refusals in the 09:20Z minute, not 270, so the report may be about
+    another device's session;
+  - that the relay *binary* of that launch carries =bda8084e0=. The request
+    file suggests so, but the relay would not log a reopen for this code
+    either way;
+  - when the accounts were removed, and why these sessions were still bound
+    to them. The organization-refusal rule switches a session off such an
+    account at its first refused request. These sessions may have been idle
+    since then, or had no alternate at that moment;
+  - whether any session of the 4 was named (=--account=).
+
+* Expected
+
+  The governing text does not cover an account that disappears under a live
+  session. What it does say:
+
+  - [[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]]
+    § Which account a session gets, step 1: "A named account (=account=). It
+    must exist in the proxy host's registry for the agent
+    (=remote_proxy_account_not_found=) [...] and is *never switched* at
+    runtime". Step 2: "The proxy's own affinity record for =(agent,
+    ah_session_id)= [...] when that account is still an active, permitted,
+    servable account of the agent". So a removed account is skipped by the
+    affinity step, and an unnamed re-registration is bound to another
+    account by scored selection.
+  - The same spec, § Affinity: "A capture session is bound to one account for
+    its lifetime; a runtime switch re-binds it." and "A relay that opens a
+    new capture session after its old one expired [...] carry the same AH
+    session id, so they land on the same account (step 2)."
+  - The same spec, § Account health, What each state does, *Unhealthy*: "a
+    session bound to it is switched to a permitted alternate before its next
+    request is sent (=account_switched=, reason =account_unhealthy=)". A
+    removed account is beyond unhealthy: it never serves again.
+  - [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]] §
+    Remote proxy service, Credential injection: =remote_proxy_account_not_found=
+    is among the refusals that "the proxy decides from the proxy host's own
+    registry and configuration [and that are] final and answered =403=". The
+    same section's LRC-AREQ5 reopens only on
+    =remote_proxy_capture_session_expired= ("the session was closed") or
+    =remote_proxy_capture_session_rejected= ("the proxy does not know the
+    session").
+  - [[file:../specs/Account-Selection-Test-Strategy.md][Account-Selection-Test-Strategy.md]]
+    =SEL-P-L17=, Removal safety (the local planner): "after an account is
+    removed, disabled or expired: [...] no request waits on it; its live
+    sessions continue".
+
+  "Final" in Q111 means that retrying the same request changes nothing until
+  an operator acts. Here the operator /has/ acted, by removing the account,
+  and the unnamed session was never tied to that account by anyone's
+  choice. So the refusal is final for the binding, not for the session. What the operator expects, and the spec does
+  not yet say:
+
+  - an unnamed session whose account is removed from the pool continues on
+    another permitted account without a relaunch, like a session whose
+    account became unhealthy;
+  - a named session (=--account=) is not moved: its refusal stays
+    =remote_proxy_account_not_found=, as step 1 says;
+  - when no permitted account is left, the agent gets a refusal that names
+    that cause (=remote_proxy_no_account=, or a policy refusal), not an
+    endless series of =account_not_found= refusals with no explanation.
+    Retries stay bounded and spaced, so they do not hammer the proxy.
+
+  This needs a new decision, proposed as Q118 below.
+
+* Where to look
+
+  1. *Where the code is emitted.* =InjectionError::AccountNotFound= is built
+     only in =named_serving_account= (=injection.rs=), called from
+     =resolve_selection= (a bound session's account) and from =ranked= (a
+     named capture-session request). A bound session reaches it on three
+     paths:
+     - the =CONNECT=: =connection_injection= (=server.rs=) calls
+       =RemoteAccounts::credential_for=. When the session has a bound
+       account, that calls =source.resolve(&session.selection())= with no
+       fallback, and maps the error to =Refusal::injection=, which answers
+       =403= before the tunnel opens. This is the observed path.
+     - inside a tunnel: =ConnectionInjection::current_credential= resolves
+       again only when another connection switched the session's binding.
+       A tunnel opened before the removal keeps its cached credential, so
+       an in-tunnel =403= =account_not_found= needs a switch onto an
+       account that was then removed. It is possible, but not observed.
+     - the auth host (=auth_host.rs=, held-login refresh answers): it
+       resolves the bound account the same way, inside a tunnel.
+     The relay sees only the =CONNECT= refusal; in-tunnel answers are inside
+     the agent's TLS session.
+  2. *Why the proxy does not move the session.* =credential_for= selects an
+     account only for a session that has none (one recorded before
+     proxy-side selection). The unhealthy and limited switches
+     (=skip_known_limited=, =alternate_for=, =switch_to=) run on a forwarded
+     request, after the =CONNECT= has succeeded, which a removed account
+     never reaches.
+  3. *Why the relay does not re-register.*
+     =refusal_names_an_unusable_capture_session= (=relay.rs=) matches only
+     =403= with =CaptureSessionError::Expired= or =Rejected=, in
+     =forward_to_remote= and in the credential shim link.
+  4. *Whether re-registration would pick another account.* The observed
+     request file pins no account, and the proxy's affinity step skips an
+     account that is no longer permitted. The replayed request would
+     therefore be bound by scored selection to an existing account, and
+     would not loop on the removed one. Two exceptions:
+     - a named launch (=account= in the request) would be refused
+       =remote_proxy_account_not_found= again. Step 1 forbids switching it,
+       so the relay must not re-register it (or must not drop the pin);
+     - =reopen_after= discards a new session whose =placeholder= descriptor
+       differs from the first. That is harmless for =claude-oauth-token=,
+       which has no fields. A =claude-ai-oauth= held login differs whenever
+       =subscription_type=, =rate_limit_tier= or =scopes= differ, and a
+       =codex-chatgpt= login differs by =account_id= for every other
+       account. Those sessions would stay stranded, with a named
+       =capture_session_reopen_failed= line. The proxy's own runtime switch
+       (=alternate_for=) does not compare descriptors.
+  5. *Bounds today.* LRC-AREQ5 limits a relay to one capture-session request
+     every 10 s and one repetition per =CONNECT=. When the proxy refuses the
+     request itself (=403= =remote_proxy_no_account= once no account is
+     left), the relay passes on the /original/ refusal
+     (=account_not_found=), not the reason the re-registration failed, and
+     tries again every 10 s for as long as the agent keeps connecting.
+  6. *Related states.* A disabled account (=remote_proxy_account_inactive=)
+     strands a session the same way, and so does an account whose
+     credential moved to another device (a metadata entry, also
+     =account_inactive=). It is not observed here. An /unhealthy/ account
+     does not strand a session: its =CONNECT= is served and the session is
+     switched before the first request is sent (=skip_known_limited=).
+
+* Proposed fix
+
+  *Spec first:* decision Q118 in =specs/Remote-LLM-Proxy.md= § Decisions.
+  The normative text goes in =Remote-LLM-Proxy-Account-Selection.md= (§
+  Which account a session gets, § Runtime switching) and in LRC-AREQ5 of
+  =LLM-Request-Capture.md=. Two places can carry the fix, and the decision
+  has to choose one or both:
+
+  - *A. The relay re-registers* (as directed). =remote_proxy_account_not_found=
+    becomes a trigger for LRC-AREQ5, alongside =_expired= and =_rejected=.
+    This holds only when the replayed request names no =account=: a named
+    session keeps the refusal. The bounds stay as they are. When the
+    re-registration is refused =403= (=remote_proxy_no_account=, a policy
+    refusal), the agent gets /that/ refusal, which names the cause. The
+    relay then waits longer between requests after each such refusal
+    (10 s, doubling to at most 5 min, reset by a session it uses). It never
+    drops the pin, and it changes nothing in =ah=. Its limit: it reaches
+    only relays rebuilt with the fix, so the agents stranded now still need
+    one relaunch.
+  - *B. The proxy re-binds.* In =credential_for=, when an /unnamed/
+    session's bound account is no longer in the registry, the proxy switches
+    it to a permitted alternate (=alternate_for=, excluding the removed
+    account) before answering the =CONNECT=. It re-binds the session and
+    its affinity record and logs =account_switched= with a new reason,
+    =account_removed=, the way an unhealthy account is switched. With no
+    alternate, the =CONNECT= is refused =403= =remote_proxy_no_account=,
+    with a message that names the removed account. A named session keeps
+    =account_not_found=. This also covers the in-tunnel and auth-host paths,
+    guest relays, and every relay already deployed: the sessions stranded
+    now heal when the proxy alone is redeployed. It inherits the runtime
+    switch's indifference to the placeholder descriptor.
+
+  Recommendation: B, plus A's change that the agent gets the
+  re-registration's own refusal (a smaller relay change that names the cause
+  for any refused reopen). Whether =remote_proxy_account_inactive= is treated
+  the same way is part of the decision. It is the same stranding, but it is
+  not observed, so it is listed and not assumed.
+
+  *Scenario test* (=crates/llm-api-proxy/tests/=, the real =serve-remote=
+  process and a device relay, with a simulated provider): bind a session to
+  an account and serve one request. Remove that account the way the operator
+  does (=ah credentials remove= against the test's store). The next request
+  through the relay must then succeed on another account, and a session
+  with no account left must get the named refusal while the relay's
+  requests stay within its bound. It is falsified by removing the new
+  mapping (and the named-session exemption, if one is added).
+
+* Not covered by the proposal
+
+  - The organization refusal itself, and why these sessions were still on
+    the refused accounts (the related issue).
+  - Agents already stranded before a relay-side fix is deployed (option A
+    alone): they need one relaunch.
+
+* Fix
+
+  Decision Q118 (decided by the fleet's main-manager on 2026-11-08): option
+  B, plus the relay's handling of a refused re-registration. Disabled
+  accounts are included. The status stays open until the fleet runs it.
+
+  - *Spec.* [[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]]
+    has a new section, "A session whose account leaves the pool". The
+    runtime-switching and account-health sections refer to it, and Q118 is
+    in § Decisions. LRC-AREQ5 of
+    [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]] covers
+    the relay's back-off and the cause it passes on. Q118 is also a row of
+    § Decisions in [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]],
+    and that spec's switching counters gain two reasons.
+  - *Proxy.* =RemoteAccounts::bound_credential= (=injection.rs=) resolves a
+    session's bound account. On =account_not_found= or =account_inactive=,
+    an unnamed session is re-bound to the account that scored selection
+    picks for its policy, leaving out the lost account and the affinity
+    hint (=rebind_lost=). A limited account may be picked. The re-binding
+    happens under the selection lock and is recorded as =account_switched=
+    with reason =account_removed= or =account_inactive=. It applies on the
+    =CONNECT= (=credential_for=), on a connection whose session another
+    connection switched (=current_credential=), and on auth hosts
+    (=AuthHostHooks= now resolves through =RemoteAccounts=). When no account
+    is left, the proxy answers =403= =remote_proxy_no_account=, naming the
+    lost account (=InjectionError::BoundAccountLost=). A named session keeps
+    its own refusal.
+  - *Relay.* =reopen_after= (=relay.rs=) passes the proxy's refusal of its
+    capture-session request on to the agent, and repeats it until the next
+    request. The relay backs off between requests (=ReopenBackoff=: 10 s,
+    doubling after each failure up to 5 min, back to 10 s once a tunnel
+    opens). =remote_proxy_account_not_found= does not trigger a
+    re-registration.
+  - *Tests.* =crates/llm-api-proxy/tests/remote_account_loss.rs= runs the
+    real =serve-remote= with the production relay in front of it, and
+    covers a removed account, an inactive account, a named session, and the
+    case where no account is left: the cause the agent gets, the spacing of
+    the back-off, and its reset. There are also unit tests in
+    =injection.rs= and =relay.rs=, and
+    =device_relay_passes_the_refusal_on_when_no_new_capture_session_opens=
+    is updated for the new cause.

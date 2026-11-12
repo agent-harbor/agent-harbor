@@ -141,6 +141,16 @@ characters; anything else is refused before the launch starts. A launch without
 it has no description, here or on a server: none is derived from the working
 directory or the prompt.
 
+**Which name.** `--name <NAME>` gives the session its name, the slug its
+handle is made of ([Session-Handles.md](../Session-Handles.md)). Without
+`--name` the session is given a generated name (`brisk-otter-42`). The name
+must match SH-AREQ2 (lowercase, at most one inner `@`, at most 64 characters).
+Anything else is refused before the launch starts, and the name is never
+rewritten. A name held by another live session of the same scope is refused,
+and the refusal names that session, unless `--replace` is also given; then the
+handle moves to the new session. The name and the description are independent:
+neither is derived from the other.
+
 ### ah session priority
 
 ```text
@@ -352,6 +362,13 @@ OPTIONS
                          the terminal it ran in shows the run from now on.
                          Conflicts with --running, --split and --title. Attaching
                          does not restart the session's own process.
+  --check-viewer <STATE_FILE>, --resume-viewer <STATE_FILE>
+                         Internal, hidden: the two halves of an in-place viewer
+                         upgrade, run by the old viewer in the new build
+                         (Live-Upgrades.md § Viewer Upgrades). --check-viewer
+                         follows the session the state names, prints `ready`
+                         and exits; --resume-viewer becomes the viewer the state
+                         describes, its duties included, and removes the file.
   --token <TOKEN>        Capability token, when the id names a session shared
                          from outside your fleet. Alias: `--st`. Not accepted
                          with --split or --running (see PLACEMENT).
@@ -583,8 +600,11 @@ DESCRIPTION
   assembles its report when it registers its session, before its recorder
   starts, and settles it when the agent ends, exactly as a detached launch
   does: the same report, carrying the outcome (`succeeded`; `failed` for a
-  non-zero exit, including an agent ended by a signal; `cancelled` after an
-  operator's stop) and the failure text, and one `session.finished` published
+  failure the launch observed itself; `interrupted` for a non-zero exit no
+  stop explains, an agent ended by a signal the launch did not send, and a
+  launch that received `SIGTERM` or `SIGHUP`; `stopped` after an operator's
+  stop; operator decisions of 2026-11-12,
+  [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12)) and the failure text, and one `session.finished` published
   on the session's queue. Holding the terminal is not a reason to publish
   nothing: the caller of a foreground launch may itself be an agent waiting on
   `ah agent monitor`.
@@ -1193,11 +1213,18 @@ OPTIONS
 ### ah session cancel
 
 ```text
-ah session cancel <SESSION_ID>
+ah session cancel <SESSION_ID> [--reason <TEXT>]
 
 DESCRIPTION
-  Cancel a running session.
+  Cancel and delete a session (DELETE /api/v1/sessions/{id}).
 ```
+
+Deleting is the only way to abandon a session, a stopped or interrupted
+one waiting in the inbox included: the inbox has no dismiss action. The
+`--reason` travels in the request; for a sub-session it is delivered to the
+agent that launched it, quoted as unverified text (the server does not know
+who typed it)
+([Session-Activity-States.md § Abandoning a session is deleting it](../Session-Activity-States.md#abandoning-a-session-is-deleting-it)).
 
 ### ah session files
 
@@ -1655,9 +1682,12 @@ Transport selection:
 
 - **Direct UDS (default).** The session socket is either given explicitly with
   `--session-socket <PATH>` or discovered under
-  `$XDG_RUNTIME_DIR/ah-sess/<short-session-id>/` (the per-execution socket is
-  `<execution-id>.sock`; `--id` disambiguates when several executions are
-  present, otherwise the most-recently-modified socket is used).
+  `$XDG_RUNTIME_DIR/ah-sess/<short-session-id>/` (without a runtime directory, as on
+  macOS, the per-user `/tmp/ah-sess-<uid>/<short-session-id>/`, created `0700`, and
+  refused when another account owns it; for a session an earlier build serves, the
+  shared `/tmp/ah-sess/<short-session-id>/` it used is searched next while it belongs
+  to the same user; the per-execution socket is `<execution-id>.sock`; `--id`
+  disambiguates when several executions are present, otherwise the most-recently-modified socket is used).
 - **Daemon tunnel (`--remote-via-daemon`).** Opens a tunnel through the local
   `ah server`'s control socket (requires `--id`; the daemon socket defaults to
   `$AH_DAEMON_SOCKET` or `--daemon-socket`). The daemon resolves the
@@ -1845,29 +1875,101 @@ Git per file. Agent-writable index flags and stat data cannot suppress inspectio
 Repository clean/process commands are never executed.
 
 **Capture cost.** The launch baseline covers every repository in the workspace,
-and the launch waits for it, so it costs about what `git status` costs in each
-repository plus hashing the files that differ from the index, never a read of
-every file. At launch the agent has not run, so the user's index is not
+so it costs about what `git status` costs in each repository plus hashing the
+files that differ from the index, never a read of every file. Untracked files
+that no ignore rule covers differ from the index too, so each one is read. The
+repositories are found and captured several at a time (at most eight), never
+one after another.
+
+**Launch wait.** A foreground `ah <agent>` launch waits for the baseline before
+it starts the agent, but only for the **launch wait**: 5 s by default, set by
+`AH_LAUNCH_BASELINE_WAIT_MS` in milliseconds (`0` does not wait; a value that is
+not a number is reported and the default used). A workspace of a few
+repositories is captured well within it. A campaign root that holds many
+checkouts is not: 965 repositories took up to 26 minutes, all of it before the
+agent started (issue #672). Every other launch still waits for the whole
+baseline: a detached launch, for one, is registered by a process that exits
+once its child runs, and the session is ended by another.
+
+When the wait runs out, the agent starts and the capture continues in the
+launching process:
+
+- **Pending marker.** Before it starts the capture, the launch stores a pending
+  marker in place of the baseline, naming the capturing process.
+  - While that process lives, the session's file and diff requests answer
+    `503 inspection_in_progress`.
+  - A process that would capture the baseline itself (the daemon recording a
+    session update) leaves the marker alone.
+  - If the capturing process ends before it publishes, or the capture fails,
+    those requests answer that the session's inspection is incomplete, with the
+    reason.
+- **After launch.** Every repository whose capture, or whose read of `HEAD` and
+  its ref tips, happens after the wait ran out is recorded as captured after
+  launch (`after_launch` in the host-stored manifest).
+  - Its "before" side may already hold the agent's first writes, so a change
+    the agent made there before the capture finished can be missing from the
+    session's diff.
+  - Commits the agent made before its ref tips were read count as existing
+    history, so they are not attributed to the session.
+  - Such a capture takes no blobs from the user's index, which the agent can
+    already write; it re-reads every file.
+  - Repositories captured within the wait are not affected.
+- **Logging.** The launch logs that it stopped waiting. The capture's summary
+  counts the repositories captured after launch.
+- **The session's end.** The launch's own end waits for the capture first, then
+  captures the end against the complete baseline. While it waits it logs that,
+  and tells the operator on stderr why the command has not returned. This
+  includes an end the operator asked for (`ah session stop`): the stop keeps
+  its status, and the launch still finishes the capture and records the end.
+- **An end from another process.** Ending the session from any other process
+  while the capture still runs, or after it was interrupted, records no end.
+  The attempt fails with that reason instead of finalizing an empty baseline.
+- **Owner check.** Whether the capturing process still lives is checked by its
+  pid (`kill(pid, 0)` on Unix, `GetExitCodeProcess` on Windows). A pid the
+  system has reused for another process reads as alive, so in that rare case
+  the session keeps answering `503` until that process ends too.
+
+At launch the agent has not run, so the user's index is not
 agent-written: a file whose current stat data (mtime, ctime, inode, owner and
-size) matches its stage-0 index entry, and which was not modified in the same
-tick the index was written, takes that entry's blob. The entry's
-assume-unchanged, skip-worktree and filesystem-monitor flags are ignored, so no
-flag can hide a change. Because capture records unconverted bytes and the index records
-Git's check-in conversion, the index blob is taken only when no clean filter or
-`working-tree-encoding` applies to the path and the blob's size equals the
-file's (Git's remaining check-in conversions, line endings and `ident`, only ever
-shrink content). Every other file is hashed. The user's index is read, never
-written. An overlapping in-place session's agent may have written that index;
-overlapping sessions already share attribution (below). The launch records the
-host fingerprints of the resulting baseline in the repository's object database as a blob whose id is kept in the host store
-beside the tree id and pinned by a private ref like the endpoints. Every later
-capture, in whichever process runs it, treats the index as agent-written and
-re-reads only files whose fingerprint differs from the recorded one; the blob
-is re-hashed and checked against the stored id before use, and a missing or
-altered blob only costs a full re-read. The launch logs that it is capturing
-the baseline, its progress at least every five seconds while it runs, and the
-number of files it hashed and reused, so an operator can tell a long capture
-from a hang. The end capture logs its start and duration likewise.
+size) matches its stage-0 index entry, and whose mtime is older than the index
+file's own (Git's racy-clean rule; for a split index, its main file), takes that
+entry's blob. The entry's assume-unchanged, skip-worktree and filesystem-monitor
+flags are ignored, so no flag can hide a change. Because capture records
+unconverted bytes and the index records Git's check-in conversion, the index blob
+is taken only when no clean filter or `working-tree-encoding` applies to the path
+and the blob's size equals the file's (Git's remaining check-in conversions, line
+endings and `ident`, only ever shrink content). Every other file is hashed. The
+user's index is read, never written.
+
+An earlier or overlapping in-place session's agent may have written that index,
+and an entry whose stat data was forged, or whose clean filter has since been
+removed from the path's attributes, changes what the baseline records for that
+file (the "before" side of its later diff). Avoiding this would take the full
+read this paragraph rules out, and `git status` trusts the same data. It cannot
+hide a change made during the session: every later capture re-reads a file whose
+fingerprint changed. Overlapping sessions already share attribution (below).
+
+The launch records the host fingerprints of the resulting baseline in the
+repository's object database as a blob whose id is kept in the host store beside
+the tree id and pinned by a private ref like the endpoints. Every later capture,
+in whichever process runs it, treats the index as agent-written and re-reads only
+files whose fingerprint differs from the recorded one; the blob is re-hashed and
+checked against the stored id before use, and a missing or altered blob only costs
+a full re-read. The launch logs:
+
+- how many repositories it found, and how long finding them took;
+- that it is capturing the baseline;
+- its progress, at least every five seconds while it runs;
+- the number of files it hashed and reused;
+- how long pinning the baseline's objects took.
+
+An operator can therefore tell a long capture from a hang. The end capture logs
+its start and duration likewise.
+
+These savings need the Unix stat fingerprint. Where it does not exist (Windows),
+capture reuses nothing and records no fingerprints, so every capture reads every
+file; see
+[the tracking issue](../../issues/2026-11-05-session-git-capture-reads-every-file-on-windows.org).
 
 Concurrent in-place sessions share attribution: both include changes made during
 their overlapping interval, regardless of which session wrote them. A session
@@ -2048,33 +2150,41 @@ When branching or forking an `agent_native` session discovered via federated sea
 local-only ideas tied to a terminal multiplexer or namespace launcher. They do
 not currently have REST endpoints or implemented top-level CLI commands.
 
-### Planned Changes: Session Aliases, Descriptions, and Questions
+### Planned Changes: Session Names, Descriptions, and Questions
 
-☐ **Aliases and descriptions.** `ah session new` (and every launcher sharing its
+☐ **Names and descriptions.** `ah session new` (and every launcher sharing its
 options) accepts:
 
 ```text
-  --alias <NAME>              Address this session as @NAME
+  --name <NAME>               The session's name, unique in its scope (Session-Handles.md SH-AREQ2)
+  --replace                   Take the name over from the live session holding it
   --description <TEXT>        One-line description shown by `ah session list`
   --prompt-mode <turn|fork>   How prompts from others are handled (default: turn)
-  --seed-from <ALIAS|ID>      Start with a fork of that session's history (`ah session new` only)
+  --seed-from <SESSION_ID>    Start with a fork of that session's history (`ah session new` only)
 ```
 
 ✓ `--description` is implemented (2026-10-31) for `ah session new` and every
 direct launcher, with `list` and `show` printing it; see
-[Which description](#ah-session-new). The rest of this item is planned.
+[Which description](#ah-session-new). `--name`, `--replace`, `ah session
+rename` and handle resolution are specified in
+[Session-Handles.md](../Session-Handles.md) and tracked by its milestone.
+The rest of this item is planned.
 
-An alias is unique among a workspace's sessions and is written `@NAME` wherever a
-`SESSION_ID` is accepted (`prompt`, `show`, `logs`, `attach`, `branch`, …). An
-argument beginning with `@` is always resolved as an alias; a session whose derived
-ID would begin with `@` is addressed by its `<repo>/<branch>` form. The server may
-re-point an alias atomically to a replacement session — persistent agents do this on
-rebuild — and records every binding change; `ah session show @NAME` names the current
-binding and when it was bound. `ah session list` gains `ALIAS` and `DESCRIPTION`
-columns and an `--alias <NAME>` filter. [Persistent agents](../Persistent-Agents.md)
-always have both, and `list` and `show` mark them "managed by practice <title>";
-`ah session pause` and `resume` work on them, while `stop` and `cancel` are refused
-with the owning practice named
+The handle replaces the alias this item first planned (Session-Handles.md D1,
+decided 2026-11-06). Every session has a name: the launch's `--name`, or a
+generated one. A name is unique among the live sessions of its scope, and
+together with the scope it is the session's **handle**, written
+`<qualifier>:<name>` in full and `@<name>` short. A handle is accepted wherever
+a `SESSION_ID` is (`prompt`, `show`, `logs`, `attach`, `branch`, …), resolved by
+the hub in the order SH-AREQ7 gives: an exact id, then a full handle, then a
+short handle, then an id prefix. An argument that begins with `@` is always a
+short handle. The server moves a handle atomically to a replacement session, as
+persistent agents need on rebuild, and records every move; `ah session show`
+names the session's handle and its history. `ah session list` gains a `NAME`
+column and a `--name <NAME>` filter. [Persistent agents](../Persistent-Agents.md)
+always have a name and a description, and `list` and `show` mark them "managed
+by practice <title>"; `ah session pause` and `resume` work on them, while `stop`
+and `cancel` are refused with the owning practice named
 ([Persistent Agents → Lifecycle](../Persistent-Agents.md#lifecycle)).
 
 `--seed-from` starts the new session from a fork of the named session's history at

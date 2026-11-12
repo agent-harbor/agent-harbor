@@ -194,8 +194,20 @@ pub enum KeyboardOperation {
     OpenBranchSwitcher,
 
     // Context Sidebar
-    /// Toggle the context files sidebar in the agent session view (F2)
+    /// Show the context breakdown (SVSB-AREQ3): the context sidebar in the
+    /// agent session view, the breakdown popup in the native view (F2)
     ToggleContextSidebar,
+
+    /// Show the session cost popup (`specs/Session-Viewer-Status-Bar.md`
+    /// § Cost popup, SVSB-AREQ6). No default binding: the cost and
+    /// spending-rate segments' clicks and the command palette open it.
+    ShowCostBreakdown,
+
+    /// Toggle the cost popup's **Show real cost** checkbox: which figure the
+    /// status row's cost and spending rate show, persisted as
+    /// `tui.status-bar.cost` (SVSB-AREQ6). No default binding: offered in
+    /// the command palette.
+    ToggleRealCost,
 
     /// Toggle between the native session viewer TUI and the Agent Activity UI
     /// at run time (Session-Viewer-UI-Extensions M2). Bound by default to F4 and
@@ -369,6 +381,8 @@ impl KeyboardOperation {
             KeyboardOperation::OpenRepositorySwitcher => "shortcut-open-repository-switcher",
             KeyboardOperation::OpenBranchSwitcher => "shortcut-open-branch-switcher",
             KeyboardOperation::ToggleContextSidebar => "shortcut-toggle-context-sidebar",
+            KeyboardOperation::ShowCostBreakdown => "shortcut-show-cost-breakdown",
+            KeyboardOperation::ToggleRealCost => "shortcut-toggle-real-cost",
             KeyboardOperation::ToggleAgentActivityUi => "shortcut-toggle-agent-activity-ui",
             KeyboardOperation::OpenViewSwitcher => "shortcut-open-view-switcher",
             KeyboardOperation::ShowExecutionFollower => "shortcut-show-execution-follower",
@@ -494,7 +508,9 @@ impl KeyboardOperation {
             KeyboardOperation::CloseSessionToDashboard => "Close session, return to dashboard",
             KeyboardOperation::OpenRepositorySwitcher => "Open repository switcher",
             KeyboardOperation::OpenBranchSwitcher => "Open branch switcher",
-            KeyboardOperation::ToggleContextSidebar => "Toggle context files sidebar",
+            KeyboardOperation::ToggleContextSidebar => "Show the context breakdown",
+            KeyboardOperation::ShowCostBreakdown => "Show the session cost",
+            KeyboardOperation::ToggleRealCost => "Show real cost",
             KeyboardOperation::ToggleAgentActivityUi => {
                 "Switch between native and Agent Activity UI"
             }
@@ -1012,6 +1028,9 @@ pub struct KeymapConfig {
     pub open_branch_switcher: Option<Vec<KeyMatcher>>,
     // Context Sidebar
     pub toggle_context_sidebar: Option<Vec<KeyMatcher>>,
+    // The cost popup and its checkbox (SVSB-AREQ6)
+    pub show_cost_breakdown: Option<Vec<KeyMatcher>>,
+    pub toggle_real_cost: Option<Vec<KeyMatcher>>,
     // Runtime native <-> Agent Activity UI switch (Session-Viewer-UI-Extensions M2)
     pub toggle_agent_activity_ui: Option<Vec<KeyMatcher>>,
     // Status-bar view switcher sub-menu + tool-execution follower (M3)
@@ -1460,6 +1479,11 @@ impl KeymapConfig {
                 KeyboardOperation::ToggleContextSidebar,
                 vec!["F2".to_string()],
             ),
+            // The cost popup and its checkbox have no default key
+            // (SVSB-AREQ6 names none): the segments' clicks and the command
+            // palette reach them.
+            KeyboardOperationDefinition::new(KeyboardOperation::ShowCostBreakdown, vec![]),
+            KeyboardOperationDefinition::new(KeyboardOperation::ToggleRealCost, vec![]),
             KeyboardOperationDefinition::new(
                 KeyboardOperation::ToggleAgentActivityUi,
                 vec!["F4".to_string()],
@@ -1699,6 +1723,8 @@ impl KeymapConfig {
             KeyboardOperation::OpenRepositorySwitcher => &self.open_repository_switcher,
             KeyboardOperation::OpenBranchSwitcher => &self.open_branch_switcher,
             KeyboardOperation::ToggleContextSidebar => &self.toggle_context_sidebar,
+            KeyboardOperation::ShowCostBreakdown => &self.show_cost_breakdown,
+            KeyboardOperation::ToggleRealCost => &self.toggle_real_cost,
             KeyboardOperation::ToggleAgentActivityUi => &self.toggle_agent_activity_ui,
             KeyboardOperation::OpenViewSwitcher => &self.open_view_switcher,
             KeyboardOperation::ShowExecutionFollower => &self.show_execution_follower,
@@ -1933,6 +1959,10 @@ impl KeymapConfig {
             KeyboardOperation::ToggleContextSidebar => {
                 self.toggle_context_sidebar.clone().unwrap_or_default()
             }
+            KeyboardOperation::ShowCostBreakdown => {
+                self.show_cost_breakdown.clone().unwrap_or_default()
+            }
+            KeyboardOperation::ToggleRealCost => self.toggle_real_cost.clone().unwrap_or_default(),
             KeyboardOperation::ToggleAgentActivityUi => {
                 self.toggle_agent_activity_ui.clone().unwrap_or_default()
             }
@@ -2113,6 +2143,8 @@ impl Default for KeymapConfig {
             open_repository_switcher: None,
             open_branch_switcher: None,
             toggle_context_sidebar: None,
+            show_cost_breakdown: None,
+            toggle_real_cost: None,
             toggle_agent_activity_ui: None,
             open_view_switcher: None,
             show_execution_follower: None,
@@ -2346,6 +2378,10 @@ impl Default for KeymapConfig {
                     KeyboardOperation::ToggleContextSidebar => {
                         config.toggle_context_sidebar = Some(matchers)
                     }
+                    KeyboardOperation::ShowCostBreakdown => {
+                        config.show_cost_breakdown = Some(matchers)
+                    }
+                    KeyboardOperation::ToggleRealCost => config.toggle_real_cost = Some(matchers),
                     KeyboardOperation::ToggleAgentActivityUi => {
                         config.toggle_agent_activity_ui = Some(matchers)
                     }
@@ -2554,6 +2590,75 @@ pub struct Settings {
 
     /// `editor` — the editor program name/path.
     pub editor: Option<String>,
+
+    // ── The session viewer's status row (`specs/Session-Viewer-Status-Bar.md`
+    // § Configuration) ──────────────────────────────────────────────────
+    /// `tui.status-bar.cost`: which figure the cost and spending-rate
+    /// segments show (default `"real"`; the cost popup's checkbox writes it).
+    pub status_bar_cost: Option<ah_llm_cost::session_cost::CostChoice>,
+
+    /// `tui.status-bar.cost-rate-window`: the spending rate's trailing window
+    /// in minutes, 1 to 5 (default 5; `specs/LLM-Request-Capture.md`
+    /// LRC-AREQ2 "Spending rate").
+    pub status_bar_cost_rate_window_minutes: Option<u64>,
+
+    /// The user configuration file the cost popup's checkbox writes
+    /// `tui.status-bar.cost` to: the resolved user file when the settings
+    /// were loaded from configuration ([`Settings::from_config`]), `None`
+    /// otherwise (the choice then lasts for the viewer's life only).
+    pub status_bar_config_path: Option<std::path::PathBuf>,
+}
+
+/// The `tui.status-bar` keys of the cost segments, read from the **user**
+/// configuration file alone (`specs/Session-Viewer-Status-Bar.md`
+/// § Configuration: "a repo or a session cannot set them"). A value of the
+/// wrong shape is ignored here; `ah config` reports it through the schema.
+pub fn status_bar_cost_settings(
+    user_config: &toml::Value,
+) -> (Option<ah_llm_cost::session_cost::CostChoice>, Option<u64>) {
+    let section = user_config.get("tui").and_then(|tui| tui.get("status-bar"));
+    let cost = section
+        .and_then(|section| section.get("cost"))
+        .and_then(toml::Value::as_str)
+        .and_then(ah_llm_cost::session_cost::CostChoice::parse);
+    let window = section
+        .and_then(|section| section.get("cost-rate-window"))
+        .and_then(toml::Value::as_str)
+        .and_then(parse_cost_rate_window);
+    (cost, window)
+}
+
+/// `"1m"` to `"5m"`: the spending-rate window's minutes.
+pub fn parse_cost_rate_window(value: &str) -> Option<u64> {
+    let minutes = value.trim().strip_suffix('m')?.parse::<u64>().ok()?;
+    (ah_llm_cost::session_cost::MIN_RATE_WINDOW_MINUTES
+        ..=ah_llm_cost::session_cost::MAX_RATE_WINDOW_MINUTES)
+        .contains(&minutes)
+        .then_some(minutes)
+}
+
+/// The dotted key the cost popup's **Show real cost** checkbox writes.
+pub const STATUS_BAR_COST_KEY: &str = "tui.status-bar.cost";
+
+/// Persist the cost popup's choice as `tui.status-bar.cost` in the user
+/// configuration file (`specs/Session-Viewer-Status-Bar.md` § Cost popup),
+/// through the one configuration writer, which keeps every other key and
+/// comment of the file.
+pub fn persist_status_bar_cost(
+    user_config_path: &std::path::Path,
+    choice: ah_llm_cost::session_cost::CostChoice,
+) -> anyhow::Result<()> {
+    config_core::writer::write_config_key(
+        user_config_path,
+        STATUS_BAR_COST_KEY,
+        toml::Value::String(choice.as_str().to_string()),
+    )
+}
+
+/// The user configuration file the status-row keys are read from and written
+/// to (the resolved user scope, as every other writer resolves it).
+pub fn user_config_path() -> std::path::PathBuf {
+    config_core::paths::resolve_user_config_path(&config_core::paths::system_config_path())
 }
 
 impl Default for Settings {
@@ -2593,6 +2698,9 @@ impl Default for Settings {
             editor_open_command: None,
             editor_placement: None,
             editor: None,
+            status_bar_cost: None,
+            status_bar_cost_rate_window_minutes: None,
+            status_bar_config_path: None,
         }
     }
 }
@@ -2792,7 +2900,31 @@ impl Settings {
             settings.workspace_terms_menu = Some(v);
         }
 
+        // `[tui.status-bar]` cost keys: the user file only.
+        settings.status_bar_config_path = Some(paths.user.clone());
+        if let Some(user) = std::fs::read_to_string(&paths.user)
+            .ok()
+            .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+        {
+            let (cost, window) = status_bar_cost_settings(&user);
+            settings.status_bar_cost = cost;
+            settings.status_bar_cost_rate_window_minutes = window;
+        }
+
         Ok(settings)
+    }
+
+    /// The figure the status row's cost segments show
+    /// (`tui.status-bar.cost`, default real).
+    pub fn status_bar_cost(&self) -> ah_llm_cost::session_cost::CostChoice {
+        self.status_bar_cost.unwrap_or_default()
+    }
+
+    /// The spending rate's window in minutes (`tui.status-bar.cost-rate-window`,
+    /// default 5).
+    pub fn status_bar_cost_rate_window_minutes(&self) -> u64 {
+        self.status_bar_cost_rate_window_minutes
+            .unwrap_or(ah_llm_cost::session_cost::MAX_RATE_WINDOW_MINUTES)
     }
 
     /// Get the number of activity rows, with default fallback

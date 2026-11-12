@@ -37,6 +37,8 @@ use ah_rest_api_contract::suggestions::SuggesterAuthority;
 use serde::Deserialize;
 use serde::de::{Deserializer, Visitor};
 
+pub mod spend_policy;
+
 /// The only schema version this crate understands.
 pub const SCHEMA_V1: &str = "ah.org-context.v1";
 
@@ -688,6 +690,7 @@ impl OrgContext {
                 description: r.description.clone(),
                 grants: r.grants.clone(),
                 projects: r.projects.clone(),
+                budget: None,
             })
             .collect();
 
@@ -3407,5 +3410,167 @@ founder = { monthly_usd = "unlimited" }
         assert_eq!(recorded.len(), 5);
         assert!(recorded.iter().all(|r| r.status == ProposalStatus::Pending));
         assert!(recorded.iter().all(|r| workspace.path().join(&r.artifact_path).is_file()));
+    }
+}
+
+#[cfg(test)]
+mod spend_policy_tests {
+    use crate::spend_policy::{SpendLayer, SpendLayerPolicy, SpendPins, resolve_spend_policy};
+    use ah_config_types::spend::SpendPolicyConfig;
+
+    /// Build one layer from authored `[spend]` TOML. A top-level `enforced` array
+    /// declares the layer's pins, as a layer document does. Pure config
+    /// resolution: no mocks, the real normaliser and merge run.
+    fn layer(layer: SpendLayer, toml_str: &str) -> SpendLayerPolicy {
+        let mut table: toml::Table =
+            toml::from_str(toml_str).expect("test fragment must be valid TOML");
+        let enforced: Vec<String> = table
+            .remove("enforced")
+            .map(|value| value.try_into().expect("enforced is a list of strings"))
+            .unwrap_or_default();
+        let config: SpendPolicyConfig = toml::Value::Table(table)
+            .try_into()
+            .expect("test fragment must be valid [spend] TOML");
+        SpendLayerPolicy {
+            layer,
+            ceilings: config.ceilings().expect("test fragment must normalise"),
+            pins: SpendPins::from_enforced(enforced.iter().map(String::as_str)),
+        }
+    }
+
+    #[test]
+    fn test_spend_policy_monotonic_layer_tightening() {
+        // Org DB pins monthly at $1000 and daily at $100. Repo and CLI layers are unpinned.
+        let org = layer(
+            SpendLayer::OrgDb,
+            "enforced = [\"spend.monthly_usd\", \"spend.daily_usd\", \"spend.per_campaign_tokens\"]\nmonthly_usd = 1000\ndaily_usd = 100\nper_campaign_tokens = 8_000_000\n",
+        );
+
+        // Vacuity guard: a lower cap is honoured, a higher one is refused with a pin diagnostic.
+        let tightened =
+            resolve_spend_policy(&[org.clone(), layer(SpendLayer::Repo, "monthly_usd = 500\n")]);
+        let monthly = &tightened.numeric["monthly_usd"];
+        assert_eq!(
+            monthly.value, 500_000_000,
+            "repo tightens the pinned $1000 to $500"
+        );
+        assert_eq!(monthly.set_by, SpendLayer::Repo);
+        assert_eq!(monthly.pinned_by, Some(SpendLayer::OrgDb));
+        assert!(
+            tightened.diagnostics.is_empty(),
+            "a tightening is not a refusal"
+        );
+
+        let widened =
+            resolve_spend_policy(&[org.clone(), layer(SpendLayer::Repo, "monthly_usd = 2000\n")]);
+        let monthly = &widened.numeric["monthly_usd"];
+        assert_eq!(
+            monthly.value, 1_000_000_000,
+            "an ancestor pin is never widened"
+        );
+        assert_eq!(monthly.set_by, SpendLayer::OrgDb);
+        assert_eq!(monthly.pinned_by, Some(SpendLayer::OrgDb));
+        assert_eq!(
+            widened.diagnostics.len(),
+            1,
+            "exactly one refusal: {:?}",
+            widened.diagnostics
+        );
+        let refusal = &widened.diagnostics[0];
+        assert_eq!(refusal.field, "monthly_usd");
+        assert_eq!(refusal.layer, SpendLayer::Repo);
+        assert_eq!(refusal.requested, "2000000000");
+        assert_eq!(refusal.kept, "1000000000");
+        assert_eq!(refusal.pinned_by, SpendLayer::OrgDb);
+
+        // Every window is checked, not only the one named in the vacuity guard.
+        let all_windows = resolve_spend_policy(&[
+            org.clone(),
+            layer(
+                SpendLayer::Cli,
+                "daily_usd = 150\nweekly_usd = 600\nper_campaign_tokens = 9_000_000\nper_branch_usd = 15\nper_branch_tokens = 2_500_000\n",
+            ),
+        ]);
+        assert_eq!(
+            all_windows.numeric["daily_usd"].value, 100_000_000,
+            "daily refused above the pin"
+        );
+        assert_eq!(all_windows.numeric["daily_usd"].set_by, SpendLayer::OrgDb);
+        assert_eq!(
+            all_windows.numeric["weekly_usd"].value, 600_000_000,
+            "unpinned weekly is set by CLI"
+        );
+        assert_eq!(all_windows.numeric["weekly_usd"].pinned_by, None);
+        assert_eq!(
+            all_windows.numeric["per_campaign_tokens"].value, 8_000_000,
+            "pinned tokens kept"
+        );
+        assert_eq!(all_windows.numeric["per_branch_usd"].value, 15_000_000);
+        assert_eq!(all_windows.numeric["per_branch_tokens"].value, 2_500_000);
+        assert_eq!(
+            all_windows.diagnostics.len(),
+            2,
+            "daily_usd and per_campaign_tokens refused: {:?}",
+            all_windows.diagnostics
+        );
+
+        // Two pins: the tighter one bounds the field, and the layer that set it is named.
+        let two_pins = resolve_spend_policy(&[
+            layer(
+                SpendLayer::System,
+                "enforced = [\"spend.daily_usd\"]\ndaily_usd = 200\n",
+            ),
+            org.clone(),
+            layer(SpendLayer::Cli, "daily_usd = 300\n"),
+        ]);
+        assert_eq!(
+            two_pins.numeric["daily_usd"].value, 100_000_000,
+            "org pin of $100 is tighter than system $200"
+        );
+        assert_eq!(
+            two_pins.numeric["daily_usd"].pinned_by,
+            Some(SpendLayer::OrgDb)
+        );
+
+        // Negative control: with no ancestor pin, a higher-priority unpinned override may raise a default.
+        let unpinned = resolve_spend_policy(&[
+            layer(SpendLayer::Repo, "per_branch_usd = 10\n"),
+            layer(SpendLayer::User, "per_branch_usd = 30\n"),
+        ]);
+        let per_branch = &unpinned.numeric["per_branch_usd"];
+        assert_eq!(
+            per_branch.value, 30_000_000,
+            "unpinned user override raises the repo default"
+        );
+        assert_eq!(per_branch.set_by, SpendLayer::User);
+        assert_eq!(per_branch.pinned_by, None);
+        assert!(unpinned.diagnostics.is_empty());
+
+        // Built-in defaults apply when no layer sets a threshold, and a pin keeps its mode.
+        assert_eq!(unpinned.numeric["soft_warn_percent"].value, 80);
+        assert_eq!(unpinned.numeric["hard_limit_percent"].value, 100);
+        assert_eq!(
+            unpinned.numeric["soft_warn_percent"].set_by,
+            SpendLayer::BuiltInDefault
+        );
+
+        let pinned_mode = resolve_spend_policy(&[
+            layer(
+                SpendLayer::OrgDb,
+                "enforced = [\"spend.unpriced_model_policy\"]\nunpriced_model_policy = \"allow_if_token_capped\"\n",
+            ),
+            layer(SpendLayer::Repo, "unpriced_model_policy = \"refuse\"\n"),
+        ]);
+        let mode = pinned_mode.unpriced_model_policy.expect("mode resolved");
+        assert_eq!(
+            mode.value,
+            ah_config_types::spend::UnpricedModelPolicy::AllowIfTokenCapped
+        );
+        assert_eq!(mode.pinned_by, Some(SpendLayer::OrgDb));
+        assert_eq!(
+            pinned_mode.diagnostics.len(),
+            1,
+            "the refused repo mode is reported"
+        );
     }
 }

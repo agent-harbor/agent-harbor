@@ -1,0 +1,51 @@
+#+TITLE: ah task create --schedule accepts no ISO 8601 duration, bare RRULE or natural-language spec
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-08
+  :observed_in: agent-harbor @ 5dcf2949f2e with the EP5 part A scheduler fix (enabled-practices branch)
+  :area: crates/ah-cli/src/scheduled_task.rs (schedule_spec_from_cli), crates/ah-cli/src/task.rs (TaskCreateArgs::run_schedule)
+  :END:
+
+* Observed
+
+  =schedule_spec_from_cli= classifies =--schedule <SPEC>= by prefix only:
+  =every:<SECS>= is an interval, =rrule:<RULE>= an RRULE, anything else a
+  cron expression. So =--schedule PT2H=, =--schedule "FREQ=WEEKLY;BYDAY=MO"=
+  and =--schedule "every weekday at 9am"= are each sent as a cron expression,
+  which the server refuses with =400 scheduled_task_schedule_invalid=.
+
+  Until 2026-11-08 =specs/CLI/task.md= § 2.1 "ah task --schedule" listed all
+  three forms as accepted and its examples used them, with the reserved short
+  flags (=--timezone=, =--jitter=, =--concurrency=, =--name=), an
+  =ah task --schedule= spelling (the command is =ah task create --schedule=)
+  and a =--delegated-agent= flag that =ah task create= does not have. The EP5
+  part A review corrected the section to the implemented forms and marked
+  these three as planned.
+
+* Expected
+
+  =specs/CLI/task.md= § 2.1 "ah task create --schedule" (planned forms):
+  ISO 8601 durations, a bare RRULE, natural-language hints. The parser
+  already has the pieces: =ah_scheduled_tasks_parser::interval::IntervalSpec=
+  parses ISO 8601 durations, and =parse_natural= (the
+  =manager.scheduled_task.parse_natural= tool) translates phrases.
+
+* Evidence
+
+  Read from source: the three-way =strip_prefix= in =schedule_spec_from_cli=.
+  No milestone covers it: =milestones/Scheduled-Tasks.milestones.org= S.8
+  lists only the =--schedule <SPEC>= flag and the short option names.
+
+* Suggested direction
+
+  Classify an unprefixed =<SPEC>= in order: an ISO 8601 duration
+  (=IntervalSpec::parse=, sent as =every_secs=), an RRULE (contains =FREQ==),
+  a cron expression, then a natural-language phrase through =parse_natural=,
+  refusing an ambiguous one with the candidates. Regression test: each form
+  creates the schedule kind it names against a real server.
+
+* Related
+
+  =milestones/Scheduled-Tasks.milestones.org= S.8 (the CLI surface).

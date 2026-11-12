@@ -229,6 +229,9 @@ pub struct InjectionClaimer {
     reader: InjectionReader,
     route: InjectionRoute,
     cache: std::sync::Arc<tokio::sync::Mutex<DatabaseCache>>,
+    /// When set, the claim and cursor moves on the database route go to the
+    /// daemon that owns the file ([`crate::queue_forward`]).
+    forwarder: Option<std::sync::Arc<dyn crate::queue_forward::QueueWriteForwarder>>,
 }
 
 /// What the database route keeps between phases.
@@ -254,7 +257,26 @@ impl InjectionClaimer {
             reader,
             route,
             cache: std::sync::Arc::default(),
+            forwarder: None,
         }
+    }
+
+    /// Make the claims and cursor moves of the database route through
+    /// `forwarder` (the daemon that owns the file), writing directly only when
+    /// it is unavailable.
+    #[must_use]
+    pub fn with_forwarder(
+        mut self,
+        forwarder: std::sync::Arc<dyn crate::queue_forward::QueueWriteForwarder>,
+    ) -> Self {
+        self.forwarder = Some(forwarder);
+        self
+    }
+
+    /// Whether the database route hands its claims to the daemon
+    /// ([`Self::with_forwarder`]); asserted by the call sites' tests.
+    pub fn has_forwarder(&self) -> bool {
+        self.forwarder.is_some()
     }
 
     /// The session's queue on the database route: `Ok(None)` while there is
@@ -282,6 +304,10 @@ impl InjectionClaimer {
         };
         match resolve_in(pool, org_id, session_id).await? {
             SessionQueueLookup::Found { queue, target, .. } => {
+                let queue = match &self.forwarder {
+                    Some(forwarder) => queue.with_forwarder(forwarder.clone()),
+                    None => queue,
+                };
                 cache.found = Some((queue.clone(), target.clone()));
                 Ok(Some((queue, target)))
             }

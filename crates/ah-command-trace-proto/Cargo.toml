@@ -22,3 +22,8 @@ shell-words = "1.1"
 # `shim_artifact::find_in_dir` is filesystem behaviour; its tests need a real
 # directory to scan.
 tempfile = { workspace = true }
+
+# `shim_artifact::loaded_image_paths`: `dl_iterate_phdr` (macOS declares its
+# dyld calls itself).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }

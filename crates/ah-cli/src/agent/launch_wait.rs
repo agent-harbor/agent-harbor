@@ -244,9 +244,10 @@ fn pairs_with_sigcont(received: ReceivedSignal, launch_leads_session: bool) -> b
 #[derive(Debug)]
 pub(crate) struct WaitedAgent {
     pub(crate) status: ExitStatus,
-    /// The signal that ended the run as `stopped`: a `SIGTERM` or `SIGHUP`
-    /// the launch received, or a `SIGINT` its agent then exited
-    /// unsuccessfully on. `None` when the run ended on its own.
+    /// The signal that ended the run as `stopped` (or, for a `SIGHUP`,
+    /// `interrupted`): a `SIGTERM` or `SIGHUP` the launch received, or a
+    /// `SIGINT` its agent then exited unsuccessfully on. `None` when the run
+    /// ended on its own.
     pub(crate) stop_signal: Option<libc::c_int>,
     /// Whether the session row was already settled while the agent was being
     /// waited for.
@@ -261,12 +262,10 @@ impl WaitedAgent {
     /// How the run ended, for its session row.
     pub(crate) fn end(&self) -> crate::session_priority::AdoptedRunEnd {
         use crate::session_priority::AdoptedRunEnd;
-        if self.stop_signal.is_some() {
-            AdoptedRunEnd::Stopped
-        } else if self.status.success() {
-            AdoptedRunEnd::Succeeded
+        if let Some(signal) = self.stop_signal {
+            AdoptedRunEnd::of_stop_signal(signal)
         } else {
-            AdoptedRunEnd::Failed
+            unstopped_run_end(self.status)
         }
     }
 
@@ -298,6 +297,29 @@ impl WaitedAgent {
             crate::session_priority::settle_adopted_session_row(location, self.end()).await;
         }
     }
+}
+
+/// How a run nobody told to stop ended, for its session row: `completed` for
+/// a successful status, `interrupted` for a death by a signal (one this launch
+/// did not send: the OOM killer's `SIGKILL`, a `SIGSEGV`), and `failed` for
+/// any other exit code. The recorder reads the same death the same way
+/// (`ah_tui::record`'s `terminal_status_for_exit`;
+/// `specs/Session-Activity-States.md` § A stop or a lost execution does not
+/// end a session, NI-OD5). Windows has no signal death, so there every
+/// unsuccessful status is `failed`.
+fn unstopped_run_end(status: ExitStatus) -> crate::session_priority::AdoptedRunEnd {
+    use crate::session_priority::AdoptedRunEnd;
+    if status.success() {
+        return AdoptedRunEnd::Succeeded;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if status.signal().is_some() {
+            return AdoptedRunEnd::Interrupted;
+        }
+    }
+    AdoptedRunEnd::Failed
 }
 
 /// The exit code `status` stands for (see [`WaitedAgent::exit_code`]).
@@ -451,15 +473,14 @@ impl RerunOutcome {
     /// How the run ended, for its session row: `stopped` when the launch was
     /// told to stop — except after a `SIGINT` the run then succeeded anyway
     /// (an agent may treat Ctrl-C as "cancel the turn" and carry on, as
-    /// [`WaitedAgent::end`] reads it too) — else `completed` for a successful
-    /// status and `failed` for any other, a death by a signal included.
+    /// [`WaitedAgent::end`] reads it too) — and `interrupted` when it lost its
+    /// terminal (`SIGHUP`), else as [`unstopped_run_end`] reads it.
     pub(crate) fn run_end(&self) -> crate::session_priority::AdoptedRunEnd {
         use crate::session_priority::AdoptedRunEnd;
         match self.stop_signal {
             Some(libc::SIGINT) if self.status.success() => AdoptedRunEnd::Succeeded,
-            Some(_) => AdoptedRunEnd::Stopped,
-            None if self.status.success() => AdoptedRunEnd::Succeeded,
-            None => AdoptedRunEnd::Failed,
+            Some(signal) => AdoptedRunEnd::of_stop_signal(signal),
+            None => unstopped_run_end(self.status),
         }
     }
 
@@ -620,12 +641,7 @@ impl<'a> LaunchWait<'a> {
                 &mut adopted.signals.signals,
                 StopGrace::DEFAULT,
                 adopted.position,
-                || {
-                    crate::session_priority::settle_adopted_session_row(
-                        location,
-                        crate::session_priority::AdoptedRunEnd::Stopped,
-                    )
-                },
+                |end| crate::session_priority::settle_adopted_session_row(location, end),
             )
             .await;
         }
@@ -640,7 +656,9 @@ impl<'a> LaunchWait<'a> {
 
 /// A stop signal reached a launch with an adopted row before its agent was
 /// spawned: there is no agent to forward it to, so the run is over. The row
-/// (when `location` names one) is settled `stopped`, the Git worktree the
+/// (when `location` names one) is settled `stopped` (`interrupted` for a
+/// hangup, [`crate::session_priority::AdoptedRunEnd::of_stop_signal`]), the
+/// Git worktree the
 /// launch prepared for itself is removed ([`LAUNCH_WORKTREE`]: the process
 /// ends here, so no guard of `AgentStartArgs::run` will), and the launch ends
 /// by the signal, as the launch would have under `exec`, which it had not
@@ -658,7 +676,7 @@ async fn stop_before_spawn(
     if let Some(location) = location {
         crate::session_priority::settle_adopted_session_row(
             location,
-            crate::session_priority::AdoptedRunEnd::Stopped,
+            crate::session_priority::AdoptedRunEnd::of_stop_signal(received.signal),
         )
         .await;
     }
@@ -832,7 +850,9 @@ async fn remove_launch_worktree_before_dying() {
 /// Wait for an agent whose launch must settle its session row, handling the
 /// stop signals the launch receives (`signals`) as the module documentation
 /// describes, from where the launch sits (`position`). `settle_stopped` writes
-/// the row `stopped`; it runs at most once, [`StopGrace::settle`] after a
+/// the row as the stop signal reads
+/// ([`crate::session_priority::AdoptedRunEnd::of_stop_signal`]: `stopped`, or
+/// `interrupted` for a hangup); it runs at most once, [`StopGrace::settle`] after a
 /// `SIGTERM` / `SIGHUP` if the agent still runs then, else as soon as a
 /// stopped agent has exited.
 ///
@@ -846,7 +866,7 @@ pub(crate) async fn wait_for_adopted_agent<F, Fut>(
     settle_stopped: F,
 ) -> std::io::Result<WaitedAgent>
 where
-    F: FnOnce() -> Fut,
+    F: FnOnce(crate::session_priority::AdoptedRunEnd) -> Fut,
     Fut: Future<Output = ()>,
 {
     let agent_pid = child.id();
@@ -879,8 +899,8 @@ where
             }
             () = sleep_until(settle_at) => {
                 settle_at = None;
-                if let Some(settle) = settle_stopped.take() {
-                    settle().await;
+                if let (Some(settle), Some(signal)) = (settle_stopped.take(), terminated) {
+                    settle(crate::session_priority::AdoptedRunEnd::of_stop_signal(signal)).await;
                 }
             }
             () = sleep_until(kill_at) => {
@@ -895,9 +915,12 @@ where
     };
     let stop_signal =
         terminated.or_else(|| (interrupted && !status.success()).then_some(libc::SIGINT));
-    if stop_signal.is_some() {
+    if let Some(signal) = stop_signal {
         if let Some(settle) = settle_stopped.take() {
-            settle().await;
+            settle(crate::session_priority::AdoptedRunEnd::of_stop_signal(
+                signal,
+            ))
+            .await;
         }
     }
     Ok(WaitedAgent {

@@ -10,6 +10,13 @@
 //! what a real hub never does on purpose — forget a session on every append,
 //! or refuse one outright — is staged here.
 //!
+//! The re-registration tests also use the stand-in, as a recorder of what the
+//! daemon sends, with a fixed `LocalSessions` in place of the daemon's REST
+//! state: what they measure is when the daemon registers a session again
+//! (a model learned late, a change of upgrade marks), which needs the
+//! session's description to change on cue — a real daemon's would change
+//! only by launching an agent and installing a newer build under it.
+//!
 //! Each test writes its tracing output to its own log file and prints the path
 //! and size only on failure.
 
@@ -732,17 +739,22 @@ async fn a_daemon_without_the_reverse_stream_opens_none_and_still_uploads() {
 /// as when the agent reports the model it selected.
 struct LearningSessions {
     model: Mutex<String>,
+    /// `runner_behind` and `agent_upgrade_pending`, as the daemon judges them.
+    marks: Mutex<(bool, bool)>,
 }
 
 #[async_trait::async_trait]
 impl LocalSessions for LearningSessions {
     async fn describe(&self, _session_id: &str) -> Option<DirectSessionRegistration> {
+        let (runner_behind, agent_upgrade_pending) = *self.marks.lock().unwrap();
         Some(DirectSessionRegistration {
             agent: Some("claude".to_string()),
             agent_version: Some("1.4.0".to_string()),
             model: Some(self.model.lock().unwrap().clone()),
             host: Some("build-07".to_string()),
             description: Some("  nightly triage  ".to_string()),
+            runner_behind,
+            agent_upgrade_pending,
             ..DirectSessionRegistration::bare(SessionStatus::Running)
         })
     }
@@ -852,6 +864,7 @@ async fn a_session_is_registered_again_when_its_identity_changes() {
     let pool = pool_for(Some(&url));
     let local = Arc::new(LearningSessions {
         model: Mutex::new("default".to_string()),
+        marks: Mutex::new((false, false)),
     });
     let upstream = DirectUpstream::start(
         pool.clone(),
@@ -897,6 +910,74 @@ async fn a_session_is_registered_again_when_its_identity_changes() {
     let second = bodies.lock().unwrap()[1].clone();
     assert_eq!(second["model"], "opus", "{second}");
     assert_eq!(second["host"], "build-07", "{second}");
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// The upgrade marks the daemon judges for a session go to the hub with its
+/// registration, sent only when set; a change of either registers the
+/// session again, so the hub lists what the daemon sees now
+/// (`specs/Live-Upgrades.md` § Display).
+#[tokio::test]
+async fn a_session_is_registered_again_when_its_upgrade_state_changes() {
+    let _log = TestLog::new("upgrade-marks-reregistration");
+    let tmp = tempfile::tempdir().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let url = start_recording_server(bodies.clone()).await;
+    let pool = pool_for(Some(&url));
+    let local = Arc::new(LearningSessions {
+        model: Mutex::new("opus".to_string()),
+        marks: Mutex::new((false, false)),
+    });
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        local.clone(),
+        fast_config(),
+    );
+    assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
+    upstream.session_started("s-marks");
+    let registered = |count: usize| {
+        let bodies = bodies.clone();
+        move || bodies.lock().unwrap().len() >= count
+    };
+    assert!(
+        wait_until(Duration::from_secs(20), registered(1)).await,
+        "the session is registered"
+    );
+    let first = bodies.lock().unwrap()[0].clone();
+    for field in ["runnerBehind", "agentUpgradePending"] {
+        assert!(
+            first.get(field).is_none(),
+            "an unset mark is not sent: {first}"
+        );
+    }
+
+    *local.marks.lock().unwrap() = (true, false);
+    assert!(
+        wait_until(Duration::from_secs(20), registered(2)).await,
+        "a runner found behind registers the session again"
+    );
+    let second = bodies.lock().unwrap()[1].clone();
+    assert_eq!(second["runnerBehind"], true, "{second}");
+    assert!(second.get("agentUpgradePending").is_none(), "{second}");
+
+    *local.marks.lock().unwrap() = (true, true);
+    assert!(
+        wait_until(Duration::from_secs(20), registered(3)).await,
+        "an agent upgrade found pending registers the session again"
+    );
+    let third = bodies.lock().unwrap()[2].clone();
+    assert_eq!(third["agentUpgradePending"], true, "{third}");
+
+    // Unchanged: no further registration.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        bodies.lock().unwrap().len(),
+        3,
+        "unchanged marks are not sent again"
+    );
     upstream.shutdown();
     pool.shutdown();
 }
@@ -1917,7 +1998,7 @@ async fn restarted_daemon_stopped(
     )
     .with_direct_upstream(Some(upstream.clone()));
     assert_eq!(
-        aggregator.mark_stale_recordings_stopped_for_tests().await,
+        aggregator.mark_stale_recordings_interrupted_for_tests().await,
         1
     );
     (upstream, pool, aggregator)
@@ -1939,9 +2020,9 @@ async fn a_session_stopped_at_startup_is_not_finalized_before_its_recorder_can_r
 
     assert!(
         wait_until(Duration::from_secs(20), || ledger.last_status().as_deref()
-            == Some("stopped"))
+            == Some("interrupted"))
         .await,
-        "the hub is told of the stop: {:?}",
+        "the hub is told of the interruption: {:?}",
         ledger.statuses.lock().unwrap()
     );
     tokio::time::sleep(Duration::from_millis(800)).await;
@@ -2034,7 +2115,7 @@ async fn a_session_whose_recorder_never_returns_is_finalized_after_the_adoption_
         read_outbox(tmp.path(), "s-gone", "hub").is_some_and(|outbox| outbox.finalized),
         "nothing more is owed"
     );
-    assert_eq!(ledger.last_status().as_deref(), Some("stopped"));
+    assert_eq!(ledger.last_status().as_deref(), Some("interrupted"));
     upstream.shutdown();
     pool.shutdown();
 }
@@ -2316,4 +2397,203 @@ async fn a_session_the_server_keeps_losing_at_finalize_is_given_up_after_the_bou
     assert_eq!(hub.requests(), requests);
     upstream.shutdown();
     pool.shutdown();
+}
+
+/// Whether the hub's store holds a row for `session_id`.
+async fn hub_row_exists(db: &ah_local_db::Database, session_id: &str) -> bool {
+    ah_local_db::SessionStore::for_database(db, &ah_local_db::TenantContext::default())
+        .get(session_id)
+        .await
+        .expect("read the hub's store")
+        .is_some()
+}
+
+/// NI-OD6 B2 (`specs/Session-Activity-States.md` § Abandoning a session is
+/// deleting it): a direct session deleted on the hub stays deleted. Against a
+/// **real** hub (the REST server in this process, with its store and
+/// recordings directory) and the daemon's real upstream code: the daemon
+/// registers the session and uploads its recording, the hub deletes it, and
+/// the daemon's next append (its recording grew) is answered `410 Gone`
+/// (`session_deleted`). The daemon stops replicating that session for good —
+/// it does not register it again, which before the fix recreated the row and
+/// brought the session back — and the hub keeps it out of the session list
+/// and detail. The hub answers a registration, an append and a finalize of
+/// the deleted id the same way, creating nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_session_deleted_on_the_hub_is_not_replicated_again() {
+    let log = TestLog::new("deleted-on-the-hub");
+    let daemon_dir = tempfile::tempdir().unwrap();
+    let hub_dir = tempfile::tempdir().unwrap();
+    // The hub as `ah server start` builds it (its store, its recordings
+    // directory and the AHR writer the recording routes write through), with
+    // no task executor: nothing here runs on the hub.
+    let config = ah_rest_server::ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        database_path: hub_dir.path().join("hub.sqlite").to_string_lossy().to_string(),
+        recordings_dir: Some(hub_dir.path().join("recordings")),
+        acp: ah_rest_server::config::AcpConfig {
+            enabled: false,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ..ah_rest_server::config::AcpConfig::default()
+        },
+        ..ah_rest_server::ServerConfig::default()
+    };
+    let (state, _hub_tasks) =
+        ah_rest_server::dependencies::DefaultServerDependencies::new_read_only(config.clone())
+            .await
+            .expect("the hub's state")
+            .into_state_with_abort_handles();
+    let db = state.db.clone();
+    let bound = Box::pin(ah_rest_server::Server::with_state(config, state))
+        .await
+        .expect("the hub")
+        .bind()
+        .await
+        .expect("bind the hub");
+    let hub = format!("http://{}", bound.local_addr());
+    let hub_task = tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+    let http = reqwest::Client::new();
+    let session = "s-deleted-on-hub";
+
+    write_events(daemon_dir.path(), session, 3);
+    let pool = pool_for(Some(&hub));
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        daemon_dir.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        fast_config(),
+    );
+    assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
+    upstream.session_started(session);
+    let uploaded = wait_until(Duration::from_secs(20), || {
+        read_outbox(daemon_dir.path(), session, "hub").is_some_and(|outbox| outbox.acked >= 3)
+    })
+    .await;
+    assert!(
+        uploaded,
+        "premise: the session reached the hub\n{}",
+        log.contents()
+    );
+    assert!(
+        hub_row_exists(&db, session).await,
+        "premise: the hub holds it"
+    );
+
+    let deleted = http
+        .delete(format!("{hub}/api/v1/sessions/{session}"))
+        .json(&serde_json::json!({"reason": "abandoned"}))
+        .send()
+        .await
+        .expect("DELETE");
+    assert!(
+        deleted.status().is_success(),
+        "DELETE: {}",
+        deleted.status()
+    );
+
+    // The session goes on recording on its machine: the daemon owes the hub
+    // the new records.
+    write_events(daemon_dir.path(), session, 2);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut came_back = false;
+    loop {
+        if hub_row_exists(&db, session).await {
+            came_back = true;
+            break;
+        }
+        if read_outbox(daemon_dir.path(), session, "hub").is_some_and(|o| o.abandoned.is_some()) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the daemon neither stopped nor re-registered\n{}",
+            log.contents()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Long enough for several more passes of a daemon that kept going.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    came_back |= hub_row_exists(&db, session).await;
+    let outbox = read_outbox(daemon_dir.path(), session, "hub").expect("the outbox");
+    let detail = http.get(format!("{hub}/api/v1/sessions/{session}")).send().await.unwrap();
+    let listed: serde_json::Value = http
+        .get(format!("{hub}/api/v1/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let report = format!(
+        "came back: {came_back}\noutbox: {outbox:?}\ndetail: {}\nlist: {listed}\nlog:\n{}",
+        detail.status(),
+        log.contents()
+    );
+    assert!(
+        !came_back,
+        "the deleted session was registered again: {report}"
+    );
+    assert!(
+        outbox.abandoned.as_deref().is_some_and(|reason| reason.contains("deleted")),
+        "the daemon stopped replicating it, saying why: {report}"
+    );
+    assert_eq!(detail.status(), reqwest::StatusCode::NOT_FOUND, "{report}");
+    assert!(!listed.to_string().contains(session), "{report}");
+
+    // The hub's three writes of a deleted id answer the same, and create
+    // nothing.
+    let register = http
+        .put(format!("{hub}/api/v1/sessions/{session}/direct"))
+        .header(
+            ah_rest_api_contract::DIRECT_SESSION_ORIGIN_HEADER,
+            "device-a",
+        )
+        .json(&DirectSessionRegistration::bare(SessionStatus::Running))
+        .send()
+        .await
+        .unwrap();
+    let append = http
+        .post(format!("{hub}/api/v1/sessions/{session}/recording/append"))
+        .header(
+            ah_rest_api_contract::DIRECT_SESSION_ORIGIN_HEADER,
+            "device-a",
+        )
+        .json(&serde_json::json!({"frames": [], "last_event_seq": 9}))
+        .send()
+        .await
+        .unwrap();
+    let finalize = http
+        .post(format!(
+            "{hub}/api/v1/sessions/{session}/recording/finalize"
+        ))
+        .header(
+            ah_rest_api_contract::DIRECT_SESSION_ORIGIN_HEADER,
+            "device-a",
+        )
+        .json(&serde_json::json!({"final_event_seq": 5}))
+        .send()
+        .await
+        .unwrap();
+    let mut answers = Vec::new();
+    for (what, response) in [
+        ("register", register),
+        ("append", append),
+        ("finalize", finalize),
+    ] {
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.unwrap_or_default();
+        answers.push((what, status, body));
+    }
+    let report = format!("{answers:#?}");
+    for (_, status, body) in &answers {
+        assert_eq!(*status, reqwest::StatusCode::GONE, "{report}");
+        assert_eq!(body["code"], "session_deleted", "{report}");
+    }
+    assert!(!hub_row_exists(&db, session).await, "{report}");
+    upstream.shutdown();
+    pool.shutdown();
+    hub_task.abort();
 }

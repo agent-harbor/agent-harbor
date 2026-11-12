@@ -80,7 +80,11 @@ impl<L: ManagerLlm> DecisionFramework<L> {
         consent: &ConsentBoundary,
     ) -> Result<DecisionOutcome, DecisionError> {
         let situation = decision_point.situation();
-        let prompt = self.assembler.assemble(decision_point, context, consent)?;
+        // An answer is permitted by the flag of the wait it answers, and the
+        // Manager is shown that boundary (`specs/Agent-Question-Automation.md`
+        // § "Mapping onto `ConsentBoundary`").
+        let consent = consent.for_gate(decision_point.gate());
+        let prompt = self.assembler.assemble(decision_point, context, &consent)?;
         let response = self.llm.respond(situation, &prompt.full).await?;
         let chosen = ManagerAction::parse(&response)?;
         let consent = consent.evaluate(chosen.clone());

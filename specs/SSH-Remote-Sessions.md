@@ -8,6 +8,72 @@ last_updated: 2026-06-27
 
 # SSH Remote Sessions
 
+## Authoritative Requirements
+
+Namespace `SRS`. Both requirements are operator decisions of 2026-11-11 about
+the Layer 3 real-agent matrix (§10, `crates/ah-cli/tests/remote_agent_matrix.rs`).
+They settle the two "needs a decision" points of
+`issues/2026-11-03-remote-agent-matrix-real-agent-cells-fail-on-macos-each-for-a-missing-agent-credential-or-provider-setting.org`
+(sections "Decision needed" and "The mock native-TUI cell", 2026-11-08).
+
+### SRS-AREQ1: The real-agent cells of the remote agent matrix go through the MITM capture path `[status:approved]`
+
+☐ Not implemented yet. Each `remote_agent_matrix` cell that runs a real
+third-party agent reaches the scripted model backend through the production
+transparent request capture: the capture wrapper's connect redirect and its
+TLS MITM with the per-session CA
+([LLM-Request-Capture.md](LLM-Request-Capture.md)), with no base-URL override.
+The cell does not point the agent at the backend through the agent's own
+provider settings (`ANTHROPIC_BASE_URL`, `OPENAI_HOST` and the like) with fake
+credentials, as `session_migration_cli` does for Claude Code. This supersedes
+step 3 of the M12 description in the test file's header ("the agent's
+**provider base URL pointed at the proxy**").
+
+Rationale: the cells exist to prove that a real agent launched the way
+production launches it works over `ah ssh`. A base-URL override would skip
+transparent capture, the path production uses, so a cell could pass while
+that path is broken. The decision accepts the work the issue lists for it:
+a redirect that covers every host each agent dials and refuses instead of
+falling through to the real host (the claude and qwen cells made
+non-redirected `*:443` connects), and, on macOS, a trust path for agents
+that verify TLS with the platform verifier (goose, codex) that a test can
+use without the login keychain.
+
+Observed when it holds: a real-agent cell that passes shows the agent's
+model requests in the capture log, answered by the scripted backend; the
+agent's environment carries no provider base-URL override; and a poller on
+the cell's process tree sees no non-loopback socket. Until then the cells
+stay gated by `real_agent_launch_is_hermetic` and record a tracked skip that
+names the issue.
+
+### SRS-AREQ2: The mock native-TUI cell makes a scripted model turn `[status:approved]`
+
+☐ Not implemented yet. `remote_agent_matrix_native_tui_command_lands_on_real_remote_fs`
+drives a mock native agent that makes one model request through the capture
+wrapper to the scripted backend, receives the marker command as a declared
+tool call, and executes it. The command reaches the remote command-exec
+service because the capture proxy allowlisted it (milestone M20,
+[Proxy-Driven-Command-Routing.md](Proxy-Driven-Command-Routing.md)), and the cell proves that a declared native command lands on
+the remote. The mock is an executable the command-trace shim can interpose
+on macOS, not a `#!/bin/sh` script: `/bin/sh` is SIP-protected there, so dyld
+drops the shim and the script's own `exec` is never seen.
+
+Rationale: since M20 a native agent's command routes to the remote only when
+the model declared it through the capture proxy, and an undeclared exec runs
+locally. Today's mock has no model turn, so the routing it asserts is not the
+one specified, and it fails deterministically on macOS once `ah agent start`
+no longer re-routes its own capture wrapper ("the edit leaked onto a LOCAL
+path"). Of the issue's three options this is option 1; re-scoping the cell
+to an undeclared self-exec that stays local (option 2) and changing what a
+native launch without capture routes (option 3) were not taken.
+
+Observed when it holds: the cell passes on macOS and Linux; the marker on the
+real remote filesystem carries the daemon-injected `AH_REMOTE_EXEC_NONCE`; the
+capture log holds the scripted request and its tool call; and the shim log
+shows the marker command allowed by the allowlist. The companion
+`remote_agent_matrix_native_tui_routing_is_decisive` still fails the
+positive assertions when the shim is disabled.
+
 ## 1. Overview
 
 This spec describes **running an Agent Harbor agentic session against a remote

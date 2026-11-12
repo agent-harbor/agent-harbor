@@ -23,3 +23,12 @@ serde_json = { workspace = true }
 # The session-state scenario files and their Claude Code transcript renderer (NI-M1).
 ah-scenario-format = { workspace = true }
 tempfile = { workspace = true }
+toml = { workspace = true }
+# Ends the process group a probe started when it times out.
+[target.'cfg(unix)'.dependencies]
+# The version probe wires the turn-end hooks Agent Harbor itself installs
+# (`install_turn_hooks`, async) into an agent's scratch home. Every consumer of
+# this crate already depends on `ah-agents`, and it does not depend back.
+ah-agents = { workspace = true }
+libc = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }

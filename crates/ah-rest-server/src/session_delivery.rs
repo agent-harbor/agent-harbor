@@ -92,8 +92,12 @@ use crate::dependencies::{ResumeMaterialization, TaskController};
 use crate::error::{ServerError, ServerResult};
 use crate::models::SessionStore;
 
-const RESUME_ATTEMPT_STARTED: &str = "zfs_resume_attempt_started";
-const RESUME_ATTEMPT_LAUNCHED: &str = "zfs_resume_attempt_launched";
+/// Orchestration markers a local-fork resume appends before it launches and
+/// after it launched. Each is the start of a new execution in the session's
+/// log, which start-up reconciliation reads as such
+/// (`startup_reconciliation::ended_by_events`).
+pub(crate) const RESUME_ATTEMPT_STARTED: &str = "zfs_resume_attempt_started";
+pub(crate) const RESUME_ATTEMPT_LAUNCHED: &str = "zfs_resume_attempt_launched";
 const RESUME_PROMPT_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(5);
 const RESUME_PROMPT_REGISTRATION_POLL: Duration = Duration::from_millis(10);
 const LIVE_DELIVERY_CLAIM_TTL_SECS: i64 = 30;
@@ -1490,6 +1494,47 @@ impl RestSessionResumer {
     }
 }
 
+/// Make sure the log holds a `resuming` status event for a reservation made
+/// at `reserved_at` (ms), appending one when `update_session` did not.
+///
+/// The log's start of the new execution must precede the row's `running`:
+/// start-up reconciliation settles a `running` row from its latest status
+/// event only when no start or revival is newer
+/// (`startup_reconciliation::ended_by_events`), so a daemon that stops between
+/// activation's row write and its `running` event would otherwise put the
+/// resumed row back to the previous execution's `stopped` / `completed`.
+/// `update_session` appends the status event only when the session is in its
+/// cache, which it is not for a session last touched before a restart.
+async fn record_resume_reservation(
+    session_store: &Arc<dyn SessionStore>,
+    session_id: &str,
+    reserved_at: u64,
+) -> RunningAgentResult<()> {
+    let history = session_store
+        .get_session_events(session_id)
+        .await
+        .map_err(|error| RunningAgentError::Transport(error.to_string()))?;
+    let recorded = history.iter().rev().find_map(|event| match event {
+        SessionEvent::Status(status) => Some(status),
+        _ => None,
+    });
+    if recorded.is_some_and(|status| {
+        status.status == SessionStatus::Resuming && status.timestamp >= reserved_at
+    }) {
+        return Ok(());
+    }
+    session_store
+        .add_session_event(
+            session_id,
+            SessionEvent::status(
+                SessionStatus::Resuming,
+                chrono::Utc::now().timestamp_millis().max(0) as u64,
+            ),
+        )
+        .await
+        .map_err(|error| RunningAgentError::Transport(error.to_string()))
+}
+
 fn rest_session_resumer(
     session_store: Arc<dyn SessionStore>,
     controller: Arc<dyn TaskController>,
@@ -1554,11 +1599,13 @@ impl SessionResumer for RestSessionResumer {
                     "session {session_id} changed to {previous} before explicit resume"
                 )));
             }
+            let reserved_at = chrono::Utc::now().timestamp_millis().max(0) as u64;
             current.session.status = SessionStatus::Resuming;
             self.session_store
                 .update_session(session_id, &current)
                 .await
                 .map_err(|error| RunningAgentError::Transport(error.to_string()))?;
+            record_resume_reservation(&self.session_store, session_id, reserved_at).await?;
             previous
         };
         // A request that initiated Dormant -> Resuming owns only its primary
@@ -2901,6 +2948,12 @@ fn map_delivery_error(err: DeliveryError) -> ServerError {
             // server fault.
             ServerError::BadRequest("manager decision was deferred to the human".into())
         }
+        // Not deliverable to this wait: the session is held on its question
+        // and the decision does not answer it. The caller leaves the question
+        // open, as for a deferred decision.
+        DeliveryError::HeldOnQuestion { kind } => ServerError::BadRequest(format!(
+            "manager decision {kind} was not delivered: the session is held on its question"
+        )),
         DeliveryError::Delivery(RunningAgentError::NotRunning(reason)) => ServerError::Conflict(
             format!("session routing changed before manager delivery: {reason}"),
         ),
@@ -5970,5 +6023,196 @@ mod tests {
         );
         assert_eq!(history.iter().filter(|event| **event == first).count(), 1);
         assert_eq!(history.iter().filter(|event| **event == second).count(), 1);
+    }
+
+    /// NI-OD5 review: a REST resume (`resume_session_continuation`) of a
+    /// session its recorder stopped must not be settled back to that earlier
+    /// execution's `stopped` by the next daemon's start-up reconciliation when
+    /// the resumed recorder never connects. Activation already appends
+    /// `running`; the reservation must leave a start in the log too
+    /// (`resuming`), so a daemon stopping between activation's row write and
+    /// its event cannot settle the row either. Covers a warm store and a store
+    /// opened fresh after a restart (the cache-miss path, where
+    /// `update_session` appends no status event). Real SQLite store, no mocks
+    /// beyond the recording controller that stands in for a runtime.
+    ///
+    /// @tag session-lifecycle
+    /// @spec specs/Session-Activity-States.md#a-stop-or-a-lost-execution-does-not-end-a-session
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_ni_od5_a_resume_reservation_is_a_start_in_the_log() {
+        for cold_store in [false, true] {
+            let log = FailureLog::new("resumed-session-not-settled-from-previous-execution");
+            let db = Arc::new(Database::open_in_memory().await.expect("open database"));
+            let store: Arc<dyn SessionStore> = Arc::new(DatabaseSessionStore::new(db.clone()));
+            let session_id = store
+                .create_session(&resume_test_request())
+                .await
+                .expect("create session")
+                .pop()
+                .expect("session id");
+            let mut session = store.get_session(&session_id).await.unwrap().unwrap();
+            session.session.status = SessionStatus::Running;
+            store.update_session(&session_id, &session).await.unwrap();
+            // The recorder's own `stopped`, then the row's.
+            let stopped_at = chrono::Utc::now().timestamp_millis() as u64;
+            store
+                .add_session_event(
+                    &session_id,
+                    SessionEvent::status(SessionStatus::Stopped, stopped_at),
+                )
+                .await
+                .unwrap();
+            session.session.status = SessionStatus::Stopped;
+            store.update_session(&session_id, &session).await.unwrap();
+
+            let store: Arc<dyn SessionStore> = if cold_store {
+                Arc::new(DatabaseSessionStore::new(db.clone()))
+            } else {
+                store
+            };
+            let controller = Arc::new(DeliveryRecordingController::default());
+            let resumed = resume_session_continuation(
+                store.clone(),
+                Some(controller.clone() as Arc<dyn TaskController>),
+                &session_id,
+                SessionStatus::Stopped,
+            )
+            .await;
+            let tenant = TenantContext::default();
+            let rows = ah_local_db::SessionStore::new(db.pool(), &tenant);
+            let after_resume = rows.get(&session_id).await.unwrap().unwrap();
+            let history = store.get_session_events(&session_id).await.unwrap();
+            // The resumed recorder never connects; the daemon restarts.
+            let settled =
+                crate::startup_reconciliation::settle_running_sessions_whose_events_ended(
+                    db.pool(),
+                    &tenant,
+                )
+                .await
+                .unwrap();
+            let after_restart = rows.get(&session_id).await.unwrap().unwrap();
+            log.record(format!(
+                "cold_store={cold_store}\nresumed={resumed:?}\nafter_resume={after_resume:?}\n\
+                 history={history:?}\nsettled={settled}\nafter_restart={after_restart:?}"
+            ));
+            assert!(resumed.expect("resume succeeds"));
+            assert_eq!(after_resume.status, "running");
+            // The reservation itself is a start in the log, so a daemon that
+            // stops before the resumed execution's `running` lands cannot
+            // settle the row from the previous execution's `stopped`.
+            let statuses: Vec<SessionStatus> = history
+                .iter()
+                .filter_map(|event| match event {
+                    SessionEvent::Status(status) => Some(status.status.clone()),
+                    _ => None,
+                })
+                .collect();
+            let last_stop = statuses
+                .iter()
+                .rposition(|status| *status == SessionStatus::Stopped)
+                .expect("the stop is in the log");
+            assert!(
+                statuses[last_stop..].contains(&SessionStatus::Resuming),
+                "cold_store={cold_store}: the resume reservation must append `resuming` after the stop: {statuses:?}"
+            );
+            assert_eq!(
+                (settled, after_restart.status.as_str()),
+                (0, "running"),
+                "cold_store={cold_store}: the previous execution's `stopped` must not settle the resumed row"
+            );
+        }
+    }
+
+    /// NI-OD5 (§ A question outlives its agent): an open question is
+    /// dismissed only by `cancelled` or `reclaimed`. A session that stopped,
+    /// lost its execution, or whose process ended with an outcome
+    /// (`completed`, `failed`, `finished`) still takes the answer, and the
+    /// answer resumes it: the request reaches `answered`. Real SQLite store;
+    /// the recording controller stands in for the runtime that resumes.
+    ///
+    /// @tag session-lifecycle
+    /// @spec specs/Session-Activity-States.md#a-question-outlives-its-agent
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_ni_od5_a_question_on_a_dormant_or_finished_session_is_answered_and_resumes_it() {
+        for status in [
+            SessionStatus::Completed,
+            SessionStatus::Failed,
+            SessionStatus::Finished,
+            SessionStatus::Stopped,
+            SessionStatus::Interrupted,
+        ] {
+            let log = FailureLog::new("ni-od5-question-answered-after-process-end");
+            let (session_store, session_id) = delivery_test_session(status.clone()).await;
+            let pool = session_store.session_delivery_pool().expect("durable test pool");
+            let tenant = TenantContext::default();
+            let task_id = format!("ni-od5-answer-task-{}", uuid::Uuid::new_v4());
+            TaskStore::new(&pool, &tenant)
+                .create(&CreateTaskParams {
+                    id: Some(TaskId(task_id.clone())),
+                    prompt: "answer after the agent exited".to_string(),
+                    workspace_path: None,
+                    created_by_user_id: None,
+                })
+                .await
+                .expect("create feedback task");
+            let feedback = FeedbackRequestStore::new(&pool, &tenant)
+                .create(&CreateFeedbackRequestParams {
+                    task_id,
+                    feedback_type: FeedbackType::Question,
+                    question: "Proceed?".to_string(),
+                    options: None,
+                    attachments: None,
+                    context: None,
+                    session_id: Some(session_id.clone()),
+                    content_dir: None,
+                    timeout: None,
+                    expires_at: None,
+                    origin: None,
+                })
+                .await
+                .expect("create pending feedback");
+            let controller = Arc::new(DeliveryRecordingController::default());
+            let delivered = deliver_feedback_response(
+                session_store.clone(),
+                Some(controller.clone()),
+                FeedbackResponseRequest {
+                    session_id: &session_id,
+                    liveness_status: status.clone(),
+                    message: "yes",
+                    response_event: SessionEvent::log(
+                        SessionLogLevel::Info,
+                        "feedback_responded".to_string(),
+                        None,
+                        100,
+                    ),
+                    feedback_id: feedback.id.0,
+                    response_json: r#"{"text":"yes"}"#.to_string(),
+                    response_comment: None,
+                    responder_user_id: Some("user-42".to_string()),
+                },
+            )
+            .await;
+            let finalized = FeedbackRequestStore::new(&pool, &tenant)
+                .get(FeedbackRequestId(feedback.id.0))
+                .await
+                .expect("read feedback")
+                .expect("feedback present");
+            let resumed = controller.resumed.lock().expect("resume records").clone();
+            log.record(format!(
+                "status={status} delivered={delivered:?} finalized={finalized:?} resumed={resumed:?}"
+            ));
+            assert!(
+                matches!(delivered, Ok(SessionDeliveryOutcome::ResumedAndConsumed)),
+                "status={status}: the answer must resume the session, got {delivered:?}"
+            );
+            assert_eq!(
+                finalized.status,
+                FeedbackStatus::Answered,
+                "status={status}"
+            );
+            assert_eq!(resumed, vec![session_id.clone()], "status={status}");
+        }
     }
 }

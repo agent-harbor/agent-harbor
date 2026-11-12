@@ -208,6 +208,9 @@ pub mod binary_resolver;
 // What a running session's agent runs, for pending-upgrade detection
 // (`specs/Live-Upgrades.md` § Detecting a pending upgrade).
 pub mod agent_record;
+// The file a runner leaves for its replacement (`specs/Live-Upgrades.md` §
+// Stop and resume).
+pub mod runner_handoff;
 pub mod snapshot;
 
 // Output matchers for terminal line mapping
@@ -402,12 +405,13 @@ pub use terminal_interceptor::{
 
 // Re-export command trace bridge types
 pub use command_trace_bridge::{
-    AgentActivity, AgentActivityReader, AgentBackgroundLaunches, AgentFileWrites, BackgroundLaunch,
-    BadgeAttributionSetup, CommandTakeover, CommandTraceBridge, CommandTraceBridgeConfig,
-    EnvScriptLaunch, LiveAntiHalting, LiveAntiHaltingInput, LiveAntiHaltingSetup,
-    OpenStallIncident, OpenStallIncidents, agent_shim_incompatibility, convert_command_end,
-    convert_request_to_session_event, env_script_launch, recorded_image_blocker,
-    recorded_image_blocker_in, shim_environment_vars,
+    AgentActivity, AgentActivityReader, AgentBackgroundLaunches, AgentCommandEvent, AgentCommands,
+    AgentCommandsSetup, AgentFileWrites, BackgroundLaunch, BadgeAttributionSetup, CommandTakeover,
+    CommandTraceBridge, CommandTraceBridgeConfig, EnvScriptLaunch, LiveAntiHalting,
+    LiveAntiHaltingInput, LiveAntiHaltingSetup, OpenStallIncident, OpenStallIncidents,
+    agent_shim_incompatibility, convert_command_end, convert_request_to_session_event,
+    env_script_launch, recorded_image_blocker, recorded_image_blocker_in, shim_environment_vars,
+    sip_replacement_env, sip_replacement_launch,
 };
 #[cfg(unix)]
 pub use command_trace_bridge::{RelayTakeover, find_relay_binary};
@@ -423,19 +427,20 @@ pub use message_detector_integration::{
 
 // Re-export session watcher types
 pub use session_watchers::{
-    ClaudeCodeSessionWatcher, CodexSessionWatcher, CopilotSessionWatcher, GooseSessionWatcher,
-    IncrementalJsonlParser, SessionEntryType, SessionFileEvent, SessionFileWatcher,
-    SessionWatcherError, SessionWatcherResult, WatchStart, content_hash, create_watcher_for_path,
-    infer_agent_type_from_path,
+    ClaudeCodeSessionWatcher, ClaudeReportedModel, CodexSessionWatcher, CopilotSessionWatcher,
+    GooseSessionWatcher, IncrementalJsonlParser, SessionEntryType, SessionFileEvent,
+    SessionFileWatcher, SessionWatcherError, SessionWatcherResult, WatchStart, content_hash,
+    create_watcher_for_path, infer_agent_type_from_path,
 };
 
 // Re-export recorder-side native session-file ingestion helpers (FM1).
 pub use session_watchers::recorder_ingest::{
-    NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS, NativeSessionApiProjector, NativeSessionFileMetadata,
-    NativeSessionWatchPlan, agent_has_recorder_session_watcher,
-    native_session_file_event_to_api_event, native_session_file_matches_launch_filters,
-    native_session_file_matching_metadata, prepare_recorder_session_watcher,
-    prepare_recorder_session_watcher_resuming, spawn_recorder_session_watcher,
+    LaunchResume, MostRecentSessions, NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS,
+    NativeSessionApiProjector, NativeSessionFileMetadata, NativeSessionWatchPlan,
+    agent_has_recorder_session_watcher, launch_resume, native_session_file_event_to_api_event,
+    native_session_file_matches_launch_filters, native_session_file_matching_metadata,
+    prepare_recorder_session_watcher, prepare_recorder_session_watcher_resuming,
+    prepare_recorder_session_watcher_resuming_id, spawn_recorder_session_watcher,
 };
 
 // Convenience constructors for each agent
@@ -696,6 +701,7 @@ mod tests {
             web_search: false,
             snapshot_cmd: None,
             activity_cmd: None,
+            status_line_cmd: None,
             model: None,
             acp_binary: None,
             acp_stdio_command: None,

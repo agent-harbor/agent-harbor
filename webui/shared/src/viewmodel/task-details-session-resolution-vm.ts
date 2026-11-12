@@ -29,6 +29,7 @@ export interface BuildStandaloneSessionDagInput {
 // (`crates/ah-rest-api-contract/src/types.rs`).
 const TERMINAL_STATUSES = new Set([
   'stopped',
+  'interrupted',
   'completed',
   'failed',
   'cancelled',
@@ -159,6 +160,9 @@ function toTaskSessionInfo(session: Session): TaskSessionInfo {
     started_at: session.createdAt,
     prompt: session.prompt,
   };
+  if (session.handle !== undefined) {
+    info.handle = session.handle;
+  }
   if (session.parentSessionIds !== undefined) {
     info.parentSessionIds = session.parentSessionIds;
   }

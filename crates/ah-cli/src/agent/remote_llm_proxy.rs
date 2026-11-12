@@ -63,6 +63,7 @@ use ah_credentials::held_placeholder::PlaceholderDescriptor;
 pub mod acp_bridge;
 pub mod guest;
 mod held_placeholder;
+pub mod usage_feed;
 
 /// A launch in remote mode: the proxy and its trust anchors, and the layered
 /// configuration they were read from. The configuration is kept because the
@@ -768,6 +769,7 @@ pub async fn open_capture_session(
     match client.prepare(&params).await {
         Ok(prepared) => {
             let issued = prepared.capture_session;
+            log_capture_session_opened(launch.proxy.url.origin(), &issued);
             launch.selected =
                 issued.account.clone().map(|account| (account, issued.selection_reason.clone()));
             launch.opened = Some(RecordedLlmProxy {
@@ -799,6 +801,28 @@ pub async fn open_capture_session(
             launch.proxy.url
         )),
     }
+}
+
+/// Log the account the proxy host bound the launch's capture session to, once,
+/// when the session is opened (`specs/Remote-LLM-Proxy-Account-Selection.md`
+/// § Affinity, the operator's log). The launch runs in this `ah` process, so
+/// the line lands in its log (`agent-harbor.log`); the proxy's journal has the
+/// matching `issued capture session` line under the same ids. The account's
+/// label and the ids only: the placeholder descriptor and the device token are
+/// never logged.
+fn log_capture_session_opened(proxy: &str, issued: &llm_api_proxy::remote::CaptureSessionIssued) {
+    tracing::info!(
+        target: "ah::agent::remote_llm_proxy",
+        ah_session_id = %issued.ah_session_id,
+        capture_session_id = %issued.capture_session_id,
+        agent = %issued.agent,
+        // A proxy that predates account selection names no account: the
+        // host's default serves the session.
+        account = %issued.account.as_deref().unwrap_or("<proxy host default>"),
+        selection_reason = %issued.selection_reason.as_deref().unwrap_or("unknown"),
+        proxy = %proxy,
+        "the remote LLM proxy bound the launch to an account"
+    );
 }
 
 /// What [`resolve_with`] decided for one launch.
@@ -1320,6 +1344,7 @@ async fn prepare_relay(
         }
         None => {
             let prepared = client.prepare(params).await.map_err(failed)?;
+            log_capture_session_opened(&url, &prepared.capture_session);
             Ok(PreparedRelay {
                 url,
                 ca_path: prepared.ca.path,
@@ -1398,7 +1423,7 @@ pub async fn prepare_recorded_launch(
     guest: Option<&guest::GuestNetwork>,
     session_id: &str,
     account: Option<&str>,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Option<RecordedRemoteLaunch>> {
     // The launch the recorder runs makes the same decisions and prints the
     // Q31 lines, so they are not printed here. The recorded launchers are
     // the direct launchers (`ah <agent>`), none of which is the ACP client,
@@ -1428,20 +1453,84 @@ pub async fn prepare_recorded_launch(
         launch.opened.clone(),
     )
     .await?;
-    Ok(Some(
-        RecordedLlmProxy {
-            url: prepared.url,
-            capture_session_id: prepared.capture_session_id,
-            placeholder: prepared
-                .placeholder
-                .as_ref()
-                .map(serde_json::to_value)
-                .transpose()
-                .context("serialise the placeholder descriptor")?,
-            capture_request: Some(prepared.capture_request),
+    let env_value = RecordedLlmProxy {
+        url: prepared.url,
+        capture_session_id: prepared.capture_session_id,
+        placeholder: prepared
+            .placeholder
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .context("serialise the placeholder descriptor")?,
+        capture_request: Some(prepared.capture_request),
+    }
+    .to_env_value();
+    Ok(Some(RecordedRemoteLaunch {
+        env_value,
+        usage_feed: hub_usage_feed(&launch),
+    }))
+}
+
+/// The hub's feed of the remote proxy's usage records for a launch in remote
+/// mode (LRC-AREQ1): read from the hub that vouches for the proxy, with this
+/// device's credential for it. A hub the launch cannot address leaves the
+/// recorder on the transcript fallback; it never fails the launch.
+fn hub_usage_feed(
+    launch: &RemoteLlmProxyLaunch,
+) -> Option<ah_tui::live_usage_feed::RemoteUsageFeed> {
+    match RemoteProxyClient::for_config(launch.proxy.clone(), &launch.config) {
+        Ok(client) => Some(ah_tui::live_usage_feed::RemoteUsageFeed(
+            std::sync::Arc::new(usage_feed::HubUsageSource::new(
+                client.server_target().rest_client().clone(),
+            )),
+        )),
+        Err(error) => {
+            tracing::warn!(%error, "no hub usage feed for this launch; usage figures fall back to the transcript");
+            None
         }
-        .to_env_value(),
-    ))
+    }
+}
+
+/// The hub's usage feed for a recording started as `ah agent record` (the
+/// REST executor's recorder and the other launchers that run the recorder
+/// as its own command; LRC-AREQ1), whose recorded command is an `agent`
+/// launch that decides remote mode itself: the feed of the hub that vouches
+/// for the remote proxy when the configuration seen from `cwd` puts `agent`
+/// in remote mode, `None` otherwise.
+///
+/// The recorder only reads usage here, so it decides nothing for the launch:
+/// a configuration that cannot be resolved (which the recorded launch then
+/// refuses itself) gives no feed, and so does a launch routed by an explicit
+/// `--llm-api-proxy-url` the recorder cannot see. Without a feed the
+/// recorder counts the session's usage from the agent's transcript, marked
+/// partial.
+pub fn recorder_usage_feed(
+    cwd: Option<&Path>,
+    agent: AgentSoftware,
+) -> Option<ah_tui::live_usage_feed::RemoteUsageFeed> {
+    match resolve_for_launch(cwd, None, agent, None, None, false) {
+        Ok(Some(launch)) => {
+            tracing::info!(
+                proxy = %launch.proxy.url,
+                "the recorder reads the remote proxy's usage records from its hub"
+            );
+            hub_usage_feed(&launch)
+        }
+        Ok(None) => None,
+        Err(error) => {
+            tracing::debug!(%error, "remote mode undecided for the recorder's usage feed");
+            None
+        }
+    }
+}
+
+/// What [`prepare_recorded_launch`] prepared for the recorder.
+pub struct RecordedRemoteLaunch {
+    /// The [`RECORD_LLM_PROXY_ENV`] value (session metadata, and the capture
+    /// session the inner launch joins).
+    pub env_value: String,
+    /// The hub's feed of the remote proxy's usage records (LRC-AREQ1).
+    pub usage_feed: Option<ah_tui::live_usage_feed::RemoteUsageFeed>,
 }
 
 /// Prepare the agent and wrap it in the device relay

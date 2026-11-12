@@ -13,10 +13,16 @@
 //!   past the token's own expiry). A negative answer is **never** cached: a
 //!   newly issued token works at once, and a rejected token is asked about
 //!   again on its next use. When the server cannot be reached, or answers
-//!   anything but a well-formed introspection result, the verifier returns
-//!   [`VerifierError::Unavailable`], which the listener turns into a refusal
-//!   (fail closed); a cached positive answer is still honoured until its TTL
-//!   ends, which bounds how long a revocation can go unseen to the TTL.
+//!   anything but a well-formed introspection result, the token's **last
+//!   good answer** (the latest positive answer, kept past its TTL) answers
+//!   instead, for as long as the server does not answer, unless the expiry
+//!   the server gave has passed (then the token is expired); a token with
+//!   no last good answer gets [`VerifierError::Unavailable`], which the
+//!   listener turns into a `503` refusal. Only the server's answer of
+//!   inactive (revoked, expired, unknown) ends a token (decision Q117,
+//!   `specs/LLM-Request-Capture.md` § Remote proxy service, "Hub outages").
+//!   With [`ServerIntrospectionVerifier::with_answers_file`] the last good
+//!   answers survive a restart (`super::token_answers`).
 //! - [`RegistrationPusher`] pushes the proxy's CA fingerprint report
 //!   (`PUT /api/v1/llm-proxy/registration`: URL, SHA-256, `not_after`,
 //!   `rotated_at`, name constraints; never the key) at start and after every
@@ -46,9 +52,11 @@ use futures::future::BoxFuture;
 
 use super::auth::{
     DeviceIdentity, DeviceToken, DeviceTokenVerifier, TokenRejection, TokenVerdict, VerifierError,
+    VerifierStatus,
 };
 use super::custody::RegistrationCustody;
 use super::state::{CaMetadata, OwnerOnlyReadError, read_owner_only};
+use super::token_answers::{AnswersFile, StoredAnswer};
 
 /// Default positive-answer cache TTL.
 pub const DEFAULT_TOKEN_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -276,7 +284,10 @@ impl ServerClient {
                 "introspection answered HTTP {status} (is the service token valid?)"
             )));
         }
-        response.json::<LlmProxyIntrospectionResponse>().await.map_err(|error| {
+        let body = response.bytes().await.map_err(|error| {
+            VerifierError::Unavailable(format!("introspection answer: {error}"))
+        })?;
+        parse_introspection(&body).map_err(|error| {
             VerifierError::Unavailable(format!("introspection answer is malformed: {error}"))
         })
     }
@@ -395,6 +406,61 @@ impl crate::account_limits::IngestPoster for ServerClient {
     }
 }
 
+/// The remote proxy's usage records (`specs/LLM-Request-Capture.md` LRC-AREQ1):
+/// `POST /api/v1/llm-proxy/usage` with the service token, which the server
+/// takes only with the `llm-usage:write` scope; it forwards each record on
+/// the session's event stream.
+impl super::usage_feed::UsagePoster for ServerClient {
+    fn post<'a>(
+        &'a self,
+        batch: &'a ah_rest_api_contract::LlmProxyUsageBatch,
+    ) -> BoxFuture<'a, anyhow::Result<u16>> {
+        use anyhow::Context as _;
+        Box::pin(async move {
+            let response = self
+                .http
+                .post(self.url(ah_rest_api_contract::LLM_PROXY_USAGE_PATH))
+                .header(reqwest::header::AUTHORIZATION, self.service_token.bearer())
+                .json(batch)
+                .send()
+                .await
+                // reqwest's error text names the URL, never a header or body.
+                .context("post usage records to the Agent Harbor server")?;
+            Ok(response.status().as_u16())
+        })
+    }
+}
+
+/// Parse an introspection answer. A JSON object whose `active` is `false`
+/// is the server's answer that the token is not active whatever its other
+/// fields hold: a `reason` this proxy does not know (a newer server) is
+/// [`LlmProxyInactiveReason::Unknown`]. Decision Q117 makes the difference
+/// matter: only an ask with no introspection result falls back to the
+/// token's last good answer, so an inactive answer read as malformed would
+/// keep a revoked token working. Anything else must be a well-formed
+/// [`LlmProxyIntrospectionResponse`].
+fn parse_introspection(body: &[u8]) -> Result<LlmProxyIntrospectionResponse, serde_json::Error> {
+    let value: serde_json::Value = serde_json::from_slice(body)?;
+    if value.get("active") == Some(&serde_json::Value::Bool(false)) {
+        let reason = value
+            .get("reason")
+            .cloned()
+            .and_then(|reason| serde_json::from_value(reason).ok())
+            .unwrap_or(LlmProxyInactiveReason::Unknown);
+        return Ok(LlmProxyIntrospectionResponse::inactive(reason));
+    }
+    serde_json::from_value(value)
+}
+
+/// The rejection an inactive answer's reason stands for.
+fn rejection_of(reason: Option<LlmProxyInactiveReason>) -> TokenRejection {
+    match reason {
+        Some(LlmProxyInactiveReason::Revoked) => TokenRejection::Revoked,
+        Some(LlmProxyInactiveReason::Expired) => TokenRejection::Expired,
+        Some(LlmProxyInactiveReason::Unknown) | None => TokenRejection::Unknown,
+    }
+}
+
 /// Whether `url` names a loopback host (`localhost`, `127.0.0.0/8`, `::1`).
 fn url_host_is_loopback(url: &reqwest::Url) -> bool {
     let Some(host) = url.host_str() else {
@@ -482,15 +548,58 @@ impl VerifierClock for ManualClock {
     }
 }
 
-/// A cached positive answer.
+/// A token's latest positive answer: fresh until `fresh_until` (the
+/// positive cache), and its last good answer after that (decision Q117).
 #[derive(Debug, Clone)]
-struct CachedAcceptance {
+struct Acceptance {
     identity: DeviceIdentity,
     /// End of the TTL on the verifier's clock.
     fresh_until: Instant,
-    /// The token's own expiry, which also ends the cache entry.
+    /// The token's own expiry, which also ends the cache entry and, once
+    /// passed, the last good answer.
     token_expires_at: Option<DateTime<Utc>>,
+    /// When the server last gave an answer with these values.
+    accepted_at: DateTime<Utc>,
 }
+
+impl Acceptance {
+    fn stored(&self, digest: &str) -> StoredAnswer {
+        StoredAnswer {
+            token_sha256: digest.to_string(),
+            device_id: self.identity.device_id.clone(),
+            expires_at: self.token_expires_at,
+            accepted_at: self.accepted_at,
+        }
+    }
+
+    fn expired_at(&self, now: DateTime<Utc>) -> bool {
+        self.token_expires_at.is_some_and(|expires_at| expires_at <= now)
+    }
+}
+
+/// The current outage, if the server's last ask went unanswered.
+#[derive(Debug, Default)]
+struct Outage {
+    /// When the first unanswered introspection of this outage was sent.
+    since: Option<DateTime<Utc>>,
+    /// Whether this outage's first stale answer was logged.
+    warned: bool,
+}
+
+/// The introspections in flight for one token (see
+/// [`ServerIntrospectionVerifier::apply`]).
+#[derive(Debug, Default)]
+struct InFlight {
+    /// How many asks about the token are in flight.
+    asks: usize,
+    /// The number of the newest ask whose answer was applied while any of
+    /// them were in flight, and that answer (`None`: active).
+    applied: Option<(u64, Option<TokenRejection>)>,
+}
+
+/// How long additions to the answers file are batched (decision Q117,
+/// "When it is written").
+pub const ANSWERS_WRITE_DELAY: Duration = Duration::from_secs(5);
 
 /// A [`DeviceTokenVerifier`] backed by the server's introspection route
 /// (module documentation).
@@ -498,19 +607,86 @@ pub struct ServerIntrospectionVerifier {
     server: Arc<ServerClient>,
     ttl: Duration,
     clock: Arc<dyn VerifierClock>,
-    /// Positive answers by token SHA-256.
-    cache: Mutex<HashMap<String, CachedAcceptance>>,
+    /// Latest positive answers by token SHA-256 (fresh and last good).
+    answers: Arc<Mutex<HashMap<String, Acceptance>>>,
+    /// Tokens open connections hold, with how many hold each: never
+    /// evicted from `answers`.
+    held: Mutex<HashMap<String, usize>>,
     /// Introspection requests the server answered with a well-formed result.
     introspections: AtomicU64,
+    /// Answers given from a last good answer.
+    stale_acceptances: AtomicU64,
+    outage: Mutex<Outage>,
+    /// Numbers every introspection sent, so that of two answers about one
+    /// token only the newer ask's is applied ([`Self::apply`]).
+    asks_sent: AtomicU64,
+    /// Tokens with an introspection in flight.
+    in_flight: Mutex<HashMap<String, InFlight>>,
+    /// The answers file, when the last good answers are kept across
+    /// restarts.
+    file: Option<Arc<AnswersFileWriter>>,
 }
 
-/// Upper bound on cached positive answers, so a stream of distinct valid
-/// tokens cannot grow memory; the oldest-expiring entries go first.
+/// Writes the answers file: additions batched over [`ANSWERS_WRITE_DELAY`],
+/// removals at once, one write at a time, each from the answers as they are
+/// when it runs.
+struct AnswersFileWriter {
+    file: AnswersFile,
+    /// Whether a batched write is scheduled.
+    scheduled: std::sync::atomic::AtomicBool,
+    /// Serialises writes, so an older snapshot never lands after a newer one.
+    writing: tokio::sync::Mutex<()>,
+}
+
+impl AnswersFileWriter {
+    async fn write_now(&self, answers: &Mutex<HashMap<String, Acceptance>>) {
+        let _writing = self.writing.lock().await;
+        let snapshot: Vec<StoredAnswer> = {
+            let now = Utc::now();
+            let answers = answers.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            answers
+                .iter()
+                .filter(|(_, answer)| !answer.expired_at(now))
+                .map(|(digest, answer)| answer.stored(digest))
+                .collect()
+        };
+        let file = self.file.clone();
+        let written = tokio::task::spawn_blocking(move || file.write(&snapshot))
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
+        if let Err(error) = written {
+            tracing::warn!(
+                path = %self.file.path().display(),
+                %error,
+                "cannot write the device token answers file; trying again at the next change"
+            );
+        }
+    }
+
+    /// Schedule a batched write, unless one is already scheduled.
+    fn schedule(self: &Arc<Self>, answers: &Arc<Mutex<HashMap<String, Acceptance>>>) {
+        if self.scheduled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (writer, answers) = (self.clone(), answers.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(ANSWERS_WRITE_DELAY).await;
+            writer.scheduled.store(false, Ordering::Release);
+            writer.write_now(&answers).await;
+        });
+    }
+}
+
+/// Upper bound on held answers, so a stream of distinct valid tokens cannot
+/// grow memory or the answers file; the oldest answers go first, never one
+/// an open connection holds.
 const MAX_CACHE_ENTRIES: usize = 4096;
 
 impl ServerIntrospectionVerifier {
     /// A verifier asking `server`, caching positive answers for `ttl`
-    /// (zero disables the cache) on the real clock.
+    /// (zero disables the cache, not the last good answers) on the real
+    /// clock.
     pub fn new(server: Arc<ServerClient>, ttl: Duration) -> Self {
         Self::with_clock(server, ttl, Arc::new(SystemClock))
     }
@@ -525,9 +701,46 @@ impl ServerIntrospectionVerifier {
             server,
             ttl,
             clock,
-            cache: Mutex::new(HashMap::new()),
+            answers: Arc::default(),
+            held: Mutex::default(),
             introspections: AtomicU64::new(0),
+            stale_acceptances: AtomicU64::new(0),
+            outage: Mutex::default(),
+            asks_sent: AtomicU64::new(0),
+            in_flight: Mutex::default(),
+            file: None,
         }
+    }
+
+    /// Keep the last good answers in `file` across restarts: load the
+    /// usable ones now (as last good answers, not fresh ones) and write
+    /// every later change (decision Q117, "Kept across restarts").
+    pub fn with_answers_file(mut self, file: AnswersFile) -> Self {
+        let now = self.clock.now();
+        let loaded = file.load(Utc::now(), MAX_CACHE_ENTRIES);
+        {
+            let mut answers = self.lock();
+            for answer in loaded {
+                answers.insert(
+                    answer.token_sha256,
+                    Acceptance {
+                        identity: DeviceIdentity {
+                            device_id: answer.device_id,
+                        },
+                        // Not fresh: the server is asked at the first use.
+                        fresh_until: now,
+                        token_expires_at: answer.expires_at,
+                        accepted_at: answer.accepted_at,
+                    },
+                );
+            }
+        }
+        self.file = Some(Arc::new(AnswersFileWriter {
+            file,
+            scheduled: std::sync::atomic::AtomicBool::new(false),
+            writing: tokio::sync::Mutex::new(()),
+        }));
+        self
     }
 
     /// How many introspection requests reached the server and were answered
@@ -536,64 +749,211 @@ impl ServerIntrospectionVerifier {
         self.introspections.load(Ordering::Relaxed)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, CachedAcceptance>> {
-        self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Acceptance>> {
+        self.answers.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
+        self.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The fresh (within its TTL and its expiry) positive answer.
     fn cached(&self, digest: &str) -> Option<DeviceIdentity> {
         let now = self.clock.now();
-        let mut cache = self.lock();
-        let entry = cache.get(digest)?;
-        let fresh = now < entry.fresh_until
-            && entry.token_expires_at.is_none_or(|expires_at| Utc::now() < expires_at);
-        if fresh {
-            Some(entry.identity.clone())
-        } else {
-            cache.remove(digest);
-            None
-        }
+        let answers = self.lock();
+        let entry = answers.get(digest)?;
+        (now < entry.fresh_until && !entry.expired_at(Utc::now())).then(|| entry.identity.clone())
     }
 
-    fn remember(&self, digest: String, entry: CachedAcceptance) {
-        if self.ttl.is_zero() {
-            return;
+    /// Record a positive answer. Returns whether the stored values (device
+    /// id, expiry) are new or changed, so the file needs writing.
+    fn remember(&self, digest: String, entry: Acceptance) -> bool {
+        let held = self.held().clone();
+        let mut answers = self.lock();
+        if let Some(existing) = answers.get_mut(&digest) {
+            let changed = existing.identity != entry.identity
+                || existing.token_expires_at != entry.token_expires_at;
+            *existing = entry;
+            return changed;
         }
-        let mut cache = self.lock();
-        if cache.len() >= MAX_CACHE_ENTRIES && !cache.contains_key(&digest) {
-            let now = self.clock.now();
-            cache.retain(|_, cached| cached.fresh_until > now);
-            if cache.len() >= MAX_CACHE_ENTRIES {
-                if let Some(oldest) = cache
-                    .iter()
-                    .min_by_key(|(_, cached)| cached.fresh_until)
-                    .map(|(key, _)| key.clone())
-                {
-                    cache.remove(&oldest);
+        if answers.len() >= MAX_CACHE_ENTRIES {
+            let now = Utc::now();
+            answers.retain(|digest, answer| held.contains_key(digest) || !answer.expired_at(now));
+        }
+        if answers.len() >= MAX_CACHE_ENTRIES {
+            let oldest = answers
+                .iter()
+                .filter(|(digest, _)| !held.contains_key(*digest))
+                .min_by_key(|(_, answer)| answer.accepted_at)
+                .map(|(digest, _)| digest.clone());
+            match oldest {
+                Some(oldest) => {
+                    answers.remove(&oldest);
                 }
+                // Every held answer is kept; nothing new until one is
+                // released ("Bounds").
+                None => return false,
             }
         }
-        cache.insert(digest, entry);
+        answers.insert(digest, entry);
+        true
     }
 
-    async fn ask(&self, token: &DeviceToken) -> Result<TokenVerdict, VerifierError> {
-        let digest = token.sha256_hex();
-        if let Some(identity) = self.cached(&digest) {
-            return Ok(TokenVerdict::Accepted(identity));
+    /// Write the file at once after a removal, before the refusal is
+    /// answered. The write runs as its own task, so it completes even when
+    /// the ask waiting for it is cancelled (its connection went away):
+    /// otherwise a restart could load the removed answer again.
+    async fn write_removal(&self) {
+        if let Some(file) = &self.file {
+            let (file, answers) = (file.clone(), self.answers.clone());
+            let written = tokio::spawn(async move { file.write_now(&answers).await }).await;
+            if let Err(error) = written {
+                tracing::warn!(%error, "the device token answers file write did not finish");
+            }
         }
-        let answer = self.server.introspect(token).await;
-        if answer.is_ok() {
-            self.introspections.fetch_add(1, Ordering::Relaxed);
-        }
-        let answer = answer?;
-        if !answer.active {
-            // Never cached; and any stale positive entry goes.
-            self.lock().remove(&digest);
-            let rejection = match answer.reason {
-                Some(LlmProxyInactiveReason::Revoked) => TokenRejection::Revoked,
-                Some(LlmProxyInactiveReason::Expired) => TokenRejection::Expired,
-                Some(LlmProxyInactiveReason::Unknown) | None => TokenRejection::Unknown,
+    }
+
+    fn in_flight(&self) -> std::sync::MutexGuard<'_, HashMap<String, InFlight>> {
+        self.in_flight.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Number a new ask about `digest` and count it in flight until the
+    /// returned guard drops.
+    fn begin_ask<'a>(&'a self, digest: &'a str) -> (u64, AskInFlight<'a>) {
+        let ask = self.asks_sent.fetch_add(1, Ordering::Relaxed) + 1;
+        self.in_flight().entry(digest.to_string()).or_default().asks += 1;
+        (
+            ask,
+            AskInFlight {
+                verifier: self,
+                digest,
+            },
+        )
+    }
+
+    /// Apply the server's answer to ask number `ask` about `digest` to its
+    /// last good answer, and return the verdict.
+    ///
+    /// Two asks about one token can be answered out of order: an ask sent
+    /// before a revocation can be answered `active` after a later ask was
+    /// answered `revoked`. Only an answer newer than every answer already
+    /// applied changes the last good answer, so a late `active` never brings
+    /// back a token the server answered revoked (in memory, where a later
+    /// outage would accept it, or in the file a later start loads); and a
+    /// late answer yields to a newer rejection, so the request it admits is
+    /// refused as the newer answer says. Returns the verdict and whether the
+    /// last good answer was removed (the file is written at once) or added or
+    /// changed (the file is written within [`ANSWERS_WRITE_DELAY`]).
+    fn apply(
+        &self,
+        digest: &str,
+        ask: u64,
+        answer: IntrospectionAnswer,
+    ) -> (TokenVerdict, FileChange) {
+        let mut in_flight = self.in_flight();
+        let entry = in_flight.entry(digest.to_string()).or_default();
+        if let Some((newer, rejection)) = entry.applied.filter(|(applied, _)| *applied > ask) {
+            tracing::debug!(
+                ask,
+                newer,
+                "an introspection answer arrived after a newer one for the same token; not applied"
+            );
+            let verdict = match (rejection, answer) {
+                (Some(rejection), _) => TokenVerdict::Rejected(rejection),
+                (None, IntrospectionAnswer::Active(identity, _)) => {
+                    TokenVerdict::Accepted(identity)
+                }
+                (None, IntrospectionAnswer::Inactive(rejection)) => {
+                    TokenVerdict::Rejected(rejection)
+                }
             };
-            return Ok(TokenVerdict::Rejected(rejection));
+            return (verdict, FileChange::None);
+        }
+        match answer {
+            IntrospectionAnswer::Inactive(rejection) => {
+                entry.applied = Some((ask, Some(rejection)));
+                // Never cached; the last good answer goes, in the file too.
+                let removed = self.lock().remove(digest).is_some();
+                let change = if removed {
+                    FileChange::Now
+                } else {
+                    FileChange::None
+                };
+                (TokenVerdict::Rejected(rejection), change)
+            }
+            IntrospectionAnswer::Active(identity, token_expires_at) => {
+                entry.applied = Some((ask, None));
+                let changed = self.remember(
+                    digest.to_string(),
+                    Acceptance {
+                        identity: identity.clone(),
+                        fresh_until: self.clock.now() + self.ttl,
+                        token_expires_at,
+                        accepted_at: Utc::now(),
+                    },
+                );
+                let change = if changed {
+                    FileChange::Later
+                } else {
+                    FileChange::None
+                };
+                (TokenVerdict::Accepted(identity), change)
+            }
+        }
+    }
+
+    fn schedule_write(&self) {
+        if let Some(file) = &self.file {
+            file.schedule(&self.answers);
+        }
+    }
+
+    /// The server gave a well-formed answer: an outage, if any, is over.
+    /// The recovery is logged when the outage's warning was.
+    fn server_answered(&self) {
+        let mut outage = self.outage.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        outage.since = None;
+        if std::mem::take(&mut outage.warned) {
+            tracing::info!(
+                "the Agent Harbor server answers device token introspection again; tokens are \
+                 verified by its answers"
+            );
+        }
+    }
+
+    /// The server did not answer an introspection sent at `sent_at`.
+    fn server_unanswered(&self, sent_at: DateTime<Utc>) {
+        let mut outage = self.outage.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        outage.since.get_or_insert(sent_at);
+    }
+
+    /// Answer from the last good answer of `digest`, if one is held.
+    async fn last_good(&self, digest: &str) -> Option<TokenVerdict> {
+        let entry = self.lock().get(digest).cloned()?;
+        if entry.expired_at(Utc::now()) {
+            // The expiry the server gave is its own answer. The entry stays
+            // in memory, so every later ask the server does not answer is
+            // refused as expired too; it is never written to the file again
+            // and is dropped first when the bound is reached.
+            return Some(TokenVerdict::Rejected(TokenRejection::Expired));
+        }
+        self.stale_acceptances.fetch_add(1, Ordering::Relaxed);
+        let mut outage = self.outage.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !std::mem::replace(&mut outage.warned, true) {
+            tracing::warn!(
+                "the Agent Harbor server does not answer device token introspection; accepting \
+                 tokens on their last good answer until it does (decision Q117)"
+            );
+        }
+        Some(TokenVerdict::Accepted(entry.identity))
+    }
+
+    /// One introspection, as a verdict or as "no answer".
+    async fn introspect(&self, token: &DeviceToken) -> Result<IntrospectionAnswer, VerifierError> {
+        let answer = self.server.introspect(token).await?;
+        self.introspections.fetch_add(1, Ordering::Relaxed);
+        if !answer.active {
+            return Ok(IntrospectionAnswer::Inactive(rejection_of(answer.reason)));
         }
         let device_id =
             answer.device_id.filter(|device_id| !device_id.is_empty()).ok_or_else(|| {
@@ -601,16 +961,73 @@ impl ServerIntrospectionVerifier {
                     "an active introspection answer names no device".to_string(),
                 )
             })?;
-        let identity = DeviceIdentity { device_id };
-        self.remember(
-            digest,
-            CachedAcceptance {
-                identity: identity.clone(),
-                fresh_until: self.clock.now() + self.ttl,
-                token_expires_at: answer.expires_at,
-            },
-        );
-        Ok(TokenVerdict::Accepted(identity))
+        Ok(IntrospectionAnswer::Active(
+            DeviceIdentity { device_id },
+            answer.expires_at,
+        ))
+    }
+
+    async fn ask(&self, token: &DeviceToken) -> Result<TokenVerdict, VerifierError> {
+        let digest = token.sha256_hex();
+        if let Some(identity) = self.cached(&digest) {
+            return Ok(TokenVerdict::Accepted(identity));
+        }
+        let (ask, _in_flight) = self.begin_ask(&digest);
+        let sent_at = Utc::now();
+        match self.introspect(token).await {
+            Ok(answer) => {
+                self.server_answered();
+                let (verdict, change) = self.apply(&digest, ask, answer);
+                match change {
+                    FileChange::Now => self.write_removal().await,
+                    FileChange::Later => self.schedule_write(),
+                    FileChange::None => {}
+                }
+                Ok(verdict)
+            }
+            Err(error) => {
+                self.server_unanswered(sent_at);
+                match self.last_good(&digest).await {
+                    Some(verdict) => Ok(verdict),
+                    None => Err(error),
+                }
+            }
+        }
+    }
+}
+
+/// A well-formed introspection result.
+enum IntrospectionAnswer {
+    Active(DeviceIdentity, Option<DateTime<Utc>>),
+    Inactive(TokenRejection),
+}
+
+/// What an applied answer needs written to the answers file.
+enum FileChange {
+    /// Nothing changed that the file holds.
+    None,
+    /// A last good answer was removed: written before the refusal.
+    Now,
+    /// One was added or changed: written within [`ANSWERS_WRITE_DELAY`].
+    Later,
+}
+
+/// An ask about one token in flight; uncounted when dropped, also when the
+/// ask is cancelled (its connection went away).
+struct AskInFlight<'a> {
+    verifier: &'a ServerIntrospectionVerifier,
+    digest: &'a str,
+}
+
+impl Drop for AskInFlight<'_> {
+    fn drop(&mut self) {
+        let mut in_flight = self.verifier.in_flight();
+        if let Some(entry) = in_flight.get_mut(self.digest) {
+            entry.asks = entry.asks.saturating_sub(1);
+            if entry.asks == 0 {
+                in_flight.remove(self.digest);
+            }
+        }
     }
 }
 
@@ -620,6 +1037,30 @@ impl DeviceTokenVerifier for ServerIntrospectionVerifier {
         token: &'a DeviceToken,
     ) -> BoxFuture<'a, Result<TokenVerdict, VerifierError>> {
         Box::pin(self.ask(token))
+    }
+
+    fn hold(&self, digest: &str) {
+        *self.held().entry(digest.to_string()).or_insert(0) += 1;
+    }
+
+    fn release(&self, digest: &str) {
+        let mut held = self.held();
+        if let Some(count) = held.get_mut(digest) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                held.remove(digest);
+            }
+        }
+    }
+
+    fn status(&self) -> Option<VerifierStatus> {
+        let outage = self.outage.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Utc::now();
+        Some(VerifierStatus {
+            last_good_tokens: self.lock().values().filter(|answer| !answer.expired_at(now)).count(),
+            stale_acceptances: self.stale_acceptances.load(Ordering::Relaxed),
+            unanswered_since: outage.since,
+        })
     }
 }
 
@@ -859,6 +1300,154 @@ mod tests {
             "sent once, never again without the field"
         );
         task.abort();
+    }
+
+    /// Decision Q117, "What ends a token": the hub's answer of revoked ends
+    /// a token's last good answer, and an older introspection whose
+    /// `active` answer lands after it (sent before the revocation, answered
+    /// late) must not bring it back, neither in memory, where a later outage
+    /// would accept the token on it, nor in the answers file a later start
+    /// loads. Mock justification: a scripted introspection route is the only
+    /// way to order two answers for one token deterministically; the real
+    /// server's revocation is covered in `tests/server_introspection_verifier.rs`.
+    #[tokio::test]
+    async fn a_late_active_answer_never_revives_a_token_the_server_answered_revoked() {
+        use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
+        #[derive(Clone)]
+        struct Script {
+            asks: Arc<AtomicU64>,
+            gate: Arc<tokio::sync::Notify>,
+        }
+        async fn introspect(State(script): State<Script>) -> (StatusCode, Json<serde_json::Value>) {
+            let active = serde_json::json!({
+                "active": true,
+                "device_id": "0123456789abcdef0123456789abcdef",
+            });
+            match script.asks.fetch_add(1, Ordering::SeqCst) {
+                0 => (StatusCode::OK, Json(active)),
+                // Sent before the revocation, answered after it.
+                1 => {
+                    script.gate.notified().await;
+                    (StatusCode::OK, Json(active))
+                }
+                2 => (
+                    StatusCode::OK,
+                    Json(serde_json::json!({"active": false, "reason": "revoked"})),
+                ),
+                _ => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error": "down"})),
+                ),
+            }
+        }
+        let script = Script {
+            asks: Arc::default(),
+            gate: Arc::default(),
+        };
+        let app = Router::new()
+            .route(INTROSPECT_PATH, post(introspect))
+            .with_state(script.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = ServerClient::without_connection_reuse(
+            &format!("http://{address}"),
+            ServiceToken::new("ahps_test_late_answer_token").expect("token"),
+            None,
+            DEFAULT_SERVER_TIMEOUT,
+        )
+        .expect("client");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = AnswersFile::in_state_dir(dir.path());
+        let verifier = Arc::new(
+            ServerIntrospectionVerifier::new(Arc::new(client), Duration::ZERO)
+                .with_answers_file(file.clone()),
+        );
+        let token = DeviceToken::new("ahpx_test_late_answer_device_token");
+        let accepted = |verdict: &Result<TokenVerdict, VerifierError>| {
+            matches!(verdict, Ok(TokenVerdict::Accepted(_)))
+        };
+
+        assert!(accepted(&verifier.verify(&token).await), "first answer");
+        let late = tokio::spawn({
+            let (verifier, token) = (verifier.clone(), token.clone());
+            async move { verifier.verify(&token).await }
+        });
+        while script.asks.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            matches!(
+                verifier.verify(&token).await,
+                Ok(TokenVerdict::Rejected(TokenRejection::Revoked))
+            ),
+            "the server answered revoked"
+        );
+        script.gate.notify_one();
+        let _ = late.await.expect("late ask");
+        assert_eq!(
+            verifier.status().expect("status").last_good_tokens,
+            0,
+            "the late answer did not bring the last good answer back"
+        );
+        // The server stops answering: the revoked token has nothing to fall
+        // back to.
+        let verdict = verifier.verify(&token).await;
+        assert!(
+            matches!(verdict, Err(VerifierError::Unavailable(_))),
+            "a revoked token is not accepted in a later outage: {verdict:?}"
+        );
+        // Past the batching delay, nothing wrote the digest back.
+        tokio::time::sleep(ANSWERS_WRITE_DELAY + Duration::from_millis(500)).await;
+        assert!(
+            file.load(Utc::now(), MAX_CACHE_ENTRIES).is_empty(),
+            "the revoked digest is not in the answers file"
+        );
+        task.abort();
+    }
+
+    /// An introspection result whose `active` is `false` is the server's
+    /// answer even when its `reason` is one this proxy does not know (a
+    /// newer server) or a field is malformed: it ends the token, and is
+    /// never mistaken for an unanswered ask that falls back to the last
+    /// good answer (decision Q117, "What ends a token").
+    #[test]
+    fn an_inactive_answer_is_an_answer_whatever_its_other_fields() {
+        for (body, expected) in [
+            (
+                r#"{"active": false, "reason": "suspended"}"#,
+                TokenRejection::Unknown,
+            ),
+            (r#"{"active": false}"#, TokenRejection::Unknown),
+            (
+                r#"{"active": false, "reason": "revoked", "expires_at": 7}"#,
+                TokenRejection::Revoked,
+            ),
+            (
+                r#"{"active": false, "reason": "expired"}"#,
+                TokenRejection::Expired,
+            ),
+        ] {
+            assert!(
+                matches!(
+                    parse_introspection(body.as_bytes()),
+                    Ok(LlmProxyIntrospectionResponse { active: false, reason: Some(reason), .. })
+                        if rejection_of(Some(reason)) == expected
+                ),
+                "{body}"
+            );
+        }
+        for body in [
+            r#"{"active": "false"}"#,
+            r#"{"reason": "revoked"}"#,
+            r#"[]"#,
+            "not json",
+            r#"{"active": true, "expires_at": "not a time"}"#,
+        ] {
+            assert!(parse_introspection(body.as_bytes()).is_err(), "{body}");
+        }
     }
 
     #[test]

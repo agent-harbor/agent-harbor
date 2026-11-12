@@ -264,7 +264,7 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
 
     // A's gateway is observed BEFORE B signs in, so B's identity afterwards is
     // the one that was not there before. Learning it by difference beats
-    // parsing `ah enroll status`: it needs no output format to stay stable, and
+    // parsing `ah login status`: it needs no output format to stay stable, and
     // it cannot accidentally name A.
     let a_gateways = wait_for_gateway_count(&db, 1, FLEET_TIMEOUT, &log)
         .await
@@ -338,8 +338,7 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
     );
     let b_enrolls: Vec<&String> = b_invocations
         .iter()
-        .filter(|l| l.split_whitespace().next() == Some("enroll"))
-        .filter(|l| !l.contains("status"))
+        .filter(|l| harness::is_enrollment_by_hand(l, true))
         .collect();
     step!(
         log,
@@ -513,7 +512,7 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
     );
 
     host_b.start_daemon(&mut log)?;
-    let b_restart = host_b.run_ah_against(&server_url, &["enroll", "status"], &mut log)?;
+    let b_restart = host_b.run_ah_against(&server_url, &["login", "status"], &mut log)?;
     log.record(format!("B after restart: {}", b_restart.stdout));
 
     // Back in the fleet, under the SAME executor id and a NEW lease epoch. The

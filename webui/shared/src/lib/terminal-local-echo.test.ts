@@ -35,7 +35,9 @@ class ScreenModel {
   x = 0;
 
   apply(bytes: string): void {
+    // eslint-disable-next-line no-control-regex -- a CSI token starts with ESC
     for (const token of bytes.match(/\x1b\[[0-9;?]*[A-Za-z]|[\s\S]/g) ?? []) {
+      // eslint-disable-next-line no-control-regex -- the same token, anchored
       const csi = /^\x1b\[([0-9]*)([A-Za-z])$/.exec(token);
       if (csi) {
         const n = Math.max(1, Number(csi[1] || 1));
@@ -98,7 +100,11 @@ function typeWithLatency(
     events.push({
       at: sentAt + latencyMs,
       run: () => {
-        const { prefix, suffix } = p.output(ch, sentAt + latencyMs, { col: screen.x, cols: COLS, atLineEnd: true });
+        const { prefix, suffix } = p.output(ch, sentAt + latencyMs, {
+          col: screen.x,
+          cols: COLS,
+          atLineEnd: true,
+        });
         screen.apply(prefix + ch + suffix);
       },
     });
@@ -110,7 +116,12 @@ function typeWithLatency(
 }
 
 /** Feed `count` single-character round trips of `latencyMs`, starting at `startAt`. */
-function roundTrips(p: LocalEchoPredictor, latencyMs: number, count: number, startAt: number): number {
+function roundTrips(
+  p: LocalEchoPredictor,
+  latencyMs: number,
+  count: number,
+  startAt: number,
+): number {
   let at = startAt;
   for (let i = 0; i < count; i += 1) {
     p.input('k', at, { col: 0, cols: COLS, atLineEnd: true });
@@ -206,7 +217,11 @@ describe('LocalEchoPredictor', () => {
     // Three keystrokes the agent answers with a redraw instead of an echo.
     for (let i = 0; i < 3; i += 1) {
       screen.apply(p.input('z', i * 10, { col: screen.x, cols: COLS, atLineEnd: true }));
-      const { prefix, suffix } = p.output('\x1b[2K', i * 10 + 20, { col: screen.x, cols: COLS, atLineEnd: true });
+      const { prefix, suffix } = p.output('\x1b[2K', i * 10 + 20, {
+        col: screen.x,
+        cols: COLS,
+        atLineEnd: true,
+      });
       screen.apply(prefix + '\x1b[2K' + suffix);
     }
 
@@ -217,7 +232,9 @@ describe('LocalEchoPredictor', () => {
     // not drawn again when predictions resume.
     expect(p.expire(31_000)).toBe('');
     expect(p.isShowing(31_000)).toBe(true);
-    expect(p.input('w', 31_000, { col: 0, cols: COLS, atLineEnd: true })).toBe(`${DIM_ON}w${DIM_OFF}`);
+    expect(p.input('w', 31_000, { col: 0, cols: COLS, atLineEnd: true })).toBe(
+      `${DIM_ON}w${DIM_OFF}`,
+    );
   });
 
   it('never predicts on the alternate screen', () => {
@@ -314,7 +331,9 @@ describe('LocalEchoPredictor', () => {
     p.expire(2100); // only 'a' (2100 ms old) has timed out
 
     expect(p.isShowing(2200)).toBe(true);
-    expect(p.input('d', 2200, { col: 0, cols: COLS, atLineEnd: true })).toBe(`${DIM_ON}d${DIM_OFF}`);
+    expect(p.input('d', 2200, { col: 0, cols: COLS, atLineEnd: true })).toBe(
+      `${DIM_ON}d${DIM_OFF}`,
+    );
   });
 
   it('enters the alternate screen when the DECSET sequence is split across chunks', () => {

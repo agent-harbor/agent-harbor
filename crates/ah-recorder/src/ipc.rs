@@ -62,6 +62,46 @@ pub enum Request {
     /// `ah_agent_activity::tool_use_id_for_agent`). Appended after the deep-research
     /// variant, so the selectors of the variants above do not change.
     SubAgent(SubAgentPayload),
+    /// The agent reported its main conversation's prompt cache (Claude Code's
+    /// status line, forwarded by `ah agent status-line`). The recorder records
+    /// it as its own session's `AgentCacheReport` event: the sender never
+    /// names the session. Appended last, so every earlier variant keeps its
+    /// union index.
+    CacheReport(ah_rest_api_contract::SessionAgentCacheReportEvent),
+    /// A snapshot the snapshot service took, with what it knows about it:
+    /// the provider's own snapshot id and the snapshot's reclaimable
+    /// (exclusive) bytes, when the provider reports them. The recorder
+    /// records it as it records a [`Request::Snapshot`], and its
+    /// OpenTelemetry bridge stamps the usage on the command spans the
+    /// snapshot closes (`specs/OpenTelemetry-Observability-Export.md`,
+    /// `ah.snapshot.reclaimable_bytes`). Appended last, so every earlier
+    /// variant keeps its union index and an older sender's `Snapshot` still
+    /// parses.
+    SnapshotTaken(SnapshotTakenPayload),
+    /// The agent reported its own session (Claude Code's status line,
+    /// forwarded by `ah agent status-line`): its native session id and its
+    /// running total. The recorder records it as its own session's
+    /// `AgentSessionReport` event (`specs/LLM-Request-Capture.md` LRC-AREQ2:
+    /// the lineage of a resumed conversation, the cost popup's
+    /// cross-check). Appended last, so every earlier variant keeps its
+    /// union index.
+    AgentSessionReport(ah_rest_api_contract::SessionAgentSessionReportEvent),
+}
+
+/// Payload of [`Request::SnapshotTaken`].
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SnapshotTakenPayload {
+    /// The recorder's snapshot id; 0 for a snapshot the recorder has not
+    /// numbered (every snapshot-service snapshot today).
+    pub snapshot_id: u64,
+    /// The snapshot label, UTF-8.
+    pub label: Vec<u8>,
+    /// The provider's snapshot id (`SnapshotRef::id`), UTF-8.
+    pub provider_snapshot_id: Vec<u8>,
+    /// Bytes held only by this snapshot — what deleting it would free
+    /// (`SnapshotUsage::used_bytes` of a content-capturing snapshot); `None`
+    /// when the provider cannot tell.
+    pub reclaimable_bytes: Option<u64>,
 }
 
 /// Payload of [`Request::DeepResearchCompleted`]: the provider, the blinded
@@ -107,6 +147,65 @@ impl Request {
             tool_use_id: tool_use_id.into_bytes(),
         })
     }
+
+    /// Create a [`Request::SnapshotTaken`] notification.
+    pub fn snapshot_taken(
+        snapshot_id: u64,
+        label: String,
+        provider_snapshot_id: String,
+        reclaimable_bytes: Option<u64>,
+    ) -> Self {
+        Self::SnapshotTaken(SnapshotTakenPayload {
+            snapshot_id,
+            label: label.into_bytes(),
+            provider_snapshot_id: provider_snapshot_id.into_bytes(),
+            reclaimable_bytes,
+        })
+    }
+}
+
+/// Whether `report` says something the last recorded report did not, its
+/// time aside. Claude Code runs its status line on every event, and on a timer
+/// when one is configured, so a report is usually a repeat; only a change is
+/// recorded.
+pub fn cache_report_changed(
+    last: Option<&ah_rest_api_contract::SessionAgentCacheReportEvent>,
+    report: &ah_rest_api_contract::SessionAgentCacheReportEvent,
+) -> bool {
+    last.is_none_or(|last| {
+        (
+            last.warm,
+            last.ttl_secs,
+            last.expires_at,
+            last.recache_tokens_if_cold,
+        ) != (
+            report.warm,
+            report.ttl_secs,
+            report.expires_at,
+            report.recache_tokens_if_cold,
+        )
+    })
+}
+
+/// Whether `report` says something the last recorded agent session report
+/// did not, its time aside: another native session (a `/clear` starts one) or
+/// another running total. The status line runs on every update, so most
+/// reports repeat the last.
+pub fn agent_session_report_changed(
+    last: Option<&ah_rest_api_contract::SessionAgentSessionReportEvent>,
+    report: &ah_rest_api_contract::SessionAgentSessionReportEvent,
+) -> bool {
+    last.is_none_or(|last| {
+        (
+            &last.agent,
+            &last.native_session_id,
+            last.total_cost_micro_usd,
+        ) != (
+            &report.agent,
+            &report.native_session_id,
+            report.total_cost_micro_usd,
+        )
+    })
 }
 
 /// IPC response messages (SSZ union enum)
@@ -180,6 +279,12 @@ pub enum IpcCommand {
         /// When present, enables correlation with session file events via
         /// the [`EventFusionBuffer`](crate::event_fusion::EventFusionBuffer).
         tool_use_id: Option<String>,
+        /// The provider's snapshot id, when the sender reported one
+        /// ([`Request::SnapshotTaken`]).
+        provider_snapshot_id: Option<String>,
+        /// The snapshot's reclaimable bytes, when the sender reported them
+        /// ([`Request::SnapshotTaken`]).
+        reclaimable_bytes: Option<u64>,
         response_tx: tokio::sync::oneshot::Sender<Response>,
     },
     /// Forward a native hook boundary to the recorder's lifecycle stream.
@@ -208,6 +313,16 @@ pub enum IpcCommand {
         /// a confused sender put there is ever recorded.
         brief_id: String,
         completed_at: u64,
+        response_tx: tokio::sync::oneshot::Sender<Response>,
+    },
+    /// Record the agent's cache report ([`Request::CacheReport`]).
+    CacheReport {
+        report: ah_rest_api_contract::SessionAgentCacheReportEvent,
+        response_tx: tokio::sync::oneshot::Sender<Response>,
+    },
+    /// Record the agent's session report ([`Request::AgentSessionReport`]).
+    AgentSessionReport {
+        report: ah_rest_api_contract::SessionAgentSessionReportEvent,
         response_tx: tokio::sync::oneshot::Sender<Response>,
     },
     /// Shutdown the IPC server
@@ -438,12 +553,27 @@ async fn handle_connection(
             snapshot_id,
             label: String::from_utf8_lossy(&label).into_owned(),
             tool_use_id: None,
+            provider_snapshot_id: None,
+            reclaimable_bytes: None,
             response_tx,
         },
         Request::SnapshotWithToolUseId(payload) => IpcCommand::Snapshot {
             snapshot_id: payload.snapshot_id,
             label: String::from_utf8_lossy(&payload.label).into_owned(),
             tool_use_id: Some(String::from_utf8_lossy(&payload.tool_use_id).into_owned()),
+            provider_snapshot_id: None,
+            reclaimable_bytes: None,
+            response_tx,
+        },
+        Request::SnapshotTaken(payload) => IpcCommand::Snapshot {
+            snapshot_id: payload.snapshot_id,
+            label: String::from_utf8_lossy(&payload.label).into_owned(),
+            tool_use_id: None,
+            provider_snapshot_id: Some(
+                String::from_utf8_lossy(&payload.provider_snapshot_id).into_owned(),
+            )
+            .filter(|id| !id.is_empty()),
+            reclaimable_bytes: payload.reclaimable_bytes,
             response_tx,
         },
         Request::Activity(awaiting_input) => IpcCommand::Activity {
@@ -457,6 +587,14 @@ async fn handle_connection(
         Request::SubAgent(payload) => IpcCommand::SubAgent {
             started: payload.started,
             tool_use_id: String::from_utf8_lossy(&payload.tool_use_id).into_owned(),
+            response_tx,
+        },
+        Request::CacheReport(report) => IpcCommand::CacheReport {
+            report,
+            response_tx,
+        },
+        Request::AgentSessionReport(report) => IpcCommand::AgentSessionReport {
+            report,
             response_tx,
         },
         Request::EnsureDaemon(_) => unreachable!("answered above"),
@@ -537,6 +675,23 @@ impl IpcClient {
         self.send_request(Request::snapshot(snapshot_id, label)).await
     }
 
+    /// Report a snapshot the snapshot service took ([`Request::SnapshotTaken`]):
+    /// its label, the provider's snapshot id and its reclaimable bytes.
+    pub async fn notify_snapshot_taken(
+        &self,
+        label: String,
+        provider_snapshot_id: String,
+        reclaimable_bytes: Option<u64>,
+    ) -> io::Result<Response> {
+        self.send_request(Request::snapshot_taken(
+            0,
+            label,
+            provider_snapshot_id,
+            reclaimable_bytes,
+        ))
+        .await
+    }
+
     /// Send a native turn-boundary hook without creating a filesystem snapshot.
     pub async fn notify_activity(&self, awaiting_input: bool) -> io::Result<Response> {
         self.send_request(Request::Activity(awaiting_input)).await
@@ -574,6 +729,24 @@ impl IpcClient {
             },
         ))
         .await
+    }
+
+    /// Tell the recorder what the agent reported about its prompt cache
+    /// ([`Request::CacheReport`]).
+    pub async fn notify_cache_report(
+        &self,
+        report: ah_rest_api_contract::SessionAgentCacheReportEvent,
+    ) -> io::Result<Response> {
+        self.send_request(Request::CacheReport(report)).await
+    }
+
+    /// Tell the recorder what the agent reported about its own session
+    /// ([`Request::AgentSessionReport`]).
+    pub async fn notify_agent_session_report(
+        &self,
+        report: ah_rest_api_contract::SessionAgentSessionReportEvent,
+    ) -> io::Result<Response> {
+        self.send_request(Request::AgentSessionReport(report)).await
     }
 
     async fn send_request(&self, request: Request) -> io::Result<Response> {
@@ -666,6 +839,63 @@ mod tests {
                 );
             }
             other => panic!("Expected SnapshotWithToolUseId, got {:?}", other),
+        }
+    }
+
+    /// A cache report request round-trips and comes after every earlier
+    /// variant; only a report that says something new counts as a change.
+    #[test]
+    fn test_cache_report_round_trips_is_appended_and_only_a_change_counts() {
+        let report = ah_rest_api_contract::SessionAgentCacheReportEvent {
+            warm: true,
+            ttl_secs: Some(300),
+            expires_at: Some(1_800_000_300),
+            recache_tokens_if_cold: Some(30_000),
+            timestamp: 1_800_000_000_000,
+        };
+        let request = Request::CacheReport(report.clone());
+        let bytes = request.as_ssz_bytes();
+        assert_eq!(Request::from_ssz_bytes(&bytes).unwrap(), request);
+        let subagent = Request::SubAgent(SubAgentPayload {
+            started: true,
+            tool_use_id: Vec::new(),
+        });
+        assert!(
+            bytes[0] > subagent.as_ssz_bytes()[0],
+            "the new variant is appended after SubAgent"
+        );
+
+        assert!(
+            cache_report_changed(None, &report),
+            "the first report is a change"
+        );
+        let later = ah_rest_api_contract::SessionAgentCacheReportEvent {
+            timestamp: report.timestamp + 5_000,
+            ..report.clone()
+        };
+        assert!(
+            !cache_report_changed(Some(&report), &later),
+            "the same report made later is a repeat"
+        );
+        for changed in [
+            ah_rest_api_contract::SessionAgentCacheReportEvent {
+                warm: false,
+                ..later.clone()
+            },
+            ah_rest_api_contract::SessionAgentCacheReportEvent {
+                ttl_secs: Some(3_600),
+                ..later.clone()
+            },
+            ah_rest_api_contract::SessionAgentCacheReportEvent {
+                expires_at: Some(1_800_000_400),
+                ..later.clone()
+            },
+            ah_rest_api_contract::SessionAgentCacheReportEvent {
+                recache_tokens_if_cold: None,
+                ..later.clone()
+            },
+        ] {
+            assert!(cache_report_changed(Some(&report), &changed), "{changed:?}");
         }
     }
 
@@ -789,6 +1019,104 @@ mod tests {
             socket_mode & 0o077,
             0,
             "no group/other bits allowed on recorder IPC socket"
+        );
+
+        server.shutdown().await;
+    }
+
+    /// A snapshot-service notification carries the provider's snapshot id
+    /// and the reclaimable bytes over the real socket to the recorder, in a
+    /// variant appended after every existing one; a legacy `Snapshot` (what an
+    /// older sender writes) still parses and arrives without them.
+    #[tokio::test]
+    async fn snapshot_taken_carries_usage_and_legacy_snapshots_still_parse() {
+        let tmp_dir = tempfile::tempdir().expect("create tempdir");
+        let socket_path = tmp_dir.path().join("recorder.sock");
+        let (server, mut commands) = IpcServer::start(
+            IpcServerConfig {
+                socket_path: socket_path.clone(),
+                daemon_spawner: None,
+            },
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await
+        .expect("start ipc server");
+
+        let recorder = tokio::spawn(async move {
+            let mut received = Vec::new();
+            for _ in 0..2 {
+                match commands.recv().await {
+                    Some(IpcCommand::Snapshot {
+                        snapshot_id,
+                        label,
+                        tool_use_id,
+                        provider_snapshot_id,
+                        reclaimable_bytes,
+                        response_tx,
+                    }) => {
+                        let _ = response_tx.send(Response::success(snapshot_id, 1, 2));
+                        received.push((
+                            snapshot_id,
+                            label,
+                            tool_use_id,
+                            provider_snapshot_id,
+                            reclaimable_bytes,
+                        ));
+                    }
+                    other => panic!("expected a snapshot command, got {other:?}"),
+                }
+            }
+            received
+        });
+
+        let client = IpcClient::new(socket_path);
+        let response = client
+            .notify_snapshot_taken("post-tool".into(), "ah-snap-7".into(), Some(8192))
+            .await
+            .expect("send the usage notification");
+        assert!(response.is_success(), "{response:?}");
+        let response = client
+            .notify_snapshot(0, "legacy".into())
+            .await
+            .expect("send the legacy notification");
+        assert!(response.is_success(), "{response:?}");
+        assert_eq!(
+            recorder.await.expect("recorder task"),
+            vec![
+                (
+                    0,
+                    "post-tool".to_string(),
+                    None,
+                    Some("ah-snap-7".to_string()),
+                    Some(8192)
+                ),
+                (0, "legacy".to_string(), None, None, None),
+            ]
+        );
+
+        // Wire compatibility: appended after the last earlier variant, and
+        // the reclaimable bytes round-trip absent as well as present.
+        let cache_report =
+            Request::CacheReport(ah_rest_api_contract::SessionAgentCacheReportEvent {
+                warm: false,
+                ttl_secs: None,
+                expires_at: None,
+                recache_tokens_if_cold: None,
+                timestamp: 0,
+            });
+        for reclaimable in [None, Some(0), Some(u64::MAX)] {
+            let request = Request::snapshot_taken(0, "l".into(), "p".into(), reclaimable);
+            let bytes = request.as_ssz_bytes();
+            assert!(bytes[0] > cache_report.as_ssz_bytes()[0], "appended last");
+            assert_eq!(Request::from_ssz_bytes(&bytes).unwrap(), request);
+        }
+        // A frame assembled the way an older sender writes `Snapshot`
+        // (selector 0, then the (id, label) tuple) still decodes.
+        let mut legacy = vec![0u8];
+        legacy.extend_from_slice(&(7u64, b"old".to_vec()).as_ssz_bytes());
+        assert_eq!(
+            Request::from_ssz_bytes(&legacy).unwrap(),
+            Request::snapshot(7, "old".into())
         );
 
         server.shutdown().await;

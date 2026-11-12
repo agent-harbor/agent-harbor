@@ -93,3 +93,92 @@
   the connect fail, ptrace-based or not. Whether reprobuild's connect
   dispatch should have let the connect succeed is a separate question for
   reprobuild.
+
+* 2026-11-07 (later): where it spins -- =ld_preload::later_copy_original=, after a successful connect
+
+  A second, independent hit, while A13 of the ReproOS add-on campaign was
+  running VM gates from a Claude Code session under agent-harbor-cli 0.6.16
+  on nixos-ci-bare-002: each gate's =deploy-agent compile-profile= ran its
+  =__repro-compile-profile= child at ~72% CPU for 85+ minutes with no output
+  until killed (reprobuild engines at =dd378b56f1= and =6a18bf8fcb=; the
+  first had run the same gates green before the session carried the shim).
+
+  Minimal reproducer (no build, nothing reprobuild-specific beyond its
+  monitor): from a shell whose =LD_PRELOAD= is the 0.6.16 shim and whose
+  =AH_CMDTRACE_SOCKET= is live,
+  =<reprobuild>/bin/.reprobuild-wrapped internal io monitor --depfile x.dep -- /run/current-system/sw/bin/echo hi=
+  never returns; the same with =env -u LD_PRELOAD= prints =hi= at once. In
+  the monitored child =LD_PRELOAD= is
+  =librepro_monitor_shim.so:libah_command_trace_shim.so=.
+
+  The reproducer run as a child of gdb (follow-fork child, SIGINT after 10 s):
+
+  #+begin_example
+  #0  stackable_hooks::ld_preload::later_copy_original ()   libah_command_trace_shim.so
+  #1  connect ()                                             libah_command_trace_shim.so
+  #2  <StandardIO as SocketIO>::connect ()
+  #3  CommandTraceClient<IO>::connect ()
+  #4  ah_command_trace_shim::platform::linux::initialize_shim  (the ctor)
+  #5  call_init () / _dl_init ()                              ld-linux
+  #+end_example
+
+  A second sample after =stepi 200= is in =__stackable_dispatch_connect=, the
+  same loop. Under =strace -f -e connect,socket,close= the child's one
+  =connect(3, {AF_UNIX, ".../cmdtrace.sock"}) = 0= succeeds, and after it the
+  process makes no system call at all while it spins. So in this run the
+  spin is not a failing connect retried: it is the shim's own interposed
+  =connect= dispatch, inside its constructor (which runs before reprobuild's
+  monitor shim's, the later preload's initialiser running first), waiting in
+  =later_copy_original= for an earlier preload's copy of the original that
+  is never published. The earlier preload, reprobuild's monitor shim, is
+  built on the Nim port of stackable-hooks and does not take part in the
+  Rust copy's cross-library handshake, and its constructor has not run yet.
+  The wait has no bound.
+
+  Reprobuild's side, by its owner's decision (2026-11-07): its gate and test
+  runners strip a foreign preload before they start (=scripts/lib/foreign_preload.sh=,
+  now also called by =scripts/run_addon_gate.sh=); the engine and its monitor
+  contract are not changed.
+
+* 2026-11-08: still present with agent-harbor-cli 0.6.17, in =repro lock refresh=
+
+  Shim =/nix/store/b4w23maa0xx1ais71xaqypr2bsr0lbc4-agent-harbor-cli-0.6.17/lib/libah_command_trace_shim.so=,
+  reprobuild 0.2.19 (=/nix/store/s3izn8451fa3frnf5nrvz8688rma4ypc-reprobuild-0.2.19=),
+  nixos-ci-bare-003, from a Claude Code session. =repro lock refresh= in a
+  =codetracer-flow-recorder= checkout never finished: its
+  =__repro-extract-interface= child (=LD_PRELOAD= = reprobuild's monitor shim,
+  then this shim) spun three times for 15, 28 and 43 CPU-minutes, its
+  =/proc/<pid>/io= =rchar= frozen and =wchar= 0, with no child processes.
+  =ptrace= is refused on this host (=ptrace_scope= 1), so it was sampled with
+  =perf record -e cpu-clock:u -g -p <pid>= (=perf_event_paranoid= 2) for 10 s:
+  44% =__stackable_dispatch_connect=, 42% =connect=, 14%
+  =stackable_hooks::ld_preload::later_copy_original=, all under
+  =CommandTraceClient<IO>::connect= in =libah_command_trace_shim.so=, which is
+  the loop described above. The same command with
+  =env -u LD_PRELOAD -u AH_CMDTRACE_SOCKET= finished in under a minute.
+
+* 2026-11-09: under the 0.6.17 shim, rr replay fails, and a recording made under the shim does not replay without it
+
+  Observed on nixos-ci-bare-002 (Intel i9-13900K) from a session whose
+  =LD_PRELOAD= carries =/nix/store/cf2j2y9cddn4z95vhmz24h091is79qn3-agent-harbor-cli-0.6.17/lib/libah_command_trace_shim.so=,
+  while re-grading CodeTracer's mutation harnesses (codetracer =agents= at =1471ea29b=
+  plus test-only changes). With both nixpkgs' rr 5.9.0 and the
+  codetracer-rr fork, recording a short program succeeds (no hang, unlike
+  the 0.6.16 record above), but replay dies:
+
+  #+begin_example
+  [FATAL src/ReplayTask.cc:164:write_data_with_holes() errno: EIO]
+   (task … at time 30)
+   -> Assertion `ok || buf.size_validation == MemWriteSizeValidation::CONSERVATIVE' failed to hold. Should have written 73 bytes to …, but only wrote -1
+  #+end_example
+
+  so CodeTracer's replay worker reports
+  =Failed to determine RR port from output= and every rr-backed suite
+  (e.g. =src/frontend/tui/tests/test_plat60_native_low_level_code.nim=)
+  fails. =env -u LD_PRELOAD= does not help: the shim re-injects itself on
+  exec. Run instead in a transient =systemd-run --user --pipe --wait=
+  service (no shim in =/proc/self/maps=), the same suite passes 4/4 with
+  either rr — but only after deleting the =native_sudoku_c= recording that
+  had been made earlier under the shim: replaying that recording without
+  the shim fails at the same point. So a recording taken inside an agent
+  session is not portable to an ordinary replay.

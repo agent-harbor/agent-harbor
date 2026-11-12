@@ -617,6 +617,13 @@ impl AgentStatusArgs {
                     String::from_utf8_lossy(&e.commit_sha)
                 );
             }
+            SessionEvent::AgentCacheReport(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] AGENT CACHE REPORT: warm={} expires_at={:?}",
+                    timestamp, e.warm, e.expires_at
+                );
+            }
             SessionEvent::SessionPullRequestAttributed(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!(
@@ -635,6 +642,28 @@ impl AgentStatusArgs {
                     e.tracked_code_loc,
                     e.tracked_doc_loc,
                     e.test_count_label()
+                );
+            }
+            // A hop carrier, folded into its usage record before storage.
+            SessionEvent::LlmUsageTiming(_) => {}
+            SessionEvent::AgentSessionReport(e) => {
+                let timestamp = format_timestamp(e.timestamp / 1000);
+                println!(
+                    "[{}] AGENT SESSION: {} {}",
+                    timestamp,
+                    String::from_utf8_lossy(&e.agent),
+                    String::from_utf8_lossy(&e.native_session_id)
+                );
+            }
+            SessionEvent::LlmUsage(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] LLM USAGE: {} {} {}{}",
+                    timestamp,
+                    String::from_utf8_lossy(&e.model),
+                    String::from_utf8_lossy(&e.role),
+                    e.request_id_str(),
+                    if e.estimated { " (estimated)" } else { "" }
                 );
             }
             SessionEvent::SessionDeepResearchCompleted(e) => {
@@ -695,6 +724,7 @@ fn format_status(status: &SessionStatus) -> String {
         // state: "Finished" alone reads as an outcome, and this one is not.
         SessionStatus::Finished => "Finished (resources held)".to_string(),
         SessionStatus::Reclaimed => "Reclaimed (resources released)".to_string(),
+        SessionStatus::Interrupted => "Interrupted".to_string(),
     }
 }
 

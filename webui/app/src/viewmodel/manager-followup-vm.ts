@@ -220,6 +220,7 @@ function normaliseStatus(status: string): ActiveAgent['status'] {
     case 'paused':
       return status;
     case 'stopped':
+    case 'interrupted':
     case 'cancelled':
       return 'failed';
     case 'pausing':

@@ -1,0 +1,47 @@
+#+TITLE: A =-nostdlib -pie= program segfaults at startup under the command-trace shim
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-08
+  :observed_in: installed agent-harbor-cli 0.6.16 (/nix/store/a7aavfyzrr5b50px8lyiad0gwh3fafrj-agent-harbor-cli-0.6.16/lib/libah_command_trace_shim.so, preloaded into an agent session) on nixos-ci-bare-003 (NixOS, Linux 6.18.55, x86_64); source not re-checked (agent-harbor =origin/agents= e1b32d7e4)
+  :area: crates/ah-command-trace-shim (being preloaded into a process that loads no libc of its own)
+  :END:
+
+* Observed
+
+  Inside an agent session every command runs with
+  =LD_PRELOAD=…/libah_command_trace_shim.so=. A freestanding PIE that links no
+  libc dies before its first instruction:
+
+  #+begin_src sh
+  printf 'void _start(void){ __asm__ volatile("mov $60,%%eax; xor %%edi,%%edi; syscall"); }\n' > np.c
+  cc -O1 -nostdlib -pie -fPIE -fno-stack-protector -o np np.c   # clang 21.1.7, codetracer-native-recorder dev shell
+  ./np;                  echo $?   # 139 (SIGSEGV)
+  env -u LD_PRELOAD ./np; echo $?  # 0
+  #+end_src
+
+  The program's interpreter is
+  =/nix/store/7nbi22pcc92y2fqbkyp7h3srvvklmckb-glibc-2.40-224/lib/ld-linux-x86-64.so.2=.
+  The shim's =DT_NEEDED= =libc.so.6= resolves (by its RUNPATH) to
+  =glibc-2.42-61=. A program with no libc gives the 2.40 loader nothing to
+  bind the shim against except a 2.42 libc. A reviewer agent's backtrace put
+  the fault in the shim's constructor, inside =dlsym=.
+
+* Impact
+
+  codetracer-native-recorder's premain tests rebuild their fixtures as
+  =-nostdlib -pie= and run them natively first.
+  =ct_cli/tests/test_premain_robust_list_exit_linux.nim= failed with "rl01
+  exited 139 natively" when an agent ran it, and passed with =LD_PRELOAD=
+  unset (2026-11-08, codetracer-native-recorder =agents= f562b8b1b). The
+  failure reads as a defect in the program under test.
+
+* Expected
+
+  The shim must not change the behaviour of the commands it traces; that is
+  the premise of tracing them (see the sibling issue
+  2026-11-04-the-command-trace-shim-replaces-a-childs-ld-preload-dropping-every-other-preloaded-library).
+  Not specified for a process that loads no libc of its own. Proposed: the shim
+  either works in such a process, or detects it and stays inert (no =dlsym=,
+  no constructor work), and it never faults it.

@@ -14,19 +14,33 @@ states the rule.
 
 Input: the paths prek passes (the staged files matching the hook's `files`
 pattern), plus, with ``--staged-deletions``, the paths the index deletes,
-which prek never passes. Output, on stdout, one line of cargo package
+which prek never passes, or, with ``--staged``, every path the index changes.
+The hook uses ``--staged`` and runs on every commit (``always_run``): the
+configuration's top-level ``exclude: ^vendor/`` keeps prek from passing any
+vendored path to any hook, so a commit to a vendored path dependency would
+otherwise never reach the selector. A run whose paths hold no Rust input
+selects nothing before reading ``cargo metadata``, so the commits that touch
+no Rust input pay one ``git diff``. Output, on stdout, one line of cargo package
 arguments:
 
 * ``--workspace --exclude X ...`` when a path can affect every crate (see
   ``GLOBAL_PATHS``), when the staged ``Cargo.lock`` change cannot be narrowed
   (see ``lock_change``), when a Rust source maps to no package but sits inside the
   workspace's own tree (it may be pulled in by ``#[path]`` or ``include!``),
-  or when the selection already covers every member;
-* ``-p A -p B ...`` for the touched packages and their reverse dependencies,
-  minus the excluded ones (``--exclude`` is valid only with ``--workspace``);
+  when the members compiling a non-member crate cannot be read (see
+  ``non_member_users``), or when the selection reaches ``PROMOTION_SHARE`` of
+  the lintable members;
+* ``-p A -p B ...`` for the touched packages and their reverse dependencies
+  (a dev-dependency selects its user and goes no further, see
+  ``reverse_closure``), minus the excluded ones (``--exclude`` is valid only
+  with ``--workspace``);
   a package that compiles a file of another package through ``#[path]`` or
-  ``include!`` counts as touched when that file is (see ``path_includes``);
-* nothing, when no path is a Rust input, so the hook can skip.
+  ``include!`` counts as touched when that file is (see ``path_includes``),
+  and a source of a crate outside the workspace (``vendor/``, patched in by
+  path) selects the members that compile against it (see
+  ``non_member_users``);
+* nothing, when no path is a Rust input, or every Rust input belongs to a
+  crate outside the workspace that no member compiles, so the hook can skip.
 
 Why each choice was made is printed to stderr.
 
@@ -51,24 +65,40 @@ only; it does not resolve the registry graph, so it neither touches the
 network nor rewrites Cargo.lock. ``--locked`` is passed anyway because
 scripts/check_rust_gates_locked.py requires it on every cargo call a hook
 reaches.
+
+A source of a crate that is not a member is looked up in the working tree's
+``Cargo.lock`` instead (see ``non_member_users``), read as a file: metadata
+without ``--no-deps`` would resolve the whole graph, and the lock already
+records it.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import posixpath
 import re
+import shlex
 import subprocess
 import sys
 import tomllib
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 
 ROOT = Path(__file__).resolve().parents[2]
+
+#: A narrow selection holding at least this share of the lintable members (the
+#: members minus the ``--exclude`` ones) lints the whole workspace instead.
+#: Cargo unifies features over the selected packages only, so a narrow run
+#: that large rebuilds dependencies with feature sets the whole-workspace run
+#: does not share, and costs more than it: measured warm on 3833a27ae9, 769 s
+#: narrow against 719 s for the whole workspace. The excluded packages count on
+#: neither side, because neither run lints them.
+PROMOTION_SHARE = 0.5
 
 #: Repository-relative paths whose change can alter the lint result of every
 #: crate, so any of them selects the whole workspace.
@@ -101,9 +131,15 @@ class Package:
     #: Repository-relative POSIX directories whose files belong to the package:
     #: the manifest directory, plus any target source directory outside it.
     roots: tuple[str, ...]
-    #: Names of the workspace members this package depends on by path, of any
-    #: dependency kind (normal, dev or build) and on any target.
+    #: Names of the workspace members this package's library or build script
+    #: compiles against: path dependencies of the normal or build kind, on any
+    #: target.
     depends_on: frozenset[str] = field(default_factory=frozenset)
+    #: Names of the workspace members only its tests, examples and benches
+    #: compile against (path dev-dependencies that are not also in
+    #: ``depends_on``). A change reaching one leaves this package's library,
+    #: which its own dependents compile, unchanged.
+    dev_depends_on: frozenset[str] = field(default_factory=frozenset)
 
 
 @dataclass(frozen=True)
@@ -174,14 +210,17 @@ def packages_from_metadata(metadata: dict[str, object]) -> list[Package]:
             if not _within(source_dir, home) and not any(_within(source_dir, r) for r in roots):
                 roots.append(source_dir)
         depends_on = set()
+        dev_depends_on = set()
         for dependency in package.get("dependencies", []):
             path = dependency.get("path")
             if not path:
                 continue
             owner = by_dir.get(_relative(str(path).replace("\\", "/"), root))
             if owner is not None and owner != package["name"]:
-                depends_on.add(owner)
-        result.append(Package(package["name"], tuple(roots), frozenset(depends_on)))
+                (dev_depends_on if dependency.get("kind") == "dev" else depends_on).add(owner)
+        result.append(
+            Package(package["name"], tuple(roots), frozenset(depends_on), frozenset(dev_depends_on - depends_on))
+        )
     return result
 
 
@@ -215,9 +254,16 @@ def path_includes(root: Path, packages: list[Package]) -> list[Include]:
     an unreadable include map must fail the hook, never narrow it.
     """
 
+    # `[[:space:]]`, not `\s`: this is `git grep -E`, so the pattern goes to the
+    # platform's POSIX ERE engine, where `\s` is not an escape. glibc accepts it
+    # as an extension and macOS reads it as a literal `s`, which turns the first
+    # alternative into `#\[s*paths*=` and matches nothing -- while `include!\(`
+    # keeps working, so the scan half-succeeds silently. The effect on a Mac was
+    # that no cross-package `#[path]` include was ever found, and a lint in a
+    # file another crate includes was not selected for at commit time.
     output = subprocess.run(
         ["git", "grep", "--recurse-submodules", "-I", "-z", "-n",
-         "-E", r"#\[\s*path\s*=|include!\(", "--", "*.rs"],
+         "-E", r"#\[[[:space:]]*path[[:space:]]*=|include!\(", "--", "*.rs"],
         cwd=root, check=False, capture_output=True,
     )
     # `git grep` exits 1 when nothing matches, which is not a failure.
@@ -299,12 +345,23 @@ def owning_package(path: str, packages: list[Package]) -> str | None:
 
 
 def reverse_closure(seeds: set[str], packages: list[Package]) -> set[str]:
-    """``seeds`` plus every member that depends on one of them, transitively."""
+    """``seeds`` plus every member that depends on one of them, transitively.
+
+    The closure follows normal and build dependencies, and ends at a
+    dev-dependency: the member using one is selected, since its tests compile
+    the changed library, but its own library is unchanged, so its dependents
+    are not. Following dev edges on tied this workspace's core crates into one
+    cycle, and a change to any of them selected the same 106 of its 279
+    members (issue #688).
+    """
 
     dependents: dict[str, set[str]] = {p.name: set() for p in packages}
+    test_users: dict[str, set[str]] = {p.name: set() for p in packages}
     for package in packages:
         for dependency in package.depends_on:
             dependents.setdefault(dependency, set()).add(package.name)
+        for dependency in package.dev_depends_on:
+            test_users.setdefault(dependency, set()).add(package.name)
     selected = set(seeds)
     queue = deque(seeds)
     while queue:
@@ -312,7 +369,7 @@ def reverse_closure(seeds: set[str], packages: list[Package]) -> set[str]:
             if dependent not in selected:
                 selected.add(dependent)
                 queue.append(dependent)
-    return selected
+    return selected | {user for name in selected for user in test_users.get(name, ())}
 
 
 def _is_rust_input(path: str) -> bool:
@@ -324,8 +381,9 @@ def _in_foreign_package(path: str, root: Path) -> str | None:
 
     A source under such a directory belongs to a crate that is not a member of
     this workspace (the ``PoC/`` crates, ones listed in ``[workspace].exclude``,
-    an orphaned crate). No clippy run of this workspace lints it, so it selects
-    nothing rather than everything.
+    the ``vendor/`` crates, an orphaned crate). No clippy run of this
+    workspace lints it, but members can compile against it, see
+    ``non_member_users``.
     """
 
     current = posixpath.dirname(path)
@@ -334,6 +392,99 @@ def _in_foreign_package(path: str, root: Path) -> str | None:
             return current
         current = posixpath.dirname(current)
     return None
+
+
+@dataclass(frozen=True)
+class NonMemberUse:
+    """Which members compile a crate that is not a workspace member."""
+
+    #: Who compiles it cannot be read: lint the whole workspace.
+    full: bool
+    members: frozenset[str] = frozenset()
+    reason: str = ""
+
+
+def working_lock_graph(
+    root: Path, members: Iterable[str]
+) -> _LockGraph:
+    """The resolved graph of the working tree's ``Cargo.lock``.
+
+    The working tree's lock is the one clippy compiles against; during a
+    commit prek has made it equal to the index's. Raises ``LockDiffError``
+    when it cannot be read or does not parse.
+    """
+
+    try:
+        text = (root / LOCK_PATH).read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        raise LockDiffError(f"cannot read {LOCK_PATH}: {error}") from error
+    _, entries = _parse_lock(text)
+    return _lock_graph(entries, frozenset(members))
+
+
+def non_member_users(
+    directory: str,
+    root: Path,
+    members: Iterable[str],
+    graph: Callable[[], _LockGraph],
+    manifest_changed: bool = False,
+) -> NonMemberUse:
+    """The members that compile the non-member crate whose manifest is in ``directory``.
+
+    ``cargo metadata --no-deps`` lists members only, and a member reaches a
+    non-member through a path dependency, a ``[patch]`` (a dependency that
+    names a version, as every user of ``agent-client-protocol-schema`` does),
+    another non-member or a registry crate that the patch redirects; only the
+    lock records all of these. Cargo writes a path package to the lock as an
+    entry with no ``source``, so the crate is found there by its manifest's
+    name and version, and the members are those whose locked graph reaches it.
+    A crate absent from the lock is one no member compiles (``PoC/``, crates
+    in ``[workspace].exclude`` that nothing patches in), and selects nothing.
+
+    When the path is the crate's own ``Cargo.toml`` (``manifest_changed``),
+    any locked version matches: a version bump the lock does not follow yet
+    still names the crate members compile, and their ``cargo clippy --locked``
+    then refuses the stale lock instead of the hook linting nothing.
+
+    ``graph`` returns ``working_lock_graph``, so the lock is parsed only when a
+    non-member source is staged. A manifest or lock that cannot be read leaves
+    the users unknown, which selects the whole workspace rather than nothing.
+    """
+
+    try:
+        manifest = tomllib.loads((root / directory / "Cargo.toml").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        return NonMemberUse(True, reason=f"cannot read {directory}/Cargo.toml ({error}) -> whole workspace")
+    package = manifest.get("package")
+    if package is None:
+        # A nested workspace's root: no package any member can depend on.
+        return NonMemberUse(False, reason=f"in {directory}, a virtual manifest outside the workspace -> not linted")
+    name = package.get("name") if isinstance(package, dict) else None
+    if not isinstance(name, str):
+        return NonMemberUse(True, reason=f"{directory}/Cargo.toml names no package -> whole workspace")
+    # An inherited (`version.workspace = true`) or absent version matches any
+    # locked one, which can only widen the selection.
+    version = package.get("version")
+    version = version if isinstance(version, str) and not manifest_changed else None
+    try:
+        locked = graph()
+    except LockDiffError as error:
+        return NonMemberUse(True, reason=f"in {directory}, not a member; {error} -> whole workspace")
+    targets = {
+        key for key in locked
+        if key[0] == name and len(key) == 3 and key[2] == "" and (version is None or key[1] == version)
+    }
+    users = frozenset(set().union(*_members_reaching(targets, locked).values()) & set(members))
+    label = f"{name} {version}" if version else name
+    if not users:
+        return NonMemberUse(
+            False, reason=f"in {directory} ({label}), which is not a workspace member and no member compiles -> not linted"
+        )
+    shown = sorted(users)
+    listed = ", ".join(shown[:8]) + (f" and {len(shown) - 8} more" if len(shown) > 8 else "")
+    return NonMemberUse(
+        False, users, f"in {directory} ({label}), not a workspace member; compiled by {listed} (per {LOCK_PATH})"
+    )
 
 
 def select(
@@ -353,6 +504,15 @@ def select(
     reasons: list[str] = []
     seeds: set[str] = set()
     full = False
+    member_names = {p.name for p in packages}
+    # Parsed once, and only when a non-member source needs it.
+    graph_cache: list[_LockGraph] = []
+
+    def graph() -> _LockGraph:
+        if not graph_cache:
+            graph_cache.append(working_lock_graph(root, member_names))
+        return graph_cache[0]
+
     for raw in paths:
         path = _normalise(raw)
         if path == LOCK_PATH:
@@ -382,13 +542,14 @@ def select(
             continue
         foreign = _in_foreign_package(path, root)
         if foreign is not None:
-            reasons.append(f"{path}: in {foreign}, which is not a workspace member -> not linted")
+            use = non_member_users(foreign, root, member_names, graph, path == f"{foreign}/Cargo.toml")
+            reasons.append(f"{path}: {use.reason}")
+            full = full or use.full
+            seeds |= use.members
             continue
         reasons.append(f"{path}: belongs to no package -> whole workspace")
         full = True
 
-    member_names = {p.name for p in packages}
-    lintable = member_names - set(excludes)
     if full:
         return Selection("workspace", reasons=tuple(reasons))
     if not seeds:
@@ -398,14 +559,34 @@ def select(
         "touched: " + ", ".join(sorted(seeds))
         + f"; with reverse dependencies: {len(selected)} of {len(member_names)} members"
     )
-    if lintable and lintable <= selected:
-        reasons.append("the selection covers every member -> whole workspace")
-        return Selection("workspace", reasons=tuple(reasons))
+    return narrowed(selected, packages, excludes, reasons)
+
+
+def narrowed(
+    selected: set[str], packages: list[Package], excludes: Iterable[str], reasons: Iterable[str] = ()
+) -> Selection:
+    """The selection for the member set ``selected``, already closed over reverse dependencies.
+
+    Drops the excluded packages (``-p`` takes no ``--exclude``), selects
+    nothing when none is left, and promotes a set holding ``PROMOTION_SHARE``
+    of the lintable members or more to the whole workspace. Shared with
+    scripts/hooks/clippy-push-gate.py, which widens a selection before
+    finishing it, so both apply the same promotion.
+    """
+
+    notes = list(reasons)
+    lintable = {p.name for p in packages} - set(excludes)
     chosen = tuple(sorted(selected & lintable))
     if not chosen:
-        reasons.append("every selected package is excluded")
-        return Selection("none", reasons=tuple(reasons))
-    return Selection("packages", chosen, tuple(reasons))
+        notes.append("every selected package is excluded")
+        return Selection("none", reasons=tuple(notes))
+    if len(chosen) >= PROMOTION_SHARE * len(lintable):
+        notes.append(
+            f"the selection is {len(chosen)} of {len(lintable)} lintable members"
+            f" (at least {PROMOTION_SHARE:.0%}) -> whole workspace"
+        )
+        return Selection("workspace", reasons=tuple(notes))
+    return Selection("packages", chosen, tuple(notes))
 
 
 def _normalise(path: str) -> str:
@@ -436,6 +617,8 @@ class LockDiffError(Exception):
 #: member's own version bump reads as a change to that member rather than as
 #: one package removed and another added.
 _LockKey = tuple[str, ...]
+#: Each lock entry's key mapped to its fingerprint and its resolved dependencies.
+_LockGraph = dict[_LockKey, tuple[tuple[str, ...], frozenset[_LockKey]]]
 
 
 @dataclass(frozen=True)
@@ -482,7 +665,7 @@ def _parse_lock(text: str) -> tuple[dict[str, object], list[_LockEntry]]:
 
 def _lock_graph(
     entries: list[_LockEntry], members: frozenset[str]
-) -> dict[_LockKey, tuple[tuple[str, ...], frozenset[_LockKey]]]:
+) -> _LockGraph:
     """Each entry's key mapped to its fingerprint and its resolved dependencies.
 
     A dependency reference is ``name``, ``name version`` or
@@ -527,7 +710,7 @@ def _lock_graph(
 
 
 def _members_reaching(
-    targets: set[_LockKey], graph: dict[_LockKey, tuple[tuple[str, ...], frozenset[_LockKey]]]
+    targets: set[_LockKey], graph: _LockGraph
 ) -> dict[_LockKey, set[str]]:
     """For each target in ``graph``, the members whose dependency graph contains it."""
 
@@ -652,6 +835,31 @@ def staged_lock_change(root: Path, members: Iterable[str]) -> LockChange:
     return lock_change(old, new, members)
 
 
+def staged_paths(root: Path) -> list[str]:
+    """Every path the index changes against ``HEAD`` (added, modified or
+    deleted; a rename counts as both sides), whatever prek's patterns hide.
+
+    Before the first commit there is no ``HEAD``, and every staged path is new.
+    """
+
+    head = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", "HEAD^{commit}"], cwd=root, capture_output=True, check=False
+    )
+    if head.returncode == 0:
+        argv = ["git", "diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD"]
+    else:
+        argv = ["git", "ls-files", "-z", "--cached"]
+    output = subprocess.run(argv, cwd=root, check=True, capture_output=True).stdout.decode("utf-8", "surrogateescape")
+    return [path for path in output.split("\0") if path]
+
+
+def _needs_selection(path: str) -> bool:
+    """Whether ``path`` can select anything (see ``select``); others are skipped."""
+
+    path = _normalise(path)
+    return path == LOCK_PATH or path in GLOBAL_PATHS or _is_rust_input(path)
+
+
 def staged_deletions(root: Path) -> list[str]:
     """Paths the index deletes; renames count as a deletion plus an addition."""
 
@@ -664,14 +872,113 @@ def staged_deletions(root: Path) -> list[str]:
     return [path for path in output.split("\0") if path]
 
 
+class MetadataError(RuntimeError):
+    """`cargo metadata` failed; ``hint`` says what to do about it in one line."""
+
+    def __init__(self, returncode: int, stderr: str, hint: str) -> None:
+        super().__init__(f"cargo metadata exited with {returncode}: {hint}")
+        self.returncode = returncode
+        self.stderr = stderr
+        self.hint = hint
+
+
+def _gitlinks(root: Path) -> list[tuple[str, str]]:
+    """The index's submodules as (path, recorded commit), or none when git cannot list them."""
+
+    result = subprocess.run(["git", "ls-files", "--stage", "-z"], cwd=root, capture_output=True, check=False)
+    if result.returncode != 0:
+        return []
+    links = []
+    for record in result.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        if record.startswith("160000 "):
+            header, _, path = record.partition("\t")
+            links.append((path, header.split(" ")[1]))
+    return links
+
+
+def _submodule_in_sync(root: Path, path: str, commit: str) -> bool:
+    """Whether the submodule at ``path`` is checked out at its recorded ``commit``."""
+
+    directory = root / path
+    if not (directory / ".git").exists():
+        return False
+    # Without GIT_DIR and the like, which a hook inherits and which name the
+    # superproject whatever `-C` says.
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    result = subprocess.run(
+        ["git", "-C", str(directory), "rev-parse", "--verify", "--quiet", "HEAD"],
+        capture_output=True,
+        check=False,
+        env=env,
+    )
+    return result.returncode == 0 and result.stdout.decode().strip() == commit
+
+
+def _relative_to_root(root: Path, path: str) -> str:
+    """``path`` as cargo printed it, relative to the checkout when it lies inside.
+
+    Compared canonically: cargo prints paths below its working directory,
+    which may name the checkout through another spelling than ``root``.
+    """
+
+    path = path.replace("\\", "/")
+    for base, candidate in ((str(root), path), (os.path.realpath(root), os.path.realpath(path))):
+        base = base.replace("\\", "/").rstrip("/") + "/"
+        candidate = candidate.replace("\\", "/")
+        if candidate.startswith(base):
+            return candidate[len(base):]
+    return path
+
+
+def metadata_failure_hint(root: Path, stderr: str) -> str:
+    """One actionable line for a failed `cargo metadata`, from its stderr.
+
+    The common cause in this repository is a checkout without the `platform`
+    submodule: the root manifest lists members inside it, so cargo cannot
+    read their manifests. A submodule is named when cargo's error quotes a
+    path inside it that is missing (its directory is empty, or its checkout
+    lacks the manifest cargo needs) and the submodule is not checked out at
+    the commit the index records; the hint is then the command that checks
+    it out. Any other failure, a path missing from a submodule that is
+    checked out as recorded among them, is described by cargo's first error
+    line.
+    """
+
+    quoted = [
+        _relative_to_root(root, path)
+        for path in re.findall(r"`([^`\n]+)`", stderr)
+        # A glob (`referenced via `platform/crates/*``) is no path to test.
+        if not any(c in path for c in "*?[")
+    ]
+    missing = [path for path in quoted if not posixpath.isabs(path) and not (root / path).exists()]
+    blamed = [
+        link
+        for link, commit in _gitlinks(root)
+        if any(path == link or path.startswith(link + "/") for path in missing)
+        and not _submodule_in_sync(root, link, commit)
+    ]
+    if blamed:
+        noun = "submodule" if len(blamed) == 1 else "submodules"
+        command = " ".join(shlex.quote(link) for link in blamed)
+        return f"initialise the {', '.join(blamed)} {noun}: git submodule update --init {command}"
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    first = next((line for line in lines if line.startswith("error")), lines[0] if lines else None)
+    return f"cargo metadata failed: {first}" if first else "cargo metadata failed with no error output"
+
+
 def cargo_metadata(root: Path) -> dict[str, object]:
-    output = subprocess.run(
+    """``cargo metadata --no-deps`` for ``root``; raises ``MetadataError`` with a hint on failure."""
+
+    result = subprocess.run(
         ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
         cwd=root,
-        check=True,
-        stdout=subprocess.PIPE,
-    ).stdout
-    return json.loads(output)
+        check=False,
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        stderr = result.stderr.decode("utf-8", "replace")
+        raise MetadataError(result.returncode, stderr, metadata_failure_hint(root, stderr))
+    return json.loads(result.stdout)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -681,6 +988,11 @@ def main(argv: list[str] | None = None) -> int:
         "--staged-deletions",
         action="store_true",
         help="also consider the paths the index deletes (prek never passes them)",
+    )
+    parser.add_argument(
+        "--staged",
+        action="store_true",
+        help="also consider every path the index changes, including those prek's exclude patterns hide",
     )
     parser.add_argument(
         "--metadata-json",
@@ -693,10 +1005,23 @@ def main(argv: list[str] | None = None) -> int:
     paths = list(args.paths)
     if args.staged_deletions:
         paths += staged_deletions(ROOT)
+    if args.staged:
+        paths += staged_paths(ROOT)
+    # Order kept for the reasons printed; a path passed twice selects once.
+    paths = list(dict.fromkeys(paths))
+    if not any(_needs_selection(path) for path in paths):
+        print("clippy-scope: no path is a Rust input -> nothing to lint", file=sys.stderr)
+        print("")
+        return 0
     if args.metadata_json is not None:
         metadata = json.loads(args.metadata_json.read_text(encoding="utf-8"))
     else:
-        metadata = cargo_metadata(ROOT)
+        try:
+            metadata = cargo_metadata(ROOT)
+        except MetadataError as error:
+            sys.stderr.write(error.stderr)
+            print(f"clippy-scope: {error.hint}", file=sys.stderr)
+            return 1
     packages = packages_from_metadata(metadata)
     if not packages:
         # Every path would read as foreign and the hook would lint nothing.

@@ -1,0 +1,259 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Resolution of `manager.agent` and `manager.model`, the agent and model of
+//! the server's Manager session (`specs/Configuration.md` → `[manager]`
+//! Section; `specs/Manager-Agent.md` § The evaluation scheduler).
+//!
+//! Both keys participate in the standard precedence chain: the flag
+//! (`--manager-agent`, `--manager-model`), the `--config` file, the
+//! environment (`AH_MANAGER_AGENT`, `AH_MANAGER_MODEL`), then the repo-user,
+//! repo, user and system `[manager] agent` / `[manager] model`. The
+//! environment and the files spell them differently, so they are read from the
+//! provenance ([`crate::layered_setting`]). Their defaults come from
+//! `default-agents` and are applied after the merge, by
+//! [`ah_core::agent_selection::choose_manager_agent`].
+
+use crate::layered_setting::LayeredSetting;
+use ah_core::agent_selection::{ManagerAgentChoice, NoManagerAgent, choose_manager_agent};
+use ah_domain_types::AgentSoftware;
+use anyhow::Result;
+use config_core::provenance::Provenance;
+
+/// The environment variable that sets `manager.agent` below the flag.
+pub const MANAGER_AGENT_ENV_VAR: &str = "AH_MANAGER_AGENT";
+
+/// The environment variable that sets `manager.model` below the flag.
+pub const MANAGER_MODEL_ENV_VAR: &str = "AH_MANAGER_MODEL";
+
+const MANAGER_AGENT_SETTING: LayeredSetting = LayeredSetting {
+    env_var: MANAGER_AGENT_ENV_VAR,
+    // `AH_` stripped and kebab-cased by the environment layer.
+    env_key: "manager-agent",
+    env_label: "Manager agent",
+    file_key: "manager.agent",
+    file_label: "[manager] agent",
+    expected: "an agent as --agent spells it",
+};
+
+const MANAGER_MODEL_SETTING: LayeredSetting = LayeredSetting {
+    env_var: MANAGER_MODEL_ENV_VAR,
+    env_key: "manager-model",
+    env_label: "Manager model",
+    file_key: "manager.model",
+    file_label: "[manager] model",
+    expected: "a model name",
+};
+
+/// The two keys as the precedence chain resolved them, before the defaults.
+///
+/// `flag_agent` and `flag_model` are `--manager-agent` and `--manager-model`
+/// where the command has them. A value of the wrong type in any layer is an
+/// error naming the layer.
+pub fn layered_manager_agent(
+    flag_agent: Option<&str>,
+    flag_model: Option<&str>,
+    provenance: &Provenance,
+) -> Result<(Option<String>, Option<String>)> {
+    let agent = MANAGER_AGENT_SETTING.effective::<String>(provenance)?;
+    let model = MANAGER_MODEL_SETTING.effective::<String>(provenance)?;
+    Ok((
+        flag_agent.map(str::to_string).or(agent.map(|(_, value)| value)),
+        flag_model.map(str::to_string).or(model.map(|(_, value)| value)),
+    ))
+}
+
+/// The Manager session's agent and model from a loaded configuration: the
+/// layered keys, defaulted from the merged document's `default-agents`.
+pub fn resolve_manager_agent(
+    flag_agent: Option<&str>,
+    flag_model: Option<&str>,
+    config: &crate::config::ConfigResult,
+    is_available: &dyn Fn(AgentSoftware) -> bool,
+) -> Result<std::result::Result<ManagerAgentChoice, NoManagerAgent>> {
+    let (agent, model) = layered_manager_agent(flag_agent, flag_model, &config.provenance)?;
+    Ok(choose_manager_agent(
+        agent.as_deref(),
+        model.as_deref(),
+        &config.resolved_json,
+        is_available,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn write(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(format!("{name}.toml"));
+        std::fs::write(&path, body).expect("write layer");
+        path
+    }
+
+    /// One layer's `[manager]` body, or a layer that says nothing about it.
+    fn body(agent: Option<&str>, model: Option<&str>) -> String {
+        let mut body = String::new();
+        if agent.is_some() || model.is_some() {
+            body.push_str("[manager]\n");
+        }
+        if let Some(agent) = agent {
+            body.push_str(&format!("agent = \"{agent}\"\n"));
+        }
+        if let Some(model) = model {
+            body.push_str(&format!("model = \"{model}\"\n"));
+        }
+        if body.is_empty() {
+            body.push_str("ui = \"tui\"\n");
+        }
+        body
+    }
+
+    /// Load the user and repo file layers, an optional `--config` file and the
+    /// two environment variables through the real loader, and resolve the
+    /// keys. `#[serial]`: the loader reads the process environment.
+    fn layered(
+        dir: &Path,
+        user: String,
+        repo: String,
+        cli_config: Option<String>,
+        env: (Option<&str>, Option<&str>),
+        flags: (Option<&str>, Option<&str>),
+    ) -> Result<(Option<String>, Option<String>)> {
+        let paths = config_core::paths::Paths {
+            system: write(dir, "system", &body(None, None)),
+            user: write(dir, "user", &user),
+            repo: Some(write(dir, "repo", &repo)),
+            repo_user: Some(write(dir, "repo-user", &body(None, None))),
+            cli_config: cli_config.map(|body| write(dir, "cli", &body)),
+        };
+        let _env = crate::test_env::EnvSnapshot::take();
+        for (var, value) in [
+            (MANAGER_AGENT_ENV_VAR, env.0),
+            (MANAGER_MODEL_ENV_VAR, env.1),
+        ] {
+            match value {
+                Some(value) => unsafe { std::env::set_var(var, value) },
+                None => unsafe { std::env::remove_var(var) },
+            }
+        }
+        let resolved = config_core::load_all(&paths, None).expect("load layers");
+        assert!(
+            resolved.layer_errors.is_empty(),
+            "every layer must load with [manager] agent/model and AH_MANAGER_*: {:?}",
+            resolved.layer_errors
+        );
+        layered_manager_agent(flags.0, flags.1, &resolved.provenance)
+    }
+
+    fn some(agent: &str, model: &str) -> (Option<String>, Option<String>) {
+        (Some(agent.to_string()), Some(model.to_string()))
+    }
+
+    /// `--manager-agent` / `--manager-model` beat the `--config` file, which
+    /// beats `AH_MANAGER_AGENT` / `AH_MANAGER_MODEL`, which beat the repo and
+    /// user `[manager] agent` / `model`; each key resolves on its own.
+    ///
+    /// @tag inbox-prioritization
+    /// @spec specs/Configuration.md#manager-section
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_manager_agent_and_model_follow_the_precedence_chain() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = dir.path();
+        let none = || body(None, None);
+
+        assert_eq!(
+            layered(dir, none(), none(), None, (None, None), (None, None)).unwrap(),
+            (None, None),
+            "nothing set: both left to the default-agents defaults"
+        );
+        assert_eq!(
+            layered(
+                dir,
+                body(Some("codex"), Some("u")),
+                none(),
+                None,
+                (None, None),
+                (None, None)
+            )
+            .unwrap(),
+            some("codex", "u"),
+            "the user file"
+        );
+        assert_eq!(
+            layered(
+                dir,
+                body(Some("codex"), Some("u")),
+                body(Some("claude"), None),
+                None,
+                (None, None),
+                (None, None)
+            )
+            .unwrap(),
+            some("claude", "u"),
+            "the repo beats the user, key by key"
+        );
+        assert_eq!(
+            layered(
+                dir,
+                body(Some("codex"), Some("u")),
+                body(Some("claude"), Some("r")),
+                None,
+                (Some("gemini"), Some("e")),
+                (None, None)
+            )
+            .unwrap(),
+            some("gemini", "e"),
+            "the environment beats the files"
+        );
+        assert_eq!(
+            layered(
+                dir,
+                none(),
+                none(),
+                Some(body(Some("opencode"), Some("c"))),
+                (Some("gemini"), Some("e")),
+                (None, None)
+            )
+            .unwrap(),
+            some("opencode", "c"),
+            "the --config file beats the environment"
+        );
+        assert_eq!(
+            layered(
+                dir,
+                none(),
+                none(),
+                Some(body(Some("opencode"), Some("c"))),
+                (Some("gemini"), Some("e")),
+                (Some("claude"), Some("f"))
+            )
+            .unwrap(),
+            some("claude", "f"),
+            "the flags beat everything"
+        );
+    }
+
+    /// A value that is not a string is an error naming its layer.
+    ///
+    /// @tag inbox-prioritization
+    /// @spec specs/Configuration.md#manager-section
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_manager_agent_of_the_wrong_type_names_its_layer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let error = layered(
+            dir.path(),
+            "[manager]\nagent = 3\n".to_string(),
+            body(None, None),
+            None,
+            (None, None),
+            (None, None),
+        )
+        .expect_err("a number is not an agent");
+        let message = format!("{error:#}");
+        assert!(message.contains("[manager] agent"), "{message}");
+        assert!(message.contains("user"), "{message}");
+    }
+}

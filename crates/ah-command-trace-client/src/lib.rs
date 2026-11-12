@@ -243,6 +243,10 @@ struct DescriptorIdentity {
 }
 
 #[cfg(unix)]
+// `dev_t` and `ino_t` differ by platform (`st_dev` is `i32` on macOS, `u64`
+// on 64-bit Linux), so the `as u64` casts below are needed on some targets
+// and redundant on others.
+#[allow(clippy::unnecessary_cast)]
 fn descriptor_identity(fd: SocketHandle) -> Option<DescriptorIdentity> {
     // SAFETY: fstat writes into a zeroed, correctly sized stat buffer; an
     // fd that is not open returns EBADF.

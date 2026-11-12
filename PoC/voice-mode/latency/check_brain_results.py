@@ -34,6 +34,18 @@ It fails (exit 1, one line per problem) unless:
   per case, and the README links it.
 It prints the first useful event per case, late against early.
 
+With --host-mode m1-mini (the benches run on m1-mini under its everyday
+load, decided 2026-11-04, and this bench's Claude Code sessions may run
+there, Q3, decided 2026-11-07, both by Zahary Karadjov) the threshold must
+be guard.EverydayThreshold's, exactly, with no load control: every run is
+re-checked against it (both hosts' load and m1-mini's memory pressure
+recorded, no limit; a run that failed outright does not count). The export
+must say it is m1-mini's, the accepted runs must have run in
+brain_bench.plan's alternating order (each question's variants back to
+back, the first rotating by repeat), and the markdown must carry
+guard.EVERYDAY_LABEL and a row per run with both hosts' load. Without the
+option (m4, the default) nothing changes, and an m1-mini export fails.
+
 Standard library only (brain_bench, bench and guard need nothing else at
 import time).
 """
@@ -121,9 +133,17 @@ def control_verdict(control: dict) -> tuple[bool, list[str], dict]:
     return passes, problems, results
 
 
-def check_threshold(doc: dict) -> tuple[guard.IdleThreshold, list[str]]:
+def check_threshold(doc: dict, host_mode: str = "m4") -> tuple[guard.IdleThreshold, list[str]]:
     """The threshold the runs are re-checked against, and why the file's is not acceptable."""
     problems = []
+    if host_mode != "m4":
+        current = guard.threshold_for(host_mode)
+        if doc.get("threshold") != current.as_dict():
+            problems.append(f"threshold {doc.get('threshold')} is not guard.{type(current).__name__}'s "
+                            f"(--host-mode {host_mode})")
+        if doc.get("load_control"):
+            problems.append(f"a load control in an {host_mode} export: no load limit applies there")
+        return current, problems
     default = guard.IdleThreshold()
     recorded = doc.get("threshold") or {}
     fraction = recorded.get("load_fraction")
@@ -214,8 +234,22 @@ def check_breakdown(name: str, m: dict) -> list[str]:
     return []
 
 
-def check_doc(doc: dict, repeat: int) -> list[str]:
+def check_order(doc: dict, repeat: int) -> list[str]:
+    """m1-mini: the accepted runs ran in brain_bench.plan's alternating order
+    (by their start, load_before.at)."""
+    runs = sorted(doc.get("runs") or [], key=lambda r: (r.get("load_before") or {}).get("at") or 0)
+    got = [(r.get("variant"), r.get("utt"), r.get("repeat")) for r in runs]
+    want = brain_bench.plan(repeat, brain_bench.CASES, alternate=True)
+    if got != want:
+        return [f"the runs did not alternate the variants (brain_bench.plan): ran {got[:6]}..., expected "
+                f"{want[:6]}..."]
+    return []
+
+
+def check_doc(doc: dict, repeat: int, host_mode: str = "m4") -> list[str]:
     problems = []
+    if doc.get("host_mode", "m4") != host_mode:
+        problems.append(f"the export is an {doc.get('host_mode')} export, checked with --host-mode {host_mode}")
     if doc.get("schema") != brain_bench.SCHEMA:
         problems.append(f"schema {doc.get('schema')!r}, expected {brain_bench.SCHEMA!r}")
     if doc.get("utterances") != brain_bench.UTTERANCES:
@@ -225,19 +259,29 @@ def check_doc(doc: dict, repeat: int) -> list[str]:
         problems.append("the variants are not brain_bench.VARIANTS")
     if doc.get("partials_secs") != brain_bench.PARTIALS:
         problems.append(f"partials every {doc.get('partials_secs')} s, brain_bench uses {brain_bench.PARTIALS}")
-    threshold, more = check_threshold(doc)
+    threshold, more = check_threshold(doc, host_mode)
     problems += more
     problems += check_runs(doc, repeat, threshold)
+    if host_mode == "m1-mini":
+        problems += check_order(doc, repeat)
     if doc.get("summary") != brain_bench.summary(doc.get("runs", [])):
         problems.append("the summary does not match a recomputation from the runs")
     return problems
 
 
-def check_markdown(doc: dict, md: Path, readme: Path) -> list[str]:
+def check_markdown(doc: dict, md: Path, readme: Path, host_mode: str = "m4") -> list[str]:
     if not md.exists():
         return [f"{md.name}: missing"]
     text = md.read_text()
     out = []
+    if host_mode == "m1-mini":
+        if guard.EVERYDAY_LABEL not in " ".join(text.split()):
+            out.append(f"{md.name}: does not say these are everyday-use figures (guard.EVERYDAY_LABEL)")
+        for r in doc.get("runs") or []:
+            sb = brain_bench.fmt((r.get("server_before") or {}).get("loadavg", [None])[0])
+            row = next((ln for ln in text.splitlines() if ln.startswith(f"| {r.get('name')} |")), None)
+            if row is None or f"| {r['load_before']['loadavg'][0]:.2f} / " not in row or f"| {sb} / " not in row:
+                out.append(f"{md.name}: no row for {r.get('name')} with both hosts' load")
     if "## Validity" not in text:
         out.append(f"{md.name}: no validity section")
     for row in brain_bench.table_rows(doc):
@@ -248,12 +292,12 @@ def check_markdown(doc: dict, md: Path, readme: Path) -> list[str]:
     return out
 
 
-def check(path: Path, repeat: int, readme: Path) -> list[str]:
+def check(path: Path, repeat: int, readme: Path, host_mode: str = "m4") -> list[str]:
     try:
         doc = json.loads(path.read_text())
     except (OSError, ValueError) as e:
         return [f"{path}: {e}"]
-    return check_doc(doc, repeat) + check_markdown(doc, path.with_suffix(".md"), readme)
+    return check_doc(doc, repeat, host_mode) + check_markdown(doc, path.with_suffix(".md"), readme, host_mode)
 
 
 def main(argv=None) -> int:
@@ -261,14 +305,19 @@ def main(argv=None) -> int:
     ap.add_argument("results", type=Path, help="the export's .json (its .md is next to it)")
     ap.add_argument("--repeat", type=int, default=3, help="repeats required per case (default %(default)s)")
     ap.add_argument("--readme", type=Path, default=HERE / "README.md")
+    ap.add_argument("--host-mode", choices=guard.HOST_MODES, default="m4",
+                    help="m4 (idle host, guard.IdleThreshold; the default) or m1-mini (everyday load, "
+                         "guard.EverydayThreshold)")
     args = ap.parse_args(argv)
-    problems = check(args.results, args.repeat, args.readme)
+    problems = check(args.results, args.repeat, args.readme, args.host_mode)
     for p in problems:
         print(f"FAIL {p}")
     if problems:
         print(f"{len(problems)} problem(s) in {args.results}")
         return 1
     doc = json.loads(args.results.read_text())
+    if args.host_mode == "m1-mini":
+        print(f"m1-mini mode: {guard.EVERYDAY_LABEL}")
     by = {(s["variant"], s["utt"]): s for s in doc["summary"]}
     print("first useful event, s from the true end of speech (median; answered/runs):")
     for utt in brain_bench.UTTERANCES:

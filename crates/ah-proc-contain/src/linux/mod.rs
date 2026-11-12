@@ -58,7 +58,7 @@ pub mod process_tree;
 // Re-export main types at the linux module level for convenience
 pub use cgroup::{
     AdoptError, AdoptedCgroup, CgroupCapabilities, CgroupContainedProcess, CgroupContainer,
-    CgroupContainerConfig, own_cgroup_dir,
+    CgroupContainerConfig, own_cgroup_dir, process_cgroup_dir,
 };
 
 // Re-export pidfd types for convenience

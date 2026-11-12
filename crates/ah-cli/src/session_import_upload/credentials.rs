@@ -252,8 +252,8 @@ impl ImportTarget {
     }
 }
 
-/// The enrollment daemon of this host, at the control socket every `ah enroll`
-/// command uses.
+/// The enrollment daemon of this host, at the control socket every `ah login`
+/// enrollment command uses.
 pub(crate) fn enrollment_daemon(resolved: &serde_json::Value) -> Result<EnrollmentDaemon> {
     let paths = crate::enroll::paths::EnrollmentPaths::resolve_for_host(resolved, None, None)
         .context("resolving the enrollment daemon's control socket")?;

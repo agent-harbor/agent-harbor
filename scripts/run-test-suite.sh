@@ -185,6 +185,51 @@ _inherited_socket_dir="${AH_SOCKET_DIR:-}"
 _inherited_chroot_staging="${AH_SANDBOX_CHROOT_STAGING:-}"
 _inherited_log_file="${AH_LOG_FILE:-}"
 
+# ── Ambient Agent Harbor identity the suite must not inherit ─────────────
+# Two classes of `AH_*` variable reach a developer's shell without naming the
+# build under test, and every `ah` a test starts would act on them. This is a
+# denylist, not an allowlist: the suite's own knobs (`AH_TEST_*`,
+# `AH_REQUIRE_*`, `AH_*_FIXTURE_BIN`, the workspace `AH_*_SIBLING` paths and
+# what this script exports below) must still reach the tests. Tests that need
+# any variable named here set it on the child they start.
+#
+# 1. An installed Agent Harbor (the home-manager and nix-darwin modules,
+#    `nix/home-manager-module.nix` `home.sessionVariables`, and the wrapper in
+#    `nix/lib/agent-harbor-wrapper.nix`) exports its own identity for every
+#    login shell: `AH_BIN` is what `ah` reports as its own executable
+#    (`ah_cli::daemon::identity_executable`), so a test's `ah` computed its
+#    daemon payload identity for the INSTALLED binary, found the test's
+#    daemon "of another build" and terminated it (on m3 that killed the test
+#    process hosting the daemon in desktop_daemon_boundary). The activation
+#    store, runtime root and GC-root variables likewise point at the
+#    installed deployment, not at this checkout's `target/`.
+_installed_ah_vars=(
+  AH_BIN AH_ACTIVATION_STORE AH_RUNTIME_ROOT AH_RUNTIME_ROOT_CHANNEL
+  AH_RUNTIME_GC_ROOT AH_NIX_GC_ROOTS_DIR AH_NIX_STORE_BIN
+)
+# 2. A suite started by an agent that Agent Harbor launched (`ah claude` and
+#    the like, the normal way agents develop this repository) inherits that
+#    agent's session (`ah agent start` builds it; its inherited-variable list
+#    is `crates/ah-cli/src/agent/start.rs`): the session id and tenant, its
+#    recorder's, command-trace, notification, fork and takeover sockets, its
+#    report file and artifacts directory, its monitoring and interception
+#    mode, its daemon-spawn hand-off, and the agent binary it pinned
+#    (`AH_CLAUDE_BINARY` naming the real `claude`). A test's `ah` then
+#    reports into the developer's live session, or runs the real agent where
+#    the test expected none to be configured.
+_session_ah_vars=(
+  AH_SESSION_ID AH_TENANT_ID AH_AGENT_LAUNCHED_BY AH_RECORDER_IPC_SOCKET
+  AH_CMDTRACE_SOCKET AH_CMDTRACE_LOG AH_NOTIFICATION_SOCKET
+  AH_NOTIFICATION_SINK_SOCKET AH_ANTI_HALT_TAKEOVER AH_SESSION_FORK_SOCKET
+  AH_SESSION_REPORT_FILE AH_SESSION_ARTIFACTS_DIR
+  AH_DAEMON_SPAWN_PID_FILE AH_DAEMON_SPAWN_OWNER_PID AH_DAEMON_SPAWN_SOCKET
+  AH_REQUEST_CAPTURE_ACTIVE AH_MONITORING AH_MONITORING_CAPABILITIES
+  AH_COMMAND_RELAY AH_CONTINUOUS_SNAPSHOTS AH_STATIC_INTERCEPT
+  AH_STATIC_SYSCALL_INTERCEPTION_METHOD AH_CLAUDE_BINARY
+)
+unset "${_installed_ah_vars[@]}" "${_session_ah_vars[@]}"
+unset _installed_ah_vars _session_ah_vars
+
 # ── Worktree-specific tmux test socket ────────────────────────────────────
 # Derive a unique TMUX_TEST_SOCKET per git worktree to prevent cross-fire
 # between parallel test runs.  The Rust code in ah-mux/src/tmux.rs already
@@ -225,7 +270,15 @@ suite_owner_start_identity() {
     [[ "$#" -ge 20 ]] || return 1
     printf '%s\n' "${20}"
   else
-    ps -o lstart= -p "$$" 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+    # No /proc (macOS): the start second as `lstart` in the C locale and in
+    # UTC, marked ` UTC`, e.g. `Tue Nov  3 09:14:05 2026 UTC`. The daemon
+    # compares it with the owner's kernel start second, so neither the locale
+    # nor the time zone of the process that reads it may change its spelling
+    # (test_run_binding::parse_utc_lstart).
+    local lstart
+    lstart="$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$$" 2>/dev/null | awk '{$1 = $1; print}')"
+    [[ -n "$lstart" ]] || return 1
+    printf '%s UTC\n' "$lstart"
   fi
 }
 
@@ -254,6 +307,63 @@ printf '%s\n%s\n' "$AH_TEST_SUITE_OWNER_PID" "$AH_TEST_SUITE_OWNER_START_TIME" \
   >"$_suite_owner_file_tmp"
 mv "$_suite_owner_file_tmp" "$_suite_owner_file"
 echo "AH_TEST_SUITE_RUN_ID=$AH_TEST_SUITE_RUN_ID"
+
+# ── Pruning inside the shared target dir ──────────────────────────────────
+# Several sessions build into one $CARGO_TARGET_DIR at different revisions,
+# and each new checkout adds a full set of workspace-member units to it.
+# scripts/prune-cargo-target-units.sh keeps it within a per-profile cap, least
+# recently used first (docs/contributors/Cargo-Target-Disk-Policy.md § 7). It
+# runs here, before and after the suite, because only this wrapper knows when
+# a suite starts and ends: the use-stamp written at the start keeps this
+# suite's units from every other session's pruning while it runs, and the
+# record written at the end is how a unit Cargo found fresh (and so never
+# rewrote) still counts as used.
+#
+# The stamp and the record are written even when pruning is off, so that
+# sessions which do prune still see this one. Pruning itself is skipped with
+# AH_CARGO_TARGET_LRU=0 (the switch the dev-shell sweep honours) and on GitHub
+# Actions (runners sweep from their workflows). A wrapper nested inside
+# another suite does neither: its tests are time-bound, recording costs a walk
+# of every fingerprint, and the outer suite's stamp already covers every unit
+# written while it runs, which its record then names. Nor does a host without
+# Linux's /proc, where nothing ever prunes.
+#
+# It never blocks or fails the suite: it is time-bounded
+# (AH_CARGO_TARGET_PRUNE_TIMEOUT_SECONDS, default 120), rate-limited per target
+# dir (AH_CARGO_TARGET_PRUNE_INTERVAL_MINUTES, default 10), skipped when
+# another run holds the dir's lock, and its status is ignored. Its full output
+# goes to <target>/.unit-prune/prune.log; one summary line is printed.
+#
+# Only for a target dir under the shared `cargo-target` root: an in-tree
+# `target/` is one checkout's, and the pruner refuses any other.
+cargo_target_prune() {
+  local phase="$1" out args=()
+  ((_is_windows)) && return 0
+  [[ "$(uname -s)" == Linux && -z "$_inherited_suite_run_id" ]] || return 0
+  [[ "$(basename "$(dirname "$TARGET_ROOT")")" == cargo-target ]] || return 0
+  args=("--target=$TARGET_ROOT" "--run-id=$AH_TEST_SUITE_RUN_ID" "--checkout=${_wt_root:-$PWD}")
+  if [[ "$phase" == start ]]; then
+    args+=(--suite-start "--owner-pid=$$")
+  else
+    args+=(--suite-end)
+  fi
+  if [[ "${AH_CARGO_TARGET_LRU:-1}" == 0 || -n "${GITHUB_ACTIONS:-}" ]]; then
+    args+=(--no-prune)
+  else
+    args+=("--min-interval-minutes=${AH_CARGO_TARGET_PRUNE_INTERVAL_MINUTES:-10}")
+  fi
+  local bound=()
+  command -v timeout >/dev/null 2>&1 && bound=(timeout "${AH_CARGO_TARGET_PRUNE_TIMEOUT_SECONDS:-120}")
+  out="$("${bound[@]}" "$(dirname "$0")/prune-cargo-target-units.sh" "${args[@]}" </dev/null 2>&1)" || true
+  if [[ -n "$out" ]]; then
+    if [[ -d "$TARGET_ROOT/.unit-prune" ]]; then
+      printf '%s\n' "$out" >>"$TARGET_ROOT/.unit-prune/prune.log" 2>/dev/null || true
+    fi
+    echo "cargo-target prune ($phase): ${out##*$'\n'}"
+  fi
+  return 0
+}
+cargo_target_prune start
 
 cleanup_test_processes() {
   local phase="${1:-cleanup}"
@@ -362,6 +472,7 @@ cleanup_test_suite() {
       status=1
     fi
   fi
+  cargo_target_prune end
   exit "$status"
 }
 trap cleanup_test_suite EXIT
@@ -575,6 +686,17 @@ if [[ -n "${_wt_root:-}" ]]; then
     export AH_DAEMON_CONTROL_SOCK="$AH_TEST_TMPDIR/agentharbor/daemon.sock"
   fi
   export AH_DAEMON_DB_PATH="$AH_HOME/daemon.sqlite"
+  # A backstop, not a budget. The product bounds opening a session or daemon
+  # database at five seconds (`run_sessions::LAUNCH_DATABASE_LOCK_WAIT`), which
+  # is a decision about a person at a terminal: a launch that cannot reach the
+  # database in that time goes on without it rather than appear to hang. The
+  # suite is not a person at a terminal. Thousands of tests run in parallel,
+  # each creating and migrating a database of its own in a temp directory of
+  # its own, and on a loaded runner a first open crosses five seconds for
+  # reasons that have nothing to do with the behaviour under test: fourteen
+  # `ah-cli` cases failed that way on gpu-server-001, unwrapping the `None` an
+  # exhausted bound returns. Raising it here moves the suite's bound only.
+  export AH_LAUNCH_DB_WAIT_SECS="${AH_LAUNCH_DB_WAIT_SECS:-120}"
   if [[ -z "${AH_WEBUI_PID_FILE:-}" ||
     (-n "$_inherited_suite_run_id" && -n "$_inherited_ah_home" &&
     "$_inherited_webui_pid_file" == "$_inherited_ah_home/webui.pid") ]]; then

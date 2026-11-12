@@ -16,7 +16,8 @@ fn every_agent_the_spec_names_has_one_declaration() {
 }
 
 /// The measured agents do not start a turn by themselves after a checkpoint or
-/// a mid-turn stop, as the lab measured them (results-*.md).
+/// a mid-turn stop, as the lab measured them
+/// (`specs/evidence/live-upgrades-lu-m5/resume-behavior.md`).
 #[test]
 fn measured_agents_do_not_start_a_turn_by_themselves() {
     for declaration in DECLARATIONS {
@@ -30,16 +31,80 @@ fn measured_agents_do_not_start_a_turn_by_themselves() {
     }
 }
 
-/// AntiGravity and Amp are not measured yet: their behaviour is `Unmeasured`,
-/// never a `false` that a reader could take for a fact.
+/// Amp is not measured yet: its behaviour is `Unmeasured`, never a `false`
+/// that a reader could take for a fact. Its resume (`amp threads continue`)
+/// reads the thread back from the server, which the scenario mock does not
+/// keep.
 #[test]
 fn unmeasured_agents_are_not_recorded_as_false() {
-    for agent in ["agy", "amp"] {
-        let declaration = declaration_for(agent).expect("declared");
-        assert_eq!(declaration.resume_behavior, Measured::Unmeasured, "{agent}");
+    let declaration = declaration_for("amp").expect("declared");
+    assert_eq!(declaration.resume_behavior, Measured::Unmeasured);
+    assert!(
+        declaration.tested_versions.is_empty(),
+        "amp has no tested version"
+    );
+}
+
+/// AntiGravity 1.3.5 was measured on 2026-11-08
+/// (`specs/evidence/live-upgrades-lu-m5/resume-behavior.md`): after a
+/// checkpoint stop and after a SIGKILL during a `run_command`, the resumed
+/// agent starts no turn by itself, and the killed command does not survive.
+#[test]
+fn agy_1_3_5_resume_behavior_is_measured() {
+    let declaration = declaration_for("agy").expect("declared");
+    assert!(
+        declaration.is_tested("1.3.5"),
+        "agy 1.3.5 is a tested version"
+    );
+    match declaration.resume_behavior {
+        Measured::Measured(behavior) => {
+            assert!(!behavior.turn_after_checkpoint);
+            assert!(!behavior.turn_after_midturn);
+            assert!(!behavior.rearms_background);
+        }
+        Measured::Unmeasured => panic!("agy 1.3.5 was measured"),
+    }
+}
+
+/// `quit` is how the runner asks an agent to exit at a checkpoint (LU-M6): for
+/// Claude Code the line `/exit`, typed at the idle prompt and submitted with
+/// Enter in one write. An agent whose quit no test has measured declares none,
+/// so an upgrade of it is refused rather than guessed.
+#[test]
+fn claude_quits_with_exit_typed_and_submitted_in_one_write() {
+    let declaration = declaration_for("claude-code").expect("declared");
+    let quit = declaration.quit.expect("claude declares its quit");
+    assert_eq!(quit.line, "/exit");
+    assert_eq!(quit.keystrokes(), b"/exit\r".to_vec());
+    assert!(
+        !quit.clear_input.is_empty(),
+        "the quit is typed on an emptied input line"
+    );
+}
+
+#[test]
+fn an_agent_with_no_measured_quit_declares_none() {
+    for agent in ["codex", "grok", "opencode", "agy", "amp"] {
         assert!(
-            declaration.tested_versions.is_empty(),
-            "{agent} has no tested version"
+            declaration_for(agent).expect("declared").quit.is_none(),
+            "{agent}: a quit nobody measured must not be declared"
         );
+    }
+}
+
+/// A declared quit is a plain line: no control byte of its own, so the only
+/// key in the write is the submitting Enter.
+#[test]
+fn a_declared_quit_line_holds_no_control_byte() {
+    for declaration in DECLARATIONS {
+        if let Some(quit) = declaration.quit {
+            assert!(!quit.line.is_empty());
+            assert!(
+                quit.line.bytes().all(|byte| byte >= 0x20 && byte != 0x7f),
+                "{}: {:?}",
+                declaration.agent,
+                quit.line
+            );
+        }
     }
 }

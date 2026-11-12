@@ -2096,6 +2096,15 @@ impl RestClient {
         self.patch(&url, &request).await
     }
 
+    /// Tell the server the operator is looking at the session now
+    /// (`PUT /api/v1/sessions/{id}/viewing`, no body, `204`): the Manager's
+    /// evaluation scheduler holds the session's waiting item until 60 s after
+    /// the last one. See `ah_cli::viewing_heartbeat` for the cadence.
+    pub async fn put_session_viewing(&self, session_id: &str) -> RestClientResult<()> {
+        let url = format!("/api/v1/sessions/{}/viewing", session_id);
+        self.request(Method::PUT, &url, None::<&()>).await
+    }
+
     /// Stop a session
     pub async fn stop_session(
         &self,
@@ -2109,10 +2118,31 @@ impl RestClient {
         self.post(&url, &body).await
     }
 
-    /// Cancel a session (force terminate)
+    /// Cancel a session (force terminate) and delete it.
     pub async fn cancel_session(&self, session_id: &str) -> RestClientResult<()> {
+        self.cancel_session_with_reason(session_id, None).await
+    }
+
+    /// Cancel and delete a session, saying why: the reason travels as the
+    /// `DELETE`'s `{ "reason": "..." }` body, and for a sub-session it is
+    /// delivered to the agent that launched it
+    /// (`specs/Session-Activity-States.md` § "Abandoning a session is
+    /// deleting it"). `None` sends no body.
+    pub async fn cancel_session_with_reason(
+        &self,
+        session_id: &str,
+        reason: Option<&str>,
+    ) -> RestClientResult<()> {
         let url = format!("/api/v1/sessions/{}", session_id);
-        self.delete(&url).await
+        match reason {
+            Some(reason) => {
+                let body = DeleteSessionRequest {
+                    reason: Some(reason.to_string()),
+                };
+                self.request(Method::DELETE, &url, Some(&body)).await
+            }
+            None => self.delete(&url).await,
+        }
     }
 
     /// Pause a session
@@ -3734,6 +3764,7 @@ mod tests {
             task_id: None,
             page: Some(2),
             per_page: Some(25),
+            offset: None,
         };
 
         let params = client.build_query_params(&filters);

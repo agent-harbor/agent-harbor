@@ -209,6 +209,7 @@ export const TERMINAL_SESSION_STATES = new Set([
   'failed',
   'cancelled',
   'stopped',
+  'interrupted',
   'finished',
   'reclaimed',
 ]);

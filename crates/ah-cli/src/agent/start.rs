@@ -85,6 +85,9 @@ use ah_agents::llm_credentials::CUSTOM_LLM_API_PLACEHOLDER_KEY;
 /// caller's complete credential store.
 pub(crate) const CREDENTIALS_STORAGE_OVERRIDE_ENV: &str = "_AH_INTERNAL_CREDENTIALS_STORAGE_PATH";
 const RAW_CONNECT_REDIRECT_SHIM_ENV: &str = "AH_CMDTRACE_CONNECT_REDIRECT_SHIM";
+/// The wrapper-hop count the raw MITM launcher sets; a connect-redirect
+/// launch no longer forwards it (`propagate_raw_connect_redirect_env`).
+#[cfg(test)]
 const RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV: &str = "AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT";
 const VM_SESSION_GUEST_CWD_ENV: &str = "AH_VM_SESSION_GUEST_CWD";
 const RECORD_TASK_PROMPT_ENV: &str = "AH_RECORD_TASK_PROMPT";
@@ -573,6 +576,7 @@ pub(crate) async fn monitor_bootstrap_for_launch(
     binding: Option<&ah_agents::notification_capability::HookBinding>,
     proxied: bool,
     probed_version: Option<Option<String>>,
+    resumed_conversation: Option<String>,
 ) -> Option<(
     ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec,
     ah_agents::notification_capability::MonitorBootstrapLaunch,
@@ -613,7 +617,10 @@ pub(crate) async fn monitor_bootstrap_for_launch(
             ..
         }
     )
-    .then(|| uuid::Uuid::new_v4().to_string());
+    // A launch that resumes a conversation in place (a live agent upgrade)
+    // keeps that conversation's id: the proxy tells the session's own
+    // conversation by it, and the launcher pins no new one over it.
+    .then(|| resumed_conversation.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()));
     let Some(spec) = monitor_bootstrap_spec(
         &capability,
         &ah_binary,
@@ -3814,6 +3821,10 @@ const SANDBOX_RUNTIME_PARENT_ENV_VARS: &[&str] = &[
     "AH_MONITORING",
     "AH_MONITORING_CAPABILITIES",
     "AH_NOTIFICATION_SOCKET",
+    // The recorder's declaration that it reads the capture's usage-timing
+    // frames (`ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV`):
+    // the capture inside the sandbox sends them only where it is declared.
+    "AH_NOTIFICATION_USAGE_TIMING",
     // The organization the session was bootstrapped for. Not a control-plane
     // secret — it names the session's own tenant — and the in-session readers
     // of the notification queue (`ah agent monitor`, the notification hook)
@@ -7384,8 +7395,13 @@ impl AgentStartArgs {
             branch: self.branch.clone(),
             priority: resolved.level,
             description: self.description.clone(),
+            // `ah agent start` takes no `--name`. A launcher's name travels on
+            // the `LaunchSession` it registers itself
+            // (`crate::agent_launchers::AgentLaunch`), never through these
+            // arguments.
+            name: None,
         };
-        Ok(crate::session_priority::settle_unrecorded_launch_priority(
+        crate::session_priority::settle_unrecorded_launch_priority(
             &resolved,
             self.task_manager_socket.as_deref(),
             launch,
@@ -7393,7 +7409,7 @@ impl AgentStartArgs {
              list, the inbox or `ah session priority` can see; launch with `ah session new`, \
              `ah <agent>` or `ah task` to give the session a priority",
         )
-        .await)
+        .await
     }
 
     // ---------------------------------------------------------------------
@@ -8843,6 +8859,11 @@ impl AgentStartArgs {
             session_binding.as_ref(),
             turn_delivery,
             config.notification_hook.as_ref().map(|hook| hook.agent_version.clone()),
+            (agent_software == AgentSoftware::Claude)
+                .then(|| {
+                    ah_agents::passthrough_args::claude_in_place_resume_id(&config.passthrough_args)
+                })
+                .flatten(),
         )
         .await
         {
@@ -13103,6 +13124,16 @@ impl AgentStartArgs {
         );
         if let Ok(ah_path) = ah_full_path() {
             config = config.activity_cmd(format!("{ah_path} agent fs snapshot 2>/dev/null"));
+            // The agent-reported cache source (`specs/Inbox-Prioritization.md`
+            // § "Sources, in order of precedence"); the launcher installs it
+            // only where the agent's status line reports its cache. The path is
+            // quoted for the shell Claude Code runs it in: Git Bash drops the
+            // backslashes of an unquoted Windows path, and any shell splits one
+            // with spaces.
+            config = config.status_line_cmd(format!(
+                "{} agent status-line",
+                crate::credentials::service_oauth::shell_quote(&ah_path)
+            ));
             if let Some(provider) = continuous {
                 config = config.snapshot_cmd(format!(
                     "{ah_path} agent fs snapshot --fs-snapshots {} 2>/dev/null",
@@ -18707,6 +18738,15 @@ fn task_event_to_session_event(
         CoreSessionEvent::PriorityChanged { from, to, by, ts } => Some(
             ApiSessionEvent::priority_changed(*from, *to, by, ts.timestamp_millis() as u64),
         ),
+        CoreSessionEvent::LlmUsage { record, .. } => Some(ApiSessionEvent::LlmUsage(
+            ah_rest_api_contract::SessionLlmUsageEvent::from(&**record),
+        )),
+        CoreSessionEvent::AgentSessionReport { report, .. } => {
+            Some(ApiSessionEvent::AgentSessionReport(
+                ah_rest_api_contract::SessionAgentSessionReportEvent::from(report),
+            ))
+        } // Resolved in the viewing process; it has no wire form.
+        CoreSessionEvent::CostLineage { .. } => None,
     }
 }
 
@@ -19183,14 +19223,21 @@ fn map_tool_status_to_session_status(
 ///
 /// Search order:
 /// 1. `AH_CMDTRACE_SHIM_PATH` (explicit override)
-/// 2. Sibling directories of the current executable (binary distributions)
-/// 3. The workspace `target/<profile>/deps` (dev builds)
+/// 2. The shim already loaded into this process
+///    ([`ah_command_trace_proto::shim_artifact::loaded_in_process`]), so an
+///    agent started under a session's shim loads that one copy
+///    (`specs/Command-Execution-Tracing.md`, "Several copies of the shim")
+/// 3. Sibling directories of the current executable (binary distributions)
+/// 4. The workspace `target/<profile>/deps` (dev builds)
 fn find_command_trace_shim() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("AH_CMDTRACE_SHIM_PATH") {
         let candidate = PathBuf::from(path);
         if candidate.is_file() {
             return Some(candidate);
         }
+    }
+    if let Some(loaded) = ah_command_trace_proto::shim_artifact::loaded_in_process() {
+        return Some(loaded);
     }
 
     let mut search_dirs = Vec::new();
@@ -19277,17 +19324,15 @@ fn propagate_raw_connect_redirect_env(mut config: AgentLaunchConfig) -> AgentLau
     };
 
     config = config.env("AH_CMDTRACE_CONNECT_REDIRECTS", redirects);
-    // macOS needs to restrict propagation to avoid loading the Rust-built
-    // arm64 shim into system arm64e binaries; Linux/Windows want the shim
-    // in every descendant so AHR event fusion can attribute their syscalls.
-    if cfg!(target_os = "macos") {
-        config = config
-            .env("AH_CMDTRACE_DISABLE_AUTO_PROPAGATION", "1")
-            .env("AH_CMDTRACE_HIDE_PRELOAD_ENV", "1");
-        if let Ok(skip_count) = std::env::var(RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV) {
-            config = config.env(RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV, skip_count);
-        }
-    }
+    // The shim propagates into every descendant on every platform, so the
+    // live monitor sees what the agent's shells run and AHR event fusion can
+    // attribute their syscalls. On macOS this once stopped at the agent
+    // (`AH_CMDTRACE_DISABLE_AUTO_PROPAGATION` + `AH_CMDTRACE_HIDE_PRELOAD_ENV`)
+    // because the arm64 shim propagated into Apple's arm64e tools made dyld
+    // kill them; the propagation hooks now withhold the shim from any image
+    // that cannot take it (`exec_image_compat`) and execute stackable-hooks'
+    // drop-in replacement for a protected system binary such as `/bin/sh`
+    // (`AH_SANDBOX_TOOLS_DIR`, specs/Command-Execution-Tracing.md § 7).
 
     if let Some(shim_path) = raw_connect_redirect_shim_path() {
         let preload_var = native_preload_var();

@@ -125,6 +125,7 @@ fn claude_session(id: &str, api_endpoint: bool) -> Session {
         head_snapshot: None,
         activity: Default::default(),
         description: None,
+        handle: None,
         withheld: Vec::new(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{id}"),
@@ -444,5 +445,336 @@ async fn test_warmth_store_learns_gap_samples_from_history_once() {
     assert_eq!(
         samples.recent(ah_local_db::DEFAULT_TENANT_ID, 10).await.unwrap().len(),
         2
+    );
+}
+
+/// Claude Code's status-line report as Agent Harbor's command forwards it.
+fn agent_cache_report(secs: i64, warm: bool, expires_in: Option<i64>) -> SessionEvent {
+    SessionEvent::AgentCacheReport(ah_rest_api_contract::SessionAgentCacheReportEvent {
+        warm,
+        ttl_secs: Some(3600),
+        expires_at: expires_in.map(|delta| u64::try_from(T0 + delta).unwrap()),
+        recache_tokens_if_cold: Some(48_000),
+        timestamp: u64::try_from((T0 + secs) * 1000).unwrap(),
+    })
+}
+
+/// The agent's report outranks the captured traffic: after a captured
+/// request (deadline an hour after it), a report made after that request
+/// moves the published deadline to the report's `expires_at`, with source
+/// `agent`; a later request supersedes it again until the agent reports; a
+/// report alone, with nothing captured, is an estimate.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Inbox-Prioritization.md#sources-in-order-of-precedence
+#[tokio::test]
+async fn test_warmth_store_takes_the_agent_report_over_captured_traffic() {
+    let clock = Arc::new(UnwakingClock(StdMutex::new(at(0))));
+    let tracker = CacheWarmthTracker::builder()
+        .clock(clock.clone())
+        .auth_modes(Arc::new(FixedAuthModes(HashMap::from([(
+            "claude:sub".to_string(),
+            AuthMode::Subscription,
+        )]))))
+        .build();
+    let mut updates = tracker.subscribe();
+
+    // The server knows the sessions (their agent, model and endpoint) before
+    // their events arrive, as it does every session it lists.
+    for id in ["s-sub", "s-report-only"] {
+        let session = claude_session(id, false);
+        assert_eq!(
+            tracker.session_warmth(&session, || async { Vec::new() }).await,
+            None
+        );
+    }
+
+    tracker.observe("s-sub", &llm_request(0, false, Some("sub")));
+    tracker.settled().await;
+    let captured = only_update(&mut updates);
+    assert_eq!(
+        captured.cache_warmth.source,
+        Some(CacheWarmthSource::Capture)
+    );
+    assert_eq!(captured.cache_warmth.deadline, Some(at(3600)));
+
+    clock.set(at(30));
+    tracker.observe("s-sub", &agent_cache_report(20, true, Some(3590)));
+    tracker.settled().await;
+    let reported = only_update(&mut updates);
+    assert_eq!(reported.cache_warmth.source, Some(CacheWarmthSource::Agent));
+    assert_eq!(reported.cache_warmth.deadline, Some(at(3590)));
+    assert_eq!(reported.cache_warmth.state, CacheWarmthState::Warm);
+    assert_eq!(reported.cache_warmth.prefix_tokens, Some(48_000));
+
+    // A newer request: the report no longer describes the cache.
+    clock.set(at(120));
+    tracker.observe("s-sub", &llm_request(100, true, Some("sub")));
+    tracker.settled().await;
+    let superseded = only_update(&mut updates);
+    assert_eq!(
+        superseded.cache_warmth.source,
+        Some(CacheWarmthSource::Capture)
+    );
+    assert_eq!(superseded.cache_warmth.deadline, Some(at(3700)));
+
+    // A report with nothing captured is an estimate of its own.
+    tracker.observe("s-report-only", &agent_cache_report(110, true, Some(400)));
+    tracker.settled().await;
+    let alone = only_update(&mut updates);
+    assert_eq!(alone.session_id, "s-report-only");
+    assert_eq!(alone.cache_warmth.source, Some(CacheWarmthSource::Agent));
+    assert_eq!(alone.cache_warmth.deadline, Some(at(400)));
+}
+
+/// Agent activity at `secs`: a thought, which the activity-only source
+/// anchors on.
+fn activity(secs: i64) -> SessionEvent {
+    SessionEvent::thought(
+        "working".to_string(),
+        None,
+        u64::try_from((T0 + secs) * 1000).unwrap(),
+    )
+}
+
+/// The `model_selected` event a session emits when its agent reports or
+/// acknowledges `model`.
+fn model_selected(secs: i64, model: &str) -> SessionEvent {
+    SessionEvent::orchestration(
+        "model_selected".to_string(),
+        None,
+        None,
+        Some(serde_json::json!({ "model": model }).to_string()),
+        u64::try_from((T0 + secs) * 1000).unwrap(),
+    )
+}
+
+/// A Codex session with its own OpenAI endpoint and key, launched with
+/// `model` (empty when the launch named none).
+fn codex_session(id: &str, model: &str) -> Session {
+    let mut session = claude_session(id, true);
+    session.agent.agent = AgentSoftwareBuild {
+        software: AgentSoftware::Codex,
+        version: "0.130.0".to_string(),
+    };
+    session.agent.model = model.to_string();
+    session.llm_provider = Some(LlmProviderConfig {
+        api_style: LlmApiStyle::OpenAi,
+        base_url: "https://api.openai.com".parse().unwrap(),
+        api_key: "test-key".to_string(),
+        api_key_is_placeholder: true,
+        model: None,
+    });
+    session
+}
+
+/// The model a session reports after the server first read it is its model
+/// from then on: a direct Claude Code session that named none at launch
+/// reports it with `model_selected` on its first assistant message, after the
+/// tracker may already have read the session (no model, so no surface). The
+/// same event in the history a later hydration replays counts the same way.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Inbox-Prioritization.md#how-the-rest-server-does-it
+#[tokio::test]
+async fn test_warmth_store_takes_a_model_the_session_reports_later() {
+    let clock = Arc::new(UnwakingClock(StdMutex::new(at(0))));
+    let tracker = CacheWarmthTracker::builder().clock(clock.clone()).build();
+    let mut updates = tracker.subscribe();
+
+    let mut session = claude_session("s-late-model", true);
+    session.agent.model = String::new();
+    assert_eq!(
+        tracker.session_warmth(&session, || async { Vec::new() }).await,
+        None
+    );
+    clock.set(at(15));
+    tracker.observe("s-late-model", &activity(10));
+    tracker.settled().await;
+    while updates.try_recv().is_ok() {}
+    let unidentified = tracker.session_warmth(&session, || async { Vec::new() }).await;
+    assert_eq!(
+        unidentified.as_ref().and_then(|warmth| warmth.source),
+        None,
+        "with no model no surface is identified: {unidentified:?}"
+    );
+
+    tracker.observe("s-late-model", &model_selected(12, "claude-sonnet-4-5"));
+    tracker.settled().await;
+    let identified = only_update(&mut updates);
+    assert_eq!(
+        identified.cache_warmth.source,
+        Some(CacheWarmthSource::Activity)
+    );
+    assert_eq!(
+        identified.cache_warmth.surface.as_deref(),
+        Some("claude-code-short")
+    );
+    assert_eq!(identified.cache_warmth.state, CacheWarmthState::Warm);
+    assert_eq!(identified.cache_warmth.deadline, Some(at(10 + 300 - 60)));
+
+    // A tracker that hydrates the session afterwards finds the model in its
+    // history, whatever order the history holds it in.
+    let hydrated = CacheWarmthTracker::builder().clock(clock).build();
+    let history = vec![activity(10), model_selected(12, "claude-sonnet-4-5")];
+    let warmth = hydrated.session_warmth(&session, || async { history }).await;
+    assert_eq!(
+        warmth.as_ref().and_then(|warmth| warmth.surface.as_deref()),
+        Some("claude-code-short"),
+        "{warmth:?}"
+    );
+}
+
+/// A switch of model changes the session's model: the turn after it is
+/// estimated on the new model's surface, and a switch while the session
+/// waits makes the cache it left cold (§ Invalidation), since the next turn
+/// cannot read a prefix another model stored. An ACP agent acknowledges a
+/// selection when it is made, so its switch can arrive while the session
+/// waits; a native Claude Code session's is read from its next turn.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Inbox-Prioritization.md#invalidation
+#[tokio::test]
+async fn test_warmth_store_follows_a_model_switch() {
+    let clock = Arc::new(UnwakingClock(StdMutex::new(at(0))));
+    let tracker = CacheWarmthTracker::builder().clock(clock.clone()).build();
+    let mut updates = tracker.subscribe();
+    let session = codex_session("s-switch", "gpt-4o");
+    assert_eq!(
+        tracker.session_warmth(&session, || async { Vec::new() }).await,
+        None
+    );
+
+    // The launch model: OpenAI's in-memory retention, five minutes.
+    clock.set(at(15));
+    tracker.observe("s-switch", &activity(10));
+    tracker.settled().await;
+    let launched = only_update(&mut updates);
+    assert_eq!(
+        launched.cache_warmth.surface.as_deref(),
+        Some("openai-in-memory")
+    );
+    assert_eq!(launched.cache_warmth.state, CacheWarmthState::Warm);
+
+    // Switched while the session waits: the cache it left is cold.
+    clock.set(at(25));
+    tracker.observe("s-switch", &model_selected(20, "gpt-5.6"));
+    tracker.settled().await;
+    let switched = only_update(&mut updates);
+    assert_eq!(switched.cache_warmth.state, CacheWarmthState::Cold);
+
+    // The next turn runs on the new model, whose surface keeps 30 minutes.
+    clock.set(at(35));
+    tracker.observe("s-switch", &activity(30));
+    tracker.settled().await;
+    let next_turn = only_update(&mut updates);
+    assert_eq!(
+        next_turn.cache_warmth.surface.as_deref(),
+        Some("openai-api-current")
+    );
+    assert_eq!(next_turn.cache_warmth.state, CacheWarmthState::Warm);
+    assert_eq!(next_turn.cache_warmth.ttl_secs, Some(1800));
+
+    // A selection of the model already in use changes nothing.
+    tracker.observe("s-switch", &model_selected(32, "gpt-5.6"));
+    tracker.settled().await;
+    no_update(&mut updates);
+}
+
+/// What a selection is: a stand-in (`default`) is no model; a selection at
+/// the very instant of the last activity is the model that activity ran; the
+/// same model spelled with its date snapshot, or an OpenAI model re-selected
+/// at another reasoning effort, is no switch, on captured traffic as on
+/// activity alone; and a history replays its selections in any order.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Inbox-Prioritization.md#invalidation
+#[tokio::test]
+async fn test_warmth_store_reads_a_selection_as_the_model_it_names() {
+    let clock = Arc::new(UnwakingClock(StdMutex::new(at(60))));
+    let tracker = CacheWarmthTracker::builder().clock(clock.clone()).build();
+    let warmth = |session: Session, history: Vec<SessionEvent>| {
+        let tracker = CacheWarmthTracker::builder().clock(clock.clone()).build();
+        async move { tracker.session_warmth(&session, || async { history }).await }
+    };
+
+    // `default` names no model: with nothing else, no surface.
+    let mut unnamed = claude_session("s-default", true);
+    unnamed.agent.model = "default".to_string();
+    let none = warmth(
+        unnamed.clone(),
+        vec![activity(10), model_selected(5, "default")],
+    )
+    .await;
+    assert_eq!(none.as_ref().and_then(|w| w.source), None, "{none:?}");
+
+    // A selection at the instant of the activity is that activity's model,
+    // out of order in the history and replayed twice.
+    let history = vec![
+        activity(10),
+        model_selected(10, "gpt-5.6"),
+        model_selected(0, "gpt-4o"),
+        model_selected(10, "gpt-5.6"),
+    ];
+    let same_instant = warmth(codex_session("s-instant", "gpt-4o"), history).await;
+    assert_eq!(
+        same_instant.as_ref().and_then(|w| w.surface.as_deref()),
+        Some("openai-api-current"),
+        "{same_instant:?}"
+    );
+    assert_eq!(
+        same_instant.as_ref().map(|w| w.state),
+        Some(CacheWarmthState::Warm)
+    );
+
+    // Another effort of the same model, after the anchor: still warm.
+    let effort = warmth(
+        codex_session("s-effort", "gpt-5.6/high"),
+        vec![activity(10), model_selected(20, "gpt-5.6/low")],
+    )
+    .await;
+    assert_eq!(
+        effort.as_ref().map(|w| (w.surface.as_deref(), w.state)),
+        Some((Some("openai-api-current"), CacheWarmthState::Warm)),
+        "{effort:?}"
+    );
+
+    // Captured traffic: Claude Code reports the model its request already
+    // ran, dated, after the request started. Still the request's cache.
+    let auth = Arc::new(FixedAuthModes(HashMap::from([(
+        "claude:sub".to_string(),
+        AuthMode::Subscription,
+    )])));
+    let captured = CacheWarmthTracker::builder().clock(clock.clone()).auth_modes(auth).build();
+    let session = claude_session("s-captured", false);
+    captured.session_warmth(&session, || async { Vec::new() }).await;
+    // Live, so the account's auth mode (resolved asynchronously) is in.
+    captured.observe("s-captured", &llm_request(0, false, Some("sub")));
+    captured.observe(
+        "s-captured",
+        &model_selected(3, "claude-sonnet-4-5-20250929"),
+    );
+    captured.settled().await;
+    let reported = captured.session_warmth(&session, || async { Vec::new() }).await;
+    assert_eq!(
+        reported.as_ref().map(|w| (w.source, w.state)),
+        Some((Some(CacheWarmthSource::Capture), CacheWarmthState::Warm)),
+        "{reported:?}"
+    );
+
+    // A live selection is processed: another model after the anchor is cold.
+    let mut updates = tracker.subscribe();
+    let session = codex_session("s-live", "gpt-4o");
+    tracker.session_warmth(&session, || async { vec![activity(10)] }).await;
+    tracker.settled().await;
+    while updates.try_recv().is_ok() {}
+    tracker.observe("s-live", &model_selected(30, "gpt-4o/high"));
+    tracker.settled().await;
+    no_update(&mut updates);
+    tracker.observe("s-live", &model_selected(40, "gpt-5.6"));
+    tracker.settled().await;
+    assert_eq!(
+        only_update(&mut updates).cache_warmth.state,
+        CacheWarmthState::Cold
     );
 }

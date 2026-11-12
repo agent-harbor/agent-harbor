@@ -49,7 +49,7 @@ const SUITE: &str = "fleet-connect-m2-e2e";
 ///
 /// Against a real server and daemon, an executor appears in
 /// `GET /api/v1/executors` after `ah login` alone, with `source=auto`, and the
-/// test asserts no `ah enroll` was invoked.
+/// test asserts no enrollment by hand was invoked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn e2e_login_enrolls_machine_without_ah_enroll() -> Result<()> {
@@ -149,6 +149,20 @@ async fn e2e_login_enrolls_machine_without_ah_enroll() -> Result<()> {
 
     // --- The milestone's whole claim --------------------------------------
     assert_no_enroll_invocation(&user, &log);
+
+    // `ah login` auto-started the per-user daemon; stop it here rather than
+    // leave it to outlive the test (scripts/check-test-daemons.sh caught it
+    // still running at the end of a suite).
+    let daemon_pid = signal_daemon_stop(&user)?;
+    let exited = wait_until(Duration::from_secs(60), || {
+        !ah_cli::daemon::is_pid_alive(daemon_pid)
+    })
+    .await;
+    assert!(
+        exited,
+        "the daemon must exit after SIGTERM (pid {daemon_pid}); {}",
+        log.context()
+    );
 
     if let Some(mut child) = platform.server.take() {
         let _ = child.kill();
@@ -376,7 +390,7 @@ async fn e2e_logout_removes_enrollment_and_wipes_identity() -> Result<()> {
 
     // --- An operator row on the same host, connected by the §2.3 daemon ----
     //
-    // Installed with the real `ah enroll install` into **the same registry**
+    // Installed with the real `ah login --bootstrap-token-file` into **the same registry**
     // the daemon's auto row will land in, and run by a real
     // `ah server enrollment-agent` — the per-host multiplexer an operator
     // installs. One `enrollments.toml`, two rows, two owners: this is the row
@@ -386,7 +400,7 @@ async fn e2e_logout_removes_enrollment_and_wipes_identity() -> Result<()> {
     // Its capability comes from the self-enroll route under a different
     // `device_id` purely because that is the mint this harness can reach
     // without an administrator principal; what makes the row an operator row is
-    // that `ah enroll install` wrote it (§2.4.4), which is what reconciliation
+    // that `ah login --bootstrap-token-file` wrote it (§2.4.4), which is what reconciliation
     // reads.
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -420,17 +434,16 @@ async fn e2e_logout_removes_enrollment_and_wipes_identity() -> Result<()> {
     let enroll_sock = root.join("oe.sock");
     std::fs::create_dir_all(&enroll_state).context("create the shared enrollment state dir")?;
     let install = Command::new(ah_bin())
-        .arg("enroll")
+        .arg("login")
         .arg("--state-dir")
         .arg(&enroll_state)
         .arg("--control-socket")
         .arg(&enroll_sock)
-        .arg("install")
-        .arg("--remote-server")
+        .arg("--server")
         .arg(&platform.rest_base)
         .arg("--fleet-url")
         .arg(&platform.fleet_url)
-        .arg("--name")
+        .arg("--enrollment")
         .arg("operator-row")
         .arg("--identity-provider")
         .arg("spiffe")
@@ -442,10 +455,10 @@ async fn e2e_logout_removes_enrollment_and_wipes_identity() -> Result<()> {
         .stdout(log.stdio()?)
         .stderr(log.stdio()?)
         .status()
-        .context("run ah enroll install")?;
+        .context("run ah login --bootstrap-token-file")?;
     assert!(
         install.success(),
-        "ah enroll install must succeed; {}",
+        "ah login --bootstrap-token-file must succeed; {}",
         log.context()
     );
 

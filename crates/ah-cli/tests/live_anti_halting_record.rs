@@ -31,9 +31,16 @@
 //!   the way agents spawn them (Node.js `child_process.spawn`);
 //! * commands whose shell does **not** load the shim — `/bin/dash`, which the
 //!   kernel runs with pointer authentication enabled, so the shim is withheld
-//!   from it: the position every system shell is in on a SIP-enabled Mac —
-//!   whose start and end (with its exit code) come from the parent's spawn and
-//!   wait hooks, after `posix_spawn` and after `fork`+`exec`.
+//!   from it: the position every protected system binary without a drop-in
+//!   replacement is in on macOS (`/bin/zsh` among them) — whose start and end
+//!   (with its exit code) come from the parent's spawn and wait hooks, after
+//!   `posix_spawn` and after `fork`+`exec`;
+//! * what the agent runs through `/bin/sh` and `/bin/bash` on macOS: those
+//!   are executed as the drop-in replacements Agent Harbor ships (the
+//!   `sandbox-tools` package), which keep the shim, so a server the agent
+//!   starts with `/bin/bash -c 'exec …'` and an agent launched through
+//!   `/bin/sh -c 'exec …'` are traced
+//!   (specs/Command-Execution-Tracing.md § 7).
 //!
 //! Every process a test starts — the recorder and everything below it,
 //! including what leaves the recorder's process group or outlives its parent
@@ -413,10 +420,19 @@ async fn records_a_live_monitor(fixture: &mut Fixture, scenario: Scenario<'_>) {
         .env_remove("AH_CMDTRACE_SOCKET")
         .env_remove("AH_RECORDINGS_DIR")
         .env_remove("AH_NOTIFICATION_QUEUE_UNAVAILABLE")
-        // A recorded agent's environment has no sandbox-tools directory: the
-        // agent runs the system's own tools and shells, which the shim must
-        // leave runnable (and trace where it can load).
+        // The recorder is given no sandbox-tools directory: it finds the
+        // drop-in replacements for the protected system shells itself (as an
+        // installed `ah` does) and hands them to the agent, and the shim
+        // leaves runnable whatever system tool has no replacement (and traces
+        // what it can load into).
         .env_remove("AH_SANDBOX_TOOLS_DIR")
+        // The request-capture wrapper the launcher starts the Claude Code
+        // stand-ins under is this checkout's, built for this run, not one
+        // installed on the host (`build-workspace-bin-llm-api-proxy`).
+        .env(
+            "AH_LLM_API_PROXY_BIN",
+            ah_test_paths::require_workspace_binary("llm-api-proxy"),
+        )
         .envs(scenario.env.iter().map(|(key, value)| (key, value)))
         .stdin(Stdio::null())
         .stdout(File::create(&stdout).expect("recorder stdout"))
@@ -758,7 +774,7 @@ async fn executor_launch_shape(mut fixture: Fixture, abort_mid_flight: bool) {
                 // The launcher marked what it started as the agent's.
                 "an Agent Harbor launcher started the agent",
                 // The `sh -c` npm ran the npx-launched server with.
-                "it is a package runner's script starting a package's program",
+                "a package runner's script starting a package's program",
                 // The server the agent launched through a shell.
                 "it speaks JSON-RPC on its standard output",
                 // The shells the agent runs for itself.
@@ -1171,7 +1187,7 @@ async fn test_an_agent_started_through_npx_is_monitored() {
                 ("npm_config_offline", "true".into()),
             ],
             stalled_command: "/bin/zsh -c",
-            monitor_said: &["it is a package runner's script starting a package's program"],
+            monitor_said: &["a package runner's script starting a package's program"],
             abort_mid_flight: false,
         },
     )

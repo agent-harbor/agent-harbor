@@ -185,8 +185,12 @@ binary (e.g., `/bin/cat`, `/usr/bin/env`), the hooks will not propagate to that 
 With SIP disabled those binaries honour `DYLD_*`, but most of them are `arm64e` images
 the kernel runs with pointer authentication enabled, and dyld terminates them rather
 than load an `arm64` library. The propagation hooks never propagate into an image that
-cannot take the libraries (`exec_image_compat`); the shells and plugin hosts (`/bin/bash`,
-`/bin/zsh`, `perl`, …) run with pointer authentication disabled and keep them.
+cannot take the libraries (`exec_image_compat`). Before macOS 26.5.1 the shells and plugin
+hosts (`/bin/bash`, `/bin/zsh`, `perl`, …) ran with pointer authentication disabled and kept
+them; on macOS 26.5.1 the kernel enables it for `/bin/sh`, `/bin/bash`, `/bin/zsh` and `perl`
+as well. Either way the answer is the same: the drop-in replacements below, which this crate
+executes in place of the protected binaries. A protected binary without a replacement is
+withheld the libraries, and what it executes runs unhooked.
 
 A `#!/usr/bin/env NAME` script (how npm installs Node.js tools) is executed through `NAME`
 directly — `[NAME, script, args…]`, what `env` would run — when `NAME`, found in the
@@ -195,9 +199,12 @@ stand between the traced process and the interpreter and drop them. Only when th
 what would happen untraced: the `#!` line as the kernel reads it, no `\r`, an executable script
 on an executable file system, not set-ID; anything else is left alone.
 
-To work around this limitation, set the `AH_SANDBOX_TOOLS_DIR` environment variable
-to point to a directory containing Nix-compiled (non-SIP) equivalents of common
-Unix utilities:
+The propagation hooks therefore execute **drop-in replacements** for the protected binaries:
+set the `AH_SANDBOX_TOOLS_DIR` environment variable to a directory whose `bin/` holds
+plain-`arm64`, Nix-compiled (non-SIP) equivalents of common Unix utilities. Agent Harbor
+ships one, the `sandbox-tools` package (`nix/packages.nix`; `sandbox-tools-portable` in the
+macOS app bundle), and its launchers hand it to everything they inject
+(`exec_image_compat::sandbox_tools_dir` finds it; specs/Command-Execution-Tracing.md § 7):
 
 ```bash
 export AH_SANDBOX_TOOLS_DIR=/path/to/sandbox-tools
@@ -218,6 +225,11 @@ The sandbox-tools directory typically contains non-SIP versions of:
 - `grep`, `sed`, `awk`
 - `tar`, `gzip`, `xz`
 - `git`
+
+There is no replacement for `zsh` or `dash`. `/usr/bin/env` executed directly is replaced by
+coreutils' `env`; a `#!/usr/bin/env NAME` script is handled as above. A launcher that starts
+a protected binary itself, before any hook runs, substitutes the replacement by the same rule
+(`exec_image_compat::sip_replacement`).
 
 **Note:** This workaround is only necessary on macOS. Linux does not have SIP
 restrictions, so `LD_PRELOAD` propagates normally to all child processes regardless

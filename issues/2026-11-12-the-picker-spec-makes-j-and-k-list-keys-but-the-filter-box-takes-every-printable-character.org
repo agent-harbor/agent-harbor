@@ -1,0 +1,42 @@
+#+TITLE: The picker spec makes j and k list keys, but the filter box takes every printable character
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor @ efee1bd71
+  :area: specs/TUI-PRD.md (TPK-AREQ3), crates/ah-tui/src/view_model/branch_selector_model.rs, view_model/repository_selector_model.rs
+  :END:
+
+* Observed
+
+  The operator's decision of 2026-11-12 asks the shared picker for keyboard
+  selection with arrows, =j=/=k=, =Enter= and =Esc=. The existing repository
+  and branch dialogs open with the filter box focused and take every
+  printable character into it (the two view models' =set_search_query= is
+  fed by character input; no =j= or =k= binding exists in them). A bare =j=
+  or =k= cannot both move the highlight and be typed into a filter.
+
+* Expected
+
+  Not specified by the operator. Proposed, and written into TPK-AREQ3: the
+  filter box has focus on opening and =j= and =k= are text there; =Tab=
+  moves focus to the list, where =j= and =k= move the highlight and =/=
+  returns to the filter; the arrows work in both. Alternatives: =Ctrl+J= and
+  =Ctrl+K= (=Ctrl+J= is the draft textarea's newline in terminals that send
+  it, TUI-Dashboard-MVP.md R9), or =j=/=k= only while the filter is empty
+  (which makes a filter starting with either letter impossible). The
+  operator is asked to confirm the =Tab= rule.
+
+* Evidence
+
+  - =BranchSelectorViewModel::set_search_query= and
+    =RepositorySelectorViewModel::set_search_query= take the typed text;
+    =grep "KeyCode::Char('j')"= over =crates/ah-tui/src/view_model/= finds
+    =j= and =k= bindings only in =team_management.rs= and =settings_dialog.rs=
+    (list screens without a filter box).
+
+* Related
+
+  - specs/TUI-PRD.md § Picker Dialog (TPK-AREQ3)
+  - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (M13)

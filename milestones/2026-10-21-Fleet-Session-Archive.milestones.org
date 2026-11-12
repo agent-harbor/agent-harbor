@@ -2,7 +2,7 @@
 
 * Document
 :PROPERTIES:
-:next_steps: FSA10 completed 2026-11-07, reviewed (sessions.recording_generation replaces the imported marker as the property that gates uploads, the QUIC refusal and the projection; has_filesystem_snapshots derived from snapshot state; provenance descriptive; before promotion to dev a human decides the PostgreSQL backfill DO block, Fleet-Session-Archive.md §8); FSA8 in progress, then FSA11, FSA12, FSA9; FSA6 completed 2026-10-28 on gpu-server-002 (ah session import --upload: discovery as the audit, per-file state and resumable uploads, the §3 exclusions with the recorder's ledger and the FSA7b in-place exception, [import] limits, the import-token control request tested over a real hub and enrolled executor), reviewed 2026-10-28 (the review raised the append route's body bound to 64 MiB and bounded import frames at 32 MiB with a marked cut, so a multi-MiB tool output imports and is searchable; isolated the recorder tests from the real ledger and added a nextest guard; lowered every Linux thread's priority, not only the calling one; retried a conversion marker once; Windows priority type-checked for msvc and gnu; added the test of the 403 fallback to the enrollment's token; session_import_upload 10/10); next on gpu-server-002: FSA8; FSA7 completed 2026-10-26, Round 2 reviewed (the review added the sessions.resume capability, an atomic journal claim for concurrent deliveries, the ended-run download refusal and the hard-link refusal; Round 1: resume-ahr and ah session resume --agent on this executor; Round 2: --executor <enrolled executor> over the enrollment control channel (PullRpcRequest::ResumeAgent), the continuation's turns recorded as conversation events (ah agent record --follow-native-session), the continuation in its source's team; real claude and codex against the scenario mock LLM, a real hub and real enrolled executors); FSA2 completed 2026-10-22 (Linux fleet re-run clean on all eight hosts; round F review); FSA2m completed 2026-10-23 (m4, m1 and m3 after audits clean, M12 fixed in 06669fa41, m1-mini excluded by operator decision; the ah-agents Verification entry passes at 996aed25d after the 2 pre-existing test bugs were fixed in e11401e1a and 996aed25d); FSA2w completed 2026-10-23 (eli-pc closing audit clean at 0ac805a7c); FSA3 completed 2026-10-23 (every agent imported record by record as SessionEvent AHR, nothing dropped; the audit's AHR phase runs its pipeline, session_import::convert_native_read); FSA4 completed 2026-10-24, reviewed 2026-10-25 (POST /api/v1/sessions/import with the native-file check, link resolution in either order and the session_import token in both deployment modes; the review made the re-import truncation conditional on its claim and added the hosted request-role proof; session_import_api 11/11); FSA5 completed 2026-10-27 on gpu-server-002, reviewed; two spec amendments approved by the manager agent await operator confirmation (full-content session index of every recorded session under its tenant, migration 20261028000100 in both dialects, GET /api/v1/search/sessions with the FSS §5 hits and creator-first ranking, the excerpt route, ah search --sessions and ah session show --around; the review added the multi-tenant 501 proof of the personal chat-history routes; session_search_server 7/7); FSA7b completed 2026-10-26 on nixos-ci-bare-002, reviewed (ah session resume --native <agent>:<id> --executor <e>: POST /api/v1/native-sessions/resume, ResumeSource::Native, the executor's ownership check and resume in place under ah agent record; the review added the Codex in-place E2E and the hard-link, out-of-store and hidden-pid fixes; native_resume_on_executor 4/4 with the real claude and codex)
+:next_steps: FSA11 completed 2026-11-07, reviewed (hosted session search and excerpt masked, audited in the caller org's chain under a per-user pseudonym and budgeted per (org, user) in memory per process; the ledger bound evicts idle then least recently used instead of refusing, residual self-reset risk stated in SDS; the review kept a tenant caller's alerts off tenant zero's alert sink and recorded the three pre-existing ah-rest-server failures as issues); FSA10 completed 2026-11-07, reviewed (sessions.recording_generation replaces the imported marker as the property that gates uploads, the QUIC refusal and the projection; has_filesystem_snapshots derived from snapshot state; provenance descriptive; before promotion to dev a human decides the PostgreSQL backfill DO block, Fleet-Session-Archive.md §8); FSA8 in progress, then FSA13, FSA12, FSA9; FSA6 completed 2026-10-28 on gpu-server-002 (ah session import --upload: discovery as the audit, per-file state and resumable uploads, the §3 exclusions with the recorder's ledger and the FSA7b in-place exception, [import] limits, the import-token control request tested over a real hub and enrolled executor), reviewed 2026-10-28 (the review raised the append route's body bound to 64 MiB and bounded import frames at 32 MiB with a marked cut, so a multi-MiB tool output imports and is searchable; isolated the recorder tests from the real ledger and added a nextest guard; lowered every Linux thread's priority, not only the calling one; retried a conversion marker once; Windows priority type-checked for msvc and gnu; added the test of the 403 fallback to the enrollment's token; session_import_upload 10/10); next on gpu-server-002: FSA8; FSA7 completed 2026-10-26, Round 2 reviewed (the review added the sessions.resume capability, an atomic journal claim for concurrent deliveries, the ended-run download refusal and the hard-link refusal; Round 1: resume-ahr and ah session resume --agent on this executor; Round 2: --executor <enrolled executor> over the enrollment control channel (PullRpcRequest::ResumeAgent), the continuation's turns recorded as conversation events (ah agent record --follow-native-session), the continuation in its source's team; real claude and codex against the scenario mock LLM, a real hub and real enrolled executors); FSA2 completed 2026-10-22 (Linux fleet re-run clean on all eight hosts; round F review); FSA2m completed 2026-10-23 (m4, m1 and m3 after audits clean, M12 fixed in 06669fa41, m1-mini excluded by operator decision; the ah-agents Verification entry passes at 996aed25d after the 2 pre-existing test bugs were fixed in e11401e1a and 996aed25d); FSA2w completed 2026-10-23 (eli-pc closing audit clean at 0ac805a7c); FSA3 completed 2026-10-23 (every agent imported record by record as SessionEvent AHR, nothing dropped; the audit's AHR phase runs its pipeline, session_import::convert_native_read); FSA4 completed 2026-10-24, reviewed 2026-10-25 (POST /api/v1/sessions/import with the native-file check, link resolution in either order and the session_import token in both deployment modes; the review made the re-import truncation conditional on its claim and added the hosted request-role proof; session_import_api 11/11); FSA5 completed 2026-10-27 on gpu-server-002, reviewed; two spec amendments approved by the manager agent await operator confirmation (full-content session index of every recorded session under its tenant, migration 20261028000100 in both dialects, GET /api/v1/search/sessions with the FSS §5 hits and creator-first ranking, the excerpt route, ah search --sessions and ah session show --around; the review added the multi-tenant 501 proof of the personal chat-history routes; session_search_server 7/7); FSA7b completed 2026-10-26 on nixos-ci-bare-002, reviewed (ah session resume --native <agent>:<id> --executor <e>: POST /api/v1/native-sessions/resume, ResumeSource::Native, the executor's ownership check and resume in place under ah agent record; the review added the Codex in-place E2E and the hard-link, out-of-store and hidden-pid fixes; native_resume_on_executor 4/4 with the real claude and codex)
 :last_updated: 2026-11-07
 :current_milestone: FSA8
 :executive_summary: Revised 2026-10-21 (operator): import native agent sessions as AHR into the central server's standard recording store and index, making them searchable (PR URLs, PR bodies) and resumable fleet-wide; converters hardened by importing the real fleet stores
@@ -6073,7 +6073,7 @@ migration did") suggested the pattern had passed the gate.
 
 ** FSA11: SDS defenses for hosted session search
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: FSA5
 :complexity: medium
 :END:
@@ -6083,7 +6083,7 @@ against a program that mines recorded sessions through the APIs, and the
 risk is the same on the hosted platform, so hosted gets the same defenses.
 
 *** Deliverables
-- [ ] Spec first (Sensitive-Data-Sources.md SDS5/SDS6,
+- [x] Spec first (Sensitive-Data-Sources.md SDS5/SDS6,
   Fleet-Session-Archive.md §4 "Access", Hosted-Tenant-Isolation.md): on a
   multi-tenant server =GET /api/v1/search/sessions= and
   =/api/v1/sessions/{id}/excerpt= are =session-history= data endpoints too:
@@ -6095,17 +6095,199 @@ risk is the same on the hosted platform, so hosted gets the same defenses.
     the OSS edition: the ledger is bounded with eviction and resets on a
     restart; a shared store is needed only if hosted runs several replicas
     behind one endpoint, which the spec states as the limit.
-- [ ] Code: the multi-tenant branch of =begin_session_history_read= no
+- [x] Code: the multi-tenant branch of =begin_session_history_read= no
   longer skips the defenses; =BudgetKey= carries the org and user of a REST
   credential.
-- [ ] Tests on PostgreSQL: masked hits and excerpts, audit rows in the
+- [x] Tests on PostgreSQL: masked hits and excerpts, audit rows in the
   caller's tenant chain, one user's exhausted budget does not limit another
   user or org, the ledger's eviction bound; single-user behaviour unchanged.
 
 *** Verification
-- test_name: cargo nextest run -p ah-rest-server --test session_search_server
-  description: Hosted search and excerpt masked, audited per tenant and budgeted per (org, user)
-  status: pending
+- test_name: just test-rust-package-focused ah-rest-server -E 'binary(draft_store_request_role_pg) & test(hosted_session_search_is_masked_audited_and_budgeted_per_user)'
+  description: Hosted search and excerpt masked, audited per tenant and budgeted per (org, user), a tenant caller's alert kept off tenant zero's sink, on PostgreSQL through the request login (the entry this replaces named =ah-rest-server --test session_search_server=, which does not exist; that suite is =ah-cli='s, below)
+  status: passing 2026-11-07 (review): 1 run, 1 passed (within the 43-test run below)
+- test_name: just test-rust-package-focused ah-rest-server -E 'test(/data_access::/) | test(/session_search/) | test(/data_auth::/) | (binary(draft_store_request_role_pg) & test(/hosted_session/))'
+  description: The ledger's per-(org, user) keys and eviction bound, the hosted PostgreSQL proof, the existing data-access and data-auth tests
+  status: passing 2026-11-07 (review): 43 run, 43 passed
+- test_name: just test-rust-package-focused ah-rest-server -E 'kind(lib) | binary(draft_store_request_role_pg) | binary(data_access_step_up) | binary(tenant_isolation) | binary(hosted_boot_pg)'
+  description: The package's unit tests, the whole PostgreSQL request-role suite, the single-user SDS6 end-to-end tests and tenant isolation
+  status: passing 2026-11-07 (review): 1769 run, 1769 passed
+- test_name: just test-rust-package ah-cli -E 'binary(session_search_server)'
+  description: Single-user data-endpoint behaviour unchanged; multi-tenant reads audited under the JWT user's pseudonym through the real middleware
+  status: passing 2026-11-07 (review): 10 run, 10 passed
+- test_name: just test-rust-package ah-rest-server
+  description: The whole package
+  status: failing 2026-11-07, not caused by this change: 3267 run, 3264 passed, 3 failed, 9 skipped
+  (implementation round). The review ran exactly the three failures on a
+  clean worktree of =origin/agents= (f9da19f2778) and on this tree, alone,
+  with =ah=, =mock-agent= and the loop driver built: all three fail the same
+  way on both. =acp_models::acp_session_new_includes_model_catalog= (current
+  model not in the catalog; =issues/2026-11-07-acp-session-new-current-model-is-not-in-its-model-catalog.org=),
+  =devcontainer_image_task_launch_live::devcontainer_oci_image_task_launch_live_uses_production_rest_client_real_ah_target=
+  (the live session ends =Failed=; the open issue
+  =issues/2026-10-17-ah-rest-server-package-suite-fails-twelve-tests-on-macos.org=,
+  evidence added) and =gw_operations::e2e_gw_operation_contract_and_idempotency=
+  (test-thread stack overflow; =issues/2026-11-07-gw-operations-e2e-test-overflows-its-stack.org=).
+
+*** Implementation Details
+What changed:
+- =handlers/session_search.rs=: =begin_session_history_read= no longer
+  returns =None= on a multi-tenant server. It attributes the data-auth
+  layer's =DataPrincipal::RestCredential= to the request's organization and
+  the user the tenant middleware authenticated
+  (=AuthenticatedTenantPrincipal=, a new optional extractor on both
+  handlers) and always begins, masks and commits the read.
+- =data_auth.rs=: =DataPrincipal::TenantRestCredential { org_id, user_id }=
+  and =DataPrincipal::attributed_to_tenant=. The data-auth layer runs before
+  the tenant middleware, so the attribution is made in the handler.
+- =data_access/budget.rs=: =BudgetKey::TenantUser { org_id, user_id }=
+  (single-user keys unchanged). The ledger is bounded by
+  =MAX_PRINCIPALS= (10,000; =ReadBudgets::with_max_principals= for tests): a
+  new principal that finds it full drops the ledgers whose window is empty
+  (and have no alert suppression running), then evicts the least recently
+  used (=last_used=). Before, a full ledger *refused* every new principal
+  (=reads-per-hour=), which on hosted would let one tenant's burst deny
+  another; =take_refusal_alert= went around the bound and now goes through
+  it. Applies to every key kind.
+- =data_access/audit.rs=, =mod.rs=: =AuditPrincipal.user= (never
+  serialized) feeds the actor pseudonym =rest-credential:user:<id>=, so a
+  tenant's users are told apart in its chain without the detail naming
+  them. The audit itself already ran in the caller org's signed tenant
+  transaction (=PolicyDecisionLogStore::append=), and a failed append is
+  already =503= and not served.
+- Hosted principal for budgets: the platform user id (a Bearer JWT's =sub=,
+  membership rechecked live on the hosted request pool, or the hosted
+  browser session's user). An =AhSdkToken= carries no user: all of an
+  org's SDK-token callers share one =(org, None)= ledger. =ApiKey= is
+  refused on multi-tenant.
+- The chat-history and history =501= routes are unchanged (FSA12).
+
+Spec amendments (file, section: what it now says; why):
+- Sensitive-Data-Sources.md, new "Read budgets on a multi-tenant server"
+  (under SDS6): the principal (user id as above, the SDK-token ledger), the
+  per-(org, user) budget and =429=, the in-memory per-process ledger, reset
+  on restart, with the replicas limit stated, always-on masking (no hosted
+  step-up), audit in the org's chain under the user's pseudonym, =503= when
+  it cannot be recorded. Why: the operator's FSA11 direction and the budget
+  decision ("in memory, per process").
+- Sensitive-Data-Sources.md, SDS5 "Data endpoints" (the session search
+  sentence) and the multi-tenant paragraph after the credential table: the
+  defenses apply in both modes; the hosted data principal is the
+  authenticated REST caller. SDS6 "Principals and budgets": the REST
+  credential row (one ledger per (org, user) on multi-tenant), the session
+  search sentence (no longer single-user only), the ledger bound and
+  eviction (it was undocumented and refused rather than evicted). "What SDS6
+  does not stop", "Other data endpoints": both deployment modes. Current
+  state: the FSA11 sentence. Why: they stated the multi-tenant exemption.
+- Fleet-Session-Archive.md §4: new bullet "Access on a multi-tenant server
+  (FSA11)" replacing the exemption sentence of "Access on a single-user
+  server"; §7 Index names =attributed_to_tenant= and =BudgetKey::TenantUser=.
+  Why: same.
+- Hosted-Tenant-Isolation.md, =policy_decision_log= row: also appended by
+  the session search and excerpt (=data-source.read=), class R =S/I=
+  unchanged. Why: a new hosted writer of the table.
+- REST-Service/API.md, =GET /api/v1/search/sessions= and the excerpt: the
+  multi-tenant behaviour (per-(org, user) budget, =429= with
+  =retryAfterSeconds=, always masked, audited or =503=). Why: it said a
+  multi-tenant server does not budget, mask or audit.
+
+Tests:
+- =budget::tests::tenant_users_have_separate_ledgers= and
+  =the_ledger_is_bounded_and_evicts_the_least_recently_used_principal= (unit).
+- =draft_store_request_role_pg::hosted_session_search_is_masked_audited_and_budgeted_per_user=
+  (PostgreSQL, the real request login and production handlers): masked hit
+  and excerpt; alice's second excerpt in org A is =429= and audited as a
+  refusal while bob in A, alice in B and A's unattributed caller still read;
+  org A's chain holds exactly its five records under the right pseudonyms,
+  org B's its one, both chains verify, no detail names a user, the query or
+  the secret. The FSA5 hosted index test passes the new extractor; its
+  import-and-upload sequence and state setup became shared helpers.
+- =ah-cli= =session_search_server::search_is_scoped_to_the_callers_tenant=
+  (multi-tenant over HTTP, SQLite) now also checks that each org's chain
+  holds its admitted reads under the JWT =sub='s pseudonym: the real
+  middleware stack attributes the read.
+
+Spec amendments by the review (file, section: what it now says; why):
+- Sensitive-Data-Sources.md, "Read budgets on a multi-tenant server": new
+  bullet "What the bound leaves open": with LRU eviction a caller that has
+  spent its budget starts afresh if about 10,000 other principals read after
+  it within the hour; on hosted that takes about 10,000 authenticated
+  platform accounts or organizations (SDK tokens add none), on a single-user
+  daemon about 10,000 agent sessions; the flood never reads or charges
+  another organization's data; accepted, since refusing new principals would
+  let the same flood deny every other tenant. Why: the implementation stated
+  the behaviour change but not the self-reset it allows.
+- Same section, new bullet "Alerts": a tenant caller's burst and exhaustion
+  alerts name its organization and user, so they go to the server log
+  (=ah_audit=, =data_access_alert=), never to the deployment's alert sink
+  (tenant zero's owners); routing to the organization's owners is not built.
+  Why: the code fix below.
+- SDS6 "Principals and budgets", the ledger bound paragraph: links to that
+  residual risk.
+
+*** Review (2026-11-07)
+Reviewed on gpu-server-002, the implementation left uncommitted on
+session-archive (83e5260a371); the baseline is origin/agents f9da19f2778, and
+the tree was then merged with origin/agents f96d94b7cc6 and re-verified.
+
+Checked: the whole diff against the deliverables and the operator direction
+(masking, audit and an in-memory per-(org, user) budget on hosted, bounded
+with eviction, reset on restart, the replicas caveat, always masked); the
+attribution path (the multi-tenant data-auth layer inserts
+=DataPrincipal::RestCredential= before the tenant middleware, which always
+inserts =AuthenticatedTenantPrincipal=: a JWT's =sub= after live membership,
+the hosted cookie session's user, no user for an =AhSdkToken=; =ApiKey= is
+refused on multi-tenant); cross-tenant reach (the ledger key, the audit
+org and the actor pseudonym all come from the request's =TenantContext= and
+authenticated user; a missing caller falls to the org's shared ledger, the
+stricter choice); masking covers every content field of both hit kinds
+(title, snippet, native path, working directory, PR URLs) and the excerpt
+(title, every turn); the refactored FSA5 hosted test is equivalent; no
+existing assertion was weakened; no stray files and no transcript content.
+The "evict instead of refuse" change for single-user keys is justified (a
+refusal lets a burst of principals deny every later one) and specified; its
+residual risk was not, and now is.
+
+Defect found and fixed: on a multi-tenant server with a SQLite database the
+data-access alert sink is =NotificationAlerts=, which publishes to tenant
+zero's owners; the burst and exhaustion alerts of a tenant's caller carry
+the label =rest-credential:<org>:<user>=, so another tenant's organization
+and user ids would have reached tenant zero's inbox. =ContentRead::raise=
+(=data_access/mod.rs=) now writes a =TenantUser= principal's alert to the
+server log instead, and the PostgreSQL test installs a recording sink and
+asserts nothing reaches it. Also: the =ledger_for= doc comment no longer
+claims the cap exceeds what any deployment serves; it names the residual
+risk.
+
+Falsifying mutations (each applied alone with a copy kept, the focused
+=--lib --test draft_store_request_role_pg= selection run, the file restored
+and checked byte-identical with sha256sum; every one was caught):
+- search hits not masked on multi-tenant; excerpts not masked on
+  multi-tenant: =hosted_session_search_is_masked_audited_and_budgeted_per_user=
+  failed (each);
+- hosted budget keyed by org only (=user_id: None=): the hosted test failed
+  (bob in A refused);
+- audit into a fixed org (="default"=): the hosted test and
+  =hosted_session_index_is_tenant_scoped_under_the_request_role= failed;
+- actor pseudonym without the user: the hosted test failed;
+- =attributed_to_tenant= drops the caller's user: the hosted test failed;
+- eviction never removes; eviction only when over (not at) the cap; the
+  most instead of the least recently used evicted:
+  =the_ledger_is_bounded_and_evicts_the_least_recently_used_principal=
+  failed (each);
+- a tenant caller's alert sent to the sink: the hosted test failed.
+
+Results with the final, formatted code: the Verification entries above;
+=cargo clippy -p ah-rest-server -p ah-cli --tests -- -D warnings= clean;
+=cargo fmt -p ah-rest-server -p ah-cli --check= clean; prettier on the four specs clean; =prek run
+--files= over every changed and new file passed. After the merge of
+origin/agents f96d94b7cc6: =just test-rust-package-focused ah-rest-server -E
+'test(/data_access::/) | test(/session_search/) | test(/data_auth::/) |
+binary(draft_store_request_role_pg) | binary(data_access_step_up)'= 72 run,
+72 passed.
+
+Not done: a hosted step-up (masking stays on); routing a tenant's alerts to
+its own owners; a shared ledger for replicas (stated limits).
 
 ** FSA13: Hub: import writes never block request handling
 :PROPERTIES:

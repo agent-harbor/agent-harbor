@@ -223,6 +223,7 @@ export const SessionCard = (props: SessionCardProps) => {
     'failed',
     'cancelled',
     'stopped',
+    'interrupted',
     'finished',
     'reclaimed',
   ]);

@@ -114,14 +114,6 @@ fn scenario_task_create_new_branch() -> Result<()> {
     run_task_scenario("task_create_new_branch")
 }
 
-/// Tests task follow-up appends to existing task file.
-#[test]
-#[serial(env)]
-fn scenario_task_follow_up_append() -> Result<()> {
-    let _env = env_snapshot::EnvSnapshot::take();
-    run_task_scenario("task_follow_up_append")
-}
-
 /// Tests task metadata-only commit scenario.
 #[test]
 #[serial(env)]

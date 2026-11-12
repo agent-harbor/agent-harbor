@@ -724,7 +724,7 @@ function! s:TaskStatus(task) abort
   endif
   let l:statuses = map(copy(s:TaskSessions(l:id)), 's:SessionStatus(v:val)')
   for l:status in l:statuses
-    if index(['failed', 'cancelled', 'stopped'], l:status) >= 0
+    if index(['failed', 'cancelled', 'stopped', 'interrupted'], l:status) >= 0
       return l:status
     endif
   endfor

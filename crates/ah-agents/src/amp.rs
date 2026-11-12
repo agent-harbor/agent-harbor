@@ -912,6 +912,7 @@ mod tests {
             env_vars: vec![],
             snapshot_cmd: None,
             activity_cmd: None,
+            status_line_cmd: None,
             mcp_servers: vec![],
             acp_binary: None,
             acp_stdio_command: None,

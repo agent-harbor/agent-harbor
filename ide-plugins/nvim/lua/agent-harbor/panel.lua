@@ -186,8 +186,9 @@ local function session_has_timeline(session)
   return #(state.session_events[sid] or {}) > 0 or (state.session_history_counts[sid] or 0) > 0
 end
 
+-- `interrupted` (a lost execution) reads as `stopped` did before it existed.
 local function is_failure_status(status)
-  return status == "failed" or status == "cancelled" or status == "stopped"
+  return status == "failed" or status == "cancelled" or status == "stopped" or status == "interrupted"
 end
 
 -- `finished` and `reclaimed` are the resource-axis terminal states: the work
@@ -475,7 +476,7 @@ local function task_status(task)
     table.insert(statuses, session_status(session))
   end
   for _, status in ipairs(statuses) do
-    if status == "failed" or status == "cancelled" or status == "stopped" then
+    if is_failure_status(status) then
       return status
     end
   end

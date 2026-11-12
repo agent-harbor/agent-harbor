@@ -51,6 +51,8 @@ use tempfile::TempDir;
 
 #[path = "common/failure_log.rs"]
 mod failure_log;
+#[path = "common/isolated_keychain.rs"]
+mod isolated_keychain;
 use failure_log::FailureLog;
 
 #[path = "common/sync_host.rs"]
@@ -142,6 +144,9 @@ impl Device {
         ] {
             std::fs::create_dir_all(dir).expect("mkdir");
         }
+        // macOS keeps the history key in the login Keychain only; give this
+        // home one of its own (see the module).
+        isolated_keychain::provision(&device.home());
         std::fs::write(device.key_file(), KEY).expect("write chat history key");
         device
     }

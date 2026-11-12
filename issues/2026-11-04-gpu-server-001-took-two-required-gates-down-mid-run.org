@@ -523,9 +523,9 @@
   mid-job in the tenth entry. m3's free space moved between 11 GiB and 44 GiB
   across this run. Nothing was collected or deleted from here.
 
-* A pattern behind four of this campaign's "flaky" failures
+* A pattern behind eight of this campaign's "flaky" failures
 
-  Four assertions have now failed on contended hosts, and they share a shape
+  Eight assertions have now failed on contended hosts, and they share a shape
   worth naming, because it says the remedy is not a bigger budget.
 
   | test                                        | the question it means to ask | how it asks                 | observed        |
@@ -534,6 +534,10 @@
   | =hostile_markup_converts_in_linear_time=    | is the algorithm linear?     | =elapsed < 2 s= per case    | 2.364645073 s   |
   | =test_remaining_decreases=                  | does remaining time shrink?  | a wall-clock deadline       | =second.is_some()= false |
   | =a_live_monitor_keeps_warning...=           | does it keep warning?        | log lines within a window   | 0 warnings      |
+  | =test_cpu_delta=                            | did it accrue CPU?           | a 120 ms *wall-clock* loop  | under 80 ms CPU |
+  | =test_detecting_over_long_commands_is_fast= | is the detector linear?      | the clock, per its name      | over budget, loaded host |
+  | =stalled_status_response_respects...=       | did the deadline bound it?   | =wall_time < 1 s= for a 100 ms deadline | 1.551855708 s |
+  | =timed_out_terminal_inspection_still...=    | did the 25 ms capture bound it? | =elapsed < 1 s= over the whole teardown | over 1 s |
 
   Each has a structural answer available -- how many =limactl= invocations
   happened, what the growth rate is across two input sizes, whether the
@@ -579,15 +583,81 @@
    locally on aarch64-darwin after that change. Different mechanism, different
    file, and it fails on load.
 
-** The question
+** The seventh and eighth, and both are now converted (run 42480827856)
 
-   Is it worth converting these five to structural assertions? It is more work
-   than widening a budget and it is the only version that is both quiet and
-   truthful. The owners of each test should decide; the measurements above are
-   what they need, and the margins (6.7%, 18%) show how little headroom the
-   current form has. =test_cpu_delta= is the one to start with, because its
-   structural form is a two-line change and it is already measuring the right
-   quantity -- it just lets the wall clock decide when to stop looking.
+   The Linux leg's three failures on 3a45bd4883 were two more instances of this
+   pattern and one of a different shape worth naming beside it.
+
+   =ah-cloud-vm enrollment::tests::stalled_status_response_respects_overall_deadline=
+   measured =wall_time= around the whole call and allowed it 1 s for a 100 ms
+   deadline; it took 1.551855708 s. The implementation is not at fault and the
+   reading is not "the deadline was missed by 15x": =wait_for_enrollment_with_opts=
+   bounds both the request (=remaining.min(10s)=) and the sleep
+   (=poll_interval.min(remaining)=), and it starts its clock *after* building a
+   blocking reqwest client, which brings up a tokio runtime. The test measured
+   that setup, which the deadline does not govern. Converted to assert the
+   =elapsed= the call itself reports, against the quantity the deadline must
+   beat -- one =poll_interval=.
+
+   =ah-rest-server handlers::vm_sessions::tests::timed_out_terminal_inspection_still_tears_down_runtime=
+   allowed 1 s to a teardown whose capture deadline is 25 ms, measuring the
+   whole of =teardown_active_vm_session_launch_with_capture_timeout= -- the
+   lifecycle lock, the claim, the launcher teardown and the DB writes, none of
+   which the capture deadline bounds. Nothing else in that path has a timeout
+   (=await_lifecycle_task= just awaits the join handle) and
+   =HangingInspectionClient= is =std::future::pending()=, so the only
+   alternative the test rules out is the capture running under
+   =TERMINAL_INSPECTION_CAPTURE_TIMEOUT= -- which is *120 seconds*. Converted to
+   compare against that bound instead of a flat second: generous against any
+   load, and still decisive about the thing it is testing.
+
+** A companion shape: sampling a counter the event does not order
+
+   =ah-background audio::tests::always_on_switches_on_and_off_at_runtime= failed
+   =assert_eq!(capture.calls(), 2)= with =left: 1=. No clock appears in it, so it
+   is not the pattern above -- but the remedy is the same kind of thing.
+
+   =spawn_always_on_listener_with_capture= sends =ListeningEnabled= and *then*
+   calls the capture:
+
+   #+begin_src rust
+     while !stop.load(Ordering::SeqCst) {
+         let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::ListeningEnabled));
+         let stop_requested = || stop.load(Ordering::SeqCst);
+         let wav_data = match capture.record_vad_segment_until_stopped(...)
+   #+end_src
+
+   So the count lags the event the test waits for by a thread switch, and the
+   test sampled it the instant the event arrived. Converted to wait for the
+   count (=wait_until=, which this module already uses) and then assert it.
+
+   Its three siblings that assert =calls()= after a *post-capture* state --
+   =Idle=, a =Transcript= event -- are correctly ordered and were left alone.
+   While there, the module's three hang backstops went from 2 s to 30 s: they
+   exist so a broken case fails instead of hanging, they are not budgets, and
+   2 s is a thread switch on an idle host and a coin toss on a runner carrying
+   21,996 tests. The one test in the module that *does* bound a duration,
+   =always_on_stop_exits_listener_promptly=, asserts it itself and is untouched.
+
+** The question, and where it stands
+
+   Is it worth converting these to structural assertions? It is more work than
+   widening a budget and it is the only version that is both quiet and truthful.
+
+   Three of the eight are converted, by this campaign, each verified red then
+   green: =lima_own_missing_instance_is_not_retried= (count the =limactl=
+   invocations -- its budget was already =initial_delay * 20=, so it was reasoning
+   about retries and could simply count them),
+   =stalled_status_response_respects_overall_deadline= and
+   =timed_out_terminal_inspection_still_tears_down_runtime= (above).
+
+   The other five stay with their owners: =hostile_markup_converts_in_linear_time=,
+   =test_remaining_decreases=, =a_live_monitor_keeps_warning...=, =test_cpu_delta=
+   and =test_detecting_over_long_commands_is_fast=. The measurements above are what
+   they need, and the margins (6.7%, 18%) show how little headroom the current form
+   has. =test_cpu_delta= is the one to start with, because its structural form is a
+   two-line change and it is already measuring the right quantity -- it just lets
+   the wall clock decide when to stop looking.
 
 * Thirteenth entry: a segfaulting linker ended Sandbox isolation's green streak
 
@@ -639,3 +709,640 @@
 
   Nothing on this tree touches it: the only Windows change in the run is the
   Playwright step's bound, and that step was skipped.
+
+* Fifteenth entry: the Linux leg of run 42443142995 -- seven failures, one already fixed
+
+  =21925 tests run: 21918 passed (8 slow), 7 failed=, in a =library-unit= step
+  of 52.9 minutes.
+
+  | test                                                           | evidence                            | reading |
+  |----------------------------------------------------------------+-------------------------------------+---------|
+  | =prompt_stdin::a_sigterm_to_the_wrapper_reaches_the_backgrounded_agent= | =left: Some(143)= vs =right: Some(42)= | the wrapper was itself killed by SIGTERM (128+15) instead of the agent's TERM handler returning 42: a signal race |
+  | =agent_executor::test_agent_process_normal_exit_preserves_late_output= | =Error: deadline has elapsed=  | timeout |
+  | =agent_executor::test_agent_process_root_exit_retires_inherited_pipe_writers= | =Error: deadline has elapsed= | timeout |
+  | =detection::test_detecting_over_long_commands_is_fast=         | its name states its budget          | the wall-clock pattern above, sixth instance |
+  | =agent::start::sandbox_process_environment_drops_supervisor_state_and_keeps_explicit_entries= | panic in =start.rs= | *unclassified* |
+  | =agent::start::sandbox_environment_keeps_the_developers_tool_cache_locations= | panic in =start.rs= | *unclassified* |
+  | =model_defaults::default_model_ids_have_one_source_of_truth=    | a platform-independent source scan  | *already fixed* |
+
+** The one that is closed
+
+   =default_model_ids_have_one_source_of_truth= is neither a fleet fault nor
+   open. It failed on the darwin leg of the same run for the same reason, it
+   reproduces anywhere, and its fix landed on =agents= after this run started:
+   two literals the scan cannot ask to be centralised, one a wire identifier and
+   one load-bearing for a build script that =#[path]=-includes its file. It will
+   not recur.
+
+** The two that were unclassified are now settled, and were the tree's fault
+
+   The =agent::start= pair --
+   =sandbox_process_environment_drops_supervisor_state_and_keeps_explicit_entries=
+   and =sandbox_environment_keeps_the_developers_tool_cache_locations= -- had
+   panic messages truncated at the line edge, so this entry declined to guess.
+   They were not the fleet: both tests forbade =CARGO_TARGET_DIR= in the session
+   environment, and =FSS-AREQ-WARM5= requires the opposite -- the launcher's
+   build-output location MUST be preserved into the session unchanged, and names
+   that variable. The code (5ae5294681, 2026-11-05) implements the requirement;
+   the tests (4be77410ce, 2026-10-14) predate it and were never updated.
+
+   Fixed in f87f021eed, which inverts the assertion to require the value through
+   rather than forbid it. Verified in CI: the Linux leg of 3a45bd4883 ran
+   21,996 tests and neither of these two appears among its three failures.
+
+   Worth keeping as a lesson about this ledger's own habit: twelve of its
+   fourteen entries were the fleet, which makes "the fleet" the cheap reading,
+   and these two were a requirement the tests contradicted.
+
+** What this run settles about the aggregate, which is worth knowing first
+
+   =Rust tests= reported =failure= while =windows-x64 (1/3)= was still
+   =in_progress= and 2/3 and 3/3 were still =queued=. The aggregate does not
+   wait for the Windows legs.
+
+   So the Windows shards -- the ones that cannot finish inside two waves, and
+   whose budget arithmetic fills
+   [[file:2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org]] --
+   are *not* what holds this required check from reporting. Linux and darwin
+   decide it. A month of Windows work would not have moved this gate, and that
+   is the first thing to tell anyone about to start some.
+
+* Sixteenth entry, and a correction: the gc-roots stager failure is NOT ambient GC
+
+  =lint= failed on =Verify release builds hold a GC root until their outputs are
+  copied= in both runs 42443142995 and the promotion of 897c19db38. I filed the
+  first as the ambient-collection question of the ninth entry. That is wrong for
+  half of it, and the second run says so by how *fast* it failed.
+
+  | run        | step time | =unrooted_path_is_deleted_rooted_path_is_kept= | =electron_stager_survives_collection= |
+  |------------+-----------+------------------------------------------------+---------------------------------------|
+  | 42443142995| 6.1 min   | FAIL                                           | FAIL                                  |
+  | 897c19db38 | *0.1 min* | *PASS*                                         | FAIL                                  |
+
+  =electron_stager_survives_collection= has now failed *three times out of
+  three* -- run f87f021eed repeated it at 6.5 minutes with the same
+  =Missing executable /nix/store/...-ah-portable/bin/ah=, while its sibling
+  =unrooted_path_is_deleted_rooted_path_is_kept= passed again -- and the second
+  time the whole step took *six seconds*:
+
+  #+begin_example
+  AssertionError: ['bash', 'scripts/stage-electron-linux-portable-cli.sh'] exited 1, expected 0
+  Missing executable /nix/store/wcrdw78s2zha31bnqjgf5pwmi7bg22ak-ah-portable/bin/ah
+  #+end_example
+
+  Nothing is collected in six seconds. A garbage collection racing a copy is a
+  story about a window; this has no window. So the fixture store path the stager
+  is handed does not contain =bin/ah= at the moment it is asked for, which is a
+  contract mismatch, not a race -- and a *deterministic* one, which makes it
+  much cheaper to settle than the ledger's usual fare.
+
+  Its sibling is the opposite: =unrooted_path_is_deleted_rooted_path_is_kept=
+  failed once in two and passed on the slower run, which is the ambient-GC
+  shape the ninth entry describes. The two were failing together and I read them
+  as one thing; they are two.
+
+** Where to look, for whoever is on Linux
+
+   The test seeds three fixtures -- =("ah", "ah-fs-snapshots-daemon",
+   "llm-api-proxy")= as =<binary>-portable= each holding =bin/<binary>= -- and
+   then runs the real stager against them. The failure says the =ah-portable=
+   path exists (it has a hash) but holds no =bin/ah=, so the question is whether
+   the path the stager resolves is the path the fixture wrote: the file's own
+   header mentions a =STUB_NIX= for exactly this seam, and a rename on either
+   side of it would produce precisely this message.
+
+   It reproduces in six seconds on any Linux host, which is the whole reason
+   this entry exists: it is the one item in this ledger that does not need a
+   contended runner or a lucky window to see.
+
+** Why this correction matters more than the entry
+
+   Two of this campaign's failures were first filed as fleet faults and later
+   turned out to be deterministic defects: this one, and the =TS2300= duplicate
+   that looked like three unrelated gate failures. The reverse also happened
+   twice -- =aws-lc-sys= and the =agent::monitor= pair were filed as
+   deterministic and proved intermittent. A first failure gives you the
+   mechanism; only a second tells you which kind of thing you have, and this
+   ledger should be read with that in mind.
+
+* A pattern: build-time archive downloads are this campaign's commonest gate failure
+
+  Three different required checks, three different archives, three runs:
+
+  | check                              | archive it could not fetch                            | symptom      |
+  |------------------------------------+-------------------------------------------------------+--------------|
+  | =Rust tests \vert windows-x64= dev env | =gcc-winlibs@16.1.0= from a GitHub release page        | HTTP *504*   |
+  | =Deploy Docs/WebUI/Website=        | =codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz= | HTTP *504*, all mirrors |
+  | =webui=                            | the =runquota= flake input archive                     | stalled, <1 B/s |
+  | =Deploy WebUI=                     | the same =runquota= archive, same run                  | stalled, <1 B/s |
+
+  The third is run f87f021eed's, where =webui= had been green on the two trees
+  before it:
+
+  #+begin_example
+  unpacking 'github:metacraft-labs/runquota/bf799831...' into the Git cache...
+  warning: unable to download '.../runquota/archive/bf799831....tar.gz'   (x4)
+  error: ... while updating the flake input 'nixos-modules/reprobuild/runquota-src'
+  error: Failed to open archive (Source threw exception: unable to download ...)
+  #+end_example
+
+  None of the three is about this repository's code. All three are
+  *fixed-output derivations and install steps fetching third-party archives at
+  build time, on every run, with nothing persisting between runs*. Each run is
+  therefore a fresh opportunity for somebody else's CDN, release page or git
+  host to fail a required check, and across this campaign that has happened
+  more often than any defect in the tree.
+
+** Why this belongs in a ledger rather than in three issue files
+
+   Counted individually they look like bad luck. Counted together they are the
+   largest single cause of required-check failure recorded here -- larger than
+   the contended-host timeouts, larger than the wall-clock assertions, larger
+   than every genuine defect this campaign fixed. That is the fact worth
+   acting on, and it is invisible unless the three are put side by side.
+
+** What would actually reduce it
+
+   Not retries: every one of these already retried (four attempts each for the
+   gcc archive and the runquota input, and curl's own retry loop for the codex
+   tarball) and still failed. The fetches need to stop happening per run:
+
+   - the =repro= tool store cached, which
+     [[file:2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org]]
+     argues for on its own merits and which removes the gcc archive;
+   - the Nix store and flake-input cache warm from the Attic substituter rather
+     than from upstream git hosts, which removes the runquota fetch;
+   - the devshell's FOD inputs mirrored into Attic, which removes the codex
+     tarball.
+
+   All three are the same remedy in different clothes: fetch once into
+   infrastructure this fleet controls, then never again from the internet on a
+   gate's critical path.
+
+** The runquota instance is a stall, not an HTTP error, and it took two checks
+
+   Run f87f021eed lost *both* =webui= and =Deploy WebUI= in =Setup Nix=, each
+   after five attempts at the same archive:
+
+   #+begin_example
+   unable to download 'https://github.com/metacraft-labs/runquota/archive/bf799831....tar.gz':
+     Timeout was reached (28) Operation too slow. Less than 1 bytes/sec
+     transferred the last 30 seconds; retrying ... (attempt 1/5 .. 4/5)
+   #+end_example
+
+   =metacraft-labs/runquota= is *public* (=gh api /repos/metacraft-labs/runquota=
+   reports =visibility=public=), so this is neither a credential nor a 404. It
+   is a connection that moved under one byte per second for thirty seconds,
+   five times over.
+
+   That makes three instances with three different signatures -- an HTTP 504, a
+   504 from every mirror, and a sub-1-B/s stall -- and one cause. The remedy
+   does not change with the signature, which is rather the point: no retry
+   policy survives a link that delivers nothing, and all three fetches are
+   avoidable.
+
+** It also cost this campaign its only test of a fix
+
+   =Deploy WebUI= on this tree was the first run carrying
+   =ELECTRON_SKIP_BINARY_DOWNLOAD=1= for the deploy install
+   ([[file:2026-11-08-three-required-deploys-pass-only-on-a-warm-yarn-cache.org]]),
+   and it died in =Setup Nix= two steps before =Install JS deps=. So that fix
+   remains *unverified in CI*: the reasoning for it is unchanged and the
+   evidence for it (three cold attempts, one unqualified =YN0009=) still
+   stands, but nobody has yet seen it work. The next deploy run on a cold cache
+   is still the test.
+
+** The stall's full cost on run f87f021eed, which is the argument in one run
+
+   One archive that would not transfer took, in a single run:
+
+   | check                        | where it died        | what it would have told us |
+   |------------------------------+----------------------+----------------------------|
+   | =Deploy Docs site=           | =Setup Nix=          | (recovered by re-run: *success*) |
+   | =Deploy Website=             | =Setup Nix=          | (recovered: *success*)     |
+   | =Deploy WebUI=               | =Setup Nix=          | (recovered: *success*)     |
+   | =webui=                      | =Setup Nix=          | nothing yet                |
+   | =Rust tests \vert aarch64-darwin= | =Setup Nix=     | whether three darwin fixes and the lima rewrite work |
+   | =Rust tests \vert x86_64-linux=   | =Setup Nix=     | whether the FSS-AREQ-WARM5 alignment works |
+   | =Commercial platform Postgres tests= | =Setup Nix=  | its ninth consecutive pass |
+
+   Both Rust legs list =Setup Nix= as their first failed step with seven
+   =runquota= mentions each, and then every later step fails for want of a
+   devshell -- =Install Node.js dependencies=, =Build sandbox helper binary=,
+   =Clean CI skipped tests directory=, =Run library-unit tests=. None of those
+   is a real failure; they are one failure reported seven times.
+
+   So this run cost the campaign the test of five fixes, and the three deploys
+   were only recovered because a re-run happened to find a working link. That
+   is the whole case for not fetching on a gate's critical path, measured in a
+   single run rather than argued.
+
+** A note on reading these jobs
+
+   A leg that lists six failed steps has not failed six ways. =Setup Nix=
+   failing means no devshell, and every step after it fails identically for
+   that reason. The first failed step is the only one worth reading, and the
+   size of the log is the quickest tell: this darwin leg's log is 75 KB where a
+   leg that reaches its tests produces 2.5 MB.
+
+* Seventeenth entry: the gc-roots failure traced -- the test is right and the root is not taking
+
+  =electron_stager_survives_collection= is now *4 of 4* across f87f021eed and
+  3a45bd4883, the last two in six seconds and 0.1 min. Reading the mechanism
+  end to end changes what it means, and it is not a stale test or a fixture
+  mismatch as the sixteenth entry guessed.
+
+** What the test actually models
+
+   =STUB_NIX= stands in for =nix= so the case need not build the release
+   closure. For a =build=, it adds the fixture directory to the store, runs the
+   *real* =nix= with the caller's own arguments on that path, records it, and
+   then:
+
+   #+begin_src sh
+     # The collection the release run met: after the build returned, before the copy.
+     "$AH_TEST_NIX_STORE" --delete "$output" >/dev/null 2>&1 || true
+   #+end_src
+
+   That delete is *meant to be refused*. The production stager is supposed to
+   hold a GC root on its output from the moment the build returns until the copy
+   finishes, so a collector -- real or modelled -- cannot take it. The step's
+   title says exactly this: "Verify release builds hold a GC root until their
+   outputs are copied."
+
+   So =Missing executable /nix/store/...-ah-portable/bin/ah= is the test
+   reporting that *the delete succeeded*. The root did not hold.
+
+** And the stager does root, atomically
+
+   =scripts/stage-electron-linux-portable-cli.sh= sources the helper, calls
+   =ah_nix_gc_roots_begin=, and builds through
+   =ah_nix_build_rooted "$attribute" ".#${attribute}"=. The helper does not
+   root after the fact; it roots as part of the build:
+
+   #+begin_src sh
+     nix --extra-experimental-features 'nix-command flakes' build "$@" \
+       --out-link "${AH_NIX_GC_ROOTS_DIR}/${name}" --print-out-paths
+   #+end_src
+
+   =--out-link= registers the link as a GC root as the build completes, which
+   is the one construction with no window. And the stub forwards those
+   arguments to the real =nix=, so the out-link really is requested.
+
+** Answered: the root was in a /tmp the daemon cannot see
+
+   =TMPDIR= was the right area and the wrong reason. =--out-link= records an
+   *indirect* root -- a link under =/nix/var/nix/gcroots/auto= pointing at the
+   out-link -- and the *daemon* resolves that link to decide what is live. Every
+   self-hosted runner here is a systemd service with =PrivateTmp=yes=, so the
+   out-link under =${TMPDIR:-/tmp}= lives in a /tmp that exists only inside the
+   job's mount namespace: readable by the build, dangling for the daemon, and a
+   root the daemon cannot resolve is ignored without a word.
+
+   One script, one host (gpu-server-001), one store path, differing only in the
+   namespace it ran in:
+
+   #+begin_example
+   inside systemd-run -p PrivateTmp=yes : delete SUCCEEDED -> root did NOT hold
+   outside it, shared /tmp             : delete refused   -> root HELD
+   #+end_example
+
+   The three checks this entry proposed were all wrong, and worth recording as
+   wrong: the canonical form of =TMPDIR= was fine; =/nix/var/nix/gcroots/auto=
+   registration *succeeded* (the link was there, with the job able to read its own
+   out-link); and no automatic collection ran on that host at all that day --
+   =journalctl -u nix-daemon= has zero =deleting garbage= lines for 2026-11-08,
+   against 164G free and =min-free = 32G=. Nothing had to collect the path for the
+   test to fail: =nix-store --delete= itself consults the roots, found none it
+   could resolve, and took it.
+
+   What also has to be retracted is this ledger's earlier use of
+   =unrooted_path_is_deleted_rooted_path_is_kept= passing in the same job as an
+   argument that the host was not at fault. On ddca13f39a that case failed too,
+   from the same cause, and it is the stronger of the two signals because it runs
+   the real =nix= against the real helper.
+
+   Fixed by moving the roots under the tree: see
+   [[file:2026-11-08-a-gc-root-in-a-private-tmp-is-no-root-at-all.org]]. The
+   finding is larger than =lint=: the helper was written to stop release dry run
+   41948982353 losing a built output, that release runs on these runners, and so
+   it had been protecting nothing there since it was added.
+
+* Eighteenth entry: =Build package | x86_64-linux= was SIGKILLed at 100 minutes
+
+  On 3a45bd4883 the job failed in =Build, push to Attic, and collect metadata=
+  after *100.2 minutes* with:
+
+  #+begin_example
+  agent-harbor-cli>    Compiling atty v0.2.14            15:21:01
+  [ERROR] Nix build failed for .#packages.x86_64-linux.agent-harbor   15:30:57
+  ##[error]Process completed with exit code 137.
+  #+end_example
+
+  Exit *137* is 128+9: SIGKILL. Compilation was proceeding normally and then
+  stopped for ten minutes before the kill, and there is no
+  "The action has timed out" annotation, so this is not a GitHub timeout -- the
+  process was killed from outside.
+
+  Two candidates, and the log cannot separate them because neither writes to
+  it:
+
+  1. the kernel OOM killer, whose message goes to =dmesg=; a workspace build
+     this size on a shared host is a plausible target, and the ninth entry
+     already records this host collecting garbage under =min-free=;
+  2. =runquota=, which this fleet pins as a flake input
+     (=nixos-modules/reprobuild/runquota-src=) and which exists to bound a
+     run's resources. A quota enforcer killing a 100-minute build fits the
+     ten-minute stall before SIGKILL at least as well as OOM does.
+
+  =dmesg= on =gpu-server-002= and the runquota service's log separate them in
+  one command each. Worth doing before anyone treats this as a build problem:
+  the same job *succeeded* on the two trees before this one, and nothing in
+  this tree touches the Rust build.
+
+  It is the nineteenth required-gate failure in this ledger that is not about
+  the tree, and the third distinct resource mechanism after the disk floor and
+  the segfaulting linker.
+
+* Correction to the seventeenth entry: the host is ruled out by the sibling test
+
+  That entry sent the next reader to =dmesg=, =TMPDIR= and
+  =/nix/var/nix/gcroots/auto= on =gpu-server-002=, on the theory that an
+  =--out-link= root was not taking effect there. *The sibling test rules all
+  three out*, and I should have noticed before writing them down.
+
+  =unrooted_path_is_deleted_rooted_path_is_kept= runs =ah_nix_gc_roots_begin=
+  and =ah_nix_build_rooted= against the *real* nix -- its own comment says "the
+  real nix, not the stub: this case is about the helper alone" -- and then
+  asserts the negative directly:
+
+  #+begin_src sh
+    if "$AH_TEST_NIX_STORE" --delete {output} >/dev/null 2>&1; then
+      echo "the store deleted a rooted path" >&2
+      exit 70
+    fi
+  #+end_src
+
+  It *passes* on the same runner, in the same job, in every run where
+  =electron_stager_survives_collection= fails. So on that host
+  =ah_nix_build_rooted= does hold a root, =gcroots/auto= is writable, and
+  =TMPDIR= is somewhere Nix will register from. A host-level fault would fail
+  both.
+
+** So the question is narrower than the seventeenth entry said
+
+   What differs between the two cases is only how =nix= is reached:
+
+   | case                    | =nix= is            | root created by            | delete attempted by |
+   |-------------------------+---------------------+----------------------------+---------------------|
+   | =unrooted_path_...=     | the real nix        | =ah_nix_build_rooted=      | the test's own script |
+   | =electron_stager_...=   | =STUB_NIX=          | the stub forwarding =--out-link= to the real nix | the stub, immediately after |
+
+   So the thing to establish is whether the out-link actually exists when the
+   stub's =--delete= runs. The stub strips the =.#attr= installable and passes
+   the remaining arguments through, which should include
+   =--out-link <dir>/<name>=; if that is so, the delete must be refused, and it
+   is not. One =ls -l= of =$AH_NIX_GC_ROOTS_DIR= between the stub's build and
+   its delete settles it, and that is a change to the test harness rather than
+   a question for the host.
+
+** What I got wrong, and why it is worth saying
+
+   I had the mechanism right and the locus wrong: I reasoned from "the delete
+   succeeded" straight to "the root is not holding on this runner" without
+   checking the one test in the same file that measures exactly that. The
+   sibling's result was in the logs I had already read. Three host checks sent
+   to the next reader would have come back clean and cost them the time.
+
+* Addendum to the eighteenth: the same SIGKILL at 42 minutes, not 100
+
+  =Build package | x86_64-linux= on a9e5c3362f was killed the same way on the
+  ephemeral runner =garm-gerdbjhuoazv=:
+
+  | started   | 18:23:20Z                                   |
+  | completed | 19:05:09Z (*41.8 min*)                      |
+  | last line | =agent-harbor-background> Executing cargoBuildHook= at 19:03:33 |
+  | exit      | *137* = 128+9, SIGKILL                      |
+
+  The eighteenth entry recorded this at 100 minutes and read it as "killed from
+  outside". Forty-two minutes says the same thing and removes duration as the
+  variable: it is not a job creeping up on a cap, it is the ephemeral pool
+  killing a build partway through. The kill leaves no line in the job log
+  because the kernel logs it on the host, which is where the next look belongs
+  (=dmesg= on the GARM guest, or the pool's own accounting).
+
+  Both package legs on this sha therefore failed for host reasons and neither is
+  the tree: ENOSPC on m3 (next entry) and SIGKILL on a GARM guest here. For the
+  record, since this sha is the one carrying the GC-roots change:
+  =scripts/nix-pkg-build.sh= does not source =scripts/lib/nix-gc-roots.sh= --
+  only the two Linux stagers and the three =build-*-darwin= recipes do -- so the
+  package build does not touch the changed code at all.
+
+* Nineteenth entry: m3 ran out of disk under the campaign's own promotion run
+
+  =Build package | aarch64-darwin= on promotion sha a9e5c3362f failed on
+  =m3-agent-harbor-001=, and for once the reason needs no inference:
+
+  #+begin_example
+  error: failed to build archive at `.../libproc_macro2-3b86f1c43a22c507.rlib`:
+         No space left on device (os error 28)
+  error: Cannot build '/nix/store/...-agent-harbor-cli-0.6.17.drv'
+         Reason: builder failed with exit code 101.
+  #+end_example
+
+  Nix was already collecting as hard as it could: *641* =deleting
+  '/nix/store/...'= lines inside that one job, and it still ran out.
+
+  The host at the time:
+
+  | =/= available                     | 35--39 GiB (1.8T of 1.9T used) |
+  | =~/.cache/ah/cargo-target=        | *239 GiB* across 12 target dirs |
+  | =~/ah/stabilize-agent-harbor/target= | 22 GiB                      |
+  | Nix =min-free= on this host       | 32 GiB                         |
+  | the commit hook's floor           | 42 GiB                         |
+
+  This is the twelfth entry's subject again (m3's disk floor, there as exit 78
+  from the gosti gate) and the fifteenth's (=Build package | x86_64-linux=
+  SIGKILLed at 100 minutes), so the ledger now has three distinct required-gate
+  failures from one host running out of room.
+
+** The hook called it before CI did
+
+  The same condition refused this session's Rust commits in this worktree, and
+  its message is exactly what then happened in CI:
+
+  #+begin_quote
+  A build that starts here fails on a truncated object file, or finishes and
+  leaves the host below Nix's min-free (32 GiB), which stalls every Nix
+  operation on it.
+  #+end_quote
+
+  A truncated object file is precisely =failed to build archive ... os error 28=.
+  The guard is well calibrated and worth keeping in mind as a *predictor* rather
+  than an obstacle: when it fires, CI on the same host is about to fail the same
+  way, and the useful response is to free space rather than to lower
+  =AH_HOOK_MIN_FREE_DISK_GB= (which, as the message says, only moves the line).
+
+** Not fixed from here, by standing rule
+
+  m3's disk is main-manager's, and the rule for this session is to tell the
+  operator before deleting anything to make room. The sanctioned remedy is in
+  [[file:../docs/contributors/Cargo-Target-Disk-Policy.md]]:
+
+  #+begin_src sh
+    just sweep-cargo-target --free-floor-gb=42
+  #+end_src
+
+  Put in front of the operator in a split pane, with the numbers above and the
+  re-run that follows it: =gh run rerun --job 128815645011=, the failed job
+  alone, because two checks on this sha are already green and a whole-run
+  re-run discards them (the tenth entry's lesson, learned the same way).
+
+** Why it matters to this campaign's conclusion
+
+  Four of the ten required contexts on a9e5c3362f are green (both devshells,
+  =Deploy WebUI=, =Deploy Website=). =lint= -- the one carrying the GC-roots fix
+  this run exists to verify -- had not reported when the disk gave out, and
+  =Rust tests | aarch64-darwin= had not started and runs on this same host. So
+  the campaign's last open question is not a defect in the tree: it is 42 GiB on
+  one Mac.
+
+  /Superseded by the twentieth entry below: =lint= did report, and the host
+  problem on m3 was not only the disk./
+
+* Twentieth entry: three =attic watch-store= processes held 98.4% of m3's file table
+
+  The morning after the disk recovered on its own (35 -> 70 GiB, no sweep
+  needed), m3 stopped being able to run =git push= at all. =kern.num_files= sat
+  at *524251 of 524288*, and it was not climbing -- it was clamped, because
+  opens were already failing.
+
+** The errors a full file table invents
+
+  This is the second time this campaign has been sent after a phantom by this
+  condition, so it is worth listing what it says instead of what it means:
+
+  | =cargo=        | dozens of =E0463 can't find crate= in a crate that just built |
+  | =git config=   | =fatal: bad config line 15 in file ~/.config/git/config=      |
+  | =git rebase=   | exits non-zero, which my own script read as a *conflict*       |
+  | =git status=   | =could not open directory 'docs/app/cli/'=                    |
+  | pre-push hook  | =cannot create a temporary file to enter the dev shell=        |
+
+  None of those name the real subsystem. The rebase one is the worst: a script
+  that treats a non-zero =git rebase= as a conflict will report a conflict that
+  does not exist, and mine did.
+
+** What held them
+
+  | fds        | process                                              | age   |
+  |------------+------------------------------------------------------+-------|
+  | 189168     | =attic watch-store --jobs 1 metacraft-private-infrastructure= | 1d08h |
+  | 166093     | same                                                 | 2d00h |
+  | 160536     | same                                                 | 19h51 |
+  | *515797*   | *= 98.4% of 524288*                                  |       |
+
+  All three owned by =_github-runner-mcl=, all three orphaned to PPID 1.
+  =attic watch-store= watches the Nix store, and on macOS that is *kqueue, which
+  costs one descriptor per watched path*: ~170k store paths cost ~170k
+  descriptors per watcher. Nothing reaps them, so each new one adds a full set,
+  which is why the table filled over days rather than during one job.
+
+** A method error worth recording, because it cost the right answer
+
+  I ran =lsof= unprivileged, saw 12k descriptors against the kernel's 524k, and
+  concluded "not a leak -- the ceiling is just too low for this host's role". I
+  then proposed killing four leaked =agentharborfs= test daemons.
+
+  *Unprivileged =lsof= cannot see other users' open files, and the runners do
+  not run as me.* The 40x gap between 12k and 524k was the finding, and I
+  explained it away instead of chasing it. =sudo lsof= produced the real answer
+  in one command. The four daemons I had fingered hold *15 to 19 descriptors
+  each* -- killing them would have freed 0.013% and fixed nothing.
+
+  They are real leaks (5 and 9 days old, from a =cargo-target= build tree, one
+  serving =/Users/Shared/.aht-4c082e2b/run-87665/=) and worth cleaning, but they
+  were never this. Nor was the =AgentHarbor-0.6.15-arm64.dmg= still attached at
+  =/Volumes/AgentHarbor= from a packaging job on agent-harbor-001.
+
+** Where the fix belongs
+
+  Not in this repository, and not in dotfiles: the =watch-store= instances come
+  from the *infra* runner setup. Dotfiles' own =bin/cache-push= does an explicit
+  =attic push= after a build and has no watch cost, which is the pattern to
+  prefer on a macOS host. Infra should either stop running =watch-store= on the
+  macOS runners or supervise it so exactly one runs and is reaped.
+
+  Immediate relief is =sudo kill= on the three, which returns ~515k descriptors
+  at once and loses only an opportunistic push. Handed to the operator in a
+  split pane with the measurement, since killing an infra service on a host
+  holding CI jobs is not mine to decide.
+
+** Why it matters to this campaign's conclusion
+
+  =Build package | aarch64-darwin= is a required context on PR #663 *and it runs
+  on this host*. So does =Rust tests | aarch64-darwin=. Any failure either
+  reports while the file table is full has to be re-read before it is believed,
+  and the eighteenth entry's habit of reaching for the tree first is exactly the
+  wrong instinct here.
+
+  The nineteenth entry closed by saying the campaign's last open question was
+  "42 GiB on one Mac". That was wrong twice over. The disk recovered without a
+  sweep, and =lint= did report on a9e5c3362f -- see the gc-roots issue: it
+  failed because the *test's own sandbox* still lived in the private /tmp, which
+  is fixed and waiting on this push.
+
+* Twenty-first entry: the file table refilled, with a fourth watcher, and the condition is episodic
+
+  Two things the twentieth entry got wrong about *shape*, both corrected by
+  watching the same host for one more day.
+
+** It is episodic, not monotonic
+
+  I wrote that the table "only grows until the watchers are killed". It does
+  not. On 2026-11-09 it was full at 09:45, and at 14:30 *159646 descriptors
+  were free with the same two watchers still running* -- =watch-store= cycles
+  its watch set rather than holding it. The queued commit of that morning
+  landed by itself on that headroom, with nobody intervening.
+
+  The practical consequence is a working method, so it is worth stating as one:
+  **wait for headroom and retry, rather than block on a human.** A loop on
+  =kern.maxfiles - kern.num_files= gets the work done without an operator in
+  the path, and the kill only makes it immediate rather than eventual. I had
+  put a yes/no prompt in front of the operator arguing from "nothing can build
+  or commit"; the premise stopped being true before they reached it, and I
+  withdrew it rather than leave them acting on a stale demand.
+
+** A fourth instance accumulated the same day
+
+  By 17:55 the table was back at *524155 of 524288* and there were three
+  processes again -- the two long-lived ones (=30342=, 1d16h; =64051=, 2d08h)
+  and a *new* one eight minutes old (=20267=). That is the accumulation the
+  twentieth entry described, observed happening: nothing reaps them, so each
+  new instance adds a full set of ~170k kqueue descriptors.
+
+  What it cost, measured rather than guessed: =nix print-dev-env= burned 1.28 s
+  of CPU in 3.5 minutes of wall clock (waiting, not computing), =prettier=
+  returned =ENFILE: file table overflow= on most files, and =grep= returned
+  =pipe failed: too many open files in system=. Formatting work that needed the
+  dev shell was done instead from the cached =.direnv= profile of 2026-10-31,
+  after checking that it carries the same nixfmt 1.2.0, prettier 3.6.2 and
+  shfmt 3.13.1 the CI lint job used -- the versions are what make formatter
+  output comparable, and they matched.
+
+  The durable fix has not moved: it is infra's. m3's system layer is
+  =managedElsewhere= in dotfiles' =home.nim=, and the runner setup should either
+  stop running =attic watch-store= on macOS runners or supervise it so exactly
+  one runs and is reaped. Dotfiles' own =bin/cache-push= does an explicit
+  =attic push= after a build and has no watch cost, which is the pattern to
+  prefer on a macOS host.
+
+** And the disk is low again, which is a separate clock
+
+  While the descriptors were being recovered, =/= on m3 went to *27-28 GiB
+  free of 1859*, which is under Nix's own =min-free= of 32 GiB and under the
+  42 GiB floor =scripts/hooks/cargo_disk_guard.py= sets for darwin. That floor
+  is why eleven fixture tests stop before cargo here, and it is doing its job:
+  the nineteenth entry's ENOSPC is what it exists to prevent. Not swept from
+  this session -- freeing space on m3 belongs to the fleet shepherd, and
+  guessing at what is expendable on a host running fourteen runners is how a
+  cache that something is mid-build against disappears.

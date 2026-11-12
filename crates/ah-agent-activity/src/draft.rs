@@ -8,7 +8,9 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::declaration::{DraftSource, LiveUpgradeDeclaration};
 use crate::record::Draft;
+use crate::screen::{PromptFrame, is_rule, last_prompt_row};
 
 /// Marks a paste the agent collapsed into a placeholder. The text behind it is
 /// not on the screen, so the draft cannot be restored whole (OD-4).
@@ -22,18 +24,82 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 /// Reads the draft from the input line of `screen`: the last line that starts
 /// with the declaration's `idle_prompt`. An empty line after the prompt is an
 /// empty draft; a collapsed paste, or no prompt at all, is not readable.
-pub fn read_screen_draft(screen: &[&str], idle_prompt: &str) -> Draft {
-    let Some(line) = screen.iter().rev().find(|line| line.starts_with(idle_prompt)) else {
+///
+/// A draft of more than one row is not readable either, in a composer the
+/// frame lets this tell (between two rules): the screen cannot say whether a
+/// row break is a newline the person typed or the agent's wrapping of a long
+/// line, so reading the first row alone would restore a truncated draft and
+/// joining the rows could restore a changed one (OD-4: a draft that cannot be
+/// read whole is reported, not restored).
+pub fn read_screen_draft(screen: &[&str], idle_prompt: &str, frame: PromptFrame) -> Draft {
+    // The input row is the last one that starts with the prompt and is no menu
+    // option. The terminal model drops the blank cells after an empty prompt, so
+    // an empty composer is the bare glyph: matching the prompt with its trailing
+    // space would skip it and read the stale echo of an earlier message instead.
+    let Some(index) = last_prompt_row(screen, idle_prompt, false) else {
         return Draft::Unreadable;
     };
-    let text = line[idle_prompt.len()..].trim_end();
+    let after_glyph = &screen[index][idle_prompt.trim_end().len()..];
+    let text = after_glyph.strip_prefix(' ').unwrap_or(after_glyph).trim_end();
+    // The first row can be empty while the draft is not (it starts with a
+    // newline): rows below the bare glyph, still inside the composer, are text.
     if text.is_empty() {
-        Draft::Empty
-    } else if text.contains(COLLAPSED_PASTE) {
+        if continues_below(screen, index, frame) {
+            Draft::Unreadable
+        } else {
+            Draft::Empty
+        }
+    } else if text.contains(COLLAPSED_PASTE) || continues_below(screen, index, frame) {
         Draft::Unreadable
     } else {
         Draft::Text(text.to_string())
     }
+}
+
+/// Reads the draft the way `declaration` says it can be read. An agent whose
+/// screen cannot show a draft whole ([`DraftSource::EmptyOnly`], codex) has an
+/// empty composer (or its placeholder) read as empty and any other text as not
+/// readable, so a draft is reported and never restored truncated; a reading
+/// the screen cannot make at all stays unreadable.
+pub fn read_draft(declaration: &LiveUpgradeDeclaration, screen: &[&str]) -> Draft {
+    let read = read_screen_draft(screen, declaration.idle_prompt, declaration.prompt_frame);
+    let DraftSource::EmptyOnly { placeholder } = declaration.draft else {
+        return read;
+    };
+    match read {
+        Draft::Text(text) if text != placeholder => Draft::Unreadable,
+        // An empty first row hides a draft whose text is on the rows below, so
+        // an empty reading holds only when nothing but the footer follows.
+        Draft::Empty | Draft::Text(_) if footer_only_below(screen, declaration.idle_prompt) => {
+            Draft::Empty
+        }
+        Draft::Empty | Draft::Text(_) => Draft::Unreadable,
+        Draft::Unreadable => Draft::Unreadable,
+    }
+}
+
+/// Whether the rows below the input row are blank rows and then the agent's
+/// footer, with no blank row after text. That is the idle composer of an agent
+/// with no composer edge (codex 0.165.0: a blank row, then its status rows). A
+/// draft's text is followed by a blank row before the footer, so text after a
+/// blank row, or a blank row after text, is not the footer.
+fn footer_only_below(screen: &[&str], idle_prompt: &str) -> bool {
+    let Some(index) = last_prompt_row(screen, idle_prompt, false) else {
+        return false;
+    };
+    let below = &screen[index + 1..];
+    let text_from = below.iter().position(|row| !row.trim().is_empty());
+    text_from.is_none_or(|from| below[from..].iter().all(|row| !row.trim().is_empty()))
+}
+
+/// Whether the composer that starts at the input row `index` has rows below it
+/// before its closing rule. Only a composer between rules shows that: codex
+/// draws no edge, and its footer is indented like a draft's rows.
+fn continues_below(screen: &[&str], index: usize, frame: PromptFrame) -> bool {
+    matches!(frame, PromptFrame::Ruled)
+        && index > 0
+        && is_rule(Some(screen[index - 1]))
+        && !screen.get(index + 1).is_some_and(|below| is_rule(Some(below)))
 }
 
 /// The bytes that type `text` back as one paste, without submitting it. An

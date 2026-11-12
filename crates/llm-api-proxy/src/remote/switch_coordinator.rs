@@ -170,6 +170,12 @@ pub(crate) enum SwitchReason {
     AccountUnhealthy,
     /// Another account fault.
     AuthFailure,
+    /// The account was removed from the proxy host's registry: moved when
+    /// the session next needs its credential (decision Q118).
+    AccountRemoved,
+    /// The account is not active (disabled, retired, or its credential is
+    /// held by another device): moved the same way (decision Q118).
+    AccountInactive,
 }
 
 impl SwitchReason {
@@ -180,6 +186,8 @@ impl SwitchReason {
             Self::KnownLimited => "known_limited",
             Self::AccountUnhealthy => "account_unhealthy",
             Self::AuthFailure => "auth_failure",
+            Self::AccountRemoved => "account_removed",
+            Self::AccountInactive => "account_inactive",
         }
     }
 }
@@ -1060,13 +1068,17 @@ mod tests {
                 SwitchReason::KnownLimited,
                 SwitchReason::AccountUnhealthy,
                 SwitchReason::AuthFailure,
+                SwitchReason::AccountRemoved,
+                SwitchReason::AccountInactive,
             ]
             .map(SwitchReason::as_str),
             [
                 "rate_limit",
                 "known_limited",
                 "account_unhealthy",
-                "auth_failure"
+                "auth_failure",
+                "account_removed",
+                "account_inactive",
             ]
         );
     }

@@ -47,6 +47,12 @@ pub struct SessionConfig {
 
     /// Minimum interval between snapshots in milliseconds
     pub snapshot_min_interval_ms: u64,
+
+    /// The session dimensions this driver knows (its campaign, milestone and
+    /// the session's role), handed to the agent's launch as
+    /// `AH_TELEMETRY_SESSION` so an Agent Harbor recorder in it exports them
+    /// on its spans (`specs/OpenTelemetry-Observability-Export.md`).
+    pub telemetry: ah_otel::LaunchSessionAttributes,
 }
 
 impl Default for SessionConfig {
@@ -59,6 +65,7 @@ impl Default for SessionConfig {
             sandbox_config: None,
             snapshot_provider: SnapshotProviderKind::Disable,
             snapshot_min_interval_ms: 500,
+            telemetry: ah_otel::LaunchSessionAttributes::default(),
         }
     }
 }
@@ -262,7 +269,7 @@ impl SessionRunner {
             event_cache_size: 0,
             sandbox_config: self.config.sandbox_config.clone(),
             task_manager_socket: None,
-            agent_env_vars: Vec::new(),
+            agent_env_vars: self.config.telemetry.env_pair().into_iter().collect(),
         };
 
         info!(session_id = %session_id, "Creating ACP agent session");

@@ -205,26 +205,42 @@ daily_usd = 75.00
 monthly_usd = 800.00
 per_campaign_usd = 30.00
 
-# Per-role budgets (merged with [[org.roles]] / [org.roles.<role>.budget]).
-[org.roles.implementer.budget]
+# Per-role budgets. `[[org.roles]]` is an array of tables, so a role's budget is
+# the `budget` table of its own entry: `[org.roles.budget]` written directly
+# after that entry's `[[org.roles]]` header, or an inline `budget = { ... }`.
+# A `[org.roles.<role>.budget]` table cannot be used, because it would define
+# `org.roles` as a table and conflict with the array.
+[[org.roles]]
+id = "implementer"
+
+[org.roles.budget]
 daily_usd = 80.00
 per_campaign_usd = 25.00
 per_branch_usd = 10.00
 per_branch_tokens = 2_000_000
 soft_warn_percent = 80
 
-[org.roles.reviewer.budget]
+[[org.roles]]
+id = "reviewer"
+
+[org.roles.budget]
 daily_usd = 30.00
 per_campaign_usd = 10.00
 per_branch_usd = 4.00
 per_branch_tokens = 800_000
 
-[org.roles.manager.budget]
+[[org.roles]]
+id = "manager"
+
+[org.roles.budget]
 daily_usd = 25.00
 per_campaign_usd = 8.00
 per_branch_usd = 5.00
 
-[org.roles.researcher.budget]
+[[org.roles]]
+id = "researcher"
+
+[org.roles.budget]
 daily_usd = 20.00
 per_campaign_usd = 6.00
 per_branch_usd = 3.00
@@ -244,6 +260,13 @@ product-owner = { monthly_usd = 500 }
    `crates/ah-rest-server/src/budget.rs` refuses misspelled keys so a typo never
    silently produces an uncapped task, a malformed `[spend]` block refuses config
    resolution rather than falling back to unlimited spend.
+
+   **Normalisation.** A USD cap is authored as decimal dollars and stored as
+   `round(usd × 1,000,000)` integer microdollars. A negative, non-finite, or
+   `>= 1.8 × 10^13` USD value is refused rather than clamped, and so is a
+   percentage outside `0..=100`, or a `soft_warn_percent` above
+   `hard_limit_percent`.
+
 2. **Monotonic minimum across layers**: When `[spend]` or role/department budgets
    are defined at multiple configuration layers (System -> Org DB -> Team DB -> Repo
    `.agents/config.toml` -> User -> CLI flags), any ceiling pinned at a higher-trust
@@ -252,6 +275,33 @@ product-owner = { monthly_usd = 500 }
    **tighten** a cap (`effective_cap = min(upper_layer, lower_layer)`), and may only
    **raise** a cap above a lower-layer default when no higher-trust pin forbids it,
    or via an authenticated `spend.approve` override recorded in the database ledger.
+   **Which values pin.** A pin is a key a layer declares in its `enforced` list
+   ([Configuration.md](Configuration.md) §"Non-overridable pins"). Any layer may
+   pin: System, Org DB, Team DB, Repo, User or CLI. A plain value is a setting,
+   not a pin. The `enforced` entry `spend` pins every spend key the layer sets,
+   and `spend.<key>` pins one key. Layers are merged in trust order, so the pins
+   from more foundational layers apply before any less-trusted value is read.
+   When two layers pin the same key, the tighter pin binds and is reported as
+   `pinned_by`. Pins are tightest-wins: if
+   System pins a cap at $200 and Org DB at $100, the effective cap is $100, pinned
+   by Org DB.
+
+   **Unpinned values.** Where no pin applies, the most local explicit value wins,
+   so a developer's unpinned override may raise a default.
+
+   **Built-in defaults.** The least-trusted layer carries `soft_warn_percent = 80`,
+   `hard_limit_percent = 100`, `subscription_accounting = "api_equivalent"` and
+   `unpriced_model_policy = "refuse"`. A pin that overrides a built-in default is
+   ordinary precedence, not a refusal, so it is not reported as one.
+
+   **Enumerated modes.** `subscription_accounting` and `unpriced_model_policy` are
+   not ceilings. A pinned mode is final: a lower layer cannot change it, and a
+   differing request is refused and reported with its pin.
+
+   **Refusals.** A lower layer's request above a pin is clamped to the pin and
+   recorded as a pin diagnostic naming the layer, the requested value, the value
+   kept, and the pinning layer.
+
 3. **Simultaneous evaluation of all active dimensions**: Every turn is evaluated
    against the intersection of all applicable scopes:
    `Scopes(S) = { Branch(S), Campaign(S), Role(S), Department(S), Organization(S) }`
@@ -558,6 +608,21 @@ a single database transaction:
      `reason TEXT NULL`, `created_at_ms BIGINT NOT NULL`
 
 ### REST Endpoints (`crates/ah-rest-server`)
+
+**M1 status of the policy routes.** `GET /api/v1/spend/policies` is implemented
+over the file layers (system, user, repo, `--config`) and the org and team
+database layers (the team layer when `?team=<slug>` is given), and projects each
+effective ceiling with its `set_by` and `pinned_by` layers and any pin
+diagnostics. `PUT /api/v1/spend/policies` is admin-only and writes the `spend`
+named fragment of the org or team database layer through the existing fragment
+store. The body is `{ "scope": "org" | "team", "team_key"?, "enforced"?, "policy": {...} }`,
+with unknown keys refused as `422`. `enforced` is the layer's pin list. Each PUT
+replaces the fragment's pins, so a PUT that omits `enforced` clears them. A team write that the org layer's pin
+tightens is refused with `409` and stores nothing. The policy is stored in the
+database fragment, and it is not written to any file. Each task creation checks
+the spend sections of every layer it can read, and refuses with `400` naming a
+misspelled key. `ah config --explain spend` reads the file layers only; database
+layers and the repo-user layer are named as not read.
 
 | Method & Path                                | Description                                                                                                                                                                        |
 | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

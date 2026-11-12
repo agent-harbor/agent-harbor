@@ -1,0 +1,59 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-otel"
+description = "OpenTelemetry export foundation: W3C trace context, OTLP span/metric exporter with a bounded non-blocking queue, and the mandatory telemetry secret scrubber"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# An in-process OTLP/HTTP receiver for tests in this and dependent crates.
+test-support = ["dep:axum", "dep:tokio-stream", "tonic/router", "tonic/server"]
+
+[dependencies]
+ah-config-types = { workspace = true }
+aho-corasick = "1.1"
+axum = { version = "0.8", optional = true }
+base64 = { workspace = true }
+hex = { workspace = true }
+# The official OTLP protobuf messages and the gRPC client stubs; no SDK.
+opentelemetry-proto = { version = "0.33", default-features = false, features = [
+  "gen-tonic",
+  "metrics",
+  "trace",
+] }
+prost = "0.14"
+rand = "0.9"
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { version = "0.1", features = ["net"], optional = true }
+tonic = { version = "0.14", default-features = false, features = [
+  "channel",
+  "codegen",
+  "tls-native-roots",
+  "tls-ring",
+] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+ah-otel = { path = ".", features = ["test-support"] }
+axum = "0.8"
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+toml = { workspace = true }
+tonic = { version = "0.14", default-features = false, features = [
+  "channel",
+  "codegen",
+  "router",
+  "server",
+] }

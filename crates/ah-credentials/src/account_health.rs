@@ -37,6 +37,14 @@
 //!   began (`ah credentials verify`, a re-authentication or a new login that
 //!   verifies). A suspect episode also **lapses** when no `401` follows the
 //!   last one within the window.
+//! - **the organization refusal** ([`is_organization_refusal`]): a `401` or
+//!   `403` saying the account's organization does not allow its
+//!   subscription login marks the account unhealthy on its **first**
+//!   occurrence ([`AccountHealthBook::record_organization_refusal`]). It is
+//!   an organization admin's setting, not a transient fault, so neither the
+//!   window nor a retry can tell anything more. It needs an operator: only a
+//!   verification after the mark ends it, never a successful answer, which
+//!   the account's other endpoints (its profile, its usage) keep giving.
 //!
 //! The module is pure: every transition takes `now_ms`, so the rules are
 //! unit-tested without waiting. [`health_now_ms`] is the clock the proxy
@@ -85,6 +93,20 @@ const MAX_FAILURE_CLASS_LEN: usize = 64;
 
 /// The failure class of a `401` whose body names no error code.
 pub const UNCLASSIFIED_FAILURE: &str = "http_401";
+
+/// The failure class of the organization refusal, as Claude Code names the
+/// error it shows for it.
+pub const ORGANIZATION_REFUSED_CLASS: &str = "oauth_org_not_allowed";
+
+/// What Anthropic answers, on a `401` or a `403`, to a subscription login
+/// of an organization whose admin turned off Claude Code's subscription
+/// access, lowercased. Claude Code 2.1 matches this phrase (its
+/// `oauth_org_not_allowed` error) and shows a Team or Enterprise login
+/// "Your organization has disabled Claude subscription access for Claude
+/// Code · Use an Anthropic API key instead, or ask your admin to enable
+/// access".
+pub const ORGANIZATION_REFUSAL_PHRASE: &str =
+    "oauth authentication is currently not allowed for this organization";
 
 /// The thresholds of the rule (`[credentials.switching]`
 /// `auth-failure-persists-for` and `auth-failure-min-count` of the proxy
@@ -159,6 +181,14 @@ pub enum UnhealthyCause {
     Persisted,
     /// The second channel confirmed the failure.
     SecondChannelConfirmed,
+    /// The provider said the account's organization does not allow its
+    /// subscription login ([`is_organization_refusal`]): an operator has to
+    /// act (the organization's admin, or the account removed).
+    OrganizationRefused,
+    /// A cause a later build wrote, read by this one: the account stays
+    /// unhealthy as recorded, and the rest of the file is still read.
+    #[serde(other)]
+    Unrecognised,
 }
 
 /// What a second-channel check found
@@ -317,6 +347,13 @@ impl AccountHealthRecord {
             && now_ms.saturating_sub(self.last_failure_at_ms) > self.window_ms
     }
 
+    /// Whether the account is unhealthy for a cause only an operator can
+    /// clear (its organization refused it): a successful answer does not.
+    pub fn needs_operator(&self) -> bool {
+        self.state == HealthState::Unhealthy
+            && self.cause == Some(UnhealthyCause::OrganizationRefused)
+    }
+
     /// Whether the rule marks the account at the record's last `401`.
     fn meets_persistence_rule(&self) -> bool {
         self.failures >= self.min_failures
@@ -357,11 +394,27 @@ impl AccountHealthRecord {
     /// `ah credentials status` (`unhealthy: 5 × 401 (authentication_error)
     /// over 3m10s, window 3m`). No secret: counts, classes and durations.
     pub fn explanation(&self, now_ms: i64) -> String {
-        let count = format!("{} × 401 ({})", self.failures, self.failure_class);
+        // An organization refusal comes as a `401` or a `403`, and its
+        // episode may hold plain `401`s too: counted as failures.
+        let count = if self.failure_class == ORGANIZATION_REFUSED_CLASS {
+            format!("{} × failure (last {})", self.failures, self.failure_class)
+        } else {
+            format!("{} × 401 ({})", self.failures, self.failure_class)
+        };
         let span = self.last_failure_at_ms.saturating_sub(self.first_failure_at_ms);
         let window = short_duration(self.window_ms);
         match self.state_at(now_ms) {
             HealthState::Unhealthy => match self.cause {
+                Some(UnhealthyCause::OrganizationRefused) => format!(
+                    "refused by its organization ({ORGANIZATION_REFUSED_CLASS}): its \
+                     subscription access is disabled; needs an operator, then \
+                     `ah credentials verify`"
+                ),
+                Some(UnhealthyCause::Unrecognised) => {
+                    format!(
+                        "{count}, marked unhealthy by a newer build for a cause this one does not know"
+                    )
+                }
                 Some(UnhealthyCause::SecondChannelConfirmed) => {
                     let method = self
                         .second_channel
@@ -460,9 +513,14 @@ impl AccountHealthBook {
         match self.records.get_mut(account_id) {
             Some(record) if record.state == HealthState::Unhealthy => {
                 // Evidence keeps accruing; the mark stands until recovery.
+                // An organization refusal keeps its class: a plain `401`
+                // (or a refused WebSocket upgrade, which has no body) does
+                // not change why the account is marked.
                 record.failures = record.failures.saturating_add(1);
                 record.last_failure_at_ms = record.last_failure_at_ms.max(now_ms);
-                record.failure_class = class;
+                if !record.needs_operator() {
+                    record.failure_class = class;
+                }
                 HealthTransition::Unchanged
             }
             Some(record) if record.state == HealthState::Suspect && !record.lapsed_at(now_ms) => {
@@ -491,9 +549,61 @@ impl AccountHealthBook {
         }
     }
 
+    /// Record the organization refusal ([`is_organization_refusal`])
+    /// answered to `account_id`'s credential at `now_ms`: the account is
+    /// unhealthy at once, whatever its state, with
+    /// [`UnhealthyCause::OrganizationRefused`]. A refusal of an account
+    /// already marked unhealthy adds to its evidence, and makes the refusal
+    /// its cause, without a new transition.
+    pub fn record_organization_refusal(
+        &mut self,
+        account_id: &str,
+        now_ms: i64,
+        settings: &HealthSettings,
+    ) -> HealthTransition {
+        match self.records.get_mut(account_id) {
+            // An open episode (suspect, or unhealthy for any cause) is this
+            // account's: the refusal is its latest evidence and its cause.
+            Some(record) if record.state_at(now_ms) != HealthState::Healthy => {
+                record.failures = record.failures.saturating_add(1);
+                record.last_failure_at_ms = record.last_failure_at_ms.max(now_ms);
+                record.failure_class = ORGANIZATION_REFUSED_CLASS.to_string();
+                let was_unhealthy = record.state == HealthState::Unhealthy;
+                // The mark's time is the refusal's (also for an account
+                // already unhealthy by persistence): a verification must
+                // postdate it to clear the mark ([`Self::recover`]).
+                record.mark_unhealthy(UnhealthyCause::OrganizationRefused, now_ms);
+                if was_unhealthy {
+                    HealthTransition::Unchanged
+                } else {
+                    HealthTransition::BecameUnhealthy
+                }
+            }
+            // No record, a recovered one or a lapsed episode: a new episode,
+            // marked at its first answer.
+            _ => {
+                let mut record = AccountHealthRecord::open(
+                    account_id,
+                    ORGANIZATION_REFUSED_CLASS.to_string(),
+                    now_ms,
+                    settings,
+                );
+                record.mark_unhealthy(UnhealthyCause::OrganizationRefused, now_ms);
+                self.records.insert(account_id.to_string(), record);
+                HealthTransition::BecameUnhealthy
+            }
+        }
+    }
+
     /// Record a successful answer with `account_id`'s credential at
-    /// `now_ms`: a suspect or unhealthy account recovers.
+    /// `now_ms`: a suspect or unhealthy account recovers, except one its
+    /// organization refused, which a success does not clear: the account's
+    /// other endpoints (its profile, its usage) keep answering it, and only
+    /// an operator can change the organization's setting.
     pub fn record_success(&mut self, account_id: &str, now_ms: i64) -> HealthTransition {
+        if self.records.get(account_id).is_some_and(AccountHealthRecord::needs_operator) {
+            return HealthTransition::Unchanged;
+        }
         self.recover(account_id, RecoveryCause::Success, now_ms, None)
     }
 
@@ -526,7 +636,15 @@ impl AccountHealthBook {
         if !matches!(record.state, HealthState::Suspect | HealthState::Unhealthy) {
             return HealthTransition::Unchanged;
         }
-        if evidence_at_ms.is_some_and(|at| at <= record.first_failure_at_ms) {
+        // An organization refusal is cleared only by evidence from after the
+        // latest refusal (the mark's time), not from after the episode's
+        // first `401`, which may predate it.
+        let episode_at = if record.needs_operator() {
+            record.unhealthy_at_ms.unwrap_or(record.first_failure_at_ms)
+        } else {
+            record.first_failure_at_ms
+        };
+        if evidence_at_ms.is_some_and(|at| at <= episode_at) {
             return HealthTransition::Unchanged;
         }
         record.recover(cause, now_ms);
@@ -668,6 +786,28 @@ pub fn auth_failure_class(body: &[u8]) -> String {
     UNCLASSIFIED_FAILURE.to_string()
 }
 
+/// Whether a provider answer of `status` with `body` is the organization
+/// refusal: a `401` or a `403` whose body holds
+/// [`ORGANIZATION_REFUSAL_PHRASE`] in the provider's own message, compared
+/// without regard to case: `error.message` of Anthropic's error envelope
+/// (`{"type":"error","error":{"type":...,"message":...}}`) or a top-level
+/// `message`, or the whole body when it is not JSON. A JSON body that only
+/// quotes the phrase elsewhere (an echoed request) is not a refusal.
+pub fn is_organization_refusal(status: u16, body: &[u8]) -> bool {
+    if !matches!(status, 401 | 403) {
+        return false;
+    }
+    let says_it = |text: &str| text.to_ascii_lowercase().contains(ORGANIZATION_REFUSAL_PHRASE);
+    match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(value) => [value.pointer("/error/message"), value.get("message")]
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .any(says_it),
+        Err(_) => says_it(&String::from_utf8_lossy(body)),
+    }
+}
+
 /// Whether `text` reads as an error code (`authentication_error`,
 /// `invalid_api_key`, `UNAUTHENTICATED`): nothing but `[A-Za-z0-9_.-]`, at
 /// most [`MAX_FAILURE_CLASS_LEN`] characters. Anything else (a sentence, or
@@ -764,6 +904,145 @@ mod tests {
 
     fn state(book: &AccountHealthBook, at: i64) -> HealthState {
         book.record(ID).map_or(HealthState::Healthy, |record| record.state_at(at))
+    }
+
+    /// Anthropic's organization refusal, in the error envelope it uses.
+    const ORGANIZATION_REFUSAL: &[u8] = br#"{"type":"error","error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization."}}"#;
+
+    #[test]
+    fn the_organization_refusal_is_recognised_on_a_401_or_403_only() {
+        assert!(is_organization_refusal(403, ORGANIZATION_REFUSAL));
+        assert!(is_organization_refusal(401, ORGANIZATION_REFUSAL));
+        assert!(!is_organization_refusal(429, ORGANIZATION_REFUSAL));
+        assert!(!is_organization_refusal(200, ORGANIZATION_REFUSAL));
+        assert!(!is_organization_refusal(
+            403,
+            br#"{"type":"error","error":{"type":"permission_error","message":"no"}}"#
+        ));
+        assert!(is_organization_refusal(
+            403,
+            b"OAUTH AUTHENTICATION IS CURRENTLY NOT ALLOWED FOR THIS ORGANIZATION"
+        ));
+        // A JSON answer that quotes the phrase outside its message (an
+        // echoed request) is not the refusal.
+        assert!(!is_organization_refusal(
+            403,
+            br#"{"error":{"type":"permission_error","message":"forbidden"},"request":"OAuth authentication is currently not allowed for this organization"}"#
+        ));
+    }
+
+    #[test]
+    fn an_organization_refusal_marks_at_once_and_only_a_verification_clears_it() {
+        let mut book = AccountHealthBook::new();
+        assert_eq!(
+            book.record_organization_refusal(ID, 0, &settings()),
+            HealthTransition::BecameUnhealthy
+        );
+        let record = book.record(ID).unwrap();
+        assert_eq!(record.cause, Some(UnhealthyCause::OrganizationRefused));
+        assert_eq!(record.failure_class, ORGANIZATION_REFUSED_CLASS);
+        assert_eq!((record.failures, record.unhealthy_at_ms), (1, Some(0)));
+        assert!(record.needs_operator());
+        assert!(record.explanation(MIN).contains("refused by its organization"));
+        // The account's other endpoints keep answering it: no success heals.
+        assert_eq!(book.record_success(ID, MIN), HealthTransition::Unchanged);
+        assert!(book.is_unhealthy(ID), "a success does not clear the mark");
+        // Nor does time: the mark is not a suspect episode that lapses.
+        assert_eq!(state(&book, 24 * 60 * MIN), HealthState::Unhealthy);
+        // A second refusal adds evidence and no transition.
+        assert_eq!(
+            book.record_organization_refusal(ID, 2 * MIN, &settings()),
+            HealthTransition::Unchanged
+        );
+        assert_eq!(book.record(ID).unwrap().failures, 2);
+        // A verification from before the episode is no evidence about it;
+        // one after it is the operator's clearance.
+        assert_eq!(book.record_verified(ID, -1), HealthTransition::Unchanged);
+        assert_eq!(
+            book.record_verified(ID, 3 * MIN),
+            HealthTransition::Recovered
+        );
+        assert!(!book.is_unhealthy(ID));
+        // Refused again: marked again at its first answer.
+        assert_eq!(
+            book.record_organization_refusal(ID, 4 * MIN, &settings()),
+            HealthTransition::BecameUnhealthy
+        );
+    }
+
+    #[test]
+    fn a_verification_from_before_the_refusal_does_not_clear_it() {
+        let mut book = AccountHealthBook::new();
+        failure(&mut book, 0);
+        book.record_organization_refusal(ID, 2_000, &settings());
+        assert_eq!(
+            book.record_verified(ID, 1_000),
+            HealthTransition::Unchanged,
+            "verified after the episode's first 401 but before the refusal"
+        );
+        assert!(book.is_unhealthy(ID));
+        assert_eq!(book.record_verified(ID, 3_000), HealthTransition::Recovered);
+        assert!(
+            book.record(ID)
+                .unwrap()
+                .explanation(4_000)
+                .contains("2 × failure (last oauth_org_not_allowed)"),
+            "{}",
+            book.record(ID).unwrap().explanation(4_000)
+        );
+    }
+
+    #[test]
+    fn a_file_with_a_cause_this_build_does_not_know_is_still_read() {
+        let mut book = AccountHealthBook::new();
+        book.record_organization_refusal(ID, 0, &settings());
+        let mut json = serde_json::to_value(book.to_file(1)).unwrap();
+        json["accounts"][0]["cause"] = serde_json::json!("some_later_cause");
+        let file: AccountHealthFile = serde_json::from_value(json).unwrap();
+        let restored = AccountHealthBook::from_file(file);
+        assert!(restored.is_unhealthy(ID));
+        assert_eq!(
+            restored.record(ID).unwrap().cause,
+            Some(UnhealthyCause::Unrecognised)
+        );
+    }
+
+    #[test]
+    fn an_organization_refusal_overrides_an_open_episode() {
+        let mut book = AccountHealthBook::new();
+        assert_eq!(failure(&mut book, 0), HealthTransition::BecameSuspect);
+        assert_eq!(
+            book.record_organization_refusal(ID, 1_000, &settings()),
+            HealthTransition::BecameUnhealthy,
+            "a suspect account is marked by the refusal"
+        );
+        let record = book.record(ID).unwrap();
+        assert_eq!(record.first_failure_at_ms, 0, "the open episode is kept");
+        assert_eq!(record.failures, 2);
+        assert!(record.needs_operator());
+
+        // An account already unhealthy by persistence takes the refusal as
+        // its cause, so a later success no longer clears it.
+        let mut book = AccountHealthBook::new();
+        failure(&mut book, 0);
+        failure(&mut book, 2 * MIN);
+        assert_eq!(
+            failure(&mut book, 3 * MIN + 1),
+            HealthTransition::BecameUnhealthy
+        );
+        assert_eq!(
+            book.record_organization_refusal(ID, 4 * MIN, &settings()),
+            HealthTransition::Unchanged
+        );
+        assert_eq!(
+            book.record(ID).unwrap().cause,
+            Some(UnhealthyCause::OrganizationRefused)
+        );
+        assert_eq!(
+            book.record_success(ID, 5 * MIN),
+            HealthTransition::Unchanged
+        );
+        assert!(book.is_unhealthy(ID));
     }
 
     #[test]

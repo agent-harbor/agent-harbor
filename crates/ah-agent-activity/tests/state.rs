@@ -181,3 +181,27 @@ fn a_dequeue_takes_the_newest_item_and_a_stop_bounds_what_stays_queued() {
         ah_agent_activity::Observed::Unobservable
     );
 }
+
+/// NI-OD5: the two dormant states the REST server projects from a session's
+/// status travel under their own names, need no input, and round-trip
+/// through the published payload's serde form, so a reader that parses the
+/// view's `state` back reads the same state. The recorder never computes
+/// them: `session_state` has no record from which a status could be read.
+#[test]
+fn test_ni_od5_stopped_and_interrupted_are_named_states_that_need_no_input() {
+    for (state, wire) in [
+        (SessionState::Stopped, "stopped"),
+        (SessionState::Interrupted, "interrupted"),
+    ] {
+        assert_eq!(state.as_str(), wire);
+        assert!(!state.needs_input(), "{wire} needs no input by itself");
+        assert_eq!(
+            serde_json::to_value(state).expect("serialize"),
+            serde_json::json!(wire)
+        );
+        assert_eq!(
+            serde_json::from_value::<SessionState>(serde_json::json!(wire)).expect("parse"),
+            state
+        );
+    }
+}

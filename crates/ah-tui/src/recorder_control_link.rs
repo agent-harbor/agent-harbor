@@ -78,6 +78,11 @@ pub struct InboundRoutes {
     pub signal: mpsc::UnboundedSender<u32>,
     /// `PtyResize`: the task manager's "resize agent to fit".
     pub resize: mpsc::UnboundedSender<(u16, u16)>,
+    /// `PrepareUpgrade`: the daemon asks the runner to prepare an agent
+    /// upgrade (`specs/Live-Upgrades.md` § Stop and resume, step 1). The
+    /// runner answers on this link with `UpgradePrepared`
+    /// ([`RecorderControlLink::send_frame`]).
+    pub prepare: mpsc::UnboundedSender<ah_core::task_manager_wire::PrepareUpgradePayload>,
 }
 
 /// What identifies the recorder to the task manager.
@@ -476,6 +481,9 @@ async fn read_inbound(
             Ok(TaskManagerMessage::PtyResize(size)) => {
                 let _ = routes.resize.send(size);
             }
+            Ok(TaskManagerMessage::PrepareUpgrade(request)) => {
+                let _ = routes.prepare.send(request);
+            }
             // `SendPrompt` belongs to an ACP launcher's prompt subscription and
             // `DeliverQuestionAnswer` to the session socket; nothing else is
             // addressed to a recorder.
@@ -503,21 +511,25 @@ mod tests {
         mpsc::UnboundedReceiver<crate::record::InjectedInput>,
         mpsc::UnboundedReceiver<u32>,
         mpsc::UnboundedReceiver<(u16, u16)>,
+        mpsc::UnboundedReceiver<ah_core::task_manager_wire::PrepareUpgradePayload>,
     );
 
     fn routes() -> RoutesUnderTest {
         let (inject, inject_rx) = mpsc::unbounded_channel();
         let (signal, signal_rx) = mpsc::unbounded_channel();
         let (resize, resize_rx) = mpsc::unbounded_channel();
+        let (prepare, prepare_rx) = mpsc::unbounded_channel();
         (
             InboundRoutes {
                 inject,
                 signal,
                 resize,
+                prepare,
             },
             inject_rx,
             signal_rx,
             resize_rx,
+            prepare_rx,
         )
     }
 
@@ -565,7 +577,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let socket = dir.path().join("tm.sock");
         let capability = RecorderControlCapability::mint();
-        let (routes, mut inject_rx, _signal_rx, _resize_rx) = routes();
+        let (routes, mut inject_rx, _signal_rx, _resize_rx, _prepare_rx) = routes();
 
         let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket).expect("bind");
         let link = RecorderControlLink::spawn(
@@ -661,7 +673,7 @@ mod tests {
     async fn gaps_are_announced_and_a_refused_recorder_retries() {
         let dir = tempfile::tempdir().expect("tempdir");
         let socket = dir.path().join("tm.sock");
-        let (routes, _inject_rx, _signal_rx, _resize_rx) = routes();
+        let (routes, _inject_rx, _signal_rx, _resize_rx, _prepare_rx) = routes();
         let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket).expect("bind");
         let link = RecorderControlLink::spawn(
             LinkConfig {
@@ -745,7 +757,7 @@ mod tests {
         let mut squatter = ah_ipc::peer::nested_namespace_peer::listen(&socket, &reply)
             .expect("fork the sandboxed squatter");
 
-        let (routes, mut inject_rx, _signal_rx, _resize_rx) = routes();
+        let (routes, mut inject_rx, _signal_rx, _resize_rx, _prepare_rx) = routes();
         let link = RecorderControlLink::spawn(
             LinkConfig {
                 socket: socket.clone(),
@@ -790,7 +802,7 @@ mod tests {
     async fn every_registration_announces_the_pty_size() {
         let dir = tempfile::tempdir().expect("tempdir");
         let socket = dir.path().join("tm.sock");
-        let (routes, _inject_rx, _signal_rx, _resize_rx) = routes();
+        let (routes, _inject_rx, _signal_rx, _resize_rx, _prepare_rx) = routes();
 
         let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket).expect("bind");
         let link = RecorderControlLink::spawn(
@@ -853,7 +865,7 @@ mod tests {
         const CHUNKS: usize = 4 * QUEUE_FRAMES;
         let dir = tempfile::tempdir().expect("tempdir");
         let socket = dir.path().join("tm.sock");
-        let (routes, _inject_rx, _signal_rx, _resize_rx) = routes();
+        let (routes, _inject_rx, _signal_rx, _resize_rx, _prepare_rx) = routes();
         let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket).expect("bind");
         let link = Arc::new(RecorderControlLink::spawn(
             LinkConfig {
@@ -899,5 +911,54 @@ mod tests {
             received == expected,
             "every byte, in order, the last chunk included"
         );
+    }
+    /// The daemon's `PrepareUpgrade` reaches the runner's prepare route with
+    /// its fields, and the runner's answer (`UpgradePrepared`) and fence
+    /// (`RunnerReplacing`) reach the daemon over the same connection, reliably
+    /// and in order.
+    #[tokio::test]
+    async fn prepare_upgrade_reaches_the_runner_and_its_answers_reach_the_daemon() {
+        use ah_core::task_manager_wire::{
+            PrepareUpgradePayload, RunnerReplacingPayload, UpgradePreparedPayload,
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("tm.sock");
+        let (routes, _inject_rx, _signal_rx, _resize_rx, mut prepare_rx) = routes();
+        let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket).expect("bind");
+        let link = RecorderControlLink::spawn(
+            LinkConfig {
+                socket: socket.clone(),
+                session_id: "ses-prepare".into(),
+                session_socket: None,
+                capability: RecorderControlCapability::mint(),
+                start_offset: 0,
+                initial_size: None,
+            },
+            routes,
+        );
+        let (mut stream, _) = accept_registration(&mut listener, RECORDER_CONTROL_ACCEPTED).await;
+        assert_eq!(
+            next_frame(&mut stream).await,
+            TaskManagerMessage::BacklogFloor(0)
+        );
+
+        let request = PrepareUpgradePayload::new("/new/claude", "/new/ah");
+        TaskManagerMessage::PrepareUpgrade(request.clone())
+            .write_to(&mut stream)
+            .await
+            .expect("send the request");
+        let routed = tokio::time::timeout(Duration::from_secs(10), prepare_rx.recv())
+            .await
+            .expect("the request is routed in time")
+            .expect("the route is open");
+        assert_eq!(routed, request);
+
+        let fence =
+            TaskManagerMessage::RunnerReplacing(RunnerReplacingPayload::upgrade(1, "1", "?"));
+        let answer = TaskManagerMessage::UpgradePrepared(UpgradePreparedPayload::fenced());
+        link.send_frame(fence.clone()).await;
+        link.send_frame(answer.clone()).await;
+        assert_eq!(next_frame(&mut stream).await, fence);
+        assert_eq!(next_frame(&mut stream).await, answer);
     }
 }

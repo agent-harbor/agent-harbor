@@ -1,0 +1,72 @@
+#+TITLE: An older REST client ends its session event stream at the first agent_cache_report event
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-08
+  :observed_in: agent-harbor 1f5888863 (pin 17 candidate) against clients at 724f7acf1 (pin 16) and older (code reading, found in the pin 17 review)
+  :area: crates/ah-rest-client/src/sse.rs (=forward_events=), crates/ah-rest-api-contract/src/types.rs (=SessionEvent=), crates/ah-cli/src/agent/status_line.rs
+  :related: [[file:../specs/Live-Upgrades.md][Live-Upgrades.md]] (the =reconnecting= state, "a new =SessionStatus= would be rejected by older clients and by the hub")
+  :END:
+
+  18ac9227f (warmth M3) adds a =SessionEvent= variant, =AgentCacheReport=
+  (serde tag =agent_cache_report=). Every Claude Code launch of 2.1.251 or
+  later now runs =ah agent status-line= as its status line, which forwards a
+  cache report to the recorder, so the event appears in nearly every Claude
+  session, not only in rare ones.
+
+  A REST client built before 18ac9227f cannot decode the event and ends the
+  stream on it. =forward_events= in =crates/ah-rest-client/src/sse.rs=
+  (unchanged from 724f7acf1 to 1f5888863) answers a =serde_json= decode
+  failure of a =session= event by sending the error and returning
+  =ConnectionEnd::Finished=; =SessionEventStream::connect_after= then returns
+  without reconnecting. =SessionEvent= is internally tagged
+  (=#[serde(tag = "type")]=) and has no catch-all variant.
+
+  The fleet runs mixed builds during every pin roll, and the Macs often lag
+  a pin or two. A pin-14/15/16 client following a session that a pin-17
+  daemon or hub serves therefore loses its stream at the first cache report:
+  =ah session= follow/wait paths, the TUI's hydration, =rest_task_manager=,
+  =ah acp= and =ah agent status= all read session events through this client.
+  The SSZ side is safe (the variant is appended last); the JSON SSE path is
+  not.
+
+* Expected
+
+  Live-Upgrades.md already treats an unknown value as fatal to older
+  clients, and avoids one for that reason: =reconnecting= is "an additive
+  field of the session view" because "a new =SessionStatus= would be
+  rejected by older clients and by the hub". A new session event type needs
+  the same care: an older client should skip an event it does not know and
+  keep the stream, and a new event that older clients cannot skip should not
+  be served to them.
+
+* Not verified
+
+  - Which server paths deliver =agent_cache_report= to remote followers (the
+    hub's SSE as well as the local daemon's); the review read the client.
+  - Whether a reconnecting caller, which resumes after the last event it
+    received, hits the same event again and loops.
+
+* Possible directions
+
+  - Make =forward_events= skip a =session= event whose =type= it does not
+    know (decode the tag first, or add a =#[serde(other)]= catch-all) instead
+    of ending the stream. That fixes clients from the next pin on.
+  - For the clients already deployed: do not stream the event to a client
+    that did not ask for it (an opt-in query parameter or an =Accept= list),
+    or carry the cache report as an additive field of an event older clients
+    already decode.
+
+* Further instances
+
+  - 2026-11-10, Status-Row-And-Cost-Meter M5 (status-bar, uncommitted at
+    the time): =AgentSessionReport= (serde tag =agent_session_report=) is
+    another appended =SessionEvent= variant served on the same JSON paths.
+    The recorder records it once per native session id the agent reports
+    (Claude Code's status line, the watchers' session headers), so it too
+    appears in nearly every Claude session. The same M5 work carries the
+    spending rate's first-usage time on the runner's SSZ hops in a carrier
+    variant (=llm_usage_timing=) that the hop's reader folds into the usage
+    record and never stores or serves, so no REST client sees it
+    (Session-Events.md rule 6).

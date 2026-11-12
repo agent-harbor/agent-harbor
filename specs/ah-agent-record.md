@@ -355,6 +355,7 @@ The **SessionViewer UI** is the unified interface displayed by `ah agent record`
 During live recording mode, the terminal content is displayed without a frame to provide an immersive, full-screen experience.
 
 - **Nothing beside the agent's terminal:** The agent's terminal gets the viewer's whole width: the recorder sizes the agent's PTY to every column of the viewer and every row but the status bar's, at the start and on every resize. The viewer draws no column of snapshot indicators or line numbers beside it; a moment is reached by navigating to it (§6.0.1), not by a marker drawn next to its line. (Earlier versions reserved a `▶` gutter column for snapshot indicators, selected with `--gutter`; that design is retired, and `--gutter` and `--line-numbers` are accepted and ignored, §3.)
+- **Every resize repaints the whole screen:** Each resize event the viewer receives from its terminal clears the screen and draws the next frame in full, whatever the size is now, even when it equals the size the last frame was drawn at. Between resizes the viewer draws only the cells that changed since its last frame, which is correct only while the terminal still shows that frame, and a multiplexer may change what a pane shows when it resizes it, even when the pane ends at the size it started from. tmux 3.6 does not reflow either screen when a pane's height changes: when the pane gets shorter it deletes the rows below the cursor first, then moves rows off the top (into the history on the primary screen; for good on the alternate screen); when it grows back it pulls the history's rows back and adds blank rows at the bottom. A pane that goes from one height to another and back before the viewer handles the first change (a client attaching at another size, or a viewer loop that is stalled meanwhile) therefore reports the size the viewer already has, over a screen that has lost rows. Drawing only the changed cells over it leaves blank rows, rows moved up, and the stray letters of later frames drawn into them. One full redraw per resize event is the cost; frames between resizes stay diffs. The same applies to the headless recorder's overlay viewer and to the viewer `ah session` opens on a running session.
 
 ### 6.0.1 Navigating to a Moment
 
@@ -1008,7 +1009,10 @@ TerminalState processes events in chronological order through the unified pipeli
 <https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h2-The-Alternate-Screen-Buffer>)
 are stripped from the data, as tmux does with `alternate-screen off`, so a
 full-screen agent's output stays on that screen and its frames reach the
-viewer's scrollback. A switch is not ignored, though:
+viewer's scrollback. A switch is recognised wherever the PTY reads cut it:
+when a read ends partway through one (`ESC [ ? 104` with the rest in the
+next read), those bytes are held back until the next read completes the
+switch or shows it is something else. A switch is not ignored, though:
 
 - On a switch to the alternate screen, TerminalState saves the main screen
   (its visible contents and cursor position). A second switch before a
@@ -1026,6 +1030,163 @@ signed in." and "Signing in..." (and its sign-in menu when signing in takes a
 while, as through the remote LLM proxy) on the alternate screen until its
 login is loaded. When the leave was ignored, that interstitial stayed above
 agy's signed-in session in the viewer (Host-Home Launch Composition HL19).
+
+**Where the parser follows xterm.** The agents draw for the terminal they
+run in, and the cell-diff renderers (Claude Code's fullscreen renderer
+writes only the cells that changed since its last frame) leave any cell the
+model places differently on the viewer's screen until that cell changes.
+The recorder's vt100 parser (the `agent-harbor` branch of the
+blocksense-network/vt100-rust fork) follows xterm and tmux here, rather than
+upstream vt100, so TerminalState feeds it the program's bytes unchanged,
+and every other user of the fork follows them too. That includes each model
+that repaints a user's terminal: the headless mirror's model of the pane
+(its redraw at an alternate-screen leave), the terminal model a screen
+follower is painted from (`ScreenModel`: the session socket's and the REST
+server's) and the `ah session attach` viewer's model. None of them rewrites
+the bytes of the cases below before the parser or changes the cells' widths
+after it (the headless mirror strips only DEC private modes, its
+alternate-screen switches among them, before its model):
+
+- **A vertical move ends a pending wrap.** After a character in the last
+  column, the cursor waits there for the next one. A cursor up or down
+  (`CSI Ps A`, `CSI Ps B`) ends the wait and leaves the cursor in the last
+  column of the row it moved to, so the next character is printed there and
+  not wrapped onto the row below
+  (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html>, `CUU`, `CUD`).
+- **A character with VS16 is two columns wide.** VARIATION SELECTOR-16
+  (U+FE0F) asks for an emoji presentation, and a character with it takes the
+  width the viewer lays out the line with (`unicode-width`): two columns
+  when Unicode defines the pair as an emoji presentation sequence
+  (<https://www.unicode.org/Public/UCD/latest/ucd/emoji/emoji-variation-sequences.txt>),
+  as for `⚠️`, `✔️`, `©️`, `#️` or `™️`, and one column otherwise, as for
+  `a` U+FE0F. tmux and Claude Code also count `⚠️`, `✔️` and `©️` two
+  columns wide. tmux 3.6 makes `a` U+FE0F two columns wide too; the parser
+  deliberately keeps it one column, because the viewer draws the line with
+  ratatui, which measures it with `unicode-width` as one column, so a wide
+  cell there would put the rest of the viewer's line one column left of
+  where the agent drew it. When the selector makes the character two columns wide, the parser
+  makes its cell a real wide cell, as for any other wide character: the
+  next cell becomes its wide continuation, over whatever it held (the other
+  half of a wide character that started there is cleared), and the cursor
+  moves past it. Text taken from the screen has the character once, with no
+  blank after it, and the viewer draws it with its selector over both
+  columns. When the program later writes over the second column, the
+  parser clears the character, as it does any wide character whose second
+  column is written over and as tmux does, and the viewer draws a blank for
+  it. A character in the last column has no second column: it stays one
+  column wide, drawn without its selector, and, as in tmux, the cursor
+  stays on it instead of waiting to wrap, so the next character is printed
+  over it. A selector that reaches it from the first column of the row
+  below, after that row wrapped, leaves the cursor where it is.
+- **An emoji cluster is one cell.** An emoji ZWJ sequence (`❤️‍🔥`,
+  `👨‍👩‍👧`, `🏳️‍🌈`), an emoji with a skin-tone modifier (`👍🏽`) and a flag
+  (two regional indicators, `🇧🇬`) are each one extended grapheme cluster
+  (<https://www.unicode.org/reports/tr29/#Grapheme_Cluster_Boundaries>), and
+  `unicode-width` measures each as a whole, two columns wide, as tmux 3.6a
+  lays it out. Their later characters are not zero-width, but when one joins
+  the cluster in the cell before the cursor on the cursor's row (the
+  character after a ZWJ, an emoji modifier or a regional indicator), the
+  parser appends it to that cell instead of giving it a cell of its own. It
+  joins only when UAX #29 makes the result one grapheme that
+  `unicode-width` measures at most two columns wide; that holds for a ZWJ
+  between letters of other scripts too (a Devanagari conjunct with a ZWJ
+  becomes one cell, two columns wide, as ratatui lays it out). A character
+  that reaches column 0 of a row below a wrapped one is printed there, as in
+  tmux, and does not join the last cell of the row above. A cell the
+  cluster makes two columns wide becomes a wide cell as a character with
+  VS16 does, in the last column included. The viewer draws a wide cell
+  holding more than one character whole, without a ZWJ it ends with, which
+  ratatui lays out as one grapheme two columns wide; in the agent's last
+  column, or when `unicode-width` does not measure the contents two columns
+  wide, it draws the first character only.
+  Where tmux 3.6a differs from `unicode-width` and UAX #29, the parser keeps
+  to them, for the reason given for `a` U+FE0F: characters that UAX #29
+  does not join keep their cells (`a` ZWJ `b`, as in tmux; tmux joins `デ`
+  ZWJ `デ`, two columns there and four here), and so do the characters of a
+  cluster `unicode-width` measures wider than two columns, which ratatui
+  lays out that wide too (`❤` ZWJ `🔥` without VS16 is three columns, one in
+  tmux; a third regional indicator is a lone one, one more column, none in
+  tmux). A combining mark before VS16 (`⚠` U+0301 U+FE0F) leaves the
+  character one column wide, as `unicode-width` counts it; tmux makes it
+  two. A cell holds at most 21 bytes of UTF-8, so a longer cluster (a family
+  of four, 25 bytes) is split into two wide cells, four columns (two in
+  tmux), and the ZWJ between them, which the first cell has no room for, is
+  dropped. The join depends only on where the cursor is, as in tmux, so a
+  program can leave two cells that would join apart (it writes the second
+  one first, or they sit on either side of a wrapped row's end), and tmux
+  3.6a keeps them apart too. The parser's formatted contents (a full
+  redraw, a row and a diff, which snapshots, repaints and the viewer's
+  lines are made of) never print the second cell right after the first,
+  so replayed into the parser or into tmux 3.6a they rebuild such a
+  screen. They erase the first, print the second, then print the first
+  again. When the second ends in the last column, the cursor must still
+  wait to wrap after it, for the next row's first character to wrap the
+  row. In a full redraw and a diff the first is printed after all the
+  rows, and a cursor left waiting there is reached from the last cell of a
+  row above and line feeds, as for an empty last cell; only with no such
+  row above is the cursor saved and restored around the first. A row
+  formatted on its own saves and restores the cursor around the first.
+  The parser restores a saved cursor past the end of the row, but tmux
+  restores it into the last column, so those two cases are rebuilt
+  exactly only in the parser. A row's first cell that would join the last
+  cell of the wrapped row above is printed after a space and a backspace
+  that wrap the row, not right after that cell. A cell in the last column
+  whose contents are two columns wide (a cluster completed there, or a
+  character with VS16) holds the cursor on it when printed, so printing it
+  cannot leave the cursor waiting to wrap after it. When its row is
+  wrapped, a full redraw and a diff print a space there first, which leaves
+  the cursor waiting for the next row's first character to wrap the row,
+  and print the cell again after all the rows. When the cell would join
+  the cell before it, the cells it would join are erased first and printed
+  again after it, as above. A cursor waiting to wrap on that row is reached
+  from the last cell of a row above and line feeds; only with no such row
+  above is a space printed there and the cursor saved and restored around
+  the cell printed again. A row formatted on its own saves and restores the
+  cursor around the cell printed again too. Only the parser restores the
+  saved cursor past the end of the row, so tmux 3.6a rebuilds the wrapped
+  row from the space, the wrap and the cell printed again, but not those
+  two cases. Where a row formatted on its own moves back along the row,
+  to print a cell apart from the cells it would join or to print such a
+  cell again, it moves with CHA (`CSI Ps G`), which keeps the row the
+  cursor is on, so the row can be printed on any row, as the
+  terminal snapshot does with each held line
+  (`issues/2026-11-10-a-terminal-snapshot-replays-an-emoji-cell-kept-apart-onto-its-first-row.org`).
+- **IND and NEL move down a row.** IND (`ESC D`) moves the cursor down one
+  row in its column and scrolls the scroll region at its bottom margin, as
+  LF does; NEL (`ESC E`) is a carriage return and an IND
+  (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html>, `IND`,
+  `NEL`). After a character in the last column, IND keeps the cursor
+  waiting to wrap, as LF, `VPA` and RI do, so the next character wraps onto
+  the row below the one IND moved to; NEL's carriage return ends the wait.
+  tmux 3.6a does the same. `VPR` (`CSI Ps e`) and `HPR` (`CSI Ps a`) are
+  left ignored: xterm defines them, but tmux 3.6a ignores both, and the
+  parser follows tmux there.
+- **A screen one row high wraps into its scrollback.** A character that
+  wraps past the last column of a screen one row high (a pane shrunk to one
+  row) scrolls that row into the scrollback and is printed in the first
+  column, as tmux 3.6a does: in a 10x1 pane, `abcdefghijKLMNOPQRSTuv`
+  leaves `uv` on the screen and two rows of history that `capture-pane -J`
+  joins into the whole line. The row in the scrollback is marked as wrapped
+  when the character wrapped it, as on a taller screen. A wide character
+  that does not fit after an empty last column moves to the next row
+  without wrapping the row it left, as upstream vt100 does at any height;
+  tmux joins those two rows (`abcdefghi` then `中` comes back from
+  `capture-pane -J` as one line). Upstream vt100 panics on the wrap in a
+  screen one row high, in release builds too. The viewer parses
+  each line again in a parser one row high, at least as wide as the line
+  was formatted at, so a line never wraps in it: a line of the frame
+  scrollback keeps the width the agent's terminal had when it was captured
+  (`issues/2026-11-09-the-session-viewers-line-parser-panics-on-a-row-wider-than-1000-columns.org`).
+  A snapshot of the terminal replayed into a parser as wide as the
+  terminal is now (`TerminalState::snapshot_formatted`, which seeds the
+  native session viewer and the tool-execution follower pane) has one row
+  per held line, so it cuts such a line to the width now, as the viewer
+  draws it: the line is parsed again at its own width and only its first
+  columns are formatted, without a wide character whose second column
+  falls past the cut
+  (`issues/2026-11-09-the-terminal-snapshot-replays-wrap-a-frame-scrollback-line-wider-than-the-terminal-now.org`).
+  Each line of the snapshot ends with an SGR reset, so the colours a line
+  ends in, at a cut or in its last column, do not carry into the next line.
 
 **Alternate screen in the headless mirror.** With `--no-viewer` the
 recorder mirrors the agent's output to its own terminal (normally a tmux

@@ -572,6 +572,11 @@ pub async fn index_session_full(
     has_session_row: bool,
     lock: EventsLock<'_>,
 ) -> IndexResult<()> {
+    // A deleted session's recording is not a session (NI-OD6,
+    // `crate::session_deletion`): it gets no entry, whichever caller asks.
+    if !has_session_row && crate::session_deletion::deleted_on(state, session_id) {
+        return Ok(());
+    }
     let row = row_metadata(state, org_id, session_id, has_session_row).await?;
     let events_path =
         state.config.recordings_dir.as_ref().map(|dir| events_ahr_path(dir, session_id));
@@ -751,21 +756,41 @@ pub async fn catch_up(state: &AppState, org_id: &str, budget: usize) -> IndexRes
     Ok(())
 }
 
+/// Up to `limit` sessions of `org_id`'s backlog, without the recordings of
+/// deleted sessions (`crate::session_deletion`): a deleted session is in no
+/// channel, so its recording, which stays on disk, is not indexed again. Each
+/// recording skipped widens the query by one, so skipped recordings never
+/// take the place of a session that needs indexing.
 async fn backlog(
     state: &AppState,
     org_id: &str,
     limit: usize,
 ) -> IndexResult<Vec<ah_local_db::SessionIndexBacklogItem>> {
-    let mut tx = state.db.begin_tenant_tx(org_id).await?;
-    let items = EncryptedChatHistoryStore::session_index_backlog(
-        tx.as_mut(),
-        org_id,
-        indexes_rowless_recordings(state),
-        limit,
-    )
-    .await?;
-    tx.commit().await.map_err(ah_local_db::Error::from)?;
-    Ok(items)
+    let mut fetch = limit;
+    loop {
+        let mut tx = state.db.begin_tenant_tx(org_id).await?;
+        let items = EncryptedChatHistoryStore::session_index_backlog(
+            tx.as_mut(),
+            org_id,
+            indexes_rowless_recordings(state),
+            fetch,
+        )
+        .await?;
+        tx.commit().await.map_err(ah_local_db::Error::from)?;
+        let exhausted = items.len() < fetch;
+        let mut kept: Vec<_> = items
+            .into_iter()
+            .filter(|item| {
+                item.has_session_row
+                    || !crate::session_deletion::deleted_on(state, &item.session_id)
+            })
+            .collect();
+        if exhausted || kept.len() >= limit {
+            kept.truncate(limit);
+            return Ok(kept);
+        }
+        fetch += limit - kept.len();
+    }
 }
 
 /// Index the rest of a tenant's backlog, one task per tenant at a time. Each

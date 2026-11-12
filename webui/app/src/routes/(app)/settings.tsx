@@ -15,6 +15,7 @@ import {
 } from 'solid-js';
 import { Title, Meta } from '@solidjs/meta';
 import { VoicePanel, type TranscriptSegment } from '~/components/task-details/VoicePanel';
+import { TelemetryHealthSettings } from '~/components/telemetry/TelemetryHealthSettings';
 import {
   apiClient,
   buildDisabledCard,
@@ -54,6 +55,7 @@ const TABS = [
   { id: 'agents', label: 'Agent Settings' },
   { id: 'active', label: 'Active Agents' },
   { id: 'extras', label: 'Extras' },
+  { id: 'telemetry', label: 'Telemetry' },
 ] as const;
 
 type TabId = (typeof TABS)[number]['id'];
@@ -254,6 +256,9 @@ export default function Settings(props: { initialTab?: TabId }) {
               <ExtrasSettings />
               <ExtrasDefaultEditors />
             </div>
+          </Show>
+          <Show when={activeTab() === 'telemetry'}>
+            <TelemetryHealthSettings />
           </Show>
         </div>
       </div>

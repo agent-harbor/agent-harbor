@@ -1,0 +1,76 @@
+#+TITLE: Setup-token probe calls cannot be counted: their observations look like proxy traffic
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-08
+  :observed_in: agent-harbor @ 1a4f2f0742e (origin/agents); hub read-only findings from nixos-ci-bare-001, 2026-11-07
+  :area: crates/ah-account-limits (=probe.rs=, =headers.rs=), crates/ah-local-db (=account_limits.rs=), specs/Account-Limits-Dashboard.md
+  :END:
+
+* Observed
+
+  The setup-token probe (=anthropic.unified_probe=) is the one collector that
+  spends model quota. How much of each account's quota it uses cannot be
+  answered:
+
+  - The per-day probe count (=probe_runs=, =probe_runs_today=,
+    =crates/ah-rest-server/src/account_limits/scheduler.rs=) and =last_refresh=
+    live in memory, reset on every restart, and only bound unattended probes
+    (and tests read them).
+  - The probe builds its windows with =HeaderWindow::into_observation=
+    (=crates/ah-account-limits/src/probe.rs=), the proxy's own path, so they
+    are =source = proxy_header= with =source_detail =
+    anthropic-ratelimit-unified=: the same as real proxy traffic. On the hub,
+    one account had 499 rate-limit and 368 live-sessions readings in a day,
+    all indistinguishable. The collector-state table is empty.
+  - A second, quieter loss: =same_window_values= (=crates/ah-local-db/src/account_limits.rs=)
+    does not append a reading equal to the latest row's within ten minutes.
+    A probe that reads the values the proxy just recorded is therefore not in
+    =account_limit_observations= at all, so even a tag would undercount.
+
+* Expected
+
+  [[file:../specs/Account-Limits-Dashboard.md][Account-Limits-Dashboard.md]]
+  § AL-AREQ11 makes the probe the single, bounded exception to "collecting
+  limits spends no model quota". An exception that is bounded must be
+  auditable: the spec does not say how the spend is measured. Not specified.
+  Proposed (manager's decision, 2026-11-08): the probe's observations carry
+  =source_detail = setup-token-probe= (source unchanged), so one SQL query on
+  the existing table counts calls per account per day.
+
+* Suggested direction (implemented with this issue)
+
+  - Tag: =HeaderWindow::into_observation_tagged=, used by the probe with
+    =SETUP_TOKEN_PROBE_SOURCE_DETAIL=. The source stays =proxy_header=: every
+    reader that ranks, labels or freshness-checks by source (hub dense
+    =source_name=, CLI status, =covered_by_passive=, =is_header_reading=)
+    keys on =source=, and the =source= column has a CHECK constraint, so a new
+    source would need a migration on both backends.
+  - Store: a reading whose probe-ness differs from the latest row's is never a
+    history duplicate.
+  - Spec: § "Counting probe calls" documents the tag, the query for SQLite
+    and PostgreSQL, and what the count covers (calls that returned readings,
+    a 429 included; failed calls record nothing).
+  - *No migration of old rows.* Rows recorded before the tag carry the header
+    family and stay as they are; counts start at the release that carries the
+    tag.
+  - Tests: =test_unified_probe_sends_one_minimal_request_and_records_the_unified_windows=,
+    =test_a_tagged_observation_differs_from_the_proxy_one_only_in_source_detail=,
+    =test_al48_header_readings_are_told_from_the_others_by_source_and_family=,
+    =test_a_probe_tagged_reading_shows_as_proxy_like_the_proxy_reading=,
+    =test_probe_calls_are_countable_per_account_per_day_on_both_backends=,
+    =test_the_spec_documents_the_tested_counting_queries=.
+
+* Not addressed
+
+  The in-memory =probe_runs= and =last_refresh= remain in memory; persisting
+  them (the collector-state table is empty) is a separate decision.
+
+* Known limits of the count
+
+  Stated in the spec's § "Counting probe calls": history retention thins rows
+  after 48 hours (a lower bound beyond that), equal-valued probes within ten
+  minutes (a =min-interval= under ten minutes, or two devices probing one
+  account) are one history row, and a failed call (including a 429 without the
+  unified headers) records nothing.

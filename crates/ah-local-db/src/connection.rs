@@ -87,7 +87,7 @@ pub const SQLITE_RUNTIME_CONNECTION_PRAGMAS: [(&str, &str); 4] = [
 ///
 /// This is required for sqlx::any to work properly. It installs all compiled-in
 /// database drivers (SQLite and PostgreSQL in our case).
-fn ensure_drivers_installed() {
+pub(crate) fn ensure_drivers_installed() {
     INSTALL_DRIVERS.call_once(|| {
         install_default_drivers();
     });
@@ -329,6 +329,23 @@ pub enum MigrationLockWait {
     /// SQLite statement in flight has finished; each migration is its own
     /// transaction, so the next opener sees it either applied or not.
     AtMost(Duration),
+}
+
+/// The `PRAGMA busy_timeout` statement for a pool whose statements wait at most
+/// `wait` on a lock another connection holds. At least one millisecond:
+/// SQLite reads zero as "do not wait", which is a different bound.
+/// <https://www.sqlite.org/pragma.html#pragma_busy_timeout>
+fn sqlite_busy_timeout_statement(wait: Duration) -> String {
+    format!("PRAGMA busy_timeout = {}", wait.as_millis().max(1))
+}
+
+/// Whether `message` (an error rendered with `{}` or `{:#}`) says SQLite gave
+/// up waiting for a lock: `SQLITE_BUSY` (code 5, "database is locked") or
+/// `SQLITE_LOCKED` (code 6, "database table is locked").
+/// <https://www.sqlite.org/rescode.html#busy>
+#[must_use]
+pub fn is_lock_timeout_message(message: &str) -> bool {
+    message.contains("database is locked") || message.contains("database table is locked")
 }
 
 /// After this long a waiter logs who holds the migration lock.
@@ -1277,13 +1294,13 @@ impl Database {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::Result<Self>> + Send + 'static>>
     {
         let MigrationLockWait::AtMost(bound) = wait else {
-            return Self::open_until(url, config, None);
+            return Self::open_until(url, config, None, None);
         };
         // One deadline for the lock and the rest of the open. The lock gives
         // up at it with the holder named; the timer, a moment later, ends an
         // open that got the lock but stalled after it.
         let deadline = tokio::time::Instant::now() + bound;
-        let open = Self::open_until(url, config, Some(deadline));
+        let open = Self::open_until(url, config, Some(deadline), Some(bound));
         let target = url.to_string();
         Box::pin(async move {
             match tokio::time::timeout_at(deadline + Duration::from_millis(250), open).await {
@@ -1299,10 +1316,16 @@ impl Database {
 
     /// [`Self::open`], giving up the wait for the migration lock at
     /// `deadline` when there is one.
+    ///
+    /// `write_wait` is how long a statement of the opened pool waits on a lock
+    /// another connection holds before it fails: the pool's `busy_timeout`.
+    /// `None` keeps the runtime default
+    /// ([`SQLITE_RUNTIME_CONNECTION_PRAGMAS`], 60 s).
     fn open_until(
         url: &str,
         config: &PoolConfig,
         deadline: Option<tokio::time::Instant>,
+        write_wait: Option<Duration>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::Result<Self>> + Send + 'static>>
     {
         let url = url.to_string();
@@ -1513,12 +1536,22 @@ impl Database {
             // larger during sustained writes.
             if backend == DatabaseBackend::Sqlite {
                 use sqlx::Executor;
-                pool_options = pool_options.after_connect(|conn, _meta| {
+                let busy_override = write_wait.map(sqlite_busy_timeout_statement);
+                pool_options = pool_options.after_connect(move |conn, _meta| {
+                    let busy_override = busy_override.clone();
                     Box::pin(async move {
                         // Install the busy handler first so any subsequent pragma
                         // that touches database state observes the production
                         // contention budget.
                         for (name, statement) in SQLITE_RUNTIME_CONNECTION_PRAGMAS {
+                            // A bounded open bounds the pool's statements too:
+                            // the open's bound would otherwise cover only the
+                            // open, and the first write after it could wait the
+                            // full 60 s on a lock a viewer holds.
+                            let statement = match (name, busy_override.as_deref()) {
+                                ("busy_timeout", Some(bounded)) => bounded,
+                                _ => statement,
+                            };
                             conn.execute(statement).await.map_err(|error| {
                                 sqlx::Error::Protocol(format!(
                                     "failed to configure SQLite runtime {name}: {error}"
@@ -2004,17 +2037,25 @@ impl Database {
     }
 }
 
-#[cfg(target_os = "windows")]
+/// The per-user directory under which the daemon database's
+/// `agent-harbor/` directory lives, from the process environment.
 fn daemon_data_dir() -> PathBuf {
-    std::env::var_os("APPDATA")
+    daemon_data_dir_with(|key| std::env::var_os(key))
+}
+
+/// [`daemon_data_dir`] from an injected environment.
+#[cfg(target_os = "windows")]
+fn daemon_data_dir_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    env("APPDATA")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// [`daemon_data_dir`] from an injected environment.
 #[cfg(target_os = "macos")]
-fn daemon_data_dir() -> PathBuf {
-    std::env::var_os("HOME")
+fn daemon_data_dir_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    env("HOME")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
@@ -2022,18 +2063,28 @@ fn daemon_data_dir() -> PathBuf {
         .join("Application Support")
 }
 
+/// [`daemon_data_dir`] from an injected environment.
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn daemon_data_dir() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
+fn daemon_data_dir_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    env("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| {
-            std::env::var_os("HOME")
+            env("HOME")
                 .filter(|path| !path.is_empty())
                 .map(PathBuf::from)
                 .map(|home| home.join(".local").join("share"))
         })
         .unwrap_or_else(|| PathBuf::from(".").join(".local").join("share"))
+}
+
+/// The directory the user's own daemon keeps `daemon.sqlite` in when neither
+/// `AH_DAEMON_DB_PATH` nor `AH_HOME` is set and no worktree suffix applies
+/// ([`Database::default_daemon_path`]), resolved from an injected environment.
+/// The test-harness guard on a daemon's state
+/// (`ah_server::primary_state_guard`) treats it as the primary's.
+pub fn primary_daemon_dir_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    daemon_data_dir_with(env).join("agent-harbor")
 }
 
 /// Result of a database health check.

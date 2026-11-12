@@ -31,6 +31,8 @@ pub mod event_fusion;
 /// @spec specs/Agent-Safety-Prompts.md § "Auto-accepting safety prompts"
 pub mod filesystem_sandbox;
 pub mod format;
+pub mod handover;
+pub mod input_gate;
 pub mod ipc;
 pub mod link_resolver;
 /// A session's captured LLM traffic (HD-AREQ5), reassembled from its AHR file.
@@ -61,13 +63,20 @@ pub mod session_moments;
 pub mod snapshot_association;
 pub mod snapshot_payload;
 pub mod snapshots;
+/// OpenTelemetry `ah.session` / `ah.turn` / `ah.command_exec` spans and the
+/// turn hand-off to the request capture
+/// (`specs/OpenTelemetry-Observability-Export.md`).
+pub mod telemetry;
 pub mod terminal_size;
 pub mod terminal_state;
+/// W3C trace context propagation for OpenTelemetry export
+/// (`specs/OpenTelemetry-Observability-Export.md`).
+pub mod trace_context;
 pub mod viewer_grid;
 pub mod writer;
 
 // Re-export key types for convenience
-pub use command_exec::{EnvVar, SpawnAck, SpawnRequest};
+pub use command_exec::{CommandExecution, EnvVar, SpawnAck, SpawnRequest};
 pub use enforcement_self_test::{
     EnforcementSelfTest, SelfTestOutcome, session_is_veto_live, session_veto_status,
 };
@@ -113,7 +122,9 @@ pub use safety_prompt_gate::{
     DecisionRecord, GateDecision, GateEvidence, GateRefusal, SafetyPromptFacts, SafetyPromptGate,
     VetoEndpoint,
 };
-pub use snapshot_association::{NO_EXPECTED_EVENT, SnapshotEventAssociation};
+pub use snapshot_association::{
+    CommandSnapshotAssociation, NO_EXPECTED_EVENT, SnapshotEventAssociation,
+};
 pub use snapshot_payload::{
     AhrSnapshotPayload, AhrSnapshotPayloadReader, SnapshotBlobPayload, SnapshotPayloadIndex,
     SnapshotPayloadReadEvidence, SnapshotPayloadWriter, append_snapshot_payload,
@@ -122,6 +133,7 @@ pub use snapshot_payload::{
 pub use snapshots::{
     SharedSnapshotsWriter, Snapshot, SnapshotsReader, SnapshotsWriter, create_shared_writer,
 };
+pub use telemetry::{RecorderTelemetry, SessionAttributes};
 pub use terminal_size::{
     InvalidTerminalDimensions, usable_terminal_dimensions, validate_terminal_dimensions,
 };

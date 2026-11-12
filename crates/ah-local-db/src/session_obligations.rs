@@ -2979,13 +2979,13 @@ impl SessionObligationStore {
              execution_epoch, start_phase, admitted_at, updated_at) \
              SELECT 'legacy:' || id, {selected_org}, id, task_id, agentharborfs_branch_id, \
              'legacy_session_projection', \
-             CASE WHEN status IN ('completed','failed','cancelled','stopped','finished','reclaimed') \
+             CASE WHEN status IN ('completed','failed','cancelled','stopped','finished','reclaimed','interrupted') \
                   THEN 'legacy_terminal' ELSE 'legacy_unmanaged' END, \
-             CASE WHEN status IN ('completed','failed','cancelled','stopped','finished','reclaimed') \
+             CASE WHEN status IN ('completed','failed','cancelled','stopped','finished','reclaimed','interrupted') \
                   THEN 'terminal' ELSE 'suspended' END, 'absent', \
-             CASE WHEN status IN ('completed','failed','cancelled','stopped','finished','reclaimed') \
+             CASE WHEN status IN ('completed','failed','cancelled','stopped','finished','reclaimed','interrupted') \
                   THEN 'legacy_status' ELSE NULL END, \
-             CASE WHEN status IN ('completed','failed','cancelled','stopped','finished','reclaimed') \
+             CASE WHEN status IN ('completed','failed','cancelled','stopped','finished','reclaimed','interrupted') \
                   THEN '{{\"kind\":\"legacy_status\"}}' ELSE NULL END, \
              status, 0, 0, 'planned', started_at, COALESCE(ended_at, started_at) \
              FROM sessions WHERE org_id = {org_bind} \

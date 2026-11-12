@@ -620,7 +620,7 @@ fn is_tenant_exempt_path(path: &str) -> bool {
 }
 
 /// The remote LLM proxy's service routes (`POST /api/v1/llm-proxy/tokens/introspect`,
-/// `PUT /api/v1/llm-proxy/registration`). They authenticate the proxy's
+/// `PUT /api/v1/llm-proxy/registration`, `POST /api/v1/llm-proxy/usage`). They authenticate the proxy's
 /// service token themselves (`handlers::llm_proxy`), which no user resolver
 /// would accept, and take their organization from that token. Method-aware:
 /// `GET /api/v1/llm-proxy/registration` is a user route and is resolved
@@ -628,6 +628,7 @@ fn is_tenant_exempt_path(path: &str) -> bool {
 fn is_llm_proxy_service_request(method: &Method, path: &str) -> bool {
     (method == Method::POST && path == crate::handlers::llm_proxy::INTROSPECT_PATH)
         || (method == Method::PUT && path == crate::handlers::llm_proxy::REGISTRATION_PATH)
+        || (method == Method::POST && path == crate::handlers::llm_proxy::USAGE_PATH)
 }
 
 fn is_public_sso_path(path: &str) -> bool {

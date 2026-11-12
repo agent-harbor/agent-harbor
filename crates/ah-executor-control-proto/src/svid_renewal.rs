@@ -115,6 +115,25 @@ pub fn is_fresh(signed_at_unix: i64, now_unix: i64) -> bool {
     signed_at_unix.abs_diff(now_unix) <= SVID_RENEWAL_FRESHNESS_SECS.unsigned_abs()
 }
 
+/// `notAfter` of a certificate that does not expire, `99991231235959Z`: the
+/// value RFC 5280 §4.1.2.5 reserves for "no well-defined expiration date".
+/// An SVID issued without a configured lifetime carries it
+/// (`specs/Identity-Lifetimes.md` §2), and nothing renews it.
+pub const UNBOUNDED_NOT_AFTER_UNIX: i64 = 253_402_300_799;
+
+/// The start of the year 9999 (`99990101000000Z`). A certificate whose
+/// `notAfter` falls in that year or later is taken not to expire, whatever
+/// time of day its issuer wrote: not every issuer writes exactly
+/// [`UNBOUNDED_NOT_AFTER_UNIX`].
+pub const UNBOUNDED_FROM_UNIX: i64 = 253_370_764_800;
+
+/// When a certificate valid from `not_before_unix` to `not_after_unix` is due
+/// for renewal ([`renew_at`]), or `None` when it does not expire
+/// ([`UNBOUNDED_FROM_UNIX`]).
+pub fn renewal_due_at(not_before_unix: i64, not_after_unix: i64) -> Option<i64> {
+    (not_after_unix < UNBOUNDED_FROM_UNIX).then(|| renew_at(not_before_unix, not_after_unix))
+}
+
 /// When an SVID valid from `not_before_unix` to `not_after_unix` should be
 /// renewed: once two thirds of its lifetime have passed. A third of an
 /// hour-long SVID (twenty minutes) leaves room for several retries before
@@ -170,6 +189,15 @@ mod tests {
         assert!(is_fresh(1_000, 1_000 + SVID_RENEWAL_FRESHNESS_SECS));
         assert!(is_fresh(1_000 + SVID_RENEWAL_FRESHNESS_SECS, 1_000));
         assert!(!is_fresh(1_000, 1_001 + SVID_RENEWAL_FRESHNESS_SECS));
+    }
+
+    #[test]
+    fn a_certificate_that_does_not_expire_is_never_due() {
+        assert_eq!(renewal_due_at(0, UNBOUNDED_NOT_AFTER_UNIX), None);
+        assert_eq!(renewal_due_at(0, i64::MAX), None);
+        assert_eq!(renewal_due_at(0, UNBOUNDED_FROM_UNIX), None);
+        assert!(renewal_due_at(0, UNBOUNDED_FROM_UNIX - 1).is_some());
+        assert_eq!(renewal_due_at(0, 3_600), Some(2_400));
     }
 
     #[test]

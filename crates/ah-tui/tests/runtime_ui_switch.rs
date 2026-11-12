@@ -185,13 +185,22 @@ fn f4() -> KeyEvent {
     KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE)
 }
 
-fn turn_complete(input_tokens: u64, output_tokens: u64) -> ah_core::SessionEvent {
-    ah_core::SessionEvent::TurnComplete {
-        stop_reason: "end_turn".to_string(),
-        input_tokens,
-        output_tokens,
-        ts: chrono::Utc::now(),
-    }
+/// A main request's usage record (LRC-AREQ1) of `tokens` uncached input
+/// tokens on a 200K-window model: the live feed `N% ctx` is built from.
+fn main_request(id: &str, tokens: u64) -> ah_rest_api_contract::SessionEvent {
+    ah_rest_api_contract::SessionEvent::LlmUsage(ah_rest_api_contract::SessionLlmUsageEvent {
+        request_id: id.as_bytes().to_vec(),
+        role: b"main".to_vec(),
+        model: b"claude-sonnet-4-5".to_vec(),
+        usage: Some(std::sync::Arc::new(ah_rest_api_contract::TokenUsage {
+            input_tokens: Some(tokens),
+            output_tokens: Some(0),
+            ..ah_rest_api_contract::TokenUsage::default()
+        })),
+        source: b"local-proxy".to_vec(),
+        completed_at_ms: 1,
+        ..Default::default()
+    })
 }
 
 fn rows_contain(rows: &[AgentActivityRow], needle: &str) -> bool {
@@ -784,7 +793,7 @@ fn footer_states_golden() {
 }
 
 /// The native SessionViewer footer and the Agent Activity footer render the
-/// IDENTICAL unified spine (session-health metrics + `Context: N%`) given the
+/// IDENTICAL unified spine (session-health metrics + `N% ctx`) given the
 /// same inputs; only the right-docked affordance slot differs. This pins the
 /// footer-redesign invariant that the bar is stable across a runtime UI switch.
 #[test]
@@ -794,9 +803,10 @@ fn native_and_activity_share_identical_footer_spine() {
 
     let mut session = make_session_with_native_view(ActiveUi::Native, true);
     session.set_agent_display_name(Some("Codex".to_string()));
-    // A TurnComplete drives the live token usage: 60K/200K → 30%. The native
-    // footer picks this up via the switchable session's context propagation.
-    session.feed_session_event(&turn_complete(50_000, 10_000));
+    // A main request's usage record drives `N% ctx`: 60K/200K → 30%
+    // (LRC-AREQ3). The native footer picks it up via the switchable
+    // session's context propagation.
+    session.feed_contract_session_event(main_request("req_main-1", 60_000));
 
     let native_footer = render_footer_row(&mut session, WIDTH, HEIGHT);
 
@@ -805,11 +815,11 @@ fn native_and_activity_share_identical_footer_spine() {
     assert!(session.active().is_activity());
     let activity_footer = render_footer_row(&mut session, WIDTH, HEIGHT);
 
-    // Both footers carry the identical health + Context spine segments.
+    // Both footers carry the identical health + `N% ctx` spine segments.
     for seg in [
         "\u{26E8} 0 halts prevented",
         "\u{25F3} 0 changes recorded \u{b7} 0 MB",
-        "Context: 30%",
+        "30% ctx",
     ] {
         assert!(
             native_footer.contains(seg),
@@ -1068,17 +1078,25 @@ fn live_record_session_honours_toggle_key_override() {
 }
 
 /// `specs/ah-agent-record.md` §6.0.5 LRK-AREQ5: the live native status row
-/// ends with `<leader> to execute AH commands` (default `Ctrl+^`) at 100
-/// columns and wider, and shows no bare-key hint of before and no switch
-/// affordance (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ4). The exact
-/// rows and the narrowing are pinned by `status_row_layout.rs`.
+/// ends with `<leader> to execute AH commands` (default `Ctrl+^`) at 120
+/// columns and wider, and with its short form `<leader> AH commands` at 100,
+/// where the cost and spending-rate segments (SVSB-AREQ6, SVSB-AREQ10) take
+/// the room (step 1 of § "When the row is too narrow"; at 120 every segment
+/// is shown). It shows no bare-key hint of before and no switch affordance
+/// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ4). The exact rows and the
+/// narrowing are pinned by `status_row_layout.rs`.
 #[test]
 fn live_record_session_status_row_names_the_leader() {
     for width in [100_u16, 120, 160] {
         let mut session = live_record_session(Settings::default());
         let row = render_footer_row(&mut session, width, 30);
+        let caption = if width < 120 {
+            "Ctrl+^ AH commands"
+        } else {
+            "Ctrl+^ to execute AH commands"
+        };
         assert!(
-            row.ends_with("Ctrl+^ to execute AH commands") && row.contains("Context: "),
+            row.ends_with(caption) && row.contains("% ctx") && row.contains("$0.00/h"),
             "width {width}: the status row ends with the leader caption: {row:?}"
         );
         for gone in ["Switch to AH TUI", "AH TUI ", "F10 Close session"] {
@@ -1088,4 +1106,46 @@ fn live_record_session_status_row_names_the_leader() {
             );
         }
     }
+}
+
+/// LRC-AREQ1: the live view takes the recorder's usage records into its
+/// usage ledger (what the status row's cost and context figures read), each
+/// provider request once however many times the feed repeats it, and keeps
+/// them off the Activity timeline.
+#[test]
+fn live_view_counts_each_usage_record_once() {
+    use ah_llm_usage::{RequestRole, UsageSource};
+    let mut session = make_session(ActiveUi::Native);
+    let record = |id: &str, role: RequestRole| {
+        ah_rest_api_contract::SessionEvent::LlmUsage(ah_rest_api_contract::SessionLlmUsageEvent {
+            request_id: id.as_bytes().to_vec(),
+            role: role.as_str().as_bytes().to_vec(),
+            source: UsageSource::RemoteProxy.as_str().as_bytes().to_vec(),
+            ..Default::default()
+        })
+    };
+    let rows_before = session.activity_rows().len();
+    assert!(session.feed_contract_session_event(record("req_1", RequestRole::Main)));
+    assert!(session.feed_contract_session_event(record("req_2", RequestRole::Subagent)));
+    // A replay of a request already counted changes nothing.
+    assert!(!session.feed_contract_session_event(record("req_1", RequestRole::Main)));
+    let ledger = session.usage_ledger();
+    let counted: Vec<(&str, RequestRole)> = ledger
+        .records()
+        .iter()
+        .map(|record| (record.request_id.as_str(), record.role))
+        .collect();
+    assert_eq!(
+        counted,
+        vec![
+            ("req_1", RequestRole::Main),
+            ("req_2", RequestRole::Subagent)
+        ]
+    );
+    assert!(!ledger.figures_partial());
+    assert_eq!(
+        session.activity_rows().len(),
+        rows_before,
+        "no timeline row for a usage record"
+    );
 }

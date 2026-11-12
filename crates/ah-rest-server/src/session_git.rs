@@ -46,6 +46,12 @@ struct Repository {
     /// it, so no commit is attributed from its range.
     #[serde(default)]
     at_launch: bool,
+    /// The launch stopped waiting for its baseline before this repository's
+    /// capture finished, so the agent was already running when it was taken
+    /// and its "before" side may hold the agent's earliest writes
+    /// (`specs/CLI/session.md` § "Capture cost", the launch wait).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    after_launch: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,6 +69,66 @@ pub(crate) struct Inspection {
     /// badge attribution.
     #[serde(default)]
     started_at: u64,
+    /// Set while the launch baseline is still being captured, to the pid of
+    /// the process capturing it: a launch that stopped waiting for it
+    /// publishes this marker first, so every other process sees that a capture
+    /// is under way instead of no baseline (and does not start its own).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_owner: Option<u32>,
+    /// Why a launch baseline that was being captured in the background could
+    /// not be captured; the session then has no usable baseline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    baseline_error: Option<String>,
+}
+
+/// Whether a session's stored launch baseline can be inspected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BaselineStatus {
+    Ready,
+    /// A live process is still capturing it.
+    Capturing,
+    /// It will never be complete: the capturing process is gone, or the
+    /// capture failed.
+    Interrupted(String),
+}
+
+/// Whether the process `pid` still exists: Unix `kill(pid, 0)` (`EPERM`
+/// means it exists under another user), Windows `GetExitCodeProcess`. A pid
+/// the system has since reused for another process reads as alive.
+fn process_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: signal 0 performs only the existence and permission check.
+        let sent = unsafe { libc::kill(pid, 0) };
+        sent == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: the handle is checked before use and closed exactly once;
+        // `code` outlives the call that writes it.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut code = 0u32;
+            let queried = GetExitCodeProcess(handle, &mut code);
+            CloseHandle(handle);
+            queried != 0 && code == STILL_ACTIVE as u32
+        }
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = pid;
+        true
+    }
 }
 
 #[derive(Clone)]
@@ -479,20 +545,19 @@ fn index_matches(entry: &IndexEntry, metadata: &fs::Metadata, written: (i64, i64
     }
 }
 
-/// The earliest time the user's index, or any shared index a split index may
-/// point at, was written: entries are racy relative to the oldest of them.
+/// When the user's index was written, the stamp Git's own racy check compares
+/// entries with (https://git-scm.com/docs/racy-git). A split index's shared
+/// parts say nothing here: every read of one resets its mtime to keep it from
+/// expiring (`freshen_shared_index` in Git's read-cache.c), and an older
+/// generation left behind would make every newer file look racy. When Git
+/// writes a split index it smudges a racy entry whose content changed, so an
+/// entry that came from the shared part is as safe as any other.
 fn index_written(index: &Path) -> Option<(i64, i64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let stamp = |metadata: fs::Metadata| (metadata.mtime(), metadata.mtime_nsec());
-        let mut written = stamp(fs::metadata(index).ok()?);
-        for entry in fs::read_dir(index.parent()?).ok()?.flatten() {
-            if entry.file_name().to_string_lossy().starts_with("sharedindex.") {
-                written = written.min(stamp(entry.metadata().ok()?));
-            }
-        }
-        Some(written)
+        let metadata = fs::metadata(index).ok()?;
+        Some((metadata.mtime(), metadata.mtime_nsec()))
     }
     #[cfg(not(unix))]
     {
@@ -591,6 +656,20 @@ fn valid_lfs_pointer(bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 thread_local! { static GIT_COMMANDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; static HASHED_FILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+/// How many progress reports the launch's reporter thread has logged, so a
+/// test can hold a capture open until one arrives.
+#[cfg(test)]
+static BASELINE_REPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The most repositories a launch baseline has captured at once.
+#[cfg(test)]
+static MOST_CAPTURES_AT_ONCE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+thread_local! {
+    /// Runs right after the launch read the index listing, where a concurrent
+    /// Git command could rewrite the index.
+    static INDEX_LISTED: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+}
 
 fn command(repo: &Path) -> Command {
     #[cfg(test)]
@@ -733,64 +812,146 @@ fn discover(workspace: &Path) -> Vec<PathBuf> {
     paths.dedup();
     // Follow repository boundaries within the workspace set, including
     // submodules and untracked nested checkouts. Git enumerates these without
-    // walking ignored build outputs, and none becomes an added gitlink.
-    let mut cursor = 0;
-    while cursor < paths.len() {
-        let repo = paths[cursor].clone();
-        let untracked =
-            text(&repo, &["ls-files", "--others", "--exclude-standard", "-z"]).unwrap_or_default();
-        let staged = text(&repo, &["ls-files", "--stage", "-z"]).unwrap_or_default();
-        let nested = untracked.split('\0').filter(|path| path.ends_with('/')).chain(
-            staged.split('\0').filter_map(|entry| {
-                entry
-                    .strip_prefix("160000 ")
-                    .and_then(|entry| entry.split_once('\t').map(|(_, path)| path))
-            }),
-        );
-        for path in nested {
-            let path = repo.join(path);
-            if !path.join(".git").exists() {
-                continue;
-            }
-            let Ok(path) = dunce::canonicalize(path) else {
-                continue;
-            };
-            if path.starts_with(workspace) && !paths.contains(&path) {
-                paths.push(path);
-            }
-        }
-        cursor += 1;
+    // walking ignored build outputs, and none becomes an added gitlink. Each
+    // level of nesting is listed in parallel: a workspace of hundreds of
+    // repositories spends minutes here when they are listed one by one.
+    let mut known = paths.iter().cloned().collect::<std::collections::HashSet<_>>();
+    let mut frontier = paths.clone();
+    while !frontier.is_empty() {
+        let found = in_parallel(frontier.len(), |index| {
+            nested_repositories(&frontier[index], workspace)
+        });
+        frontier = found.into_iter().flatten().filter(|path| known.insert(path.clone())).collect();
+        paths.extend(frontier.iter().cloned());
     }
     paths.sort();
     paths
 }
 
+/// The repositories nested directly in `repo` (its submodules and its
+/// untracked nested checkouts) that lie inside `workspace`.
+fn nested_repositories(repo: &Path, workspace: &Path) -> Vec<PathBuf> {
+    let untracked =
+        text(repo, &["ls-files", "--others", "--exclude-standard", "-z"]).unwrap_or_default();
+    let staged = text(repo, &["ls-files", "--stage", "-z"]).unwrap_or_default();
+    let nested = untracked.split('\0').filter(|path| path.ends_with('/')).chain(
+        staged.split('\0').filter_map(|entry| {
+            entry
+                .strip_prefix("160000 ")
+                .and_then(|entry| entry.split_once('\t').map(|(_, path)| path))
+        }),
+    );
+    nested
+        .map(|path| repo.join(path))
+        .filter(|path| path.join(".git").exists())
+        .filter_map(|path| dunce::canonicalize(path).ok())
+        .filter(|path| path.starts_with(workspace))
+        .collect()
+}
+
+/// At most this many repositories are inspected at once. Each inspection is a
+/// few Git children and file reads, bound by I/O more than CPU, so a handful
+/// of workers hides most of the latency without flooding a host that is
+/// building at the same time.
+const CAPTURE_WORKERS: usize = 8;
+
+/// `work(index)` for every index below `count`, on up to [`CAPTURE_WORKERS`]
+/// threads (the calling thread among them), returned in index order. A single
+/// item runs on the calling thread alone, so its thread-local state (and the
+/// tests' thread-local hooks) behave as in a serial loop. Every thread enters
+/// the caller's tracing span, so what the work logs stays attributed to it.
+fn in_parallel<R: Send>(count: usize, work: impl Fn(usize) -> R + Sync) -> Vec<R> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(CAPTURE_WORKERS)
+        .min(count);
+    if workers <= 1 {
+        return (0..count).map(work).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results = (0..count)
+        .map(|_| std::sync::Mutex::new(None))
+        .collect::<Vec<std::sync::Mutex<Option<R>>>>();
+    let span = tracing::Span::current();
+    let run = || {
+        let _entered = span.enter();
+        loop {
+            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if index >= count {
+                break;
+            }
+            let value = work(index);
+            *results[index].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
+        }
+    };
+    // A panicking worker re-raises its panic here, when the scope joins it.
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            scope.spawn(run);
+        }
+        run();
+    });
+    results
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .expect("every index below the count was claimed and ran")
+        })
+        .collect()
+}
+
 /// Capture before work starts; a launcher registering the same session again
 /// keeps the original baseline. A copied manifest from another branch does not.
+/// Production launches go through [`capture_launch`] with their own flag.
+#[cfg(test)]
 fn capture_start(workspace: &Path, session_id: &str) -> Result<Inspection> {
+    capture_launch(
+        workspace,
+        session_id,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+}
+
+/// [`capture_start`], for a launch that may stop waiting for it: once
+/// `launched` is set the agent may be running, and every repository whose
+/// capture finishes from then on is marked [`Repository::after_launch`].
+fn capture_launch(
+    workspace: &Path,
+    session_id: &str,
+    launched: &std::sync::atomic::AtomicBool,
+) -> Result<Inspection> {
     let workspace = dunce::canonicalize(workspace)?;
+    // Commits made before this moment are never the session's.
+    let started_at = ah_badge_attribution::unix_now();
+    let started = std::time::Instant::now();
     let paths = discover(&workspace);
-    let mut inspection = Inspection {
-        workspace: workspace.clone(),
-        repositories: Vec::new(),
-        session_id: session_id.to_owned(),
-        finalized: false,
-        retained: false,
-        started_at: ah_badge_attribution::unix_now(),
-    };
-    for path in paths {
+    // Discovery lists every repository's untracked files; on a workspace of
+    // hundreds of repositories it was the launch's longest silent phase.
+    tracing::info!(
+        workspace = %workspace.display(),
+        session_id,
+        repositories = paths.len(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "found the session's Git repositories"
+    );
+    let found = in_parallel(paths.len(), |index| -> Result<Option<Repository>> {
+        let path = &paths[index];
+        // Read after the agent may have started, the launch HEAD and ref tips
+        // can already hold the agent's commits.
+        let after_launch = launched.load(std::sync::atomic::Ordering::SeqCst);
         let relative = path.strip_prefix(&workspace)?.to_path_buf();
         if repo_path(&workspace, &relative).is_err() {
-            continue;
+            return Ok(None);
         }
         let head = match git_output(
-            command(&path).args(["rev-parse", "--verify", "--quiet", "HEAD"]),
+            command(path).args(["rev-parse", "--verify", "--quiet", "HEAD"]),
             None,
         ) {
             Ok(head) => head,
             Err(error) => {
                 tracing::warn!(%error, "unavailable repository at launch");
-                continue;
+                return Ok(None);
             }
         };
         let head = if head.status.success() {
@@ -799,11 +960,11 @@ fn capture_start(workspace: &Path, session_id: &str) -> Result<Inspection> {
             None
         };
         // The history that already existed: never the session's commits.
-        let start_tips = ah_badge_attribution::git::ref_tips(&path).unwrap_or_else(|error| {
+        let start_tips = ah_badge_attribution::git::ref_tips(path).unwrap_or_else(|error| {
             tracing::debug!(%error, "no launch ref tips for badge attribution");
             Vec::new()
         });
-        inspection.repositories.push(Repository {
+        Ok(Some(Repository {
             path: relative,
             head,
             start: String::new(),
@@ -813,19 +974,37 @@ fn capture_start(workspace: &Path, session_id: &str) -> Result<Inspection> {
             end_head: None,
             start_tips,
             at_launch: true,
-        });
+            after_launch,
+        }))
+    });
+    let mut repositories = Vec::with_capacity(found.len());
+    for repository in found {
+        repositories.extend(repository?);
     }
-    capture_baseline(inspection, BASELINE_PROGRESS_INTERVAL)
+    let inspection = Inspection {
+        workspace: workspace.clone(),
+        repositories,
+        session_id: session_id.to_owned(),
+        finalized: false,
+        retained: false,
+        started_at,
+        pending_owner: None,
+        baseline_error: None,
+    };
+    capture_baseline(inspection, BASELINE_PROGRESS_INTERVAL, launched)
 }
 
 /// Capture every repository's launch baseline, dropping the ones that cannot
-/// be captured. The launch waits for this, so it says that it runs and, from
-/// a reporter thread, how far it got every `interval` until it finishes: an
-/// operator must be able to tell a long capture from a hang even while one
-/// large repository is being hashed.
+/// be captured. Repositories are captured [`in_parallel`]. The launch may be
+/// waiting for this, so it says that it runs and, from a reporter thread, how
+/// far it got every `interval` until it finishes: an operator must be able to
+/// tell a long capture from a hang even while one large repository is being
+/// hashed. A repository whose capture finishes once `launched` is set is marked
+/// [`Repository::after_launch`].
 fn capture_baseline(
     mut inspection: Inspection,
     interval: std::time::Duration,
+    launched: &std::sync::atomic::AtomicBool,
 ) -> Result<Inspection> {
     let total = inspection.repositories.len();
     let started = std::time::Instant::now();
@@ -835,10 +1014,18 @@ fn capture_baseline(
         repositories = total,
         "capturing the session's Git baseline"
     );
-    // (repository being captured, files hashed, files reused) so far.
-    let progress = std::sync::Mutex::new((0, 0, 0));
+    /// What the reporter says: repositories finished, files hashed and
+    /// reused by them, and the repositories being captured right now.
+    #[derive(Default)]
+    struct Progress {
+        captured: usize,
+        hashed: usize,
+        reused: usize,
+        running: std::collections::BTreeSet<usize>,
+    }
+    let progress = std::sync::Mutex::new(Progress::default());
     let lock = || progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let valid = std::thread::scope(|scope| {
+    let captured = std::thread::scope(|scope| {
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
         let span = tracing::Span::current();
         let shared = &inspection;
@@ -849,13 +1036,22 @@ fn capture_baseline(
             while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
                 stopped.recv_timeout(interval)
             {
-                let (current, hashed, reused) = *lock();
-                let Some(repository) = shared.repositories.get(current) else {
+                let (captured, hashed, reused, current) = {
+                    let progress = lock();
+                    (
+                        progress.captured,
+                        progress.hashed,
+                        progress.reused,
+                        progress.running.first().copied(),
+                    )
+                };
+                let Some(repository) = current.and_then(|index| shared.repositories.get(index))
+                else {
                     continue;
                 };
                 tracing::info!(
                     session_id = %shared.session_id,
-                    captured = current,
+                    captured,
                     repositories = total,
                     current = %repository.path.display(),
                     hashed_files = hashed,
@@ -863,33 +1059,59 @@ fn capture_baseline(
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     "still capturing the session's Git baseline"
                 );
+                #[cfg(test)]
+                BASELINE_REPORTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         });
-        let mut valid = Vec::new();
-        for index in 0..total {
-            lock().0 = index;
-            match shared.capture(index) {
+        let captured = in_parallel(total, |index| {
+            {
+                let mut progress = lock();
+                progress.running.insert(index);
+                #[cfg(test)]
+                MOST_CAPTURES_AT_ONCE
+                    .fetch_max(progress.running.len(), std::sync::atomic::Ordering::SeqCst);
+            }
+            // Once the agent may be running, the user's index is
+            // agent-writable and is not trusted for this repository either.
+            let trust_index = !launched.load(std::sync::atomic::Ordering::SeqCst);
+            let result = shared.capture_with(index, trust_index);
+            let after_launch = launched.load(std::sync::atomic::Ordering::SeqCst);
+            let mut progress = lock();
+            progress.running.remove(&index);
+            progress.captured += 1;
+            match result {
                 Ok(captured) => {
+                    progress.hashed += captured.hashed;
+                    progress.reused += captured.reused;
                     let mut repository = shared.repositories[index].clone();
                     repository.start = captured.tree;
                     repository.stat = captured.stat;
-                    let mut counts = lock();
-                    counts.1 += captured.hashed;
-                    counts.2 += captured.reused;
-                    valid.push(repository);
+                    repository.after_launch |= after_launch;
+                    Some(repository)
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "skipping unavailable session repository baseline")
+                    tracing::warn!(
+                        %error,
+                        path = %shared.repositories[index].path.display(),
+                        "skipping unavailable session repository baseline"
+                    );
+                    None
                 }
             }
-        }
+        });
         drop(stop);
-        valid
+        captured
     });
-    let (_, hashed, reused) = *lock();
+    let valid = captured.into_iter().flatten().collect::<Vec<_>>();
+    let after_launch = valid.iter().filter(|repository| repository.after_launch).count();
+    let (hashed, reused) = {
+        let progress = lock();
+        (progress.hashed, progress.reused)
+    };
     tracing::info!(
         session_id = %inspection.session_id,
         repositories = valid.len(),
+        after_launch,
         hashed_files = hashed,
         reused_files = reused,
         elapsed_ms = started.elapsed().as_millis() as u64,
@@ -931,6 +1153,22 @@ pub(crate) async fn load(
 }
 
 impl Inspection {
+    /// Whether this baseline can be inspected ([`BaselineStatus`]).
+    pub(crate) fn status(&self) -> BaselineStatus {
+        if let Some(error) = &self.baseline_error {
+            return BaselineStatus::Interrupted(format!(
+                "the launch baseline could not be captured: {error}"
+            ));
+        }
+        match self.pending_owner {
+            None => BaselineStatus::Ready,
+            Some(pid) if process_alive(pid) => BaselineStatus::Capturing,
+            Some(pid) => BaselineStatus::Interrupted(format!(
+                "the process capturing the launch baseline ({pid}) ended before it finished"
+            )),
+        }
+    }
+
     fn refresh(&mut self) -> Result<()> {
         for path in discover(&self.workspace) {
             let relative = path.strip_prefix(&self.workspace)?.to_path_buf();
@@ -948,6 +1186,7 @@ impl Inspection {
                     end_head: None,
                     start_tips: Vec::new(),
                     at_launch: false,
+                    after_launch: false,
                 });
             }
         }
@@ -1073,6 +1312,13 @@ impl Inspection {
     /// are: this process's recent captures, the fingerprints recorded with the
     /// launch baseline, or, at launch only, the user's index stat data.
     fn capture(&self, index: usize) -> Result<Captured> {
+        self.capture_with(index, true)
+    }
+
+    /// [`Self::capture`]; `trust_index` false keeps even a launch capture from
+    /// taking blobs from the user's index (the agent may already be writing
+    /// it), so it re-reads every file.
+    fn capture_with(&self, index: usize, trust_index: bool) -> Result<Captured> {
         use std::io::{Read, Seek, Write};
         use std::process::Stdio;
 
@@ -1162,7 +1408,7 @@ impl Inspection {
         // concurrent `git status` refresh) is never older than this stamp,
         // while a later stamp could trust an entry the listed version had
         // not yet smudged.
-        let written = if launch && index_exists {
+        let written = if launch && trust_index && index_exists {
             index_written(&real_index)
         } else {
             None
@@ -1172,6 +1418,10 @@ impl Inspection {
         } else {
             text(&repo, &["ls-tree", "-r", "-z", "HEAD"]).unwrap_or_default()
         };
+        #[cfg(test)]
+        if let Some(hook) = INDEX_LISTED.with(std::cell::Cell::get) {
+            hook(&real_index);
+        }
         let (index_modes, index_entries) = if index_exists {
             parse_index_listing(&listing)
         } else {
@@ -1795,25 +2045,212 @@ pub async fn record_start(
     workspace: &Path,
     session_id: &str,
 ) -> Result<()> {
+    if !start_needed(store, workspace, session_id).await? {
+        return Ok(());
+    }
+    publish_start(
+        store,
+        workspace.to_path_buf(),
+        session_id.to_owned(),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        None,
+    )
+    .await
+}
+
+/// Whether `session_id` still needs its launch baseline: none is stored yet
+/// and the workspace exists. Removes obsolete in-workspace artifacts first.
+async fn start_needed(
+    store: &(impl ah_local_db::session_git_state::Store + ?Sized),
+    workspace: &Path,
+    session_id: &str,
+) -> Result<bool> {
     let cleanup_workspace = workspace.to_path_buf();
     let cleanup_id = session_id.to_owned();
     tokio::task::spawn_blocking(move || {
         ah_local_db::session_git_state::cleanup_legacy(&cleanup_workspace, &cleanup_id)
     })
     .await??;
+    Ok(store.inspection_load(session_id).await?.is_none() && workspace.is_dir())
+}
 
-    if store.inspection_load(session_id).await?.is_some() || !workspace.is_dir() {
-        return Ok(());
+/// Capture the launch baseline ([`capture_launch`]), publish it in place of
+/// `expected` (nothing, or this launch's own pending marker; the first
+/// publication wins) and pin the winner's objects. A capture that fails
+/// after a pending marker was published replaces the marker with the error,
+/// so no reader waits for it.
+async fn publish_start(
+    store: &(impl ah_local_db::session_git_state::Store + ?Sized),
+    workspace: PathBuf,
+    session_id: String,
+    launched: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    expected: Option<String>,
+) -> Result<()> {
+    let id = session_id.clone();
+    let published = async {
+        let inspection =
+            tokio::task::spawn_blocking(move || capture_launch(&workspace, &id, &launched))
+                .await??;
+        let value = serde_json::to_string(&inspection)?;
+        let won = store.inspection_cas(&session_id, expected.as_deref(), &value).await?;
+        // Without a marker another launcher may simply have published first;
+        // this launch's own marker can only have been replaced by mistake.
+        ensure!(
+            won || expected.is_none(),
+            "the session's pending Git baseline marker was replaced during its capture"
+        );
+        anyhow::Ok(())
     }
-    let workspace = workspace.to_path_buf();
-    let id = session_id.to_owned();
-    let inspection = tokio::task::spawn_blocking(move || capture_start(&workspace, &id)).await??;
-    let value = serde_json::to_string(&inspection)?;
-    store.inspection_cas(session_id, None, &value).await?;
-    if let Some(winner) = load(store, session_id).await? {
+    .await;
+    if let Err(error) = published {
+        // Whatever failed after the marker was published, readers are told
+        // instead of waiting on a marker whose owner is still alive.
+        if let Some(marker) = expected.as_deref() {
+            if let Err(marking) = mark_baseline_failed(store, &session_id, marker, &error).await {
+                tracing::warn!(
+                    session_id,
+                    "could not record that the session's Git baseline failed: {marking:#}"
+                );
+            }
+        }
+        return Err(error);
+    }
+    if let Some(winner) = load(store, &session_id).await? {
+        let started = std::time::Instant::now();
+        let repositories = winner.repositories.len();
         tokio::task::spawn_blocking(move || winner.pin()).await??;
+        // One private ref per repository: minutes on a workspace of hundreds.
+        tracing::info!(
+            session_id,
+            repositories,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "pinned the session's Git baseline"
+        );
     }
     Ok(())
+}
+
+/// Replace this launch's pending `marker` with the reason its baseline could
+/// not be captured or published.
+async fn mark_baseline_failed(
+    store: &(impl ah_local_db::session_git_state::Store + ?Sized),
+    session_id: &str,
+    marker: &str,
+    error: &anyhow::Error,
+) -> Result<()> {
+    let mut failed: Inspection = serde_json::from_str(marker)?;
+    failed.pending_owner = None;
+    failed.baseline_error = Some(format!("{error:#}"));
+    store
+        .inspection_cas(session_id, Some(marker), &serde_json::to_string(&failed)?)
+        .await?;
+    Ok(())
+}
+
+/// How long a launch waits for its Git baseline before it starts the agent
+/// anyway: `AH_LAUNCH_BASELINE_WAIT_MS` when set, else
+/// [`DEFAULT_LAUNCH_BASELINE_WAIT`] (`specs/CLI/session.md` § "Capture cost").
+#[must_use]
+pub fn launch_baseline_wait() -> std::time::Duration {
+    let Ok(value) = std::env::var("AH_LAUNCH_BASELINE_WAIT_MS") else {
+        return DEFAULT_LAUNCH_BASELINE_WAIT;
+    };
+    value.trim().parse::<u64>().map_or_else(
+        |_| {
+            tracing::warn!(
+                value,
+                default_ms = DEFAULT_LAUNCH_BASELINE_WAIT.as_millis() as u64,
+                "AH_LAUNCH_BASELINE_WAIT_MS is not a number of milliseconds; using the default"
+            );
+            DEFAULT_LAUNCH_BASELINE_WAIT
+        },
+        std::time::Duration::from_millis,
+    )
+}
+
+/// The launch wait when `AH_LAUNCH_BASELINE_WAIT_MS` is not set. A workspace
+/// of a few repositories is captured well within it; one of hundreds took up
+/// to 26 minutes (#672) and is captured while the agent runs instead.
+pub const DEFAULT_LAUNCH_BASELINE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A launch baseline the launcher stopped waiting for: the capture goes on in
+/// the background. The session's end must [`finish`](Self::finish) it before
+/// it captures the end, or the end finds no baseline to finalize.
+#[derive(Debug)]
+pub struct PendingBaseline {
+    task: tokio::task::JoinHandle<Result<()>>,
+}
+
+impl PendingBaseline {
+    /// Wait for the capture to be published (or to fail).
+    pub async fn finish(self) -> Result<()> {
+        self.task.await?
+    }
+}
+
+/// [`record_start`] for a launcher about to start its agent: waits for the
+/// baseline at most `wait`. A baseline captured within it returns `None`, as
+/// `record_start` would. Otherwise the capture continues in the background,
+/// every repository it finishes from now on is recorded as captured after
+/// launch, and the returned [`PendingBaseline`] must be finished before the
+/// session's end is recorded.
+pub async fn record_start_for_launch<S>(
+    store: S,
+    workspace: &Path,
+    session_id: &str,
+    wait: std::time::Duration,
+) -> Result<Option<PendingBaseline>>
+where
+    S: ah_local_db::session_git_state::Store + 'static,
+{
+    use tracing::Instrument as _;
+    if !start_needed(&store, workspace, session_id).await? {
+        return Ok(None);
+    }
+    // The pending marker goes first, so that from now on every process sees a
+    // capture under way: the daemon does not start a second one, inspection
+    // answers that the changes are still being captured, and an end recorded
+    // elsewhere says why it cannot be.
+    let marker = serde_json::to_string(&Inspection {
+        workspace: dunce::canonicalize(workspace)?,
+        repositories: Vec::new(),
+        session_id: session_id.to_owned(),
+        finalized: false,
+        retained: false,
+        started_at: ah_badge_attribution::unix_now(),
+        pending_owner: Some(std::process::id()),
+        baseline_error: None,
+    })?;
+    if !store.inspection_cas(session_id, None, &marker).await? {
+        return Ok(None); // Another process records this session's baseline.
+    }
+    let launched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut task = tokio::spawn(
+        {
+            let launched = launched.clone();
+            let workspace = workspace.to_path_buf();
+            let session_id = session_id.to_owned();
+            async move {
+                publish_start(&store, workspace, session_id, launched, Some(marker)).await
+            }
+        }
+        .in_current_span(),
+    );
+    match tokio::time::timeout(wait, &mut task).await {
+        Ok(joined) => joined?.map(|()| None),
+        Err(_) => {
+            // Set before the agent can start, so a repository finished after
+            // this point is never taken for one captured before the agent ran.
+            launched.store(true, std::sync::atomic::Ordering::SeqCst);
+            tracing::info!(
+                session_id,
+                wait_ms = wait.as_millis() as u64,
+                "the agent starts while the session's Git baseline is still being captured or \
+                 pinned; repositories captured from now on are recorded as captured after launch"
+            );
+            Ok(Some(PendingBaseline { task }))
+        }
+    }
 }
 
 /// First finalized publication wins, including explicit capture failures.
@@ -1841,6 +2278,17 @@ pub async fn record_end(
     let mut inspection: Inspection = serde_json::from_str(&expected)?;
     if inspection.finalized {
         return Ok(Vec::new());
+    }
+    match inspection.status() {
+        BaselineStatus::Ready => {}
+        BaselineStatus::Capturing => anyhow::bail!(
+            "the session's Git launch baseline is still being captured by process {}; \
+             its end is not recorded",
+            inspection.pending_owner.unwrap_or_default()
+        ),
+        BaselineStatus::Interrupted(reason) => {
+            anyhow::bail!("the session has no complete Git launch baseline: {reason}")
+        }
     }
     let workspace = workspace.to_path_buf();
     tracing::info!(
@@ -2076,6 +2524,7 @@ mod tests {
     /// costs plus hashing the files that differ from the index, not a read of
     /// every file. Index flags still cannot hide a change, the user's index is
     /// left alone, and the launch says that it is capturing.
+    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::parallel(env)]
     #[tracing_test::traced_test]
@@ -2140,15 +2589,37 @@ mod tests {
                 end_head: None,
                 start_tips: Vec::new(),
                 at_launch: true,
+                after_launch: false,
             }],
             session_id: f.session.clone(),
             finalized: false,
             retained: false,
             started_at: 0,
+            pending_owner: None,
+            baseline_error: None,
         };
-        // One repository's capture runs several Git processes, which takes far
-        // longer than a millisecond, so the reporter must speak during it.
-        let saved = capture_baseline(inspection, std::time::Duration::from_millis(1)).unwrap();
+        // Hold the capture open until the reporter has spoken: on a loaded host
+        // the reporter thread can first run after a short capture has ended, so
+        // no interval, however small, makes a free-running capture long enough.
+        // The deadline only turns a silent reporter into a failure, not a hang.
+        fn wait_for_a_report(_: &Path) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while BASELINE_REPORTS.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the reporter stayed silent during the capture"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        INDEX_LISTED.with(|hook| hook.set(Some(wait_for_a_report)));
+        let saved = capture_baseline(
+            inspection,
+            std::time::Duration::from_millis(1),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        INDEX_LISTED.with(|hook| hook.set(None));
         assert_eq!(saved.repositories.len(), 1);
         assert!(logs_contain("still capturing the session's Git baseline"));
         assert!(logs_contain("captured=0 repositories=1"));
@@ -2157,6 +2628,7 @@ mod tests {
     /// The end capture runs in another process than the launch and must not
     /// trust the agent-writable index; the fingerprints recorded with the
     /// launch baseline let it re-read only what changed since the launch.
+    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn session_git_end_capture_rereads_only_files_changed_since_launch() {
@@ -2248,6 +2720,7 @@ mod tests {
     /// The index records a file's blob after Git's checkin conversion, but
     /// capture records the unconverted bytes. A launch must not take an
     /// index blob that differs from the file's bytes.
+    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn session_git_launch_records_unconverted_bytes_of_converted_files() {
@@ -2274,6 +2747,405 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    /// Age a file so that it, or an index stamp compared with it, is
+    /// deterministically older or newer than the rest of a test's repository.
+    #[cfg(unix)]
+    fn set_mtime(path: &Path, time: std::time::SystemTime) {
+        fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn years_after_epoch(years: u64) -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(years * 365 * 24 * 3600)
+    }
+
+    /// A repository whose `old` file predates its index and whose `file` was
+    /// modified after the index's recorded write time, so `file` is racy.
+    #[cfg(unix)]
+    async fn racy_repository(f: &Fixture) -> PathBuf {
+        let repo = f.repo("repo");
+        fs::write(repo.join("old"), "old\n").unwrap();
+        git(&repo, &["add", "old"]).unwrap();
+        git(&repo, &["commit", "-qm", "old"]).unwrap();
+        set_mtime(&repo.join("old"), years_after_epoch(30));
+        git(&repo, &["update-index", "--refresh"]).unwrap();
+        // Setting the mtime changed the ctime, and a fingerprint refuses a
+        // file whose ctime is this recent.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        repo
+    }
+
+    /// Git's racy-clean rule (https://git-scm.com/docs/racy-git): an entry
+    /// whose file is not older than the index may have changed unseen, so the
+    /// launch re-reads it even though its stat data matches.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_git_launch_rereads_files_not_older_than_the_index() {
+        let f = Fixture::new().await;
+        let repo = racy_repository(&f).await;
+        set_mtime(&repo.join(".git/index"), years_after_epoch(35));
+        new_process();
+        capture_start(f.directory.path(), &f.session).unwrap();
+        assert_eq!(hashed_files(), 1, "only the racy file is re-read");
+    }
+
+    /// A split index is judged by its main file alone. A shared part left
+    /// behind by an older generation must not make every newer file look
+    /// racy, and a racy entry must still be re-read.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_git_launch_judges_a_split_index_by_its_main_file() {
+        let f = Fixture::new().await;
+        let repo = racy_repository(&f).await;
+        git(&repo, &["update-index", "--split-index"]).unwrap();
+        let stale = repo.join(format!(".git/sharedindex.{}", "0".repeat(40)));
+        fs::write(&stale, "older generation").unwrap();
+        set_mtime(&stale, years_after_epoch(35));
+        new_process();
+        capture_start(f.directory.path(), &f.session).unwrap();
+        assert_eq!(
+            hashed_files(),
+            0,
+            "an old shared index must not cost a re-read"
+        );
+        set_mtime(&repo.join(".git/index"), years_after_epoch(35));
+        new_process();
+        capture_start(f.directory.path(), &f.session).unwrap();
+        assert_eq!(hashed_files(), 1, "only the racy file is re-read");
+    }
+
+    /// A concurrent `git status` may rewrite the index after the listing was
+    /// read. The new write time says nothing about the listed entries, so the
+    /// racy check must use the time stamped before the listing.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_git_launch_stamps_the_index_before_listing_it() {
+        let f = Fixture::new().await;
+        let repo = racy_repository(&f).await;
+        set_mtime(&repo.join(".git/index"), years_after_epoch(35));
+        fn concurrent_rewrite(index: &Path) {
+            set_mtime(
+                index,
+                std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+            );
+        }
+        INDEX_LISTED.with(|hook| hook.set(Some(concurrent_rewrite)));
+        new_process();
+        capture_start(f.directory.path(), &f.session).unwrap();
+        INDEX_LISTED.with(|hook| hook.set(None));
+        assert_eq!(
+            hashed_files(),
+            1,
+            "a rewrite after the listing must not vouch for it"
+        );
+    }
+
+    /// Entries that carry no usable blob for a regular file's bytes: an
+    /// unmerged path, an intent-to-add path, a symlink and a gitlink. Each
+    /// must be recorded from the working tree (or skipped, for the gitlink's
+    /// directory) and must not disturb reuse of the entries after it.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_git_launch_handles_entries_without_a_reusable_blob() {
+        use std::io::Write as _;
+        use std::process::Stdio;
+        let f = Fixture::new().await;
+        let repo = f.repo("repo");
+        let head = text(&repo, &["rev-parse", "HEAD"]).unwrap();
+        let head = head.trim();
+        let blob = text(&repo, &["rev-parse", "HEAD:file"]).unwrap();
+        let blob = blob.trim();
+        std::os::unix::fs::symlink("file", repo.join("link")).unwrap();
+        fs::write(repo.join("zz-reused"), "reused\n").unwrap();
+        git(&repo, &["add", "link", "zz-reused"]).unwrap();
+        git(&repo, &["commit", "-qm", "link"]).unwrap();
+        fs::write(repo.join("intent"), "intended\n").unwrap();
+        git(&repo, &["add", "--intent-to-add", "intent"]).unwrap();
+        fs::write(repo.join("conflicted"), "<<<<<<< ours\n").unwrap();
+        fs::create_dir(repo.join("submodule")).unwrap();
+        let mut update = command(&repo)
+            .current_dir(&repo)
+            .args(["update-index", "--index-info"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(
+            update.stdin.as_mut().unwrap(),
+            "100644 {blob} 1\tconflicted\n100644 {blob} 2\tconflicted\n100644 {blob} 3\tconflicted\n160000 {head} 0\tsubmodule\n"
+        )
+        .unwrap();
+        assert!(update.wait().unwrap().success());
+        set_mtime(&repo.join("file"), years_after_epoch(30));
+        set_mtime(&repo.join("zz-reused"), years_after_epoch(30));
+        git(&repo, &["update-index", "--refresh"]).ok();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        // The index was just written, so only entries older than it can be
+        // reused; `file` and `zz-reused` are, and the rest have no usable blob.
+        new_process();
+        let saved = capture_start(f.directory.path(), &f.session).unwrap();
+        assert_eq!(hashed_files(), 3, "the link, the intent and the conflict");
+        let start = &saved.repositories[0].start;
+        for (path, content) in [
+            ("intent", "intended\n"),
+            ("conflicted", "<<<<<<< ours\n"),
+            ("file", "baseline\n"),
+            ("zz-reused", "reused\n"),
+        ] {
+            assert_eq!(
+                text(&repo, &["show", &format!("{start}:{path}")]).unwrap(),
+                content,
+                "{path}"
+            );
+        }
+        assert!(
+            text(&repo, &["ls-tree", start, "link"]).unwrap().starts_with("120000 "),
+            "a symlink stays a symlink"
+        );
+    }
+
+    /// An entry's blob can be absent from this repository (a partial clone, a
+    /// pruned object) while its stat data still matches. The launch must read
+    /// the file instead: recording an object that does not exist would fail the
+    /// tree and lose this repository's baseline.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_git_launch_hashes_a_file_whose_index_blob_is_missing() {
+        let f = Fixture::new().await;
+        let repo = f.repo("repo");
+        fs::write(repo.join("absent"), "absent\n").unwrap();
+        git(&repo, &["add", "absent"]).unwrap();
+        git(&repo, &["commit", "-qm", "absent"]).unwrap();
+        let blob = text(&repo, &["rev-parse", "HEAD:absent"]).unwrap();
+        let blob = blob.trim();
+        fs::remove_file(repo.join(".git/objects").join(&blob[..2]).join(&blob[2..])).unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        new_process();
+        let saved = capture_start(f.directory.path(), &f.session).unwrap();
+        assert_eq!(hashed_files(), 1, "only the file without its blob is read");
+        assert_eq!(saved.repositories.len(), 1, "the baseline survives");
+        assert_eq!(
+            text(
+                &repo,
+                &["show", &format!("{}:absent", saved.repositories[0].start)]
+            )
+            .unwrap(),
+            "absent\n"
+        );
+    }
+
+    /// A checkout with no index file has nothing to reuse: every tracked file
+    /// is read from the working tree, and no index is created for it.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_git_launch_without_an_index_hashes_the_tracked_files() {
+        let f = Fixture::new().await;
+        let repo = f.repo("repo");
+        committed_files(&repo, 5).await;
+        fs::write(repo.join("tracked-1"), "edited\n").unwrap();
+        fs::remove_file(repo.join(".git/index")).unwrap();
+        new_process();
+        let saved = capture_start(f.directory.path(), &f.session).unwrap();
+        assert_eq!(hashed_files(), 6, "five tracked files and the original");
+        assert_eq!(
+            text(
+                &repo,
+                &[
+                    "show",
+                    &format!("{}:tracked-1", saved.repositories[0].start)
+                ]
+            )
+            .unwrap(),
+            "edited\n"
+        );
+        assert!(!repo.join(".git/index").exists());
+    }
+
+    /// A workspace of many repositories, each with `files` untracked files:
+    /// files without an index entry, which the baseline reads and hashes.
+    fn many_repositories(f: &Fixture, repositories: usize, files: usize) {
+        for index in 0..repositories {
+            let repo = f.repo(&format!("repo-{index:02}"));
+            for file in 0..files {
+                fs::write(
+                    repo.join(format!("untracked-{file}")),
+                    format!("{index}-{file}\n"),
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    fn launch_store(f: &Fixture) -> ah_local_db::SessionStore {
+        ah_local_db::SessionStore::new(f.db.pool(), &ah_local_db::TenantContext::default())
+    }
+
+    /// #672: a launch waits for its Git baseline at most the launch wait. A
+    /// workspace whose capture takes longer (here 24 repositories of 1,500
+    /// untracked files, which no host captures within 50 ms) returns with the
+    /// capture still running. The capture then publishes every repository,
+    /// marked as captured after launch, and the session's end is recorded
+    /// against it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
+    async fn session_git_launch_waits_for_its_baseline_at_most_the_launch_wait() {
+        let f = Fixture::new().await;
+        const REPOSITORIES: usize = 24;
+        many_repositories(&f, REPOSITORIES, 1500);
+        let wait = std::time::Duration::from_millis(50);
+        let started = std::time::Instant::now();
+        let pending =
+            record_start_for_launch(launch_store(&f), f.directory.path(), &f.session, wait)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "the launch waited {:?} for the whole baseline",
+                        started.elapsed()
+                    )
+                });
+        let returned_in = started.elapsed();
+        assert!(
+            returned_in < wait + std::time::Duration::from_secs(5),
+            "the launch returned after {returned_in:?}"
+        );
+        // Every process sees a capture under way, and one that would record
+        // the baseline itself (the daemon's `record_session`) leaves it be.
+        let marker = load(&f.store, &f.session).await.unwrap().unwrap();
+        assert_eq!(marker.status(), BaselineStatus::Capturing);
+        record_start(&f.store, f.directory.path(), &f.session).await.unwrap();
+        assert_eq!(
+            load(&f.store, &f.session).await.unwrap().unwrap().status(),
+            BaselineStatus::Capturing,
+            "a second capture replaced the pending marker"
+        );
+        pending.finish().await.unwrap();
+        let inspection = load(&f.store, &f.session).await.unwrap().unwrap();
+        assert_eq!(inspection.status(), BaselineStatus::Ready);
+        assert_eq!(inspection.repositories.len(), REPOSITORIES);
+        // Which repositories finish within the wait depends on the host.
+        assert!(
+            inspection.repositories.iter().any(|repository| repository.after_launch),
+            "no repository captured after the launch stopped waiting is marked"
+        );
+        fs::write(f.directory.path().join("repo-00/file"), "agent work\n").unwrap();
+        f.finish().await;
+        let diff = f.diff(true).await;
+        assert!(diff.diff.contains("+agent work"), "{}", f.log.display());
+    }
+
+    /// A launch baseline whose capturing process ended before it published
+    /// the baseline is reported as interrupted, never as still capturing or
+    /// as an empty diff, and the session's end says why it is not recorded.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_git_interrupted_launch_baseline_is_reported_not_waited_for() {
+        let f = Fixture::new().await;
+        f.repo("repo");
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        let pid = gone.id();
+        gone.wait().unwrap();
+        let marker = serde_json::to_string(&Inspection {
+            workspace: dunce::canonicalize(f.directory.path()).unwrap(),
+            repositories: Vec::new(),
+            session_id: f.session.clone(),
+            finalized: false,
+            retained: false,
+            started_at: 0,
+            pending_owner: Some(pid),
+            baseline_error: None,
+        })
+        .unwrap();
+        assert!(f.store.inspection_cas(&f.session, None, &marker).await.unwrap());
+        let inspection = load(&f.store, &f.session).await.unwrap().unwrap();
+        assert!(
+            matches!(inspection.status(), BaselineStatus::Interrupted(_)),
+            "{:?}",
+            inspection.status()
+        );
+        let refused = record_end(&f.store, f.directory.path(), &f.session).await.unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("no complete Git launch baseline"),
+            "{refused:#}"
+        );
+    }
+
+    /// Once the agent may be running, a launch capture re-reads every file
+    /// instead of taking blobs from the (now agent-writable) user's index.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_git_launch_capture_after_the_agent_started_does_not_trust_the_index() {
+        let f = Fixture::new().await;
+        let repo = f.repo("repo");
+        committed_files(&repo, 20).await;
+        new_process();
+        let saved = capture_launch(
+            f.directory.path(),
+            &f.session,
+            &std::sync::atomic::AtomicBool::new(true),
+        )
+        .unwrap();
+        assert!(saved.repositories[0].after_launch);
+        assert_eq!(
+            HASHED_FILES.with(std::cell::Cell::get),
+            21,
+            "the capture reused blobs from the user's index"
+        );
+    }
+
+    /// A baseline captured within the launch wait is published before the
+    /// launch returns, as without a wait, and no repository is marked as
+    /// captured after launch.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_git_launch_publishes_a_quick_baseline_before_it_returns() {
+        let f = Fixture::new().await;
+        f.repo("repo");
+        let pending = record_start_for_launch(
+            launch_store(&f),
+            f.directory.path(),
+            &f.session,
+            std::time::Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
+        assert!(
+            pending.is_none(),
+            "the launch stopped waiting for a one-repository baseline"
+        );
+        let inspection = load(&f.store, &f.session).await.unwrap().unwrap();
+        assert_eq!(inspection.repositories.len(), 1);
+        assert!(!inspection.repositories[0].after_launch);
+        let saved = f.store.inspection_load(&f.session).await.unwrap().unwrap();
+        assert!(
+            !saved.contains("after_launch"),
+            "a repository captured before launch serialized the marker: {saved}"
+        );
+    }
+
+    /// #672: a workspace's repositories are captured several at once, not one
+    /// after another (on a workspace of 965 repositories the serial capture
+    /// took 16 minutes).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn session_git_launch_captures_repositories_in_parallel() {
+        if std::thread::available_parallelism().map_or(1, usize::from) < 2 {
+            return; // One CPU: one worker is all the capture uses.
+        }
+        let f = Fixture::new().await;
+        many_repositories(&f, 8, 200);
+        let saved = capture_start(f.directory.path(), &f.session).unwrap();
+        assert_eq!(saved.repositories.len(), 8);
+        let most = MOST_CAPTURES_AT_ONCE.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(most > 1, "the repositories were captured one at a time");
     }
 
     #[tokio::test]
@@ -2470,8 +3342,14 @@ mod tests {
                 break;
             }
         }
+        // A backstop, not a budget. What this case proves is an ordering: the
+        // helper still holds the lock for the whole of `record_end`, because the
+        // release byte below is only written afterwards. If settlement really did
+        // wait on the agent's lock it would never return and this would trip; how
+        // long it takes otherwise is the host's business, not the lock's, and a
+        // 2s budget here failed on a contended runner while the property held.
         let result = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(120),
             record_end(&f.store, f.directory.path(), &f.session),
         )
         .await;
@@ -3001,6 +3879,8 @@ mod tests {
             &["for-each-ref", "--format=%(refname)", "refs/ah/session-git"],
         )
         .unwrap();
+        // Only Unix has the stat fingerprint a launch records.
+        #[cfg(unix)]
         assert!(
             pinned.lines().any(|name| name.ends_with("/stat")),
             "the launch fingerprints are pinned: {pinned}"

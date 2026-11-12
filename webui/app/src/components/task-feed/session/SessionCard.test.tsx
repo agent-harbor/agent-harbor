@@ -215,6 +215,44 @@ describe('M7: Session Card Component Tests', () => {
       expect(screen.getByTestId('session-host').textContent).toContain('nixos-ci-bare-002');
     });
 
+    it('wsid_areq1_the_card_shows_the_handle_as_sent_with_the_description_as_title', () => {
+      const session = createSession({
+        id: 'handled-1',
+        prompt: 'Fix the flaky upload test',
+        handle: {
+          scope: 'host',
+          qualifier: 'nixos-ci-bare-001',
+          name: 'webui-pageperf.2',
+          display: 'nixos-ci-bare-001:webui-pageperf.2',
+        },
+      } as Partial<Session>);
+      setupMocks({ sessions: [session] });
+
+      render(() => <SessionCard session={session} />);
+
+      const handle = screen.getByTestId('session-handle');
+      expect(handle.textContent).toBe('nixos-ci-bare-001:webui-pageperf.2');
+      expect(handle.getAttribute('title')).toBe('nixos-ci-bare-001:webui-pageperf.2');
+      expect(screen.getByTestId('task-title-link').textContent).toContain('Fix the flaky upload');
+    });
+
+    it('wsid_areq1_a_superseded_handle_is_marked_and_a_session_without_one_shows_none', () => {
+      const superseded = createSession({
+        id: 'handled-2',
+        handle: { scope: 'host', qualifier: 'm1', name: 'a', display: 'm1:a', superseded: true },
+      } as Partial<Session>);
+      setupMocks({ sessions: [superseded] });
+      render(() => <SessionCard session={superseded} />);
+      expect(screen.getByTestId('session-handle').getAttribute('data-superseded')).toBe('true');
+      cleanup();
+
+      const plain = createSession({ id: 'plain-1' });
+      setupMocks({ sessions: [plain] });
+      render(() => <SessionCard session={plain} />);
+      expect(screen.queryByTestId('session-handle')).toBeNull();
+      expect(document.body.textContent).not.toContain('plain-1');
+    });
+
     it("titles a direct session by the operator's description when it has one", () => {
       const session = createSession({
         id: 'direct-2',
@@ -854,6 +892,36 @@ describe('M7: Session Card Component Tests', () => {
       const timeElement = card.querySelector('time[datetime]');
       expect(timeElement).toBeTruthy();
       expect(timeElement!.getAttribute('datetime')).toBe('2025-01-26T10:00:00Z');
+    });
+  });
+
+  // Live Upgrades: the card shows the upgrade state and `reconnecting` beside
+  // the status, as `ah session list` prints them.
+  describe('Upgrade state', () => {
+    it('shows a running session upgrade state and reconnecting on the card', () => {
+      const session = createSession({
+        status: 'running',
+        agent: { type: 'claude-code', version: '2.1.312' },
+        agent_upgrade_pending: true,
+        reconnecting: true,
+      } as Partial<Session>);
+      setupMocks({ sessions: [session] });
+      render(() => <SessionCard session={session} />);
+
+      const status = screen.getByTestId('session-card-status-line');
+      expect(status.querySelector('[data-testid="session-upgrade-state"]')?.textContent).toBe(
+        'pending agent 2.1.312→?',
+      );
+      expect(status.querySelector('[data-testid="session-reconnecting"]')).toBeTruthy();
+    });
+
+    it('shows nothing for an unmarked session', () => {
+      const session = createSession({ status: 'running' } as Partial<Session>);
+      setupMocks({ sessions: [session] });
+      render(() => <SessionCard session={session} />);
+
+      expect(screen.queryByTestId('session-upgrade-state')).toBeNull();
+      expect(screen.queryByTestId('session-reconnecting')).toBeNull();
     });
   });
 

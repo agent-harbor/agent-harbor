@@ -1,0 +1,48 @@
+#+TITLE: A viewer treats the release of its session socket as the end of the session
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-11-11
+  :recorded: 2026-11-10
+  :observed_in: agent-harbor lu-m6
+  :area: the session viewer (crates/ah-tui, crates/ah-cli attach), specs/Live-Upgrades.md § Stop and resume steps 3 and 6
+  :END:
+
+* Observed
+
+  =RunnerReplacing= reaches the followers at the fence (slice 2b part 1) and
+  the old runner then closes every follower's connection when it hands the
+  session socket over (part 2). No viewer reads =RunnerReplacing=: nothing in
+  the viewers draws the placeholder, buffers keystrokes, reconnects with
+  backoff or distinguishes this close from the session's end. A viewer
+  attached during a hand-over sees its stream end like an ended session, and a
+  =--launched= viewer exits with the agent's status instead of staying up.
+
+* Expected
+
+  Steps 3 and 6 of Stop and resume: the viewer draws
+  =Upgrading <agent> <from> → <to> — the conversation resumes=, buffers
+  keystrokes, reconnects with a window covering 30 s + 120 s, drops the
+  placeholder and takes the screen snapshot of the new runner, and reports an
+  exit status only for an exit with no =RunnerReplacing= since the last
+  =RunnerReplaced=.
+
+* Not yet known
+
+  Whether the new runner should also send followers an explicit
+  =RunnerReplaced= frame (no such frame exists; the spec's amendment of
+  2026-11-10 carries it to the old runner through the manifest only).
+
+* Resolution
+
+  A viewer of the runner's own session socket (the local route, so every
+  =ah <agent>= launch's viewer) now follows a hand-over: on =RunnerReplacing=
+  it draws the placeholder and holds its keystrokes, takes the release of the
+  socket as the hand-over, reconnects with a capped backoff for 150 s (30 s +
+  120 s), and on the first frame of the new runner lifts the placeholder and
+  sends the held keys. An exit frame still ends it with the agent's status; a
+  window that passes with no runner ends it with 75. No =RunnerReplaced= frame
+  was added: the viewer learns of the new runner by connecting
+  (specs/Live-Upgrades.md § Stop and resume, steps 2, 3 and 6, amendments
+  "LU-M6 viewer gap"). Tests: =crates/ah-cli/tests/viewer_runner_replacing_lu_m6.rs=.
+  Brokered and fleet viewers keep today's behaviour.

@@ -91,7 +91,7 @@ pub(crate) fn parse_resolver_timeout(value: &str) -> Result<Duration, String> {
 }
 
 /// Session statuses that end a session.
-const TERMINAL: [&str; 10] = [
+const TERMINAL: [&str; 11] = [
     "completed",
     "succeeded",
     "done",
@@ -101,6 +101,7 @@ const TERMINAL: [&str; 10] = [
     "error",
     "cancelled",
     "stopped",
+    "interrupted",
     "timed_out",
 ];
 

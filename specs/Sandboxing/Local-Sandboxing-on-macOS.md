@@ -1,5 +1,7 @@
 # Local Sandboxing on macOS
 
+<!-- cspell:ignore MACSB -->
+
 ## Implementation Status
 
 - Status: Implemented (`✓`)
@@ -7,6 +9,53 @@
 - Path Policy Compiler: `✓` ([`crates/ah-sandbox/src/path_policy_builder.rs`](../../crates/ah-sandbox/src/path_policy_builder.rs))
 - CLI Interface (`ah sandbox`): `✓` ([`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs), [`specs/CLI/sandbox.md`](../CLI/sandbox.md))
 - AgentHarborFS FSKit / Interpose Mounts: `✓` ([`crates/agentharborfs-fskit-host`](../../crates/agentharborfs-fskit-host))
+- Private temporary directory per launch (MACSB-AREQ1): `☐` not implemented yet
+
+---
+
+## Authoritative Requirements
+
+Namespace `MACSB`.
+
+### MACSB-AREQ1: Each sandboxed launch has a private temporary directory `[status:approved]`
+
+☐ Not implemented yet. Operator decision of 2026-11-11, taking option (b) of
+"Decision needed (2026-11-08)", item 2, in
+`issues/2026-10-22-on-macos-a-default-sandboxed-ah-claude-fails-with-eperm-and-the-event-monitor-cannot-read-its-session.org`.
+
+Under the macOS default sandbox (`ah <agent>` and `ah sandbox`, Seatbelt
+approach 2 and the chroot approach alike), every launch gets a temporary
+directory of its own, and `TMPDIR`, `TMP` and `TEMP` in the workload's
+environment name it. The sandbox profile grants the workload writes there.
+No other launch, sandboxed or not, sees the directory or its entries, and the
+workload's temporary files do not depend on the temporary directory of the
+process that launched it. The directory goes away with the launch.
+
+Rationale: the launching process's `$TMPDIR` is arbitrary (the test suite on
+macOS uses `/Users/Shared/.aht-<hash>/run-<pid>`), so a profile that granted it
+would grant whatever a user's `TMPDIR` happens to be, and one that did not
+left the workload unable to write its temporary files. A private directory
+per launch is what the Linux sandbox (private `/tmp`,
+[Local-Sandboxing-on-Linux.md](Local-Sandboxing-on-Linux.md)) and the Windows
+sandbox (the session's temporary directory,
+[Local-Sandboxing-on-Windows.md](Local-Sandboxing-on-Windows.md)) already
+give, and it is where the request capture wrapper keeps its own files
+([LLM-Request-Capture.md](../LLM-Request-Capture.md), LRC-AREQ6).
+
+Observed when it holds: two concurrent sandboxed launches each report a
+different `TMPDIR`; a file one creates there is absent from the other's and
+from the host's view while both run; a default sandboxed `ah claude` launch
+whose parent `TMPDIR` lies outside `/tmp`, `/private/tmp` and `/var/folders`
+writes its temporary files without a Seatbelt `deny(1) file-write*`; and
+nothing of the directory remains after the launch exits.
+
+Today (read from `crates/ah-cli/src/sandbox.rs`, `SandboxCommand::run`, macOS
+arm) the launch creates `.ah-tmp-<pid>` in the working directory, or in the
+AgentHarborFS backstore under the interpose transport, and points the three
+variables at it. Under an in-place working copy that directory is in the
+host workspace, visible to every host process, and the profile also grants
+writes to the shared system temporary roots (`/tmp`, `/private/tmp`,
+`/var/folders`).
 
 ---
 

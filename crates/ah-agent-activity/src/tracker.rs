@@ -79,6 +79,10 @@ pub enum Signal {
     },
     /// What the screen shows now.
     Screen(Ui),
+    /// The input line as the screen shows it now, read with the declaration's
+    /// `draft` method. It is the person's own text: the record keeps it for
+    /// the runner's checkpoint and never serializes it (OD-4).
+    Draft(Draft),
     QueuedInput {
         text: String,
     },
@@ -128,6 +132,14 @@ pub enum Signal {
     },
     /// The agent process exited: none of its tasks survives it (T6).
     AgentExited,
+    /// The runner now observes these classes: each one that was unobservable
+    /// becomes known and empty, and one already known keeps its items. A
+    /// class named as not observed is left as it is. The recorder sends it
+    /// for the task ledger's classes once its session watcher follows the
+    /// agent's current main transcript and has read it to its end: until
+    /// then they are unobservable, never empty (OD-19 (c);
+    /// Session-Activity-States.md T0).
+    ClassesObserved(Observability),
 }
 
 /// How long an item may stay queued after a turn end before it counts as
@@ -204,6 +216,8 @@ pub struct ActivityTracker {
     now_ms: u64,
     /// When the turn last ended, by the tracker's clock.
     turn_ended_at_ms: Option<u64>,
+    /// What the screen showed when the open question was drawn over it.
+    ui_before_question: Option<Ui>,
     /// The agent process exited.
     exited: bool,
 }
@@ -233,6 +247,7 @@ impl ActivityTracker {
             queued_count: 0,
             now_ms: 0,
             turn_ended_at_ms: None,
+            ui_before_question: None,
             exited: false,
         }
     }
@@ -251,6 +266,18 @@ impl ActivityTracker {
     /// Whether the agent process has exited.
     pub fn exited(&self) -> bool {
         self.exited
+    }
+
+    /// While a question parked the turn (`ParkKind::QuestionPending`), what
+    /// the screen showed before the question was drawn over it: what it shows
+    /// again once the question closes. `None` when no question is on the
+    /// screen.
+    pub fn ui_before_question(&self) -> Option<&Ui> {
+        if self.record.ui == Ui::Question {
+            self.ui_before_question.as_ref()
+        } else {
+            None
+        }
     }
 
     /// The earliest instant an item ends by itself, if any.
@@ -295,7 +322,11 @@ impl ActivityTracker {
             Signal::SubAgentFinished { id } => remove_id(&mut self.record.sub_agents, &id),
             Signal::BackgroundStarted { pid, command, cwd } => push(
                 &mut self.record.background,
-                item("relay-keeper", Some(pid.to_string()), Some(command), cwd),
+                // The capture names the process (Live-Upgrades.md § The restart capture).
+                ActivityItem {
+                    pid: Some(pid),
+                    ..item("relay-keeper", Some(pid.to_string()), Some(command), cwd)
+                },
             ),
             Signal::BackgroundEnded { pid } => {
                 remove_id(&mut self.record.background, &pid.to_string())
@@ -306,6 +337,7 @@ impl ActivityTracker {
             }
             Signal::WatcherEnded { id } => remove_id(&mut self.record.watchers, &id),
             Signal::Screen(ui) => self.record.ui = ui,
+            Signal::Draft(draft) => self.record.draft = draft,
             Signal::QueuedInput { text } => {
                 self.queued_count += 1;
                 // Input queued while the turn has ended gets the T9 bound
@@ -402,6 +434,20 @@ impl ActivityTracker {
                     self.end_task(&id);
                 }
             }
+            Signal::ClassesObserved(observed) => {
+                for (class, now_observed) in [
+                    (&mut self.record.tool_executions, observed.tool_executions),
+                    (&mut self.record.sub_agents, observed.sub_agents),
+                    (&mut self.record.watchers, observed.watchers),
+                    (&mut self.record.background, observed.background),
+                    (&mut self.record.schedules, observed.schedules),
+                    (&mut self.record.queued_input, observed.queued_input),
+                ] {
+                    if now_observed {
+                        class.items_mut();
+                    }
+                }
+            }
             Signal::AgentExited => {
                 self.exited = true;
                 self.deadlines.clear();
@@ -458,6 +504,9 @@ impl ActivityTracker {
             // has not ended. The screen shows the question (OD-19 (a)).
             ParkKind::QuestionPending => {
                 self.record.turn = Turn::Running;
+                if self.record.ui != Ui::Question {
+                    self.ui_before_question = Some(self.record.ui.clone());
+                }
                 self.record.ui = Ui::Question;
             }
             // Never read as a turn end (OD-19; LU-AREQ8 readings).

@@ -1267,11 +1267,15 @@ fn sandbox_process_environment_drops_supervisor_state_and_keeps_explicit_entries
         "ambient dynamic-loader injection leaked into the sandbox; log={}",
         log_path.display()
     );
+    // `CARGO_TARGET_DIR` is NOT forbidden: FSS-AREQ-WARM5 ("the session's build
+    // environment is PRESERVED from the launcher, not re-derived") requires the
+    // launch to preserve it unchanged, and `sandbox_parent_env_is_allowed` was
+    // changed to do so in 5ae5294681 on 2026-11-05. This list predates that
+    // (4be77410ce, 2026-10-14) and kept failing the Linux leg afterwards.
     for forbidden in [
         "DIRENV_DIFF",
         "NIX_CFLAGS_COMPILE",
         "IN_NIX_SHELL",
-        "CARGO_TARGET_DIR",
         "buildInputs",
         "AWS_SECRET_ACCESS_KEY",
         "SSH_AUTH_SOCK",
@@ -4025,9 +4029,17 @@ fn sandbox_environment_keeps_the_developers_tool_cache_locations() {
             "{key} must reach the sandboxed agent"
         );
     }
-    assert!(
-        !environment.contains_key("CARGO_TARGET_DIR"),
-        "a path-keyed location is derived again inside, not carried"
+    // Preserved, not re-derived: FSS-AREQ-WARM5 names `CARGO_TARGET_DIR`
+    // explicitly among the build-cache locations the launch "MUST preserve
+    // ... into the session unchanged", so that a path-preserving branch build
+    // reuses the CoW-inherited warm target instead of a cold per-directory
+    // default. `sandbox_parent_env_is_allowed` lists it for that reason
+    // (5ae5294681, 2026-11-05); this assertion was written against the earlier
+    // contract (4be77410ce, 2026-10-14) and inverted ever since.
+    assert_eq!(
+        environment.get("CARGO_TARGET_DIR").map(String::as_str),
+        Some("/home/dev/.cache/ah/cargo-target/0123"),
+        "FSS-AREQ-WARM5: the launcher's build-output location is preserved unchanged"
     );
 }
 
@@ -8067,29 +8079,12 @@ fn raw_connect_redirect_env_reinjects_preload_for_agent_exec() {
         env_map.get("AH_CMDTRACE_CONNECT_REDIRECTS"),
         Some(&"93.184.216.34:443=127.0.0.1:5555".to_string())
     );
-    // macOS scopes connect-redirect interposition to the immediate child to
-    // avoid loading the Rust-built arm64 shim into arm64e system binaries
-    // (see propagate_raw_connect_redirect_env). Linux/Windows keep
-    // auto-propagation enabled so AHR can attribute syscalls in every
-    // descendant.
-    if cfg!(target_os = "macos") {
-        assert_eq!(
-            env_map.get("AH_CMDTRACE_DISABLE_AUTO_PROPAGATION"),
-            Some(&"1".to_string())
-        );
-        assert_eq!(
-            env_map.get("AH_CMDTRACE_HIDE_PRELOAD_ENV"),
-            Some(&"1".to_string())
-        );
-        assert_eq!(
-            env_map.get(RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV),
-            Some(&"1".to_string())
-        );
-    } else {
-        assert_eq!(env_map.get("AH_CMDTRACE_DISABLE_AUTO_PROPAGATION"), None);
-        assert_eq!(env_map.get("AH_CMDTRACE_HIDE_PRELOAD_ENV"), None);
-        assert_eq!(env_map.get(RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV), None);
-    }
+    // Propagation is never scoped to the immediate child, on any platform:
+    // the propagation hooks protect the images that cannot take the shim
+    // (specs/Command-Execution-Tracing.md § 7).
+    assert_eq!(env_map.get("AH_CMDTRACE_DISABLE_AUTO_PROPAGATION"), None);
+    assert_eq!(env_map.get("AH_CMDTRACE_HIDE_PRELOAD_ENV"), None);
+    assert_eq!(env_map.get(RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV), None);
     assert_eq!(
         env_map.get(native_preload_var()),
         Some(&shim.to_string_lossy().into_owned())
@@ -13535,9 +13530,17 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
 
     for (agent, proxied) in [(AgentSoftware::Claude, false), (AgentSoftware::Codex, true)] {
         assert!(
-            monitor_bootstrap_for_launch(agent, &claude, ah.clone(), Some(&binding), proxied, None)
-                .await
-                .is_none(),
+            monitor_bootstrap_for_launch(
+                agent,
+                &claude,
+                ah.clone(),
+                Some(&binding),
+                proxied,
+                None,
+                None,
+            )
+            .await
+            .is_none(),
             "{agent:?} proxied={proxied} gets no bootstrap"
         );
     }
@@ -13553,6 +13556,7 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
         ah.clone(),
         Some(&binding),
         true,
+        None,
         None,
     )
     .await
@@ -13610,6 +13614,7 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
         Some(&binding),
         true,
         Some(Some("2.1.272".to_string())),
+        None,
     )
     .await
     .expect("reused");
@@ -13632,6 +13637,7 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
                 ah.clone(),
                 Some(&binding),
                 true,
+                None,
                 None
             )
             .await
@@ -13640,7 +13646,7 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
         );
     }
     assert!(
-        monitor_bootstrap_for_launch(AgentSoftware::Claude, &claude, ah, None, true, None)
+        monitor_bootstrap_for_launch(AgentSoftware::Claude, &claude, ah, None, true, None, None)
             .await
             .is_none(),
         "without a session binding the command could not name its session"
@@ -17156,4 +17162,29 @@ async fn only_a_named_provider_hands_any_agent_a_snapshot_command() {
             );
         }
     }
+}
+
+/// A launch that resumes a conversation in place (a live agent upgrade) keeps
+/// that conversation's id in the bootstrap spec, instead of a fresh one: the
+/// proxy tells the session's own conversation by it.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_resumed_conversation_keeps_its_id_in_the_monitor_bootstrap() {
+    let ah = Some(PathBuf::from("/opt/ah/bin/ah"));
+    let binding = notification_hook_binding(Some("ses_m9"), Ok(fixture_daemon_database()), "org_a")
+        .expect("bindable");
+    let claude = VersionProbeAgent::new(VersionProbeBehaviour::Reports("2.1.272"));
+    let resumed = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f".to_string();
+    let (_, launch) = monitor_bootstrap_for_launch(
+        AgentSoftware::Claude,
+        &claude,
+        ah,
+        Some(&binding),
+        true,
+        None,
+        Some(resumed.clone()),
+    )
+    .await
+    .expect("bootstrapped");
+    assert_eq!(launch.conversation_id.as_deref(), Some(resumed.as_str()));
 }

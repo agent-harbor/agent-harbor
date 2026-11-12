@@ -997,6 +997,11 @@ impl RemoteProxyClient {
         )
     }
 
+    /// The vouching server (the hub), as this client reaches it.
+    pub fn server_target(&self) -> &RestTarget {
+        &self.server
+    }
+
     /// This client's cache directory (one per vouching server).
     pub fn cache_dir(&self) -> &Path {
         &self.cache.dir

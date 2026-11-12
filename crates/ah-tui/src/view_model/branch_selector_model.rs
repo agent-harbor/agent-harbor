@@ -1,29 +1,34 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Branch Selector ViewModel
+//! The branch dialog as an instance of the picker
 //!
-//! This module provides the view model for the branch selector widget,
-//! part of the multi-repository support feature (Phase 4.5: Branch Management).
+//! This module is what the branch dialog of the task entry adds to the
+//! [picker](crate::view_model::picker) (`specs/TUI-PRD.md`, "Picker Dialog" and
+//! `specs/Task-Entry-TUI-PRD.md` §6.3.2): its items, its match field, its
+//! default order, what it disables and how its rows look. The filter, the
+//! highlight, the keys, the mouse and the drawing are the picker's.
 //!
-//! ## Features
-//!
-//! - Fuzzy search by branch name
-//! - Match highlighting for search results
-//! - Virtual scrolling for large branch lists
-//! - Branch state indicators (active, merged, stale)
-//! - Keyboard navigation with arrow keys
-//! - Ahead/behind count display (+N -M format)
-//!
-//! ## Architecture
-//!
-//! The branch selector uses the same MVVM pattern as other TUI components:
-//! - `BranchSelectorViewModel`: Presentation state and UI logic
-//! - `BranchDisplayItem`: Individual branch display information
-//! - Integration with `VcsRepo` for data fetching
+//! - **Items**: the selected repository's branches, one row each, with a state
+//!   icon, a marker on the checked-out branch, the ahead/behind counts and the
+//!   age of the tip commit. Remote-tracking branches are not offered.
+//! - **Match field**: the branch name.
+//! - **Default order**: the current branch, then the default branch, then
+//!   [`BranchSortOrder`] (most recent tip commit first by default).
+//! - **Disabled items**: in `in-place` working copy mode every branch but the
+//!   checked-out one, with the reason [`IN_PLACE_REASON`] (TPK-AREQ4).
+//! - **Choosing**: the item's id is the branch name; the dashboard sets the
+//!   draft's branch from it.
 
 use ah_repo::{VcsBranchInfo, VcsBranchState};
+use ratatui::style::Color;
 use std::time::SystemTime;
+
+use super::picker::{PickerItem, PickerOptions, PickerSegment, PickerViewModel};
+
+/// Why the other branches are disabled in `in-place` working copy mode
+/// (`specs/Task-Entry-TUI-PRD.md` §6.3.2, `specs/TUI-PRD.md` TPK-AREQ4).
+pub const IN_PLACE_REASON: &str = "in-place mode works on the checked-out branch";
 
 /// Display item for a single branch in the selector list
 #[derive(Debug, Clone, PartialEq)]
@@ -66,9 +71,6 @@ pub struct BranchDisplayItem {
 
     /// First line of the tip commit message
     pub tip_commit_message: Option<String>,
-
-    /// Match ranges for fuzzy search highlighting (start, end) pairs
-    pub match_ranges: Vec<(usize, usize)>,
 }
 
 /// Branch state mirroring `VcsBranchState` for display purposes.
@@ -164,9 +166,23 @@ impl BranchIcon {
             Self::Unknown => '?',
         }
     }
+
+    /// The colour of the icon: it carries the branch's state.
+    pub fn color(&self) -> Color {
+        match self {
+            Self::Default => Color::Green,
+            Self::Active => Color::Cyan,
+            Self::Merged => Color::Magenta,
+            Self::Stale => Color::Yellow,
+            Self::Protected => Color::Blue,
+            Self::Remote => Color::Gray,
+            Self::Unknown => Color::Gray,
+        }
+    }
 }
 
-/// Branch selector sort options
+/// The default order of the branch dialog (the current branch and then the
+/// default branch always lead).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BranchSortOrder {
     /// Sort by last commit time (most recent first)
@@ -176,761 +192,304 @@ pub enum BranchSortOrder {
     Alphabetical,
     /// Sort by state (active first, then merged, then stale)
     ByState,
-    /// Sort by relevance (when searching)
-    ByRelevance,
 }
 
-/// View model for the branch selector widget
-#[derive(Debug, Clone)]
-pub struct BranchSelectorViewModel {
-    /// Current search/filter query
-    pub search_query: String,
-
-    /// All available branches (unfiltered)
-    pub all_branches: Vec<BranchDisplayItem>,
-
-    /// Filtered and sorted list based on search query
-    pub filtered_branches: Vec<BranchDisplayItem>,
-
-    /// Index of the currently selected item in the filtered list
-    pub selected_index: usize,
-
-    /// First visible index for virtual scrolling
-    pub scroll_offset: usize,
-
-    /// Number of visible items (set by view based on terminal height)
-    pub visible_count: usize,
-
-    /// Current sort order
-    pub sort_order: BranchSortOrder,
-
-    /// Whether the selector is in loading state
-    pub is_loading: bool,
-
-    /// Error message to display (if any)
-    pub error_message: Option<String>,
-
-    /// Current branch name (for highlighting)
-    pub current_branch_name: Option<String>,
-
-    /// Repository ID this branch selector is associated with
-    pub repository_id: Option<String>,
-
-    /// Repository name for display in the modal title
-    pub repository_name: Option<String>,
-
-    /// Whether to show remote branches
-    pub show_remote_branches: bool,
-
-    /// Whether the branch selector is restricted to the current branch only.
-    /// This is set to `true` when the working copy mode is "in-place",
-    /// which means the agent works directly on the repository without isolation
-    /// and therefore cannot switch branches.
-    pub is_in_place_restricted: bool,
-
-    /// Hint message to display when the selector is in restricted mode.
-    /// Explains why branch selection is disabled and how to enable it.
-    pub restriction_hint: Option<String>,
+/// Format the ahead/behind counts as `+N -M`.
+fn format_ahead_behind(ahead: Option<usize>, behind: Option<usize>) -> Option<String> {
+    match (ahead, behind) {
+        (Some(ahead), Some(behind)) => Some(format!("+{ahead} -{behind}")),
+        (Some(ahead), None) => Some(format!("+{ahead}")),
+        (None, Some(behind)) => Some(format!("-{behind}")),
+        (None, None) => None,
+    }
 }
 
-impl Default for BranchSelectorViewModel {
-    fn default() -> Self {
-        Self {
-            search_query: String::new(),
-            all_branches: Vec::new(),
-            filtered_branches: Vec::new(),
-            selected_index: 0,
-            scroll_offset: 0,
-            visible_count: 10,
-            sort_order: BranchSortOrder::default(),
-            is_loading: false,
-            error_message: None,
-            current_branch_name: None,
-            repository_id: None,
-            repository_name: None,
-            show_remote_branches: false,
-            is_in_place_restricted: false,
-            restriction_hint: None,
+/// Convert a domain `Branch` (what `LocalBranchesEnumerator` returns, with all
+/// its metadata) to a display item. Also used by the branch creation dialog.
+pub fn display_item_from_domain_branch(branch: &ah_domain_types::Branch) -> BranchDisplayItem {
+    let state = match branch.state.as_str() {
+        "merged" => BranchState::Merged,
+        "stale" => BranchState::Stale,
+        "unknown" => BranchState::Unknown,
+        _ => BranchState::Active,
+    };
+    // The current, protected and default branches have their own icons; the
+    // others show their state, where an unknown one reads as active.
+    let icon = if branch.is_current {
+        BranchIcon::Active
+    } else if branch.is_protected {
+        BranchIcon::Protected
+    } else if branch.is_default {
+        BranchIcon::Default
+    } else {
+        match state {
+            BranchState::Merged => BranchIcon::Merged,
+            BranchState::Stale => BranchIcon::Stale,
+            _ => BranchIcon::Active,
         }
-    }
-}
-
-impl BranchSelectorViewModel {
-    /// Create a new branch selector view model
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Create view model from domain Branch objects (from ah_domain_types)
-    ///
-    /// This method accepts the rich `Branch` type returned by `LocalBranchesEnumerator`,
-    /// which includes all metadata (is_current, ahead/behind, timestamps, state).
-    pub fn from_domain_branches(
-        branches: Vec<ah_domain_types::Branch>,
-        repo_id: Option<&str>,
-        repo_name: Option<&str>,
-    ) -> Self {
-        let display_items: Vec<BranchDisplayItem> =
-            branches.iter().map(Self::domain_branch_to_display_item).collect();
-
-        // Find the current branch name from the branch data itself
-        let current_branch_name = branches.iter().find(|b| b.is_current).map(|b| b.name.clone());
-
-        let mut vm = Self {
-            all_branches: display_items.clone(),
-            filtered_branches: display_items,
-            current_branch_name,
-            repository_id: repo_id.map(String::from),
-            repository_name: repo_name.map(String::from),
-            ..Default::default()
-        };
-
-        vm.apply_sort();
-
-        // Try to select the current branch (the one that's checked out in git)
-        if let Some(ref current) = vm.current_branch_name {
-            if let Some(pos) = vm.filtered_branches.iter().position(|b| b.name == *current) {
-                vm.selected_index = pos;
-            }
-        }
-
-        vm
-    }
-
-    /// Convert domain Branch to BranchDisplayItem
-    fn domain_branch_to_display_item(branch: &ah_domain_types::Branch) -> BranchDisplayItem {
-        // Parse state from string
-        let state = match branch.state.as_str() {
-            "merged" => BranchState::Merged,
-            "stale" => BranchState::Stale,
-            "unknown" => BranchState::Unknown,
-            _ => BranchState::Active,
-        };
-
-        // Determine icon based on branch properties
-        let icon = if branch.is_current {
-            BranchIcon::Active
-        } else if branch.is_protected {
-            BranchIcon::Protected
-        } else if branch.is_default {
-            BranchIcon::Default
-        } else {
-            match state {
-                BranchState::Merged => BranchIcon::Merged,
-                BranchState::Stale => BranchIcon::Stale,
-                _ => BranchIcon::Active,
-            }
-        };
-
-        // Format ahead/behind display
-        let ahead_behind = match (branch.ahead_count, branch.behind_count) {
-            (Some(ahead), Some(behind)) => Some(format!("+{} -{}", ahead, behind)),
-            (Some(ahead), None) => Some(format!("+{}", ahead)),
-            (None, Some(behind)) => Some(format!("-{}", behind)),
-            (None, None) => None,
-        };
-
-        // Convert tip_commit_time from Unix timestamp to SystemTime
-        let tip_commit_time = branch
+    };
+    BranchDisplayItem {
+        name: branch.name.clone(),
+        is_current: branch.is_current,
+        is_default: branch.is_default,
+        is_protected: branch.is_protected,
+        icon,
+        state,
+        ahead_behind: format_ahead_behind(branch.ahead_count, branch.behind_count),
+        ahead_count: branch.ahead_count,
+        behind_count: branch.behind_count,
+        is_remote: false,
+        remote: None,
+        // Convert the tip commit time from a unix timestamp.
+        tip_commit_time: branch
             .tip_commit_time
-            .map(|ts| std::time::UNIX_EPOCH + std::time::Duration::from_secs(ts as u64));
-
-        BranchDisplayItem {
-            name: branch.name.clone(),
-            is_current: branch.is_current,
-            is_default: branch.is_default,
-            is_protected: branch.is_protected,
-            icon,
-            state,
-            ahead_behind,
-            ahead_count: branch.ahead_count,
-            behind_count: branch.behind_count,
-            is_remote: false,
-            remote: None,
-            tip_commit_time,
-            tip_commit_message: branch.tip_commit_message.clone(),
-            match_ranges: Vec::new(),
-        }
+            .map(|ts| std::time::UNIX_EPOCH + std::time::Duration::from_secs(ts as u64)),
+        tip_commit_message: branch.tip_commit_message.clone(),
     }
+}
 
-    /// Convert domain Branch to BranchDisplayItem (public accessor for other modules)
-    ///
-    /// This is a public wrapper around the private conversion function, allowing
-    /// other view models (like BranchCreationViewModel) to convert domain branches
-    /// to display items without duplicating the conversion logic.
-    pub fn domain_branch_to_display_item_public(
-        branch: &ah_domain_types::Branch,
-    ) -> BranchDisplayItem {
-        Self::domain_branch_to_display_item(branch)
-    }
-
-    /// Create view model from a list of VcsBranchInfo objects
-    pub fn from_branches(
-        branches: Vec<VcsBranchInfo>,
-        current_branch: Option<&str>,
-        repo_id: Option<&str>,
-        repo_name: Option<&str>,
-    ) -> Self {
-        let display_items: Vec<BranchDisplayItem> = branches
-            .into_iter()
-            .map(|branch| Self::vcs_branch_to_display_item(&branch, current_branch))
-            .collect();
-
-        let mut vm = Self {
-            all_branches: display_items.clone(),
-            filtered_branches: display_items,
-            current_branch_name: current_branch.map(String::from),
-            repository_id: repo_id.map(String::from),
-            repository_name: repo_name.map(String::from),
-            ..Default::default()
-        };
-
-        vm.apply_sort();
-
-        // Try to select the current branch
-        if let Some(current) = current_branch {
-            if let Some(pos) = vm.filtered_branches.iter().position(|b| b.name == current) {
-                vm.selected_index = pos;
-            }
-        }
-
-        vm
-    }
-
-    /// Create view model from simple branch name strings (fallback for basic usage)
-    pub fn from_branch_names(branch_names: Vec<String>, current_branch: Option<&str>) -> Self {
-        let display_items: Vec<BranchDisplayItem> = branch_names
-            .into_iter()
-            .map(|name| {
-                let is_current = current_branch.map(|c| c == name).unwrap_or(false);
-                BranchDisplayItem {
-                    name: name.clone(),
-                    is_current,
-                    is_default: name == "main" || name == "master",
-                    is_protected: false,
-                    icon: if is_current {
-                        BranchIcon::Active
-                    } else if name == "main" || name == "master" {
-                        BranchIcon::Default
-                    } else {
-                        BranchIcon::Active
-                    },
-                    state: BranchState::Active,
-                    ahead_behind: None,
-                    ahead_count: None,
-                    behind_count: None,
-                    is_remote: false,
-                    remote: None,
-                    tip_commit_time: None,
-                    tip_commit_message: None,
-                    match_ranges: Vec::new(),
-                }
-            })
-            .collect();
-
-        let mut vm = Self {
-            all_branches: display_items.clone(),
-            filtered_branches: display_items,
-            current_branch_name: current_branch.map(String::from),
-            ..Default::default()
-        };
-
-        vm.apply_sort();
-
-        // Try to select the current branch
-        if let Some(current) = current_branch {
-            if let Some(pos) = vm.filtered_branches.iter().position(|b| b.name == current) {
-                vm.selected_index = pos;
-            }
-        }
-
-        vm
-    }
-
-    /// Convert VcsBranchInfo to BranchDisplayItem
-    fn vcs_branch_to_display_item(
-        branch: &VcsBranchInfo,
-        current_branch: Option<&str>,
-    ) -> BranchDisplayItem {
-        let is_current =
-            current_branch.map(|c| c == branch.name).unwrap_or(false) || branch.is_current;
-        let state = BranchState::from(branch.state);
-
-        // Determine icon based on branch properties and state
-        let icon = Self::determine_icon(branch, is_current, state);
-
-        // Format ahead/behind display
-        let ahead_behind = match (branch.ahead_count, branch.behind_count) {
-            (Some(ahead), Some(behind)) => Some(format!("+{} -{}", ahead, behind)),
-            (Some(ahead), None) => Some(format!("+{}", ahead)),
-            (None, Some(behind)) => Some(format!("-{}", behind)),
-            (None, None) => None,
-        };
-
-        BranchDisplayItem {
-            name: branch.name.clone(),
-            is_current,
-            is_default: branch.is_default,
-            is_protected: branch.is_protected,
-            icon,
-            state,
-            ahead_behind,
-            ahead_count: branch.ahead_count,
-            behind_count: branch.behind_count,
-            is_remote: branch.is_remote,
-            remote: branch.remote.clone(),
-            tip_commit_time: branch.tip_commit_time,
-            tip_commit_message: branch.tip_commit_message.clone(),
-            match_ranges: Vec::new(),
-        }
-    }
-
-    /// Determine the appropriate icon for a branch
-    fn determine_icon(branch: &VcsBranchInfo, is_current: bool, state: BranchState) -> BranchIcon {
-        // Current branch takes priority
-        if is_current {
-            return BranchIcon::Active;
-        }
-
-        // Protected branches next
-        if branch.is_protected {
-            return BranchIcon::Protected;
-        }
-
-        // Default branch
-        if branch.is_default {
-            return BranchIcon::Default;
-        }
-
-        // Remote branches
-        if branch.is_remote {
-            return BranchIcon::Remote;
-        }
-
-        // State-based icons
+/// Convert a `VcsBranchInfo` to a display item. `current_branch` names the
+/// checked-out branch when the caller knows it better than the branch flags.
+pub fn display_item_from_vcs_branch(
+    branch: &VcsBranchInfo,
+    current_branch: Option<&str>,
+) -> BranchDisplayItem {
+    let is_current = current_branch.map(|c| c == branch.name).unwrap_or(false) || branch.is_current;
+    let state = BranchState::from(branch.state);
+    // The current branch takes priority, then protected, default and remote
+    // ones, then the state.
+    let icon = if is_current {
+        BranchIcon::Active
+    } else if branch.is_protected {
+        BranchIcon::Protected
+    } else if branch.is_default {
+        BranchIcon::Default
+    } else if branch.is_remote {
+        BranchIcon::Remote
+    } else {
         match state {
             BranchState::Active => BranchIcon::Active,
             BranchState::Merged => BranchIcon::Merged,
             BranchState::Stale => BranchIcon::Stale,
             BranchState::Unknown => BranchIcon::Unknown,
         }
+    };
+    BranchDisplayItem {
+        name: branch.name.clone(),
+        is_current,
+        is_default: branch.is_default,
+        is_protected: branch.is_protected,
+        icon,
+        state,
+        ahead_behind: format_ahead_behind(branch.ahead_count, branch.behind_count),
+        ahead_count: branch.ahead_count,
+        behind_count: branch.behind_count,
+        is_remote: branch.is_remote,
+        remote: branch.remote.clone(),
+        tip_commit_time: branch.tip_commit_time,
+        tip_commit_message: branch.tip_commit_message.clone(),
     }
+}
 
-    /// Determine the appropriate icon for an `ah_domain_types::Branch`.
-    ///
-    /// This is a public helper for use by other view models that work with the
-    /// domain types directly (e.g., updating draft cards when branches load).
-    pub fn determine_icon_for_branch(branch: &ah_domain_types::Branch) -> BranchIcon {
-        // Current branch takes priority
-        if branch.is_current {
-            return BranchIcon::Active;
-        }
-
-        // Protected branches next
-        if branch.is_protected {
-            return BranchIcon::Protected;
-        }
-
-        // Default branch
-        if branch.is_default {
-            return BranchIcon::Default;
-        }
-
-        // State-based icons
-        // SAFETY: BranchState::from_str is infallible (uses Infallible error type)
-        match branch.state.parse::<BranchState>().unwrap() {
-            BranchState::Active => BranchIcon::Active,
-            BranchState::Merged => BranchIcon::Merged,
-            BranchState::Stale => BranchIcon::Stale,
-            BranchState::Unknown => BranchIcon::Unknown,
-        }
+/// Determine the appropriate icon for an `ah_domain_types::Branch`.
+///
+/// The current branch takes priority, then protected, then default branches,
+/// then the branch's state. Public for the view models that work with the
+/// domain types directly (for example to update a draft card when branches
+/// load).
+pub fn determine_icon_for_branch(branch: &ah_domain_types::Branch) -> BranchIcon {
+    if branch.is_current {
+        return BranchIcon::Active;
     }
-
-    /// Set the search query and update filtered results
-    pub fn set_search_query(&mut self, query: &str) {
-        self.search_query = query.to_string();
-        self.apply_filter();
-        self.apply_sort();
-
-        // Reset selection to first item
-        self.selected_index = 0;
-        self.scroll_offset = 0;
+    if branch.is_protected {
+        return BranchIcon::Protected;
     }
-
-    /// Clear the search query
-    pub fn clear_search(&mut self) {
-        self.set_search_query("");
+    if branch.is_default {
+        return BranchIcon::Default;
     }
-
-    /// Apply the current filter to the branch list
-    fn apply_filter(&mut self) {
-        // Filter by remote setting first
-        let base_branches: Vec<_> = self
-            .all_branches
-            .iter()
-            .filter(|b| self.show_remote_branches || !b.is_remote)
-            .cloned()
-            .collect();
-
-        if self.search_query.is_empty() {
-            // No filter - show all (respecting remote setting)
-            self.filtered_branches = base_branches;
-            // Clear any match ranges
-            for item in &mut self.filtered_branches {
-                item.match_ranges.clear();
-            }
-        } else {
-            let query_lower = self.search_query.to_lowercase();
-
-            self.filtered_branches = base_branches
-                .iter()
-                .filter_map(|item| {
-                    // Check for match in branch name
-                    Self::fuzzy_match(&item.name, &query_lower).map(|(_, ranges)| {
-                        let mut display_item = item.clone();
-                        display_item.match_ranges = ranges;
-                        display_item
-                    })
-                })
-                .collect();
-        }
+    // `BranchState::from_str` is infallible (its error type is `Infallible`).
+    match branch.state.parse::<BranchState>().unwrap_or_default() {
+        BranchState::Active => BranchIcon::Active,
+        BranchState::Merged => BranchIcon::Merged,
+        BranchState::Stale => BranchIcon::Stale,
+        BranchState::Unknown => BranchIcon::Unknown,
     }
+}
 
-    /// Simple fuzzy matching that returns score and match ranges
-    fn fuzzy_match(text: &str, query: &str) -> Option<(i32, Vec<(usize, usize)>)> {
-        let text_lower = text.to_lowercase();
-
-        // Exact substring match scores highest
-        if let Some(pos) = text_lower.find(query) {
-            let ranges = vec![(pos, pos + query.len())];
-            return Some((100, ranges));
-        }
-
-        // Fuzzy character-by-character match
-        let mut score = 0;
-        let mut ranges = Vec::new();
-        let mut query_chars = query.chars().peekable();
-        let mut last_match_end: Option<usize> = None;
-
-        for (i, c) in text_lower.chars().enumerate() {
-            if let Some(&qc) = query_chars.peek() {
-                if c == qc {
-                    query_chars.next();
-                    score += 10;
-
-                    // Consecutive matches score bonus
-                    if last_match_end == Some(i) {
-                        score += 5;
-                        // Extend the last range
-                        if let Some((_, ref mut end)) = ranges.last_mut() {
-                            *end = i + 1;
-                        }
-                    } else {
-                        ranges.push((i, i + 1));
-                    }
-                    last_match_end = Some(i + 1);
-                }
-            }
-        }
-
-        // Only return if all query characters were matched
-        if query_chars.peek().is_none() {
-            Some((score, ranges))
-        } else {
-            None
-        }
+/// Format a tip commit time as a relative time string (`5m ago`).
+pub fn format_relative_time(time: Option<SystemTime>) -> String {
+    let Some(time) = time else {
+        return String::new();
+    };
+    let secs = SystemTime::now().duration_since(time).unwrap_or_default().as_secs();
+    if secs < 60 {
+        "just now".to_string()
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86400 {
+        format!("{}h ago", secs / 3600)
+    } else if secs < 604800 {
+        format!("{}d ago", secs / 86400)
+    } else if secs < 2592000 {
+        format!("{}w ago", secs / 604800)
+    } else if secs < 31536000 {
+        format!("{}mo ago", secs / 2592000)
+    } else {
+        format!("{}y ago", secs / 31536000)
     }
+}
 
-    /// Apply current sort order
-    fn apply_sort(&mut self) {
-        match self.sort_order {
-            BranchSortOrder::RecentFirst => {
-                // Current branch first, then default, then by commit time
-                self.filtered_branches.sort_by(|a, b| {
-                    match (a.is_current, b.is_current) {
-                        (true, false) => return std::cmp::Ordering::Less,
-                        (false, true) => return std::cmp::Ordering::Greater,
-                        _ => {}
-                    }
-                    match (a.is_default, b.is_default) {
-                        (true, false) => return std::cmp::Ordering::Less,
-                        (false, true) => return std::cmp::Ordering::Greater,
-                        _ => {}
-                    }
-                    // Sort by tip commit time (most recent first)
-                    b.tip_commit_time.cmp(&a.tip_commit_time)
-                });
-            }
-            BranchSortOrder::Alphabetical => {
-                // Current branch first, then default, then alphabetically
-                self.filtered_branches.sort_by(|a, b| {
-                    match (a.is_current, b.is_current) {
-                        (true, false) => return std::cmp::Ordering::Less,
-                        (false, true) => return std::cmp::Ordering::Greater,
-                        _ => {}
-                    }
-                    match (a.is_default, b.is_default) {
-                        (true, false) => return std::cmp::Ordering::Less,
-                        (false, true) => return std::cmp::Ordering::Greater,
-                        _ => {}
-                    }
-                    a.name.to_lowercase().cmp(&b.name.to_lowercase())
-                });
-            }
-            BranchSortOrder::ByState => {
-                // Current first, then default, then by state (active > merged > stale)
-                self.filtered_branches.sort_by(|a, b| {
-                    match (a.is_current, b.is_current) {
-                        (true, false) => return std::cmp::Ordering::Less,
-                        (false, true) => return std::cmp::Ordering::Greater,
-                        _ => {}
-                    }
-                    match (a.is_default, b.is_default) {
-                        (true, false) => return std::cmp::Ordering::Less,
-                        (false, true) => return std::cmp::Ordering::Greater,
-                        _ => {}
-                    }
-                    let state_order = |s: &BranchState| match s {
-                        BranchState::Active => 0,
-                        BranchState::Merged => 1,
-                        BranchState::Stale => 2,
-                        BranchState::Unknown => 3,
-                    };
-                    state_order(&a.state).cmp(&state_order(&b.state))
-                });
-            }
-            BranchSortOrder::ByRelevance => {
-                // Sort by match score when searching
-                self.filtered_branches.sort_by(|a, b| {
-                    match (a.is_current, b.is_current) {
-                        (true, false) => return std::cmp::Ordering::Less,
-                        (false, true) => return std::cmp::Ordering::Greater,
-                        _ => {}
-                    }
-                    let a_score: usize = a.match_ranges.iter().map(|(s, e)| e - s).sum();
-                    let b_score: usize = b.match_ranges.iter().map(|(s, e)| e - s).sum();
-                    b_score.cmp(&a_score)
-                });
-            }
-        }
-    }
-
-    /// Move selection up
-    pub fn select_previous(&mut self) {
-        if self.selected_index > 0 {
-            self.selected_index -= 1;
-            self.ensure_visible();
-        }
-    }
-
-    /// Move selection down
-    pub fn select_next(&mut self) {
-        if self.selected_index < self.filtered_branches.len().saturating_sub(1) {
-            self.selected_index += 1;
-            self.ensure_visible();
-        }
-    }
-
-    /// Jump to first item
-    pub fn select_first(&mut self) {
-        self.selected_index = 0;
-        self.scroll_offset = 0;
-    }
-
-    /// Jump to last item
-    pub fn select_last(&mut self) {
-        self.selected_index = self.filtered_branches.len().saturating_sub(1);
-        self.ensure_visible();
-    }
-
-    /// Page up (move up by visible_count)
-    pub fn page_up(&mut self) {
-        let jump = self.visible_count.saturating_sub(1);
-        self.selected_index = self.selected_index.saturating_sub(jump);
-        self.ensure_visible();
-    }
-
-    /// Page down (move down by visible_count)
-    pub fn page_down(&mut self) {
-        let jump = self.visible_count.saturating_sub(1);
-        self.selected_index =
-            (self.selected_index + jump).min(self.filtered_branches.len().saturating_sub(1));
-        self.ensure_visible();
-    }
-
-    /// Ensure the selected item is visible in the viewport
-    fn ensure_visible(&mut self) {
-        if self.selected_index < self.scroll_offset {
-            self.scroll_offset = self.selected_index;
-        } else if self.selected_index >= self.scroll_offset + self.visible_count {
-            self.scroll_offset = self.selected_index - self.visible_count + 1;
-        }
-    }
-
-    /// Get the currently selected branch item (if any)
-    pub fn get_selected(&self) -> Option<&BranchDisplayItem> {
-        self.filtered_branches.get(self.selected_index)
-    }
-
-    /// Get the name of the currently selected branch (if any)
-    pub fn get_selected_name(&self) -> Option<&str> {
-        self.get_selected().map(|item| item.name.as_str())
-    }
-
-    /// Get items visible in the current viewport for rendering
-    pub fn get_visible_items(&self) -> &[BranchDisplayItem] {
-        let start = self.scroll_offset;
-        let end = (self.scroll_offset + self.visible_count).min(self.filtered_branches.len());
-        &self.filtered_branches[start..end]
-    }
-
-    /// Toggle showing remote branches
-    pub fn toggle_remote_branches(&mut self) {
-        self.show_remote_branches = !self.show_remote_branches;
-        self.apply_filter();
-        self.apply_sort();
-
-        // Reset selection if out of bounds
-        if self.selected_index >= self.filtered_branches.len() {
-            self.selected_index = self.filtered_branches.len().saturating_sub(1);
-        }
-        self.ensure_visible();
-    }
-
-    /// Check if there are any branches
-    pub fn is_empty(&self) -> bool {
-        self.all_branches.is_empty()
-    }
-
-    /// Get the total count of all branches
-    pub fn total_count(&self) -> usize {
-        self.all_branches.len()
-    }
-
-    /// Get the count of filtered branches
-    pub fn filtered_count(&self) -> usize {
-        self.filtered_branches.len()
-    }
-
-    /// Set the visible count (called by view when terminal size changes)
-    pub fn set_visible_count(&mut self, count: usize) {
-        self.visible_count = count;
-        self.ensure_visible();
-    }
-
-    /// Update branches list (e.g., after refresh)
-    pub fn update_branches(&mut self, branches: Vec<VcsBranchInfo>) {
-        let current_selected_name = self.get_selected_name().map(String::from);
-
-        self.all_branches = branches
-            .into_iter()
-            .map(|branch| {
-                Self::vcs_branch_to_display_item(&branch, self.current_branch_name.as_deref())
+/// Put the branches into the dialog's default order: the current branch, then
+/// the default branch, then by `order`.
+pub fn sort_branches(items: &mut [BranchDisplayItem], order: BranchSortOrder) {
+    let state_rank = |state: &BranchState| match state {
+        BranchState::Active => 0,
+        BranchState::Merged => 1,
+        BranchState::Stale => 2,
+        BranchState::Unknown => 3,
+    };
+    items.sort_by(|a, b| {
+        // `false < true`, so compare reversed to lead with the flagged ones.
+        b.is_current
+            .cmp(&a.is_current)
+            .then_with(|| b.is_default.cmp(&a.is_default))
+            .then_with(|| match order {
+                BranchSortOrder::RecentFirst => b.tip_commit_time.cmp(&a.tip_commit_time),
+                BranchSortOrder::Alphabetical => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                BranchSortOrder::ByState => state_rank(&a.state).cmp(&state_rank(&b.state)),
             })
-            .collect();
+    });
+}
 
-        self.apply_filter();
-        self.apply_sort();
+/// What limits the choice of branch.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum BranchRestriction {
+    /// Any branch can be chosen.
+    #[default]
+    None,
+    /// `in-place` working copy mode: the agent works directly on the
+    /// repository, so only the checked-out branch can be chosen. `checked_out`
+    /// names it when the caller knows it by name; the branch flagged current
+    /// is the checked-out one as well.
+    InPlace {
+        /// The checked-out branch's name, if known.
+        checked_out: Option<String>,
+    },
+}
 
-        // Try to restore selection
-        if let Some(name) = current_selected_name {
-            if let Some(pos) = self.filtered_branches.iter().position(|b| b.name == name) {
-                self.selected_index = pos;
+impl BranchRestriction {
+    /// Whether `branch` is excluded by the restriction.
+    fn excludes(&self, branch: &BranchDisplayItem) -> bool {
+        match self {
+            BranchRestriction::None => false,
+            BranchRestriction::InPlace { checked_out } => {
+                !(branch.is_current || checked_out.as_deref() == Some(branch.name.as_str()))
             }
         }
-        self.ensure_visible();
     }
+}
 
-    /// Get display text for the modal title
-    pub fn get_title(&self) -> String {
-        if self.is_in_place_restricted {
-            "Branch Selection (In-Place Mode)".to_string()
-        } else if let Some(repo_name) = &self.repository_name {
-            format!("Select Branch — {}", repo_name)
-        } else {
-            "Select Branch".to_string()
-        }
+/// The picker item of a branch: the id and the only match field are the name;
+/// the row is the state icon, the name, a check mark on the current branch, the
+/// ahead/behind counts and the age of the tip commit. A branch the
+/// `restriction` excludes is disabled with the reason.
+pub fn branch_picker_item(
+    branch: &BranchDisplayItem,
+    restriction: &BranchRestriction,
+) -> PickerItem {
+    let mut item = PickerItem::new(branch.name.clone(), branch.name.clone()).with_leading(
+        PickerSegment::colored(branch.icon.as_char().to_string(), branch.icon.color()),
+    );
+    if branch.is_current {
+        item = item.with_trailing(PickerSegment::colored(" ✓", Color::Green));
     }
-
-    /// Configure the selector for in-place working copy mode.
-    ///
-    /// When the working copy mode is "in-place", the agent works directly on the
-    /// original repository without creating any isolated copy (worktree, cow-overlay, etc.).
-    /// This means the user can only work on the currently checked-out branch.
-    ///
-    /// This method restricts the branch list to show only the current branch and
-    /// sets a hint message explaining how to enable branch selection.
-    pub fn set_in_place_restricted(&mut self, current_branch: Option<&str>) {
-        self.is_in_place_restricted = true;
-        self.restriction_hint = Some(
-            "In-place mode works directly on your repository. \
-            To select a different branch, change 'Working Copy Mode' \
-            in Settings ( ⚙ ) to 'worktree', 'cow-overlay', etc."
-                .to_string(),
-        );
-
-        // Filter branches to only show the current branch
-        if let Some(current) = current_branch {
-            self.filtered_branches.retain(|b| b.is_current || b.name == current);
-            self.all_branches.retain(|b| b.is_current || b.name == current);
-        } else {
-            // If no current branch known, keep only branches marked as current
-            self.filtered_branches.retain(|b| b.is_current);
-            self.all_branches.retain(|b| b.is_current);
-        }
-
-        // Ensure selection is valid
-        self.selected_index = 0;
-        self.scroll_offset = 0;
+    if let Some(ahead_behind) = &branch.ahead_behind {
+        item = item.with_trailing(PickerSegment::muted(format!(" {ahead_behind}")));
     }
-
-    /// Format tip commit time as relative time string
-    pub fn format_relative_time(time: Option<SystemTime>) -> String {
-        let Some(time) = time else {
-            return String::new();
-        };
-
-        let now = SystemTime::now();
-        let duration = now.duration_since(time).unwrap_or_default();
-        let secs = duration.as_secs();
-
-        if secs < 60 {
-            "just now".to_string()
-        } else if secs < 3600 {
-            let mins = secs / 60;
-            format!("{}m ago", mins)
-        } else if secs < 86400 {
-            let hours = secs / 3600;
-            format!("{}h ago", hours)
-        } else if secs < 604800 {
-            let days = secs / 86400;
-            format!("{}d ago", days)
-        } else if secs < 2592000 {
-            let weeks = secs / 604800;
-            format!("{}w ago", weeks)
-        } else if secs < 31536000 {
-            let months = secs / 2592000;
-            format!("{}mo ago", months)
-        } else {
-            let years = secs / 31536000;
-            format!("{}y ago", years)
-        }
+    let age = format_relative_time(branch.tip_commit_time);
+    if !age.is_empty() {
+        item = item.with_trailing(PickerSegment::muted(format!(" ({age})")));
     }
+    if restriction.excludes(branch) {
+        item = item.disabled(IN_PLACE_REASON);
+    }
+    item
+}
+
+/// The options of the branch dialog. The title names the repository, or the
+/// in-place mode when that restricts the choice.
+pub fn branch_picker_options(
+    repository_name: Option<&str>,
+    restriction: &BranchRestriction,
+) -> PickerOptions {
+    let title = match (restriction, repository_name) {
+        (BranchRestriction::InPlace { .. }, _) => "Branch Selection (In-Place Mode)".to_string(),
+        (BranchRestriction::None, Some(name)) => format!("Select Branch — {name}"),
+        (BranchRestriction::None, None) => "Select Branch".to_string(),
+    };
+    PickerOptions {
+        placeholder: "Type to search branches...".to_string(),
+        loading_text: "Loading branches...".to_string(),
+        empty_text: "No branches found.".to_string(),
+        no_match_text: "No branches match your search.".to_string(),
+        extra_hints: vec![("Ctrl+N".to_string(), "New".to_string())],
+        header_action: Some(" + New ".to_string()),
+        ..PickerOptions::new(title)
+    }
+}
+
+/// The branch dialog over `items`, in the default order given by `order`.
+///
+/// Remote-tracking branches are left out (the dialog never offered them). The
+/// highlight starts on the first branch that can be chosen, which is the
+/// checked-out one.
+pub fn branch_picker(
+    mut items: Vec<BranchDisplayItem>,
+    order: BranchSortOrder,
+    repository_name: Option<&str>,
+    restriction: &BranchRestriction,
+) -> PickerViewModel {
+    items.retain(|branch| !branch.is_remote);
+    sort_branches(&mut items, order);
+    let picker_items: Vec<PickerItem> =
+        items.iter().map(|branch| branch_picker_item(branch, restriction)).collect();
+    let first_enabled = picker_items.iter().find(|item| item.is_enabled()).map(|i| i.id.clone());
+    let mut picker = PickerViewModel::new(
+        branch_picker_options(repository_name, restriction),
+        picker_items,
+    );
+    if let Some(id) = first_enabled {
+        picker.highlight_id(&id);
+    }
+    picker
+}
+
+/// The branch dialog over domain branches, as the dashboard loads them.
+pub fn branch_picker_from_domain_branches(
+    branches: &[ah_domain_types::Branch],
+    repository_name: Option<&str>,
+    restriction: &BranchRestriction,
+) -> PickerViewModel {
+    branch_picker(
+        branches.iter().map(display_item_from_domain_branch).collect(),
+        BranchSortOrder::default(),
+        repository_name,
+        restriction,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::view_model::picker::{PickerInput, PickerOutcome};
 
-    fn make_test_branch(name: &str, is_current: bool, is_default: bool) -> BranchDisplayItem {
+    fn branch(name: &str, is_current: bool, is_default: bool) -> BranchDisplayItem {
         BranchDisplayItem {
             name: name.to_string(),
             is_current,
             is_default,
             is_protected: false,
-            icon: if is_current {
-                BranchIcon::Active
-            } else if is_default {
+            icon: if is_default {
                 BranchIcon::Default
             } else {
                 BranchIcon::Active
@@ -943,11 +502,14 @@ mod tests {
             remote: None,
             tip_commit_time: Some(SystemTime::now()),
             tip_commit_message: None,
-            match_ranges: Vec::new(),
         }
     }
 
-    fn make_vcs_branch(name: &str, is_current: bool, is_default: bool) -> VcsBranchInfo {
+    fn ids(picker: &PickerViewModel) -> Vec<&str> {
+        picker.visible_items().map(|i| i.id.as_str()).collect()
+    }
+
+    fn vcs_branch(name: &str, is_current: bool, is_default: bool) -> VcsBranchInfo {
         VcsBranchInfo {
             name: name.to_string(),
             is_current,
@@ -966,143 +528,130 @@ mod tests {
     }
 
     #[test]
-    fn test_new_view_model() {
-        let vm = BranchSelectorViewModel::new();
-        assert!(vm.search_query.is_empty());
-        assert!(vm.all_branches.is_empty());
-        assert_eq!(vm.selected_index, 0);
-    }
-
-    #[test]
-    fn test_from_branches() {
-        let branches = vec![
-            make_vcs_branch("main", false, true),
-            make_vcs_branch("feature/test", true, false),
-            make_vcs_branch("develop", false, false),
-        ];
-
-        let vm = BranchSelectorViewModel::from_branches(
-            branches,
-            Some("feature/test"),
-            Some("repo-123"),
-            Some("my-repo"),
+    fn current_then_default_then_the_sort_order() {
+        let picker = branch_picker(
+            vec![
+                branch("aaa", false, false),
+                branch("bbb", true, false),
+                branch("ccc", false, true),
+            ],
+            BranchSortOrder::Alphabetical,
+            None,
+            &BranchRestriction::None,
         );
-
-        assert_eq!(vm.all_branches.len(), 3);
-        assert_eq!(vm.current_branch_name, Some("feature/test".to_string()));
-        assert_eq!(vm.repository_id, Some("repo-123".to_string()));
-        assert_eq!(vm.repository_name, Some("my-repo".to_string()));
-
-        // Current branch should be selected initially
-        assert_eq!(vm.get_selected_name(), Some("feature/test"));
+        assert_eq!(ids(&picker), vec!["bbb", "ccc", "aaa"]);
     }
 
     #[test]
-    fn test_from_branch_names() {
-        let names = vec![
-            "main".to_string(),
-            "develop".to_string(),
-            "feature".to_string(),
-        ];
-        let vm = BranchSelectorViewModel::from_branch_names(names, Some("develop"));
-
-        assert_eq!(vm.all_branches.len(), 3);
-        assert_eq!(vm.get_selected_name(), Some("develop"));
+    fn recent_first_orders_by_tip_commit_time() {
+        let now = SystemTime::now();
+        let mut old = branch("old", false, false);
+        old.tip_commit_time = Some(now - std::time::Duration::from_secs(1000));
+        let mut new = branch("new", false, false);
+        new.tip_commit_time = Some(now);
+        let picker = branch_picker(
+            vec![old, new],
+            BranchSortOrder::RecentFirst,
+            None,
+            &BranchRestriction::None,
+        );
+        assert_eq!(ids(&picker), vec!["new", "old"]);
     }
 
     #[test]
-    fn test_fuzzy_match_exact() {
-        let result = BranchSelectorViewModel::fuzzy_match("feature/new-ui", "new");
-        assert!(result.is_some());
-        let (score, ranges) = result.unwrap();
-        assert!(score >= 100); // Exact match scores high
-        assert_eq!(ranges, vec![(8, 11)]);
+    fn remote_tracking_branches_are_not_offered() {
+        let mut remote = branch("origin/main", false, false);
+        remote.is_remote = true;
+        let picker = branch_picker(
+            vec![branch("main", true, true), remote],
+            BranchSortOrder::default(),
+            None,
+            &BranchRestriction::None,
+        );
+        assert_eq!(ids(&picker), vec!["main"]);
     }
 
     #[test]
-    fn test_fuzzy_match_partial() {
-        let result = BranchSelectorViewModel::fuzzy_match("feature", "ftr");
-        assert!(result.is_some());
-        let (score, ranges) = result.unwrap();
-        assert!(score > 0);
-        assert!(!ranges.is_empty());
+    fn in_place_lists_the_other_branches_disabled_with_the_reason() {
+        let picker = branch_picker(
+            vec![
+                branch("main", true, true),
+                branch("develop", false, false),
+                branch("feature/x", false, false),
+            ],
+            BranchSortOrder::Alphabetical,
+            Some("repo"),
+            &BranchRestriction::InPlace {
+                checked_out: Some("main".to_string()),
+            },
+        );
+        assert_eq!(ids(&picker), vec!["main", "develop", "feature/x"]);
+        let reasons: Vec<Option<&str>> =
+            picker.visible_items().map(|i| i.disabled_reason.as_deref()).collect();
+        assert_eq!(
+            reasons,
+            vec![None, Some(IN_PLACE_REASON), Some(IN_PLACE_REASON)]
+        );
+        assert_eq!(picker.options().title, "Branch Selection (In-Place Mode)");
     }
 
     #[test]
-    fn test_fuzzy_match_no_match() {
-        let result = BranchSelectorViewModel::fuzzy_match("main", "xyz");
-        assert!(result.is_none());
+    fn in_place_uses_the_named_branch_when_none_is_flagged_current() {
+        let picker = branch_picker(
+            vec![branch("main", false, true), branch("develop", false, false)],
+            BranchSortOrder::Alphabetical,
+            None,
+            &BranchRestriction::InPlace {
+                checked_out: Some("develop".to_string()),
+            },
+        );
+        let enabled: Vec<&str> = picker
+            .items()
+            .iter()
+            .filter(|i| i.is_enabled())
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(enabled, vec!["develop"]);
+        // The highlight starts on the branch that can be chosen.
+        assert_eq!(picker.highlighted_item().unwrap().id, "develop");
     }
 
     #[test]
-    fn test_navigation() {
-        let mut vm = BranchSelectorViewModel::new();
-        vm.all_branches = vec![
-            make_test_branch("branch1", false, false),
-            make_test_branch("branch2", false, false),
-            make_test_branch("branch3", false, false),
-        ];
-        vm.filtered_branches = vm.all_branches.clone();
-        vm.visible_count = 10;
-
-        assert_eq!(vm.selected_index, 0);
-
-        vm.select_next();
-        assert_eq!(vm.selected_index, 1);
-
-        vm.select_next();
-        assert_eq!(vm.selected_index, 2);
-
-        vm.select_next(); // Should stay at 2 (end of list)
-        assert_eq!(vm.selected_index, 2);
-
-        vm.select_previous();
-        assert_eq!(vm.selected_index, 1);
-
-        vm.select_first();
-        assert_eq!(vm.selected_index, 0);
-
-        vm.select_last();
-        assert_eq!(vm.selected_index, 2);
+    fn in_place_without_a_known_checked_out_branch_disables_every_branch() {
+        let mut picker = branch_picker(
+            vec![branch("main", false, true), branch("develop", false, false)],
+            BranchSortOrder::Alphabetical,
+            None,
+            &BranchRestriction::InPlace { checked_out: None },
+        );
+        assert!(picker.items().iter().all(|i| !i.is_enabled()));
+        assert_eq!(picker.handle(PickerInput::Activate), PickerOutcome::Refused);
     }
 
     #[test]
-    fn test_filter() {
-        let mut vm = BranchSelectorViewModel::new();
-        vm.all_branches = vec![
-            make_test_branch("feature/login", false, false),
-            make_test_branch("main", false, true),
-            make_test_branch("feature/signup", false, false),
-        ];
-        vm.filtered_branches = vm.all_branches.clone();
-
-        vm.set_search_query("feature");
-        assert_eq!(vm.filtered_count(), 2); // "feature/login" and "feature/signup"
-
-        vm.clear_search();
-        assert_eq!(vm.filtered_count(), 3);
+    fn title_names_the_repository() {
+        assert_eq!(
+            branch_picker_options(None, &BranchRestriction::None).title,
+            "Select Branch"
+        );
+        assert_eq!(
+            branch_picker_options(Some("my-repo"), &BranchRestriction::None).title,
+            "Select Branch — my-repo"
+        );
     }
 
     #[test]
-    fn test_current_branch_sort_priority() {
-        let mut vm = BranchSelectorViewModel::new();
-        vm.all_branches = vec![
-            make_test_branch("aaa", false, false),
-            make_test_branch("bbb", true, false), // current
-            make_test_branch("ccc", false, true), // default
-        ];
-        vm.filtered_branches = vm.all_branches.clone();
-        vm.sort_order = BranchSortOrder::Alphabetical;
-        vm.apply_sort();
-
-        // Current should be first
-        assert_eq!(vm.filtered_branches[0].name, "bbb");
-        // Default should be second
-        assert_eq!(vm.filtered_branches[1].name, "ccc");
+    fn the_row_shows_the_checked_out_marker_ahead_behind_and_age() {
+        let mut current = branch("main", true, true);
+        current.ahead_behind = Some("+2 -1".to_string());
+        current.tip_commit_time = Some(SystemTime::now() - std::time::Duration::from_secs(300));
+        let item = branch_picker_item(&current, &BranchRestriction::None);
+        let trailing: Vec<&str> = item.trailing.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(trailing, vec![" ✓", " +2 -1", " (5m ago)"]);
     }
 
     #[test]
-    fn test_icon_display() {
+    fn icons_have_glyphs() {
         assert_eq!(BranchIcon::Default.as_char(), '*');
         assert_eq!(BranchIcon::Active.as_char(), '○');
         assert_eq!(BranchIcon::Merged.as_char(), '✓');
@@ -1111,153 +660,28 @@ mod tests {
     }
 
     #[test]
-    fn test_get_visible_items() {
-        let mut vm = BranchSelectorViewModel::new();
-        vm.all_branches = (0..20)
-            .map(|i| make_test_branch(&format!("branch{}", i), false, false))
-            .collect();
-        vm.filtered_branches = vm.all_branches.clone();
-        vm.visible_count = 5;
-        vm.scroll_offset = 3;
-
-        let visible = vm.get_visible_items();
-        assert_eq!(visible.len(), 5);
-        assert_eq!(visible[0].name, "branch3");
-        assert_eq!(visible[4].name, "branch7");
-    }
-
-    #[test]
-    fn test_toggle_remote_branches() {
-        let mut vm = BranchSelectorViewModel::new();
-        let mut remote_branch = make_test_branch("origin/main", false, false);
-        remote_branch.is_remote = true;
-
-        vm.all_branches = vec![
-            make_test_branch("main", false, true),
-            remote_branch,
-            make_test_branch("develop", false, false),
-        ];
-        vm.filtered_branches = vm.all_branches.clone();
-        vm.show_remote_branches = false;
-        vm.apply_filter();
-
-        // Without remote branches
-        assert_eq!(vm.filtered_count(), 2);
-
-        vm.toggle_remote_branches();
-
-        // With remote branches
-        assert_eq!(vm.filtered_count(), 3);
-    }
-
-    #[test]
-    fn test_format_relative_time() {
+    fn format_relative_time_buckets() {
         let now = SystemTime::now();
-
-        // Just now
-        assert_eq!(
-            BranchSelectorViewModel::format_relative_time(Some(now)),
-            "just now"
-        );
-
-        // Minutes ago
-        let mins_ago = now - std::time::Duration::from_secs(300);
-        assert_eq!(
-            BranchSelectorViewModel::format_relative_time(Some(mins_ago)),
-            "5m ago"
-        );
-
-        // Hours ago
-        let hours_ago = now - std::time::Duration::from_secs(7200);
-        assert_eq!(
-            BranchSelectorViewModel::format_relative_time(Some(hours_ago)),
-            "2h ago"
-        );
-
-        // Days ago
-        let days_ago = now - std::time::Duration::from_secs(172800);
-        assert_eq!(
-            BranchSelectorViewModel::format_relative_time(Some(days_ago)),
-            "2d ago"
-        );
-
-        // None
-        assert_eq!(BranchSelectorViewModel::format_relative_time(None), "");
+        assert_eq!(format_relative_time(Some(now)), "just now");
+        let ago = |secs| Some(now - std::time::Duration::from_secs(secs));
+        assert_eq!(format_relative_time(ago(300)), "5m ago");
+        assert_eq!(format_relative_time(ago(7200)), "2h ago");
+        assert_eq!(format_relative_time(ago(172800)), "2d ago");
+        assert_eq!(format_relative_time(None), "");
     }
 
     #[test]
-    fn test_get_title() {
-        let mut vm = BranchSelectorViewModel::new();
-        assert_eq!(vm.get_title(), "Select Branch");
-
-        vm.repository_name = Some("my-repo".to_string());
-        assert_eq!(vm.get_title(), "Select Branch — my-repo");
-
-        // In-place restricted mode overrides the title
-        vm.is_in_place_restricted = true;
-        assert_eq!(vm.get_title(), "Branch Selection (In-Place Mode)");
+    fn vcs_branches_pick_their_icons_by_priority() {
+        let item = display_item_from_vcs_branch(&vcs_branch("main", false, true), Some("feature"));
+        assert_eq!(item.icon, BranchIcon::Default);
+        let item =
+            display_item_from_vcs_branch(&vcs_branch("feature", false, false), Some("feature"));
+        assert!(item.is_current);
+        assert_eq!(item.icon, BranchIcon::Active);
     }
 
     #[test]
-    fn test_set_in_place_restricted() {
-        let mut vm = BranchSelectorViewModel::new();
-        vm.all_branches = vec![
-            make_test_branch("main", true, true),
-            make_test_branch("develop", false, false),
-            make_test_branch("feature/x", false, false),
-        ];
-        vm.filtered_branches = vm.all_branches.clone();
-
-        // Initial state
-        assert!(!vm.is_in_place_restricted);
-        assert!(vm.restriction_hint.is_none());
-        assert_eq!(vm.filtered_count(), 3);
-
-        // Set in-place restriction with a specific current branch
-        vm.set_in_place_restricted(Some("main"));
-
-        // Should now be restricted
-        assert!(vm.is_in_place_restricted);
-        assert!(vm.restriction_hint.is_some());
-        assert!(vm.restriction_hint.as_ref().unwrap().contains("In-place mode"));
-        assert!(vm.restriction_hint.as_ref().unwrap().contains("Settings"));
-
-        // Should only show branches that are current or match the specified name
-        assert_eq!(vm.filtered_count(), 1);
-        assert_eq!(vm.filtered_branches[0].name, "main");
-
-        // Selection should be reset
-        assert_eq!(vm.selected_index, 0);
-        assert_eq!(vm.scroll_offset, 0);
-    }
-
-    #[test]
-    fn test_set_in_place_restricted_with_is_current_flag() {
-        let mut vm = BranchSelectorViewModel::new();
-
-        // Create branches where is_current is set on "develop" branch
-        let mut develop = make_test_branch("develop", true, false);
-        develop.is_current = true;
-
-        vm.all_branches = vec![
-            make_test_branch("main", false, true),
-            develop,
-            make_test_branch("feature/x", false, false),
-        ];
-        vm.filtered_branches = vm.all_branches.clone();
-
-        // Set in-place restriction without specifying current branch name
-        // It should use the is_current flag
-        vm.set_in_place_restricted(None);
-
-        assert!(vm.is_in_place_restricted);
-        // Only the branch with is_current=true should remain
-        assert_eq!(vm.filtered_count(), 1);
-        assert_eq!(vm.filtered_branches[0].name, "develop");
-    }
-
-    #[test]
-    fn test_branch_state_from_vcs() {
+    fn branch_state_from_vcs() {
         assert_eq!(
             BranchState::from(VcsBranchState::Active),
             BranchState::Active
@@ -1269,6 +693,10 @@ mod tests {
         assert_eq!(BranchState::from(VcsBranchState::Stale), BranchState::Stale);
         assert_eq!(
             BranchState::from(VcsBranchState::Unknown),
+            BranchState::Unknown
+        );
+        assert_eq!(
+            "bogus".parse::<BranchState>().unwrap(),
             BranchState::Unknown
         );
     }

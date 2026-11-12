@@ -9,7 +9,7 @@
     "license": {
       "name": "Apache-2.0"
     },
-    "version": "0.6.16"
+    "version": "0.6.17"
   },
   "servers": [
     {
@@ -3933,6 +3933,30 @@
           "child_processes"
         ]
       },
+      "AmbiguousSessionReference": {
+        "type": "object",
+        "description": "The body of the `409` answer to a reference that names more than one\nsession (SH-AREQ7): every candidate, so a client can list them.",
+        "required": [
+          "code",
+          "message",
+          "candidates"
+        ],
+        "properties": {
+          "candidates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionReferenceCandidate"
+            }
+          },
+          "code": {
+            "type": "string",
+            "description": "Always [`AMBIGUOUS_SESSION_REFERENCE_CODE`]."
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
       "AnalyticsCounter": {
         "type": "object",
         "description": "A summable analytics counter row at the requested scope (Session-Analytics M5).",
@@ -6812,6 +6836,13 @@
               "type": "string"
             }
           },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session's name (`--name`, `specs/Session-Handles.md` SH-AREQ2):\na slug unique among the live sessions of its scope. Without one the\nsession is given a generated name (SH-AREQ3). A name a live session\nholds is refused with `409` naming that session, unless `replace`."
+          },
           "output": {
             "oneOf": [
               {
@@ -6840,6 +6871,10 @@
           "prompt": {
             "type": "string",
             "description": "The prompt/instruction for this session"
+          },
+          "replace": {
+            "type": "boolean",
+            "description": "Take the name over from the live session holding it (`--replace`,\nSH-AREQ5). That session keeps running and keeps the name in its\nrecord, marked superseded."
           },
           "role": {
             "type": [
@@ -7418,6 +7453,20 @@
             "type": "string"
           }
         }
+      },
+      "DeleteSessionRequest": {
+        "type": "object",
+        "description": "The optional body of `DELETE /api/v1/sessions/{id}`, which cancels a\nsession and deletes it. Deleting is the only way to abandon a session; a\nrequest with no body, an empty body or no `reason` deletes it without one.",
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the session is deleted. When the session is a sub-session, the\nagent that launched it is told this text, quoted and labelled as\nunverified (the server does not check who sent it), in the\nsub-session's `session.finished` notification (one line of at most 300\ncharacters). A blank reason is none."
+          }
+        },
+        "additionalProperties": false
       },
       "DeleteSnapshotResponse": {
         "type": "object",
@@ -8880,7 +8929,7 @@
               "string",
               "null"
             ],
-            "description": "Provenance of the enrollment that put this executor in the fleet:\n`\"operator\"` for a row a human installed with `ah enroll install`\n(Executor-Enrollment.md §2.3), `\"auto\"` for one the signed-in user's\nper-user daemon enrolled on their behalf (§2.4).\n\n§2.4.4 makes the distinction load-bearing for display: an `auto`\nexecutor going offline is the expected outcome of closing a laptop,\nwhile an `operator` executor's disappearance is an operator alert. A\nfleet view that cannot tell them apart cannot present either honestly.\n\nAbsent when the server has no durable evidence either way (the\nin-memory host-registry rows, which predate enrollment provenance)."
+            "description": "Provenance of the enrollment that put this executor in the fleet:\n`\"operator\"` for a row a human installed with the unattended `ah login`\n(Executor-Enrollment.md §2.3), `\"auto\"` for one the signed-in user's\nper-user daemon enrolled on their behalf (§2.4).\n\n§2.4.4 makes the distinction load-bearing for display: an `auto`\nexecutor going offline is the expected outcome of closing a laptop,\nwhile an `operator` executor's disappearance is an operator alert. A\nfleet view that cannot tell them apart cannot present either honestly.\n\nAbsent when the server has no durable evidence either way (the\nin-memory host-registry rows, which predate enrollment provenance)."
           },
           "tenantId": {
             "type": [
@@ -10508,6 +10557,15 @@
               "null"
             ]
           },
+          "offset": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Where in the list the page starts, from 0, in place of `page`. Lets a\nreader start a page inside the one before, to see whether the list\nmoved between its requests.",
+            "minimum": 0
+          },
           "org_id": {
             "type": [
               "string",
@@ -11214,6 +11272,17 @@
           "agent": {
             "$ref": "#/components/schemas/AgentSoftware",
             "description": "The agent software (`agent.agent.software`)."
+          },
+          "handle": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionHandleView",
+                "description": "The session's handle ([`Session::handle`], SH-AREQ6), when it has one."
+              }
+            ]
           },
           "host": {
             "type": [
@@ -12872,7 +12941,7 @@
       },
       "ManagerRequest": {
         "type": "object",
-        "description": "Per-task Manager Agent autonomy surface, carried on\n[`CreateTaskRequest::manager`].\n\nMirrors the `[manager]` config section / the `--auto-answer` CLI flag: it\ncarries the resolved set of categories Agent Harbor may answer automatically\n(via the Manager) instead of asking a human. Compiled server-side into the\nManager's `ConsentBoundary` (`questions`/`permissions` →\n`allow_answer_blocking`; `feedback` → `allow_async_feedback`;\n`product-decisions` → `allow_product_decision`; `allow_continue` always\ntrue). Omitting `autoAnswer` (serde default → empty) means \"no explicit set\non this surface\", so the engine-derived default applies.\n\n## Example JSON\n```json\n{ \"autoAnswer\": [\"questions\", \"permissions\"] }\n```",
+        "description": "Per-task Manager Agent autonomy surface, carried on\n[`CreateTaskRequest::manager`].\n\nMirrors the `[manager]` config section / the `--auto-answer` CLI flag: it\ncarries the resolved set of categories Agent Harbor may answer automatically\n(via the Manager) instead of asking a human. Compiled server-side into the\nManager's `ConsentBoundary` (`questions` → `allow_answer_blocking`;\n`permissions` → `allow_answer_permission`; `feedback` → `allow_async_feedback`;\n`product-decisions` → `allow_product_decision`; `allow_continue` always\ntrue). Omitting `autoAnswer` (serde default → empty) means \"no explicit set\non this surface\", so the engine-derived default applies.\n\n## Example JSON\n```json\n{ \"autoAnswer\": [\"questions\", \"permissions\"] }\n```",
         "properties": {
           "autoAnswer": {
             "type": "array",
@@ -14017,6 +14086,16 @@
             "description": "Feedback status (e.g., \"pending\", \"responded\")."
           }
         }
+      },
+      "PermissionOptionKind": {
+        "type": "string",
+        "description": "The kind of an option a permission gate offers, as ACP's\n[`PermissionOptionKind`](https://agentclientprotocol.com/protocol/tool-calls#permission-options)\nnames it. Answering a gate maps the answer onto these\n(`specs/Agent-Question-Automation.md` § \"Answering a permission gate\").",
+        "enum": [
+          "allow_once",
+          "allow_always",
+          "reject_once",
+          "reject_always"
+        ]
       },
       "PinnedSandboxProfile": {
         "type": "object",
@@ -16578,6 +16657,17 @@
                   }
                 ]
               },
+              "handle": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/SessionHandleView",
+                    "description": "The session's handle, the name it is quoted by\n(`specs/Session-Handles.md` SH-AREQ1, SH-AREQ6): `<qualifier>:<name>`\nin `display`. A child session shows its parent's handle followed by\n`.<suffix>`. Absent for a session written before handles existed, and\nfrom a server that predates them."
+                  }
+                ]
+              },
               "headSnapshot": {
                 "oneOf": [
                   {
@@ -16760,6 +16850,13 @@
         "type": "object",
         "description": "Event-derived session metadata shared by show, list and REST clients.",
         "properties": {
+          "agent_upgrade_failed": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session is `running` and its runner aborted the preparation of an\nagent upgrade for this reason (a code such as `quit-unknown` or\n`composer-not-cleared`; never `input`, which the runner retries by\nitself). Clients show it as `failed (<reason>)`. The daemon clears it\nwhen it asks the runner again, which it does only when the pending\nchange changed or someone ran `ah upgrade`. Absent otherwise and from\nservers that predate it."
+          },
           "agent_upgrade_pending": {
             "type": "boolean",
             "description": "The session is `running`, and a new launch of its agent would run\nanother executable than the one it runs (usually a newer build): an\nagent upgrade is pending.\nThe new version is not carried (the daemon judges this without\nrunning anything the session recorded); clients show it as `pending\nagent <reported version>→?`. Absent (false) otherwise, when nothing\ntells what the session's agent runs, and from servers that predate it."
@@ -16785,6 +16882,34 @@
                 "description": "The session's prompt-cache warmth estimate\n(`specs/Inbox-Prioritization.md` § \"Cache Warmth\"), present once the\nserver has observed anything to estimate it from. Clients count down\nfrom its `deadline` locally; the server publishes a `cache_warmth` SSE\nevent when its state or deadline changes."
               }
             ]
+          },
+          "checkpoint_blockers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Why the session is not at a safe checkpoint (`turn_running`,\n`tool_execution`, `sub_agent`, `menu`, `dialog`, `question`,\n`unobservable:<class>`); empty when it is one. Published by every\nrunner as `session.activity.checkpoint`\n(`specs/Live-Upgrades.md` § Safe checkpoint). Absent from a runner that\npredates it: the checkpoint is then unknown, never reached."
+          },
+          "checkpoint_reported_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the runner published that report (epoch milliseconds, the event's\ntime). A report older than the staleness bound is unknown: the runner\nmay have died or been replaced by one that publishes none.",
+            "minimum": 0
+          },
+          "checkpoint_since": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the checkpoint condition began to hold, in epoch milliseconds of\nthe runner's clock. The 5 s quiet period counts from here.",
+            "minimum": 0
           },
           "contextReconstruction": {
             "type": [
@@ -16832,7 +16957,7 @@
               "string",
               "null"
             ],
-            "description": "The session's activity state (`specs/Session-Activity-States.md`\n§ States): `idle`, `working`, `waiting_on_background`,\n`waiting_on_operator` or `ended`. Absent when nothing the session\nrecorded decides it; a consumer then falls back to `awaiting_input`,\nwhich stays the needs-input predicate (`state = waiting_on_operator`)."
+            "description": "The session's activity state (`specs/Session-Activity-States.md`\n§ States): `idle`, `working`, `waiting_on_background`,\n`waiting_on_operator`, `stopped`, `interrupted` or `ended`. A session\nwhose status is `stopped` or `interrupted` keeps an open wait as\n`waiting_on_operator`, and reads as the status only without one; it is\nnever `ended` (§ A stop or a lost execution does not end a session).\nAbsent when nothing the session\nrecorded decides it; a consumer then falls back to `awaiting_input`,\nwhich stays the needs-input predicate (`state = waiting_on_operator`)."
           },
           "state_counts": {
             "type": [
@@ -16863,7 +16988,7 @@
               "string",
               "null"
             ],
-            "description": "What decided `state`: `claude-task-ledger`, `turn-end-hook`,\n`native-question`, `session-status` (the session's terminal status) or\n`legacy-park` (a recorder that predates the state, read from its park)."
+            "description": "What decided `state`: `claude-task-ledger`, `turn-end-hook`,\n`native-question`, `session-status` (the session's status: `stopped`,\n`interrupted` or `ended`) or\n`legacy-park` (a recorder that predates the state, read from its park)."
           },
           "state_unobservable": {
             "type": [
@@ -16909,6 +17034,53 @@
             "format": "int64",
             "description": "Unix timestamp.",
             "minimum": 0
+          }
+        }
+      },
+      "SessionAgentCacheReportEvent": {
+        "type": "object",
+        "description": "The agent's own report of its main conversation's prompt cache: Claude\nCode's status-line `prompt_cache` object (2.1.251 and later,\n<https://code.claude.com/docs/en/statusline#prompt-cache-fields>), as Agent\nHarbor's status-line command forwards it. The session's warmth estimate\ntakes it over every other source while no later main-conversation request\nwas made.",
+        "required": [
+          "warm",
+          "timestamp"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`prompt_cache.expires_at`, Unix seconds; absent when the agent's last\nresponse reported no cache tokens.",
+            "minimum": 0
+          },
+          "recache_tokens_if_cold": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`prompt_cache.recache_tokens_if_cold`.",
+            "minimum": 0
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the agent reported it, Unix milliseconds.",
+            "minimum": 0
+          },
+          "ttl_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`prompt_cache.ttl` in seconds (`\"5m\"` is 300, `\"1h\"` 3600).",
+            "minimum": 0
+          },
+          "warm": {
+            "type": "boolean",
+            "description": "`prompt_cache.warm`: the cached prefix is within its lifetime."
           }
         }
       },
@@ -16997,6 +17169,17 @@
             "type": "string",
             "description": "Human-readable label (required)."
           },
+          "permission": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PermissionOptionKind",
+                "description": "The ACP permission kind the option was offered as, set only on the\noptions of a permission gate (an ACP `session/request_permission`).\nA question whose options carry it is a permission gate\n(`specs/Agent-Question-Automation.md` § \"Answering a permission gate\")."
+              }
+            ]
+          },
           "preview": {
             "type": [
               "string",
@@ -17010,6 +17193,63 @@
               "null"
             ],
             "description": "Optional recommendation hint."
+          }
+        }
+      },
+      "SessionAgentSessionReportEvent": {
+        "type": "object",
+        "description": "What a coding agent reported about its own session (Claude Code's status\nline, forwarded by `ah agent status-line`): its native session id, which\na `--resume` keeps, so the sessions of one resumed conversation can be\nfound (`specs/LLM-Request-Capture.md` LRC-AREQ2, lineage total), and the\nagent's own running total, the cost popup's cross-check (§ What can be\ntrusted: \"A cross-check only\"). Never a figure the ledger counts.",
+        "required": [
+          "agent",
+          "nativeSessionId",
+          "timestamp"
+        ],
+        "properties": {
+          "agent": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The agent (`claude`). UTF-8."
+          },
+          "nativeSessionId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The agent's own session id (Claude Code's `session_id`). UTF-8."
+          },
+          "resumed": {
+            "type": "boolean",
+            "description": "Whether the session's agent was launched to resume an earlier\nconversation (Claude Code's `--resume` or `--continue`), as the\nrecorder that records the report knows from the launch; a lineage that\nfinds no earlier session is then partial, not empty."
+          },
+          "source": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Where the native session id came from:\n[`AGENT_SESSION_REPORT_SOURCE_STATUS_LINE`] (the agent's status-line\ninput), [`AGENT_SESSION_REPORT_SOURCE_SESSION_FILE`] (the header of a\nsession file the recorder's watcher read) or\n[`AGENT_SESSION_REPORT_SOURCE_LAUNCH_ARGUMENTS`] (the recorded launch's\nown arguments, which name the session they continue). UTF-8; empty\nwhen unknown. Appended last; this variant is in no fleet pin's golden."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the agent reported it, Unix milliseconds.",
+            "minimum": 0
+          },
+          "totalCostMicroUsd": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The agent's running total for its session, in millionths of a US\ndollar (Claude Code's `cost.total_cost_usd`); `None` when it reported\nnone.",
+            "minimum": 0
           }
         }
       },
@@ -19298,6 +19538,98 @@
               }
             ],
             "description": "Badge attribution: the patch id of the commit the preceding\n`SessionGitCommitAttributed` named. Appended last so every earlier SSZ\nunion index is unchanged; a reader that does not know it drops it and\nkeeps the commit."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionAgentCacheReportEvent",
+                "description": "The agent reported its main conversation's prompt cache (Claude\nCode's status line). Appended last so every earlier SSZ union index\nis unchanged; a reader that does not know it drops it."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "agent_cache_report"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "The agent reported its main conversation's prompt cache (Claude\nCode's status line). Appended last so every earlier SSZ union index\nis unchanged; a reader that does not know it drops it."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionLlmUsageEvent",
+                "description": "One usage record: the provider's usage of one LLM request, in every\nproxy mode (`specs/LLM-Request-Capture.md` LRC-AREQ1). Appended last\nso every earlier SSZ union index is unchanged; a reader that does not\nknow it drops it."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "llm_usage"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "One usage record: the provider's usage of one LLM request, in every\nproxy mode (`specs/LLM-Request-Capture.md` LRC-AREQ1). Appended last\nso every earlier SSZ union index is unchanged; a reader that does not\nknow it drops it."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionAgentSessionReportEvent",
+                "description": "The agent's own report of its session: its native session id and its\nrunning total (LRC-AREQ2 lineage, the cost popup's cross-check).\nAppended last so every earlier SSZ union index is unchanged."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "agent_session_report"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "The agent's own report of its session: its native session id and its\nrunning total (LRC-AREQ2 lineage, the cost popup's cross-check).\nAppended last so every earlier SSZ union index is unchanged."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionLlmUsageTimingEvent",
+                "description": "The first-usage time of the `LlmUsage` record that follows it on the\nrunner's task-manager connection, which the record's shipped layout\ncannot carry ([`SessionLlmUsageEvent::first_usage_at_ms`] is\nJSON-only). A carrier of that connection's protocol, never a stored or\nserved event: the runner sends it in a `SessionEventSeq` frame of\nsequence number 0, which every reader that predates it drops\nunread as a duplicate (`ah_core::task_manager_wire::USAGE_TIMING_CARRIER_SEQ`;\n`specs/Daemon-Hot-Upgrades.md` § Daemon Recording Aggregator), and a\nreader of this build folds into the record that follows\n([`UsageTimingFold`]). Appended last so every earlier SSZ union index\nis unchanged."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "llm_usage_timing"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "The first-usage time of the `LlmUsage` record that follows it on the\nrunner's task-manager connection, which the record's shipped layout\ncannot carry ([`SessionLlmUsageEvent::first_usage_at_ms`] is\nJSON-only). A carrier of that connection's protocol, never a stored or\nserved event: the runner sends it in a `SessionEventSeq` frame of\nsequence number 0, which every reader that predates it drops\nunread as a duplicate (`ah_core::task_manager_wire::USAGE_TIMING_CARRIER_SEQ`;\n`specs/Daemon-Hot-Upgrades.md` § Daemon Recording Aggregator), and a\nreader of this build folds into the record that follows\n([`UsageTimingFold`]). Appended last so every earlier SSZ union index\nis unchanged."
           }
         ]
       },
@@ -20061,6 +20393,39 @@
           }
         }
       },
+      "SessionHandleView": {
+        "type": "object",
+        "description": "A session's handle as the API shows it (SH-AREQ6).\n\n`display` is always the full form, `<qualifier>:<name>`: a client that\nknows it shows sessions of one scope only may shorten it to `@<name>`.\nA child session (`<parent>.<suffix>`, an `ah review` reviewer) has no\nhandle of its own; it is shown as its parent's handle followed by\n`.<suffix>` (SH-AREQ1), so its `name` is the parent's name with the\nsuffix appended.",
+        "required": [
+          "scope",
+          "qualifier",
+          "name",
+          "display"
+        ],
+        "properties": {
+          "display": {
+            "type": "string",
+            "description": "The full form, `<qualifier>:<name>`."
+          },
+          "name": {
+            "type": "string",
+            "description": "The name (for a child session, the parent's name and `.<suffix>`)."
+          },
+          "qualifier": {
+            "type": "string",
+            "description": "Which instance of the scope: the device name for `host`."
+          },
+          "scope": {
+            "type": "string",
+            "description": "The kind of scope the name is unique in: `host`, `workspace`,\n`project` or `org` (SH-AREQ4).",
+            "example": "host"
+          },
+          "superseded": {
+            "type": "boolean",
+            "description": "`true` when the session no longer holds this handle: it moved to\nanother session (`--replace`) or was claimed after the session ended,\nand the session keeps it in its record marked superseded (SH-AREQ5).\nOmitted while the session holds it."
+          }
+        }
+      },
       "SessionInfoResponse": {
         "type": "object",
         "description": "Session info response",
@@ -20327,6 +20692,15 @@
               "null"
             ]
           },
+          "offset": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Where in the list `items` starts, from 0, when the request named an\n`offset`. A server that leaves it out paged by `page` instead.",
+            "minimum": 0
+          },
           "total": {
             "type": [
               "integer",
@@ -20586,6 +20960,172 @@
             "type": "integer",
             "format": "int64",
             "description": "Unix timestamp.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionLlmUsageEvent": {
+        "type": "object",
+        "description": "One usage record: the provider's usage of exactly one LLM request a\nsession made (`specs/LLM-Request-Capture.md` LRC-AREQ1, § \"Live Usage,\nSession Cost and Context Occupancy\").\n\nIt carries no request or response body, so the remote proxy can emit it\nto the hub for a session whose plaintext it alone holds. Consumers (the\nsession viewer's cost and context figures, the account-limits\ncalibration) read it through `ah_llm_cost::live_usage`, which\nde-duplicates records by [`Self::request_id`].\n\nAppended to [`SessionEvent`] as its own variant rather than as fields of\n[`SessionLlmRequestEvent`]: a field added to a shipped variant would\nbreak the SSZ wire compatibility with the previous fleet pin\n(`specs/Live-Upgrades.md` LU-AREQ7), while a new last variant is dropped\nby an older reader.",
+        "required": [
+          "requestId",
+          "role",
+          "model",
+          "estimated",
+          "source",
+          "startedAtMs",
+          "completedAtMs",
+          "timestamp"
+        ],
+        "properties": {
+          "account": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The credentials account that served the request, when known. UTF-8."
+          },
+          "completedAtMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When its response completed (or was cut), Unix milliseconds.",
+            "minimum": 0
+          },
+          "estimated": {
+            "type": "boolean",
+            "description": "Whether [`Self::usage`] is partly estimated: a stream cut before its\nfinal usage event, counted from its first one (Anthropic\n`message_start`) plus output estimated from the streamed text."
+          },
+          "firstUsageAtMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the response's first usage event arrived (Anthropic\n`message_start`; the first streamed piece of usage), Unix\nmilliseconds; 0 when unknown (a transcript record, a response the\nproxy did not see streaming, a producer that predates the field).\nThe spending rate spreads the request's cost from here to\n[`Self::completed_at_ms`] (`specs/LLM-Request-Capture.md` LRC-AREQ2\n\"Spending rate\").\n\n**JSON only.** This variant shipped (fleet pin 48a07b0ca carries its\n13-field layout, the `LlmUsage` line of\n`tests/fixtures/session_event_ssz_golden.txt`), and a shipped\nvariant's SSZ layout is frozen (`specs/Session-Events.md` § Wire\ncompatibility of the SSZ union, rule 2), so the field is left out of\nthe SSZ encoding and decodes as 0 there. Its JSON form is an optional\nkey, which a reader of an older build ignores (this struct does not\ndeny unknown keys): it reaches the viewer on every path that carries\nthe record as JSON — the remote proxy's post and the hub's stream, a\nrecording's `AgentEvent` payloads — and in process. On a runner's\ntask-manager connection (SSZ) it travels in a\n[`SessionEvent::LlmUsageTiming`] carrier just before the record, which\nthe daemon's or the REST executor's reader folds back in\n([`UsageTimingFold`]).",
+            "minimum": 0
+          },
+          "model": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The model the request named (the response's when the request named\nnone). UTF-8."
+          },
+          "providerHost": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The provider host that served it (`api.anthropic.com`). UTF-8."
+          },
+          "requestId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The provider's id of the request (Anthropic's `request-id` response\nheader, which Claude Code's transcript records as `requestId`;\nOpenAI's `x-request-id`), else the response's message id. The\nde-duplication key: a held, replayed or retried request, and a\nrequest seen by two feeds, is counted once. Empty when neither is\nknown; such a record is never de-duplicated. UTF-8."
+          },
+          "role": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Who made the request: [`LLM_USAGE_ROLE_MAIN`],\n[`LLM_USAGE_ROLE_SUBAGENT`], [`LLM_USAGE_ROLE_COMPACTION`] or\n[`LLM_USAGE_ROLE_AUXILIARY`]. UTF-8; a reader treats any other value\nas auxiliary."
+          },
+          "sessionId": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The Agent Harbor session that made the request. UTF-8."
+          },
+          "source": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Where the record came from: [`LLM_USAGE_SOURCE_LOCAL_PROXY`],\n[`LLM_USAGE_SOURCE_REMOTE_PROXY`] or [`LLM_USAGE_SOURCE_TRANSCRIPT`].\nUTF-8."
+          },
+          "startedAtMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the request was sent, Unix milliseconds; 0 when unknown.",
+            "minimum": 0
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp (seconds) of [`Self::completed_at_ms`].",
+            "minimum": 0
+          },
+          "usage": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TokenUsage",
+                "description": "The provider's usage, every category typed (EP14's normaliser);\n`None` when the response reported none and nothing could be\nestimated. Behind an `Arc`, like [`SessionLlmRequestEvent::usage`],\nso this variant does not size every `SessionEvent`."
+              }
+            ]
+          },
+          "windowHeaders": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The provider's usage-window headers of the response\n(`anthropic-ratelimit-unified-*`, `x-codex-*`), as a JSON object of\nlower-case name to value; `None` when the response had none."
+          }
+        }
+      },
+      "SessionLlmUsageTimingEvent": {
+        "type": "object",
+        "description": "See [`SessionEvent::LlmUsageTiming`].",
+        "required": [
+          "requestId",
+          "firstUsageAtMs",
+          "timestamp"
+        ],
+        "properties": {
+          "firstUsageAtMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "[`SessionLlmUsageEvent::first_usage_at_ms`].",
+            "minimum": 0
+          },
+          "requestId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The record's [`SessionLlmUsageEvent::request_id`]. UTF-8."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp (seconds) of the record's completion.",
             "minimum": 0
           }
         }
@@ -21609,6 +22149,29 @@
           }
         }
       },
+      "SessionReferenceCandidate": {
+        "type": "object",
+        "description": "One session an ambiguous reference names.",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "handle": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionHandleView",
+                "description": "The candidate's handle; absent for a session that has none (an id\nprefix can match one written before handles existed)."
+              }
+            ]
+          },
+          "id": {
+            "type": "string"
+          }
+        }
+      },
       "SessionRepoInventorySampleEvent": {
         "type": "object",
         "description": "Badge attribution: the tracked size of one workspace repository at\nsession end.",
@@ -21943,7 +22506,8 @@
           "failed",
           "cancelled",
           "finished",
-          "reclaimed"
+          "reclaimed",
+          "interrupted"
         ]
       },
       "SessionStatusEvent": {

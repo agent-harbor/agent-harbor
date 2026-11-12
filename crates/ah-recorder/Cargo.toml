@@ -17,14 +17,21 @@ path = "../../tests/tools/inspect_ahr.rs"
 [dependencies]
 
 # Agent Harbor workspace crates
+# OpenTelemetry export (M3): the session span's prevented-halts count and the
+# session's metrics come from the analytics derivations (`src/telemetry.rs`).
+ah-analytics = { workspace = true, features = ["otel"] }
 # The gate re-asks the session's live exec-time veto before it answers a
 # safety prompt, because the self-test's record cannot see a trace server that
 # died after the measurement (`src/safety_prompt_gate.rs`).
 ah-command-trace-client = { workspace = true }
 ah-command-trace-proto = { workspace = true }
 ah-core = { workspace = true }
+# The recorder's telemetry shield runs the shared credential detectors over
+# command argv, cwd and environment names (`src/telemetry.rs`).
+ah-credentials = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-ipc = { workspace = true }
+ah-otel = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 # SDS4: the `AHRE` recipient envelope seals an `.ahr` recording to the history
@@ -75,6 +82,11 @@ vt100 = { workspace = true }
 # does talk to the trace stack, and only to re-ask it (see the dependency
 # comment above).
 ah-command-trace-server = { workspace = true }
+# The span verification (`src/event_fusion.rs`) inspects what an in-process
+# OTLP collector received, and configures its exporter from a
+# `[telemetry.otel]` table.
+ah-config-types = { workspace = true }
+ah-otel = { workspace = true, features = ["test-support"] }
 ah-passthrough-protocol = { workspace = true }
 ah-safety-harness = { workspace = true }
 # M13: `tests/m13_service_token_guard.rs` toggles a process-global env

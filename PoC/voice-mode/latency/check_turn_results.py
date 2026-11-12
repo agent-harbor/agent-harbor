@@ -35,7 +35,14 @@ complete and the choice is recorded as provisional); 1 on any other problem
 
 With --host-mode m1-mini (the operator's decision of 2026-11-04, by Zahary
 Karadjov: the benches run on m1-mini under its everyday load) the threshold
-must be guard.EverydayThreshold's: every run records m1-mini's load and
+must be guard.EverydayThreshold's (or the superseded 2026-11-04 one the
+export recorded, guard.SUPERSEDED_THRESHOLDS; the runs are re-checked
+against the current one), and a configuration whose runs disagree passes
+the determinism check only when a measured event-loop stall explains every
+disagreement (turn_bench.explain_by_stall, the operator's answer to Q1,
+decided 2026-11-07 by Zahary Karadjov; an EXPLAINED line records each
+stall). In either mode conductor/README.md's line for the mode,
+"Chosen turn-end configuration (<mode>, ...)", is the one checked. Also: every run records m1-mini's load and
 memory pressure before and after and its feed lag, no load limit applies,
 and so every completed run's latency counts ("measured", as everyday-use
 figures); the export must say it is m1-mini's and the markdown must carry
@@ -137,7 +144,11 @@ def recompute(export: dict, host_mode: str = "m4") -> tuple[dict, list[str]]:
 
 
 def check(export: dict, md: str | None, latency_readme: str | None, conductor_readme: str | None,
-          name: str, host_mode: str = "m4") -> list[str]:
+          name: str, host_mode: str = "m4", explained: dict | None = None) -> list[str]:
+    """The problems with an export (empty: it passes). In m1-mini mode a
+    disagreement between runs that a measured event-loop stall explains
+    (turn_bench.explain_by_stall) is not a problem; each one is put in
+    `explained` ({config: {utt: explanation}}) for the caller to print."""
     problems: list[str] = []
     if export.get("schema") != bench.SCHEMA:
         problems.append(f"schema {export.get('schema')!r}, expected {bench.SCHEMA!r}")
@@ -146,7 +157,7 @@ def check(export: dict, md: str | None, latency_readme: str | None, conductor_re
     if export.get("configs") != bench.CONFIGS:
         problems.append(f"configurations {export.get('configs')}, expected {bench.CONFIGS}")
     threshold = guard.threshold_for(host_mode)
-    if export.get("threshold") != threshold.as_dict():
+    if not guard.recorded_threshold(export.get("threshold"), host_mode)[0]:
         problems.append(f"threshold {export.get('threshold')} is not guard.{type(threshold).__name__}'s "
                         f"(--host-mode {host_mode})")
     if export.get("host_mode", "m4") != host_mode:
@@ -164,8 +175,22 @@ def check(export: dict, md: str | None, latency_readme: str | None, conductor_re
         if runs < bench.MIN_DECISION_RUNS:
             problems.append(f"{n}: {runs} run(s), at least {bench.MIN_DECISION_RUNS} needed for the decisions")
         elif not rebuilt["determinism"][n]["identical"]:
-            problems.append(f"{n}: decisions differ between runs ({', '.join(rebuilt['determinism'][n]['differing_utterances'])}),"
-                            " so they cannot count at any load")
+            differing = rebuilt["determinism"][n]["differing_utterances"]
+            if host_mode == "m1-mini":
+                # Q1 (decided 2026-11-07 by Zahary Karadjov): on m1-mini a disagreement counts when a
+                # measured event-loop stall explains it; the m4 rule below is unchanged.
+                why = bench.stall_explanations(rebuilt["runs"], {n: rebuilt["determinism"][n]},
+                                               export.get("utterances") or [])[n]
+                if explained is not None:
+                    explained.setdefault(n, {}).update({u: e for u, e in why.items() if e["explained"]})
+                unexplained = [u for u in differing if not why[u]["explained"]]
+                if unexplained:
+                    problems.append(f"{n}: decisions differ between runs ({', '.join(unexplained)}), and no measured "
+                                    "event-loop stall explains it: "
+                                    + "; ".join(w for u in unexplained for w in why[u]["why"]))
+            else:
+                problems.append(f"{n}: decisions differ between runs ({', '.join(differing)}),"
+                                " so they cannot count at any load")
     choice = rebuilt.get("choice")
     if choice is None:
         problems.append("no choice: not every configuration has a run")
@@ -183,9 +208,13 @@ def check(export: dict, md: str | None, latency_readme: str | None, conductor_re
     if latency_readme is None or f"{name}.md" not in latency_readme:
         problems.append(f"latency/README.md does not link {name}.md")
     if choice:
-        line = next((ln for ln in (conductor_readme or "").splitlines() if "Chosen turn-end configuration" in ln), None)
+        # One line per host mode ("Chosen turn-end configuration (m1-mini, ...): ..."), so that each
+        # export is held to its own status; an untagged line serves when there is no tagged one.
+        lines = [ln for ln in (conductor_readme or "").splitlines() if "Chosen turn-end configuration" in ln]
+        line = next((ln for ln in lines if f"Chosen turn-end configuration ({host_mode}" in ln),
+                    next((ln for ln in lines if "Chosen turn-end configuration (" not in ln), None))
         if line is None:
-            problems.append("conductor/README.md has no \"Chosen turn-end configuration\" line")
+            problems.append(f"conductor/README.md has no \"Chosen turn-end configuration ({host_mode}, ...)\" line")
         else:
             if f"`{choice['config']}`" not in line:
                 problems.append(f"conductor/README.md records another configuration than {choice['config']}")
@@ -216,8 +245,10 @@ def main(argv=None) -> int:
     def read(p):
         return Path(p).read_text() if p and Path(p).exists() else None
 
+    explained: dict = {}
     try:
-        problems = check(export, md, read(args.readme), read(args.conductor_readme), stem.name, args.host_mode)
+        problems = check(export, md, read(args.readme), read(args.conductor_readme), stem.name, args.host_mode,
+                         explained)
     except (KeyError, TypeError, ValueError, AttributeError) as e:  # a malformed export is a failure, not a crash
         problems = [f"malformed export: {type(e).__name__}: {e}"]
     for n, r in (export.get("rows") or {}).items():
@@ -228,6 +259,14 @@ def main(argv=None) -> int:
     st, ch = export.get("status") or {}, export.get("choice") or {}
     print(f"decisions {st.get('decisions')}, deterministic {st.get('deterministic')}, latency {st.get('latency')}; "
           f"choice {ch.get('config')}{' (provisional)' if ch.get('provisional') else ''}")
+    for n, utts in explained.items():
+        for u, e in utts.items():
+            for stall in e["stalls"]:
+                print(f"EXPLAINED (m1-mini, Q1): {n} {u} differs between runs; in {stall['run']} the event loop stalled "
+                      f"{stall['loop_stall']} s (feed lag {stall['feed_lag']} s, {stall['feed_behind_in_window']} s behind "
+                      f"between the judgement and the resumed speech), and verdict {stall['seq']} (pause {stall['pause']}) "
+                      f"arrived {stall['late_by']} s after speech resumed ({stall['step']} s after submission, inference "
+                      f"{stall['inference_secs']} s; the other runs took {stall['other_runs_steps']} s)")
     for p in problems:
         print(f"FAIL: {p}")
     if problems:

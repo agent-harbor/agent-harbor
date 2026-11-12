@@ -169,13 +169,16 @@ pub const STATUS_RECLAIMED: &str = "reclaimed";
 ///
 /// Keep this in step with [`ah_rest_api_contract::SessionStatus::is_terminal`].
 /// `the_two_terminal_vocabularies_agree` is what fails when they drift.
-const TERMINAL_STATUSES: [&str; 6] = [
+const TERMINAL_STATUSES: [&str; 7] = [
     "completed",
     "failed",
     "cancelled",
     "stopped",
     STATUS_FINISHED,
     STATUS_RECLAIMED,
+    // A lost execution reads as a stop did while it was written `stopped`
+    // (`specs/Session-Activity-States.md`, NI-OD5).
+    "interrupted",
 ];
 
 /// Classify a raw `sessions.status` value.
@@ -407,6 +410,7 @@ mod tests {
             "failed",
             "cancelled",
             "stopped",
+            "interrupted",
             "CANCELLED",
             STATUS_FINISHED,
             STATUS_RECLAIMED,

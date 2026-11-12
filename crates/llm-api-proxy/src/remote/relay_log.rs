@@ -241,6 +241,11 @@ impl TunnelEvent {
 pub struct CaptureSessionReopen {
     /// The remote proxy's `host:port`, the request's target.
     pub target: String,
+    /// When the relay sent the request. The line's own `time` is when the
+    /// answer came back; the relay's back-off (decision Q118) counts from
+    /// this instant, so the spacing of `sent` is the spacing the relay
+    /// keeps, whatever the proxy's answer took.
+    pub sent: chrono::DateTime<chrono::Utc>,
     /// The proxy's answer to the capture-session request (`201` when a
     /// session was opened); `0` when it gave none.
     pub status: u16,
@@ -271,6 +276,7 @@ impl CaptureSessionReopen {
             "time": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             "method": "POST",
             "target": loggable(&self.target),
+            "sent": self.sent.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             "route": TunnelRoute::RemoteProxy.as_str(),
             "outcome": if self.reopened() {
                 "capture_session_reopened"

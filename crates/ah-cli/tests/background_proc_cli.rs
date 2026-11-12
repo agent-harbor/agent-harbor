@@ -61,9 +61,14 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+#[path = "common/private_daemon.rs"]
+mod private_daemon;
+#[path = "common/scratch_home.rs"]
+mod scratch_home;
 /// The harness shared with `live_anti_halting_record.rs`.
 #[path = "common/takeover_session.rs"]
 mod takeover_session;
+
 use takeover_session::{
     Fixture, ORG, TestLog, ToolCall, poll_for, prepare_session_database, process_gone,
     require_fresh_helper_binaries, strip_ansi, write_harness, write_takeover_config,
@@ -97,6 +102,8 @@ impl std::fmt::Display for Run {
 /// the control socket's directory resolves the same way the recorder's did).
 fn ah_agent(fixture: &mut Fixture, session_id: Option<&str>, args: &[&str]) -> Run {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ah"));
+    // The recorder's home directories, as every `ah` of the session has them.
+    scratch_home::isolate_home(&mut command, &fixture.home);
     command
         .arg("agent")
         .args(args)
@@ -193,6 +200,10 @@ async fn test_ah_agent_background_cli_commands_interact_with_backgrounded_proces
     let stdout = fixture.dir().join("recorder.stdout");
     let unblock = fixture.unblock.clone();
     let mut command_line = Command::new(env!("CARGO_BIN_EXE_ah"));
+    // Scratch home directories: the harness runs the command in a login shell
+    // (`bash -c -l`), and nothing the recorder, the agent or the command
+    // resolves from the home may be the developer's.
+    scratch_home::isolate_home(&mut command_line, &fixture.home);
     command_line
         .arg("--config")
         .arg(&config)

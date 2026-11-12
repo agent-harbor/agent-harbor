@@ -480,12 +480,18 @@ async fn record_session(
     events: &[SessionEvent],
 ) -> Vec<ah_local_db::CommitLedgerOutcome> {
     let observations = ah_analytics::ledger_observations(session, events);
+    let exclusions = ah_domain_types::telemetry_badge::BadgeOrgExclusions::default();
+    let observer = ah_local_db::BadgeObserver {
+        user_id: user,
+        org_id: ah_local_db::DEFAULT_TENANT_ID,
+        exclusions: &exclusions,
+    };
     let mut outcomes = Vec::new();
     for commit in &observations.commits {
-        outcomes.push(ledger.record_commit(user, commit).await.expect("record commit"));
+        outcomes.push(ledger.record_commit(&observer, commit).await.expect("record commit"));
     }
     for request in &observations.pull_requests {
-        ledger.record_pull_request(user, request).await.expect("record request");
+        ledger.record_pull_request(&observer, request).await.expect("record request");
     }
     outcomes
 }

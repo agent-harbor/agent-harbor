@@ -223,6 +223,7 @@ fn proxy_llm_api_call_notification_decodes_with_core_client_wire_shape() {
             cache_observation_json: br#"{"schemaVersion":1}"#.to_vec(),
             remote_compaction: b"compaction_trigger".to_vec(),
             exchange_id: b"x-1".to_vec(),
+            ..Default::default()
         },
     );
 
@@ -647,12 +648,9 @@ async fn run_recorded_launch(
         );
     }
 
-    let fake_agent_cli = ah_test_paths::find_executable("fake_agent_cli").unwrap_or_else(|| {
-        panic!(
-            "`fake_agent_cli` not found. Build it with: cargo build -p ah-agents \
-             (`just test-rust-package ah-command-trace-e2e-tests` pre-builds it)"
-        )
-    });
+    // Another package's binary: built for this run by the nextest setup
+    // script, so it is never an older build left in the target directory.
+    let fake_agent_cli = ah_test_paths::require_workspace_binary("fake_agent_cli");
     let argv_log = temp.path().join("argv.log");
     let env_log = temp.path().join("env.log");
     let stand_in = ah_agents::fake_agent_cli::install(

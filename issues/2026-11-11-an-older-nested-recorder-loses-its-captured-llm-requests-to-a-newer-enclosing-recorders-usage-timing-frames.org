@@ -1,0 +1,64 @@
+#+TITLE: An older recorder nested inside a newer one loses its captured LLM requests to the enclosing recorder's usage-timing frames
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-11
+  :observed_in: agent-harbor @ 21210bc43 + Status-Row-And-Cost-Meter M5 (status-bar), code reading
+  :area: crates/ah-tui/src/record.rs (usage_timing_declaration, recorder_notification_socket), crates/llm-api-proxy/src/notification_socket.rs (reads_usage_timing, frames_for), crates/ah-core/src/expected_events_client.rs (recv_request)
+  :END:
+
+* Observed
+
+  M5 sends a captured call's first-usage time over the local capture's
+  notification socket in a new frame, =ExpectedEventRequest::LlmUsageTiming=,
+  only on endpoints a recorder declared in =AH_NOTIFICATION_USAGE_TIMING=.
+  A recorder declares the socket and sink it reads; a recorder nested in an
+  enclosing capture declares nothing.
+
+  A recorder nested in another reads the enclosing recorder's notification
+  socket when it inherits =AH_NOTIFICATION_SOCKET=
+  (=recorder_notification_socket=: =--notification-socket=, else the
+  inherited variable, else a socket of its own). When the enclosing
+  recorder is this build and the nested one is an older =ah= (an older
+  =ah= first on the agent's =PATH=, running =ah agent record= inside the
+  session), the proxy sends =LlmUsageTiming= frames on that socket, because
+  the enclosing recorder declared it. The older nested recorder cannot
+  decode the frame: its =recv_request= returns a decode error, and both of
+  its readers (=forward_captured_request= and the live loop's notification
+  task) end the connection on any error. From then on it receives none of
+  the capture's notifications, so its recording silently loses the
+  captured LLM requests and their usage records. Nothing reports it; only
+  the doc comment of =usage_timing_declaration= mentions the case.
+
+* Expected
+
+  specs/LLM-Request-Capture.md LRC-AREQ1: "Each LLM request a session makes
+  yields exactly one usage record ... It reaches the live viewer, the
+  =.ahr= and the local daemon", whichever recorder build records the
+  session. Live-Upgrades.md LU-AREQ7 expects mixed builds to interoperate.
+
+* Evidence
+
+  - =usage_timing_declaration= in =crates/ah-tui/src/record.rs= (its doc
+    comment states the pairing is not guarded).
+  - =forward_captured_request=: =Err(error) => ... ControlFlow::Break(())=.
+  - Inferred from code reading, not reproduced with two builds.
+
+* Suggested direction
+
+  The declaration names endpoints, not readers, so the proxy cannot tell
+  two readers of one socket apart. Options: send the frame only on a
+  connection whose reader declared it on that connection (a hello frame
+  from the reader, which an older proxy must tolerate: today it stops
+  reading a client's frames at the first one it cannot decode, losing the
+  =TurnContext= frames that follow); or have a recorder that inherits an
+  enclosing recorder's socket remove that socket from the inherited
+  declaration in its command's environment (helps only when the nested
+  recorder is the newer one); or give every nested recorder a socket of
+  its own.
+
+* Related
+
+  - specs/LLM-Request-Capture.md LRC-AREQ2 "As implemented (M5)", Spending rate
+  - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (M5)

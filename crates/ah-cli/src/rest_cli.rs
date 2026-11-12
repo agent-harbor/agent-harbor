@@ -430,6 +430,15 @@ impl RestTarget {
         self.request_json(Method::DELETE, path, Option::<&()>::None).await
     }
 
+    /// `DELETE path` with `body` as its JSON body when there is one.
+    pub async fn delete_with_body<B: Serialize>(
+        &self,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<serde_json::Value> {
+        self.request_json(Method::DELETE, path, body).await
+    }
+
     pub async fn put_bytes_json<T: DeserializeOwned>(
         &self,
         path: &str,

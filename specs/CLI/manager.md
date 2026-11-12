@@ -16,6 +16,11 @@ ah manager channels [--remote-server <URL>] delete <CHANNEL_ID>
 ah manager channels [--remote-server <URL>] test <CHANNEL_ID>
 ```
 
+☐ `ah manager status` also prints whether the evaluation scheduler runs, and when it does
+not, the reason `GET /api/v1/manager/status` reports in `evaluation.reason` (its `message`,
+then its `code` in parentheses), so the operator sees why no item is answered (operator
+decision, 2026-11-12; [REST-Service/API.md → Manager Status](../REST-Service/API.md#manager-status)).
+
 Only the manager status and channel endpoints listed above are implemented for
 REST in M18. SDK-scoped manager APIs planned for M19 are not exposed here.
 
@@ -126,7 +131,7 @@ Commands for managing the workspace's [Manager Agent](../Manager-Agent.md) and i
 ([Manager-Agent.md → A role is something a session is given](../Manager-Agent.md#a-role-is-something-a-session-is-given)).
 
 ```text
-ah manager assign <SESSION_ID|@ALIAS> --role <fleet|campaign> [OPTIONS]
+ah manager assign <SESSION_ID> --role <fleet|campaign> [OPTIONS]
 
 DESCRIPTION
   Give a session a manager role. The session's role becomes `manager`; the
@@ -141,18 +146,18 @@ OPTIONS
                              assigning a second retires the first's role after
                              asking for confirmation
   --plan <FILE>              A plan the campaign manager owns (repeatable)
-  --alias <NAME>             Alias to bind (default `fleet-manager`, or the
+  --name <NAME>              Name to give the session (default `fleet-manager`, or the
                              plan's slug)
   --workspace <ID>           Scope of a fleet manager (repeatable; default all)
 
 ah manager list [--tree] [--json]
 
 DESCRIPTION
-  Every live manager: alias, role, plans with progress, state, and the
+  Every live manager: handle, role, plans with progress, state, and the
   manager that started or assigned it. `--tree` nests managers under the
   manager that started them, with each manager's live fleet agents beneath.
 
-ah manager retire <SESSION_ID|@ALIAS> [--handover <SESSION_ID|@ALIAS>]
+ah manager retire <SESSION_ID> [--handover <SESSION_ID>]
 
 DESCRIPTION
   Remove the role. `--handover` assigns the retiring manager's plans to

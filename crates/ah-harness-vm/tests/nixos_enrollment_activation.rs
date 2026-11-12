@@ -8,11 +8,11 @@
 //! 1. Boot with the systemd unit installed but **inactive**
 //!    (`wantedBy = []`).
 //! 2. Have an operator activate the unit at runtime with
-//!    `ah enroll daemon enable` (i.e. `systemctl enable --now
+//!    `ah login service enable` (i.e. `systemctl enable --now
 //!    ah-enrollment-daemon.service`), with no `nixos-rebuild switch`
 //!    between install and enroll.
-//! 3. Accept a `ah enroll install --identity-provider files
-//!    --remote-server https://stub.example` from an `ah-enroll-admin`
+//! 3. Accept an `ah login --identity-provider files
+//!    --server https://stub.example` from an `ah-enroll-admin`
 //!    operator after activation, and have the daemon make exactly one
 //!    enrollment attempt to the stub server before backing off.
 //!
@@ -95,10 +95,10 @@ Step 5. Assert the three groups + service user are present:
     getent group ah-enroll-client >/dev/null
     getent passwd ah-enroll       >/dev/null
 
-Step 6. Activate the unit at runtime (the §M12 "ah enroll daemon
+Step 6. Activate the unit at runtime (the §M12 "ah login service
 enable" contract):
 
-    ah enroll daemon enable
+    ah login service enable
     systemctl is-active ah-enrollment-daemon  # should print 'active'
 
 Step 7. Install one enrollment pointing at a stub server:
@@ -113,9 +113,9 @@ Step 7. Install one enrollment pointing at a stub server:
     sudo gpasswd -a root ah-enroll-admin   # allow root to write
                                             # enrollments.toml
     newgrp ah-enroll-admin <<'EOF'
-    ah enroll install \
-      --remote-server https://stub.example \
-      --name test \
+    ah login \
+      --server https://stub.example \
+      --enrollment test \
       --identity-provider files \
       --identity-cert /tmp/m12/identity.crt \
       --identity-key /tmp/m12/identity.key
@@ -182,8 +182,8 @@ mod docs {
             MANUAL_VALIDATION_PROCEDURE.len()
         );
         assert!(
-            MANUAL_VALIDATION_PROCEDURE.contains("ah enroll daemon enable"),
-            "manual procedure must include the `ah enroll daemon enable` activation step"
+            MANUAL_VALIDATION_PROCEDURE.contains("ah login service enable"),
+            "manual procedure must include the `ah login service enable` activation step"
         );
         assert!(
             MANUAL_VALIDATION_PROCEDURE.contains("nixos-rebuild"),

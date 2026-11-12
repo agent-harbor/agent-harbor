@@ -1047,10 +1047,12 @@ Examples:
 - `codex-workspace`: string — default Codex workspace to select before pressing "Code".
 - `remote-server`: string — either a known server `name` (from `[[server]]`) or a raw URL. If set, AH uses REST; otherwise it uses local SQLite state. Also names the **central control plane** this machine connects to: when a platform session exists for it (`ah login`), the per-user daemon automatically enrolls this host as an executor of that server for as long as the daemon runs (see [Executor-Enrollment.md §2.4](Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine)). Onboarding and `ah login` set this key only when it is unset; neither silently overwrites an existing value.
 - `daemon.autostart`: boolean (default `true` after onboarding, `false` on a machine that never ran onboarding) — the **run at startup** setting: whether the per-user daemon starts when the computer starts. The per-user startup service (a LaunchAgent / `systemd --user` unit / `HKCU\…\Run` value, never requiring elevation) is always registered at install; at login it runs `ah server start --at-startup`, which reads this key and, unless it is `true`, exits with status 0 without starting a daemon or enrolling the machine (product-owner decision of 2026-11-04). Only a boolean `true` turns it on: a string `"true"` reads as off, and so does a configuration that cannot be loaded at all. Set by onboarding, the settings screens and `ah server autostart enable|disable`; never by `ah login`. A change takes effect at the next login without reinstalling; `enable` also starts the service at once when no daemon is running. `ah server autostart status` reports the key together with the registration the supervisor holds. See [Auto-Daemonization.md](Auto-Daemonization.md) §_Toggling afterwards_.
-- `daemon.accept-remote-tasks`: boolean (default `true` after onboarding) — the "Let me start tasks on this computer from anywhere" mode. When true and a platform session exists, the daemon keeps an automatic executor enrollment live so work can be placed on this machine. When false, the platform session, credential sync, and remote-fleet access (including attaching to sessions on other machines) all keep working; this machine simply contributes no capacity. It does not affect `ah enroll install` rows. Toggled with `ah server remote-tasks`. See [Auto-Daemonization.md](Auto-Daemonization.md) §_Resident modes_.
+- `daemon.accept-remote-tasks`: boolean (default `true` after onboarding) — the "Let me start tasks on this computer from anywhere" mode. When true and a platform session exists, the daemon keeps an automatic executor enrollment live so work can be placed on this machine. When false, the platform session, credential sync, and remote-fleet access (including attaching to sessions on other machines) all keep working; this machine simply contributes no capacity. It does not affect operator enrollments (the unattended `ah login`). Toggled with `ah server remote-tasks`. See [Auto-Daemonization.md](Auto-Daemonization.md) §_Resident modes_.
 - `daemon.idle-timeout-secs`: integer, seconds (default `86400`, 24 h) — how long the per-user daemon (`ah server start --no-access-point-loop`) may stay idle before it shuts itself down; `0` disables idle shutdown. "Idle" means no open IPC connection, no REST request, open response stream or upgraded WebSocket, no executor tracked by its fleet listener, and no running session launched by the daemon's REST executor, as defined in [Auto-Daemonization.md](Auto-Daemonization.md) §_Activity and idle shutdown_. **A daemon with an active fleet enrollment never idles out, whatever this key says**: while "accept remote tasks" keeps an `auto` enrollment's connection loop running (and not paused), the enrollment is the activity (product owner decision, 2026-11-04). An enrollment whose loop has ended for good (identity refused with no recovery, self-enrollment withheld by policy) does not hold. Read once, when the daemon starts, from the host's own layers (system, user, environment), never a workspace's; a change takes effect at the next daemon start. A string holding a non-negative integer (what `ah config set` writes for a key the schema does not describe) is accepted; any other value is logged and the default applies. The hidden `ah server start --idle-timeout <SECS>` flag overrides it for one process. The per-user daemon started with `--fleet-listen` (the VM-session path) reads it too, and is held up only while an executor on its fleet listener is connected or inside its reattach window. Only the full `ah server start` (without `--no-access-point-loop`) never idles out and does not read this key. Earlier drafts of Auto-Daemonization.md spelled the key `daemon.idleTimeoutSecs`; that spelling was never read and is not accepted, and the daemon logs a warning naming the right key when it finds it.
-- `enrollment.state-dir`: string (absolute path; default `$STATE/agent-harbor/enrollment-daemon`) — the host's enrollment state directory: `enrollments.toml`, the per-enrollment identity subdirectories, and the daemon's `config.toml`. Declared here rather than only as a `--state-dir` flag because two processes share that directory: the per-host enrollment daemon owns the `operator` rows in it and the per-user daemon owns the `auto` rows (see [Executor-Enrollment.md §2.2](Executor-Enrollment.md#22-multi-server-enrollment-per-executor-multiplexed-inside-one-daemon)), and a per-invocation flag leaves no record the other process can read. `ah enroll --state-dir` and `ah server enrollment-agent --state-dir` still override it for one invocation; an enrollment daemon started with a `--state-dir` that disagrees with this key logs a warning naming both paths, because the result is two registries rather than one. The value must be absolute: a relative path would resolve against each reading process's working directory, which is the divergence this key exists to prevent, so a relative value is logged and ignored.
+- `enrollment.state-dir`: string (absolute path; default `$STATE/agent-harbor/enrollment-daemon`) — the host's enrollment state directory: `enrollments.toml`, the per-enrollment identity subdirectories, and the daemon's `config.toml`. Declared here rather than only as a `--state-dir` flag because two processes share that directory: the per-host enrollment daemon owns the `operator` rows in it and the per-user daemon owns the `auto` rows (see [Executor-Enrollment.md §2.2](Executor-Enrollment.md#22-multi-server-enrollment-per-executor-multiplexed-inside-one-daemon)), and a per-invocation flag leaves no record the other process can read. `ah login --state-dir`, `ah logout --state-dir` and `ah server enrollment-agent --state-dir` still override it for one invocation; an enrollment daemon started with a `--state-dir` that disagrees with this key logs a warning naming both paths, because the result is two registries rather than one. The value must be absolute: a relative path would resolve against each reading process's working directory, which is the divergence this key exists to prevent, so a relative value is logged and ignored.
 - `enrollment.workspace-roots`: array of strings (absolute paths; default: unset) — the directories an enrolled executor serves hosted session workspaces from: a hosted workspace root, and an `ExecuteAgent` `cwd`, is served only inside one of them, and never when it is, is inside, or contains one of the daemon's own directories ([Executor-Enrollment.md §6.9](Executor-Enrollment.md#69-hosted-workspace-operations), "Workspace roots"). Unset, the executor serves the home of the account its agent sessions run as (`/home/agent` for the built-in account; the user's home for a user's own daemon, whose sessions run as that user; nothing for a service daemon whose sessions' identities are resolved per session: a Windows service, or a Unix one with neither `agent-session-user` nor the `agent` account) and its default agent workspace — never the directory holding every user's home, which on a multi-user executor would let one session's operations reach another user's. An empty array serves only the default agent workspace; a relative entry is logged and ignored. Read from the host's own layers (system, user, environment), never a workspace's. `AH_EXECUTOR_WORKSPACE_ROOTS` (an OS path list) overrides it for the daemon process; the NixOS module's `services.agent-harbor.enrollment-daemon.workspaceRoots` sets that variable for the unit.
+- `enrollment.session-runtime`: string, `"host"` or `"guest"` (default: unset, which is `"host"`) — where an enrolled executor runs the sessions placed on it ([Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains), "The phased plan", K2c). `"host"` (and unset) runs them on the host itself, exactly as before the key existed: personal, BYO and operator hosts and the local sandbox keep their zero setup tax. `"guest"` runs each session in a guest VM of its own while the host keeps the executor's identity, forwards every session-scoped request into the session's guest and serves none of them itself; such a host withdraws `operations.program` and `sessions.resume` from its `Hello` and refuses the branch verbs until Batch K2c-4. It **fails closed**: when its guest runtime is not usable, which in Batch K2c-1 is always (the QEMU/KVM runtime arrives with K2c-2), it refuses every session (`guest_runtime_unavailable`) and reports `session.shape = bare`; it never falls back to running a session on the host. Any other value is a configuration error treated the same way. Read from the host's own layers (system, user, environment), never a workspace's, once per daemon process, when the enrollment daemon first connects: every later connection keeps that answer (a guest-mode host's guests outlive its connections), so changing it takes a daemon restart. A configuration that cannot be loaded reads as unset (`"host"`), as the daemon's other host keys do, and the daemon logs it as an error; a guest-mode host therefore also names its runtime with `AH_EXECUTOR_SESSION_RUNTIME`, which overrides the key for the daemon process and which no configuration file can break. The NixOS module's `services.agent-harbor.enrollment-daemon.sessionRuntime` sets that variable for the unit.
+- `enrollment.guest`: table — the guest runtime's settings, read only when `enrollment.session-runtime` is `"guest"`, from the host's own layers. `image` (string): the image a guest boots from when the session's starting point names none ([Session-Starting-Points.md](Session-Starting-Points.md), "Image-Backed Starting Point Layers"); `cpus`, `memory-mb`, `disk-gb` (integers): each guest's size, used by the QEMU/KVM runtime (K2c-2); `max-guests` (integer, default `4`): how many guests the host runs at once, past which a launch is refused (`guest_runtime_unavailable`); `max-session-lifetime-secs` (integer, default `86400`): how long a guest may live, after which the host destroys it even when the server has not ended its session (`EndSession`, decision D8; this is D5's deadline as a backstop). A malformed entry is logged and its default kept.
 - `ui-default`: string — back-compat alias for `ui`.
 - `terminal-multiplexer`: string — terminal multiplexer (`tmux` etc.). On the TUI root also spelled `multiplexer` (+ `default-multiplexer`).
 - `terminal-local-echo`: `boolean` (default `true`) — WebUI live terminal: draw typed printable characters dim before the agent echoes them, over a link whose measured round trip is slow. Off in read-only views, recorded replays and ended sessions whatever the value. A viewer can also turn it off in the panel for that browser only. Spec: [WebUI-PRD.md § Live Terminal: Predictive Local Echo](WebUI-PRD.md#live-terminal-predictive-local-echo-planned) (LECHO-AREQ2). Delivery to the browser is an open question there.
@@ -1114,7 +1116,8 @@ own sections below: [`[task]`](#task-section), [Logging keys](#logging-keys),
 [`[rendezvous]`](#rendezvous-section), [`[experimental]`](#experimental-section),
 [`[breakage-reports]`](#breakage-reports-section),
 [`[sharing]`](#sharing-section), [`[general]` / `[keymap]`](#general--tui-keys-and-keymap),
-and [`[session-viewer]`](#session-viewer-section).
+[`[session-viewer]`](#session-viewer-section) and
+[`[tui.status-bar]`](#tuistatus-bar-section).
 
 ### `[ask]` Section
 
@@ -1468,7 +1471,10 @@ auto-answer = ["questions", "permissions"]   # set of categories AH may answer a
   Allowed values:
   - `questions` — synchronous `agentQuestion`s the agent asks (free-form / choice).
   - `permissions` — tool/approval gates (ACP `request_permission`, policy gates, sudo-style
-    approvals).
+    approvals). Answering a gate needs this category; `questions` alone never permits it
+    ([Agent-Question-Automation.md → Answering a permission gate](Agent-Question-Automation.md#answering-a-permission-gate)).
+  - (`questions` likewise needs its own category: `permissions` alone does not answer a
+    question.)
   - `feedback` — async feedback requests.
   - `product-decisions` — the Manager decides an open product question itself.
   - `safety-prompts` — a third-party agent's **own** confirmation for a destructive command
@@ -1542,6 +1548,79 @@ higher layer overrides it. The modes, the fire margin and what the Manager may d
 deadline are specified in
 [Inbox-Prioritization.md → Deadline-anchored timing](Inbox-Prioritization.md#deadline-anchored-timing).
 
+`manager.agent` and `manager.model` choose the agent software and model of the server's Manager
+session, the ordinary agent session the evaluation scheduler starts or continues to evaluate a
+waiting item (operator decision, 2026-11-10;
+[Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler)):
+
+```toml
+[manager]
+agent = "claude"   # spelled as --agent spells it; default: the user's default agent
+model = "opus"     # default: that default-agents entry's model, else the agent's own default
+```
+
+- `manager.agent`: **Flag** `--manager-agent`, **ENV** `AH_MANAGER_AGENT`. Default: the user's
+  configured default agent, the first `default-agents` entry whose agent CLI is installed on the
+  host, as `ah session new` resolves it.
+- `manager.model`: **Flag** `--manager-model`, **ENV** `AH_MANAGER_MODEL`. Default: the model of
+  that same `default-agents` entry; when it names none, the agent's own default.
+- **Precedence**: the standard chain. The server and the daemon read both from the host's layers.
+  With neither key set and no installed `default-agents` entry there is no Manager session, and
+  the scheduler does not run; the server logs why. The same holds when `manager.agent` names an agent whose CLI is
+  not installed: no fallback to another agent, and the server still starts (operator decision,
+  2026-11-12). In both cases the reason is also shown by `GET /api/v1/manager/status`
+  ([REST-Service/API.md → Manager Status](REST-Service/API.md#manager-status)).
+
+The Manager acts in time to use the warm cache (operator decision, 2026-11-10;
+[Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler)): an
+item's first elapsed evaluation fires at its cache lifetime minus the fire margin after it entered
+the inbox, about 50 minutes for a Claude Code subscription's 1-hour cache, and about 4 minutes
+for a 5-minute API cache. The two keys of that schedule (operator decision, 2026-11-11):
+
+```toml
+[manager]
+acting-lifetime = "1h"   # the cache lifetime acted within: the fallback, and the cap on an estimate's
+acting-bias = 0.5        # 0.0..=1.0; after an evaluation that defers, the bias it waits for next
+```
+
+`acting-lifetime` is the `L` used when the server has no warmth estimate for the session, and the
+cap on an estimate's lifetime when it has one: a longer estimate acts at `acting-lifetime`
+(operator decision, 2026-11-11). The cap holds under every `auto-answer-timing`: under
+`cache-deadline` a deadline later than the acting point is not waited for (operator decision,
+2026-11-12). `acting-bias` applies only to re-planning an item after an evaluation that deferred; the
+first evaluation is always planned no later than the acting point.
+
+`manager.claim-lifetime` is how long a Manager's claim on an inbox item lasts, and how long the
+evaluation scheduler waits for the Manager's reply before it cancels the evaluation and retries
+it (operator decision, 2026-11-12;
+[Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler)):
+
+```toml
+[manager]
+claim-lifetime = "10m"
+```
+
+- **Flag**: `--manager-claim-lifetime`. **ENV**: `AH_MANAGER_CLAIM_LIFETIME`.
+- **Precedence**: the standard chain; the server and the daemon read it from the host's layers.
+
+`manager.self-answer` is an experiment, off by default (operator decision, 2026-11-12;
+[Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler), "The
+Manager's own waits"):
+
+```toml
+[manager]
+self-answer = false   # true: the baseline Manager may answer its forks' questions
+```
+
+- **Flag**: `--manager-self-answer`. **ENV**: `AH_MANAGER_SELF_ANSWER`.
+- **Precedence**: the standard chain; the server and the daemon read it from the host's layers.
+
+The Manager's own questions, from the canonical session and from its forks, go to the
+operator's inbox and are not auto-answered. With `self-answer = true` the canonical session
+(the baseline) may answer a question raised by one of its forks when the fork has diverged
+from it no further than the threshold. Every such answer is recorded with the fork's
+divergence.
+
 ☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in
 [Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):
 
@@ -1580,7 +1659,12 @@ leader_suffix = ""      # optional word required after the name; default empty
   by `ah onboard --manager-name <NAME>` for a script (MN-Q15, decided
   2026-11-04 by Zahary Karadjov; that it writes the user scope awaits the
   operator's review).
-  No built-in value takes its place: `Harbor` is not a default. Two workspaces
+  No built-in value takes its place: `Harbor` is not a default, and the
+  naming step's default selection (MN-Q18, decided 2026-11-03 and 2026-11-06
+  by Zahary Karadjov;
+  [User-Onboarding.md → Manager Name and Voice Setup](User-Onboarding.md#manager-name-and-voice-setup))
+  is only a starting point in the picker, written only when the user confirms
+  the step. Two workspaces
   may not resolve to the same name
   ([Voice-Channel.md → How the listener learns every name](Voice-Channel.md#how-the-listener-learns-every-name)).
 - `voice.desktop.leader_suffix`: string, default empty — a word the listener
@@ -2723,6 +2807,40 @@ force-on. `AH_DISABLE_BREAKAGE_REPORTS` (any value) and `DO_NOT_TRACK=1`
 disable reporting in a process; both are read by hand, since the `AH_*`
 mapping does not map nested keys.
 
+### `[telemetry]` Section
+
+OpenTelemetry export (`[telemetry.otel]`, `OtelConfig`,
+`crates/ah-config-types/src/telemetry.rs`). The keys, validation and
+behaviour are
+[OpenTelemetry-Observability-Export.md](OpenTelemetry-Observability-Export.md)
+§ "Turnkey Vendor Presets & Configuration" and § "Exporter Lifecycle". Which
+layers decide the table depends on the process:
+
+- **An `ah` command** resolves it from its layered configuration and hands it
+  to what it launches (`AH_TELEMETRY_OTEL`). A table it inherited instead is
+  still bound by the `enforced` pins of its own `configured`-tier layers
+  ([Non-overridable pins](#non-overridable-pins-generalized)), so an
+  `AH_TELEMETRY_OTEL` exported in a shell cannot override an organization's
+  pinned endpoint.
+- **The daemon** reads it once, at startup, from the host's own layers
+  (system, user, environment), never from a workspace or repository its
+  working directory is in, and ignores an inherited `AH_TELEMETRY_OTEL`: it
+  is shared by every repository on the host (the rule
+  `daemon.idle-timeout-secs` follows).
+- **A session the daemon launches** gets the table of its own configuration
+  (its organization's and team's database layers over its workspace's file
+  layers, with their pins), and never the daemon's.
+
+The table is an ordinary preference, not a
+[security-critical key](#security-critical-keys-and-the-monotonic-policy-floor):
+a repository's `.agents/config.toml` may set it for its own sessions,
+credential references included. Whether its endpoint, credential references
+and content switches should be, as `breakage-reports.endpoint` is, is an open
+policy question
+(`issues/2026-11-10-a-repository-telemetry-otel-table-chooses-where-its-sessions-export-and-which-secrets-they-send.org`).
+Until it is settled, an organization that must control the export route pins
+the table (`enforced = ["telemetry.otel"]`) in a trusted layer.
+
 ### `[plugin-host]` Section
 
 The trusted plugin-host policy (Plugin Framework X10;
@@ -2963,6 +3081,14 @@ Session-viewer and built-in-multiplexer behavior (`SessionViewer`,
 `crates/ah-config-types/src/ui.rs`): `session-viewer.click-to-open` (bool, on),
 `session-viewer.file-open-split-mode` (SplitMode; inherits `default-split-mode`),
 `session-viewer.view-switcher` (bool). See the [Example TOML](#example-toml-partial).
+
+### `[tui.status-bar]` Section
+
+The session viewer's status row (`TuiSection`, `crates/ah-config-types/src/ui.rs`),
+specified in [Session-Viewer-Status-Bar.md § Configuration](Session-Viewer-Status-Bar.md#configuration):
+`tui.status-bar.cost` (`"real"` | `"api-equivalent"`, default `"real"`; the cost
+popup's **Show real cost** checkbox writes it) and `tui.status-bar.cost-rate-window`
+(`"1m"` to `"5m"`, default `"5m"`). The viewer reads them from the user file only.
 
 ### Behavior
 
@@ -3356,7 +3482,7 @@ Which **OS account** an agent session is spawned as.
 
 The question only becomes interesting when Agent Harbor is running as a
 service. A Windows service registered with a NULL `lpServiceStartName` — which
-is how `ah enroll daemon enable` registers the enrollment daemon — runs as
+is how `ah login service enable` registers the enrollment daemon — runs as
 **LocalSystem**, and a child process inherits its parent's token unless it is
 explicitly given another one. Without an answer here, every agent session such a
 daemon spawns would run with full machine privilege, and with the wrong identity

@@ -228,6 +228,15 @@ pub struct InternalSession {
     /// when the task named no Extension. Not part of the public `Session`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extras_request: Option<StoredExtrasRequest>,
+    /// The task's Manager settings (`CreateTaskRequest::manager`: its
+    /// `--auto-answer` set and `--auto-answer-timing`), stored with the session
+    /// so the evaluation scheduler applies the item's boundary and timing mode
+    /// to every waiting item of it, after a restart too
+    /// (`specs/Manager-Agent.md` § The evaluation scheduler). `None` when the
+    /// task named none, and for a direct session, which no Manager settings
+    /// reach. Not part of the public `Session`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_request: Option<ah_rest_api_contract::ManagerRequest>,
     /// The cleanup handle of the workspace the executor provisioned for the
     /// session, while the session holds one ([`ProvisionedWorkspaceCleanup`]).
     /// Recorded together with the workspace's mount path before the agent
@@ -441,6 +450,8 @@ struct PersistedSessionRuntimeParts {
     allowed_tools: Option<Vec<String>>,
     /// The task's Extensions request ([`InternalSession::extras_request`]).
     extras_request: Option<StoredExtrasRequest>,
+    /// The task's Manager settings ([`InternalSession::manager_request`]).
+    manager_request: Option<ah_rest_api_contract::ManagerRequest>,
     /// The provisioned workspace's cleanup handle
     /// ([`InternalSession::provisioned_workspace_cleanup`]).
     provisioned_workspace_cleanup: Option<ProvisionedWorkspaceCleanup>,
@@ -450,6 +461,10 @@ struct PersistedSessionRuntimeParts {
     description: Option<String>,
     /// The fields the session's machine withholds ([`Session::withheld`]).
     withheld: Vec<String>,
+    /// The upgrade marks the session's own daemon reported, for a session
+    /// another machine registered ([`PERSISTED_REPORTED_UPGRADE_KEY`]).
+    reported_runner_behind: bool,
+    reported_agent_upgrade_pending: bool,
 }
 
 /// The key the persisted record stores a session's `--description` under
@@ -461,12 +476,38 @@ pub(crate) const PERSISTED_DESCRIPTION_KEY: &str = "description";
 /// under ([`Session::withheld`]).
 pub(crate) const PERSISTED_WITHHELD_KEY: &str = "withheld";
 
+/// The key the persisted record keeps the upgrade marks under that the daemon
+/// of a session another machine registered reported with it
+/// (`runner_behind`, `agent_upgrade_pending`): the server shows them rather
+/// than judging them, since it sees neither that machine's installed version
+/// nor its runners. Absent when neither is set.
+// specs/Live-Upgrades.md § Display; specs/REST-Service/API.md
+// `PUT /api/v1/sessions/{id}/direct`.
+pub(crate) const PERSISTED_REPORTED_UPGRADE_KEY: &str = "reported_upgrade";
+
+/// The stored form of the reported upgrade marks, `None` when neither is set.
+pub(crate) fn reported_upgrade_marks_json(
+    runner_behind: bool,
+    agent_upgrade_pending: bool,
+) -> Option<serde_json::Value> {
+    (runner_behind || agent_upgrade_pending).then(|| {
+        serde_json::json!({
+            "runner_behind": runner_behind,
+            "agent_upgrade_pending": agent_upgrade_pending,
+        })
+    })
+}
+
 /// The key the persisted record stores a session's LLM provider under.
 const PERSISTED_LLM_PROVIDER_KEY: &str = "llm_provider_endpoint";
 
 /// The key the persisted record stores the provisioned workspace's cleanup
 /// handle under ([`InternalSession::provisioned_workspace_cleanup`]).
 const PERSISTED_WORKSPACE_CLEANUP_KEY: &str = "provisioned_workspace_cleanup";
+
+/// The key the persisted record stores the task's Manager settings under
+/// ([`InternalSession::manager_request`]).
+const PERSISTED_MANAGER_REQUEST_KEY: &str = "manager_request";
 
 /// A session's LLM provider as the persisted record stores it: its endpoint,
 /// API style, model and placeholder marker, never a configured credential.
@@ -584,6 +625,14 @@ fn persisted_runtime_config_json(internal: &InternalSession) -> String {
                 PERSISTED_WITHHELD_KEY.to_string(),
                 serde_json::json!(session.withheld),
             );
+            // Only such a session's marks are stored: every other session's
+            // are judged on each read by its own daemon.
+            if let Some(marks) = reported_upgrade_marks_json(
+                session.activity.runner_behind,
+                session.activity.agent_upgrade_pending,
+            ) {
+                map.insert(PERSISTED_REPORTED_UPGRADE_KEY.to_string(), marks);
+            }
         }
         match internal.extras_request.as_ref() {
             Some(StoredExtrasRequest::Request { request }) => {
@@ -599,6 +648,12 @@ fn persisted_runtime_config_json(internal: &InternalSession) -> String {
                 );
             }
             None => {}
+        }
+        if let Some(manager) = internal.manager_request.as_ref() {
+            map.insert(
+                PERSISTED_MANAGER_REQUEST_KEY.to_string(),
+                serde_json::to_value(manager).unwrap_or(serde_json::Value::Null),
+            );
         }
         if let Some(cleanup) = internal.provisioned_workspace_cleanup.as_ref() {
             map.insert(
@@ -648,6 +703,18 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         .and_then(|output| serde_json::from_value::<OutputConfig>(output.clone()).ok());
     let allowed_tools = persisted_allowed_tools(value.get("allowed_tools"));
     let extras_request = persisted_extras_request(value.get("extras_request"));
+    // Settings that do not read back are logged and read as none, which the
+    // evaluation scheduler takes as the narrowest boundary (only `continue`).
+    let manager_request = value
+        .get(PERSISTED_MANAGER_REQUEST_KEY)
+        .filter(|manager| !manager.is_null())
+        .and_then(|manager| {
+            serde_json::from_value::<ah_rest_api_contract::ManagerRequest>(manager.clone())
+                .map_err(|error| {
+                    tracing::warn!(%error, "stored Manager settings do not read back; ignored");
+                })
+                .ok()
+        });
     // A handle that does not read back is logged, not dropped silently: the
     // workspace it names stays held until an operator removes it.
     let provisioned_workspace_cleanup = value
@@ -679,6 +746,13 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
                 .collect()
         })
         .unwrap_or_default();
+    let reported = value.get(PERSISTED_REPORTED_UPGRADE_KEY);
+    let reported_mark = |name: &str| {
+        reported
+            .and_then(|marks| marks.get(name))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    };
     PersistedSessionRuntimeParts {
         output,
         runtime,
@@ -689,9 +763,12 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         starting_point_selection,
         allowed_tools,
         extras_request,
+        manager_request,
         provisioned_workspace_cleanup,
         llm_provider,
         description,
+        reported_runner_behind: reported_mark("runner_behind"),
+        reported_agent_upgrade_pending: reported_mark("agent_upgrade_pending"),
         withheld,
     }
 }
@@ -1555,6 +1632,7 @@ impl SessionStore for InMemorySessionStore {
                     head_snapshot: None,
                     activity: Default::default(),
                     description: None,
+                    handle: None,
                     withheld: Vec::new(),
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
@@ -1570,6 +1648,7 @@ impl SessionStore for InMemorySessionStore {
                     extras_request: crate::models::StoredExtrasRequest::from_task_request(
                         request.extras.as_ref(),
                     ),
+                    manager_request: request.manager.clone(),
                     provisioned_workspace_cleanup: None,
                     session,
                     logs: vec![],
@@ -2699,6 +2778,7 @@ impl DatabaseSessionStore {
             SessionStatus::Cancelled => "cancelled".to_string(),
             SessionStatus::Finished => "finished".to_string(),
             SessionStatus::Reclaimed => "reclaimed".to_string(),
+            SessionStatus::Interrupted => "interrupted".to_string(),
         }
     }
 
@@ -3024,8 +3104,15 @@ impl DatabaseSessionStore {
                 starting_point_selection,
                 starting_point_fallback_reason: record.starting_point_fallback_reason,
                 head_snapshot,
-                activity: Default::default(),
+                // Judged on each read (`UpgradeMarks::attach`), except the
+                // marks another machine's daemon reported for its session.
+                activity: ah_rest_api_contract::types::SessionActivity {
+                    runner_behind: persisted.reported_runner_behind,
+                    agent_upgrade_pending: persisted.reported_agent_upgrade_pending,
+                    ..Default::default()
+                },
                 description: persisted.description.clone(),
+                handle: None,
                 withheld: persisted.withheld.clone(),
                 links: SessionLinks {
                     self_link: format!("/api/v1/sessions/{}", session_id),
@@ -3041,6 +3128,7 @@ impl DatabaseSessionStore {
             output: persisted.output,
             fleet_assignment: None, // Populated by task handler when fleet config is provided
             extras_request: persisted.extras_request,
+            manager_request: persisted.manager_request,
             provisioned_workspace_cleanup: persisted.provisioned_workspace_cleanup,
         }
     }
@@ -3088,9 +3176,18 @@ impl DatabaseSessionStore {
         if persisted.session.description.is_some() {
             cached.session.description = persisted.session.description;
         }
+        // The handle is the store's (its own table), never the cache's.
+        if persisted.session.handle.is_some() {
+            cached.session.handle = persisted.session.handle;
+        }
         if !persisted.session.withheld.is_empty() {
             cached.session.withheld = persisted.session.withheld;
             cached.session.workspace.host = persisted.session.workspace.host;
+            // Reported with each registration, so the row's are current,
+            // cleared ones included.
+            cached.session.activity.runner_behind = persisted.session.activity.runner_behind;
+            cached.session.activity.agent_upgrade_pending =
+                persisted.session.activity.agent_upgrade_pending;
         }
         cached
     }
@@ -3106,7 +3203,13 @@ impl DatabaseSessionStore {
         };
         let task_store = self.db_task_store(tenant);
         let task_record = task_store.get_by_session(session_id).await?;
-        Ok(Some(Self::record_to_internal_session(record, task_record)))
+        let mut internal = Self::record_to_internal_session(record, task_record);
+        // The handle lives in its own table (Session-Handles.md SH-AREQ6).
+        internal.session.handle =
+            crate::session_handles::handle_views(&self.db, tenant, &[session_id])
+                .await?
+                .remove(session_id);
+        Ok(Some(internal))
     }
 
     async fn refresh_cached_session_from_db(
@@ -3165,6 +3268,14 @@ impl DatabaseSessionStore {
         let cached_sessions = self.sessions.read().await.clone();
         let session_ids = records.iter().map(|record| record.id.clone()).collect::<Vec<_>>();
         let task_records = task_store.list_by_sessions(&session_ids).await?;
+        // Every row's handle in one lookup (Session-Handles.md SH-AREQ6).
+        let handle_tenant = Self::tenant_context_for_optional_tenant_id(org_id)?;
+        let mut handles = crate::session_handles::handle_views(
+            &self.db,
+            &handle_tenant,
+            &session_ids.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await?;
 
         let mut sessions_map = HashMap::new();
         let mut refreshed_cache = HashMap::new();
@@ -3172,7 +3283,8 @@ impl DatabaseSessionStore {
             let session_id = record.id.clone();
             let task_record = task_records.get(&session_id).cloned();
             let has_launch_params = task_record.is_some();
-            let persisted = Self::record_to_internal_session(record, task_record);
+            let mut persisted = Self::record_to_internal_session(record, task_record);
+            persisted.session.handle = handles.remove(&session_id);
             let cached = cached_sessions.get(&session_id).cloned();
             let was_cached = cached.is_some();
             let mut internal = if let Some(cached) = cached {
@@ -4141,6 +4253,7 @@ impl SessionStore for DatabaseSessionStore {
                     extras_request: crate::models::StoredExtrasRequest::from_task_request(
                         request.extras.as_ref(),
                     ),
+                    manager_request: request.manager.clone(),
                     provisioned_workspace_cleanup: None,
                     session: Session {
                         id: session_id.clone(),
@@ -4199,6 +4312,7 @@ impl SessionStore for DatabaseSessionStore {
                         head_snapshot: None,
                         activity: Default::default(),
                         description: None,
+                        handle: None,
                         withheld: Vec::new(),
                         links: SessionLinks {
                             self_link: format!("/api/v1/sessions/{}", session_id),
@@ -7441,6 +7555,7 @@ mod tests {
 
         let internal = InternalSession {
             extras_request: None,
+            manager_request: None,
             provisioned_workspace_cleanup: None,
             session: Session {
                 id: session_id.to_string(),
@@ -7499,6 +7614,7 @@ mod tests {
                 head_snapshot: None,
                 activity: Default::default(),
                 description: None,
+                handle: None,
                 withheld: Vec::new(),
                 links: SessionLinks {
                     self_link: format!("/api/v1/sessions/{session_id}"),

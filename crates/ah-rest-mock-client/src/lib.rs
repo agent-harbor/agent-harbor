@@ -578,6 +578,9 @@ impl ah_core::RestApiClient for MockRestClient {
                         ah_core::SessionEvent::AgentQuestion { ts, .. } => ts.timestamp() as u64,
                         ah_core::SessionEvent::SessionAccount { ts, .. } => ts.timestamp() as u64,
                         ah_core::SessionEvent::PriorityChanged { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::LlmUsage { ts, .. } => ts.timestamp() as u64,
+                        ah_core::SessionEvent::AgentSessionReport { ts, .. }
+                        | ah_core::SessionEvent::CostLineage { ts, .. } => ts.timestamp() as u64,
                     };
 
                     let session_event = match task_event {
@@ -1019,6 +1022,26 @@ impl ah_core::RestApiClient for MockRestClient {
                                 from, to, &by, timestamp,
                             )
                         }
+                        ah_core::SessionEvent::LlmUsage { record, .. } => {
+                            ah_rest_api_contract::SessionEvent::LlmUsage(
+                                ah_rest_api_contract::SessionLlmUsageEvent::from(&*record),
+                            )
+                        }
+                        ah_core::SessionEvent::AgentSessionReport { report, .. } => {
+                            ah_rest_api_contract::SessionEvent::AgentSessionReport(
+                                ah_rest_api_contract::SessionAgentSessionReportEvent::from(&report),
+                            )
+                        }
+                        // The lineage is resolved in the viewing process and
+                        // has no wire form: a debug log line here.
+                        ah_core::SessionEvent::CostLineage { lineage, .. } => {
+                            ah_rest_api_contract::SessionEvent::log(
+                                ah_rest_api_contract::SessionLogLevel::Debug,
+                                format!("cost lineage: {} earlier sessions", lineage.sessions),
+                                None,
+                                timestamp,
+                            )
+                        }
                     };
 
                     Some((Ok(session_event), receiver))
@@ -1119,6 +1142,7 @@ impl ah_core::RestApiClient for MockRestClient {
                     head_snapshot: None,
                     activity: Default::default(),
                     description: None,
+                    handle: None,
                     withheld: Vec::new(),
                     links: ah_rest_api_contract::SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", task.id),
@@ -1135,6 +1159,7 @@ impl ah_core::RestApiClient for MockRestClient {
             items: sessions,
             next_page: None,
             total: None,
+            offset: None,
         })
     }
 

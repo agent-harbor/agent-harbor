@@ -591,6 +591,10 @@ mod unix_only {
                 opts.prefer_native_snapshots
             ),
             AgentHarborFsFuseBackstore::RamDisk(opts) => format!("RamDisk({}MiB)", opts.size_mb),
+            AgentHarborFsFuseBackstore::Overlay(opts) => format!(
+                "Overlay(lower_root={})",
+                String::from_utf8_lossy(&opts.root)
+            ),
         }
     }
 } // mod unix_only

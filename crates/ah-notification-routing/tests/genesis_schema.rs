@@ -631,9 +631,10 @@ async fn concurrent_notification_migrations_wait_and_both_succeed() {
     log.record("two blocked startup migrations serialized and both reached current schema");
 }
 
-/// Re-running the migrations over an ALREADY-MIGRATED database waits for a
-/// writer that holds the lock, rather than failing at once with
-/// `SQLITE_BUSY`.
+/// Opening the store over an ALREADY-MIGRATED database succeeds while another
+/// connection holds the write lock, rather than failing with `SQLITE_BUSY`.
+/// The open takes no write lock at all when the schema is current, so it does
+/// not wait for the writer either (`open_under_daemon_write_lock.rs`).
 ///
 /// This is the case every producer that opens the daemon's own ledger is in:
 /// `ah review` (and any CLI command publishing to a supervisor) calls

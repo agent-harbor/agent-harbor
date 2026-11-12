@@ -21,6 +21,19 @@ the dev shell it runs prek directly, as before. The first commit or push from
 outside the shell pays for evaluating it (`nix develop`), and its banner is
 printed with the hook output.
 
+The installer does not set `submodule.recurse` or `push.recurseSubmodules`.
+`submodule.recurse=true` is an opt-in, described with its costs under
+"Opting in to `submodule.recurse`" below.
+
+The hooks need git 2.31 or later. The installer and the pre-push clippy gate
+(`scripts/hooks/clippy-push-gate.py`) find the repository's shared git
+directory with `git rev-parse --path-format=absolute --git-common-dir`, and
+`--path-format` first appeared in git 2.31; the `submodule.recurse` opt-in
+below uses it too. On Linux and macOS the dev shell puts a recent git first on
+PATH, so this matters for a git used outside it (the opt-in commands, typed in
+any terminal) and on native Windows, where the hooks run with Git for Windows.
+Check with `git --version`.
+
 If the dev shell cannot be entered, the hook fails with
 `could not enter the Agent Harbor dev shell` and the status of
 `scripts/nix-env.sh`; fix `nix develop` in that checkout, or commit from inside
@@ -123,14 +136,37 @@ shim loaded into that shell writes itself back into the environment of each
 reads at load time, so that copy does not carry itself into the command
 either (on Linux its `execvp` passes through anyway; on macOS dyld interposes
 the `execve` inside `execvp`). `verify-clippy-hook-preload`
-(`scripts/test_clippy_hook_preload.py`) covers it.
+(`scripts/test_clippy_hook_preload.py`) covers it with stand-in libraries;
+with `AH_TEST_REAL_CMDTRACE_SHIM` set to an installed shim library (used from
+its path, e.g. `$(dirname $(readlink -f $(command -v ah)))/../lib/libah_command_trace_shim.dylib`),
+it also runs the entry under the real shim, after checking that the shim
+does carry itself across an `exec` that removed it.
+
+On macOS, SIP matters in two ways. With SIP on, dyld is documented to remove
+`DYLD_*` from the environment of a SIP-protected binary (`/bin/sh`,
+`/bin/bash`, `/usr/bin/env`), so anything started through one would have no
+shim, nor any other inserted library, whatever the entry does; the tests have
+not been run on such a host. The stopgap is needed either way, because the dev
+shell's `bash` and `env` are Nix binaries that `DYLD_*` reaches. The entry
+passes the kept libraries to `env` as an assignment, which `env` sets in its
+command's environment itself, so by that rule they would survive even a
+`/usr/bin/env`; other `DYLD_*` variables would not. With SIP off (as on a host
+booted with `amfi_get_out_of_my_way=1`, where the tests did run), dyld instead
+aborts an arm64e system binary asked to insert an arm64-only library. The 0.6.16 shim leaves itself
+out of such an `execve`, but another arm64 library in `DYLD_INSERT_LIBRARIES`
+makes `scripts/check-cargo-subcommand-toolchain.sh` (`#!/usr/bin/env bash`)
+abort, with or without the stopgap.
 
 The pre-commit selection (`scripts/hooks/clippy-scope.py`):
 
-1. Each staged `.rs` file or package `Cargo.toml`, and each path the index
-   deletes (prek passes no deletions, so the selector asks git), maps to the
-   workspace member whose manifest directory contains it, the deepest one
-   when members nest. Membership comes from
+1. Each staged `.rs` file or package `Cargo.toml`, added, changed or
+   deleted, maps to the workspace member whose manifest directory contains
+   it, the deepest one when members nest. The selector reads the staged
+   paths from git (`--staged`) rather than from prek, which passes no
+   deletions and, under the configuration's top-level `exclude: ^vendor/`,
+   no vendored path to any hook; so the hook runs on every commit
+   (`always_run`), and a commit with no Rust input stops after one
+   `git diff`, before `cargo metadata`. Membership comes from
    `cargo metadata --no-deps --locked`.
 2. A member that compiles a file of another package through a literal
    `#[path = "..."]` or `include!("...")` (also
@@ -140,8 +176,14 @@ The pre-commit selection (`scripts/hooks/clippy-scope.py`):
    `git grep --recurse-submodules`, and includes of included files are
    followed. This covers the test helpers several crates share by `#[path]`
    without depending on the crate that owns them.
-3. Every member that depends on a selected one by path (normal, dev or build
-   dependency, any target) is added, transitively.
+3. Every member that depends on a selected one by path as a normal or build
+   dependency (any target) is added, transitively, and then every member
+   that has one of those as a dev-dependency. A dev-dependency ends the
+   chain: only the member's tests, examples and benches compile it, so the
+   library its own dependents compile is unchanged. Following dev edges on
+   tied the core crates into one cycle, and a change to any of them (ah-cli,
+   ah-agents, ah-rest-server, ah-tui, ...) selected the same 106 of 279
+   members (issue #688).
 4. A staged root `Cargo.lock` is compared with the one in `HEAD`, both read
    from git (`HEAD:Cargo.lock` and the index's `:Cargo.lock`). Every `[[package]]` entry the
    commit adds, removes, or changes in version, source, checksum, any other field or
@@ -167,9 +209,31 @@ The pre-commit selection (`scripts/hooks/clippy-scope.py`):
    selector itself. A Rust source that no member owns, and that is not inside
    another Cargo package, also selects the whole workspace, because a member
    may compile it through `#[path]` or `include!`.
-6. Nothing is linted for a source inside a crate that is not a workspace
-   member (`PoC/`, `[workspace].exclude`), since no clippy run of this
-   workspace lints it, nor for a change with no Rust input.
+6. A source inside a crate that is not a workspace member (`vendor/`,
+   `third_party/`, `PoC/`, `[workspace].exclude`) is never linted itself, but
+   it selects every member that compiles against it, then step 3 adds their
+   dependents. Members reach such a crate by path, through a `[patch]` (as
+   `vendor/agent-client-protocol-schema` is patched in), through another
+   non-member, or through a registry or git crate the patch redirects
+   (`agent-client-protocol`), so the selector looks the crate up by its
+   manifest's name and version among the working tree's `Cargo.lock` entries
+   that have no `source` (how Cargo locks a path package), and takes the
+   members whose locked graph reaches it. A change to that manifest itself
+   matches by name alone, so a version bump the lock does not follow yet
+   still selects those members, and their `--locked` run refuses the stale
+   lock. A crate no member compiles is not in
+   the lock and selects nothing. The whole workspace is linted instead when the
+   crate's `Cargo.toml` or the lock cannot be read or parsed. Both clippy
+   hooks run on every commit or push and read the change from git, so the
+   top-level `exclude: ^vendor/` does not hide such a change; at pre-push a
+   change reaching no member is a push that lints nothing.
+7. A selection that reaches half the members clippy lints or more (members minus
+   the `--exclude`d packages, which neither run lints) lints the whole
+   workspace instead. Cargo unifies features over the selected packages only,
+   so a narrow run that large rebuilds dependencies with feature sets the
+   whole-workspace run does not share, and took longer than the whole
+   workspace (769 s against 719 s, warm).
+8. Nothing is linted for a change with no Rust input.
 
 The `platform/` crates that are members of this workspace are selected like
 any other member, but the outer repository stages the submodule as one gitlink,
@@ -191,9 +255,11 @@ because a member's submodule is not checked out, or git cannot be read), the
 hook fails; it never passes having linted nothing.
 
 `verify-clippy-scope` (`scripts/test_clippy_scope.py`) tests the selection and
-runs the real hook through prek in a throwaway repository: a lint in a touched
-crate, or in a crate that depends on it, blocks the commit, and a lint in an
-unrelated crate does not.
+runs the real hooks through prek in a throwaway repository: a lint in a touched
+crate, in a crate that depends on it, or in a crate compiling a changed vendored
+path dependency blocks the commit, a lint in an unrelated crate does not, a
+selection of half the members lints them all, and the pre-push hook runs on a
+vendored change.
 
 ### Pre-push: what the push changes
 
@@ -227,12 +293,151 @@ read as rule 2 below reads an incoming change.
   only when the remote tip's tree is itself a recorded pass. It runs only
   after the rules below found no reusable pass, and like them only when the
   working tree is the pushed tree.
+- **The hook itself: the whole workspace.** `.pre-commit-config.yaml` (the
+  entry, its arguments, features and excluded crates) and the scripts the
+  entry runs (`scripts/hooks/clippy-push-gate.py`,
+  `scripts/hooks/clippy-scope.py`, `scripts/check-cargo-subcommand-toolchain.sh`
+  and `dev-bin/cargo`, which the dev shell puts first on `PATH`) decide what
+  clippy checks, but no crate compiles them. A push that changes any of them
+  says
+  `<path>: the clippy hook's configuration or a script it runs -> whole workspace`
+  and goes on to the rules below, which lint the whole workspace for a new
+  tree; so does an incoming change to one of them (rule 2).
+  `scripts/test_clippy_push_gate.py` derives the list from the entry and fails
+  when the entry starts running a file the gate does not know.
 - **Anything else** goes on to the rules below, and a new tree lints the
   whole workspace.
 
 The `files` pattern the hook used to have skipped every push of the second
 kind, and also a push that only deleted a source, because prek passes a hook
 no deleted path.
+
+Reading what the push changes needs `cargo metadata`. When that fails, the
+hook lints the whole workspace, unrecorded, and clippy then fails with the
+same cargo error. Before it, the hook prints what to do. In a checkout
+without the `platform` submodule, every push, even a docs-only one, fails
+this way, and the hook says:
+
+```text
+clippy-push-gate: `cargo metadata` failed, so what the push reaches is unknown -> whole workspace, not recorded
+clippy-push-gate: initialise the platform submodule: git submodule update --init platform
+```
+
+A submodule is named when cargo's error quotes a missing path inside it and
+the submodule is not checked out at the commit the superproject records (its
+directory is empty, or holds another commit). Any other failure, including a
+path missing from a submodule checked out as recorded, shows cargo's first
+error line instead, as
+`clippy-push-gate: cargo metadata failed: error: ...`. The pre-commit
+`clippy` hook prints the same line (prefixed `clippy-scope:`) under cargo's
+full error.
+
+### Pre-push: a submodule left at the old pin
+
+`git rebase` and `git pull --rebase` move a submodule's gitlink but not its
+checkout unless `submodule.recurse` is set (an opt-in, below). A
+rebase onto a commit that moves the `platform` pin then leaves `git status`
+showing `platform` as modified, and the pre-push hook lints the whole workspace against
+the old platform sources and records nothing (rule 3 below). prek prints a
+passing hook's output only on failure, so the `submodule-checkout-current`
+pre-push hook (`verbose`, run before `clippy-workspace`) prints the warning on
+every such push, and the push goes on:
+
+```text
+clippy-push-gate: WARNING: the push is not linted against the submodules it pins
+clippy-push-gate: platform is checked out at 0123456789ab, but HEAD pins ba9876543210
+clippy-push-gate: a rebase or pull moves a submodule's pin but not its checkout unless submodule.recurse is set; ...
+clippy-push-gate: to check out what HEAD pins: git submodule update --init platform
+clippy-push-gate: to make rebase and pull move submodule checkouts themselves, see "Opting in to `submodule.recurse`" in docs/contributors/how-to-fix-pre-commit-issues.md
+```
+
+Run the command it names and push again. The last line points at the opt-in
+below. The clippy hook's own output names
+the submodule the same way when a push fails. `scripts/test_clippy_push_gate.py`
+(`StalePlatformCheckoutTests`) moves the pin on a local remote, rebases onto it
+and pushes through the real hook.
+
+#### Opting in to `submodule.recurse`
+
+`submodule.recurse=true` makes `git rebase`, `git pull`, `checkout` and
+`switch` move the `platform` checkout along with its pin, so the warning above
+does not come up. It is not set for you, because of what else it does:
+
+- `git reset --hard`, `git checkout -- .` and `git restore .` also reset
+  `platform`'s working tree, discarding uncommitted edits to its tracked files
+  (untracked files stay);
+- `git fetch` also fetches in `platform`, and `git grep` searches it;
+- `git push` also pushes the `platform` commits the pin needs, from its
+  detached HEAD, unless `push.recurseSubmodules=no` is read after it.
+
+There are two ways to opt in: for this checkout only, or for every
+repository you use.
+
+**This checkout only.** The setting itself is `git config submodule.recurse
+true` (inside a repository, `git config` writes its local configuration, which
+the linked worktrees share; the block below spells it `--local`). Run alone,
+it also makes every push push `platform`, so it needs
+`push.recurseSubmodules=no` read after it. git reads both keys and the later
+one decides the push, and `git config` appends a new key to the last existing
+section of its name, so two plain `git config` commands give the wrong order
+whenever `.git/config` already has a `[push]` section; setting
+`push.recurseSubmodules=no` first does not keep a later local
+`submodule.recurse` from deciding the push either. These commands, run
+anywhere in the checkout or in one of its linked worktrees, write
+`push.recurseSubmodules` last in every case. They need git 2.31 or later
+(`--path-format`), and they hold under `set -e`: `--unset-all` exits 5 when
+the key is not set, which the `|| true` absorbs, and the `printf` must not be
+skipped, or every push pushes `platform`. The second line,
+`ah.submoduleRecurseOptIn=true`, changes nothing in git: it marks the opt-in
+as deliberate for the hook installer (see its notice, below).
+
+```sh
+git config --local submodule.recurse true
+git config --local ah.submoduleRecurseOptIn true
+git config --local --unset-all push.recurseSubmodules || true
+printf '[push]\n\trecurseSubmodules = no\n' >>"$(git rev-parse --path-format=absolute --git-common-dir)/config"
+```
+
+<!-- cspell:ignore recursesubmodules -->
+
+Check the order: the last line of
+`git config --get-regexp '^(submodule\.recurse|push\.recursesubmodules)$'`
+must be `push.recursesubmodules no`. To opt out again, unset all three:
+`git config --local --unset-all submodule.recurse`,
+`git config --local --unset-all push.recurseSubmodules` and
+`git config --local --unset-all ah.submoduleRecurseOptIn`.
+
+`StalePlatformCheckoutTests` runs the block above as written with `sh -eu`,
+including in a repository with an earlier `[push]` section and from a linked
+worktree's subdirectory, and checks that a push then does not push
+`platform`.
+
+**Every repository.** `git config --global submodule.recurse true` writes it
+to your global configuration instead. It then applies to every repository you
+use, not only this one: in each of them `git reset --hard` discards
+uncommitted edits inside its submodules, and every push pushes the submodule
+commits its pins need, unless that repository sets
+`push.recurseSubmodules=no` too. git reads the local configuration after the
+global one, so in this checkout a plain `git config --local
+push.recurseSubmodules no` is enough to keep the push as it was (no ordering
+trick is needed while `submodule.recurse` is set only globally). Opt out with
+`git config --global --unset-all submodule.recurse`.
+
+The hook installer never changes these keys. Its earlier version (between
+ac352e2c0e and 3365e7d7b2) set `submodule.recurse=true` with
+`push.recurseSubmodules=no` in each checkout's local configuration, and a
+checkout may still have that pair left over. So on every run the installer
+prints one notice to stderr when the local configuration has exactly that pair
+and `ah.submoduleRecurseOptIn` is not `true`: `install-git-hooks: this
+repository's git configuration has submodule.recurse=true with
+push.recurseSubmodules=no, probably left over from an older version of this
+installer ...`, naming the command that removes it,
+`git config --unset submodule.recurse`. Running that command leaves the
+harmless `push.recurseSubmodules=no` behind and stops the notice. If the pair
+is a deliberate opt-in instead, set the marker
+(`git config --local ah.submoduleRecurseOptIn true`, which the block above
+already does) and the notice stops. One key alone, other values, or a global
+opt-in get no notice.
 
 ### Pre-push: a retry reuses the pass it lost the race with
 
@@ -256,15 +461,25 @@ every passing pre-push lint and decides what the retry lints:
    `rust-toolchain*`, a `Cargo.lock` change it cannot narrow, ...). That
    selection counts `.rs` and `Cargo.toml` paths only, so a changed non-Rust
    file also selects the package it lies in and every package that reads it
-   at compile time: through a literal with a `..` step in a macro call or an
-   attribute (`include_str!("../../x")`, `#[folder = "../../ah-lib/"]`),
+   at compile time: through a literal with a `..` step in an attribute or a
+   call of a macro that may read a file (`include_str!("../../x")`,
+   `#[folder = "../../ah-lib/"]`, also through `concat!(env!(...), "/../x")`
+   inside one; not in a call of `env!`, `format!`, `println!`, `assert*!`
+   and the other macros that only format or check, so
+   `Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")`, which builds a path
+   at run time, reads nothing),
    through a build script's literals (a build script that climbs out of its
    directory also matches a changed file by name), or through a tracked
    symlink. Those readers count for a changed `.rs` file too
    (`include_bytes!("../../other/src/x.rs")` from a package that does not
-   depend on `other`). An incoming change that no package compiles (`issues/`, most of
+   depend on `other`). The widened set is then promoted like the pre-commit
+   one (step 7): half the members clippy lints or more lints the whole
+   workspace. An incoming change that no package compiles (`issues/`, most of
    `docs/` and `specs/`) lints nothing. The remote tip is the one git reports
-   for the ref being pushed to (prek's `PRE_COMMIT_FROM_REF`).
+   for the ref being pushed to (prek's `PRE_COMMIT_FROM_REF`), or a parent of
+   the pushed commit: when the remote moved again after the fetch, prek
+   reports the base of the oldest commit not yet pushed instead, which for a merge
+   is not the tip that was merged.
 3. **Anything else: the whole workspace**, as before: a first push, a
    conflict resolved by hand, a pushed commit that is not `HEAD` or a working
    tree that differs from `HEAD` (the hook lints the working tree; an
@@ -272,6 +487,18 @@ every passing pre-push lint and decides what the retry lints:
    that creates the branch (prek passes no remote tip), and a run outside
    `git push`. CI (`GITHUB_ACTIONS` set; the dev shell exports `CI=1` on every
    host) neither reads nor writes the cache.
+
+Every push shows what was decided. prek shows a hook's output only when the
+hook fails or is `verbose`, and `clippy-workspace` is not verbose (a passing
+lint would print every crate cargo checked), so the gate also writes each of
+its `clippy-push-gate:` lines, then `clippy passed on <N package(s) | the
+whole workspace> in <T> s` (or `failed`), to a report of the push in its
+cache directory. The `clippy-push-gate-report` hook, verbose and run right
+after `clippy-workspace`, prints that report and removes it. So a push whose
+lint passed and that the remote then rejected still says whether it skipped,
+narrowed (and to what, and why) or linted the whole workspace (and which
+fallback forced it), and how long that took. A report no hook printed (an
+interrupted push) is removed after a day.
 
 A pass is recorded only after clippy succeeds, only when the working tree was
 clean and is unchanged, and also for a narrowed run (2), whose tree then
@@ -302,16 +529,63 @@ only a file a crate includes, inside or outside the crate, lints only that
 crate (its lint blocks, and a lint already in an unrelated crate is not
 reached), and is recorded only when the remote tip's tree is a recorded pass;
 a push that also changes a `.rs` file, or only removes a source another crate
-includes, lints the whole workspace; a push of a document lints nothing and
-records nothing; a retry of the same
+includes, lints the whole workspace; so does a push changing only the hook
+configuration or one of the scripts its entry runs; a push of a document lints
+nothing and records nothing; a failing `cargo metadata` names the
+submodule that is not checked out, or shows cargo's first error line; a retry of the same
 tree skips; a clean rebase or merge onto an unrelated change lints only that
 crate, and a lint it brings still blocks, also in a crate depending on ours
 and in a non-Rust file a crate includes, inside or outside the crate, and
 the removal of a source another crate includes breaks that crate; an
 incoming file no crate compiles lints nothing; a pass over an assume-unchanged
 file is not recorded; a conflict resolved by hand, an incoming `clippy.toml`, an incoming edit of the
-hook entry, a changed `RUSTFLAGS` and a corrupted cache each lint the whole
+hook entry or of anything else in its configuration file, a changed `RUSTFLAGS` and a corrupted cache each lint the whole
 workspace. The cache tests cover the 14-day expiry and the 200-entry cap.
+
+## Hooks that start cargo: docs-only commits and the free-disk floor
+
+Two hooks need Cargo to build something before they can check a file:
+`milestone-lint` and `milestone-status-gate` run `ah lint`, so they build
+`ah-cli` first, and the clippy hooks run `cargo clippy`. A cold build of `ah-cli`
+writes about 10 GiB, and a spec-only commit once took a Mac from 11G to 1.2G
+free, below Nix's `min-free`
+(`issues/2026-11-08-the-milestone-hooks-build-ah-for-a-docs-only-commit-and-no-hook-checks-free-disk-before-cargo.org`).
+Two rules follow.
+
+**A commit that stages only documentation builds no Rust.** The milestone
+hooks run `scripts/hooks/ah_lint_gate.py`. When every staged path is under
+`specs/`, `docs/`, `milestones/` or `issues/`, or is a `*.md` or `*.org` file,
+it starts no cargo. It lints with the `ah` already in `$CARGO_TARGET_DIR`
+(default `target`) only if that binary is newer than every tracked file that is not
+documentation (file times, so a pull or a branch switch makes it stale), so a
+binary older than the linter's rules never gates.
+With no such binary it prints `ah lint deferred` and exits 0: CI lints every
+milestone file (`prek run --all-files`, with a clean index, which is not a
+docs-only commit), and `just lint-milestone-files` lints them now. Any other
+run, including a commit that stages code, builds `ah` first, always, with
+`--locked`, as before.
+
+**A hook about to start a cargo build refuses below a free-disk floor.**
+`scripts/hooks/cargo_disk_guard.py` reads the free space of the filesystem
+that holds the target directory (the nearest existing ancestor, since cargo
+creates the directory lazily) and exits 78 with the path, the free space, the
+floor and the remedy when it is below the floor:
+
+| Platform         | Default floor                                       |
+| ---------------- | --------------------------------------------------- |
+| Linux and others | 15 GiB                                              |
+| macOS            | 42 GiB: Nix's `min-free` (32) plus 10 for the build |
+
+`AH_HOOK_MIN_FREE_DISK_GB=<GiB>` replaces the floor; `0` or `none` turns the
+check off. That moves the line; it does not create space. See
+[Cargo-Target-Disk-Policy.md](./Cargo-Target-Disk-Policy.md) for what to
+reclaim. The clippy entry runs the guard only after it has decided there is
+something to lint, so a push that lints nothing is never refused. If `df` cannot
+be read the guard warns and lets the build run.
+
+`just test-ah-lint-gate` runs the scenario tests (synthetic repositories, stub
+`cargo`, `ah` and `df`; nothing builds and no disk is filled), and
+`just test-milestone-hook-target-contract` pins the build policy itself.
 
 ## cspell (Spell Checking) Issues
 

@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { answerOwnedQuestion } from '~/lib/answer-owned-question';
+import { answerOwnedQuestion, sessionClosedToAnswers } from '~/lib/answer-owned-question';
 import { ApiClient } from '~/lib/api';
 
 afterEach(({ task }) => {
@@ -36,6 +36,33 @@ describe('owner question delivery', () => {
       expect(fetch).not.toHaveBeenCalled();
     });
   }
+  // NI-OD5 (specs/Session-Activity-States.md § A question outlives its
+  // agent): an open question is dismissed only by `cancelled` or `reclaimed`.
+  // A stopped or interrupted session, and one whose process ended with
+  // `completed`, `failed` or `finished`, still takes the answer from its
+  // page, which resumes it.
+  for (const status of ['stopped', 'interrupted', 'completed', 'failed', 'finished'] as const) {
+    it(`delivers to an owner whose session is ${status}`, async () => {
+      const fetch = vi.fn().mockResolvedValue(new Response('{}', { status: 200 }));
+      const api = new ApiClient({ baseUrl: 'http://test.local/api/v1', fetch });
+      const submit = answerOwnedQuestion(
+        'owner',
+        () => 'owner',
+        () => sessionClosedToAnswers(true, status),
+        (session, request, answer) => api.answerQuestion(session, request, answer),
+      );
+      await submit('q', { optionIds: ['pg'] });
+      expect(fetch).toHaveBeenCalledOnce();
+    });
+  }
+  for (const status of ['cancelled', 'reclaimed']) {
+    it(`closes answers on ${status}`, () => {
+      expect(sessionClosedToAnswers(true, status)).toBe(true);
+    });
+  }
+  it('keeps answers open while the session is not terminal', () => {
+    expect(sessionClosedToAnswers(false, 'running')).toBe(false);
+  });
   it('delivers to the card owner', async () => {
     const fetch = vi.fn().mockResolvedValue(new Response('{}', { status: 200 }));
     const api = new ApiClient({ baseUrl: 'http://test.local/api/v1', fetch });

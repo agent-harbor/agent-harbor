@@ -324,6 +324,7 @@ impl SessionStore for MockControlSessionStore {
                     head_snapshot: None,
                     activity: Default::default(),
                     description: None,
+                    handle: None,
                     withheld: Vec::new(),
                     links: ah_rest_api_contract::SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
@@ -386,6 +387,7 @@ impl SessionStore for MockControlSessionStore {
             }
             return Ok(Some(InternalSession {
                 extras_request: None,
+                manager_request: None,
                 provisioned_workspace_cleanup: None,
                 session,
                 logs: Vec::new(),
@@ -760,6 +762,7 @@ mod tests {
         let now = Utc::now();
         InternalSession {
             extras_request: None,
+            manager_request: None,
             provisioned_workspace_cleanup: None,
             session: Session {
                 id: session_id.to_string(),
@@ -818,6 +821,7 @@ mod tests {
                 head_snapshot: None,
                 activity: Default::default(),
                 description: None,
+                handle: None,
                 withheld: Vec::new(),
                 links: ah_rest_api_contract::SessionLinks {
                     self_link: format!("/api/v1/sessions/{session_id}"),

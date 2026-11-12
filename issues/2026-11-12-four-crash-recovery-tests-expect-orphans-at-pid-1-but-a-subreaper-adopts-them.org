@@ -1,0 +1,36 @@
+#+TITLE: Four crash-recovery tests expect orphans at pid 1, but a subreaper adopts them
+* Issue
+  :PROPERTIES:
+  :status: filed (UX hunt, 2026-11-12; found while running the #684 takeover tests)
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor 73ccf53f6 (origin/agents), Linux (NixOS), tests run as a =systemd-run --user= unit
+  :area: crates/ah-background-proc/src/manager.rs (spawn_tagged_orphan, its ORPHAN_SCRIPT and the tests that use it)
+  :END:
+
+* Observed
+
+  Four =ah-background-proc= tests fail with and without the #684 change,
+  each after a 10 s wait, when the suite runs as a =systemd-run --user=
+  unit (the way the UX hunt hand-off recommends running long suites):
+
+  - =manager::taken_over_tests::test_crash_recovery_reaps_orphaned_taken_over_processes=
+  - =manager::taken_over_tests::test_the_tag_sweep_counts_each_process_it_ended_once=
+  - =manager::taken_over_tests::test_the_tag_sweep_never_reaps_a_process_the_sweeper_descends_from=
+  - =manager::taken_over_tests::test_a_lease_with_no_comparable_boot_id_reaps_only_what_is_boot_independent=
+
+  Each fails in =spawn_tagged_orphan= with =the <name> orphan must be
+  reparented to pid 1=. The test log shows where the orphan went:
+  =tagged: parent 2914229 exited; orphan pid 2914230 ppid=Some(8772)=, and
+  8772 is the user's =systemd --user= manager.
+
+* Expected
+
+  An orphan is reparented to its nearest live ancestor that is a child
+  subreaper (=prctl(PR_SET_CHILD_SUBREAPER)=, see
+  <https://man7.org/linux/man-pages/man2/prctl.2.html>), and to init only
+  when there is none. =systemd --user= is a subreaper, so is any service
+  manager or container init a test can run under. The helper should wait
+  for the orphan to leave its exited parent (its ppid is no longer the
+  parent's pid), not for ppid 1, so the tests hold wherever they run. The
+  crash-recovery sweep itself must not depend on ppid 1 either; check
+  that it does not when fixing the helper.

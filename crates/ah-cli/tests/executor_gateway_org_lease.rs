@@ -36,7 +36,7 @@ use std::fs::File;
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ah_cli::agent::access_point::{
@@ -1772,6 +1772,8 @@ struct IdentityDirConnector {
     ca: CertificateDer<'static>,
     gateway: SocketAddr,
     dials: Arc<AtomicU32>,
+    /// While set, every dial fails as a saturated hub's would.
+    blocked: Arc<AtomicBool>,
 }
 
 #[async_trait::async_trait]
@@ -1781,6 +1783,10 @@ impl ah_cli::server::enrollment_pool::Connector for IdentityDirConnector {
         _entry: &ah_enroll_config::EnrollmentEntry,
     ) -> anyhow::Result<quinn::Connection> {
         self.dials.fetch_add(1, Ordering::SeqCst);
+        anyhow::ensure!(
+            !self.blocked.load(Ordering::SeqCst),
+            "the hub is not accepting connections"
+        );
         let cert = std::fs::read_to_string(self.identity_dir.join("cert.pem"))?;
         let key = std::fs::read_to_string(self.identity_dir.join("key.pem"))?;
         let cert_der =
@@ -1813,12 +1819,20 @@ struct LocalDaemon {
     first_serial: String,
     pool: ah_cli::server::enrollment_pool::EnrollmentPool,
     dials: Arc<AtomicU32>,
+    /// Refuses the daemon's dials while set ([`IdentityDirConnector`]).
+    blocked: Arc<AtomicBool>,
     /// The database and state directories, removed when dropped.
     _dirs: (tempfile::TempDir, tempfile::TempDir),
 }
 
 impl LocalDaemon {
     async fn start(label: &str, svid_ttl_secs: i64) -> Self {
+        Self::start_with(label, svid_ttl_secs, false).await
+    }
+
+    /// [`Self::start`], with the daemon's dials refused from the start when
+    /// `blocked` (until the test clears [`LocalDaemon::blocked`]).
+    async fn start_with(label: &str, svid_ttl_secs: i64, blocked: bool) -> Self {
         use ah_rest_server::enrollment::EnrollmentService;
         use ah_rest_server::enrollment::iid::{AwsIidVerifier, GenericIidVerifier};
         use ah_rest_server::enrollment::svid::SvidIssuer;
@@ -1860,7 +1874,7 @@ impl LocalDaemon {
             nomad_workload_verifier: Arc::new(GenericIidVerifier::new()),
             db: database.clone(),
             trust_domain: TRUST_DOMAIN.to_string(),
-            svid_ttl_secs,
+            svid_lifetime_secs: Some(svid_ttl_secs),
         });
         let rest = Server::with_state(rest_config, state).await.expect("the hub's REST server");
         let rest_task = tokio::spawn(async move {
@@ -1935,11 +1949,13 @@ impl LocalDaemon {
 
         // The daemon.
         let dials = Arc::new(AtomicU32::new(0));
+        let blocked = Arc::new(AtomicBool::new(blocked));
         let connector = Arc::new(IdentityDirConnector {
             identity_dir: identity_dir.clone(),
             ca: ca.cert.der().clone(),
             gateway: gateway.addr,
             dials: dials.clone(),
+            blocked: blocked.clone(),
         });
         let pool = ah_cli::server::enrollment_pool::EnrollmentPool::new(
             ah_cli::server::enrollment_pool::PoolConfig::new(connector),
@@ -1960,6 +1976,7 @@ impl LocalDaemon {
             first_serial,
             pool,
             dials,
+            blocked,
             _dirs: (db_dir, state_dir),
         }
     }
@@ -1990,6 +2007,7 @@ async fn a_local_daemon_renews_its_svid_and_stays_connected_past_its_lifetime() 
         first_serial,
         pool,
         dials,
+        blocked: _,
         _dirs,
     } = LocalDaemon::start("k1-local-daemon", SVID_TTL_SECS).await;
 
@@ -2100,11 +2118,7 @@ async fn a_daemons_hello_reports_whether_its_session_account_can_become_root() {
     use ah_domain_types::executor_features::session_root::{FEATURE, SessionRootReport};
 
     let mut log = TestLog::new("hello-session-root");
-    let daemon = LocalDaemon::start(
-        "k2a-session-root",
-        ah_rest_server::enrollment::DEFAULT_SVID_TTL_SECS,
-    )
-    .await;
+    let daemon = LocalDaemon::start("k2a-session-root", 3_600).await;
     let inventory = ah_local_db::ExecutorFeaturesStore::new(daemon.database.pool());
     let advertised = timeout(STEP_TIMEOUT, async {
         loop {
@@ -2137,4 +2151,101 @@ async fn a_daemons_hello_reports_whether_its_session_account_can_become_root() {
         expected,
         "the persisted label is this host's probe's answer"
     );
+}
+
+/// Identity-Lifetimes.md §2 (operator decision 2026-11-10): a daemon that a
+/// saturated hub kept away until its SVID had expired is not stranded. The
+/// hub serves REST but refuses every QUIC dial from the daemon's start until
+/// past its SVID's lifetime, so the renewal that rides the live connection
+/// never runs and the certificate on disk expires, as nixos-ci-bare-001's
+/// did. Once the hub takes dials again, the production enrollment pool renews
+/// the expired, unrevoked SVID over REST before it reconnects, and the gateway
+/// admits it as the same executor under the renewed serial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_local_daemon_kept_away_past_its_svid_lifetime_renews_and_reconnects_as_itself() {
+    const SVID_LIFETIME_SECS: i64 = 3;
+    /// Past the pool's reconnect backoff at the time the hub reopens.
+    const RECONNECT_WITHIN: Duration = Duration::from_secs(90);
+    let mut log = TestLog::new("local-daemon-kept-away");
+    let daemon = LocalDaemon::start_with("kept-away", SVID_LIFETIME_SECS, true).await;
+
+    // Kept away past the SVID's lifetime.
+    let expired_at = daemon.first_not_after();
+    while chrono::Utc::now().timestamp() <= expired_at + 1 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let refused_dials = daemon.dials.load(Ordering::SeqCst);
+    daemon.blocked.store(false, Ordering::SeqCst);
+    log.record(format!(
+        "hub reopened after {refused_dials} refused dials; the first SVID expired at {expired_at}"
+    ));
+
+    let lease_serial = timeout(RECONNECT_WITHIN, async {
+        loop {
+            let serial = ExecutorGatewayStore::new(daemon.database.pool())
+                .get(DEFAULT_CELL_ID, &daemon.executor_id, LOCAL_TENANT)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|lease| lease.svid_serial);
+            if let Some(serial) = serial {
+                return serial;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    let issued: Vec<(String, String)> = sqlx::query(
+        "SELECT serial_hex, vm_id FROM issued_svids WHERE vm_id = ? ORDER BY issued_at",
+    )
+    .bind(&daemon.executor_id)
+    .fetch_all(daemon.database.pool())
+    .await
+    .expect("read the daemon's issuances")
+    .iter()
+    .map(|row| (row.get("serial_hex"), row.get("vm_id")))
+    .collect();
+    let outcomes = daemon.gateway.outcomes.lock().await.clone();
+    log.record(format!(
+        "first={} lease={lease_serial:?} issued={issued:?} dials={} outcomes={outcomes:?}",
+        daemon.first_serial,
+        daemon.dials.load(Ordering::SeqCst),
+    ));
+    daemon.pool.shutdown().await;
+    daemon.rest_task.abort();
+
+    assert!(
+        refused_dials >= 1,
+        "the hub refused the daemon's dials while away"
+    );
+    let lease_serial = lease_serial.unwrap_or_else(|_| {
+        panic!(
+            "the daemon never reconnected within {RECONNECT_WITHIN:?} after its SVID expired \
+             ({})",
+            log.path.display()
+        )
+    });
+    assert_ne!(
+        lease_serial, daemon.first_serial,
+        "the daemon reconnects under a renewed serial, not the expired one"
+    );
+    assert!(
+        issued.iter().any(|(serial, _)| *serial == lease_serial),
+        "the serial it reconnected with is an issuance of the same executor: {issued:?}"
+    );
+}
+
+impl LocalDaemon {
+    /// `notAfter` of the SVID the daemon was enrolled with.
+    fn first_not_after(&self) -> i64 {
+        use x509_parser::prelude::FromDer as _;
+        let pem = std::fs::read_to_string(self.identity_dir.join("cert.pem")).expect("cert");
+        let der = rustls_pemfile::certs(&mut pem.as_bytes())
+            .next()
+            .expect("a certificate")
+            .expect("decode the certificate");
+        let (_, cert) =
+            x509_parser::certificate::X509Certificate::from_der(der.as_ref()).expect("parse");
+        cert.validity().not_after.timestamp()
+    }
 }

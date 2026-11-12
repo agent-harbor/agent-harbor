@@ -29,10 +29,10 @@
 //! # Why failures are written to the row
 //!
 //! §2.4.2 is explicit that a self-enrollment failure "is recorded on the
-//! enrollment row and surfaced by `ah enroll status`, but it **never** fails
+//! enrollment row and surfaced by `ah login status`, but it **never** fails
 //! the user's actual command". A process-local error would not survive the
 //! daemon, which may stop or be restarted at any time — so the row carries
-//! [`EnrollmentEntry::last_error`] and `ah enroll status` reads it back off
+//! [`EnrollmentEntry::last_error`] and `ah login status` reads it back off
 //! disk.
 
 use std::path::PathBuf;
@@ -260,7 +260,7 @@ fn identity_material_is_usable(paths: &EnrollmentPaths, name: &str) -> bool {
 /// The leaf is the first PEM block: `redeem_bootstrap_jwt` writes the issued
 /// SVID first and any intermediates after it, which is also the order rustls
 /// requires of a client certificate chain (RFC 8446 §4.4.2).
-fn svid_not_after(cert_path: &std::path::Path) -> Option<chrono::DateTime<chrono::Utc>> {
+pub(crate) fn svid_not_after(cert_path: &std::path::Path) -> Option<chrono::DateTime<chrono::Utc>> {
     let raw = std::fs::read(cert_path).ok()?;
     let (_rest, pem) = x509_parser::pem::parse_x509_pem(&raw).ok()?;
     let cert = pem.parse_x509().ok()?;
@@ -330,7 +330,7 @@ fn staged_capability_is_usable(paths: &EnrollmentPaths, name: &str) -> bool {
 pub async fn reconcile_once(ctx: &FleetContext) -> Result<(ReconcileSummary, EnrollmentRegistry)> {
     let registry_path = ctx.paths.registry_path();
 
-    // Serialize the whole read-modify-write against `ah enroll install`'s.
+    // Serialize the whole read-modify-write against the unattended `ah login`'s.
     // Acquired off the runtime because `flock` blocks the calling thread.
     let lock_path = registry_path.clone();
     let _lock = tokio::task::spawn_blocking(move || RegistryLock::acquire(&lock_path))
@@ -518,7 +518,7 @@ async fn ensure_auto_row(
     // First enrollment has no retry loop to fail closed out of — the next
     // reconciliation pass is the retry — so the classification is flattened
     // here. `RemintRefusal`'s `Display` still names the withholding policy, and
-    // §2.4.2 wants that recorded on the row and surfaced by `ah enroll status`,
+    // §2.4.2 wants that recorded on the row and surfaced by `ah login status`,
     // which is exactly what the caller does with this error.
     let mint = mint_self_enroll_token(session, device_id.as_str(), &device_name).await?;
 
@@ -539,7 +539,7 @@ async fn ensure_auto_row(
         fleet_url: Some(mint.fleet_url.clone()),
         // The bootstrap-redeeming path is the SPIFFE provider's: it redeems the
         // staged token at `POST /api/v1/executors/enroll`, writes the SVID, and
-        // only then dials. Same code path `ah enroll install --bootstrap-token`
+        // only then dials. Same code path `ah login --bootstrap-token`
         // produces, which is what makes the operator and automatic flows one
         // mechanism rather than two.
         identity_provider: IdentityProviderKind::Spiffe,
@@ -591,7 +591,7 @@ fn auto_row_skeleton(name: &str, server: &str) -> EnrollmentEntry {
     EnrollmentEntry::new(name, server).with_source(EnrollmentSource::Auto)
 }
 
-/// Record a per-row failure so `ah enroll status` can report it (§2.4.2).
+/// Record a per-row failure so `ah login status` can report it (§2.4.2).
 ///
 /// When no row exists yet the failure still needs a home, so a bare auto row is
 /// created to carry it. That row has no `bootstrap_source` and no identity
@@ -599,7 +599,7 @@ fn auto_row_skeleton(name: &str, server: &str) -> EnrollmentEntry {
 /// is a diagnostic, not an enrollment.
 fn record_failure(registry: &mut EnrollmentRegistry, name: &str, server: &str, error: &str) {
     // A fleet's refusal may quote the credential it was sent, and the row is
-    // shown by `ah enroll status` (specs/Fleet-Observability.md FOBS-AREQ4).
+    // shown by `ah login status` (specs/Fleet-Observability.md FOBS-AREQ4).
     let error = ah_rest_api_contract::redaction::redact_secrets(error);
     if let Some(row) = registry.get_mut(name) {
         // Defensive: `reconcile_once` already refuses to reach an operator row,
@@ -690,7 +690,7 @@ async fn mint_self_enroll_token(
     if !status.is_success() {
         // The 403 body names the withholding policy (§2.4.5) and the 409 names
         // the outstanding enrollment; both are exactly what an operator needs
-        // in `ah enroll status`, so carry the server's own words rather than
+        // in `ah login status`, so carry the server's own words rather than
         // paraphrasing them.
         if let Some(refusal) = policy_denial(status, &body) {
             return Err(refusal);
@@ -779,7 +779,7 @@ fn summarize(body: &[u8]) -> String {
 
 /// Write the `bootstrap.json` the SPIFFE connector redeems.
 ///
-/// Same shape `ah enroll install --bootstrap-token` writes
+/// Same shape `ah login --bootstrap-token` writes
 /// (`crate::enroll::write_bootstrap_source`): `vm_id` is the
 /// server-authoritative executor identity that the QUIC `Hello` must present,
 /// and `enrollment.token` is the single-use capability. Mode 0600, written to a
@@ -981,7 +981,7 @@ async fn remint_auto_enrollment(
 ) -> std::result::Result<EnrollmentEntry, RemintRefusal> {
     let registry_path = ctx.paths.registry_path();
 
-    // Same lock the reconciler and `ah enroll install` take: a re-mint is a
+    // Same lock the reconciler and `ah login --bootstrap-token-file` take: a re-mint is a
     // read-modify-write of the whole registry and must not interleave with one.
     let lock_path = registry_path.clone();
     let _lock = tokio::task::spawn_blocking(move || RegistryLock::acquire(&lock_path))
@@ -1038,7 +1038,7 @@ async fn remint_auto_enrollment(
         Err(refusal) => {
             // The diagnostic belongs on the row as well as in the runtime
             // status: the row survives the daemon that observed the refusal, so
-            // `ah enroll status` can still explain a machine that is not
+            // `ah login status` can still explain a machine that is not
             // enrolled after a restart. The registry lock is already held.
             record_failure(
                 &mut registry,
@@ -1152,37 +1152,74 @@ pub async fn poke_daemon_reconcile(spawn: DaemonSpawn) -> Result<Option<String>>
                 .await
                 .context("reach the per-user daemon's control socket")?
         }
-        DaemonSpawn::Never => {
-            // Connect by path rather than through `ensure_daemon_running`,
-            // which would fork a daemon when none answers. Signing out must
-            // never bring one up; with no daemon running there is nothing to
-            // tear down that the in-process registry pass has not already done.
-            let pid_file_path = crate::daemon::resolve_active_pid_file_path();
-            let control_sock = match crate::daemon::read_pid_file_opt(&pid_file_path) {
-                Ok(Some(pid)) if crate::daemon::is_pid_alive(pid.pid) => pid.control_sock,
-                _ => return Ok(None),
-            };
-            match ah_ipc::connect(&control_sock).await {
-                Ok(stream) => Box::new(stream) as ah_ipc::BoxedIpcStream,
-                // The daemon exited between reading its PID file and dialing
-                // it. That is the "no daemon running" case, not an error.
-                Err(err) => {
-                    tracing::debug!(
-                        component = "ah-fleet-reconcile",
-                        socket = %control_sock.display(),
-                        error = %err,
-                        "no daemon answered the control socket; nothing to poke"
-                    );
-                    return Ok(None);
-                }
-            }
-        }
+        DaemonSpawn::Never => match connect_running_daemon().await? {
+            Some(stream) => stream,
+            None => return Ok(None),
+        },
     };
     let summary = ah_server::rpc::client::reconcile_fleet_on_stream(&mut stream)
         .await
         .map_err(|err| anyhow::anyhow!("{err}"))
         .context("ask the daemon to reconcile the fleet")?;
     Ok(Some(summary))
+}
+
+/// Connect to the per-user daemon's control socket if one is running, and
+/// never start one.
+///
+/// Connects by path rather than through `ensure_daemon_running`, which would
+/// fork a daemon when none answers: signing out, and reading status, must never
+/// bring one up. `Ok(None)` is "no daemon is running".
+async fn connect_running_daemon() -> Result<Option<ah_ipc::BoxedIpcStream>> {
+    let pid_file_path = crate::daemon::resolve_active_pid_file_path();
+    let control_sock = match crate::daemon::read_pid_file_opt(&pid_file_path) {
+        Ok(Some(pid)) if crate::daemon::is_pid_alive(pid.pid) => pid.control_sock,
+        _ => return Ok(None),
+    };
+    match ah_ipc::connect(&control_sock).await {
+        Ok(stream) => Ok(Some(Box::new(stream) as ah_ipc::BoxedIpcStream)),
+        // The daemon exited between reading its PID file and dialing it. That
+        // is the "no daemon running" case, not an error.
+        Err(err) => {
+            tracing::debug!(
+                component = "ah-fleet-reconcile",
+                socket = %control_sock.display(),
+                error = %err,
+                "no daemon answered the control socket"
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// How long `ah login status` waits for the per-user daemon's answer. A daemon
+/// that accepted the connection and then never replies (a wedged one, or one
+/// predating the request that neither answers nor closes) must not hang the
+/// status command: its rows are then reported from the registry.
+const DAEMON_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The per-user daemon's own fleet enrollments — the `auto` rows it runs — as
+/// it reports them over `GetFleetEnrollments` (Fleet-Observability.md §4.2:
+/// "Automatic enrollments are answered by the daemon that owns them").
+///
+/// `Ok(None)` when no daemon is running. An `Err` is a daemon that is running
+/// and could not answer (it predates the request, has no fleet pool, or timed
+/// out); callers report its rows from the registry instead.
+pub async fn daemon_fleet_enrollments()
+-> Result<Option<Vec<crate::enroll::control_protocol::EnrollmentStatus>>> {
+    let Some(mut stream) = connect_running_daemon().await? else {
+        return Ok(None);
+    };
+    let answer = tokio::time::timeout(
+        DAEMON_STATUS_TIMEOUT,
+        ah_server::rpc::client::fleet_enrollments_on_stream(&mut stream),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("the daemon did not answer within {DAEMON_STATUS_TIMEOUT:?}"))?
+    .map_err(|err| anyhow::anyhow!("{err}"))
+    .context("ask the daemon for its fleet enrollments")?;
+    let rows = serde_json::from_value(answer).context("decode the daemon's enrollment rows")?;
+    Ok(Some(rows))
 }
 
 /// Poke the daemon, reducing any failure to a warning.
@@ -1505,7 +1542,7 @@ mod tests {
         });
 
         // Stage the operator's own registry there, the way
-        // `ah enroll --state-dir <dir> install` would have.
+        // `ah login --state-dir <dir> --bootstrap-token-file <PATH>` would have.
         let mut staged = EnrollmentRegistry::default();
         staged.upsert(operator_row("ops", "https://ops.example.com"));
         staged
@@ -1551,7 +1588,7 @@ mod tests {
         );
     }
 
-    /// A fleet's refusal is stored in the registry row that `ah enroll
+    /// A fleet's refusal is stored in the registry row that `ah login
     /// status` shows; text quoting a credential is kept scrubbed
     /// (specs/Fleet-Observability.md FOBS-AREQ4).
     #[test]

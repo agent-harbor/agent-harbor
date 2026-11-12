@@ -22,6 +22,9 @@
 
 use crate::predictive_echo::{PredictiveEcho, PredictiveEchoConfig, prediction_enabled_for};
 use ah_core::task_manager_ipc::connect as ipc_connect;
+use ah_core::task_manager_wire::{
+    RunnerReplacingAbortedPayload, RunnerReplacingPayload, TaskManagerMessage,
+};
 use ah_passthrough_protocol::{FollowerToServer, ServerToFollower};
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -36,6 +39,10 @@ use tokio::time::{Instant as TokioInstant, timeout};
 use tracing::debug;
 
 pub use crate::predictive_echo::{PredictionMode, PredictionTransport};
+
+/// How long the end of a stream waits for the writer to hand back the
+/// keystrokes it did not send ([`FollowerOptions::unsent_input_tx`]).
+const UNSENT_INPUT_WAIT: Duration = Duration::from_secs(1);
 
 static NEXT_PASSTHROUGH_PING_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -159,8 +166,66 @@ pub struct FollowerOptions {
     pub resize_sink: Option<ResizeSink>,
     /// Live-Upgrades LU-M3: ask the recorder for a screen snapshot of the session
     /// instead of its retained frames. The request is the first frame written,
-    /// before any other, so the recorder can paint this follower from its model.
+    /// before any other: the recorder sends the retained frames at connect and
+    /// repaints this follower from its terminal model when the request arrives,
+    /// so the earlier it arrives the less of the retained frames is drawn.
     pub request_screen_backlog: bool,
+    /// Live-Upgrades LU-M6: sink for what the stream says about the runner that
+    /// serves it (a first frame, `RunnerReplacing`, and its abort), called from
+    /// the reader, in order with the output written to stdout. `None` for
+    /// consumers that do not follow a runner across an agent upgrade.
+    pub runner_events: Option<RunnerEventSink>,
+    /// Where the keystrokes go that the follower had taken from `stdin` but
+    /// could not send when the stream ended (and those still waiting in
+    /// `stdin`), in the order typed, so a viewer that goes on to another
+    /// connection loses none. With this set the follower lets its writer finish
+    /// instead of cutting it off at the end of the stream. `None` for
+    /// consumers whose input ends with the stream.
+    pub unsent_input_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+}
+
+/// What a session stream tells its follower about the runner behind it
+/// (`specs/Live-Upgrades.md` § Stop and resume).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunnerEvent {
+    /// The connection delivered its first frame: a runner serves it. Sent once
+    /// per connection, before that frame is handled.
+    Live,
+    /// The runner is about to replace the agent and, later, release the session
+    /// socket (step 2, the fence).
+    Replacing(RunnerReplacingPayload),
+    /// The transition aborted after the fence: the runner stays.
+    ReplacingAborted(RunnerReplacingAbortedPayload),
+}
+
+/// A callback taking the [`RunnerEvent`]s of a stream
+/// ([`FollowerOptions::runner_events`]).
+#[derive(Clone)]
+pub struct RunnerEventSink(Arc<dyn Fn(RunnerEvent) + Send + Sync>);
+
+impl RunnerEventSink {
+    pub fn new(report: impl Fn(RunnerEvent) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(report))
+    }
+
+    /// Report `event` to the callback.
+    pub fn emit(&self, event: RunnerEvent) {
+        (self.0)(event);
+    }
+}
+
+impl std::fmt::Debug for RunnerEventSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RunnerEventSink")
+    }
+}
+
+/// The sinks the reader task forwards frames to.
+struct ReaderSinks {
+    backlog_floor_tx: Option<crossbeam_channel::Sender<u64>>,
+    exit_status_tx: Option<crossbeam_channel::Sender<u32>>,
+    resize_sink: Option<ResizeSink>,
+    runner_events: Option<RunnerEventSink>,
 }
 
 /// A callback taking the agent's terminal size `(cols, rows)`
@@ -192,6 +257,8 @@ impl Default for FollowerOptions {
             control_rx: None,
             resize_sink: None,
             request_screen_backlog: false,
+            runner_events: None,
+            unsent_input_tx: None,
         }
     }
 }
@@ -316,6 +383,15 @@ where
     I: AsyncRead + Unpin + Send + 'static,
     O: AsyncWrite + Unpin + Send + 'static,
 {
+    // The screen request goes first, before the latency probe and before any
+    // input, so the recorder swaps this follower onto its screen snapshot as
+    // early as it can (`specs/Live-Upgrades-M3-Snapshot-Attach-Design.md`).
+    if options.request_screen_backlog {
+        FollowerToServer::RequestScreenBacklog
+            .write_to(&mut stream)
+            .await
+            .context("failed to ask the recorder for the screen snapshot")?;
+    }
     let (measured_rtt, buffered_frames) = if options.prediction_mode == PredictionMode::Auto
         && options.prediction_transport == PredictionTransport::RemoteViaDaemon
     {
@@ -354,37 +430,44 @@ where
     // the local stdout.
     let reader_stdout = local_stdout.clone();
     let reader_echo = predictive_echo.clone();
-    let reader_floor_tx = options.backlog_floor_tx.clone();
-    let reader_exit_tx = options.exit_status_tx.clone();
-    let reader_resize_sink = options.resize_sink.clone();
+    let sinks = ReaderSinks {
+        backlog_floor_tx: options.backlog_floor_tx.clone(),
+        exit_status_tx: options.exit_status_tx.clone(),
+        resize_sink: options.resize_sink.clone(),
+        runner_events: options.runner_events.clone(),
+    };
     let mut reader_task = tokio::spawn(async move {
-        for frame in buffered_frames {
-            if handle_server_frame(
+        // The first frame of the connection, whatever it is, shows that a
+        // runner serves it; the viewer of an upgrade learns of the new runner
+        // from it.
+        let mut announced_live = false;
+        // A first frame that is itself the fence shows a runner that serves the
+        // session and raises the fence in one step: announcing it live first
+        // would lift the fence for a moment, long enough for a viewer to send
+        // the keys it holds to a runner that has already fenced.
+        let mut announce_live = |sinks: &ReaderSinks, frame: &ServerToFollower| {
+            let is_fence = matches!(
                 frame,
-                &reader_echo,
-                &reader_stdout,
-                clock_origin,
-                &reader_floor_tx,
-                &reader_exit_tx,
-                &reader_resize_sink,
-            )
-            .await
+                ServerToFollower::Other(message)
+                    if matches!(**message, TaskManagerMessage::RunnerReplacing(_))
+            );
+            if !std::mem::replace(&mut announced_live, true) && !is_fence {
+                if let Some(events) = &sinks.runner_events {
+                    (events.0)(RunnerEvent::Live);
+                }
+            }
+        };
+        for frame in buffered_frames {
+            announce_live(&sinks, &frame);
+            if handle_server_frame(frame, &reader_echo, &reader_stdout, clock_origin, &sinks).await
             {
                 return;
             }
         }
 
         while let Ok(frame) = ServerToFollower::read_from(&mut reader).await {
-            if handle_server_frame(
-                frame,
-                &reader_echo,
-                &reader_stdout,
-                clock_origin,
-                &reader_floor_tx,
-                &reader_exit_tx,
-                &reader_resize_sink,
-            )
-            .await
+            announce_live(&sinks, &frame);
+            if handle_server_frame(frame, &reader_echo, &reader_stdout, clock_origin, &sinks).await
             {
                 break;
             }
@@ -395,17 +478,22 @@ where
     let writer_stdout = local_stdout.clone();
     let writer_echo = predictive_echo.clone();
     let mut control_rx = options.control_rx;
+    let keep_unsent = options.unsent_input_tx.is_some();
+    let (stop_writer, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
     let writer_task = tokio::spawn(async move {
         let mut buf = [0u8; 1024];
+        // Keystrokes taken from `stdin` that did not reach the stream.
+        let mut unsent: Vec<u8> = Vec::new();
         loop {
             // A control frame and a keystroke are both just frames to write;
             // the only rule is that one task writes them, one at a time.
             let outbound = tokio::select! {
+                biased;
+                _ = &mut stop_rx => break,
                 read = local_stdin.read(&mut buf) => {
                     let n = match read {
-                        Ok(0) => return,
+                        Ok(0) | Err(_) => break,
                         Ok(n) => n,
-                        Err(_) => return,
                     };
                     let predicted_output = {
                         let mut echo = writer_echo.lock().await;
@@ -436,18 +524,46 @@ where
             };
 
             if outbound.write_to(&mut writer).await.is_err() {
+                if let FollowerToServer::Keystrokes(bytes) = outbound {
+                    unsent = bytes;
+                }
                 break;
             }
         }
+        // The stream is over: what is still in `stdin` is unsent too.
+        if keep_unsent {
+            while let Ok(Ok(n)) = timeout(Duration::ZERO, local_stdin.read(&mut buf)).await {
+                if n == 0 {
+                    break;
+                }
+                unsent.extend_from_slice(&buf[..n]);
+            }
+        }
+        unsent
     });
 
     // Exit when the server closes the stream or on SIGINT/SIGTERM.
-    tokio::select! {
-        _ = signal::ctrl_c() => {},
-        _ = &mut reader_task => {},
-    }
+    let interrupted = tokio::select! {
+        _ = signal::ctrl_c() => true,
+        _ = &mut reader_task => false,
+    };
 
-    writer_task.abort();
+    match options.unsent_input_tx {
+        Some(unsent_tx) if !interrupted => {
+            // Let the writer stop where it is and hand back what it holds; a
+            // write stuck on a stream that is gone is not waited for long.
+            let _ = stop_writer.send(());
+            let mut writer_task = writer_task;
+            match timeout(UNSENT_INPUT_WAIT, &mut writer_task).await {
+                Ok(Ok(unsent)) if !unsent.is_empty() => {
+                    let _ = unsent_tx.send(unsent);
+                }
+                Ok(_) => {}
+                Err(_) => writer_task.abort(),
+            }
+        }
+        _ => writer_task.abort(),
+    }
     reader_task.abort();
     Ok(())
 }
@@ -490,9 +606,7 @@ async fn handle_server_frame<O>(
     predictive_echo: &Arc<Mutex<PredictiveEcho>>,
     stdout: &Arc<Mutex<O>>,
     clock_origin: StdInstant,
-    backlog_floor_tx: &Option<crossbeam_channel::Sender<u64>>,
-    exit_status_tx: &Option<crossbeam_channel::Sender<u32>>,
-    resize_sink: &Option<ResizeSink>,
+    sinks: &ReaderSinks,
 ) -> bool
 where
     O: AsyncWrite + Unpin + Send + 'static,
@@ -503,7 +617,7 @@ where
         } => {
             // Session-Sharing M14: forward the recorder-advertised backlog floor
             // to the viewer (if it scrubs). Not terminal, produces no PTY output.
-            if let Some(tx) = backlog_floor_tx {
+            if let Some(tx) = &sinks.backlog_floor_tx {
                 let _ = tx.send(recording_byte_offset);
             }
             false
@@ -518,7 +632,7 @@ where
         }
         ServerToFollower::Resize { cols, rows } => {
             debug!(cols, rows, "session socket resize");
-            if let Some(sink) = resize_sink {
+            if let Some(sink) = &sinks.resize_sink {
                 (sink.0)(cols, rows);
             }
             false
@@ -533,18 +647,35 @@ where
         }
         ServerToFollower::ExitCode(code) => {
             debug!(exit_code = code, "Received PtyExit from recorder");
-            if let Some(tx) = exit_status_tx {
+            if let Some(tx) = &sinks.exit_status_tx {
                 let _ = tx.send(code);
             }
             true
         }
         ServerToFollower::ExitStatus(status) => {
-            if let Some(tx) = exit_status_tx {
+            if let Some(tx) = &sinks.exit_status_tx {
                 let _ = tx.send(status);
             }
             true
         }
-        ServerToFollower::Pong(_) | ServerToFollower::Other(_) => {
+        // The runner's fence and its abort (Live-Upgrades "Stop and resume"):
+        // the viewer decides what they mean for what it shows and sends.
+        ServerToFollower::Other(message) => {
+            let event = match *message {
+                TaskManagerMessage::RunnerReplacing(payload) => {
+                    Some(RunnerEvent::Replacing(payload))
+                }
+                TaskManagerMessage::RunnerReplacingAborted(payload) => {
+                    Some(RunnerEvent::ReplacingAborted(payload))
+                }
+                _ => None,
+            };
+            if let (Some(events), Some(event)) = (&sinks.runner_events, event) {
+                (events.0)(event);
+            }
+            false
+        }
+        ServerToFollower::Pong(_) => {
             // Non-output frames are ignored after the startup RTT probe.
             false
         }
@@ -570,7 +701,7 @@ mod tests {
     use std::time::Duration;
 
     /// A viewer that asks for the screen writes that request before anything
-    /// else, so the recorder can read it before it sends any backlog.
+    /// else, so the recorder repaints it from its model as early as it can.
     #[tokio::test]
     async fn viewer_asks_for_the_screen_before_anything_else() {
         let (client, mut server) = tokio::io::duplex(4096);
@@ -593,5 +724,107 @@ mod tests {
             first.expect("the viewer wrote a frame").expect("the frame decodes"),
             FollowerToServer::RequestScreenBacklog
         );
+    }
+
+    /// What a follower reports of the runner behind a stream whose server end
+    /// sends `frames` and then closes.
+    async fn runner_events_of(frames: Vec<ServerToFollower>) -> Vec<RunnerEvent> {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&events);
+        let options = FollowerOptions {
+            runner_events: Some(RunnerEventSink::new(move |event| {
+                seen.lock().unwrap().push(event)
+            })),
+            ..Default::default()
+        };
+        let stdio = FollowerStdio {
+            stdin: tokio::io::empty(),
+            stdout: tokio::io::sink(),
+        };
+        for frame in frames {
+            frame.write_to(&mut server).await.unwrap();
+        }
+        drop(server);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_follower_with_options(client, stdio, options),
+        )
+        .await
+        .expect("the follower ends with its stream")
+        .unwrap();
+        let events = events.lock().unwrap().clone();
+        events
+    }
+
+    fn fence() -> RunnerReplacingPayload {
+        RunnerReplacingPayload::upgrade(4, "1", "2")
+    }
+
+    /// A connection's first frame announces a runner that serves it, once, before
+    /// the frame is handled; a first frame that is the fence is announced as the
+    /// fence alone, so a viewer never sees the fence lifted between the two.
+    #[tokio::test]
+    async fn the_first_frame_announces_a_serving_runner_but_a_fence_is_one_event() {
+        let screen = ServerToFollower::PtyData(b"x".to_vec());
+        let replacing =
+            ServerToFollower::Other(Box::new(TaskManagerMessage::RunnerReplacing(fence())));
+        let aborted =
+            ServerToFollower::Other(Box::new(TaskManagerMessage::RunnerReplacingAborted(
+                RunnerReplacingAbortedPayload::new(4, "why"),
+            )));
+        assert_eq!(
+            runner_events_of(vec![screen.clone(), replacing.clone(), screen.clone()]).await,
+            vec![RunnerEvent::Live, RunnerEvent::Replacing(fence())]
+        );
+        assert_eq!(
+            runner_events_of(vec![replacing, screen.clone()]).await,
+            vec![RunnerEvent::Replacing(fence())],
+            "a fence as the first frame is not preceded by Live"
+        );
+        assert_eq!(
+            runner_events_of(vec![aborted]).await,
+            vec![
+                RunnerEvent::Live,
+                RunnerEvent::ReplacingAborted(RunnerReplacingAbortedPayload::new(4, "why"))
+            ]
+        );
+        assert_eq!(runner_events_of(vec![]).await, vec![], "no frame, no event");
+    }
+
+    /// Keystrokes a follower had read, or that still waited in its input, when
+    /// the stream ended are handed back in the order typed, not dropped.
+    #[tokio::test]
+    async fn keystrokes_unsent_at_the_end_of_the_stream_are_handed_back() {
+        use tokio::io::AsyncWriteExt as _;
+        let (client, server) = tokio::io::duplex(4096);
+        // The server end is gone: no write can succeed and the reader ends.
+        drop(server);
+        let (mut keys, stdin) = tokio::io::duplex(4096);
+        // More than the writer's 1 KiB read: some is in its hands, the rest
+        // still in the pipe.
+        let typed: Vec<u8> = (0..3000u32).map(|n| b'a' + (n % 26) as u8).collect();
+        keys.write_all(&typed).await.unwrap();
+        let (unsent_tx, mut unsent_rx) = tokio::sync::mpsc::unbounded_channel();
+        let options = FollowerOptions {
+            unsent_input_tx: Some(unsent_tx),
+            ..Default::default()
+        };
+        let stdio = FollowerStdio {
+            stdin,
+            stdout: tokio::io::sink(),
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_follower_with_options(client, stdio, options),
+        )
+        .await
+        .expect("the follower ends")
+        .unwrap();
+        let mut unsent = Vec::new();
+        while let Ok(bytes) = unsent_rx.try_recv() {
+            unsent.extend_from_slice(&bytes);
+        }
+        assert_eq!(unsent, typed);
     }
 }

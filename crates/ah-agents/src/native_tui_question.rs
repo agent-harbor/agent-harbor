@@ -174,6 +174,7 @@ pub fn recognized_to_contract(
                     description: None,
                     preview: None,
                     recommended: Some(o.selected),
+                    permission: None,
                 })
                 .collect();
             (kind, opts)

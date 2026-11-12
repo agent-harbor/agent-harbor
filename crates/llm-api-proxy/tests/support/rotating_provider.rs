@@ -402,7 +402,27 @@ struct State {
     /// whose body contains the text
     /// ([`RotatingProviderSim::limit_family_requests_containing`]).
     limited_only_containing: HashMap<usize, String>,
+    /// Families whose model requests are answered with Anthropic's
+    /// organization refusal, with the status it comes as
+    /// ([`RotatingProviderSim::refuse_family_organization`]).
+    organization_refused: HashMap<usize, u16>,
+    /// The content coding model requests' error answers are compressed with
+    /// when the request offers it ([`RotatingProviderSim::compress_errors`]).
+    error_coding: Option<(&'static str, BodyEncoder)>,
+    /// Error answers sent compressed with [`Self::error_coding`].
+    compressed_errors: usize,
 }
+
+/// An encoder of one HTTP content coding, for
+/// [`RotatingProviderSim::compress_errors`]: the test hands it in, so this
+/// simulator names no compression crate.
+pub type BodyEncoder = fn(&[u8]) -> Vec<u8>;
+
+/// What Anthropic answers to a subscription login of an organization whose
+/// admin turned off Claude Code's subscription access (Claude Code shows it
+/// as "Your organization has disabled Claude subscription access").
+pub const ORGANIZATION_REFUSAL_MESSAGE: &str =
+    "OAuth authentication is currently not allowed for this organization.";
 
 /// One request to the simulated OpenCode gateway (`opencode.ai/zen/...`,
 /// `opencode.ai/inference/...`), to the simulated Gemini API, or to the
@@ -871,6 +891,29 @@ impl RotatingProviderSim {
         state.limited_only_containing.insert(family, marker.to_string());
     }
 
+    /// Answer every model request presenting an access token of `family`
+    /// with [`ORGANIZATION_REFUSAL_MESSAGE`] as `status` (`401` or `403`;
+    /// Claude Code recognises it on either), as Anthropic answers a login
+    /// whose organization disabled its subscription access. Its other
+    /// requests (profile, usage) are still served, as Anthropic's are.
+    pub fn refuse_family_organization(&self, family: usize, status: u16) {
+        State::lock(&self.state).organization_refused.insert(family, status);
+    }
+
+    /// Compress every error answer (`4xx`, `5xx`) to a model request with
+    /// `coding` (`br`, `zstd`, `gzip`, `deflate`), through `encode`, when the
+    /// request's `Accept-Encoding` offers it, with its `content-encoding`, as
+    /// Anthropic compresses even a small error with `br` (decision Q116).
+    pub fn compress_errors(&self, coding: &'static str, encode: BodyEncoder) {
+        State::lock(&self.state).error_coding = Some((coding, encode));
+    }
+
+    /// How many error answers were sent compressed
+    /// ([`RotatingProviderSim::compress_errors`]).
+    pub fn compressed_errors(&self) -> usize {
+        State::lock(&self.state).compressed_errors
+    }
+
     /// Serve `family`'s model requests again.
     pub fn unlimit_family(&self, family: usize) {
         State::lock(&self.state).limited_families.remove(&family);
@@ -1259,11 +1302,29 @@ impl RotatingProviderSim {
                     let _ = stream.shutdown().await;
                     return;
                 }
-                let response = format!(
-                    "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                let coding = (status >= 400)
+                    .then(|| State::lock(state).error_coding)
+                    .flatten()
+                    .filter(|(coding, _)| {
+                        offers_coding(&observed.header_values("accept-encoding"), coding)
+                    });
+                let (encoding, body) = match coding {
+                    Some((coding, encode)) => {
+                        State::lock(state).compressed_errors += 1;
+                        (
+                            format!("content-encoding: {coding}\r\n"),
+                            encode(body.as_bytes()),
+                        )
+                    }
+                    None => (String::new(), body.into_bytes()),
+                };
+                let mut response = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\n{encoding}content-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()
-                );
-                let _ = stream.write_all(response.as_bytes()).await;
+                )
+                .into_bytes();
+                response.extend_from_slice(&body);
+                let _ = stream.write_all(&response).await;
                 let _ = stream.shutdown().await;
                 return;
             }
@@ -1442,8 +1503,15 @@ impl RotatingProviderSim {
                         String::from_utf8_lossy(&request.body).contains(marker.as_str())
                     })
             });
+        let refused = model_request
+            .then(|| {
+                token_family.and_then(|family| state.organization_refused.get(&family).copied())
+            })
+            .flatten();
         let status = if upgrade {
             426
+        } else if let Some(refused) = refused.filter(|_| valid && forced.is_none()) {
+            refused
         } else if valid && forced.is_none() && limited.is_some() {
             429
         } else if valid && forced.is_none() {
@@ -1461,6 +1529,19 @@ impl RotatingProviderSim {
             path: path.to_string(),
         });
         match status {
+            // The organization refusal, in Anthropic's error envelope.
+            status if refused == Some(status) => (
+                status,
+                "application/json",
+                serde_json::json!({
+                    "type": "error",
+                    "error": {
+                        "type": if status == 401 { "authentication_error" } else { "permission_error" },
+                        "message": ORGANIZATION_REFUSAL_MESSAGE,
+                    }
+                })
+                .to_string(),
+            ),
             429 => (
                 429,
                 "application/json",

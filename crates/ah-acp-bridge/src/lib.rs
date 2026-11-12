@@ -117,6 +117,28 @@ pub fn session_event_to_notification(
                 evt.is_session_tied,
             ))
         }
+        ApiSessionEvent::AgentSessionReport(evt) => agent_chunk(&format!(
+            "[agent_session_report] {} {}",
+            bytes_to_string(&evt.agent),
+            bytes_to_string(&evt.native_session_id),
+        )),
+        // A hop carrier, folded into its usage record before it is stored.
+        ApiSessionEvent::LlmUsageTiming(evt) => agent_chunk(&format!(
+            "[llm_usage_timing] {}",
+            bytes_to_string(&evt.request_id),
+        )),
+        ApiSessionEvent::LlmUsage(evt) => agent_chunk(&format!(
+            "[llm_usage] {} {} ({})",
+            bytes_to_string(&evt.model),
+            bytes_to_string(&evt.role),
+            evt.usage
+                .as_ref()
+                .and_then(|usage| usage.input_tokens.zip(usage.output_tokens))
+                .map(|(input_tokens, output_tokens)| format!(
+                    "{input_tokens}/{output_tokens} tokens"
+                ))
+                .unwrap_or_else(|| "tokens unavailable".to_string()),
+        )),
         ApiSessionEvent::ContextFiles(evt) => agent_chunk(&format!(
             "[context] {}: {} files",
             bytes_to_string(&evt.kind),
@@ -247,6 +269,10 @@ pub fn session_event_to_notification(
         ApiSessionEvent::SessionGitCommitPatchId(evt) => agent_chunk(&format!(
             "[commit patch id] {}",
             bytes_to_string(&evt.commit_sha)
+        )),
+        ApiSessionEvent::AgentCacheReport(evt) => agent_chunk(&format!(
+            "[agent cache report] warm={} expires_at={:?}",
+            evt.warm, evt.expires_at
         )),
         ApiSessionEvent::SessionPullRequestAttributed(evt) => agent_chunk(&format!(
             "[pull request attributed] {} #{} {}",
@@ -800,6 +826,48 @@ pub fn task_event_to_notification(
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
+        // The same projection as the wire `LlmUsage` arm of
+        // `session_event_to_notification`.
+        CoreSessionEvent::AgentSessionReport { report, ts } => (
+            agent_chunk(&format!(
+                "[agent_session_report] {} {}",
+                report.agent, report.native_session_id
+            )),
+            json!({
+                "type": "agent_session_report",
+                "agent": report.agent,
+                "nativeSessionId": report.native_session_id,
+                "totalCostUsd": report.total_cost_usd,
+                "timestamp": ts.timestamp_millis(),
+            }),
+        ),
+        CoreSessionEvent::CostLineage { lineage, ts } => (
+            agent_chunk(&format!(
+                "[cost_lineage] {} earlier sessions",
+                lineage.sessions
+            )),
+            json!({
+                "type": "cost_lineage",
+                "sessions": lineage.sessions,
+                "apiEquivalentUsd": lineage.api_equivalent_usd,
+                "realUsd": lineage.real_usd,
+                "partial": lineage.partial,
+                "timestamp": ts.timestamp_millis(),
+            }),
+        ),
+        CoreSessionEvent::LlmUsage { record, ts } => (
+            agent_chunk(&format!("[llm_usage] {} {}", record.model, record.role)),
+            json!({
+                "type": "llm_usage",
+                "requestId": record.request_id,
+                "role": record.role,
+                "model": record.model,
+                "usage": record.usage,
+                "estimated": record.estimated,
+                "source": record.source,
+                "timestamp": ts.timestamp_millis(),
+            }),
+        ),
     };
 
     SessionNotification {
@@ -1211,6 +1279,29 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "isSessionTied": evt.is_session_tied,
             "timestamp": evt.timestamp,
         }),
+        ApiSessionEvent::AgentSessionReport(evt) => json!({
+            "type": "agent_session_report",
+            "agent": bytes_to_string(&evt.agent),
+            "nativeSessionId": bytes_to_string(&evt.native_session_id),
+            "totalCostMicroUsd": evt.total_cost_micro_usd,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::LlmUsageTiming(evt) => json!({
+            "type": "llm_usage_timing",
+            "requestId": bytes_to_string(&evt.request_id),
+            "firstUsageAtMs": evt.first_usage_at_ms,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::LlmUsage(evt) => json!({
+            "type": "llm_usage",
+            "requestId": bytes_to_string(&evt.request_id),
+            "role": bytes_to_string(&evt.role),
+            "model": bytes_to_string(&evt.model),
+            "usage": evt.usage.as_ref(),
+            "estimated": evt.estimated,
+            "source": bytes_to_string(&evt.source),
+            "timestamp": evt.timestamp,
+        }),
         ApiSessionEvent::ContextFiles(evt) => json!({
             "type": "context_files",
             "kind": bytes_to_string(&evt.kind),
@@ -1350,6 +1441,14 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "repo_fingerprint": bytes_to_string(&evt.repo_fingerprint),
             "commit_sha": bytes_to_string(&evt.commit_sha),
             "patch_id_sha256": bytes_to_string(&evt.patch_id_sha256),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::AgentCacheReport(evt) => json!({
+            "type": "agent_cache_report",
+            "warm": evt.warm,
+            "ttl_secs": evt.ttl_secs,
+            "expires_at": evt.expires_at,
+            "recache_tokens_if_cold": evt.recache_tokens_if_cold,
             "timestamp": evt.timestamp,
         }),
         ApiSessionEvent::SessionPullRequestAttributed(evt) => json!({
