@@ -1836,6 +1836,7 @@ async fn run_agent_activity_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     // `decide` is provided by the `ApprovalDecider` trait; bring it into scope so
     // the tests can drive the real blocking decider on `PendingRegistry`.
     use ah_sudo_broker::ApprovalDecider as _;
@@ -1886,7 +1887,7 @@ mod tests {
             .arg("-c")
             .arg(&command_line)
             .current_dir(workspace.path())
-            .output()
+            .reliable_output()
             .expect("execute quoted external editor command");
         let marker = workspace.path().join("AH-EXTERNAL-EDITOR-INJECTION");
         let mut log_file = std::fs::File::create(&log).expect("create external editor test log");

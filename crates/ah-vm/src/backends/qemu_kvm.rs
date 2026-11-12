@@ -75,6 +75,7 @@
 //! - KVM: <https://www.linux-kvm.org/page/Main_Page>
 //! - cloud-init NoCloud: <https://cloudinit.readthedocs.io/en/latest/reference/datasources/nocloud.html>
 
+use ah_process_output::ReliableOutput;
 use std::fs::{self, File, OpenOptions};
 #[cfg(unix)]
 use std::io::Write;
@@ -483,7 +484,7 @@ impl QemuKvmOrchestrator {
                         &source_image.to_string_lossy(),
                         &update.tmp_path().to_string_lossy(),
                     ])
-                    .output()
+                    .reliable_output()
                     .map_err(VmError::Io)?;
                 if !output.status.success() {
                     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -758,7 +759,7 @@ impl QemuKvmOrchestrator {
                 "-C",
                 &format!("ah-vm-{vm_id}"),
             ])
-            .output()
+            .reliable_output()
             .map_err(VmError::Io)?;
 
         if !output.status.success() {
@@ -840,7 +841,7 @@ impl QemuKvmOrchestrator {
                     &user_data_file.to_string_lossy().into_owned(),
                     &meta_data_file.to_string_lossy().into_owned(),
                 ])
-                .output()
+                .reliable_output()
                 .map_err(VmError::Io)?;
 
             if !output.status.success() {
@@ -894,7 +895,7 @@ impl QemuKvmOrchestrator {
                 &vm_dir.join("user-data").to_string_lossy(),
                 &vm_dir.join("meta-data").to_string_lossy(),
             ])
-            .output()
+            .reliable_output()
             .map_err(VmError::Io)?;
 
         if !output.status.success() {
@@ -1102,7 +1103,7 @@ impl QemuKvmOrchestrator {
                     &format!("{}@127.0.0.1", config.ssh_user),
                     "true",
                 ])
-                .output();
+                .reliable_output();
 
             match output {
                 Ok(ref o) if o.status.success() => {
@@ -1523,7 +1524,7 @@ impl VmOrchestrator for QemuKvmOrchestrator {
                 "qcow2",
                 &disk_path.to_string_lossy(),
             ])
-            .output()
+            .reliable_output()
             .map_err(|e| {
                 let _ = fs::remove_dir_all(&vm_dir);
                 VmError::Io(e)
@@ -1549,7 +1550,7 @@ impl VmOrchestrator for QemuKvmOrchestrator {
                     &disk_path.to_string_lossy(),
                     &format!("{requested_disk_gb}G"),
                 ])
-                .output()
+                .reliable_output()
                 .map_err(|e| {
                     let _ = fs::remove_dir_all(&vm_dir);
                     VmError::Io(e)
@@ -1676,8 +1677,10 @@ impl VmOrchestrator for QemuKvmOrchestrator {
             "starting QEMU VM"
         );
 
-        let output =
-            host_tool_command(&self.qemu_binary).args(&args).output().map_err(VmError::Io)?;
+        let output = host_tool_command(&self.qemu_binary)
+            .args(&args)
+            .reliable_output()
+            .map_err(VmError::Io)?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1953,7 +1956,7 @@ impl VmOrchestrator for QemuKvmOrchestrator {
             .args(base_args)
             .arg(remote_command)
             .stdin(Stdio::from(archive))
-            .output()
+            .reliable_output()
             .map_err(|error| {
                 VmError::SshFailed(format!("failed to execute SSH archive upload: {error}"))
             })?;
@@ -2004,7 +2007,7 @@ impl VmOrchestrator for QemuKvmOrchestrator {
                 &src,
                 &host_path.to_string_lossy(),
             ])
-            .output()
+            .reliable_output()
             .map_err(|e| VmError::SshFailed(format!("failed to execute scp: {e}")))?;
 
         if !output.status.success() {
@@ -2071,7 +2074,7 @@ impl VmOrchestrator for QemuKvmOrchestrator {
                 &source_disk.to_string_lossy(),
                 &update.tmp_path().to_string_lossy(),
             ])
-            .output()
+            .reliable_output()
             .map_err(VmError::Io)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2155,7 +2158,7 @@ impl VmOrchestrator for QemuKvmOrchestrator {
                 name, // Create snapshot with this name.
                 &disk_path.to_string_lossy(),
             ])
-            .output()
+            .reliable_output()
             .map_err(VmError::Io)?;
 
         if !output.status.success() {
@@ -2191,7 +2194,7 @@ impl VmOrchestrator for QemuKvmOrchestrator {
                 snapshot, // Apply (restore) this snapshot.
                 &disk_path.to_string_lossy(),
             ])
-            .output()
+            .reliable_output()
             .map_err(VmError::Io)?;
 
         if !output.status.success() {
@@ -2220,7 +2223,7 @@ impl VmOrchestrator for QemuKvmOrchestrator {
                 "-l", // List snapshots.
                 &disk_path.to_string_lossy(),
             ])
-            .output()
+            .reliable_output()
             .map_err(VmError::Io)?;
 
         if !output.status.success() {
@@ -2542,7 +2545,7 @@ fn run_command_with_optional_timeout(
     timeout: Option<Duration>,
 ) -> Result<Output, VmError> {
     let Some(timeout) = timeout else {
-        return command.output().map_err(|error| {
+        return command.reliable_output().map_err(|error| {
             VmError::SshFailed(format!("failed to execute SSH command: {error}"))
         });
     };
@@ -3057,7 +3060,7 @@ fn parse_linux_proc_stat_state(stat: &str) -> Option<char> {
 fn send_signal(pid: u32, signal: i32) -> Result<(), VmError> {
     let output = Command::new("kill")
         .args([&format!("-{signal}"), &pid.to_string()])
-        .output()
+        .reliable_output()
         .map_err(VmError::Io)?;
 
     if !output.status.success() {
@@ -3226,7 +3229,7 @@ fn qemu_img_measure_required_bytes(source_disk: &Path) -> Result<u64, VmError> {
             "--output=json",
             &source_disk.to_string_lossy(),
         ])
-        .output()
+        .reliable_output()
         .map_err(VmError::Io)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -3262,7 +3265,7 @@ fn qemu_img_info_size(image_path: &Path) -> Result<VmImageSize, VmError> {
         .arg("info")
         .arg("--output=json")
         .arg(image_path)
-        .output()
+        .reliable_output()
         .map_err(|error| {
             VmError::OperationFailed(format!(
                 "failed to run qemu-img info for {}: {error}",

@@ -9,6 +9,7 @@
 //! These constants ensure consistency across different test modules and avoid
 //! duplication of hardcoded paths.
 
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -22,6 +23,7 @@ pub fn cache_dir() -> PathBuf {
 /// ZFS configuration
 pub mod zfs {
     use super::cache_dir;
+    use ah_process_output::ReliableOutput;
 
     /// ZFS backing file path
     pub fn backing_file() -> std::path::PathBuf {
@@ -79,11 +81,13 @@ pub mod zfs {
     }
 
     fn zfs_list_pools() -> Vec<String> {
-        let output =
-            match std::process::Command::new("zpool").args(["list", "-H", "-o", "name"]).output() {
-                Ok(out) if out.status.success() => out,
-                _ => return Vec::new(),
-            };
+        let output = match std::process::Command::new("zpool")
+            .args(["list", "-H", "-o", "name"])
+            .reliable_output()
+        {
+            Ok(out) if out.status.success() => out,
+            _ => return Vec::new(),
+        };
         String::from_utf8_lossy(&output.stdout)
             .lines()
             .filter(|l| !l.is_empty())
@@ -163,7 +167,7 @@ pub fn get_zfs_test_mount_point() -> Result<std::path::PathBuf, anyhow::Error> {
     // Get the mountpoint using zfs get command (same as check-test-filesystems.sh)
     let output = Command::new("zfs")
         .args(["get", "-H", "-o", "value", "mountpoint", &dataset_path])
-        .output()?;
+        .reliable_output()?;
 
     let mountpoint = checked_zfs_property(&dataset_path, "mountpoint", output)?;
 
@@ -181,7 +185,7 @@ pub fn get_zfs_test_mount_point() -> Result<std::path::PathBuf, anyhow::Error> {
     // (e.g., git instead of ZFS).
     let mounted_output = Command::new("zfs")
         .args(["get", "-H", "-o", "value", "mounted", &dataset_path])
-        .output()?;
+        .reliable_output()?;
 
     let mounted = checked_zfs_property(&dataset_path, "mounted", mounted_output)?;
     if mounted != "yes" {
@@ -300,7 +304,7 @@ impl Drop for OwnedZfsTestDataset {
                 "name,ah:owner,ah:branch,ah:lease-id,ah:lifecycle",
                 &self.dataset,
             ])
-            .output()
+            .reliable_output()
         {
             for line in String::from_utf8_lossy(&out.stdout).lines() {
                 let fields: Vec<&str> = line.split('\t').collect();
@@ -347,12 +351,17 @@ fn require_zfs_test_delegation_with_checker(
     checker: &std::path::Path,
     dataset_path: &str,
 ) -> Result<(), anyhow::Error> {
-    let output = Command::new("bash").arg(checker).arg(dataset_path).output().map_err(|error| {
-        anyhow::anyhow!(
-            "Failed to execute ZFS delegation readiness checker {}: {error}",
-            checker.display()
-        )
-    })?;
+    let output =
+        Command::new("bash")
+            .arg(checker)
+            .arg(dataset_path)
+            .reliable_output()
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "Failed to execute ZFS delegation readiness checker {}: {error}",
+                    checker.display()
+                )
+            })?;
 
     if output.status.success() {
         return Ok(());
@@ -395,6 +404,7 @@ pub fn get_preferred_test_filesystem_root() -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{checked_zfs_property, require_zfs_test_delegation_with_checker};
+    use ah_process_output::ReliableOutput;
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -526,7 +536,7 @@ mod tests {
     fn zfs_mounted_property_command_failure_is_not_treated_as_mounted() {
         let output = std::process::Command::new("bash")
             .args(["-c", "printf 'permission denied' >&2; exit 17"])
-            .output()
+            .reliable_output()
             .expect("run property command fixture");
 
         // Capture the status's OWN rendering before `output` is moved: Rust

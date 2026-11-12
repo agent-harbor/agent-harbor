@@ -59,6 +59,7 @@
 //! and exits non-zero. A Windows isolation artifact is a VM or container, which TPWI
 //! M19 owns; it would not be a port of this probe.
 
+use ah_process_output::ReliableOutput;
 #[cfg(not(unix))]
 fn main() -> std::process::ExitCode {
     use std::io::Write;
@@ -421,7 +422,7 @@ fn orchestrate(args: &[String]) -> i32 {
         .env_remove(PROBE_SENTINEL_ENV)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .reliable_output()
     {
         Ok(out) => {
             for line in String::from_utf8_lossy(&out.stdout).lines() {

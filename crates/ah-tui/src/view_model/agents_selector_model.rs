@@ -79,6 +79,7 @@ use ah_domain_types::{
     DEFAULT_ALLOW_NETWORK, DEFAULT_OUTPUT_FORMAT_STR, DEFAULT_RECORD_OUTPUT, DeliveryStatus,
     DraftTask, TaskExecution, TaskInfo, TaskState,
 };
+use ah_process_output::ReliableOutput;
 use ah_workflows::WorkspaceWorkflowsEnumerator;
 use chrono;
 use crossbeam_channel::Sender as UiSender;
@@ -2788,7 +2789,7 @@ impl ViewModel {
         let tmux_stdout = |args: &[&str]| -> Result<String, String> {
             let output = Self::tmux_command()
                 .args(args)
-                .output()
+                .reliable_output()
                 .map_err(|err| format!("Failed to execute tmux {}: {}", args.join(" "), err))?;
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -2808,7 +2809,7 @@ impl ViewModel {
         let tmux_ok = |args: &[&str]| -> Result<(), String> {
             let output = Self::tmux_command()
                 .args(args)
-                .output()
+                .reliable_output()
                 .map_err(|err| format!("Failed to execute tmux {}: {}", args.join(" "), err))?;
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -2832,7 +2833,7 @@ impl ViewModel {
             }
             let output = Self::tmux_command()
                 .args(["switch-client", "-t", session])
-                .output()
+                .reliable_output()
                 .map_err(|err| {
                     format!(
                         "Failed to execute tmux switch-client -t {}: {}",
@@ -2946,8 +2947,9 @@ impl ViewModel {
         };
 
         let window_prefix = format!("ah-task-{}", task_id);
-        let list_output =
-            Self::tmux_command().args(["list-windows", "-a", "-F", "#S:#I:#W"]).output();
+        let list_output = Self::tmux_command()
+            .args(["list-windows", "-a", "-F", "#S:#I:#W"])
+            .reliable_output();
 
         let list_output = match list_output {
             Ok(output) => output,
@@ -3008,8 +3010,9 @@ impl ViewModel {
             // and agent panes may live in different tmux sessions (dashboard in
             // "agent-harbor", agents in "ah"). `switch-client -t session:window`
             // handles both cross-session and same-session navigation.
-            let switch_output =
-                Self::tmux_command().args(["switch-client", "-t", &target_window]).output();
+            let switch_output = Self::tmux_command()
+                .args(["switch-client", "-t", &target_window])
+                .reliable_output();
 
             match switch_output {
                 Ok(output) if output.status.success() => {
@@ -3126,7 +3129,7 @@ impl ViewModel {
                 "-F",
                 "#{pane_id}\t#{session_name}:#{window_index}\t#{pane_title}\t#{pane_start_command}\t#{@ah_task_id}\t#{@ah_session_id}",
             ])
-            .output();
+            .reliable_output();
 
         let panes_output = match panes_output {
             Ok(output) => output,
@@ -3242,7 +3245,7 @@ impl ViewModel {
                                     "--viewer",
                                     &path_str,
                                 ])
-                                .output();
+                                .reliable_output();
                             match result {
                                 Ok(output) if output.status.success() => {
                                     self.status_bar.status_message =
@@ -3298,8 +3301,9 @@ impl ViewModel {
 
         // Use `switch-client` for consistency — it handles both cross-session
         // and same-session navigation in a single call.
-        let switch_output =
-            Self::tmux_command().args(["switch-client", "-t", &window_target]).output();
+        let switch_output = Self::tmux_command()
+            .args(["switch-client", "-t", &window_target])
+            .reliable_output();
 
         match switch_output {
             Ok(output) if output.status.success() => {
@@ -3314,7 +3318,7 @@ impl ViewModel {
                 }
 
                 let select_output =
-                    Self::tmux_command().args(["select-pane", "-t", &pane_id]).output();
+                    Self::tmux_command().args(["select-pane", "-t", &pane_id]).reliable_output();
 
                 match select_output {
                     Ok(output) if output.status.success() => {
@@ -3430,7 +3434,7 @@ impl ViewModel {
 
         let output = Self::tmux_command()
             .args(["display-message", "-pt", &pane_id, "#{pane_active}"])
-            .output();
+            .reliable_output();
 
         match output {
             Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim() == "1",
@@ -3439,11 +3443,13 @@ impl ViewModel {
     }
 
     fn list_tmux_windows() -> Vec<(String, String)> {
-        let output =
-            match Self::tmux_command().args(["list-windows", "-a", "-F", "#S:#I:#W"]).output() {
-                Ok(output) if output.status.success() => output,
-                Ok(_) | Err(_) => return Vec::new(),
-            };
+        let output = match Self::tmux_command()
+            .args(["list-windows", "-a", "-F", "#S:#I:#W"])
+            .reliable_output()
+        {
+            Ok(output) if output.status.success() => output,
+            Ok(_) | Err(_) => return Vec::new(),
+        };
 
         String::from_utf8_lossy(&output.stdout)
             .lines()
@@ -3468,7 +3474,7 @@ impl ViewModel {
                 "-F",
                 "#{session_name}:#{window_index}\t#{pane_title}\t#{@ah_task_id}\t#{@ah_session_id}",
             ])
-            .output()
+            .reliable_output()
         {
             Ok(output) if output.status.success() => output,
             Ok(_) | Err(_) => return Vec::new(),
@@ -3496,10 +3502,11 @@ impl ViewModel {
     }
 
     fn list_tmux_sessions() -> Vec<String> {
-        let output = match Self::tmux_command().args(["list-sessions", "-F", "#S"]).output() {
-            Ok(output) if output.status.success() => output,
-            Ok(_) | Err(_) => return Vec::new(),
-        };
+        let output =
+            match Self::tmux_command().args(["list-sessions", "-F", "#S"]).reliable_output() {
+                Ok(output) if output.status.success() => output,
+                Ok(_) | Err(_) => return Vec::new(),
+            };
 
         String::from_utf8_lossy(&output.stdout)
             .lines()

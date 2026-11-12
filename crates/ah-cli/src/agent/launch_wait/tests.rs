@@ -13,6 +13,7 @@
 //! launcher-commands e2e tests exercise against a real `ah agent start`).
 
 use super::*;
+use ah_process_output::ReliableWaitWithOutput;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -670,7 +671,7 @@ fn test_a_launch_ends_as_its_agent_did() {
             "test_a_launch_ends_as_its_agent_did",
             &[(EXIT_LIKE_ENV, raw.to_string())],
         )
-        .wait_with_output()
+        .reliable_wait_with_output()
         .expect("wait for the re-run");
         std::fs::write(
             &log,
@@ -748,7 +749,7 @@ fn test_a_launch_whose_agent_crashed_dies_by_its_signal_without_a_core() {
             "test_a_launch_whose_agent_crashed_dies_by_its_signal_without_a_core",
             &[(CRASHED_AGENT_ENV, format!("{name}:{}", noted.display()))],
         )
-        .wait_with_output()
+        .reliable_wait_with_output()
         .expect("wait for the re-run");
         let log = log_path("test_a_launch_whose_agent_crashed_dies_by_its_signal_without_a_core");
         let seen = std::fs::read_to_string(&noted).unwrap_or_default();
@@ -1292,7 +1293,7 @@ async fn test_a_stop_signal_before_the_spawn_ends_the_launch() {
         "test_a_stop_signal_before_the_spawn_ends_the_launch",
         &[(EARLY_STOP_ENV, "1".to_string())],
     )
-    .wait_with_output()
+    .reliable_wait_with_output()
     .expect("wait for the re-run");
     assert_eq!(
         ended.status.signal(),

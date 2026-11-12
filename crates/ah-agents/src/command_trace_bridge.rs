@@ -1276,6 +1276,7 @@ mod tests {
             NO_EVENT_SEEN, NotificationEvent, NotificationStore, STALL_CONCLUDED,
             register_anti_halting_producer,
         };
+        use ah_process_output::ReliableOutput;
         use ah_rest_api_contract::SessionEvent as RecordedSessionEvent;
         use std::io::{BufRead, Write as _};
         use std::sync::Mutex;
@@ -1797,7 +1798,7 @@ mod tests {
             let shown = std::process::Command::new(&ah)
                 .args(&argv[1..])
                 .env("AH_HOME", database.dir.path())
-                .output()
+                .reliable_output()
                 .expect("run ah agent evidence show");
             let shown_text = String::from_utf8_lossy(&shown.stdout).into_owned();
             log.line(format!(

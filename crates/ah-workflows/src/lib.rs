@@ -670,6 +670,7 @@ mod shellwords {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     use tempfile::TempDir;
 
     /// Verifies basic workflow processing strips setup directives and sets env vars.
@@ -773,7 +774,7 @@ mod tests {
         std::process::Command::new("git")
             .args(["init"])
             .current_dir(&repo_dir)
-            .output()
+            .reliable_output()
             .unwrap();
 
         // Create workflows directory and text file
@@ -803,17 +804,17 @@ mod tests {
         std::process::Command::new("git")
             .args(["init"])
             .current_dir(&repo_dir)
-            .output()
+            .reliable_output()
             .unwrap();
         std::process::Command::new("git")
             .args(["config", "user.email", "test@example.com"])
             .current_dir(&repo_dir)
-            .output()
+            .reliable_output()
             .unwrap();
         std::process::Command::new("git")
             .args(["config", "user.name", "Test User"])
             .current_dir(&repo_dir)
-            .output()
+            .reliable_output()
             .unwrap();
 
         // Create workflows directory and scripts
@@ -903,7 +904,7 @@ mod tests {
         std::process::Command::new("git")
             .args(["init"])
             .current_dir(&repo_dir)
-            .output()
+            .reliable_output()
             .unwrap();
 
         // Create workflows directory and text file
@@ -935,7 +936,7 @@ mod tests {
         std::process::Command::new("git")
             .args(["init"])
             .current_dir(&repo_dir)
-            .output()
+            .reliable_output()
             .unwrap();
 
         // Create workflows directory and script
@@ -997,7 +998,7 @@ mod tests {
         std::process::Command::new("git")
             .args(["init"])
             .current_dir(&repo_dir)
-            .output()
+            .reliable_output()
             .unwrap();
 
         // Create workflows directory and script
@@ -1055,7 +1056,7 @@ mod tests {
         std::process::Command::new("git")
             .args(["init"])
             .current_dir(&repo_dir)
-            .output()
+            .reliable_output()
             .unwrap();
 
         let config = WorkflowConfig::default();
@@ -1158,7 +1159,7 @@ mod tests {
         std::process::Command::new("git")
             .args(["init"])
             .current_dir(&repo_dir)
-            .output()
+            .reliable_output()
             .unwrap();
 
         let config = WorkflowConfig {
@@ -1194,7 +1195,7 @@ mod tests {
         std::process::Command::new("git")
             .args(["init"])
             .current_dir(&repo_dir)
-            .output()
+            .reliable_output()
             .unwrap();
 
         // Create workflows directory with script and text file
@@ -1261,7 +1262,7 @@ mod tests {
         std::process::Command::new("git")
             .args(["init"])
             .current_dir(&repo_dir)
-            .output()
+            .reliable_output()
             .unwrap();
 
         // Create workflows directory with non-whitelisted script
@@ -1332,7 +1333,7 @@ mod tests {
         std::process::Command::new("git")
             .args(["init"])
             .current_dir(&repo_dir)
-            .output()
+            .reliable_output()
             .unwrap();
 
         // Create workflows directory with empty text file

@@ -1516,6 +1516,7 @@ mod tests {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod taken_over_tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     use std::io::Write as _;
     use std::path::PathBuf;
     use std::process::Command;
@@ -3175,7 +3176,7 @@ sleep 100000;
         let probe = Command::new(systemd_run)
             .args(["--user", "--scope", "--quiet", "--collect", "--", "true"])
             .stdin(std::process::Stdio::null())
-            .output();
+            .reliable_output();
         match probe {
             Ok(output) if output.status.success() => None,
             Ok(output) => Some(format!(

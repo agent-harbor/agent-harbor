@@ -7,6 +7,7 @@
 //! detect the user's active shell and ask that shell for completion
 //! candidates in a controlled, time-limited manner.
 
+use ah_process_output::ReliableWaitWithOutput;
 use std::path::Path;
 
 #[cfg(target_os = "linux")]
@@ -332,7 +333,7 @@ fn run_with_timeout(mut command: Command, timeout: Duration) -> Result<String> {
     let (tx, rx) = std::sync::mpsc::channel();
 
     std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output());
+        let _ = tx.send(child.reliable_wait_with_output());
     });
 
     match rx.recv_timeout(timeout) {

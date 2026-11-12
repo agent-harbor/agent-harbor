@@ -5,6 +5,7 @@ use crate::{
     BrowserFamily, BrowserId, BrowserProfileSurvey, BrowserSurvey, BrowserSurveyEntry,
     CookieStoreScheme, DetectError, ImportBlocker, ImportCapability,
 };
+use ah_process_output::ReliableOutput;
 use glob::glob;
 use serde_json::Value;
 use std::fs;
@@ -32,7 +33,7 @@ impl DefaultBrowserProbe for SystemDefaultBrowserProbe {
             .env_clear()
             .args(["-convert", "json", "-o", "-"])
             .arg(&plist_path)
-            .output()
+            .reliable_output()
             .ok()?;
         if !output.status.success() {
             return None;

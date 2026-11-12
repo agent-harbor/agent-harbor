@@ -2410,6 +2410,7 @@ impl SessionViewerViewModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     // Only the Unix-gated tmux tests below spawn external processes.
     #[cfg(unix)]
     use std::process::Command;
@@ -2436,7 +2437,7 @@ mod tests {
         use std::io::Write;
 
         // Cleanup any stale server on this socket
-        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).output();
+        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).reliable_output();
         std::thread::sleep(std::time::Duration::from_millis(100));
 
         // Create dashboard session with a named window
@@ -2523,7 +2524,7 @@ mod tests {
         let output = Command::new("sh")
             .arg("-c")
             .arg(&target_cmd)
-            .output()
+            .reliable_output()
             .expect("run target resolution");
         let target = String::from_utf8_lossy(&output.stdout).trim().to_string();
         writeln!(log, "resolved target: '{target}'").ok();
@@ -2535,7 +2536,7 @@ mod tests {
         // Verify list-clients works (no client attached in test, so empty)
         let clients_output = Command::new("tmux")
             .args(["-L", socket, "list-clients", "-F", "#{client_name}"])
-            .output()
+            .reliable_output()
             .expect("list clients");
         let clients = String::from_utf8_lossy(&clients_output.stdout).trim().to_string();
         writeln!(log, "clients: '{clients}'").ok();
@@ -2555,7 +2556,7 @@ mod tests {
         let full_output = Command::new("sh")
             .arg("-c")
             .arg(&cmd)
-            .output()
+            .reliable_output()
             .expect("run full switch command");
         writeln!(
             log,
@@ -2566,7 +2567,7 @@ mod tests {
         .ok();
 
         // Cleanup
-        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).output();
+        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).reliable_output();
 
         // Minimal success breadcrumb — the log file has full details.
         // (println! is disallowed by project clippy config)
@@ -2596,7 +2597,7 @@ mod tests {
         use std::io::Write;
 
         // Cleanup any stale server
-        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).output();
+        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).reliable_output();
         std::thread::sleep(std::time::Duration::from_millis(100));
 
         // Step 1: Simulate first dashboard run in session "old-dash"
@@ -2675,7 +2676,7 @@ mod tests {
                 "-v",
                 "@ah_dashboard_window",
             ])
-            .output()
+            .reliable_output()
             .expect("query stale option");
         let stale_value = String::from_utf8_lossy(&stale_output.stdout).trim().to_string();
         writeln!(log, "stale session value on old-dash: '{stale_value}'").ok();
@@ -2692,7 +2693,7 @@ mod tests {
         let output = Command::new("sh")
             .arg("-c")
             .arg(&target_cmd)
-            .output()
+            .reliable_output()
             .expect("run target resolution");
         let target = String::from_utf8_lossy(&output.stdout).trim().to_string();
         writeln!(log, "resolved target: '{target}'").ok();
@@ -2713,7 +2714,7 @@ mod tests {
         );
 
         // Cleanup
-        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).output();
+        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).reliable_output();
         let _ = writeln!(log, "PASSED");
     }
 

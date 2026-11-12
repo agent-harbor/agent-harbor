@@ -1061,6 +1061,7 @@ impl TestMultiplexer for KittyMultiplexer {
 #[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     use ci_skip_tracker::{record_skipped_test, skip_in_ci, skip_void};
     use std::path::Path;
     use std::sync::Mutex;
@@ -1119,7 +1120,7 @@ mod tests {
     fn worktree_test_suffix() -> String {
         if let Ok(output) = std::process::Command::new("git")
             .args(["rev-parse", "--show-toplevel"])
-            .output()
+            .reliable_output()
         {
             if output.status.success() {
                 let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -2807,7 +2808,7 @@ mod tests {
         let version = mux.version();
 
         // If kitty is installed, we should get a version
-        if std::process::Command::new("kitty").arg("--version").output().is_ok() {
+        if std::process::Command::new("kitty").arg("--version").reliable_output().is_ok() {
             assert!(
                 version.is_some(),
                 "version() should return Some when kitty is available"

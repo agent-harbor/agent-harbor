@@ -1113,6 +1113,7 @@ fn non_empty_str(value: Option<&serde_json::Value>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
@@ -1398,7 +1399,7 @@ mod tests {
             .args(["--exact", test_path, "--nocapture", "--test-threads=1"])
             .env(CHILD_ENV, test_path)
             .env(DONE_ENV, &done)
-            .output()
+            .reliable_output()
             .expect("spawn the permissive-umask child");
         assert!(
             output.status.success() && done.exists(),

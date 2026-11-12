@@ -49,6 +49,7 @@ mod fuse_impl {
         AgentHarborFsHostFsBackstore, AgentHarborFsRamDiskBackstore, DaemonClient,
         get_default_socket_path,
     };
+    use ah_process_output::ReliableOutput;
     use std::path::PathBuf;
     use std::process::{Child as StdChild, Command as StdCommand, Stdio};
     use std::sync::{Arc, Mutex};
@@ -182,7 +183,7 @@ mod fuse_impl {
     }
 
     fn mount_point_visible(mount_point: &Path) -> bool {
-        let Ok(output) = StdCommand::new("mount").output() else {
+        let Ok(output) = StdCommand::new("mount").reliable_output() else {
             return false;
         };
         let stdout = String::from_utf8_lossy(&output.stdout);

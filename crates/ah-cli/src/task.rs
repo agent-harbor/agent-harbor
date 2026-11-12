@@ -22,6 +22,7 @@ use ah_domain_types::{
 };
 use ah_fs_snapshots::PreparedWorkspace;
 use ah_local_db::{SessionRecord, SpawnParentage, TaskLaunchParamsRecord, connection::Database};
+use ah_process_output::ReliableOutput;
 use ah_repo::VcsRepo;
 use ah_rest_api_contract::{
     CreateTaskRequest, CreateTaskResponse, ManagerRequest, OutputConfig as RestOutputConfig,
@@ -3281,7 +3282,7 @@ impl TaskCreateArgs {
         let output = Command::new("git")
             .args(["config", "--get", "core.commentString"])
             .current_dir(repo_root)
-            .output()
+            .reliable_output()
             .ok()?;
         if output.status.success() {
             let val = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -3488,7 +3489,7 @@ impl TaskCreateArgs {
         let _ = std::process::Command::new("git")
             .args(["branch", "-D", branch_name])
             .current_dir(repo.root())
-            .output();
+            .reliable_output();
     }
 
     /// Try to create a repository registry from configuration.
@@ -10240,7 +10241,7 @@ fn run_ah_agent_record_integration(
     };
     cmd.env("PATH", new_path);
 
-    let output = cmd.output()?;
+    let output = cmd.reliable_output()?;
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
 
@@ -10276,7 +10277,7 @@ fn run_ah_agent_branch_points_integration(
         cmd.env("AH_HOME", ah_home_path);
     }
 
-    let output = cmd.output()?;
+    let output = cmd.reliable_output()?;
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
 

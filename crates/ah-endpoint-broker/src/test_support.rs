@@ -13,6 +13,7 @@
 //! connection is the Unix socket in the cluster's own directory. A missing
 //! binary **fails** the test that asked for a cluster; it never skips.
 
+use ah_process_output::ReliableWaitWithOutput;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -157,7 +158,7 @@ impl PgCluster {
             .expect("psql stdin")
             .write_all(sql.as_bytes())
             .expect("write SQL");
-        let output = child.wait_with_output().expect("psql output");
+        let output = child.reliable_wait_with_output().expect("psql output");
         assert!(
             output.status.success(),
             "psql failed: {}",

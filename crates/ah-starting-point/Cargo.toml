@@ -23,6 +23,7 @@ ah-domain-types = { workspace = true }
 ah-fs-snapshots = { workspace = true, optional = true }
 ah-fs-snapshots-traits = { workspace = true }
 ah-local-db = { workspace = true }
+ah-process-output = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }

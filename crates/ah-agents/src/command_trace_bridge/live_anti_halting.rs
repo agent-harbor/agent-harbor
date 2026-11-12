@@ -3549,6 +3549,7 @@ mod exit_watch {
 mod tests {
     use super::*;
     use crate::command_trace_bridge::command_placement::{AgentSide, MAX_AGENT_SIDE};
+    use ah_process_output::ReliableOutput;
     // Every test that uses it is `cfg(unix)`.
     #[cfg(unix)]
     use ah_command_trace_server::anti_halting::InteractiveBackgroundSettings;
@@ -6776,7 +6777,7 @@ mod tests {
                 .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
                 .env_remove("GIT_DIR")
                 .env_remove("GIT_WORK_TREE")
-                .output()
+                .reliable_output()
                 .expect("run git");
             let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
             log.line(format!(

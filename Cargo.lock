@@ -47,6 +47,7 @@ dependencies = [
  "ah-notification-routing",
  "ah-platform-api",
  "ah-proc-contain",
+ "ah-process-output",
  "ah-project-materializer",
  "ah-recorder",
  "ah-repo",
@@ -275,6 +276,7 @@ dependencies = [
 name = "agent-ttfb-tolerance"
 version = "0.1.0"
 dependencies = [
+ "ah-process-output",
  "ah-test-paths",
  "anyhow",
  "chrono",
@@ -297,6 +299,7 @@ dependencies = [
  "agentharborfs-proto",
  "ah-fs-snapshots-daemon",
  "ah-ipc",
+ "ah-process-output",
  "ah-test-paths",
  "anyhow",
  "async-trait",
@@ -472,6 +475,7 @@ dependencies = [
  "agentharborfs-daemon",
  "agentharborfs-e2e-tests",
  "agentharborfs-proto",
+ "ah-process-output",
  "ah-test-paths",
  "anyhow",
  "ethereum_ssz",
@@ -877,6 +881,7 @@ version = "0.6.17"
 dependencies = [
  "ah-agents",
  "ah-credentials",
+ "ah-process-output",
  "ah-scenario-format",
  "libc",
  "regex",
@@ -916,6 +921,7 @@ dependencies = [
  "ah-plugin-protocol",
  "ah-proc-contain",
  "ah-proc-inspect",
+ "ah-process-output",
  "ah-recorder",
  "ah-repo",
  "ah-rest-api-contract",
@@ -1133,6 +1139,7 @@ dependencies = [
  "ah-domain-types",
  "ah-mux",
  "ah-mux-core",
+ "ah-process-output",
  "ah-repo",
  "ah-rest-api-contract",
  "ah-server",
@@ -1177,6 +1184,7 @@ dependencies = [
  "ah-ipc",
  "ah-proc-contain",
  "ah-proc-inspect",
+ "ah-process-output",
  "ah-test-process-tree",
  "ci-skip-tracker",
  "libc",
@@ -1210,6 +1218,7 @@ name = "ah-billing"
 version = "0.0.1"
 dependencies = [
  "ah-db-migrations",
+ "ah-process-output",
  "async-trait",
  "axum 0.7.9",
  "base64 0.22.1",
@@ -1301,6 +1310,7 @@ version = "0.6.17"
 dependencies = [
  "ah-foreign-sqlite",
  "ah-proc-contain",
+ "ah-process-output",
  "glob",
  "rookie",
  "rusqlite",
@@ -1402,6 +1412,7 @@ dependencies = [
  "ah-private-desktop",
  "ah-proc-contain",
  "ah-proc-inspect",
+ "ah-process-output",
  "ah-project-materializer",
  "ah-prompt-assembly",
  "ah-proxy-ca-custody",
@@ -1593,6 +1604,7 @@ name = "ah-cloud-adapter-proto"
 version = "0.6.17"
 dependencies = [
  "ah-cloud-bootstrap",
+ "ah-process-output",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
@@ -1755,6 +1767,7 @@ dependencies = [
  "ah-output-guard",
  "ah-proc-contain",
  "ah-proc-inspect",
+ "ah-process-output",
  "ah-rest-api-contract",
  "ah-stall-detector",
  "ah-test-process-tree",
@@ -1854,6 +1867,7 @@ dependencies = [
 name = "ah-container-runtime"
 version = "0.6.17"
 dependencies = [
+ "ah-process-output",
  "anyhow",
  "async-trait",
  "ci-skip-tracker",
@@ -1885,6 +1899,7 @@ dependencies = [
  "ah-llm-cost",
  "ah-local-db",
  "ah-proc-contain",
+ "ah-process-output",
  "ah-repo",
  "ah-rest-api-contract",
  "ah-rest-client",
@@ -1969,6 +1984,7 @@ dependencies = [
  "ah-active-proxy",
  "ah-config-types",
  "ah-domain-types",
+ "ah-process-output",
  "ci-skip-tracker",
  "libc",
  "serde_json",
@@ -1989,6 +2005,7 @@ dependencies = [
  "ah-credentials",
  "ah-domain-types",
  "ah-local-db",
+ "ah-process-output",
  "ah-subscriptions",
  "ah-vault-crypto",
  "anyhow",
@@ -2148,6 +2165,7 @@ name = "ah-domain-types"
 version = "0.6.17"
 dependencies = [
  "ah-automation-pacing",
+ "ah-process-output",
  "chrono",
  "clap",
  "ethereum_ssz",
@@ -2189,6 +2207,7 @@ version = "0.6.17"
 dependencies = [
  "ah-config-types",
  "ah-endpoint-broker",
+ "ah-process-output",
  "async-trait",
  "base64 0.22.1",
  "bytes",
@@ -2309,6 +2328,7 @@ dependencies = [
  "ah-domain-types",
  "ah-lib-loader",
  "ah-org-context",
+ "ah-process-output",
  "ah-vault-crypto",
  "anyhow",
  "blake3",
@@ -2377,6 +2397,7 @@ dependencies = [
  "ah-followerd",
  "ah-logging",
  "ah-mutagen-sync",
+ "ah-process-output",
  "ah-ssh-bridge",
  "anyhow",
  "assert_cmd",
@@ -2450,6 +2471,7 @@ dependencies = [
  "ah-logging",
  "ah-notification-routing",
  "ah-proc-contain",
+ "ah-process-output",
  "ah-repo",
  "anyhow",
  "async-trait",
@@ -2485,6 +2507,7 @@ dependencies = [
  "ah-core",
  "ah-domain-types",
  "ah-logging",
+ "ah-process-output",
  "ah-recorder",
  "ah-sandbox-macos",
  "anyhow",
@@ -2530,6 +2553,7 @@ name = "ah-git-materializer"
 version = "0.6.17"
 dependencies = [
  "ah-config-types",
+ "ah-process-output",
  "ah-project-materializer",
  "ah-repo",
  "ah-test-paths",
@@ -2612,6 +2636,7 @@ version = "0.1.0"
 dependencies = [
  "ah-domain-types",
  "ah-followerd",
+ "ah-process-output",
  "ah-recorder",
  "ah-remote-exec",
  "ah-remote-session",
@@ -2830,6 +2855,7 @@ dependencies = [
  "ah-db-migrations",
  "ah-domain-types",
  "ah-foreign-sqlite",
+ "ah-process-output",
  "ah-recorder",
  "ah-rest-api-contract",
  "ah-vault",
@@ -2869,6 +2895,7 @@ name = "ah-logging"
 version = "0.6.17"
 dependencies = [
  "ah-domain-types",
+ "ah-process-output",
  "ah-rest-api-contract",
  "anyhow",
  "chrono",
@@ -3069,6 +3096,7 @@ version = "0.6.17"
 dependencies = [
  "ah-domain-types",
  "ah-proc-contain",
+ "ah-process-output",
  "anyhow",
  "chrono",
  "clap",
@@ -3094,6 +3122,7 @@ dependencies = [
  "ah-mux-ah",
  "ah-mux-core",
  "ah-proc-contain",
+ "ah-process-output",
  "ah-test-process-tree",
  "anyhow",
  "async-trait",
@@ -3154,6 +3183,7 @@ name = "ah-native-root"
 version = "0.6.17"
 dependencies = [
  "ah-native-root",
+ "ah-process-output",
  "ah-transparency-log",
  "ah-vault",
  "ah-vault-crypto",
@@ -3318,6 +3348,7 @@ version = "0.6.17"
 dependencies = [
  "ah-config-types",
  "ah-proc-contain",
+ "ah-process-output",
  "blake3",
  "config-core",
  "libc",
@@ -3358,6 +3389,7 @@ name = "ah-private-desktop"
 version = "0.6.17"
 dependencies = [
  "ah-desktop-guiassert",
+ "ah-process-output",
  "ci-skip-tracker",
  "tempfile",
  "thiserror 1.0.69",
@@ -3404,6 +3436,7 @@ name = "ah-project-materializer"
 version = "0.6.17"
 dependencies = [
  "ah-config-types",
+ "ah-process-output",
  "clap",
  "config-core",
  "dunce",
@@ -3476,6 +3509,7 @@ dependencies = [
  "ah-otel",
  "ah-passthrough-protocol",
  "ah-proc-contain",
+ "ah-process-output",
  "ah-rest-api-contract",
  "ah-safety-harness",
  "ah-vault-crypto",
@@ -3544,6 +3578,7 @@ name = "ah-remote-exec"
 version = "0.6.17"
 dependencies = [
  "ah-domain-types",
+ "ah-process-output",
  "anyhow",
  "async-trait",
  "chrono",
@@ -3821,6 +3856,7 @@ dependencies = [
  "ah-platform-api",
  "ah-plugin-protocol",
  "ah-proc-contain",
+ "ah-process-output",
  "ah-project-materializer",
  "ah-prompt-assembly",
  "ah-recorder",
@@ -4181,6 +4217,7 @@ version = "0.6.17"
 dependencies = [
  "ah-desktop-guiassert",
  "ah-private-desktop",
+ "ah-process-output",
  "ah-screen-activity",
  "chrono",
  "ci-skip-tracker",
@@ -4272,6 +4309,7 @@ dependencies = [
  "ah-activation-store",
  "ah-domain-types",
  "ah-local-db",
+ "ah-process-output",
  "anyhow",
  "async-trait",
  "orgize",
@@ -4305,6 +4343,7 @@ dependencies = [
 name = "ah-source-snapshot"
 version = "0.6.17"
 dependencies = [
+ "ah-process-output",
  "anyhow",
  "libc",
  "tempfile",
@@ -4357,6 +4396,7 @@ dependencies = [
  "ah-fs-snapshots",
  "ah-fs-snapshots-traits",
  "ah-local-db",
+ "ah-process-output",
  "anyhow",
  "async-trait",
  "chrono",
@@ -4404,6 +4444,7 @@ version = "0.6.17"
 dependencies = [
  "ah-core",
  "ah-fs-snapshots-daemon",
+ "ah-process-output",
  "anyhow",
  "chrono",
  "clap",
@@ -4435,6 +4476,7 @@ name = "ah-test-process-tree"
 version = "0.6.17"
 dependencies = [
  "ah-proc-contain",
+ "ah-process-output",
  "libc",
  "signal-hook",
  "tempfile",
@@ -4503,6 +4545,7 @@ dependencies = [
  "ah-otel",
  "ah-plugin-protocol",
  "ah-proc-contain",
+ "ah-process-output",
  "ah-recorder",
  "ah-repo",
  "ah-rest-api-contract",
@@ -4699,6 +4742,7 @@ version = "0.6.17"
 dependencies = [
  "ah-cloud-bootstrap",
  "ah-proc-contain",
+ "ah-process-output",
  "ah-test-process-tree",
  "chrono",
  "ci-skip-tracker",
@@ -4774,6 +4818,7 @@ name = "ah-vm-recipe"
 version = "0.6.17"
 dependencies = [
  "ah-proc-contain",
+ "ah-process-output",
  "ah-source-snapshot",
  "ah-test-process-tree",
  "ah-vm",
@@ -4803,6 +4848,7 @@ name = "ah-voice"
 version = "0.1.0"
 dependencies = [
  "ah-core",
+ "ah-process-output",
  "ah-semantic-index",
  "async-trait",
  "blake3",
@@ -4850,6 +4896,7 @@ dependencies = [
 name = "ah-workflows"
 version = "0.6.17"
 dependencies = [
+ "ah-process-output",
  "ah-repo",
  "async-trait",
  "libc",
@@ -4865,6 +4912,7 @@ name = "ah-workspace-delta"
 version = "0.6.17"
 dependencies = [
  "ah-domain-types",
+ "ah-process-output",
  "ah-repo",
  "ah-rest-server",
  "ah-starting-point",
@@ -5141,6 +5189,7 @@ dependencies = [
  "ah-command-trace-proto",
  "ah-local-db",
  "ah-notification-routing",
+ "ah-process-output",
  "ah-test-paths",
  "ah-test-process-tree",
  "serde",
@@ -6630,6 +6679,7 @@ dependencies = [
  "ah-cred-test-server",
  "ah-credentials",
  "ah-foreign-sqlite",
+ "ah-process-output",
  "cbc",
  "chrono",
  "ci-skip-tracker",
@@ -7049,6 +7099,7 @@ dependencies = [
 name = "cgroup-enforcement-tests"
 version = "0.6.17"
 dependencies = [
+ "ah-process-output",
  "libc",
  "signal-hook",
  "tempfile",
@@ -7602,6 +7653,7 @@ checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 name = "container-enforcement"
 version = "0.6.17"
 dependencies = [
+ "ah-process-output",
  "anyhow",
  "tempfile",
  "tokio",
@@ -9719,6 +9771,7 @@ dependencies = [
  "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
  "ah-logging",
+ "ah-process-output",
  "ah-repo",
  "ah-test-paths",
  "anyhow",
@@ -11278,6 +11331,7 @@ name = "ide-e2e-harness"
 version = "0.1.0"
 dependencies = [
  "ah-domain-types",
+ "ah-process-output",
  "ah-rest-api-contract",
  "ah-rest-client",
  "ah-rest-server",
@@ -12512,6 +12566,7 @@ dependencies = [
  "ah-notification-routing",
  "ah-otel",
  "ah-proc-contain",
+ "ah-process-output",
  "ah-proxy-ca-custody",
  "ah-recorder",
  "ah-rest-api-contract",
@@ -12627,6 +12682,7 @@ version = "0.1.0"
 dependencies = [
  "ah-fs-snapshots",
  "ah-fs-snapshots-daemon",
+ "ah-process-output",
  "ah-scenario-format",
  "ah-server",
  "ah-test-paths",
@@ -13282,6 +13338,7 @@ dependencies = [
 name = "network-enforcement-tests"
 version = "0.6.17"
 dependencies = [
+ "ah-process-output",
  "anyhow",
  "serde",
  "serde_json",
@@ -16103,6 +16160,7 @@ dependencies = [
  "ah-credentials",
  "ah-local-db",
  "ah-notification-routing",
+ "ah-process-output",
  "anyhow",
  "ci-skip-tracker",
  "loop-modes-e2e",
@@ -16698,6 +16756,7 @@ dependencies = [
  "ah-domain-types",
  "ah-egress-broker",
  "ah-proc-contain",
+ "ah-process-output",
  "ah-sudo-broker",
  "anyhow",
  "ci-skip-tracker",
@@ -19382,6 +19441,7 @@ dependencies = [
 name = "tui-testing"
 version = "0.6.17"
 dependencies = [
+ "ah-process-output",
  "anyhow",
  "async-trait",
  "clap",
@@ -19691,6 +19751,7 @@ dependencies = [
  "ah-core",
  "ah-domain-types",
  "ah-local-db",
+ "ah-process-output",
  "ah-recorder",
  "ah-rest-api-contract",
  "ah-rest-client",
@@ -20053,6 +20114,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "vm-enforcement"
 version = "0.6.17"
 dependencies = [
+ "ah-process-output",
  "anyhow",
  "clap",
  "sandbox-core",

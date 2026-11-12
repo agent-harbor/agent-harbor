@@ -18,6 +18,7 @@
 
 use super::*;
 use ah_core::agent_executor::AgentProcessOutcome;
+use ah_process_output::ReliableOutput;
 
 /// M10: the executor hands a session's recorder the organization and the
 /// session database its live Anti-Halting Monitor publishes to — the
@@ -7265,7 +7266,7 @@ async fn legacy_terminal_event_publishes_status_without_ack_or_duplicate_event()
         .arg("-C")
         .arg(workspace.path())
         .args(["init", "-q"])
-        .output()?;
+        .reliable_output()?;
     writeln!(log.file, "git init: {git:?}")?;
     assert!(git.status.success());
     session.session.workspace.mount_path = workspace.path().to_string_lossy().into_owned();
@@ -8719,7 +8720,7 @@ fn process_is_gone(pid: i32) -> bool {
     }
     std::process::Command::new("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output()
+        .reliable_output()
         .map(|out| String::from_utf8_lossy(&out.stdout).trim_start().starts_with('Z'))
         .unwrap_or(false)
 }
@@ -10527,7 +10528,7 @@ fn m64_git_command(cwd: Option<&std::path::Path>, args: &[&str]) -> anyhow::Resu
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    let output = command.output().with_context(|| {
+    let output = command.reliable_output().with_context(|| {
         format!(
             "run git {}{}",
             args.join(" "),

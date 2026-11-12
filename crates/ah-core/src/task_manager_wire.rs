@@ -1688,6 +1688,7 @@ pub fn task_manager_socket_path() -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     use std::io::Write;
 
     /// A session id is one file name in the runners directory whatever it
@@ -1802,7 +1803,7 @@ mod tests {
                 Ok(())
             });
         }
-        let output = command.output().expect("re-execute the test in a user namespace");
+        let output = command.reliable_output().expect("re-execute the test in a user namespace");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success(),

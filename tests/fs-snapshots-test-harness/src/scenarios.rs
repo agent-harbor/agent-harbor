@@ -7,6 +7,7 @@
 //! code paths.
 
 use ah_fs_snapshots_traits::{FsSnapshotProvider, SnapshotProviderKind, WorkingCopyMode};
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::fs;
 use std::io;
@@ -633,7 +634,7 @@ fn commit_git_fixture_file(
             .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
             .current_dir(repo_path)
-            .output()
+            .reliable_output()
             .with_context(|| {
                 format!(
                     "failed to run git while attempting to {operation} fixture file \
@@ -1354,7 +1355,7 @@ fn run_zfs_quota_test(repo_path: &Path, mode: WorkingCopyMode) -> Result<()> {
 fn find_zfs_dataset_for_path(path: &Path) -> Result<Option<String>> {
     let output = Command::new("zfs")
         .args(["list", "-H", "-o", "name,mountpoint"])
-        .output()
+        .reliable_output()
         .context("failed to invoke zfs list")?;
     if !output.status.success() {
         return Ok(None);

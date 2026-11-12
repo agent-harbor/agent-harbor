@@ -13,6 +13,7 @@ use agentharborfs_core::{
     BranchId, FsConfig, FsCore, FsError, MaterializationMode, SnapshotId,
     config::{BackstoreMode, OverlayConfig},
 };
+use ah_process_output::ReliableOutput;
 use ah_recorder::{
     AhrSnapshotPayload, AhrSnapshotPayloadReader, SnapshotBlobPayload, SnapshotPayloadWriter,
 };
@@ -4537,7 +4538,7 @@ fn git_diff(from_dir: &Path, to_dir: &Path, stat: bool) -> ServerResult<String> 
     command.arg(from_name).arg(to_name);
 
     let output = command
-        .output()
+        .reliable_output()
         .map_err(|err| ServerError::Internal(format!("failed to execute git diff: {}", err)))?;
 
     if output.status.success() || output.status.code() == Some(1) {
@@ -4601,7 +4602,7 @@ fn git_name_status(from_dir: &Path, to_dir: &Path) -> ServerResult<Vec<NameStatu
         .arg("-z")
         .arg(from_name)
         .arg(to_name)
-        .output()
+        .reliable_output()
         .map_err(|err| ServerError::Internal(format!("failed to execute git diff: {}", err)))?;
 
     if !(output.status.success() || output.status.code() == Some(1)) {
@@ -4622,7 +4623,7 @@ fn git_numstat(from_dir: &Path, to_dir: &Path) -> ServerResult<Vec<SnapshotDiffF
         .arg("-z")
         .arg(from_name)
         .arg(to_name)
-        .output()
+        .reliable_output()
         .map_err(|err| ServerError::Internal(format!("failed to execute git diff: {}", err)))?;
 
     if !(output.status.success() || output.status.code() == Some(1)) {

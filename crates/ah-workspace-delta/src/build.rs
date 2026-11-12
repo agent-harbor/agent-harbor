@@ -46,6 +46,7 @@
 //! }
 //! ```
 
+use ah_process_output::ReliableWaitWithOutput;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -451,7 +452,7 @@ fn wait_with_timeout(
         }
         None => {
             // No timeout — just wait for the child to finish.
-            let output = child.wait_with_output()?;
+            let output = child.reliable_wait_with_output()?;
             Ok(output)
         }
     }
@@ -535,6 +536,7 @@ fn write_log_file(
 mod tests {
     use super::*;
     use crate::compute::{DeltaConfig, compute_workspace_delta};
+    use ah_process_output::ReliableOutput;
 
     use std::path::Path;
     use std::process::Stdio;
@@ -558,7 +560,7 @@ mod tests {
             .current_dir(repo_path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
+            .reliable_output()
             .expect("failed to execute git command");
 
         assert!(
@@ -588,7 +590,7 @@ mod tests {
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
+            .reliable_output()
             .expect("failed to clone repo");
 
         assert!(

@@ -507,6 +507,7 @@ impl TestRunRelease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     use std::cell::Cell;
     use std::collections::HashMap;
 
@@ -692,7 +693,7 @@ mod tests {
             .args(["-o", "lstart=", "-p", &std::process::id().to_string()])
             .env("LC_ALL", "C")
             .env("TZ", "UTC0")
-            .output()
+            .reliable_output()
             .expect("run ps");
         let recorded = format!(
             "{}{UTC_LSTART_SUFFIX}",

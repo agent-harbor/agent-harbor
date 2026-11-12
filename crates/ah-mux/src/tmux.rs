@@ -10,6 +10,7 @@
 use crate::utils::{TimedCommandError, command_output_with_timeout};
 use ah_mux_core::TestMultiplexer;
 use ah_mux_core::*;
+use ah_process_output::ReliableOutput;
 use std::io::IsTerminal;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -502,7 +503,7 @@ pub fn current_client_target() -> Result<Option<(String, String)>, MuxError> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()?;
+        .reliable_output()?;
     if !output.status.success() {
         return Err(MuxError::CommandFailed(format!(
             "tmux display-message failed: {}",
@@ -872,7 +873,7 @@ impl TmuxMultiplexer {
         // On Unix, tmux creates sockets in /tmp/tmux-$UID or $TMUX_TMPDIR/tmux-$UID
         let uid = Command::new("id")
             .arg("-u")
-            .output()
+            .reliable_output()
             .ok()
             .and_then(|o| String::from_utf8(o.stdout).ok())
             .and_then(|s| s.trim().to_string().parse::<u32>().ok())
@@ -1995,6 +1996,7 @@ impl TestMultiplexer for TmuxMultiplexer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     use ci_skip_tracker::skip_in_ci;
     // OsStr is only referenced by `EnvVarGuard::set`, which is #[cfg(unix)];
     // OsString is used unconditionally (by `EnvVarGuard::previous`).
@@ -2226,7 +2228,8 @@ mod tests {
         let step = Duration::from_millis(200);
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            let capture = tmux_command().args(["capture-pane", "-t", pane_target, "-p"]).output();
+            let capture =
+                tmux_command().args(["capture-pane", "-t", pane_target, "-p"]).reliable_output();
             let pane_content = capture
                 .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
                 .unwrap_or_default();
@@ -2380,7 +2383,7 @@ mod tests {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let created = std::process::Command::new("tmux")
             .args(&args)
-            .output()
+            .reliable_output()
             .expect("tmux new-session runs");
         assert!(
             created.status.success(),
@@ -2394,7 +2397,7 @@ mod tests {
             fn drop(&mut self) {
                 let _ = std::process::Command::new("tmux")
                     .args(["-L", &self.0, "kill-server"])
-                    .output();
+                    .reliable_output();
             }
         }
         let _server = ServerGuard(socket.clone());
@@ -2404,7 +2407,7 @@ mod tests {
         for pane in 1..9 {
             let split = std::process::Command::new("tmux")
                 .args(["-L", &socket, "split-window", "-t", &session])
-                .output()
+                .reliable_output()
                 .expect("tmux split-window runs");
             assert!(
                 split.status.success(),
@@ -2414,7 +2417,7 @@ mod tests {
             );
             let balance = std::process::Command::new("tmux")
                 .args(["-L", &socket, "select-layout", "-t", &session, "tiled"])
-                .output()
+                .reliable_output()
                 .expect("tmux select-layout runs");
             assert!(
                 balance.status.success(),
@@ -2425,7 +2428,7 @@ mod tests {
 
         let panes = std::process::Command::new("tmux")
             .args(["-L", &socket, "list-panes", "-t", &session])
-            .output()
+            .reliable_output()
             .expect("tmux list-panes runs");
         let count = String::from_utf8_lossy(&panes.stdout).lines().count();
         assert_eq!(count, 9, "expected nine panes, got {count}");
@@ -2506,7 +2509,7 @@ mod tests {
             // Verify that the session exists on the test socket.
             let check = new_tmux_command()
                 .args(["-L", &expected_socket, "has-session", "-t", test_name])
-                .output();
+                .reliable_output();
             let _ = writeln!(
                 log.file,
                 "has-session check: {:?}",
@@ -2520,7 +2523,7 @@ mod tests {
             // Verify session does NOT exist on the default socket (agent-harbor).
             let default_check = new_tmux_command()
                 .args(["-L", DEFAULT_TMUX_SOCKET, "has-session", "-t", test_name])
-                .output();
+                .reliable_output();
             let _ = writeln!(
                 log.file,
                 "default socket check: {:?}",
@@ -2540,7 +2543,7 @@ mod tests {
             // Verify session is gone after stop.
             let post_stop = new_tmux_command()
                 .args(["-L", &expected_socket, "has-session", "-t", test_name])
-                .output();
+                .reliable_output();
             assert!(
                 post_stop.map(|o| !o.status.success()).unwrap_or(true),
                 "session must be killed on the test socket after stop_session"
@@ -2865,7 +2868,7 @@ esac
         let version = mux.version();
 
         // If tmux is installed, we should get a version
-        if new_tmux_command().arg("-V").output().is_ok() {
+        if new_tmux_command().arg("-V").reliable_output().is_ok() {
             assert!(
                 version.is_some(),
                 "version() should return Some when tmux is available"
@@ -4019,7 +4022,7 @@ esac
         session_guard.kill();
         let create = tmux_command()
             .args(["new-session", "-d", "-s", &session_name])
-            .output()
+            .reliable_output()
             .expect("tmux new-session should succeed");
         assert!(
             create.status.success(),
@@ -4032,7 +4035,7 @@ esac
             let name = session_name.clone();
             tmux_command()
                 .args(["list-sessions", "-F", "#{session_name}"])
-                .output()
+                .reliable_output()
                 .map(|o| String::from_utf8_lossy(&o.stdout).lines().filter(|l| *l == name).count())
                 .unwrap_or(0)
         };
@@ -4165,7 +4168,7 @@ esac
 
         let uid = Command::new("id")
             .arg("-u")
-            .output()
+            .reliable_output()
             .ok()
             .and_then(|o| String::from_utf8(o.stdout).ok())
             .and_then(|s| s.trim().parse::<u32>().ok())
@@ -4415,7 +4418,7 @@ exit 0
 
         let uid = Command::new("id")
             .arg("-u")
-            .output()
+            .reliable_output()
             .ok()
             .and_then(|o| String::from_utf8(o.stdout).ok())
             .and_then(|s| s.trim().parse::<u32>().ok())
@@ -4594,12 +4597,12 @@ esac
         let marker = format!("INSIDE_SESSION_MARKER_{}", ts);
 
         // Clean slate — use tmux_command() to target the isolated socket.
-        let _ = tmux_command().args(["kill-session", "-t", &session_name]).output();
+        let _ = tmux_command().args(["kill-session", "-t", &session_name]).reliable_output();
 
         // Create a detached session that we'll pretend to be "inside".
         let create = tmux_command()
             .args(["new-session", "-d", "-s", &session_name])
-            .output()
+            .reliable_output()
             .expect("tmux new-session should succeed");
         assert!(
             create.status.success(),
@@ -4620,11 +4623,11 @@ esac
                 "-p",
                 "#{socket_path},#{pid},0",
             ])
-            .output()
+            .reliable_output()
             .expect("tmux display-message should work");
 
         if !display_output.status.success() {
-            let _ = tmux_command().args(["kill-session", "-t", &session_name]).output();
+            let _ = tmux_command().args(["kill-session", "-t", &session_name]).reliable_output();
             panic!("Failed to get tmux socket info");
         }
 
@@ -4666,7 +4669,7 @@ esac
         );
 
         // Clean up.
-        let _ = tmux_command().args(["kill-session", "-t", &session_name]).output();
+        let _ = tmux_command().args(["kill-session", "-t", &session_name]).reliable_output();
     }
 
     /// Verifies that `start_session` returns immediately when inside ANY
@@ -4694,13 +4697,13 @@ esac
         let session_name_2 = format!("test-ss-diff-2-{}", ts);
 
         // Clean slate — use tmux_command() to target the isolated socket.
-        let _ = tmux_command().args(["kill-session", "-t", &session_name_1]).output();
-        let _ = tmux_command().args(["kill-session", "-t", &session_name_2]).output();
+        let _ = tmux_command().args(["kill-session", "-t", &session_name_1]).reliable_output();
+        let _ = tmux_command().args(["kill-session", "-t", &session_name_2]).reliable_output();
 
         // Create session 1 (the one we're "inside").
         let create1 = tmux_command()
             .args(["new-session", "-d", "-s", &session_name_1])
-            .output()
+            .reliable_output()
             .expect("tmux new-session should succeed");
         assert!(create1.status.success());
 
@@ -4715,7 +4718,7 @@ esac
                 "-p",
                 "#{socket_path},#{pid},0",
             ])
-            .output()
+            .reliable_output()
             .expect("tmux display-message should work");
 
         let tmux_env_value = String::from_utf8_lossy(&display_output.stdout).trim().to_string();
@@ -4746,7 +4749,7 @@ esac
             .unwrap_or(false);
 
         // Clean up.
-        let _ = tmux_command().args(["kill-session", "-t", &session_name_1]).output();
+        let _ = tmux_command().args(["kill-session", "-t", &session_name_1]).reliable_output();
 
         assert!(
             !has_session_2,
@@ -4965,6 +4968,7 @@ esac
 #[cfg(test)]
 mod snapshot_testing {
     use super::{new_tmux_command, resolve_tmux_socket};
+    use ah_process_output::ReliableOutput;
     use expectrl::session::Session;
     use std::time::Duration;
     use vt100::Parser;
@@ -4995,7 +4999,7 @@ mod snapshot_testing {
             // Kill any existing session first (on the isolated test socket)
             let _ = new_tmux_command()
                 .args(["-L", &socket, "kill-session", "-t", session_name])
-                .output();
+                .reliable_output();
 
             // Give it a moment to clean up
             std::thread::sleep(Duration::from_millis(100));
@@ -5149,7 +5153,7 @@ set-environment -g ZDOTDIR ""
         // Then kill any remaining session by name (on the isolated test socket)
         let _ = new_tmux_command()
             .args(["-L", &socket, "kill-session", "-t", session_name])
-            .output();
+            .reliable_output();
 
         // Finally reap the tmux *server* on the test's socket.
         // `start_continuous_session` starts a server (`new-session -d`) and an

@@ -21,6 +21,7 @@ use ah_fs_snapshots::{
 };
 #[cfg(target_os = "macos")]
 use ah_fs_snapshots_daemon::client::{DaemonClient, MacosLaunchRequest};
+use ah_process_output::ReliableOutput;
 #[cfg(target_os = "macos")]
 use ah_sandbox_macos::SbplBuilder;
 use anyhow::{Context, Result};
@@ -893,7 +894,7 @@ fn wait_for_delegated_scope_collection(systemctl: &Path, scope: &str) -> Result<
 fn delegated_scope_is_collected(systemctl: &Path, scope: &str) -> Result<bool> {
     let output = std::process::Command::new(systemctl)
         .args(["--user", "show", "--property=LoadState", "--value", scope])
-        .output()
+        .reliable_output()
         .with_context(|| format!("failed to inspect delegated scope {scope}"))?;
     if !output.status.success() {
         return Err(anyhow::anyhow!(
@@ -911,7 +912,7 @@ fn delegated_scope_is_collected(systemctl: &Path, scope: &str) -> Result<bool> {
 fn delegated_scope_is_active(systemctl: &Path, scope: &str) -> Result<bool> {
     let output = std::process::Command::new(systemctl)
         .args(["--user", "show", "--property=ActiveState", "--value", scope])
-        .output()
+        .reliable_output()
         .with_context(|| format!("failed to inspect delegated scope {scope}"))?;
     if !output.status.success() {
         return Err(anyhow::anyhow!(

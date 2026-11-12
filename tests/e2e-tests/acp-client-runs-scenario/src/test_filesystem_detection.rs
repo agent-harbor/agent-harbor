@@ -36,6 +36,7 @@ use ah_domain_types::WorkingCopyMode;
 use ah_fs_snapshots::FsSnapshotProvider;
 #[cfg(unix)]
 use ah_fs_snapshots_daemon::client::DaemonClient;
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -601,7 +602,7 @@ impl TestFilesystemCapabilities {
         if let Ok(uid) = std::env::var("UID").or_else(|_| {
             Command::new("id")
                 .arg("-u")
-                .output()
+                .reliable_output()
                 .ok()
                 .and_then(|o| String::from_utf8(o.stdout).ok())
                 .map(|s| s.trim().to_string())
@@ -627,7 +628,7 @@ impl TestFilesystemCapabilities {
         if let Ok(uid) = std::env::var("UID").or_else(|_| {
             Command::new("id")
                 .arg("-u")
-                .output()
+                .reliable_output()
                 .ok()
                 .and_then(|o| String::from_utf8(o.stdout).ok())
                 .map(|s| s.trim().to_string())
@@ -666,7 +667,7 @@ impl TestFilesystemCapabilities {
             Self::workspace_target_binary("ah-fs-snapshots-daemonctl"),
         ];
         for cmd in &candidates {
-            if let Ok(output) = Command::new(cmd).arg("print-socket-path").output() {
+            if let Ok(output) = Command::new(cmd).arg("print-socket-path").reliable_output() {
                 if output.status.success() {
                     let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
                     if !path.is_empty() {
@@ -1004,7 +1005,7 @@ impl TestFilesystemCapabilities {
     fn check_binary_available(binary_name: &str) -> bool {
         Command::new("which")
             .arg(binary_name)
-            .output()
+            .reliable_output()
             .is_ok_and(|o| o.status.success())
     }
 
