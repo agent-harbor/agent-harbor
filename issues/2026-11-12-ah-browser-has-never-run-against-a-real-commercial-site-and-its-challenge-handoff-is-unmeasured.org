@@ -1,0 +1,26 @@
+#+TITLE: ah browser has never run against a real commercial site, and its challenge handoff to the person is unmeasured
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor @ f03bd1a99ec
+  :area: specs/Browser-Automation/Browser-Command.md (BRW-AREQ1-BRW-AREQ3), specs/Browser-Automation/README.md § User Intervention, milestones/Browser-Automation/AH-Browser.milestones.org M11
+  :END:
+
+* Observed
+
+  Every =ah browser= test runs against fixtures or stubbed challenge pages
+  (Codex-Testing.md). The JS =ah.requestHumanAttention= is deferred and
+  =e2e_login_handoff_via_cdp_screencast= is pending (AH-Browser M11). Nothing
+  measures how long a challenge handoff takes or how much of the person's time
+  it costs. The posture on bot defences is contradictory between this folder
+  and Voice-Backend-System.md (issue of 2026-11-03).
+
+* Expected
+
+  BRW-AREQ1 and BRW-AREQ2: a scheduled real-site suite over dealer shops,
+  classifieds and a hosting provider's pages, read-only, reporting pass,
+  challenge or block per site; challenges hand the live page to the person
+  through an inbox request and remote view, with the handoff measured.
+  BRW-AREQ3 (proposed, operator to decide) settles the hardening posture.

@@ -801,6 +801,57 @@ login-mailbox operation after that on any replica. In memory the text is wiped
 when dropped. Copies the MIME parser makes while extracting the text are freed,
 not wiped.
 
+#### Correspondence with outside parties (EML-AREQ1–EML-AREQ3)
+
+Stated by the operator on 2026-11-12. The motivating case: an agent that
+acquires compute for an organization finds sellers, dealers and hosting
+providers, writes to them from the organization's procurement mailbox, keeps
+each conversation going until it ends in a quote, an order or a refusal, and
+leaves to a person only the decisions and the payments. The mailbox above only
+accepts mail from bound senders (Email Channel M2 drops every other sender
+silently), and the Email Channel has no agent dispatch yet
+([External-Conversation-Routing.md § Conversation dispatch](External-Conversation-Routing.md)),
+so today a seller can neither receive an agent's message nor answer it.
+
+##### EML-AREQ1: A reply to a thread an agent started reaches that agent `[status:approved]`
+
+When an agent sends a message from an agent mailbox, Agent Harbor records the
+message and its thread. A message from a sender with no binding that replies
+to such a thread (its `In-Reply-To` or `References` names a message the
+mailbox sent, and it passes the authentication gate above) is dispatched to
+the agent, session or task that owns the thread, through the same
+conversation dispatch path as chat. Mail from unbound senders that answers no
+thread an agent started is still dropped. A counterparty who replies from
+another address of the same organization, or forwards the thread to a
+colleague, is matched by the thread, not by the address.
+
+##### EML-AREQ2: An agent can start a thread with a new address `[status:approved]`
+
+An agent can send a first message from its mailbox to an address that has no
+binding, such as a dealer's sales address. The message goes out from the
+organization's own domain: an organization can use a mailbox it already runs
+(the IMAP/SMTP install of Email Channel M2) for this, so counterparties see a
+sender they can verify. The first message to a counterparty the person has
+not approved, and any message not covered by a standing approval, waits on an
+approval request ([Interactive-Login-Requests.md § Approval requests](Interactive-Login-Requests.md#approval-requests-apr-areq1apr-areq4)).
+Bounces and complaints suppress further sends to that address as they do for
+bound users.
+
+##### EML-AREQ3: Every thread an agent conducts is tracked, with its next step `[status:approved]`
+
+Each thread an agent starts or answers on an organization's behalf has a
+record the person can read in the inbox: the counterparty, what was asked,
+when the last message went out, whose turn it is (waiting on them, waiting on
+us, closed with an outcome), and the date of the next follow-up. A reply is
+shown as new until the agent or the person has recorded what it says, and the
+record keeps that summary. When a reply arrives the pending follow-up is
+cancelled; when the follow-up date passes with no reply, the agent prepares a
+reminder, which is sent under the same approval rules as any other message.
+Follow-ups are one-shot [Scheduled Tasks](Scheduled-Tasks.md) (the `at`
+trigger). The operator's interim tool, a per-request register of recipients
+with `sent` and `replies_read_until` marks read from the local mail store, is
+the usage pattern this replaces.
+
 ### Voice Channel
 
 See [Voice Channel](Voice-Channel.md) for the full specification. Voice is a `CommunicationChannel` implementation that supports real-time conversation and async voice memos.

@@ -18,6 +18,50 @@ The command serves three audiences:
 - [`ah ask`](Codex.md) and the other per-service automations described in this folder (`Codex.md`, future `ChatGPT.md`, `Claude.md`, `Gemini.md`, `Grok.md`) are **production integrations**. They expose narrow, hard-coded behaviors ("submit a research brief", "submit a Codex task") and they own their own DOM selectors. `ah browser` is the **general-purpose** surface those integrations could be prototyped against; it does not replace them.
 - [`ah desktop`](../Computer-Use/Computer-Use.md#cli-interface) drives native GUIs. The two commands share script-execution conventions (file or stdin, JSON output, artifact manifest) but address disjoint targets. They can be combined in a single agent workflow.
 
+### Authoritative requirements (BRW-AREQ1–BRW-AREQ3)
+
+Stated by the operator on 2026-11-12. The motivating case: an agent that
+acquires compute for an organization watches dealer web shops, classifieds and
+a hosting provider's server auction and console, opens each listing's own
+page, captures it and checks it is current, through a browser profile that
+belongs to the organization. None of this has been tried against real sites:
+every test of `ah browser` so far runs against fixtures or stubbed challenge
+pages ([Codex-Testing.md](Codex-Testing.md)).
+
+#### BRW-AREQ1: `ah browser` is validated against real commercial sites `[status:approved]`
+
+A real-site suite runs `ah browser` with a persistent profile and human pacing
+against named live sites of each class the use case needs (dealer web shops,
+classifieds, a hosting provider's console and auction pages), through read-only
+flows: search, open a listing, capture it, read its price and availability. It
+runs on a schedule and reports, per site, whether the flow passed, met a
+challenge or was blocked. A site that starts blocking is reported, not retried
+harder.
+
+#### BRW-AREQ2: A challenge hands the page to the person, and the handoff is measured `[status:approved]`
+
+When a site shows a captcha, a login wall or a bot check, the agent stops and
+raises an inbox request that opens the live page for the person through remote
+view ([README § User Intervention — Remote Display](README.md#user-intervention--remote-display));
+the agent resumes on the same page once the person is done. Agent Harbor
+records, per site and per handoff, the time from the challenge to the person
+taking over, the person's minutes on it, and whether the flow then completed,
+so the cost of a browser path in the person's time is known.
+
+#### BRW-AREQ3: Hardening means looking like one consistent person, never defeating a challenge `[status:proposed]`
+
+Proposed by the campaign manager on 2026-11-12 for the operator to decide; it
+settles the conflict between this folder and
+[Voice-Backend-System.md](../Voice-Backend-System.md) ("No CAPTCHA solving,
+anti-bot bypass") recorded in
+`issues/2026-11-03-the-live-adapter-tests-hide-automation-from-provider-pages-while-voice-backend-system-rules-out-anti-bot-bypass.org`.
+Agent Harbor removes automation tells and keeps each profile's fingerprint,
+locale, time zone and pacing stable and plausible for the person or company it
+belongs to. It never solves or bypasses a captcha or other challenge (the
+person does, under BRW-AREQ2), and it does not use an agent on a site whose
+terms forbid agents: the person marks such a site operator-only in the profile,
+and agents may only read alert mail about it.
+
 ### Non-Goals (v1)
 
 - No process-survival across reboots. Idle-bounded instances (see [Instance Lifecycle](#instance-lifecycle)) live only for the duration of the user's login session and are reaped after 30 min of inactivity. Long-lived session machinery that survives reboots remains a v2 concern; the Rust crate `cloud-automation-core` covers that use case for production integrations.
