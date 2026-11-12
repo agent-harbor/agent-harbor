@@ -5848,9 +5848,13 @@ fn format_session_list_row(session: &Session, listed: &[&str], form: HandleForm)
 /// § Display), empty when there is nothing to say: `pending agent
 /// <reported>→?` when an agent upgrade is pending (the daemon judges it
 /// without running anything, so it has no new version; `ah upgrade status`
-/// probes it), else `runner behind`. The states of an upgrade under way come
-/// with the version transitions.
+/// probes it), else `runner behind`. An aborted preparation reads `failed
+/// (<reason>)` first. The other states of an upgrade under way (`waiting for
+/// checkpoint`, `upgrading`) are not shown yet.
 fn format_upgrade_column(session: &Session) -> Option<String> {
+    if let Some(reason) = &session.activity.agent_upgrade_failed {
+        return Some(format!("failed ({reason})"));
+    }
     if session.activity.agent_upgrade_pending {
         let from = ah_rest_api_contract::reported_agent_detail(&session.agent.agent.version)
             .unwrap_or("?");
@@ -7471,6 +7475,25 @@ pub(crate) mod tests {
             !format_session_list_row(&session, &[], HandleForm::Short).contains("reconnecting")
         );
         assert!(!format_session_detail(&session).contains("Recorder:"));
+    }
+
+    /// A session whose runner aborted the preparation of an upgrade reads
+    /// `failed (<reason>)` in the `UPGRADE` column, in front of the pending
+    /// upgrade it did not carry out (`specs/Live-Upgrades.md` § Display).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_list_prints_a_failed_preparation_before_the_pending_upgrade() {
+        let mut failed = sample_session();
+        failed.id = "failed".to_string();
+        failed.status = SessionStatus::Running;
+        failed.activity.agent_upgrade_pending = true;
+        failed.activity.runner_behind = true;
+        failed.activity.agent_upgrade_failed = Some("quit-unknown".to_string());
+        let row = format_session_list_row(&failed, &[], HandleForm::Short);
+        let columns: Vec<&str> = row.split('\t').collect();
+        assert_eq!(columns[2], "failed (quit-unknown)", "{row}");
+        failed.activity.agent_upgrade_failed = None;
+        assert!(format_session_list_row(&failed, &[], HandleForm::Short).contains("pending agent"));
     }
 
     /// A running session with an agent upgrade pending reads `pending agent

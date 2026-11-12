@@ -171,6 +171,11 @@ pub struct SessionBuild {
     /// launch runs the same file, or nothing tells.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_upgrade: Option<PendingAgentUpgrade>,
+    /// Why the runner aborted the preparation of the agent upgrade, as the
+    /// daemon carries it on the session (`agent_upgrade_failed`); `None` when
+    /// it did not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_upgrade_failed: Option<String>,
 }
 
 /// An agent upgrade pending for a session (`specs/Live-Upgrades.md`
@@ -280,7 +285,7 @@ async fn running_sessions(pid_file: &Path, daemon: &DaemonPidFile) -> Result<Vec
 /// store is read-only, or while an activation holds the lock, as
 /// [`CurrentBuild::read_store`] may. A file that cannot be parsed is named
 /// and skipped.
-fn runner_references() -> (Vec<LiveReference>, Option<String>) {
+pub(crate) fn runner_references() -> (Vec<LiveReference>, Option<String>) {
     match std::env::var_os(ah_server::current_build::ACTIVATION_STORE_ENV)
         .filter(|value| !value.is_empty())
     {
@@ -332,7 +337,10 @@ fn runner_references_in(store: &Path) -> (Vec<LiveReference>, Option<String>) {
 /// a leftover whose process could not be told dead (no recorded start time)
 /// may still name it, so the newest reference wins, by its creation time and
 /// then by its start time.
-fn runner_of<'a>(runners: &'a [LiveReference], session_id: &str) -> Option<&'a LiveReference> {
+pub(crate) fn runner_of<'a>(
+    runners: &'a [LiveReference],
+    session_id: &str,
+) -> Option<&'a LiveReference> {
     runners
         .iter()
         .filter(|reference| {
@@ -807,6 +815,34 @@ pub(crate) fn pending_change_without_running(session_id: &str) -> Option<Pending
     })
 }
 
+/// What the daemon tells its transition bookkeeping about the move it asks
+/// `session_id`'s runner to make, beyond what the runner's frames carry
+/// (`ah_server::version_transitions::TransitionRequest`): the executable the
+/// session's agent runs now (`from_agent_executable`, read from the runner's
+/// agent file by the caller), the installed build its runner runs from
+/// (`from_runner_root`, the runtime root of its live reference), and the build
+/// the new runner starts from, which is the root of the `ah` launcher the
+/// request names (`<root>/bin/ah`).
+pub(crate) fn transition_request(
+    target_agent: &str,
+    target_runner: &str,
+    from_agent_executable: Option<&Path>,
+    from_runner_root: Option<&Path>,
+) -> ah_server::version_transitions::TransitionRequest {
+    let to_runner = Path::new(target_runner)
+        .parent()
+        .and_then(Path::parent)
+        .filter(|root| !target_runner.is_empty() && !root.as_os_str().is_empty())
+        .map(|root| root.display().to_string());
+    ah_server::version_transitions::TransitionRequest {
+        target_agent: target_agent.to_string(),
+        target_runner: target_runner.to_string(),
+        from_agent_executable: from_agent_executable.map(|path| path.display().to_string()),
+        from_runner: from_runner_root.map(|root| root.display().to_string()),
+        to_runner,
+    }
+}
+
 /// The `[upgrades]` configuration as the daemon reads it
 /// (`specs/Live-Upgrades.md` § Policy). It is read again whenever the daemon
 /// judges, not once at start, so a change to the configuration reaches the
@@ -855,6 +891,7 @@ impl UpgradePolicies {
 pub(crate) fn upgrade_marks_source(
     pid_file: PathBuf,
     recheck: std::sync::Arc<std::sync::Mutex<AgentRecheck>>,
+    frames: ah_server::upgrade_frames::UpgradeFrames,
 ) -> impl Fn(&[String]) -> ah_rest_server::upgrade_marks::UpgradeMarkSets {
     let runner_marks = std::sync::Mutex::new(RunnerBehindMarks::default());
     move |session_ids| {
@@ -896,9 +933,16 @@ pub(crate) fn upgrade_marks_source(
             installed.as_deref(),
             now,
         );
+        // What the runners answered to `PrepareUpgrade` is the daemon's own
+        // memory, not a file: no read, no staleness.
+        let agent_upgrade_failed = session_ids
+            .iter()
+            .filter_map(|id| Some((id.clone(), frames.failure(id)?)))
+            .collect();
         ah_rest_server::upgrade_marks::UpgradeMarkSets {
             runner_behind,
             agent_upgrade_pending,
+            agent_upgrade_failed,
         }
     }
 }
@@ -1033,6 +1077,7 @@ pub fn compose_status(
                 runner,
                 policy: None,
                 agent_upgrade: None,
+                agent_upgrade_failed: session.activity.agent_upgrade_failed.clone(),
             }
         })
         .collect();
@@ -1101,9 +1146,13 @@ pub fn render_status(status: &UpgradeStatus) -> String {
 }
 
 /// A session's agent upgrade state as `ah upgrade status` and the `UPGRADE`
-/// column print it (`specs/Live-Upgrades.md` § Display): `pending agent
+/// column print it (`specs/Live-Upgrades.md` § Display): `failed (<reason>)`
+/// when the runner aborted the preparation, else `pending agent
 /// 2.1.312→2.1.320`, with `?` for a version that is not known.
 pub(crate) fn agent_upgrade_label(session: &SessionBuild) -> Option<String> {
+    if let Some(reason) = &session.agent_upgrade_failed {
+        return Some(format!("failed ({reason})"));
+    }
     let pending = session.agent_upgrade.as_ref()?;
     Some(format!(
         "pending agent {}→{}",
@@ -1807,5 +1856,70 @@ mod tests {
              sessions\tunreadable (refused)\n\
              runners\tunreadable (broken.json: eof)\n"
         );
+    }
+
+    /// A preparation the runner aborted is printed `failed (<reason>)`, in front
+    /// of the pending upgrade it did not carry out; the session that has not
+    /// failed prints as before.
+    #[test]
+    fn a_failed_preparation_is_printed_before_the_pending_upgrade() {
+        let mut failed = sample_session();
+        failed.id = "a".to_string();
+        failed.status = SessionStatus::Running;
+        failed.activity.agent_upgrade_failed = Some("composer-not-cleared".to_string());
+        let mut other = sample_session();
+        other.id = "b".to_string();
+        other.status = SessionStatus::Running;
+        let mut status = compose_status(&CurrentLookup::None, None, &[failed, other], &[]);
+        assert_eq!(
+            status.sessions[0].agent_upgrade_failed.as_deref(),
+            Some("composer-not-cleared")
+        );
+        assert_eq!(status.sessions[1].agent_upgrade_failed, None);
+        let pending = PendingAgentUpgrade {
+            executable: PathBuf::from("/new/claude"),
+            version: Some("2.1.320".to_string()),
+        };
+        status.sessions[0].agent_upgrade = Some(pending.clone());
+        status.sessions[1].agent_upgrade = Some(pending);
+        assert_eq!(
+            agent_upgrade_label(&status.sessions[0]).as_deref(),
+            Some("failed (composer-not-cleared)")
+        );
+        assert!(
+            agent_upgrade_label(&status.sessions[1]).unwrap().starts_with("pending agent"),
+            "a session that did not fail still reads pending"
+        );
+        let text = render_status(&status);
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("a\t")
+                    && line.ends_with("\tfailed (composer-not-cleared)")),
+            "{text}"
+        );
+    }
+
+    /// The request the daemon notes names the build of the launcher it sends
+    /// (`<root>/bin/ah`), and what it could read of the session's current one.
+    #[test]
+    fn the_noted_request_names_the_builds_of_both_runners() {
+        let request = transition_request(
+            "/new/claude",
+            "/nix/store/new-ah/bin/ah",
+            Some(Path::new("/old/claude")),
+            Some(Path::new("/nix/store/old-ah")),
+        );
+        assert_eq!(request.target_agent, "/new/claude");
+        assert_eq!(request.target_runner, "/nix/store/new-ah/bin/ah");
+        assert_eq!(
+            request.from_agent_executable.as_deref(),
+            Some("/old/claude")
+        );
+        assert_eq!(request.from_runner.as_deref(), Some("/nix/store/old-ah"));
+        assert_eq!(request.to_runner.as_deref(), Some("/nix/store/new-ah"));
+        // A request that names no launcher moves no runner build.
+        let none = transition_request("/new/claude", "", None, None);
+        assert_eq!(none.to_runner, None);
+        assert_eq!(none.from_runner, None);
     }
 }

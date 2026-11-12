@@ -1713,6 +1713,108 @@ runner generations, with the upgrade events between them), hub identity and
 priority. Event sequence numbers continue across generations: the new runner
 starts at the old runner's last emitted frame sequence plus one, read from
 the final manifest.
+_Amendment (LU-M6 slice 3a, proposed by the LU-M6 session; awaiting approval):_
+the last emitted frame sequence is **exact**, not a reading taken after a
+pause: an event is numbered when the uplink queues it, before any attempt to
+send it, and the runner reads the number only after every event it handed to
+the uplink has been numbered (the hand-over waits for that, not for a fixed
+time). A number read earlier than that undercounts when an event is in flight
+(a daemon that is slow to read): the successor's first event then takes the
+number of the one still in flight, and the daemon, which drops a sequence it has
+seen, loses one of the two.
+
+**What the daemon does with the runner's frames.**
+_Amendment (LU-M6 slice 3a, proposed by the LU-M6 session; awaiting approval):_
+the daemon is the authority of the session's execution epoch
+(Agent-Session-Supervision.md §7.5; the durable per-session epoch store the
+daemon's database holds, `session_execution_epochs`), and the runner, which has
+no database and cannot know whether its successor is adopted, is not. So the
+daemon reads `RunnerReplacing` and `UpgradePrepared` (it only noted them
+before) and does the following; the runner's own `session.upgrade.*`
+observations stay what they are, the runner's evidence, and the daemon's
+records are written into the same recording, between them.
+
+- **The fence advances the epoch, once.** On `RunnerReplacing` from runner
+  generation `g` the daemon advances the durable epoch by one, `e` to `e+1`,
+  and records `session.upgrade.fenced { generation, epoch, from, to }` in the
+  session's recording. The record is written **before** the advance and names
+  the epoch the advance will give, so a daemon that goes away between the two
+  leaves a record the next one makes good (below): the epoch is brought up to the
+  record at the adoption, never past it. A `RunnerReplacing` for a generation whose fence is
+  still open (a frame delivered twice) changes nothing. The epoch is not the
+  runner generation: `runner_generation` counts runner processes (a hand-over
+  adds one, a rollback's runner adds two), the epoch counts fences (each fence
+  adds one, each rollback adds one), and neither is derived from the other.
+  The event carries the epoch, the manifest carries the generation.
+- **The daemon appends the profile change, at the adoption.** The event is the
+  daemon's decision to adopt the successor (§7.5 step 6), not the runner's
+  report, so it is the daemon that appends it, when the new runner's
+  `session.upgrade.completed` (written only once the resume is confirmed,
+  step 6) reaches it. It is appended under the epoch of the fence it closes
+  (`SessionEventStore::append_session_fenced`'s admission), so that a
+  `completed` that arrives after a newer epoch exists (the transition was
+  rolled back, or fenced again) appends nothing: a successor that was
+  superseded cannot adopt itself.
+- **The replaced runner's own writes stay.** The runner's recording events, its
+  `session.upgrade.*` observations and its terminal bytes are the hand-over's
+  record and the one recording's content, so they are accepted after the fence,
+  as step 5 needs (the old runner's last events are why the final manifest
+  carries a sequence). What the epoch fences is what the daemon decides: the
+  profile change above. A runner's frames carry no epoch (a registration names
+  the session, not a generation), so a terminal status from a replaced runner
+  while its successor lives is not rejected by epoch; recorded as an open
+  issue (`issues/2026-11-11-a-replaced-runners-terminal-status-is-not-fenced-by-epoch.org`).
+- **An abort after the fence withdraws it.** `UpgradePrepared { aborted }`
+  while a fence is open (the failures of step 3's amendment: the runner
+  releases the fence and stays) closes the fence: the source was never stopped,
+  so the epoch the fence granted is the source's again, and the epoch is not
+  advanced a second time (§7.5 has no abort between the fence and the stop; this
+  reads it as the degenerate rollback to the same checkpoint). No profile change
+  is appended, since no version changed. The next `RunnerReplacing` is a new
+  fence and advances the epoch again. Epochs therefore count fences, and
+  `SessionExecutionProfileChanged` events count completed transitions and
+  rollbacks: an upgrade that aborted twice and then completed leaves three
+  epochs and one event.
+- **`UpgradePrepared { aborted, reason }` is shown on the session** (proposed;
+  product-level, awaiting the operator: that an aborted preparation reads
+  `failed (<reason>)` until the pending change changes, and that `input` does
+  not). The daemon
+  keeps the latest answer of each session's runner and carries a reason that is
+  not the retried `input` on the session's detail and list responses as
+  `agent_upgrade_failed: "<reason>"` (additive, absent when none), so the
+  `UPGRADE` column and `ah upgrade status` print `failed (<reason>)` over
+  `pending agent …`. `input` is not a failure: the runner waits for its next
+  checkpoint and answers again, so the session reads `pending` as before. The
+  mark is cleared by a new `PrepareUpgrade`, by a fence, and when the session
+  ends. The clearing is done where the daemon sends the request
+  (`VersionTransitions::note_requested`), so every sender clears it: the eager
+  trigger, which sends only when the pending change changed, and `ah upgrade
+<agent>` when it is built (it is not yet: it must send through that path, and
+  it is not held back by the trigger's once-per-change rule). The eager trigger already asks once per
+  pending change, so an aborted change is not asked again; nothing else needs
+  de-duplicating. The mark lives in the daemon's memory: after a daemon restart
+  it is rebuilt by the single request the trigger sends again for each pending
+  change, which the runner answers with the same reason.
+- **A daemon that restarts between the fence and `resumed`.** The epoch is
+  durable and the fence is recorded in the recording, so the new daemon needs no
+  memory of the old one: when `completed` arrives and the daemon holds no fence
+  for the session it reads the last `session.upgrade.fenced` of the recording
+  that no later record closed, and appends the profile change under its epoch,
+  advancing the durable epoch only if it is behind the record. What closes a
+  fence is `session.upgrade.aborted`, `session.upgrade.rolled_back` or the
+  daemon's own `session.execution_profile_changed`; the runner's
+  `session.upgrade.completed` closes nothing by itself (it is what the daemon
+  adopts on), and `session.upgrade.failed` leaves the fence open for the rollback
+  that follows it. A recording the daemon cannot read leaves the session's fence
+  unknown: it decides nothing about it until the recording reads, and does not
+  read it as "never fenced". When there is none (the `RunnerReplacing` frame went while no daemon was there, and is
+  not resent), the `completed` itself fences and adopts: one advance and one
+  event.
+- **A resume that is not confirmed** (`session.upgrade.failed`) appends no
+  profile change, and nothing is adopted under that fence any more (a later
+  `completed` of the failed successor appends nothing); the fence stays open only
+  for the rollback that follows it (`session.upgrade.rolled_back`: § Failure and
+  rollback), which is accepted once. The epoch stays advanced.
 
 **Known behaviour: concurrent resumes of one conversation.** Because the
 resume goes through the inner launch with the agent's own resume option
@@ -1834,6 +1936,28 @@ Agent-Session-Supervision.md §7.5 with three differences.
    `kind: "version"`, `from` and `to` (executable identity and version for
    the agent, installed version for the runner).
 
+   _Amendment (LU-M6 slice 3a, proposed by the LU-M6 session; awaiting approval):_
+   the event is the activity observation `session.execution_profile_changed`
+   in the session's recording, appended by the daemon at the adoption (§ Stop
+   and resume, "What the daemon does with the runner's frames"), with this JSON
+   payload:
+
+   ```json
+   { "kind": "version", "subject": "agent" | "runner",
+     "from": { "version": "2.1.312" | null, "executable": "/…/claude" | null },
+     "to":   { "version": "2.1.320" | null, "executable": "/…/claude" | null },
+     "epoch": 1, "rollback": true, "reason": "resume-not-confirmed" }
+   ```
+
+   `rollback` and `reason` are present only on a rollback. A version the
+   daemon does not know is `null`, never a guess (the daemon judges a pending
+   upgrade without running the new executable, and the runner reports `?` when
+   it has no version). One transition appends one event with `subject: "agent"`,
+   and a second with `subject: "runner"` when the runner's installed build
+   (its runtime root, `version`) is not the one the new runner starts from
+   (`executable`: its `ah` launcher); both carry the epoch of the fence they
+   close. A runner that was never asked for a runner move appends none.
+
 Everything else is §7.5: the epoch advances at the fence, the source's
 runtime references are retired only after their cleanup predicates are
 proven, and a failure after the fence leaves the obligation open.
@@ -1845,6 +1969,17 @@ transition's rollback
 checkpoint" §7.5 allows, authorized in advance by the session's upgrade
 policy, and it appends `SessionExecutionProfileChanged { kind: "version",
 rollback: true }`. Both policies authorize it.
+
+_Amendment (LU-M6 slice 3a, proposed by the LU-M6 session; awaiting approval):_
+the rollback adds, on the daemon, one epoch and one event. When the runner that
+rolled the session back reports `session.upgrade.rolled_back { reason }`
+(LU-M6 slice 3b builds the rollback; the daemon's half is built now), the daemon
+advances the epoch again (`e+1` to `e+2`: the rollback is "yet another epoch
+from the same checkpoint") and appends `session.execution_profile_changed` with
+`rollback: true`, `reason`, `from` the version the failed transition moved to
+and `to` the version of the source it restored, under the new epoch. The
+successor that failed is thereby stale: a `completed` of it that arrives later
+appends nothing (§ Stop and resume).
 
 ### When an old version may be collected
 
@@ -1988,6 +2123,12 @@ Serves: LU-AREQ3, LU-AREQ6.
     `policy` line, and the policy reads `-`. The states that follow from a
     policy acting (`waiting for checkpoint`, `upgrading`, `failed`) come with
     the version transitions.
+    _Amendment (LU-M6 slice 3a, proposed by the LU-M6 session; awaiting approval):_
+    `failed (<reason>)` is built: the daemon carries a session's aborted
+    preparation as `agent_upgrade_failed` (§ Stop and resume, "What the daemon
+    does with the runner's frames"), and the `UPGRADE` column and this line print
+    it before `pending agent …`. `waiting for checkpoint` and `upgrading` are
+    not shown yet.
 - The WebUI's session list and session page show the same state as a badge;
   during `upgrading` the terminal panel shows the placeholder the viewers
   show.

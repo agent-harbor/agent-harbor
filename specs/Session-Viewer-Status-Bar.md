@@ -1,7 +1,7 @@
 ---
 title: Session Viewer Status Bar
 status: Approved (operator, 2026-11-05)
-last_updated: 2026-11-11
+last_updated: 2026-11-12
 ---
 
 # Session Viewer Status Bar
@@ -28,8 +28,13 @@ the data, linked from each segment:
 The leader key, its followers and the command palette are specified in
 [ah-agent-record.md §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder);
 this spec places the leader caption (LRK-AREQ5) and the inbox segment
-(LRK-AREQ7). The WebUI's task header chips and the dashboard TUI's footer
-([TUI-PRD.md](TUI-PRD.md)) are other surfaces and are not covered here.
+(LRK-AREQ7). The dashboard TUI's footer ([TUI-PRD.md](TUI-PRD.md)) is
+another surface and is not covered here. The WebUI offers the cost, spending
+rate, context, runway and account features of this spec with similar
+interaction, on its task details page
+([WebUI-PRD.md § WebUI parity with the status row](WebUI-PRD.md#webui-status-row-parity),
+WPAR-AREQ1 to WPAR-AREQ4); it references the requirements here and does not
+restate them.
 
 ## Views
 
@@ -146,14 +151,22 @@ viewer, and the popup shows both figures.
 
 <a id="svsb-areq7"></a>
 
-### SVSB-AREQ7: Runway to rotation, with rotate-now
+### SVSB-AREQ7: Runway to rotation, with Switch Account
 
 The row shows how long the session's current account lasts before a rotation
 is needed. Clicking it opens the [account popup](#account-popup), which shows
-the active account and lets the operator rotate the session's credential now.
-_Why_: the operator wants to anticipate and steer rotations. _Observed_: the
-segment counts down with the fleet's burn rate; **Rotate now** moves the
-session's next request to another account.
+the active account and has a **Switch Account** button. The button opens the
+[account picker](Credentials-Management.md#account-picker) (ACCP-AREQ1,
+ACCP-AREQ3); choosing an item opens a confirmation that names the target and
+states what the switch costs, and confirming performs the operator-initiated
+switch. _Why_: the operator wants to anticipate and steer rotations, and to
+choose either an account or how Agent Harbor chooses one. _Observed_: the
+segment counts down with the fleet's burn rate; **Switch Account**, an account
+chosen and the confirmation accepted, moves the session's next request to that
+account, and an **Auto** entry moves it to the account its strategy picks.
+_Amended 2026-11-12 (operator):_ this replaces "Rotate now", which moved the
+session to the next account or to a chosen one with no picker and no
+confirmation.
 
 <a id="svsb-areq8"></a>
 
@@ -437,7 +450,7 @@ therefore appear:
   prompt, tool definitions per set, memory files, conversation messages), the
   largest tool results and attachments (named by tool and turn, never by
   content), the cache lifetime, the time left before it expires and the cost if
-  cold. The cost if cold also prices an account switch (see the account popup).
+  cold. The cost if cold also prices an account switch (see the [account popup](#account-popup)).
 
 The viewer asks `GET /api/v1/sessions/{id}/context-breakdown`
 ([REST API § Context Breakdown](REST-Service/API.md#context-breakdown)) for the
@@ -481,11 +494,36 @@ Serves: SVSB-AREQ7.
   burn rate and runway
   ([Account-Limits-Dashboard.md § Runway](Account-Limits-Dashboard.md#al-areq13)).
 - The alternates the proxy would pick next, with their headroom.
-- **Rotate now**, to the next account or to a chosen one
-  ([Remote-LLM-Proxy-Account-Selection.md § Operator-initiated switch](Remote-LLM-Proxy-Account-Selection.md#operator-initiated-switch)),
-  stating the price of switching: the next request rewrites the whole cached
-  prefix (the context breakdown's cost if cold). A pinned session shows why it
-  cannot rotate instead of the button.
+- A **Switch Account** button
+  ([Remote-LLM-Proxy-Account-Selection.md § Operator-initiated switch](Remote-LLM-Proxy-Account-Selection.md#operator-initiated-switch)).
+  It opens the [account picker](Credentials-Management.md#account-picker) with
+  the confirm step of TPK-AREQ5, so nothing is sent until the operator
+  confirms. A session launched with a named account (`pinned`) shows the button
+  disabled with that reason instead.
+
+**The confirmation** is the picker's confirm text (TPK-AREQ5) and has three
+parts:
+
+- **The target.** For an account, `Switch to <account>`; for an **Auto** entry,
+  `Switch to the account <strategy> picks`, because the proxy host chooses when
+  it receives the request, and the confirmation says so rather than naming an
+  account it cannot promise.
+- **The cost.** The next request after a switch reads no cache the old account
+  wrote (the whole cached prefix is written again), so the confirmation says
+  `The next request rewrites the cached prefix: about <cost> if the cache is
+warm`, taking the cost from the
+  [context breakdown's](#context-breakdown) cost if cold (LRC-AREQ4), the
+  API-equivalent figure marked `~`. While the breakdown is loading it says
+  `counting…` and the operator may confirm; when it is unavailable, `cost not
+known`; when the cache has already expired, `the cache has expired: no extra
+cost`.
+- **The two actions**, **Confirm** and **Back**.
+
+Choosing the confirmed item sends `POST /api/v1/sessions/{id}/account-switch`
+with `target_account` for an account, or `strategy` for an Auto entry
+([REST API § Switch Session Account](REST-Service/API.md#switch-session-account)).
+A refusal (`pinned`, `no_alternate`, `target_not_permitted`) is shown in words
+in the popup, and the session stays on its account.
 
 ## Configuration
 

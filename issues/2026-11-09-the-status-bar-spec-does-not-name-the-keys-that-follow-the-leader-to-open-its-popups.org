@@ -37,6 +37,14 @@
   come with it. The palette reach is tested by
   =cost_meter::the_palette_opens_the_cost_popup_and_toggles_the_figure=.
 
+** The account popup (added 2026-11-12, Status-Row-And-Cost-Meter M7 and M7b)
+
+  § Click targets and mouse applies to the account popup of SVSB-AREQ7 too,
+  and no follower key is named for it or for its Switch Account button (the
+  amended SVSB-AREQ7 opens the account picker from the button). M7 and M7b
+  reach the popup by a click on the runway segment and by the command
+  palette only, for the same reason as the cost popup.
+
 * Expected
 
   Not specified. Proposed: SVSB-AREQ3 names =keys:toggle-context-sidebar= as

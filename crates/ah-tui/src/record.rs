@@ -5460,12 +5460,33 @@ fn open_daemon_session_client(
     client
 }
 
+/// Number `event` on `client` and publish the highest number assigned in
+/// `emitted`, before anything is sent. The runner's final manifest reads
+/// `emitted` as its `last_emitted_frame_seq` (`specs/Live-Upgrades.md` § Stop
+/// and resume, step 5); published only after the flush, as it was, it
+/// undercounts while a send is stalled (a daemon slow to read), and the
+/// successor's first event then takes the number of the one in flight, which
+/// the daemon drops as a duplicate.
+fn number_before_sending(
+    client: &mut ah_server::recorder::DaemonSessionClient,
+    event: SessionEvent,
+    emitted: &std::sync::atomic::AtomicU64,
+) {
+    client.enqueue(event);
+    emitted.store(
+        client.last_assigned_seq(),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+}
+
 async fn send_daemon_session_event_best_effort(
     client: &mut ah_server::recorder::DaemonSessionClient,
     event: SessionEvent,
+    emitted: &std::sync::atomic::AtomicU64,
     description: &str,
 ) {
-    match tokio::time::timeout(std::time::Duration::from_secs(2), client.send(event)).await {
+    number_before_sending(client, event, emitted);
+    match tokio::time::timeout(std::time::Duration::from_secs(2), client.flush_pending()).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => warn!(%error, %description, "Failed to send passthrough session event"),
         Err(_) => warn!(%description, "Timed out sending passthrough session event"),
@@ -5586,13 +5607,10 @@ impl PassthroughSessionEventForwarder {
                     send_daemon_session_event_best_effort(
                         &mut client,
                         event,
+                        &emitted,
                         "queued passthrough event",
                     )
                     .await;
-                    emitted.store(
-                        client.last_assigned_seq(),
-                        std::sync::atomic::Ordering::SeqCst,
-                    );
                 }
                 if let Err(error) = client.close().await {
                     warn!(
@@ -6096,13 +6114,26 @@ fn absolute_runtime_path(path: PathBuf) -> Result<PathBuf> {
 
 /// A bounded live projection queue. The AHR writer remains the durable source
 /// when a slow daemon cannot keep up. Dropped projections are counted and logged.
+///
+/// An event takes its sequence number when it is handed to [`Self::send`], not
+/// when the worker reaches it: the number is the position in the stream the
+/// daemon de-duplicates by, and the runner's final manifest must name every
+/// number the stream has spent, including those of events still queued behind
+/// one that is stalled on a slow daemon (`specs/Live-Upgrades.md` § Stop and
+/// resume, step 5).
 struct DaemonEventForwarder {
-    tx: tokio::sync::mpsc::Sender<SessionEvent>,
+    tx: tokio::sync::mpsc::Sender<(u64, SessionEvent)>,
     worker: tokio::task::JoinHandle<()>,
     dropped: u64,
-    /// The highest sequence the daemon client assigned: the
-    /// `last_emitted_frame_seq` of the runner's final manifest.
+    /// The highest sequence number handed out: the `last_emitted_frame_seq` of
+    /// the runner's final manifest. A projection dropped for backpressure
+    /// leaves a gap in the numbers, which the daemon accepts.
     emitted: Arc<std::sync::atomic::AtomicU64>,
+    /// How many events the queue accepted, and how many the worker has taken
+    /// through its flush: [`Self::drain`] waits for the second to reach the
+    /// first.
+    accepted: Arc<std::sync::atomic::AtomicU64>,
+    settled: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl DaemonEventForwarder {
@@ -6117,19 +6148,17 @@ impl DaemonEventForwarder {
         let emitted = Arc::new(std::sync::atomic::AtomicU64::new(
             client.last_assigned_seq(),
         ));
-        let worker_emitted = Arc::clone(&emitted);
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
+        let accepted = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let settled = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let worker_settled = Arc::clone(&settled);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(u64, SessionEvent)>(1024);
         let worker = tokio::spawn(async move {
-            while let Some(event) = rx.recv().await {
+            while let Some((seq, event)) = rx.recv().await {
+                client.enqueue_numbered(seq, event);
                 // Retry the queued event before accepting another, keeping the
                 // client's replay queue bounded too. This worker may wait on
                 // the daemon; the PTY producer never does. close() bounds drain.
-                let sent = client.send(event).await;
-                worker_emitted.store(
-                    client.last_assigned_seq(),
-                    std::sync::atomic::Ordering::SeqCst,
-                );
-                if let Err(error) = sent {
+                if let Err(error) = client.flush_pending().await {
                     warn!(%error, "Daemon projection paused; retrying pending event");
                     loop {
                         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -6138,6 +6167,7 @@ impl DaemonEventForwarder {
                         }
                     }
                 }
+                worker_settled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             let _ = tokio::time::timeout(Duration::from_secs(5), client.close()).await;
         });
@@ -6146,20 +6176,23 @@ impl DaemonEventForwarder {
             worker,
             dropped: 0,
             emitted,
+            accepted,
+            settled,
         }
     }
 
-    /// Wait, up to five seconds, for the events already queued to reach the
-    /// daemon client, so that [`Self::emitted_counter`] covers them while the
-    /// connection stays open.
+    /// Wait, up to five seconds, for the events already queued to have been
+    /// sent to the daemon, so that the daemon holds what the manifest's last
+    /// sequence says before the successor starts. The count itself does not
+    /// wait: every queued event is numbered already.
     async fn drain(&self) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while self.tx.capacity() < self.tx.max_capacity() && tokio::time::Instant::now() < deadline
+        while self.settled.load(std::sync::atomic::Ordering::SeqCst)
+            < self.accepted.load(std::sync::atomic::Ordering::SeqCst)
+            && tokio::time::Instant::now() < deadline
         {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        // The last event taken off the queue is being sent.
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
     /// The counter [`Self::new`] documents, readable after [`Self::close`].
@@ -6168,7 +6201,8 @@ impl DaemonEventForwarder {
     }
 
     fn send(&mut self, event: SessionEvent) {
-        if self.tx.try_send(event).is_err() {
+        let seq = self.emitted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if self.tx.try_send((seq, event)).is_err() {
             self.dropped += 1;
             if self.dropped.is_power_of_two() {
                 warn!(
@@ -6176,6 +6210,8 @@ impl DaemonEventForwarder {
                     "Daemon live projection backpressure; events remain in AHR"
                 );
             }
+        } else {
+            self.accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -19898,6 +19934,165 @@ mod daemon_session_client_migration_tests {
         );
     }
 
+    /// A daemon that accepts the recorder's connections and never reads them:
+    /// one too slow to read (a blocked event loop). The only stand-in in the
+    /// test below: it is the real client over a real socket, and what is
+    /// under test is how the runner reads its own numbering while the daemon
+    /// stalls it.
+    async fn run_stalled_daemon(env: InProcDaemonHandles) -> anyhow::Result<()> {
+        let InProcDaemonHandles {
+            pid_file,
+            control_sock,
+            task_manager_sock,
+            ..
+        } = env;
+        let mut control_listener = ah_ipc::IpcListener::bind(&control_sock)?;
+        let mut tm_listener = ah_ipc::IpcListener::bind(&task_manager_sock)?;
+        write_pid_file_atomic(
+            &pid_file,
+            &DaemonPidFile {
+                pid: std::process::id(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                started_at: Utc::now().to_rfc3339(),
+                control_sock: control_sock.clone(),
+                rest: None,
+                fleet: None,
+                acp_sock: None,
+                task_manager_sock: Some(task_manager_sock.clone()),
+                database: None,
+                build: None,
+                commit: None,
+                log_file: None,
+            },
+        )?;
+        tokio::spawn(async move { while control_listener.accept().await.is_ok() {} });
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok(stream) = tm_listener.accept().await {
+                held.push(stream);
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        Ok(())
+    }
+
+    /// `last_emitted_frame_seq` is exact: it covers an event whose send is
+    /// stalled on a daemon that does not read, because the event is numbered
+    /// when it is queued. Read after the flush, as it was, the count lagged by
+    /// the event in flight, the successor's first event took that event's
+    /// number, and the daemon, which drops a sequence it has seen, lost one of
+    /// the two (the "drain() undercount" of the LU-M6 hand-off).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn last_emitted_frame_seq_counts_an_event_whose_send_is_stalled() {
+        let env = InProcDaemon::new();
+        let handles = InProcDaemonHandles::from(&env);
+        let client = DaemonSessionClient::open_for_tests(
+            "sess-stalled".to_string(),
+            env.pid_file.clone(),
+            env.control_sock.clone(),
+            move |_opts: EnsureDaemonOptions| {
+                let handles = handles.clone();
+                Box::pin(async move {
+                    let _ = run_stalled_daemon(handles).await;
+                    Ok(())
+                })
+            },
+        );
+        let mut forwarder = super::DaemonEventForwarder::new(client, None);
+        let emitted = forwarder.emitted_counter();
+        // Larger than the socket's buffers, so its write cannot finish while
+        // the daemon does not read.
+        let big = "x".repeat(32 * 1024 * 1024);
+        forwarder.send(SessionEvent::log(
+            ah_rest_api_contract::SessionLogLevel::Info,
+            big,
+            None,
+            1,
+        ));
+        // What the hand-over waits for before it reads the number: the queue to
+        // be sent, which a stalled daemon does not allow, so it gives up at its
+        // bound and not after a fixed pause.
+        let started = std::time::Instant::now();
+        forwarder.drain().await;
+        assert!(
+            started.elapsed() >= Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            emitted.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the event in flight is numbered: the successor must start after it"
+        );
+    }
+
+    /// The count covers the events still queued behind a stalled one, not only
+    /// the one in flight: they are numbered when accepted, so the successor
+    /// starts after all of them even though the worker never reached them and
+    /// `drain` gave up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn last_emitted_frame_seq_counts_events_queued_behind_a_stalled_one() {
+        let env = InProcDaemon::new();
+        let handles = InProcDaemonHandles::from(&env);
+        let client = DaemonSessionClient::open_for_tests(
+            "sess-stalled-queue".to_string(),
+            env.pid_file.clone(),
+            env.control_sock.clone(),
+            move |_opts: EnsureDaemonOptions| {
+                let handles = handles.clone();
+                Box::pin(async move {
+                    let _ = run_stalled_daemon(handles).await;
+                    Ok(())
+                })
+            },
+        );
+        let mut forwarder = super::DaemonEventForwarder::new(client, Some(10));
+        let emitted = forwarder.emitted_counter();
+        let big = "x".repeat(32 * 1024 * 1024);
+        forwarder.send(SessionEvent::log(
+            ah_rest_api_contract::SessionLogLevel::Info,
+            big,
+            None,
+            1,
+        ));
+        // Let the worker take the first and stall in its flush.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        forwarder.send(SessionEvent::status(SessionStatus::Running, 2));
+        forwarder.send(SessionEvent::status(SessionStatus::Running, 3));
+        assert_eq!(
+            emitted.load(std::sync::atomic::Ordering::SeqCst),
+            13,
+            "10 from the predecessor, then the stalled event and the two queued behind it"
+        );
+    }
+
+    /// `drain` waits for the queue to be sent and no longer than that: with a
+    /// healthy daemon it returns as soon as the events are through, with no
+    /// fixed pause.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn drain_returns_once_the_queued_events_are_sent() {
+        let env = InProcDaemon::new();
+        let session_id = "sess-drain-prompt";
+        let mut forwarder =
+            super::DaemonEventForwarder::new(make_inproc_client(&env, session_id), None);
+        for n in 1..=3 {
+            forwarder.send(SessionEvent::status(SessionStatus::Running, n));
+        }
+        let started = std::time::Instant::now();
+        forwarder.drain().await;
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            forwarder.emitted_counter().load(std::sync::atomic::Ordering::SeqCst),
+            3
+        );
+        let events_path = events_ahr_path(&env.recordings_dir, session_id);
+        wait_for_event_count(&events_path, 3, Duration::from_secs(10)).await;
+    }
+
     /// A deliberately unread bounded channel models a stalled socket writer;
     /// the producer's real queue path must stay nonblocking and count overflow.
     #[tokio::test]
@@ -19912,6 +20107,8 @@ mod daemon_session_client_migration_tests {
             worker: tokio::spawn(async {}),
             dropped: 0,
             emitted: Default::default(),
+            accepted: Default::default(),
+            settled: Default::default(),
         };
         for _ in 0..100 {
             client.send(SessionEvent::status(SessionStatus::Running, 1));
