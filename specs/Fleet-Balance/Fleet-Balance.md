@@ -140,19 +140,24 @@ Agent Harbor turns the recommendation into a prepared order: the vendor, the
 lines, each price with its source and date, the delivery or hosting details
 from the workspace's compute acquisition document, and an expiry. The order is
 raised as an approval request
-([Interactive-Login-Requests.md → Approval requests](../Interactive-Login-Requests.md#approval-requests-apr-areq1apr-areq4))
-that needs `spend.approve`, and `legal.approve` for a contract or lease; the
-person completes it on a surface prepared up to the payment. Rationale: the
-operator, 2026-11-12: in agent-driven acquisition the person decides and pays,
-and nothing more where possible. Observed: a review recommending a purchase
-yields one approval request with the order lines; no agent can complete it; it
-is marked verified when a machine matching the order enrolls.
+([Interactive-Login-Requests.md → Approval requests and session capabilities](../Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-areq1apr-areq5))
+that needs `spend.approve`, and `legal.approve` for a contract or lease. The
+person completes it on a surface prepared up to the payment, unless the
+operator granted the session the payment capability, in which case the session
+completes it within that grant's caps and payees. Rationale: the operator,
+2026-11-12: agents carry the acquisition, and what they may do alone, up to
+paying, is the operator's grant. Observed: a review recommending a purchase
+yields one approval request with the order lines; a session without the
+payment capability cannot complete it; it is marked verified when a machine
+matching the order enrolls.
 
 ## Non-Goals
 
-- **Completing payments and placing orders.** Agent Harbor never enters payment
-  details, confirms a charge, places a hardware order or cancels a subscription
-  on its own. It prepares each of these up to that step, and a person takes it.
+- **Paying and placing orders without a grant.** Agent Harbor enters payment
+  details, confirms a charge, places an order or cancels a subscription only in
+  a session the operator granted the payment capability, within its limits
+  ([Interactive-Login-Requests.md APR-AREQ4, APR-AREQ5](../Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-areq1apr-areq5)).
+  Otherwise it prepares each of these up to that step, and a person takes it.
   See [Remedies.md → Spend authority](Remedies.md#spend-authority).
 - **API-price dollar figures.** [WUI-AREQ1](../WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)
   still holds. The balance is shown in sessions and time. Money appears only as

@@ -100,7 +100,7 @@ person confirms they have read them before the purchase request opens.
 ## The purchase request
 
 A **purchase request** is an
-[approval request](../Interactive-Login-Requests.md#approval-requests-apr-areq1apr-areq4)
+[approval request](../Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-areq1apr-areq5)
 for a subscription purchase: a durable inbox request, modelled on the
 `LoginRequest` and built on the same substrate
 ([Interactive-Login-Requests.md → The Login-as-Inbox-Task Model](../Interactive-Login-Requests.md#the-login-as-inbox-task-model)):
@@ -113,8 +113,10 @@ for a subscription purchase: a durable inbox request, modelled on the
    It opens the provider's page for the chosen option: the account's billing or
    upgrade page in that account's browser profile for 5 and 6, and the plan's
    sign-up page in a fresh profile for 7. Agent Harbor navigates to the page and
-   selects the plan where the page allows it. It never types into payment,
-   identity or address fields, and the surface is not recorded.
+   selects the plan where the page allows it. Unless the session holds the
+   payment capability (APR-AREQ5, which fills payment fields from the vault),
+   it never types into payment, identity or address fields; the surface is not
+   recorded.
 3. **Completion.** The request completes when the subscription probe
    ([Subscription-Model.md](../Subscription-Model.md)) reports the new tier, the
    extra usage or a new active subscription. For a new subscription, completion

@@ -164,12 +164,13 @@ An acquisition review's recommendation to add compute other than renting
 becomes a prepared order (FBAL-AREQ9): vendor, lines, prices with source and
 date, delivery or hosting details from the workspace's compute acquisition
 document, and an expiry. It is an
-[approval request](../Interactive-Login-Requests.md#approval-requests-apr-areq1apr-areq4)
+[approval request](../Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-areq1apr-areq5)
 needing `spend.approve` (and `legal.approve` for a contract or lease), with a
 surface prepared up to the payment. It completes on the person's confirmation
 or an order confirmation Agent Harbor can verify, and is verified when the
-machine enrolls (row 3). It never goes beyond `prepare`
-([Remedies.md → Spend authority](Remedies.md#spend-authority)).
+machine enrolls (row 3). The remedy runs at `prepare`; only a session the
+operator granted the payment capability completes the order itself, within
+that grant ([Remedies.md → Spend authority](Remedies.md#spend-authority)).
 
 ## Rental policy
 

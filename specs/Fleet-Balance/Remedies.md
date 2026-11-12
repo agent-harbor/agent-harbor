@@ -127,9 +127,13 @@ when all of these hold:
   budgets of the scope that enabled it, and when a cap is reached the action
   falls back to `prepare`. Renting executors is the action that has one
   ([Compute-Remedies.md → Rental policy](Compute-Remedies.md#rental-policy)).
-- No policy makes Agent Harbor buy a subscription or a machine.
-- Purchases of LLM subscriptions never run at `execute`. Payment for them is
-  always made by a person on the provider's own page
+- No remedy policy makes Agent Harbor buy a subscription or a machine. A
+  purchase is paid by Agent Harbor only in a session the operator granted the
+  payment capability, within its caps and payees, from a vault payment method
+  the agent never sees
+  ([Interactive-Login-Requests.md APR-AREQ4, APR-AREQ5](../Interactive-Login-Requests.md#approval-requests-and-session-capabilities-apr-areq1apr-areq5)).
+  Otherwise the payment is made by a person, for LLM subscriptions on the
+  provider's own page
   ([Inference-Remedies.md → The purchase request](Inference-Remedies.md#the-purchase-request)).
 
 ## Prices
