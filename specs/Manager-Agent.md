@@ -1571,8 +1571,8 @@ was given, and so it does not schedule evaluations.
     Manager.
   - **The Manager's own waits** (operator decision, 2026-11-12). The
     canonical Manager session and its forks park like any session, so their
-    questions and ended turns would become inbox items too. The rule that "the
-    scheduler skips no session" (above) does not reach them.
+    questions and ended turns become inbox items too. The rule that "the
+    scheduler skips no session" (above) does not reach their questions.
     - **Every item is evaluated from the baseline.** The baseline is the
       canonical session. An evaluation always runs in a fork of the
       baseline, never in the fork in which a question was raised.
@@ -1580,12 +1580,23 @@ was given, and so it does not schedule evaluations.
       canonical session or one of its forks raises is shown in the
       operator's inbox and is **not auto-answered** by default. The
       scheduler does not evaluate it.
-    - ☐ Proposed, for the operator: **the Manager's ended turns make no
-      inbox item.** A fork ends its turn when it replies to an evaluation,
-      and the canonical session ends its turn after each monitor delta it
-      absorbs; neither waits on the operator, and evaluating them would loop
-      the scheduler on its own replies. A question a Manager session raises
-      is an item as above; its ended turns are not.
+    - **A Manager fork's ended turn is an inbox item like any other's**
+      (operator decision, 2026-11-12, rejecting inbox5's proposal that the
+      Manager's ended turns make no item). It is shown in the inbox and
+      evaluated as any session's ended turn is.
+      - ☐ Proposed, for the operator: **an evaluation fork is stopped once
+        its reply is read.** A fork ends its turn when it replies to an
+        evaluation; were that reply an item, its evaluation would run in a
+        new fork whose reply is an item again, and the scheduler would loop
+        on its own replies. So the scheduler stops an evaluation fork as
+        soon as it has read a decision from the reply, as it stops one it
+        cancels. A fork that ends its turn without a decision the scheduler
+        can read is not stopped: it stays parked, and its ended turn is an
+        item like any other's.
+      - ☐ Open, for the operator: **the canonical session's ended turns.**
+        The ruling names forks. The canonical session ends its turn after
+        each monitor delta it absorbs, so were each one an item, every
+        delta would put one in the inbox.
     - **Opt-in experiment: the baseline answers a fork's question.** The
       key `manager.self-answer` (default `false`;
       [Configuration.md → `[manager]` Section](Configuration.md#manager-section))
@@ -1656,9 +1667,9 @@ These points the decisions above leave to the implementation:
   engine a session ran under. A session with no stored timing mode is
   evaluated as `elapsed`.
 - **What it does not evaluate.** A login request is never evaluated: the
-  Manager cannot log in for the operator. Nor is a wait of the Manager's own
-  sessions, except a fork's question under `manager.self-answer` (§ The
-  Manager's own waits). An item that turns out to be one
+  Manager cannot log in for the operator. Nor is a question of the Manager's
+  own sessions, except a fork's question under `manager.self-answer` (§ The
+  Manager's own waits); a Manager fork's ended turn is evaluated. An item that turns out to be one
   (a wait refines in place, keeping its id) loses its timer.
 - **Delivering to the same wait.** Just before it delivers, the scheduler
   checks again that the operator has not opened the item, and that the
