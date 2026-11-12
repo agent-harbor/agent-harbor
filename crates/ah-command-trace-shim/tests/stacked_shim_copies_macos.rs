@@ -4,11 +4,13 @@
 //! Two copies of the command-trace shim inserted into one process on macOS.
 //!
 //! Spec: `specs/Command-Execution-Tracing.md` § "Several copies of the shim";
-//! `crates/stackable-hooks/DESIGN.md`, macOS, "Several copies". Issue:
-//! `issues/2026-11-08-on-macos-live-anti-halting-concludes-an-mcp-server-and-misses-an-acp-agents-stall.org`
-//! (the `acp_client` cell: an ACP agent given one shim by its client and
-//! another by the recorder's propagation died with `SIGSEGV` at its first
-//! command).
+//! `crates/stackable-hooks/DESIGN.md`, macOS, "Several copies". Found as
+//! the `acp_client` cell of `crates/ah-cli/tests/live_anti_halting_record.rs`
+//! (issue
+//! `2026-11-08-on-macos-live-anti-halting-concludes-an-mcp-server-and-misses-an-acp-agents-stall`,
+//! resolved and removed; see the history of `issues/`): an ACP agent given
+//! one shim by its client and another by the recorder's propagation died
+//! with `SIGSEGV` at its first command.
 //!
 //! dyld chains the interposers of one function: every image's calls reach
 //! the copy loaded last, and each copy's own calls reach the other one. With

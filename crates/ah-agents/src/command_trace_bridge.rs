@@ -89,7 +89,8 @@ pub use live_anti_halting::{
     AgentActivity, AgentActivityReader, AgentBackgroundLaunches, AgentFileWrites, BackgroundLaunch,
     CommandTakeover, EnvScriptLaunch, LiveAntiHalting, LiveAntiHaltingInput, LiveAntiHaltingSetup,
     OpenStallIncident, OpenStallIncidents, ReportedAgent, agent_shim_incompatibility,
-    env_script_launch, recorded_image_blocker, recorded_image_blocker_in,
+    env_script_launch, recorded_image_blocker, recorded_image_blocker_in, sip_replacement_env,
+    sip_replacement_launch,
 };
 #[cfg(unix)]
 pub use relay_takeover::{RelayTakeover, find_relay_binary};
@@ -872,10 +873,13 @@ pub fn shim_environment_vars(socket_path: &Path, shim_path: &Path) -> Vec<(Strin
     ]
 }
 
-/// Create environment variables needed for command trace shim injection (macOS).
+/// Create environment variables needed for command trace shim injection
+/// (macOS): with the shim and its socket, the directory of the drop-in
+/// replacements for the protected system binaries ([`sip_replacement_env`]),
+/// so what the agent runs through `/bin/sh` or `/bin/bash` keeps the shim.
 #[cfg(target_os = "macos")]
 pub fn shim_environment_vars(socket_path: &Path, shim_path: &Path) -> Vec<(String, String)> {
-    vec![
+    let mut vars = vec![
         (
             "DYLD_INSERT_LIBRARIES".to_string(),
             shim_path.to_string_lossy().to_string(),
@@ -884,7 +888,9 @@ pub fn shim_environment_vars(socket_path: &Path, shim_path: &Path) -> Vec<(Strin
             "AH_CMDTRACE_SOCKET".to_string(),
             socket_path.to_string_lossy().to_string(),
         ),
-    ]
+    ];
+    vars.extend(sip_replacement_env());
+    vars
 }
 
 /// Create environment variables needed for command trace shim injection (Windows).

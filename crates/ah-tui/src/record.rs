@@ -7620,9 +7620,11 @@ pub fn auto_answer_from_env() -> Option<Vec<ah_domain_types::AutoAnswerCategory>
 /// The environment that loads the command-trace shim into a recorded
 /// command's processes and points it at the bridge at `socket_path`:
 /// `AH_CMDTRACE_SOCKET` and the veto's `AH_SAFETY_EXEC_VETO_SOCKET`, the shim's own logging off unless the operator set
-/// it, and the shim library prepended to `DYLD_INSERT_LIBRARIES` (macOS) or
-/// `LD_PRELOAD`. Without a built shim library the socket is still exported
-/// and nothing is preloaded (logged).
+/// it, the shim library prepended to `DYLD_INSERT_LIBRARIES` (macOS) or
+/// `LD_PRELOAD`, and on macOS `AH_SANDBOX_TOOLS_DIR`, the drop-in
+/// replacements for the protected system binaries
+/// ([`ah_agents::sip_replacement_env`]). Without a built shim library the
+/// socket is still exported and nothing is preloaded (logged).
 ///
 /// The log switches are always passed explicitly, as this recorder's own
 /// value or `0`, never left to inheritance: the PTY spawn
@@ -7679,6 +7681,10 @@ fn command_trace_shim_env_vars(
     } else {
         debug!("Command trace shim library not found; shim injection skipped");
     }
+    // On macOS the drop-in replacements for the protected system binaries,
+    // which the shim's hooks execute in place of `/bin/sh`, `/bin/bash`, …
+    // so what those run keeps the shim (Command-Execution-Tracing.md § 7).
+    env_vars.extend(ah_agents::sip_replacement_env());
     env_vars
 }
 
@@ -8927,6 +8933,13 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             &launch.interpreter,
         )
     });
+    // A protected macOS system binary (`/bin/sh -c …`, as distribution
+    // wrappers start agents) starts as its drop-in replacement, which takes
+    // the shim, as the shim's own hooks would start it below the agent.
+    let sip_replacement = env_script
+        .is_none()
+        .then(|| ah_agents::sip_replacement_launch(&args.command, child_path.as_deref()))
+        .flatten();
     let passthrough_image_blocker = match (&env_script, &env_script_spawn) {
         (Some(_), Some(_)) => None,
         (Some(_), None) => Some(
@@ -8934,7 +8947,10 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
              cannot start exactly as `env` would (a file of that name in the working directory \
              would be found first), and `/usr/bin/env` cannot take the shim",
         ),
-        (None, _) => ah_agents::recorded_image_blocker_in(&args.command, child_path.as_deref()),
+        (None, _) => ah_agents::recorded_image_blocker_in(
+            sip_replacement.as_deref().unwrap_or(&args.command),
+            child_path.as_deref(),
+        ),
     };
     let anti_halting_bridge = match args
         .anti_halting
@@ -8995,10 +9011,15 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
 
     // The `#!/usr/bin/env NAME` agent the shim was injected for starts as
     // `env` would start it (see `env_script_spawn` above).
+    // So does the protected system binary the shim was injected for (see
+    // `sip_replacement` above).
     let (passthrough_command, passthrough_args) =
         match env_script_spawn.filter(|_| anti_halting_bridge.is_some()) {
             Some(launch) => (launch.argv0, launch.args),
-            None => (args.command, args.args),
+            None => match sip_replacement.filter(|_| anti_halting_bridge.is_some()) {
+                Some(replacement) => (replacement, args.args),
+                None => (args.command, args.args),
+            },
         };
 
     // The recording's control connection to the task manager, which carries
@@ -10950,8 +10971,20 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         .find(|(key, _)| key == "PATH")
         .map(|(_, value)| std::ffi::OsString::from(value))
         .or_else(|| std::env::var_os("PATH"));
-    let image_blocker =
-        ah_agents::recorded_image_blocker_in(&args.command, recorded_path.as_deref());
+    // A protected macOS system binary starts as its drop-in replacement,
+    // which takes the shim (`ah_agents::sip_replacement_launch`); a
+    // `#!/usr/bin/env` script is started as `env` would start it instead.
+    // (`sip_replacement_launch` first: it is `None` off macOS, where the
+    // script is then never read for this.)
+    let sip_replacement =
+        ah_agents::sip_replacement_launch(&args.command, recorded_path.as_deref()).filter(|_| {
+            ah_agents::env_script_launch(&args.command, &args.args, recorded_path.as_deref())
+                .is_none()
+        });
+    let image_blocker = ah_agents::recorded_image_blocker_in(
+        sip_replacement.as_deref().unwrap_or(&args.command),
+        recorded_path.as_deref(),
+    );
     let agent_blocker = ah_agents::agent_shim_incompatibility(
         &args.command,
         &args.args,
@@ -11744,13 +11777,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         // `env` would start it (`/usr/bin/env` cannot take the shim): the
         // command supervisor runs `NAME` with `execvp`, exactly as `env`
         // does — the same search of the same `PATH`, `argv[0]` `NAME`.
+        // A protected system binary the shim is injected into starts as its
+        // drop-in replacement (`sip_replacement` above).
         None => inject_command_trace_shim
             .then(|| {
                 ah_agents::env_script_launch(&args.command, &args.args, recorded_path.as_deref())
             })
             .flatten()
             .map_or_else(
-                || (args.command.clone(), args.args.clone()),
+                || match sip_replacement.clone().filter(|_| inject_command_trace_shim) {
+                    Some(replacement) => (replacement, args.args.clone()),
+                    None => (args.command.clone(), args.args.clone()),
+                },
                 |launch| (launch.argv0, launch.args),
             ),
     };

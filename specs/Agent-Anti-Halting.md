@@ -4,6 +4,26 @@
 
 When an agent executes a command that doesn't complete within a configurable timeout, the Anti-Halting Monitor analyzes all launched sub-processes to diagnose the issue and provide actionable feedback. The system uses a **diagnostic escalation ladder** with time budgets to balance responsiveness with diagnostic depth, and produces a **standardized evidence bundle** that agents and review tooling can reliably consume.
 
+### Authoritative Requirements
+
+#### AAH-AREQ1: Commands run through SIP-protected shells are observed through stackable-hooks' drop-in replacements `[status:approved]`
+
+Operator requirement (2026-11-11), verbatim: "This is already a known problem and one addressed
+at the stackable hooks level through a set of binaries that are shipped by stackable hooks which
+act as drop in replacement for the SIP-protected system binaries".
+
+Stated as an outcome: on macOS the live Anti-Halting Monitor observes what an agent runs through
+`/bin/sh` and `/bin/bash` — a helper or MCP server the agent starts through a shell, and an agent
+a wrapper launches through `/bin/sh -c 'exec …'` — because those protected system binaries are
+executed as the drop-in replacements `stackable-hooks` ships, which keep the command-trace shim
+([Command-Execution-Tracing.md](Command-Execution-Tracing.md) CET-AREQ1, § 7). The monitor does
+not fall back to "unobservable" for them, and the SIP state of the host does not matter.
+Rationale: a server the monitor cannot see speak is concluded as a stall, and an agent the
+monitor cannot see has no stall detected at all. Observed:
+`test_executor_launch_shape_monitors_the_agents_commands_only` and
+`test_an_acp_agent_s_commands_are_monitored_in_the_rest_shape`
+(`crates/ah-cli/tests/live_anti_halting_record.rs`) pass on macOS 26.5.1 with SIP enabled.
+
 ### Safety Invariants
 
 The anti-halting system is critical infrastructure. A bug in hang detection or recovery must never cause the system itself to hang or crash. All implementations MUST adhere to these invariants:
@@ -2086,12 +2106,17 @@ relays every trace notification to it, so no bridge shadows another.
   `stackable-hooks` into anything the agent's processes execute (`exec_image_compat`;
   [Command-Execution-Tracing.md](Command-Execution-Tracing.md) § 7): an `arm64e` image the kernel
   runs with pointer authentication enabled (`/usr/bin/env`, `git`, `/bin/ls`, `/bin/dash`, …;
-  before macOS 26.5.1 the shells and plugin hosts ran with it disabled and were traced, while on
-  26.5.1 `/bin/sh`, `/bin/bash`, `/bin/zsh` and `perl` run with it enabled too, so a command a
-  system shell executes is not traced, and an agent recorded as a system shell gets no shim, so
-  the live monitor cannot observe its commands, with a warning saying so), an `arm64e` image whose
+  on macOS 26.5.1 `/bin/sh`, `/bin/bash`, `/bin/zsh` and `perl` as well), an `arm64e` image whose
   decision could not be observed, a foreign-architecture image, a Node.js single executable
-  application.
+  application. A protected system binary that Agent Harbor ships a drop-in replacement for
+  (`/bin/sh`, `/bin/bash`, the coreutils, …: the `sandbox-tools` package) is not withheld from
+  but **replaced**: the propagation hooks execute the replacement, which keeps the shim, and the
+  recorder and the ACP client start the replacement when the recorded command or the agent is
+  such a binary (AAH-AREQ1; [Command-Execution-Tracing.md](Command-Execution-Tracing.md) § 7,
+  "Drop-in replacements for the protected system binaries"). So an MCP server the agent starts
+  with `/bin/bash -c 'exec …'` is released at its first JSON-RPC message, and an agent a wrapper
+  starts with `/bin/sh -c 'exec "$0" "$@"' agent` has its commands monitored, on any Mac. A
+  protected binary with no replacement (`/bin/zsh`, `/bin/dash`) runs untraced.
   Such a process runs untraced instead of being killed; its start and end still come from its
   parent's spawn and wait hooks. The decision is observed on the image started suspended, inside
   the process about to execute it, so it never blocks that process: the kill is re-sent and the

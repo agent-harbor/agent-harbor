@@ -3121,6 +3121,62 @@ pub fn recorded_image_blocker_in(
     }
 }
 
+/// The drop-in replacement to start in place of the recorded command
+/// `command`, when it is a protected macOS system binary (`/bin/sh`,
+/// `/bin/bash`, …) that the replacement directory Agent Harbor ships has a
+/// shim-ready build of (`exec_image_compat::sip_replacement`): the absolute
+/// path to start instead, which keeps the command-trace shim where the
+/// system binary would drop it or be killed by it. `command` without a slash
+/// is found in `path` (this process's `PATH` when `None`) as `execvp` finds
+/// it. The propagation hooks make the same substitution for everything a
+/// traced process executes; this is the launcher's half, for the image the
+/// launcher starts itself. `None` otherwise, and always off macOS.
+#[must_use]
+pub fn sip_replacement_launch(command: &str, path: Option<&std::ffi::OsStr>) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let search = match path {
+            Some(path) => path.to_owned(),
+            None => std::env::var_os("PATH").unwrap_or_default(),
+        };
+        let resolved =
+            exec_image_compat::resolve_in_search_path(command.as_bytes(), search.as_bytes())?;
+        let tools = exec_image_compat::sandbox_tools_dir()?;
+        let replacement = exec_image_compat::sip_replacement(&resolved, &tools)?;
+        replacement.into_string().ok()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (command, path);
+        None
+    }
+}
+
+/// The variable that hands the replacement directory to the command-trace
+/// shim's propagation hooks, so a protected system binary any traced process
+/// executes is replaced by its shim-ready build
+/// (`stackable_hooks::sip_rewrite`): `AH_SANDBOX_TOOLS_DIR` and the directory
+/// this process finds ([`exec_image_compat::sandbox_tools_dir`]). Every
+/// launcher that injects the shim passes it, so the substitution does not
+/// depend on the environment the launcher itself was given. `None` when
+/// there is no directory, and always off macOS.
+#[must_use]
+pub fn sip_replacement_env() -> Option<(String, String)> {
+    #[cfg(target_os = "macos")]
+    {
+        let dir = exec_image_compat::sandbox_tools_dir()?;
+        Some((
+            exec_image_compat::SANDBOX_TOOLS_DIR_ENV.to_owned(),
+            dir.into_os_string().into_string().ok()?,
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// How `env` would start a `#!/usr/bin/env NAME` script: the interpreter it
 /// would execute, the `argv[0]` it would give it, and the arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]

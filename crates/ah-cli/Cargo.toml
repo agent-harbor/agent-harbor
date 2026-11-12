@@ -73,6 +73,9 @@ ah-macos-keychain = { workspace = true }
 ah-macos-launcher = { workspace = true }
 ah-sandbox-macos = { workspace = true }
 core-foundation = { workspace = true }
+# Where the drop-in replacements for the protected system binaries are
+# (`sandbox_tools_dir`), found as every other launcher finds them.
+exec-image-compat = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 aes = "0.8"
