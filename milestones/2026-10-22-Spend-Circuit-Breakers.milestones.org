@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: Operator decides and approves the M2 spec amendments (the fail-open subscription_window_unknown rule first), then M2 is completed; then implement M3 — wire SpendEnforcer::check_turn_admission (pre-turn gate) and SpendLedgerStore::record_turn (post-turn settlement) into llm-api-proxy and ah-active-proxy.
   :last_updated: 2026-11-07
-  :current_milestone: M2
+  :current_milestone: M3
   :executive_summary: Planned: hierarchical per-organization, per-department, per-campaign, per-role, and per-branch dollar and token spend circuit-breakers with real-time proxy turn gating, soft warnings, graceful PausedByBudget state transitions, and Smart Inbox approval workflows.
   :END:
 
@@ -123,7 +123,7 @@
 
 ** M2: Spend Ledger Store, Rolling Window Rollups & Subscription Quota Equivalence
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M1
    :END:
 
@@ -138,68 +138,68 @@
     - spec: specs/Spend-Circuit-Breakers.md
       sections: Status
       summary: Status line now reports M1 and M2 implemented and M3-M5 planned. Editorial: no specified behaviour changes.
-      commits: pending (the M2 commit; its short SHA is recorded when the entries are approved)
+      commits: 53bf8fe9b59
       approval: editorial
     - spec: specs/Spend-Circuit-Breakers.md
       sections: Current State (delegated-agent cost gate row; paragraph "Delegated agents in the shared ledger (M2)")
       summary: A delegated agent's settled LLM turns are recorded in the shared spend ledger under role delegated_agent and campaign delegated-agent:<agent_id>. Its monthly cost is that campaign's monthly rollup in cents, rounded up, plus the pre-ledger cents ledger.
-      commits: pending (the M2 commit)
-      approval: pending
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
     - spec: specs/Spend-Circuit-Breakers.md
       sections: Precision and Accounting Rules (item 1)
       summary: The microdollar conversion is CostBreakdown::total_microdollars, one rounding per turn; a limit trips when spent x 100 >= limit x hard_limit_percent (integer arithmetic).
-      commits: pending (the M2 commit)
-      approval: pending
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
     - spec: specs/Spend-Circuit-Breakers.md
       sections: Precision and Accounting Rules (item 3, primary window)
       summary: The path is ah_local_db::AccountLimitStore (the spec named a crate that does not exist). The primary window is the account's most used account-wide plan window (rolling_5h, daily, weekly, monthly; scope ""), read through ah_account_limits::peak_used_percent.
-      commits: pending (the M2 commit)
-      approval: pending
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
     - spec: specs/Spend-Circuit-Breakers.md
       sections: Precision and Accounting Rules (item 3, no reading)
       summary: FAIL-OPEN. When the window cap applies and the account limits store holds no percentage, the turn is ADMITTED with a subscription_window_unknown notice (no estimate). Operator decision 2026-11-08: keep this fail-open behaviour; the fail-closed stance elsewhere in the spec does not apply to this case.
-      commits: pending (the M2 commit)
+      commits: 53bf8fe9b59
       approval: approved 2026-11-08 by operator (relayed by fm-mgr)
     - spec: specs/Spend-Circuit-Breakers.md
       sections: Precision and Accounting Rules (item 3, quota_only and token caps)
       summary: Under quota_only a subscription-backed turn is not held to any USD cap, so the unpriced-model rule does not apply to it. Token caps apply in every mode.
-      commits: pending (the M2 commit)
-      approval: pending
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
     - spec: specs/Spend-Circuit-Breakers.md
       sections: Precision and Accounting Rules (item 4, allow_if_token_capped)
       summary: Changes a settled rule. The old text admitted an unpriced turn when the session or campaign had a finite token ceiling; the new text admits it only when every scope that carries a USD cap also carries a finite token cap on some window. Flagged as a rule change for the operator.
-      commits: pending (the M2 commit)
-      approval: pending
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
     - spec: specs/Spend-Circuit-Breakers.md
       sections: Precision and Accounting Rules (item 5, new)
       summary: States the order of the pre-turn checks in SpendEnforcer::check_turn_admission: USD and token caps (budget_exhausted, most used tripped cap reported), then the subscription window cap (budget_exhausted, unit subscription_window_percent), then the unpriced-model rule (unpriced_model_under_usd_budget); soft warnings at soft_warn_percent.
-      commits: pending (the M2 commit)
-      approval: pending
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
     - spec: specs/Spend-Circuit-Breakers.md
       sections: Database Tables (crates/ah-local-db), M2 status note
       summary: Records crate placement. Migration 20261107000500_spend_ledger creates the three tables; SpendLedgerStore takes the caller-computed microdollar cost, because ah-local-db has no normal dependency on ah-llm-cost (dev-dependency only, to keep platform/Cargo.lock unchanged). The shared vocabulary lives in ah_domain_types::spend. Hosted posture: all tables keyed by org_id, class U (no serving authority).
-      commits: pending (the M2 commit)
-      approval: pending
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
     - spec: specs/Spend-Circuit-Breakers.md
       sections: Database Tables, spend_ledger_entries
       summary: entry_id is a time-ordered UUIDv7 instead of a ULID (the crate already uses UUIDv7 and has no ULID dependency). The insert is ON CONFLICT (session_id, request_id) DO NOTHING and rollups change only when it wrote a row. team_id holds the department key.
-      commits: pending (the M2 commit)
-      approval: pending
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
     - spec: specs/Spend-Circuit-Breakers.md
       sections: Database Tables, spend_window_rollups and spend_budget_overrides
       summary: Adds window_id to the primary key of spend_window_rollups (and a window_id column to spend_budget_overrides). Lifecycle windows (per_branch, per_campaign) are identified by window_id with window_start_ms 0. Changes a settled table key, so the operator must approve it.
-      commits: pending (the M2 commit)
-      approval: pending
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
     - spec: specs/Spend-Circuit-Breakers.md
       sections: Database Tables, windows
       summary: Calendar windows are UTC: daily from 00:00 UTC, weekly from Monday 00:00 UTC (ISO weeks), monthly from the first at 00:00 UTC.
-      commits: pending (the M2 commit)
-      approval: pending
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
     - spec: specs/Spend-Circuit-Breakers.md
       sections: Database Tables, rows per turn
       summary: A turn updates every scope it falls under on every window (25 rows for a turn with a task and a team), in key order. spent_tokens counts all six token categories; an unpriced turn adds its tokens, no microdollars and one unpriced_requests.
-      commits: pending (the M2 commit)
-      approval: pending
+      commits: 53bf8fe9b59
+      approval: approved 2026-11-12 by operator (relayed by fm-mgr)
 
 *** Verification
     - test_name: test_spend_ledger_migrations_and_atomic_window_rollups
