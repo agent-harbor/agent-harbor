@@ -1584,13 +1584,103 @@ the machine and its last-seen time).
 
 #### Switch Session Account
 
-Approved 2026-11-05 (operator).
+Approved 2026-11-05 (operator). Amended 2026-11-12 (operator): the switch can
+name an automatic strategy, because the account picker offers one **Auto** entry
+per strategy ([ASTR-AREQ1](../Remote-LLM-Proxy-Account-Selection.md#astr-areq1)).
 
-- `POST /api/v1/sessions/{id}/account-switch` with `{ "target_account"?: string }`
-  → `200 { "previous_account", "account" }`. Switches the session's LLM
-  account now; `409 { "reason": "pinned" | "no_alternate" | "target_not_permitted" }`.
+- `POST /api/v1/sessions/{id}/account-switch` with
+  `{ "target_account"?: string, "strategy"?: string }`
+  → `200 { "previous_account", "account", "strategy"? }`. Switches the session's
+  LLM account now. `target_account` names the account; `strategy` names the
+  automatic strategy that chooses it (`strategy` is echoed when the choice was
+  automatic); with neither, the strategy is `auto`. Both together, or a
+  `strategy` the proxy host does not serve, is `400` (`unknown_strategy` lists
+  the names it serves).
+  `409 { "reason": "pinned" | "no_alternate" | "target_not_permitted" }`.
   Semantics in
   [Remote-LLM-Proxy-Account-Selection.md § Operator-initiated switch](../Remote-LLM-Proxy-Account-Selection.md#operator-initiated-switch).
+  The request body of a client built before this amendment (`target_account`
+  alone, or empty) means what it did.
+
+#### Account Picker Items
+
+Approved 2026-11-12 (operator), for the account picker of the TUI and the
+WebUI ([Credentials-Management.md § Account picker](../Credentials-Management.md#account-picker)).
+
+- `GET /api/v1/account-picker?agent=<agent>[&sessionId=<id>][&repo=<url>]`
+  → `200` `AccountPickerItems`. It answers what the picker lists, so every
+  client shows the same items and the same reasons.
+  - `agent` (required) is the agent type whose accounts are listed.
+  - `sessionId` (optional) is the session being switched: the repository LLM
+    policy that applies is the session's, `current` marks its account and
+    `pinned` says whether it was launched with a named account. The caller
+    needs what `POST .../account-switch` needs for that session.
+  - `repo` (optional, for a launch with no session yet) is the repository whose
+    LLM policy applies. With neither, only the agent's own limits and status
+    count.
+- Shape (camelCase):
+
+```json
+{
+  "agent": "claude",
+  "pinned": false,
+  "strategies": [
+    { "name": "auto", "title": "Auto", "description": "Scored selection", "default": true }
+  ],
+  "accounts": [
+    {
+      "account": "work",
+      "plan": "Claude Max 20x",
+      "authMode": "subscription",
+      "current": true,
+      "headroom": { "window": "5h", "remainingFraction": 0.64 },
+      "resetsAtMs": 1762503600000,
+      "disabled": null
+    },
+    {
+      "account": "personal",
+      "plan": "Claude Pro",
+      "authMode": "subscription",
+      "current": false,
+      "headroom": { "window": "5h", "remainingFraction": 0.0 },
+      "resetsAtMs": 1762504320000,
+      "disabled": {
+        "reason": "limited",
+        "message": "5-hour limit, resets in 12m",
+        "untilMs": 1762504320000
+      }
+    }
+  ]
+}
+```
+
+- `strategies` lists the strategies the serving component offers, the default
+  first; a strategy that is only proposed is not listed until the operator
+  approves it. `accounts` lists every account of the agent the caller may
+  see, in the order of the account limits page
+  ([Account-Limits-Dashboard.md](../Account-Limits-Dashboard.md)).
+- `headroom` is the account's binding window (the one with the least remaining
+  share) and `resetsAtMs` that window's reset; both are `null` when the account
+  has no reading. They come from the account-limits data and are never
+  invented.
+- `disabled` is `null` for an account the operator can choose, and otherwise
+  `{ "reason", "message", "untilMs"? }` with `reason` one of `limited` (a window
+  at its limit, with `untilMs` its reset), `policy` (the repository LLM policy
+  does not permit it), `current` (it is the session's account now) or
+  `unavailable` (signed out, inactive or encrypted; `message` says which). A
+  client shows `message` and may not offer the account for choosing.
+- Errors: `401` without credentials; `404` for a session the caller may not see
+  or that does not exist; `400` without `agent`.
+
+#### Create Task / Session: the account of a launch
+
+Approved 2026-11-12 (operator). An entry of `agents[]` may carry the launch's
+account choice in its `settings` map: `account` (an account name, the REST
+counterpart of `--account NAME`, which pins the launch to it) or
+`accountsStrategy` (a strategy name, the counterpart of `--accounts-strategy`);
+at most one of them. Neither means `auto`. The choice is per entry, so a task
+with several agents can name several accounts. How the choice binds is
+[Credentials-Management.md § Account Selection in `ah agent start`](../Credentials-Management.md#account-selection-in-ah-agent-start).
 
 #### Context Breakdown
 

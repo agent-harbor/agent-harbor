@@ -13,7 +13,7 @@ The TUI is built with **Ratatui**, a Rust library for building terminal user int
 
 See docs/research/TUI for helpful information for developing with Ratatui.
 
-The TUI follows the WebUI's product rules where both show the same data; in particular it shows no dollar costs for sessions ([WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui), operator's decision of 2026-10-13): time-based signals only.
+The TUI follows the WebUI's product rules where both show the same data; in particular it shows no dollar costs for sessions ([WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui), operator's decision of 2026-10-13): time-based signals only. The one exception is the session viewer status row's cost and spending-rate widgets and the cost popup they open ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md) SVSB-AREQ6 and SVSB-AREQ10), which the WebUI shows too ([WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui), as narrowed by the operator on 2026-11-12).
 
 Backends:
 
@@ -265,7 +265,7 @@ The agent selection dialog provides advanced agent configuration:
 - **Multi-Select Interface**: Select multiple AI agent/model pairs for a single task
 - **Instance Counts**: Configure instance counts for each selected model
 - **Visual Layout**:
-  - At the top of the dialog, there is the same tui-input box as in the repository and branch selection dialogs
+  - At the top of the dialog, there is the [picker's](#picker-dialog) filter box, as in the repository and branch selection dialogs
   - Separator line (as in the other dialogs)
   - The selection menu is enhanced with right-aligned counts (x1, x2, etc)
   - The count editing buttons (described below) are visible in the status bar while the menu is opened
@@ -746,6 +746,7 @@ The left column contains grouped configuration options organized by category and
 
 ###### Agent Configuration
 
+- **Account**: One row per agent of the draft, opening the [account picker](Credentials-Management.md#account-picker) (an instance of the [picker dialog](#picker-dialog)): an account pins the launch to it (as `--account NAME`), an `Auto` entry leaves the choice to a selection strategy (as `--accounts-strategy NAME`). The default is `Auto`, the default strategy (approved by the operator on 2026-11-12; ☐ Planned, milestone M13).
 - **Interactive Mode**: `yes`/`no` - Launch agent in interactive mode (default: `no`)
 - **Output Format**: `text`, `text-normalized` - Control output formatting
 - **Record Session**: `yes`/`no` - Enable session recording (default: `yes`)
@@ -1137,25 +1138,145 @@ The TUI uses specialized Ratatui ecosystem crates for enhanced input handling:
 - **tui-textarea**: Multi-line text editing with advanced features
 - **tui-input**: Single-line input for modals
 
+##### Picker Dialog
+
+Approved by the operator on 2026-11-12. ☐ Planned (milestone M13 of
+[the status-row plan](../milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org)).
+
+One **picker** is the common definition of every single-choice selection
+dialog of the TUI: a list of items under a filter box, from which the operator
+chooses one item. The repository and branch dialogs of the task entry, the
+existing-tasks filter controls ([inline style](#inline-selection-dialogs)) and
+the [account picker](Credentials-Management.md#account-picker) are instances of
+it. The agent multi-selector
+([Agent Multi-Selector Modal](#agent-multi-selector-modal)) is the same dialog
+plus instance counts. A section that describes one instance states only what
+the instance adds: its items, its match fields, its default order, which items
+it disables and why, and what choosing does. It does not restate a rule below.
+
+###### TPK-AREQ1: One picker, two styles
+
+Every instance is drawn and behaves as the picker, in the style chosen by
+`tui.selection-dialog-style` ([Configuration option](#configuration-option)): a
+modal dialog, or an inline dialog placed over the control that opened it. An
+instance supplies its items and its options; it supplies no key handling,
+filtering or drawing of its own. _Why_: the dialogs had grown apart, with
+separate filtering, key and mouse handling in each. _Observed_: one view model
+and one renderer serve the repository, branch and account pickers, and a
+behaviour of the list (a key, a click, a disabled item) is changed in one place.
+
+###### TPK-AREQ2: A fuzzy filter at the top
+
+The filter box is at the top of the dialog, above a separator line, and has
+focus when the dialog opens. Each typed character refines the list at once; an
+empty filter shows every item in the instance's default order.
+
+- Matching is case-insensitive over the item's **match fields**, which the
+  instance names (repository: name, path and remote URL; branch: name). An item
+  matches when the filter occurs in a field as a substring, or when its
+  characters occur in a field in order (a subsequence).
+- Ranking: items whose field contains the filter as a substring come first;
+  the others follow by how many characters matched, with a bonus for
+  consecutive ones; equal scores keep the instance's default order. (The
+  two existing matchers compute these scores, 100 for a substring and else 10
+  per matched character plus 5 per consecutive one; the picker orders by them
+  while a filter is typed.)
+- The matched characters are highlighted.
+- An item that does not match is hidden, except that an instance may name a
+  set of **pinned** items that stay visible below the matches (the model
+  selector's non-zero counts).
+- When nothing matches the dialog says so; while the items load it shows a
+  loading state, and a failed load shows its error in place of the list.
+
+_Why_: the operator chooses by typing a few letters of what they mean.
+_Observed_: typing `ftr` lists `feature/new-ui` and `fix/tracker`, with `f`,
+`t` and `r` highlighted.
+
+###### TPK-AREQ3: Keyboard and mouse
+
+| Input                                              | Effect                                                                                        |
+| -------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| printable characters, `Backspace`                  | edit the filter (the filter box has focus)                                                    |
+| `keys:navigate-up` / `keys:navigate-down` (arrows) | move the highlight, in either focus                                                           |
+| `PageUp` / `PageDown`, `Home` / `End`              | move by a page, or to the first or last item                                                  |
+| `Tab`                                              | move focus from the filter box to the list (and back)                                         |
+| `j` / `k` (with focus on the list)                 | move the highlight down and up                                                                |
+| `/` (with focus on the list)                       | return focus to the filter box                                                                |
+| `keys:activate-current-item` (`Enter`)             | choose the highlighted item (an item that is disabled is not chosen: [TPK-AREQ4](#tpk-areq4)) |
+| `keys:dismiss-overlay` (`Esc`)                     | close the dialog without choosing                                                             |
+| mouse click on an item                             | highlight and choose it, as `Enter` does                                                      |
+| mouse wheel                                        | scroll the list                                                                               |
+
+`j` and `k` are navigation only on the list: with focus on the filter box they
+are text, so a filter can contain them. Choosing an item closes the dialog and
+returns the item's identifier to whatever opened it; focus then returns as
+[Modal Focus Restoration](#modal-focus-restoration) says. _Why_: typing, arrows,
+Vim-style keys and the mouse all work, and none steals a character from the
+filter. _Observed_: with focus on the filter, `j` appears in the filter box;
+after `Tab`, `j` moves the highlight; a click on the third row chooses it.
+
+<a id="tpk-areq4"></a>
+
+###### TPK-AREQ4: Items can be disabled, with a reason
+
+An instance can mark an item **disabled** and gives the reason in words. A
+disabled item stays in the list, in its place, drawn in the muted color
+(`color:muted`) with its reason beside it. The highlight can rest on it, so its
+whole reason is readable in the dialog's hint line, but `Enter` and a click on
+it choose nothing and leave the dialog open. A disabled item still matches the
+filter. _Why_: hiding an item the operator expected makes them wonder where it
+went; showing why it cannot be chosen answers that. _Observed_: in the account
+picker an account at its limit is listed, muted, with `5-hour limit, resets in
+1h12m`, and pressing `Enter` on it does nothing.
+
+###### TPK-AREQ5: An optional confirm step
+
+An instance may declare a **confirm step**, whose text it supplies for the
+chosen item (for example the account picker's confirmation of a switch). Choosing
+an item then does not close the dialog: the dialog shows the item's name, the
+instance's text, and two actions, **Confirm** and **Back**. `Enter` (or a click
+on Confirm) completes the choice; `Esc` (or Back) returns to the list with the
+filter and highlight as they were, and a second `Esc` closes the dialog. An
+instance with no confirm step completes the choice at once. _Why_: some choices
+have a price the operator should read before agreeing. _Observed_: the confirm
+text of a chosen item is on screen until `Enter` or `Esc`, and nothing has
+happened before `Enter`.
+
+###### How the existing dialogs map onto the picker
+
+| Dialog                           | Status today                                                                                                                                                                                                                                                                                                     | What the picker changes                                                                                                                                                                          |
+| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Repository selector              | ⚠ `RepositorySelectorViewModel` (fuzzy filter over name, path and URL with highlighting, sort orders, pinning, virtual scrolling); the dashboard falls back to the generic modal list, which filters by substring only, when it has not initialised the selector. Arrows, `Enter`, `Esc`, wheel and click work. | One implementation of the filter ([TPK-AREQ2](#tpk-areq2-a-fuzzy-filter-at-the-top)) and of `Tab` and `j`/`k` ([TPK-AREQ3](#tpk-areq3-keyboard-and-mouse)); no fallback with different matching. |
+| Branch selector                  | ⚠ `BranchSelectorViewModel` with its own copy of the filter, the same fallback, state icons and ahead/behind counts. In `in-place` working copy mode it lists only the current branch with a hint.                                                                                                              | The same filter. In `in-place` mode the other branches stay listed, disabled, with the reason "in-place mode works on the checked-out branch" ([TPK-AREQ4](#tpk-areq4)).                         |
+| Agent multi-selector, extensions | The same dialog frame with counts and checkboxes.                                                                                                                                                                                                                                                                | The filter, list keys and mouse come from the picker; the counts and checkboxes are the instance's.                                                                                              |
+| Account picker                   | ☐ New.                                                                                                                                                                                                                                                                                                           | [Credentials-Management.md § Account picker](Credentials-Management.md#account-picker).                                                                                                          |
+
+The picker is a pure view model (items, filter, highlight, focus, confirm
+state) with a pure renderer, so it is tested as the other dialogs are
+([TUI-Testing-Architecture.md](TUI-Testing-Architecture.md),
+[Testing-TUI-with-Ratatui-TestBackend.md](Testing-TUI-with-Ratatui-TestBackend.md)):
+state transitions by injected keys and mouse events, and rendered rows by
+`TestBackend` snapshots.
+
 ##### Modal Selection Dialogs
 
-Used by draft task controls (Repository, Branch, Model selectors):
+The modal style of the [picker](#picker-dialog), used by draft task controls
+(Repository, Branch, Model selectors):
 
 - **Full-screen overlay**: Dialog appears over existing content with background dimming
-- **Dedicated input box**: Separate fuzzy search input at top of dialog
 - **Focused interaction**: All input goes to the modal until dismissed
 - **Clear boundaries**: Distinct visual separation from underlying interface
-- **Navigation**: ESC to cancel, Enter to confirm selection, arrow keys for options
 - **Use cases**: Complex selections requiring focus and search functionality
+
+The filter box, keys, mouse and confirm step are the picker's.
 
 ##### Inline Selection Dialogs
 
-Used by existing tasks filter controls:
+The inline style of the [picker](#picker-dialog), used by existing tasks filter controls:
 
 - **In-place expansion**: Options are displayed immediately after selecting the filter control.
 - **Relative dialog position**: The dialog is placed on top of the filter control in such a way that the previously displayed filter value falls precisely in the same place as the now editable input box of the selection dialog.
 - **Consistent style**: The style of the dialog resembles the style used for the auto-completion menu or the modal dialogs. Use uses rounded corners and a thin separator line between the input box and the selection choices.
-- **Interactive results**: As the user types within the input box, the list of possible selections is filtered immediately with fuzzy search.
 - **Rendered last**: In order for the dialogs to be displayed on top of all other screen content, they are rendered last.
 
 ##### Configuration Option
@@ -1338,9 +1459,9 @@ An interactive dialog for creating new branches directly from the branch selecto
 
 **Implementation Status**: ✅ **IMPLEMENTED (core)** (February 2026) — `repository_selector_model.rs` with `RepositorySelectorViewModel` (pin metadata wiring is partial in current dashboard integration path).
 
-The repository selector provides a comprehensive interface for choosing repositories:
+The repository selector is an instance of the [picker dialog](#picker-dialog) and adds the following to it:
 
-- **Fuzzy Search**: Real-time filtering across repository name, filesystem path, and remote URL. Uses a scoring system with exact substring match (highest priority, score 100) and character-by-character fuzzy matching with consecutive-character bonuses.
+- **Fuzzy Search**: the [picker's](#picker-dialog) filter (TPK-AREQ2) over the repository's name, filesystem path, and remote URL.
 - **State Indicators**: Repositories display loading status, error messages, and current selection state.
 - **Pinning**: Repositories can be marked as pinned via metadata (`repo.get_metadata("pinned")`). Pin-first sorting is active in metadata-backed selector paths; the current dashboard integration path uses simple repository entries without pin metadata.
 - **Sort Orders**: RecentFirst (default), Alphabetical, ByPath, ByRelevance (when search is active).
