@@ -1585,7 +1585,9 @@ acting-bias = 0.5        # 0.0..=1.0; after an evaluation that defers, the bias 
 
 `acting-lifetime` is the `L` used when the server has no warmth estimate for the session, and the
 cap on an estimate's lifetime when it has one: a longer estimate acts at `acting-lifetime`
-(operator decision, 2026-11-11). `acting-bias` applies only to re-planning an item after an evaluation that deferred; the
+(operator decision, 2026-11-11). The cap holds under every `auto-answer-timing`: under
+`cache-deadline` a deadline later than the acting point is not waited for (operator decision,
+2026-11-12). `acting-bias` applies only to re-planning an item after an evaluation that deferred; the
 first evaluation is always at the acting point.
 
 ☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in

@@ -1421,6 +1421,15 @@ was given, and so it does not schedule evaluations.
     The rule holds for short caches too, where it acts early: a 5-minute API
     cache gives an acting point about 4 minutes after entry (operator
     decision, 2026-11-11).
+  - **The cap holds in every timing mode** (operator decision, 2026-11-12).
+    Every item is first evaluated within `manager.acting-lifetime` of its
+    entry into the inbox, whatever its `--auto-answer-timing`. `elapsed` and
+    `earliest` already are: neither fires later than the acting point. Under
+    `cache-deadline` the deadline evaluation is used only when it falls no
+    later than the item's acting point; a cache deadline later than that is
+    not waited for, and the item is evaluated at its acting point instead,
+    as under `elapsed`. A deadline that comes later still is evaluated then
+    if the item is still waiting, like any deadline not yet evaluated.
   - After an evaluation that defers, the item is planned again where the
     curve reaches the **deciding bias**, `manager.acting-bias` (default
     **`0.5`**, 2 hours on the default curve; operator decision, 2026-11-11:

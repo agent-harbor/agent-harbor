@@ -795,8 +795,13 @@ decision, 2026-11-10):
 | Value            | Evaluated                                                                                                                                                                                       |
 | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `elapsed`        | At `time-to-answer` after the item entered the inbox, or when an explicit autonomy curve schedules it ([answering timeline](Agent-Question-Automation.md#the-answering-timeline)). The default. |
-| `cache-deadline` | At `deadline − fire margin` if the user has not answered by then; otherwise as `elapsed`.                                                                                                       |
+| `cache-deadline` | At `deadline − fire margin` if the user has not answered by then and that is no later than the acting point; otherwise as `elapsed`.                                                            |
 | `earliest`       | At whichever of the two comes first.                                                                                                                                                            |
+
+In every mode the item's first evaluation comes no later than its acting point,
+within `manager.acting-lifetime` of its entry (operator decision, 2026-11-12;
+[Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler)):
+a cache deadline later than that is not waited for.
 
 The cache deadline is used only when the session is `warm`, the confidence is
 `exact` or `estimated`, and the stake is at least `boost-threshold`. On other
