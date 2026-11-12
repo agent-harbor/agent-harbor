@@ -302,7 +302,9 @@ For a local launch, native discovery is fail-closed and requires all of:
      (another start time) or an entry of another PID domain names nobody;
    - **Codex** (Linux): the process that holds the rollout open
      (`/proc/<pid>/fd`); Codex keeps its rollout open while it runs (observed
-     in 0.154 and 0.162);
+     in 0.154 and 0.162). This map names the child only: recorders hold a
+     candidate open too while they check it, so a rollout no process of the
+     child holds is unmapped, never another's;
    - **every other agent** (Gemini, Qwen, Copilot, Goose, OpenCode, Grok,
      AntiGravity), and Codex elsewhere: none.
 
