@@ -293,7 +293,8 @@ pub enum DormantEnd {
     /// `stopped`.
     Stopped,
     /// The run's execution was lost without anyone deciding it (the launch
-    /// lost its terminal): `interrupted`.
+    /// lost its terminal, or received a `SIGTERM`: a reboot or a logout):
+    /// `interrupted`.
     Interrupted,
 }
 

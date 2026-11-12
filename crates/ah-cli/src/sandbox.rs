@@ -8844,9 +8844,11 @@ mod tests {
     /// its launch registered, by the rule every re-run site shares
     /// (`crate::agent::launch_wait::RerunOutcome`): the relaunched command's
     /// code or signal is the wait status the launch ends by, and only a stop
-    /// this launch was sent (and terminated the scope with) is a stop — the
-    /// relaunched copy dying by a signal of its own lost its execution and is
-    /// `interrupted` (NI-OD5), as the recorder reads the same death.
+    /// signal this launch was sent (and terminated the scope with) is a stop
+    /// — the relaunched copy dying by a signal of its own lost its execution
+    /// and is `interrupted` (NI-OD5), as the recorder reads the same death,
+    /// and so does a `SIGTERM` this launch was sent (a reboot or a logout,
+    /// NI-M7 (1)).
     ///
     /// @tag inbox-prioritization
     /// @tag unit
@@ -8879,11 +8881,20 @@ mod tests {
                 None,
                 AdoptedRunEnd::Interrupted,
             ),
+            // NI-M7 (1): a `SIGTERM` (a reboot, a logout) is a lost
+            // execution; the sandbox's `SIGQUIT` and a `SIGINT` are stops.
             (
                 RelaunchEnded::Stopped(libc::SIGTERM),
                 Some(libc::SIGTERM),
                 None,
                 Some(libc::SIGTERM),
+                AdoptedRunEnd::Interrupted,
+            ),
+            (
+                RelaunchEnded::Stopped(libc::SIGQUIT),
+                Some(libc::SIGQUIT),
+                None,
+                Some(libc::SIGQUIT),
                 AdoptedRunEnd::Stopped,
             ),
         ] {

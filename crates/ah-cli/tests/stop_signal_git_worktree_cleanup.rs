@@ -291,7 +291,36 @@ fn session_status(home: &Path, session_id: &str) -> Option<String> {
 /// @spec specs/FS-Snapshots/FS-Snapshots-Overview.md#operational-notes
 #[test]
 fn a_stop_signal_before_spawn_removes_the_git_worktree() {
-    let mut s = Scratch::new("a_stop_signal_before_spawn_removes_the_git_worktree");
+    stop_before_spawn(
+        "a_stop_signal_before_spawn_removes_the_git_worktree",
+        libc::SIGINT,
+        "stopped",
+    );
+}
+
+/// NI-M7 (1): the same launch, held in the same window, receives a
+/// `SIGTERM` instead, as a reboot or a logout sends one. A launch cannot
+/// tell that from any other `SIGTERM`, so it settles its row `interrupted`
+/// (a lost execution, which the supervisor's recovery resumes), not
+/// `stopped`; it still ends by the signal and removes its worktree. (A
+/// deliberate stop keeps its `stopped` on the row: see
+/// `crate::detach`'s `test_ni_m7_1_a_launchs_interrupted_keeps_an_operators_stop`.)
+///
+/// @tag session-lifecycle
+/// @tag integration
+/// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+#[test]
+fn test_ni_m7_1_a_sigterm_before_spawn_interrupts_the_launchs_row() {
+    stop_before_spawn(
+        "test_ni_m7_1_a_sigterm_before_spawn_interrupts_the_launchs_row",
+        libc::SIGTERM,
+        "interrupted",
+    );
+}
+
+/// Path 1 with `signal`, which must settle the launch's row as `expected`.
+fn stop_before_spawn(test: &str, signal: libc::c_int, expected: &str) {
+    let mut s = Scratch::new(test);
     let agent = s.dir.path().join("bin").join("claude");
     std::fs::write(
         &agent,
@@ -312,7 +341,7 @@ fn a_stop_signal_before_spawn_removes_the_git_worktree() {
     std::fs::create_dir_all(&socket_dir).expect("socket dir");
     let socket =
         ah_core::task_manager_wire::portable_socket_path_in(&socket_dir, "task-manager.sock");
-    let session_id = format!("stop-before-spawn-{}", std::process::id());
+    let session_id = format!("stop-before-spawn-{signal}-{}", std::process::id());
     let release = s.dir.path().join("release-the-launch");
     let held = {
         let mut held = release.clone().into_os_string();
@@ -366,16 +395,16 @@ fn a_stop_signal_before_spawn_removes_the_git_worktree() {
         ));
     }
 
-    let status = s.stop(&mut child, libc::SIGINT);
+    let status = s.stop(&mut child, signal);
     let row = session_status(&s.home(), &session_id);
     s.note(format!("session row: {row:?}"));
-    if row.as_deref() != Some("stopped") {
+    if row.as_deref() != Some(expected) {
         s.fail(format!(
-            "the launch must have handled the signal itself and settled its row `stopped` \
-             (the path under test); the row reads {row:?}"
+            "the launch must have handled signal {signal} itself and settled its row \
+             `{expected}` (the path under test); the row reads {row:?}"
         ));
     }
-    s.assert_stopped_without_its_worktree(status, libc::SIGINT);
+    s.assert_stopped_without_its_worktree(status, signal);
 }
 
 /// Whether this host can run a transient user scope, which `ah sandbox`

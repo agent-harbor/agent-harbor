@@ -2451,6 +2451,26 @@ fn session_activity_for_status(
     activity
 }
 
+/// Whether the recording's latest status, `summary`, is the `interrupted` a
+/// recorder reports after an operator's stop the row holds (`persisted`
+/// `stopped` or `cancelled`), which must not relabel that stop.
+///
+/// A daemon that stops or cancels a session whose launch it signals writes
+/// the row before the recorder exits: `stopping`, then `stopped` or
+/// `cancelled`. The recorder reads the stop's `SIGTERM` as a lost execution,
+/// because it cannot tell it from a reboot's, so its `interrupted` lands in
+/// the recording after the row's end. The row's stop is the operator's
+/// (`specs/Session-Activity-States.md` § How an execution ends, decision 1).
+/// Both statuses are dormant: a resumed session's row reads `running` again,
+/// so a later loss of a resumed execution is not hidden by this.
+fn summary_interrupted_echoes_an_operators_stop(
+    persisted: &SessionStatus,
+    summary: Option<&SessionStatus>,
+) -> bool {
+    matches!(persisted, SessionStatus::Stopped | SessionStatus::Cancelled)
+        && summary == Some(&SessionStatus::Interrupted)
+}
+
 fn reconcile_session_with_event_summary(
     session: &mut Session,
     summary: &LegacySessionEventSummary,
@@ -2496,7 +2516,8 @@ fn reconcile_session_with_event_summary_and_recorders(
     let summary_status_is_newer_than_persisted_terminal = persisted_status_was_terminal
         && summary
             .status_at
-            .is_some_and(|status_at| session.ended_at.is_none_or(|ended_at| status_at > ended_at));
+            .is_some_and(|status_at| session.ended_at.is_none_or(|ended_at| status_at > ended_at))
+        && !summary_interrupted_echoes_an_operators_stop(&session.status, summary.status.as_ref());
     let mut adopted_summary_status = false;
     if !persisted_status_was_terminal || summary_status_is_newer_than_persisted_terminal {
         if let Some(status) = summary.status.clone() {
@@ -17045,6 +17066,47 @@ mod tests {
                 "{status:?}"
             );
             assert_eq!(session.activity.awaiting_input, awaiting, "{status:?}");
+        }
+    }
+
+    /// NI-M7 (1): the daemon's stop of a session whose launch it signals
+    /// writes the row `stopped` (or `cancelled`) before the recorder exits;
+    /// the recorder reads the `SIGTERM` as a lost execution and records
+    /// `interrupted` after the row's end. The session view keeps the
+    /// operator's stop. A newer `interrupted` still decides over a row that
+    /// reads an outcome (a stale row), and over a running one.
+    ///
+    /// @tag session-lifecycle
+    /// @tag unit
+    /// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_ni_m7_1_a_recorders_interrupted_does_not_relabel_an_operators_stop() {
+        let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let row_end = DateTime::from_timestamp(1_800_000_010, 0).unwrap();
+        let events = [
+            SessionEvent::status(SessionStatus::Running, 1_800_000_001_000),
+            SessionEvent::status(SessionStatus::Interrupted, 1_800_000_011_000),
+        ];
+        for (row, expected) in [
+            (SessionStatus::Stopped, SessionStatus::Stopped),
+            (SessionStatus::Cancelled, SessionStatus::Cancelled),
+            (SessionStatus::Completed, SessionStatus::Interrupted),
+            (SessionStatus::Running, SessionStatus::Interrupted),
+        ] {
+            let mut session = test_session("stopped-by-operator", row.clone(), start);
+            if row.is_terminal() {
+                session.ended_at = Some(row_end);
+            }
+            reconcile_session_with_event_summary(
+                &mut session,
+                &legacy_session_summary_from_events(&events),
+                AgentConfigAuthority::Persisted,
+            );
+            assert_eq!(session.status, expected, "a row reading {row:?}");
+            if row.is_terminal() && expected == row {
+                assert_eq!(session.ended_at, Some(row_end), "{row:?} keeps its end");
+            }
         }
     }
 

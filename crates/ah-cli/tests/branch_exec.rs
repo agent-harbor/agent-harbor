@@ -2585,7 +2585,9 @@ impl RecordedLaunchState {
         loop {
             let read = self.row(session_id);
             if let Some((level, status)) = &read {
-                if ["completed", "failed", "cancelled", "stopped"].contains(&status.as_str()) {
+                if ["completed", "failed", "cancelled", "stopped", "interrupted"]
+                    .contains(&status.as_str())
+                {
                     log.note(&format!("row {session_id}: {read:?}"));
                     return (level.clone(), status.clone());
                 }
@@ -3007,7 +3009,9 @@ fn expected_status(ending: AgentEnding) -> &'static str {
     match ending {
         AgentEnding::Exits(0) => "completed",
         AgentEnding::Exits(_) => "failed",
-        AgentEnding::Sigterm => "stopped",
+        // NI-M7 (1): a `SIGTERM` is a reboot's or a logout's as far as the
+        // launch can tell, a lost execution.
+        AgentEnding::Sigterm => "interrupted",
     }
 }
 
@@ -3088,22 +3092,24 @@ fn argv_of(pid: u32) -> Vec<String> {
 }
 
 /// **A recorder-wrapped launch that re-runs itself inside a branch view and
-/// is sent `SIGTERM` settles its row `stopped`.**
+/// is sent `SIGTERM` settles its row `interrupted`.**
 ///
 /// The staged launch of [`a_recorded_launch_rerun_in_a_branch_view_settles_completed`],
 /// with an agent that traps `SIGTERM` and exits 7. `SIGTERM` to the launch the
 /// recorder started (the `ah claude` outside the view): the launch passes it
 /// on to its re-run (the agent receives it once), ends with the agent's 7 (the
 /// recorder reports `Process exited with non-zero status: 7` and exits 1),
-/// and the row reads `stopped` — the launch was told to stop, although the
-/// agent's own code does not say so — while the daemon that ran is the same
-/// live process.
+/// and the row reads `interrupted` — the launch cannot tell that `SIGTERM`
+/// from a reboot's or a logout's, so it is a lost execution
+/// (`specs/Session-Activity-States.md` § How an execution ends, decision 1),
+/// although the agent's own code does not say so — while the daemon that ran
+/// is the same live process.
 ///
 /// @tag inbox-prioritization
 /// @tag integration
 /// @spec specs/CLI/server.md#signals-and-exit-status
 #[test]
-fn a_recorded_launch_rerun_in_a_branch_view_settles_stopped_on_sigterm() -> anyhow::Result<()> {
+fn a_recorded_launch_rerun_in_a_branch_view_settles_interrupted_on_sigterm() -> anyhow::Result<()> {
     require_unshare!();
     staged_recorded_run("recorded-view-rerun-sigterm", AgentEnding::Sigterm)?;
     Ok(())
@@ -3279,8 +3285,8 @@ fn a_recorded_launch_in_its_own_zfs_clone_settles_failed() -> anyhow::Result<()>
 
 /// The same with an agent that traps `SIGTERM` and exits 7, and `SIGTERM` to
 /// the launch the recorder started: the agent receives it once, the recorder
-/// reports the 7 and exits 1, the row reads `stopped`, and the daemon is the
-/// same live process.
+/// reports the 7 and exits 1, the row reads `interrupted` (NI-M7 (1)), and
+/// the daemon is the same live process.
 ///
 /// @tag inbox-prioritization
 /// @tag integration
@@ -3288,7 +3294,7 @@ fn a_recorded_launch_in_its_own_zfs_clone_settles_failed() -> anyhow::Result<()>
 /// @spec specs/CLI/server.md#signals-and-exit-status
 #[test]
 #[serial_test::file_serial(zfs_snapshot_lifecycle)]
-fn a_recorded_launch_in_its_own_zfs_clone_settles_stopped_on_sigterm() -> anyhow::Result<()> {
+fn a_recorded_launch_in_its_own_zfs_clone_settles_interrupted_on_sigterm() -> anyhow::Result<()> {
     zfs_run_or_skip!(zfs_recorded_run(
         "recorded_zfs_sigterm",
         &["--fs-snapshots", "zfs", "--working-copy", "cow-overlay"],
