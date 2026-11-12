@@ -210,3 +210,74 @@
     store directly, and a browser that cannot decrypt rows drops them on load,
     as Playwright's Chromium did here. Which command ran that session is not
     known.
+  - Observed on m4 on 2026-11-12 at about 18:37 local (16:37Z): a writer
+    that can open the same managed store. It is a candidate for the
+    2026-11-07 session above. That is not confirmed, and it is also a risk to
+    any re-import.
+    - Two Playwright MCP servers were running, =npm exec
+      @playwright/mcp@latest= as PIDs 7330 (with its =node= child 10430)
+      and 18987. Each is the child of an interactive =claude= session whose
+      working directory is an agent-harbor checkout, so these are other Claude
+      sessions' MCP tools. Both were started with:
+      #+begin_example
+      --browser chromium --executable-path /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir ~/Library/Application Support/agent-browser-profiles/default/browsers/chromium
+      #+end_example
+      That is the managed =default= store that the voice path and =ah ask=
+      use. No browser was running on it at that moment. At 20:04 local, six
+      such MCP servers were running with the same arguments, still with no
+      browser on the store. The oldest of them started on 2026-11-10 at
+      02:40 local, so none of them was running on 2026-11-07.
+    - The configuration comes from this repository, not from the user's
+      dotfiles. =.mcp.json= declares =mcpServers.playwright= as =bash
+      scripts/playwright-mcp-server.sh=. On macOS that script's =find_chrome=
+      prefers the system Google Chrome. Unless =PLAYWRIGHT_USER_DATA_DIR= is
+      set, it passes =--user-data-dir= as
+      =agent-browser-profiles/${AGENT_BROWSER_PROFILE:-default}/browsers/chromium=
+      (since 0533895a3, 2026-04-22; unchanged on origin/agents @ 572fa6b377).
+      So any Claude session started in an agent-harbor checkout can launch
+      Chrome on the managed =default= profile when it uses the Playwright
+      MCP tool. The dotfiles' own wrapper (=bin/ai=, =setup_claude_mcp_config=
+      and =setup_codex_mcp_config_args=) registers =@playwright/mcp@latest=
+      with no profile arguments. The only reference to the store in the
+      dotfiles is the =syncAgentHarborCredentials= activation in
+      =modules/home-manager/programs/ai-agents.nix=, which edits
+      =default/browsers/chromium/Cookies= with =sqlite3= after =ah
+      credentials pull=. Its log on m4
+      (=~/.local/state/agent-harbor/credentials-pull.log=) records no run on
+      2026-11-07: the nearest runs are 2026-11-06 22:04 and 2026-11-08 04:24
+      local.
+    - Which key that Chrome encrypts with is inferred from the code, not
+      measured. In the installed MCP (=@playwright/mcp= 0.0.85 with
+      playwright-core 1.66.0-alpha-2026-11-09, from the npx cache),
+      =createPersistentBrowser= replaces =ignoreDefaultArgs= with
+      =--disable-extensions= alone. Chrome therefore still gets Playwright's
+      default =chromiumSwitches=, which include =--password-store=basic= and
+      =--use-mock-keychain=. So it would use the mock keychain, not the
+      "Chrome Safe Storage" item. Either way it cannot decrypt the 137 rows
+      encrypted with the everyday Chrome's key, or rows that the Electron
+      engine encrypted with its own app's key, and Chromium drops rows it
+      cannot decrypt when it loads the store. A later MCP launch can therefore
+      purge the rows that a re-import has just written, and any rows it then
+      writes are encrypted with its own key. One
+      inference cuts against it being the 2026-11-07 writer: a macOS Chromium
+      that has a key (the mock one included) writes =v10= rows, not the 20
+      plaintext rows that session left.
+    - Expected: Not specified. Proposed: the spec should state whether
+      development tools such as this repository's Playwright MCP may open a
+      managed profile. If they may not, =scripts/playwright-mcp-server.sh=
+      could default to a profile of its own; =AGENT_BROWSER_PROFILE= and
+      =PLAYWRIGHT_USER_DATA_DIR= already select one. That spec change needs a
+      human's approval. =specs/Agent-Browsers/Agent-Browser-Profiles.md= says
+      only that "the same profile name can be referenced by multiple
+      applications" (Scope), that =browsers/= is the "Playwright persistent
+      context userDataDir" (Directory Layout), and that Electron-based
+      automation "MAY use =<profile>/browsers/chromium=" (Directory Layout,
+      Notes). It does not say which processes may launch a browser on a
+      managed profile, or with which macOS keychain.
+    - Evidence: =ps -o pid,ppid,lstart,command= and =lsof -d cwd= for those
+      PIDs on m4; =.mcp.json= and =scripts/playwright-mcp-server.sh= on
+      origin/agents @ 572fa6b377; =chromiumSwitches= and
+      =createPersistentBrowser= in
+      =~/.npm/_npx/9833c18b2d85bc59/node_modules/playwright-core/lib/coreBundle.js=;
+      =grep -rn -e agent-browser-profiles -e playwright/mcp -e user-data-dir=
+      in =~/dotfiles= @ 87a8775.
