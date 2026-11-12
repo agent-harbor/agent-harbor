@@ -9,6 +9,7 @@
 //! images, or Lima instance images without teaching higher layers provider
 //! specific command lines or filesystem layouts.
 
+use ah_process_output::ReliableOutput;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs;
@@ -220,7 +221,7 @@ impl ImageCommandRunner for SystemImageCommandRunner {
     fn run(&self, program: &str, args: &[String]) -> Result<ImageCommandOutput> {
         let output = Command::new(program)
             .args(args)
-            .output()
+            .reliable_output()
             .with_context(|| format!("spawn {program}"))?;
         Ok(ImageCommandOutput {
             status_code: output.status.code().unwrap_or(-1),

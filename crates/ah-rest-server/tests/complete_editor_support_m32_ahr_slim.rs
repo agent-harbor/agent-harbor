@@ -1,6 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ah_process_output::ReliableOutput;
 use std::{
     fs::{self, File, metadata},
     io::Write,
@@ -114,7 +115,7 @@ async fn wait_for_health(base_url: &str) {
 }
 
 fn run_git(workspace: &Path, args: &[&str]) -> anyhow::Result<()> {
-    let output = Command::new("git").arg("-C").arg(workspace).args(args).output()?;
+    let output = Command::new("git").arg("-C").arg(workspace).args(args).reliable_output()?;
     anyhow::ensure!(
         output.status.success(),
         "git {:?} failed: {}",

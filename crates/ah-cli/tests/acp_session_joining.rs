@@ -321,6 +321,7 @@ mod first_exec;
 
 use agent_client_protocol as acp;
 use agent_client_protocol::{Agent, ClientSideConnection};
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 use std::{
@@ -570,7 +571,7 @@ impl acp::Client for RecordingClient {
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
 
-        let output = cmd.output().map_err(|e| {
+        let output = cmd.reliable_output().map_err(|e| {
             let mut err = acp::Error::internal_error();
             err.message = format!("spawn terminal cmd: {e}");
             err

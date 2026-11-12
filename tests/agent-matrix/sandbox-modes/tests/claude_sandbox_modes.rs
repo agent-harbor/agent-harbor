@@ -36,6 +36,7 @@
 //! `(agent, sandbox_mode) ∈ {claude} × {Default, NoSandbox, AllowNetwork}`
 //! plus the UID-anchor cell described above.
 
+use ah_process_output::ReliableOutput;
 use std::process::Command;
 
 #[cfg(unix)]
@@ -203,7 +204,9 @@ fn run_cell_capturing_opt(mode: SandboxMode) -> Option<String> {
         // Suppress ansi escapes that complicate stdout matching.
         .env("NO_COLOR", "1");
 
-    let output = cmd.output().unwrap_or_else(|e| panic!("failed to spawn {:?}: {}", ah_bin, e));
+    let output = cmd
+        .reliable_output()
+        .unwrap_or_else(|e| panic!("failed to spawn {:?}: {}", ah_bin, e));
 
     // The real home is the user's: a host-home launch must not seed it with
     // onboarding state (`.claude.json`) or hooks (`.claude/settings.json`).
@@ -359,7 +362,7 @@ fn shim_contract_self_check() {
         .args(["--print", "--dangerously-skip-permissions", "irrelevant"])
         .env("CLAUDE_CODE_BUBBLEWRAP", "1")
         .env_remove("IS_SANDBOX")
-        .output()
+        .reliable_output()
         .expect("spawn shim");
     assert!(
         with_hint.status.success(),

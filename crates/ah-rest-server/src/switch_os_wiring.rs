@@ -37,6 +37,7 @@
 //! [`crate::dependencies::TaskController`] — so the migrated leader's process is
 //! owned by the same controller every later delivery routes through.
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -235,7 +236,9 @@ fn run_git(cwd: Option<&Path>, args: &[&str]) -> Result<(), String> {
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    let output = command.output().map_err(|error| format!("failed to run git: {error}"))?;
+    let output = command
+        .reliable_output()
+        .map_err(|error| format!("failed to run git: {error}"))?;
     if !output.status.success() {
         return Err(format!(
             "git {args:?} failed: {}",

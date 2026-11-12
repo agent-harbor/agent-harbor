@@ -5,6 +5,7 @@
 //! No provider credentials and no long-lived external daemon are required.
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use ah_rest_api_contract::SessionEvent;
 
 #[path = "common/daemon_stand_in.rs"]
@@ -57,7 +58,7 @@ fn initialize_workspace(workspace: &Path) {
             .arg("-C")
             .arg(workspace)
             .args(args)
-            .output()
+            .reliable_output()
             .unwrap();
         assert!(
             output.status.success(),

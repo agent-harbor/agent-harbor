@@ -67,6 +67,7 @@ ah-notification-routing = { workspace = true }
 # host-allocated Rect (behind experimental.plugins). See specs/Plugin-Framework.md.
 ah-plugin-protocol = { workspace = true }
 ah-proc-contain = { workspace = true }
+ah-process-output = { workspace = true }
 ah-recorder = { workspace = true }
 ah-repo = { workspace = true }
 ah-rest-api-contract = { workspace = true }

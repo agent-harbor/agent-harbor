@@ -73,6 +73,7 @@
 
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::time::Duration;
@@ -142,7 +143,10 @@ fn llm_api_url(agent: AgentType, port: u16) -> String {
 fn init_git_workspace(workspace: &Path) -> Result<()> {
     std::fs::create_dir_all(workspace)?;
     let run = |args: &[&str]| {
-        std::process::Command::new("git").args(args).current_dir(workspace).output()
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(workspace)
+            .reliable_output()
     };
     let git_init = run(&["init"])?;
     if !git_init.status.success() {
@@ -757,7 +761,7 @@ expect:
 /// Resolve `curl`'s absolute path (the in-sandbox script calls it by absolute path
 /// so it does not depend on the guest `PATH`).
 fn curl_abs_path() -> Option<String> {
-    let out = StdCommand::new("sh").arg("-c").arg("command -v curl").output().ok()?;
+    let out = StdCommand::new("sh").arg("-c").arg("command -v curl").reliable_output().ok()?;
     if !out.status.success() {
         return None;
     }

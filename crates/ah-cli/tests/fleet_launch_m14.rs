@@ -53,6 +53,7 @@
 //! Each test writes its own log under `target/test-logs/ah-cli/<suite>/` and
 //! names it (with its size) in every failure message.
 
+use ah_process_output::ReliableOutput;
 #[path = "common/fleet_executor_harness.rs"]
 mod fleet_executor_harness;
 #[path = "common/oss_hub_harness.rs"]
@@ -174,7 +175,7 @@ impl CatalogClient {
         let output = self
             .command(log, label)
             .args(args)
-            .output()
+            .reliable_output()
             .with_context(|| format!("run ah {args:?}"))?;
         let outcome = Outcome {
             success: output.status.success(),
@@ -606,7 +607,7 @@ impl TmuxServer {
             .args(["-L", &socket, "-f", "/dev/null"])
             .args(["new-session", "-d", "-s", "main", "-x", "200", "-y", "60"])
             .stdin(Stdio::null());
-        let output = command.output().context("start the private tmux server")?;
+        let output = command.reliable_output().context("start the private tmux server")?;
         ensure!(
             output.status.success(),
             "the private tmux server did not start: {}; {}",
@@ -636,7 +637,7 @@ impl TmuxServer {
     }
 
     fn run(&self, args: &[&str]) -> Result<String> {
-        let output = self.command().args(args).output().context("run tmux")?;
+        let output = self.command().args(args).reliable_output().context("run tmux")?;
         ensure!(
             output.status.success(),
             "tmux {args:?} failed: {}",
@@ -706,7 +707,11 @@ impl TmuxServer {
 impl Drop for TmuxServer {
     fn drop(&mut self) {
         // Our own private server only (`-L <unique>` under our TMUX_TMPDIR).
-        let killed = self.command().arg("kill-server").output().is_ok_and(|o| o.status.success());
+        let killed = self
+            .command()
+            .arg("kill-server")
+            .reliable_output()
+            .is_ok_and(|o| o.status.success());
         if !killed {
             if let Some(pid) = self.pid {
                 // SAFETY: `kill` takes no pointers; `pid` is the server this
@@ -883,7 +888,7 @@ async fn test_attach_reaches_session_on_daemon_enrolled_executor() -> Result<()>
             .command(log, label)
             .envs(mux_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .args(args)
-            .output()
+            .reliable_output()
             .with_context(|| format!("run ah {args:?}"))?;
         let outcome = Outcome {
             success: output.status.success(),

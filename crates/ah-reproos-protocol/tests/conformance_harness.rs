@@ -26,6 +26,7 @@
 
 mod support;
 
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -48,7 +49,7 @@ fn test_reproos_conformance_harness_passes_agent_v1() {
         .arg("--")
         .arg(provider)
         .current_dir(&work)
-        .output()
+        .reliable_output()
         .unwrap_or_else(|e| panic!("run {}: {e}; {}", harness.display(), log.hint()));
     let stdout = String::from_utf8_lossy(&out.stdout);
     log.line(format!("status={:?}", out.status));

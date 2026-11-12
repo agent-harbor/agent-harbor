@@ -23,6 +23,7 @@ name = "mouse-echo"
 path = "src/tools/mouse_echo.rs"
 
 [dependencies]
+ah-process-output = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 clap = { workspace = true, features = ["derive"] }

@@ -1,0 +1,67 @@
+#+TITLE: Fleet-harness test daemons leak a rootless =podman pause= process per test
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor @ 83a485939f6 (agents), debug =ah= built from it, Linux (nixos-ci-bare-001), rootless podman on PATH
+  :area: crates/ah-cli/tests/common/fleet_connect_harness.rs (=UserHost=), crates/ah-cli/tests/onboard_wizard_e2e.rs, the daemon's container-runtime use
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused ah-cli onboard --test-threads 8= (70
+  tests, all passing) left two =podman pause= processes behind. Before the
+  run there were none whose working directory was in this checkout; after
+  it:
+
+  | pid     | =NEXTEST_TEST_NAME=                       | =XDG_RUNTIME_DIR=                                   |
+  |---------+-------------------------------------------+-----------------------------------------------------|
+  | 3544477 | =e2e_onboard_default_modes_take_effect=   | =~/.aht-a7afedac/run-3029226/.tmplbjxi2/user-run= |
+  | 3547040 | =e2e_onboard_sign_in_enrolls_machine=     | =~/.aht-a7afedac/run-3029226/.tmp9Dpiq8/user-run= |
+
+  Both are =onboard_wizard_e2e= tests built on =fleet_connect_harness=,
+  whose =UserHost= gives each test a private =XDG_RUNTIME_DIR=
+  (=root/user-run=) and starts a real =ah server start= daemon there. Each
+  =podman pause= has the test's environment (=NEXTEST_BINARY_ID=,
+  =AH_TEST_SUITE_RUN_ID=, the isolated =HOME= and =AH_HOME=) and cwd
+  =crates/ah-cli=. Once the test ends it is reparented to the session's
+  subreaper and outlives the run. The temporary home is removed except for
+  =user-run/libpod= and =user-run/containers=, which the pause process holds.
+
+  Rootless podman starts one pause process per user namespace, keyed by
+  =XDG_RUNTIME_DIR= (its pid in =$XDG_RUNTIME_DIR/libpod/tmp/pause.pid=), and
+  never stops it on its own. So every test that runs podman with a fresh
+  runtime directory leaves one behind. On 2026-11-07/08 fm-mgr killed 29 such
+  processes left by this checkout's ah-cli test runs (cwd =crates/ah-cli=),
+  and the host has dozens more from other checkouts' ah-cli runs, some 21
+  days old (=sensitive-data-sources=, =credential-automation=,
+  =credential-acquisition=, =status-bar-q2=).
+
+  Which daemon code path invokes =podman= was not identified.
+  =DevcontainerSessionLauncher::detect= (=crates/ah-cli/src/agent/devcontainer_session_launcher.rs:83=)
+  only resolves it with =which=, so the invocation is elsewhere in the
+  daemon's startup or in a launch the test triggers.
+
+* Expected
+
+  A test leaves no process behind. [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]]
+  § Test-run binding states the goal for daemons: a daemon a test caused
+  does not outlive the test. It does not cover the daemon's own long-lived
+  helpers such as podman's pause process, so for those it is *not
+  specified. Proposed:* either a daemon under the test harness does not
+  start a container runtime it was not asked to use, or the harness (or the
+  daemon's test-home shutdown) stops the pause process recorded in
+  =$XDG_RUNTIME_DIR/libpod/tmp/pause.pid= before the runtime directory is
+  removed. =scripts/check-test-daemons.sh= could flag a surviving
+  =podman pause= whose environment carries the run's
+  =AH_TEST_SUITE_RUN_ID=, as it does for daemons.
+
+* Reproduce
+
+  #+begin_src sh
+  just test-rust-package-focused ah-cli -E 'binary(onboard_wizard_e2e)' --test-threads 8
+  for p in $(pgrep -u "$(id -u)" -f '^podman'); do
+    tr '\0' '\n' < /proc/$p/environ | grep -E '^NEXTEST_TEST_NAME=|^AH_TEST_SUITE_RUN_ID='
+  done
+  #+end_src

@@ -9,7 +9,8 @@ a loaded host. On a busy branch another session often lands a push while the
 gate runs; the remote then rejects ours, the session merges or rebases onto
 the new tip, and the retry used to lint the whole workspace again although the
 tree it had checked passed and only the incoming change was new. This script
-remembers passing runs and uses them to narrow the retry:
+remembers passing runs, uses them to skip what needs no lint, and says what a
+push reaches:
 
 1. A push of a tree that already passed with the same lint inputs (``key``)
    lints nothing.
@@ -18,12 +19,23 @@ remembers passing runs and uses them to narrow the retry:
    (``git merge-tree --write-tree <passed> <remote>`` yields
    ``HEAD^{tree}``), which covers a merge and a rebase that needed no hand
    edits, also when the remote moved again after the fetch (prek then
-   reports an older base as the remote tip), lints the packages the difference from the passed
-   tree touches, plus their reverse dependencies: the commit-scoped selection
-   of scripts/hooks/clippy-scope.py, with its whole-workspace fallbacks,
-   applied to that difference, widened by the packages that compile a changed
-   non-Rust file (see ``compile_time_readers``), which that selection, made
-   for ``.rs`` and ``Cargo.toml`` paths, never sees.
+   reports an older base as the remote tip), lints nothing when the
+   difference from the passed tree reaches no package, and otherwise the
+   whole workspace, after naming the packages it reaches: those it touches
+   plus their reverse dependencies, the commit-scoped selection of
+   scripts/hooks/clippy-scope.py, with its whole-workspace fallbacks,
+   applied to that difference, widened by the packages that compile a
+   changed non-Rust file (see ``compile_time_readers``), which that
+   selection, made for ``.rs`` and ``Cargo.toml`` paths, never sees.
+   Linting those packages alone (``-p`` each) was slower (issue #688): with
+   ``--no-deps``, cargo builds the members outside the list as plain
+   dependencies, with features unified over the list, which the whole
+   workspace runs never left in the target directory. A retry reaching 35
+   members took 1233 s and 1960 s that way on a warm target directory, where
+   ``--workspace`` re-checked the same 35 in 582 s. ``--workspace`` re-checks
+   the crates whose files changed on disk: after a merge, those the incoming
+   change reaches; after a rebase, which writes our changed files again,
+   ours and their dependents too.
 3. Anything else lints the whole workspace, unless the push changes no file
    a workspace member compiles: the difference between the remote tip prek
    reports (``PRE_COMMIT_FROM_REF``) and the pushed commit, read the same way
@@ -33,24 +45,19 @@ remembers passing runs and uses them to narrow the retry:
    push (``always_run``): the ``files`` pattern it once had saw only ``.rs``
    and Cargo paths, so a push that changed only a file a crate compiles
    (``include_str!``, a build script's input) or only deleted a source was
-   never linted. A push whose change does reach a member, and that touches
-   (adds, changes or deletes) a path the ``files`` pattern matched
-   (``RUST_PATH``), lints the whole workspace as before; one that touches
-   none, so only non-Rust files a member compiles, lints the members that
-   selection names, plus their reverse dependencies, or the whole workspace
-   when the selection falls back to it. That narrowed run checks part of
-   the tree, so it is recorded only when the remote tip's tree is itself a
-   recorded pass. A change to the hook configuration or to a script the
-   hook entry runs (``HOOK_INPUTS``) selects the whole workspace wherever a
-   change is read (here and in 2): no crate compiles those files, yet they
-   decide what clippy checks and how.
+   never linted. A push whose change does reach a member lints the whole
+   workspace, naming the members it reaches. A change to the hook
+   configuration or to a script the hook entry runs (``HOOK_INPUTS``)
+   selects the whole workspace wherever a change is read (here and in 2):
+   no crate compiles those files, yet they decide what clippy checks and
+   how.
 
 When ``cargo metadata`` fails, the plan is the whole workspace, unrecorded,
 and the gate prints one line saying what to do: the command that checks out
 the submodule cargo could not read (``git submodule update --init
 platform``), or cargo's first error line.
 
-Only a push narrows: the hook outside ``git push`` (CI runs it with
+Only a push skips: the hook outside ``git push`` (CI runs it with
 ``prek run --all-files --hook-stage pre-push``) always lints the whole
 workspace, and in CI (``GITHUB_ACTIONS`` set; the dev shell exports ``CI=1``
 on every host, so ``CI`` cannot tell) nothing is read or written.
@@ -86,8 +93,8 @@ The cache lives in the repository's common git directory
 (``$(git rev-parse --git-common-dir)/ah-clippy-push-gate``), shared by every
 worktree: an entry is addressed by its full key plus tree, with the checkout
 path normalised out, so a pass recorded in one worktree is equally valid in
-another, and the reviewer's or a sibling worktree's pass narrows this one's
-retry. Entries are written whole to a temporary file and renamed into place,
+another, and the reviewer's or a sibling worktree's pass lets this one's
+retry skip. Entries are written whole to a temporary file and renamed into place,
 so concurrent writers never expose a partial entry. An entry that does not
 parse, whose digest or file name does not match its content, or whose key or
 format differs is a miss; so is an unreadable directory. Nothing but a
@@ -95,8 +102,13 @@ successful lint writes an entry. An entry older than ``MAX_AGE_SECONDS``
 (by the time it records) is a miss and is pruned, and at most
 ``MAX_ENTRIES`` are kept, the oldest dropped first.
 
-Usage, from the hook entry::
+A push the remote has moved past is refused before any of this: the
+`remote-tip-current` hook, the first pre-push hook, runs ``remote-tip``
+(see ``remote_moved``).
 
+Usage, from the hook entries::
+
+    clippy-push-gate.py remote-tip
     clippy-push-gate.py plan [--features=F] [--exclude P ...] -- MODE [ARGS...]
     clippy-push-gate.py record --token TOKEN [--features=F] [--exclude P ...] -- MODE [ARGS...]
     clippy-push-gate.py outcome --status S --seconds T -- CARGO_PACKAGE_ARGS...
@@ -113,7 +125,8 @@ push also goes to the push's report, which ``report`` (the verbose
 `clippy-push-gate-report` hook) prints and removes, since prek hides the
 output of a passing `clippy-workspace` (see ``_start_report``).
 ``warn-stale-submodules`` prints the stale-submodule warning, or nothing, and
-always exits 0.
+always exits 0. ``remote-tip`` exits 1, saying why, when the push will be
+rejected because the remote branch moved, and 0 otherwise.
 """
 
 from __future__ import annotations
@@ -996,16 +1009,6 @@ def incoming_selection(passed_tree: str, tree: str, excludes: list[str]):
     return paths, scope.narrowed(widened, packages, excludes, (*selection.reasons, *extra_reasons))
 
 
-#: The paths the hook's ``files`` pattern used to match (the pre-commit
-#: ``clippy`` hook still has it): Rust sources, Cargo files and the inputs
-#: clippy-scope.py treats as global. A push touching none of them changes
-#: only non-Rust files, which lint narrowed (see ``plan``).
-RUST_PATH = re.compile(
-    r"(\.rs|(^|/)Cargo\.toml|^Cargo\.lock|^\.cargo/config(\.toml)?|^\.?clippy\.toml|^rust-toolchain(\.toml)?"
-    r"|^scripts/rustc-workspace-wrapper\.sh|^scripts/hooks/clippy-scope\.py)$"
-)
-
-
 @dataclass(frozen=True)
 class PushedChange:
     """What the push changes: from the remote tip prek reports to the pushed commit."""
@@ -1133,40 +1136,116 @@ def plan(mode_args: list[str], features: str, excludes: list[str]) -> str:
             cache.store(key, tree, head)
             return "skip"
         if selection.mode == "packages":
-            _log(f"linting {len(selection.packages)} package(s)")
-            return f"{token} {' '.join(selection.cargo_args(excludes))}"
+            _log_reach("the merge's change", selection.packages)
         return f"{token} {whole}"
-    narrowed = _narrow_non_rust_push(change, cache, key, token, excludes)
-    if narrowed is not None:
-        return narrowed
     _log("no passing commit merges cleanly with the remote tip or a parent into this tree -> whole workspace")
+    if change is not None and change.selection.mode == "packages":
+        for reason in change.selection.reasons:
+            _log(f"clippy-scope: {reason}")
+        _log_reach("the push", change.selection.packages)
     return f"{token} {whole}"
 
 
-def _narrow_non_rust_push(change: PushedChange | None, cache: Cache, key: dict[str, Any], token: str, excludes: list[str]) -> str | None:
-    """The plan for a push that changes only non-Rust files members compile, or None.
+#: How many of the packages a change reaches ``_log_reach`` names.
+_REACH_NAMED = 12
 
-    Lints the members the push's selection names (with their reverse
-    dependencies; its whole-workspace fallbacks, a submodule bump among
-    them, give None). Such a run checks part of the tree, so it is recorded
-    only when the remote tip's tree already passed with this key: then the
-    two together cover the pushed tree, as on the merge path.
+
+def _log_reach(what: str, packages: tuple[str, ...]) -> None:
+    """Says which packages ``what`` reaches, which the whole workspace lint re-checks.
+
+    The lint is not narrowed to them (see rule 2 of the module docstring):
+    on the target directory a whole workspace run left, cargo re-checks
+    only the members whose files changed on disk.
     """
 
-    if change is None or change.selection.mode != "packages":
+    names = sorted(packages)
+    listed = ", ".join(names[:_REACH_NAMED]) + (", ..." if len(names) > _REACH_NAMED else "")
+    _log(f"{what} reaches {len(names)} package(s): {listed} -> whole workspace")
+
+
+#: How long ``remote_moved`` waits for the remote to list its branch.
+_LS_REMOTE_TIMEOUT_SECONDS = 60
+_ZERO_OID = re.compile(r"^0+$")
+
+
+def remote_moved() -> str | None:
+    """Why the remote will reject this push whatever the hooks find, or None.
+
+    git runs the pre-push hook before it sends anything, also for a branch the
+    remote moved since our last fetch: the remote's tip is then not in this
+    clone and git, unforced, rejects the push ("fetch first") only after the
+    hooks ran, the whole workspace lint among them (issue #688). prek then
+    reports the base of our oldest commit no remote-tracking branch holds as
+    ``PRE_COMMIT_FROM_REF``, never the remote's tip, which it reports only
+    when this clone has it. A branch that moves after git read it rejects the
+    push as well (the remote's "cannot lock ref").
+
+    So the push will be rejected when the remote's tip, listed now, is not
+    ``PRE_COMMIT_FROM_REF``. Nor when it is, but only because prek's own
+    check for the tip (``git cat-file -e``) fetched it: in a partial clone
+    whose promisor remote (the workspace's `repro-pool`) has the commit,
+    that check fetches it, and git, which looked before, still rejects the
+    push. So the tip must also be in the pushed commit's history, or be our
+    remote-tracking branch for it, which only a fetch or a push moves. A
+    forced push over a tip we fetched or pushed therefore goes through; one
+    over a tip this clone never fetched does not, and skips the hook by
+    name (``SKIP``). A new branch, or a remote that cannot be read, is let
+    through: the push itself then says what is wrong. prek runs the hooks
+    for the first ref of a push only, so another ref of the same push is
+    not checked.
+    """
+
+    pushed = os.environ.get("PRE_COMMIT_TO_REF")
+    branch = os.environ.get("PRE_COMMIT_REMOTE_BRANCH")
+    # The URL is the one the push uses (a remote's `pushurl`, if it has one).
+    remote = os.environ.get("PRE_COMMIT_REMOTE_URL") or os.environ.get("PRE_COMMIT_REMOTE_NAME")
+    if not pushed or _ZERO_OID.match(pushed) or not branch or not remote:
         return None
-    touched = [path for path in change.paths if RUST_PATH.search(path)]
-    if touched:
-        _log(f"the push touches Rust or Cargo paths ({', '.join(touched[:3])}{', ...' if len(touched) > 3 else ''}) -> not narrowed")
+    try:
+        listed = subprocess.run(
+            ["git", "ls-remote", "--", remote, branch],
+            capture_output=True,
+            timeout=_LS_REMOTE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        _log(f"cannot read {branch} on {remote} within {_LS_REMOTE_TIMEOUT_SECONDS} s -> not checked")
         return None
-    for reason in change.selection.reasons:
-        _log(f"clippy-scope: {reason}")
-    base_passed = cache.lookup(key, change.remote_tree) is not None
-    _log(
-        f"the push changes only non-Rust files members compile: linting {len(change.selection.packages)} package(s), "
-        + ("recorded (the remote tip's tree passed)" if base_passed else "not recorded (the remote tip's tree is not a recorded pass)")
+    if listed.returncode != 0:
+        error = listed.stderr.decode("utf-8", "replace").strip().splitlines()
+        _log(f"cannot read {branch} on {remote} ({error[-1] if error else f'exit {listed.returncode}'}) -> not checked")
+        return None
+    # A pattern matches a ref whose name ends with it; only the branch itself counts.
+    tips = [
+        sha
+        for sha, _, name in (line.partition("\t") for line in listed.stdout.decode("utf-8", "replace").splitlines())
+        if name == branch
+    ]
+    if not tips:
+        return None
+    tip = tips[0]
+    remote_name = os.environ.get("PRE_COMMIT_REMOTE_NAME") or remote
+    short = branch.removeprefix("refs/heads/")
+    tracking = _commit(f"refs/remotes/{remote_name}/{short}") if branch.startswith("refs/heads/") else None
+    if tip == os.environ.get("PRE_COMMIT_FROM_REF"):
+        if tip == tracking or _git("merge-base", "--is-ancestor", tip, pushed, check=False).returncode == 0:
+            return None
+        moved = "a commit this clone had not fetched (it moved since your last fetch)"
+    elif _commit(tip) is None:
+        moved = "a commit this clone has not fetched (it moved since your last fetch)"
+    else:
+        moved = "not the commit git read when this push started (it moved since git read it)"
+    advice = (
+        f"    git fetch {remote_name} && git rebase {remote_name}/{short}"
+        if tracking is not None
+        else f"    git fetch {remote_name} {branch} && git rebase FETCH_HEAD"
     )
-    return f"{token if base_passed else '-'} {' '.join(change.selection.cargo_args(excludes))}"
+    return (
+        f"{remote_name} {branch} is at {tip[:12]}, {moved}, so the remote will reject this push.\n"
+        "Nothing was linted. Fetch, then rebase or merge, and push again:\n"
+        f"{advice}\n"
+        "To force-push over that commit on purpose: SKIP=remote-tip-current git push --force ..."
+    )
 
 
 def record(token: str, mode_args: list[str], features: str, excludes: list[str]) -> None:
@@ -1187,7 +1266,9 @@ def record(token: str, mode_args: list[str], features: str, excludes: list[str])
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("action", choices=("plan", "record", "outcome", "report", "warn-stale-submodules"))
+    parser.add_argument(
+        "action", choices=("remote-tip", "plan", "record", "outcome", "report", "warn-stale-submodules")
+    )
     parser.add_argument("--token", help="record: the token `plan` printed")
     parser.add_argument("--status", type=int, default=0, help="outcome: clippy's exit status")
     parser.add_argument("--seconds", type=int, default=0, help="outcome: how long clippy ran")
@@ -1203,6 +1284,17 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as error:  # noqa: BLE001 - a warning must never stop a push
             _log(f"cannot compare the submodule checkouts with HEAD ({type(error).__name__}: {error})")
         return 0
+    if args.action == "remote-tip":
+        try:
+            reason = remote_moved()
+        except Exception as error:  # noqa: BLE001 - only a push known to be lost is stopped
+            _log(f"cannot compare the remote's tip with the pushed range ({type(error).__name__}: {error})")
+            return 0
+        if reason is None:
+            return 0
+        for line in reason.splitlines():
+            _log(line)
+        return 1
     if args.action == "report":
         try:
             print_report()

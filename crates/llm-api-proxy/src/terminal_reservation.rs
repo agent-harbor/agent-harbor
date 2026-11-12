@@ -79,7 +79,6 @@ pub fn exits_because_of_a_stop(received: &[libc::c_int], exit_code: i32) -> bool
     !received.is_empty() && STOPS.iter().any(|stop| exit_code == 128 + stop)
 }
 
-#[cfg(unix)]
 pub use stop_signals::KeptNoticesOnStop;
 
 #[cfg(unix)]
@@ -301,6 +300,7 @@ mod tests {
     //! child uses the real file logging, the real reservation and real
     //! signals.
 
+    use ah_process_output::ReliableOutput;
     use std::os::unix::process::ExitStatusExt as _;
     use std::path::Path;
     use std::process::{Command, Output};
@@ -402,7 +402,7 @@ mod tests {
             .env(CHILD_SCENARIO, scenario)
             .env(CHILD_LOG, log)
             .env_remove("RUST_LOG")
-            .output()
+            .reliable_output()
             .expect("the child runs")
     }
 

@@ -18,6 +18,7 @@
 //! test here reads `/etc/machine-id`, shells out to `ioreg`, or writes into a
 //! real state directory.
 
+use ah_process_output::ReliableOutput;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -78,7 +79,7 @@ struct ProbeOutput {
 
 fn run_probe(log: &mut TestLog, args: &[&str]) -> ProbeOutput {
     let exe = env!("CARGO_BIN_EXE_device_id_probe");
-    let output = Command::new(exe).args(args).output().expect("spawn device_id_probe");
+    let output = Command::new(exe).args(args).reliable_output().expect("spawn device_id_probe");
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     log.record(format!(

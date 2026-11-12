@@ -19,6 +19,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
@@ -51,7 +52,12 @@ fn seed_repo() -> TempDir {
 }
 
 fn run_git(cwd: &Path, args: &[&str]) {
-    let out = Command::new("git").arg("-C").arg(cwd).args(args).output().expect("spawn git");
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .reliable_output()
+        .expect("spawn git");
     assert!(
         out.status.success(),
         "git {args:?} failed: {}",
@@ -84,7 +90,7 @@ fn run_dry_run_with_env(repo: &Path, extra: &[&str], envs: &[(&str, &Path)]) -> 
     for (key, value) in envs {
         cmd.env(key, value);
     }
-    let output = cmd.output().expect("spawn ah");
+    let output = cmd.reliable_output().expect("spawn ah");
     // Combined stream — the "Running … concurrency …" line goes to stdout
     // but tracing diagnostics may land on stderr; concatenate both for
     // robustness against future log reroutings.
@@ -108,7 +114,7 @@ fn run_codebase_dry_run_with_env(repo: &Path, args: &[&str], envs: &[(&str, &Pat
     for (key, value) in envs {
         cmd.env(key, value);
     }
-    let output = cmd.output().expect("spawn ah");
+    let output = cmd.reliable_output().expect("spawn ah");
     let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
     combined.push_str(&String::from_utf8_lossy(&output.stderr));
     assert!(
@@ -274,7 +280,7 @@ fn dry_run_default_concurrency_for_codex_is_not_capped() {
         "platform",
         "--dry-run",
     ]);
-    let output = cmd.output().expect("spawn ah");
+    let output = cmd.reliable_output().expect("spawn ah");
     assert!(
         output.status.success(),
         "ah review codebase --dry-run (codex) failed: {}",

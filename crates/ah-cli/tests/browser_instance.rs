@@ -8,6 +8,8 @@
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods)] // tests write compact diagnostics and logs
 
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -112,7 +114,7 @@ impl TestEnv {
             command.env(key, value);
         }
         let output = command
-            .output()
+            .reliable_output()
             .unwrap_or_else(|err| panic!("spawn ah {}: {err}", args.join(" ")));
         self.log_output(label, args, &output);
         output
@@ -147,7 +149,7 @@ impl TestEnv {
             .expect("stdin pipe")
             .write_all(stdin.as_bytes())
             .expect("write stdin");
-        let output = child.wait_with_output().expect("wait ah");
+        let output = child.reliable_wait_with_output().expect("wait ah");
         self.log_output(label, args, &output);
         output
     }
@@ -188,7 +190,7 @@ impl TestEnv {
 
 impl Drop for TestEnv {
     fn drop(&mut self) {
-        let _ = self.command().args(["browser", "instance", "kill", "--all"]).output();
+        let _ = self.command().args(["browser", "instance", "kill", "--all"]).reliable_output();
     }
 }
 
@@ -332,7 +334,7 @@ fn e2e_browser_lifecycle_host_detaches_from_invoking_shell_process_group() {
         .env_remove("AH_BROWSER_INSTANCE")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let output = command.output().expect("run detached browser shell");
+    let output = command.reliable_output().expect("run detached browser shell");
     env.log_output(
         "detached-shell",
         &["/bin/sh", "detached-browser.sh"],
@@ -444,8 +446,8 @@ fn e2e_browser_concurrent_profile_lock_rejected() {
 
     let first_child = first.spawn().expect("spawn first");
     let second_child = second.spawn().expect("spawn second");
-    let first_output = first_child.wait_with_output().expect("wait first");
-    let second_output = second_child.wait_with_output().expect("wait second");
+    let first_output = first_child.reliable_wait_with_output().expect("wait first");
+    let second_output = second_child.reliable_wait_with_output().expect("wait second");
     env.log_output(
         "concurrent-first",
         &["browser", "instance", "new", "--profile", "chatgpt-main"],
@@ -520,8 +522,8 @@ fn e2e_browser_concurrent_new_commands_do_not_corrupt_profile_lock() {
 
     let eval_child = eval.spawn().expect("spawn eval");
     let network_child = network.spawn().expect("spawn network");
-    let eval_output = eval_child.wait_with_output().expect("wait eval");
-    let network_output = network_child.wait_with_output().expect("wait network");
+    let eval_output = eval_child.reliable_wait_with_output().expect("wait eval");
+    let network_output = network_child.reliable_wait_with_output().expect("wait network");
 
     env.log_output(
         "concurrent-eval",
@@ -585,7 +587,7 @@ fn e2e_browser_instance_start_shell_env_var() {
     ])
     .env("SHELL", &shell_script)
     .env("AH_BIN", &env.ah_bin);
-    let output = cmd.output().expect("run start shell");
+    let output = cmd.reliable_output().expect("run start shell");
     env.log_output(
         "start-shell",
         &[
@@ -697,7 +699,7 @@ fn e2e_browser_doctor_reports_missing_built_app_for_bare_electron() {
         .env("AH_BROWSER_DOCTOR_CANARY_MODE", "electron")
         .env("AH_ELECTRON_PATH", &fake_electron)
         .args(["browser", "doctor", "--json"]);
-    let output = command.output().expect("run browser doctor");
+    let output = command.reliable_output().expect("run browser doctor");
     env.log_output(
         "doctor-missing-built-app",
         &["browser", "doctor", "--json"],
@@ -787,7 +789,7 @@ fn e2e_browser_instance_attach_handoff() {
         .env_remove("AH_BROWSER_INSTANCE")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let output = cmd.output().expect("run attach shell");
+    let output = cmd.reliable_output().expect("run attach shell");
     env.log_output("attach-shell", &["/bin/sh", "attach-shell.sh"], &output);
     env.assert_success("attach shell", &output);
 
@@ -1005,7 +1007,7 @@ fn e2e_browser_dom_silent_electron_returns_timeout_envelope() {
             "5",
             "--json",
         ]);
-    let output = command.output().expect("run browser dom with fake electron");
+    let output = command.reliable_output().expect("run browser dom with fake electron");
     env.log_output(
         "silent-electron-timeout",
         &[
@@ -1129,7 +1131,7 @@ IFS= read -r _shutdown_request || true
         // The RPC fixture does not use the display server.
         .env("WAYLAND_DISPLAY", "ah-test-wayland")
         .args(args);
-    let output = command.output().expect("run browser dom with missing text");
+    let output = command.reliable_output().expect("run browser dom with missing text");
     let elapsed = started.elapsed();
     env.log_output("missing-text-timeout", &args, &output);
 

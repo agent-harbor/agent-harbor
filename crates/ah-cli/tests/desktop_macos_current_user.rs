@@ -85,9 +85,10 @@ fn fixture_build_dir() -> PathBuf {
 
 /// Assert every macOS precondition macOS UI automation needs, or fail loudly.
 fn require_macos_ui_automation_preconditions() {
+    use ah_process_output::ReliableOutput;
     let console_user = Command::new(SYSTEM_STAT)
         .args(["-f", "%Su", "/dev/console"])
-        .output()
+        .reliable_output()
         .ok()
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
         .unwrap_or_default();
@@ -100,7 +101,7 @@ fn require_macos_ui_automation_preconditions() {
     );
 
     let automation_mode = Command::new("/usr/bin/automationmodetool")
-        .output()
+        .reliable_output()
         .expect("run automationmodetool");
     let automation_mode = String::from_utf8_lossy(&automation_mode.stdout).to_string();
     assert!(
@@ -114,7 +115,7 @@ fn require_macos_ui_automation_preconditions() {
 
     let xcodebuild = Command::new("xcodebuild")
         .arg("-version")
-        .output()
+        .reliable_output()
         .expect("run xcodebuild (the dev-bin shim must be on PATH)");
     assert!(
         xcodebuild.status.success(),
@@ -143,6 +144,7 @@ struct FixtureApp {
 impl FixtureApp {
     /// Build, register and launch the AppKit fixture.
     fn launch() -> Self {
+        use ah_process_output::ReliableOutput;
         let source = fixture_source_dir();
         let app_dir = fixture_build_dir().join("Fixture.app");
         let macos_dir = app_dir.join("Contents/MacOS");
@@ -162,7 +164,7 @@ impl FixtureApp {
             .arg(macos_dir.join("fixture"))
             .arg(source.join("fixture.m"))
             .args(["-framework", "Cocoa", "-fobjc-arc"])
-            .output()
+            .reliable_output()
             .expect("run clang to build the AppKit fixture");
         assert!(
             build.status.success(),
@@ -177,7 +179,7 @@ impl FixtureApp {
         let registered = Command::new(lsregister)
             .arg("-f")
             .arg(&app_dir)
-            .output()
+            .reliable_output()
             .expect("run lsregister");
         assert!(
             registered.status.success(),
@@ -190,7 +192,7 @@ impl FixtureApp {
         let opened = Command::new(SYSTEM_OPEN)
             .arg("-n")
             .arg(&app_dir)
-            .output()
+            .reliable_output()
             .expect("run open(1) to launch the fixture");
         assert!(
             opened.status.success(),
@@ -219,17 +221,19 @@ impl Drop for FixtureApp {
 }
 
 fn running_fixture_pid() -> Option<u32> {
+    use ah_process_output::ReliableOutput;
     let out = Command::new(SYSTEM_PGREP)
         .args(["-f", "Fixture.app/Contents/MacOS/fixture"])
-        .output()
+        .reliable_output()
         .ok()?;
     String::from_utf8_lossy(&out.stdout).lines().next()?.trim().parse().ok()
 }
 
 fn kill_any_running_fixture() {
+    use ah_process_output::ReliableOutput;
     let _ = Command::new(SYSTEM_PKILL)
         .args(["-f", "Fixture.app/Contents/MacOS/fixture"])
-        .output();
+        .reliable_output();
     let _ = wait_for(Duration::from_secs(10), || {
         running_fixture_pid().is_none().then_some(())
     });
@@ -308,10 +312,11 @@ impl DesktopHarness {
     }
 
     fn run(&self, label: &str, args: &[&str]) -> Output {
+        use ah_process_output::ReliableOutput;
         let output = self
             .command()
             .args(args)
-            .output()
+            .reliable_output()
             .unwrap_or_else(|err| panic!("spawn ah {}: {err}", args.join(" ")));
         self.log(label, args, &output);
         output
@@ -391,10 +396,14 @@ impl DesktopHarness {
 
 impl Drop for DesktopHarness {
     fn drop(&mut self) {
+        use ah_process_output::ReliableOutput;
         if self.session_id.is_empty() {
             return;
         }
-        let _ = self.command().args(["desktop", "session", "kill", &self.session_id]).output();
+        let _ = self
+            .command()
+            .args(["desktop", "session", "kill", &self.session_id])
+            .reliable_output();
     }
 }
 

@@ -3,6 +3,7 @@
 
 //! Process-level regression tests for bounded, private file logging.
 
+use ah_process_output::{ReliableOutput, ReliableWaitWithOutput};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -91,7 +92,7 @@ impl TestContext {
                 "rotation-test-writer",
             ])
             .current_dir(workspace_root())
-            .output()
+            .reliable_output()
             .expect("run cargo build for rotation fixture");
         self.record_output("fixture-build", &output);
         if !output.status.success() {
@@ -171,12 +172,12 @@ fn run_writer(
         payload_len,
         &[],
     )
-    .output()
+    .reliable_output()
     .expect("run rotation fixture")
 }
 
 fn finish_child(context: &TestContext, label: &str, child: Child) -> Output {
-    let output = child.wait_with_output().expect("wait for rotation fixture");
+    let output = child.reliable_wait_with_output().expect("wait for rotation fixture");
     context.record_output(label, &output);
     output
 }
@@ -753,7 +754,7 @@ fn oversized_json_records_are_bounded_parseable_and_reported() {
     let mut command = writer_command(&context, 512, 3, "oversized", 1, 2048, &[]);
     let output = command
         .env("AH_LOG_TEST_FORMAT", "json")
-        .output()
+        .reliable_output()
         .expect("run oversized JSON fixture");
     context.record_output("writer", &output);
     if !output.status.success() {

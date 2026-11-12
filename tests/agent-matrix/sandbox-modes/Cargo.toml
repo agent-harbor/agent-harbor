@@ -34,6 +34,7 @@ ah-test-paths = { workspace = true }
 nix = { version = "0.29", features = ["user"] }
 
 [dev-dependencies]
+ah-process-output = { workspace = true }
 anyhow = "1"
 ci-skip-tracker = { workspace = true }
 tempfile = "3"

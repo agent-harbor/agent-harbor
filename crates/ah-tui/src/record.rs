@@ -13070,7 +13070,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         &mut quit_deadline,
                         &mut stand_down_cancelled,
         );
-                        recorder_stop.get_or_insert(RecorderStop::Requested);
+                        recorder_stop.get_or_insert(RecorderStop::for_lifecycle_reason("SIGTERM"));
                         arm_recorded_child_termination(
                             &mut session,
                             agent_pid,

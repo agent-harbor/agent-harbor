@@ -42,6 +42,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -637,7 +638,7 @@ impl Fixture {
                 "-F",
                 "#{window_id}",
             ])
-            .output()
+            .reliable_output()
             .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
             .unwrap_or_default();
         windows
@@ -654,7 +655,7 @@ impl Fixture {
                         "-t",
                     ])
                     .arg(window.trim())
-                    .output()
+                    .reliable_output()
                     .ok()
             })
             .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
@@ -808,7 +809,7 @@ fn git(dir: &Path, args: &[&str]) {
         .env("GIT_AUTHOR_EMAIL", "fixture@test.invalid")
         .env("GIT_COMMITTER_NAME", "fixture")
         .env("GIT_COMMITTER_EMAIL", "fixture@test.invalid")
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("git {args:?} in {}: {error}", dir.display()));
     assert!(
         output.status.success(),

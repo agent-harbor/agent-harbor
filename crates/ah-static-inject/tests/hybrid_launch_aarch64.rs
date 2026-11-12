@@ -58,8 +58,9 @@ fn ptrace_scope() -> i32 {
 
 /// A musl-gcc that can produce a static-pie aarch64 ELF, or `None`.
 fn find_musl_gcc() -> Option<String> {
+    use ah_process_output::ReliableOutput;
     if let Ok(cc) = std::env::var("MUSL_CC") {
-        if Command::new(&cc).arg("--version").output().is_ok() {
+        if Command::new(&cc).arg("--version").reliable_output().is_ok() {
             return Some(cc);
         }
     }
@@ -70,7 +71,7 @@ fn find_musl_gcc() -> Option<String> {
     ] {
         if Command::new(cand)
             .arg("--version")
-            .output()
+            .reliable_output()
             .map(|o| o.status.success())
             .unwrap_or(false)
         {
@@ -96,6 +97,7 @@ fn resolve_sh() -> String {
 /// `AH_HYBRID_SHIM_SO`; we build it here and point `AH_HYBRID_SHIM_SO` at it so
 /// `run_hybrid_launch` (via `hybrid_shim_path`) uses it deterministically.
 fn build_shim(dir: &Path) -> Option<PathBuf> {
+    use ah_process_output::ReliableOutput;
     let csrc = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc");
     let so = dir.join("libah_a5_launch_shim.so");
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
@@ -116,7 +118,7 @@ fn build_shim(dir: &Path) -> Option<PathBuf> {
         .arg(csrc.join("stackable_linux_bodypatch_aarch64.c"))
         .arg(csrc.join("h3_backstop_aarch64.c"))
         .arg(csrc.join("h1_freestanding.c"))
-        .output();
+        .reliable_output();
     match out {
         Ok(o) if o.status.success() => Some(so),
         Ok(o) => {
@@ -136,11 +138,12 @@ fn build_shim(dir: &Path) -> Option<PathBuf> {
 /// Assert the shim is zero-DT_NEEDED / zero-undefined-dynsym even with the
 /// seccomp backstop + AgentHarborFS client folded in.
 fn assert_shim_self_contained(so: &Path) {
-    if let Ok(out) = Command::new("readelf").arg("-d").arg(so).output() {
+    use ah_process_output::ReliableOutput;
+    if let Ok(out) = Command::new("readelf").arg("-d").arg(so).reliable_output() {
         let t = String::from_utf8_lossy(&out.stdout);
         assert!(!t.contains("(NEEDED)"), "aarch64 shim has DT_NEEDED:\n{t}");
     }
-    if let Ok(out) = Command::new("readelf").arg("--dyn-syms").arg(so).output() {
+    if let Ok(out) = Command::new("readelf").arg("--dyn-syms").arg(so).reliable_output() {
         let t = String::from_utf8_lossy(&out.stdout);
         let undef: Vec<&str> = t
             .lines()
@@ -160,6 +163,7 @@ fn assert_shim_self_contained(so: &Path) {
 /// trailing `nop`s giving the 16-byte abs-jump patch its relocatable post-`svc`
 /// tail) — the ONE exec site `run_hybrid_launch` must scan + body-patch.
 fn build_terminal(dir: &Path, musl: &str, sh: &str) -> Option<PathBuf> {
+    use ah_process_output::ReliableOutput;
     let src = dir.join("a5_launch_terminal.c");
     let bin = dir.join("a5_launch_terminal");
     let source = format!(
@@ -194,7 +198,7 @@ int main(void){{
         .args(["-static-pie", "-fPIE", "-O0", "-fno-stack-protector", "-o"])
         .arg(&bin)
         .arg(&src)
-        .output();
+        .reliable_output();
     match out {
         Ok(o) if o.status.success() => Some(bin),
         Ok(o) => {

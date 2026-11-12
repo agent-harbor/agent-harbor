@@ -15,6 +15,8 @@
 //! without testing anything more of the producer.
 #![allow(dead_code)]
 
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
@@ -47,7 +49,7 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
+        .reliable_output()
         .expect("run git");
     assert!(
         output.status.success(),
@@ -322,7 +324,7 @@ fn serve(
     let mut child = backend.spawn()?;
     let mut stdin = child.stdin.take().expect("stdin");
     let writer = std::thread::spawn(move || stdin.write_all(&body));
-    let output = child.wait_with_output()?;
+    let output = child.reliable_wait_with_output()?;
     writer.join().expect("stdin writer")?;
 
     // CGI output: header lines, a blank line, the body; `Status:` sets the

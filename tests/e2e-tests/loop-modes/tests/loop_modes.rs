@@ -18,6 +18,7 @@
 //! one agent fails rather than passing five times, and so does a single mode
 //! that runs its asks as the named agent and its sessions as the default one.
 
+use ah_process_output::ReliableOutput;
 use loop_modes_e2e::LoopModeTest;
 
 /// Skip — loudly — when this case's agent CLI (or `ah`, or the mock provider)
@@ -562,7 +563,7 @@ fn drive_spec_refine_fixed(agent: &str, loop_mode: &str) {
     let log = std::process::Command::new("git")
         .args(["log", "--oneline"])
         .current_dir(t.workspace())
-        .output()
+        .reliable_output()
         .expect("read the workspace's git log");
     let log = String::from_utf8_lossy(&log.stdout);
     assert!(
@@ -1182,7 +1183,7 @@ fn git_in(workspace: &std::path::Path, args: &[&str]) -> (bool, String) {
     let out = std::process::Command::new("git")
         .args(args)
         .current_dir(workspace)
-        .output()
+        .reliable_output()
         .expect("run git in the workspace");
     (
         out.status.success(),

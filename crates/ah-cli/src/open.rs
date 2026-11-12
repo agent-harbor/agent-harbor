@@ -3,6 +3,7 @@
 
 //! Editor URI open helpers.
 
+use ah_process_output::ReliableOutput;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
@@ -86,7 +87,7 @@ impl OpenVimArgs {
         let expr = format!("luaeval(\"require('agent-harbor.uri').open(_A)\", {uri_json})");
         let output = Command::new("nvim")
             .args(["--server", &server, "--remote-expr", &expr])
-            .output()
+            .reliable_output()
             .context("running nvim --server for ah open vim")?;
         if output.status.success() {
             return Ok(());

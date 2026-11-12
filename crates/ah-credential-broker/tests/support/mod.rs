@@ -27,6 +27,7 @@
 #![cfg(unix)]
 #![allow(dead_code)]
 
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -86,7 +87,7 @@ pub fn run_probe(unshare: &std::path::Path) -> ProbeReport {
         .arg(BROKER_UID.to_string())
         .arg("--agent-uid")
         .arg(AGENT_UID.to_string())
-        .output()
+        .reliable_output()
         .expect("run the isolation probe");
     ProbeReport::parse(&out, sentinel)
 }

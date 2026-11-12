@@ -47,6 +47,7 @@
 //! AH_TEST_RESOURCE_GUARD=1 cargo test -p ah-tui --test snapshot_indicator_integration -- --nocapture
 //! ```
 
+use ah_process_output::ReliableOutput;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -550,7 +551,7 @@ fn require_binary_path(name: &str) -> anyhow::Result<PathBuf> {
 fn copilot_help_text(binary: &Path) -> anyhow::Result<String> {
     let output = std::process::Command::new(binary)
         .arg("--help")
-        .output()
+        .reliable_output()
         .with_context(|| format!("run `{}` --help", binary.display()))?;
 
     let mut text = String::new();
@@ -2546,7 +2547,7 @@ impl TestHarness {
             .current_dir(&workspace)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .output()?;
+            .reliable_output()?;
         std::process::Command::new("git")
             .args([
                 "-c",
@@ -2561,7 +2562,7 @@ impl TestHarness {
             .current_dir(&workspace)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .output()?;
+            .reliable_output()?;
 
         // Create a notification socket path for expected event forwarding.
         // The mock proxy broadcasts tool_use blocks over this socket, and the

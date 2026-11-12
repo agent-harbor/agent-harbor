@@ -10,6 +10,8 @@ use crate::backend::{
 use crate::config::VoiceBackendDefinition;
 use crate::recorder::AudioRecorder;
 use crate::{Result, VoiceError};
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
@@ -290,7 +292,7 @@ impl TtsBackend for PiperTtsBackend {
             .as_mut()
             .expect("piper stdin configured")
             .write_all(text.as_bytes())?;
-        let output = child.wait_with_output()?;
+        let output = child.reliable_wait_with_output()?;
         if !output.status.success() {
             return Err(VoiceError::Recording(format!(
                 "piper synthesis failed: {}",
@@ -351,7 +353,7 @@ fn run_system_tts_command(
         }
     }
 
-    let output = cmd.output()?;
+    let output = cmd.reliable_output()?;
     if output.status.success() {
         Ok(())
     } else {

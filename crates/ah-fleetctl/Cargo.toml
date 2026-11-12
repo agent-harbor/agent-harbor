@@ -18,6 +18,7 @@ ah-domain-types = { workspace = true }
 ah-followerd = { workspace = true }
 ah-logging = { workspace = true }
 ah-mutagen-sync = { workspace = true }
+ah-process-output = { workspace = true }
 ah-ssh-bridge = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }

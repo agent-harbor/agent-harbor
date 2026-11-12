@@ -34,6 +34,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -69,7 +70,7 @@ fn collect_like_the_review_loop(
             .args(["fetch", "--no-tags", "--force"])
             .arg(&reviewer.exec_path)
             .arg(format!("HEAD:refs/heads/{branch}"))
-            .output()
+            .reliable_output()
             .expect("failed to run git fetch");
         if !fetch.status.success() {
             failures.push(reviewer.reviewer.clone());
@@ -98,7 +99,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .arg("-C")
         .arg(dir)
         .args(args)
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("failed to run git {args:?} in {}: {error}", dir.display()));
     assert!(
         output.status.success(),
@@ -313,7 +314,7 @@ fn run_ah_review_with_env(
             ah_cli::review::cleanup::WORKSPACE_RELEASER_TEST_ENV,
             root.join("workspace-releaser"),
         )
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("failed to run ah {subcommand:?}: {error}"));
     CleanupOutput {
         success: output.status.success(),

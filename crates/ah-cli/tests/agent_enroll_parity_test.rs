@@ -22,6 +22,7 @@
 use ah_cli::{AgentCommands, Cli, Commands, Parser};
 use ah_domain_types::{OperatingSystem, Tag, TransportMethod};
 use ah_followerd::Args as FollowerdArgs;
+use ah_process_output::ReliableOutput;
 use std::process::Command;
 
 #[path = "common/workspace_bin.rs"]
@@ -765,7 +766,7 @@ fn test_parity_help_output_available() {
     // Test ah-followerd --help
     let followerd_output = Command::new(bin("ah-followerd"))
         .arg("--help")
-        .output()
+        .reliable_output()
         .expect("failed to execute ah-followerd --help");
 
     assert!(
@@ -789,7 +790,7 @@ fn test_parity_help_output_available() {
     // Test ah agent enroll --help
     let ah_output = Command::new(bin("ah"))
         .args(["agent", "enroll", "--help"])
-        .output()
+        .reliable_output()
         .expect("failed to execute ah agent enroll --help");
 
     assert!(
@@ -831,12 +832,12 @@ fn test_parity_help_output_available() {
 fn test_parity_shared_options_in_help() {
     let followerd_output = Command::new(bin("ah-followerd"))
         .arg("--help")
-        .output()
+        .reliable_output()
         .expect("failed to execute ah-followerd --help");
 
     let ah_output = Command::new(bin("ah"))
         .args(["agent", "enroll", "--help"])
-        .output()
+        .reliable_output()
         .expect("failed to execute ah agent enroll --help");
 
     let followerd_help = String::from_utf8_lossy(&followerd_output.stdout);

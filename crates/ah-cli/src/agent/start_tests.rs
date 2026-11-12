@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
+#[cfg(target_os = "linux")]
+use ah_process_output::ReliableOutput;
 use clap::Parser;
 use std::collections::HashMap;
 
@@ -1428,7 +1430,7 @@ fn project_just_launcher_enters_nix_before_justfile_evaluation() {
         .env("PATH", &path)
         .env("HOME", fixture.path())
         .env("AH_TEST_WRAPPER_LOG", &log_path)
-        .output()
+        .reliable_output()
         .expect("run just launcher outside Nix shell");
     assert!(
         outside.status.success(),
@@ -1467,7 +1469,7 @@ fn project_just_launcher_enters_nix_before_justfile_evaluation() {
         .env("IN_NIX_SHELL", "impure")
         .env("AH_DEV_SHELL_ROOT", &repo_root)
         .env("AH_TEST_WRAPPER_LOG", &log_path)
-        .output()
+        .reliable_output()
         .expect("run just launcher inside Nix shell");
     assert!(
         inside.status.success(),
@@ -1500,7 +1502,7 @@ fn project_just_launcher_enters_nix_before_justfile_evaluation() {
         .env("IN_NIX_SHELL", "impure")
         .env("AH_DEV_SHELL_ROOT", "/nonexistent/other/workspace")
         .env("AH_TEST_WRAPPER_LOG", &log_path)
-        .output()
+        .reliable_output()
         .expect("run just launcher under a foreign Nix shell");
     assert!(
         foreign.status.success(),
@@ -2947,7 +2949,7 @@ async fn sub_session_reporting_launch_contract() {
             }
             command.args(["--", "/bin/sh", "-c",
                 "printf 'outcome: done\\nverified' > \"$AH_SESSION_REPORT_FILE\" && printf evidence > \"$AH_SESSION_ARTIFACTS_DIR/evidence\""]);
-            let output = command.output().unwrap();
+            let output = command.reliable_output().unwrap();
             assert!(
                 output.status.success(),
                 "sandbox output: {}",

@@ -67,6 +67,7 @@
 //! server accepts; its token is minted by that server's own signer, and the
 //! real daemon's path is the preceding test. All transcripts are synthetic.
 
+use ah_process_output::ReliableOutput;
 #[path = "common/failure_log.rs"]
 mod failure_log;
 #[cfg(unix)]
@@ -342,7 +343,7 @@ impl Host {
     }
 
     async fn run(&self, log: &mut FailureLog, mut command: Command, label: &str) -> Output {
-        let output = tokio::task::spawn_blocking(move || command.output())
+        let output = tokio::task::spawn_blocking(move || command.reliable_output())
             .await
             .expect("join")
             .expect("run ah");

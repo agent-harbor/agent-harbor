@@ -74,6 +74,8 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -523,7 +525,7 @@ fn git(dir: &Path, args: &[&str]) {
         .current_dir(dir)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("spawn git {args:?}: {error}"));
     assert!(
         output.status.success(),
@@ -552,7 +554,7 @@ fn run_bounded(mut command: Command, what: &str) -> std::process::Output {
         }
     }
     child
-        .wait_with_output()
+        .reliable_wait_with_output()
         .unwrap_or_else(|error| panic!("collect {what}: {error}"))
 }
 

@@ -21,6 +21,8 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -150,7 +152,9 @@ fn spawn_detached(tree: &mut ProcessTree, command: &mut Command) -> std::process
 /// from `/dev/null`).
 fn output_detached(tree: &mut ProcessTree, command: &mut Command) -> std::process::Output {
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    spawn_detached(tree, command).wait_with_output().expect("wait for the output")
+    spawn_detached(tree, command)
+        .reliable_wait_with_output()
+        .expect("wait for the output")
 }
 
 /// The first `name` on `PATH` outside the system directories: the development
@@ -185,7 +189,7 @@ fn gone(pid: u32) -> bool {
     }
     let state = Command::new("/bin/ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output()
+        .reliable_output()
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
         .unwrap_or_default();
     state.is_empty() || state.starts_with('Z')
@@ -878,7 +882,7 @@ fn test_a_takeover_on_a_terminal_hands_over_the_command_s_terminal() {
                 "-g",
                 &child.id().to_string(),
             ])
-            .output()
+            .reliable_output()
             .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
             .unwrap_or_default();
         log.line(format!("the relay did not exit: {ps}"));
@@ -935,7 +939,7 @@ fn test_a_takeover_on_a_terminal_hands_over_the_command_s_terminal() {
                 "-p",
                 &command_pid.to_string(),
             ])
-            .output()
+            .reliable_output()
             .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
             .unwrap_or_default();
         log.line(format!("typed {typed}; the command after Ctrl-C: {ps}"));

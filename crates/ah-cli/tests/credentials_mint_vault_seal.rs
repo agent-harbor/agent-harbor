@@ -27,6 +27,7 @@
 
 #![allow(clippy::disallowed_methods)] // Tests print diagnostics.
 
+use ah_process_output::ReliableWaitWithOutput;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -71,7 +72,7 @@ fn run_ah(ah_home: &Path, args: &[&str], stdin: &str) -> Output {
         .expect("stdin")
         .write_all(stdin.as_bytes())
         .expect("write stdin");
-    child.wait_with_output().expect("wait ah")
+    child.reliable_wait_with_output().expect("wait ah")
 }
 
 fn mint(ah_home: &Path, account: &str, extra: &[&str]) -> Output {

@@ -919,6 +919,7 @@ mod tests {
 /// Every secret is a labelled dummy.
 #[cfg(all(test, unix))]
 mod oauth_tests {
+    use ah_process_output::ReliableOutput;
     use std::collections::HashMap;
     use std::io::{Read, Write};
     use std::net::TcpStream;
@@ -1591,7 +1592,7 @@ mod oauth_tests {
                 "printf '%s\\n' {}",
                 command.replace("ah credentials add", "x")
             ))
-            .output()
+            .reliable_output()
             .expect("run sh");
         let words: Vec<String> =
             String::from_utf8(echoed.stdout).unwrap().lines().map(str::to_string).collect();

@@ -33,6 +33,7 @@
 
 use ah_cli::enroll::paths::EnrollmentPaths;
 use ah_cli::service::{self, ServiceState};
+use ah_process_output::ReliableOutput;
 
 /// Regression guard that runs on every platform, elevated or not:
 /// `ah login service <verb>` must no longer be an M9 `TODO` print.
@@ -81,7 +82,7 @@ fn enroll_daemon_subcommands_are_no_longer_m9_todo_stubs() {
                 "service",
                 verb,
             ])
-            .output()
+            .reliable_output()
             .unwrap_or_else(|e| panic!("spawn `ah login service {verb}`: {e}"));
         let combined = format!(
             "{}{}",
@@ -186,12 +187,13 @@ mod scm {
     /// service; this proves the *registry* did too, which is the
     /// "removal leaves no registry residue" deliverable.
     fn registry_key_exists(name: &str) -> bool {
+        use ah_process_output::ReliableOutput;
         let out = std::process::Command::new("reg")
             .args([
                 "query",
                 &format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{name}"),
             ])
-            .output()
+            .reliable_output()
             .expect("spawn reg.exe");
         out.status.success()
     }

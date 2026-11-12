@@ -50,6 +50,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 [dev-dependencies]
 agentharborfs-client = { workspace = true }
 agentharborfs-e2e-tests = { workspace = true }
+ah-process-output = { workspace = true }
 ci-skip-tracker = { workspace = true }
 
 # The branch view: a FUSE mount of the daemon's own core.

@@ -42,6 +42,7 @@
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods)] // test diagnostics go to the console
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -174,7 +175,7 @@ fn ah(home: &Path, args: &[&str]) -> std::process::Output {
         // provided".
         .env_remove("AH_DAEMON_PID_FILE")
         .env_remove("AH_DAEMON_CONTROL_SOCK")
-        .output()
+        .reliable_output()
         .expect("run the ah binary")
 }
 

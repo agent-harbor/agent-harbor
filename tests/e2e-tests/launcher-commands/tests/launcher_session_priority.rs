@@ -60,6 +60,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -2143,7 +2144,7 @@ fn process_chain(pid: u32, stop: u32) -> Vec<u32> {
 fn ps_field(pid: u32, field: &str) -> Option<String> {
     let reported = Command::new("ps")
         .args(["-ww", "-o", &format!("{field}="), "-p", &pid.to_string()])
-        .output()
+        .reliable_output()
         .ok()?;
     let value = String::from_utf8_lossy(&reported.stdout).trim().to_string();
     (reported.status.success() && !value.is_empty()).then_some(value)
@@ -2180,7 +2181,7 @@ fn is_running(pid: u32) -> bool {
 fn descendants_of(ancestor: u32) -> Vec<u32> {
     let listed = Command::new("ps")
         .args(["-A", "-o", "pid=,ppid="])
-        .output()
+        .reliable_output()
         .map(|listed| String::from_utf8_lossy(&listed.stdout).into_owned())
         .unwrap_or_default();
     let links: Vec<(u32, u32)> = listed
@@ -2990,7 +2991,7 @@ impl Fixture {
                 "-F",
                 "#{window_id} #{window_name}",
             ])
-            .output()
+            .reliable_output()
             .expect("list the task windows");
         let mut printed = String::new();
         for line in String::from_utf8_lossy(&listed.stdout).lines() {
@@ -3011,7 +3012,7 @@ impl Fixture {
                     "-t",
                     window,
                 ])
-                .output()
+                .reliable_output()
                 .expect("capture a task window");
             printed.push_str(&String::from_utf8_lossy(&captured.stdout));
         }
@@ -3081,7 +3082,7 @@ impl Fixture {
                 "-F",
                 "#{window_name}",
             ])
-            .output()
+            .reliable_output()
             .map(|listed| {
                 String::from_utf8_lossy(&listed.stdout)
                     .lines()
@@ -3352,7 +3353,7 @@ fn git(dir: &Path, args: &[&str]) {
         .env("GIT_AUTHOR_EMAIL", "fixture@test.invalid")
         .env("GIT_COMMITTER_NAME", "fixture")
         .env("GIT_COMMITTER_EMAIL", "fixture@test.invalid")
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("git {args:?} in {}: {error}", dir.display()));
     assert!(
         output.status.success(),

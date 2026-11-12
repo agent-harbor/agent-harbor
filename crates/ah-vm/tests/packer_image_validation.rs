@@ -45,6 +45,7 @@
 // Test code is allowed to use println! for skip messages per Logging-Guidelines.md.
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -75,7 +76,7 @@ fn packer_tests_enabled() -> bool {
 fn packer_available() -> bool {
     Command::new("packer")
         .arg("version")
-        .output()
+        .reliable_output()
         .map(|o| o.status.success())
         .unwrap_or(false)
 }
@@ -85,7 +86,7 @@ fn qemu_kvm_available() -> bool {
     let qemu_binary = format!("qemu-system-{}", std::env::consts::ARCH);
     let binary_ok = Command::new(&qemu_binary)
         .arg("--version")
-        .output()
+        .reliable_output()
         .map(|o| o.status.success())
         .unwrap_or(false);
     let kvm_ok = Path::new("/dev/kvm").exists();
@@ -115,7 +116,7 @@ fn packer_validate(template: &Path, log_file: &mut std::fs::File) -> bool {
         .arg("validate")
         .arg(template)
         .current_dir(template.parent().unwrap_or(template))
-        .output();
+        .reliable_output();
 
     match output {
         Ok(result) => {
@@ -168,7 +169,7 @@ fn packer_build(
         ])
         .arg(template)
         .current_dir(template.parent().unwrap_or(template))
-        .output()
+        .reliable_output()
         .unwrap_or_else(|e| {
             panic!(
                 "failed to execute packer build: {e}. Log: {} ({} bytes)",
@@ -567,7 +568,7 @@ fn test_image_boots_and_ah_works() {
             "qcow2",
         ])
         .arg(&overlay_path)
-        .output()
+        .reliable_output()
         .expect("failed to run qemu-img create");
 
     assert!(
@@ -585,7 +586,7 @@ fn test_image_boots_and_ah_works() {
         .args(["-t", "ed25519", "-f"])
         .arg(&key_path)
         .args(["-N", "", "-q"])
-        .output()
+        .reliable_output()
         .expect("failed to run ssh-keygen");
 
     assert!(
@@ -630,7 +631,7 @@ fn test_image_boots_and_ah_works() {
             "-pidfile",
         ])
         .arg(&pid_file)
-        .output()
+        .reliable_output()
         .expect("failed to start QEMU");
 
     if !boot_result.status.success() {
@@ -651,7 +652,7 @@ fn test_image_boots_and_ah_works() {
         if let Ok(pid_str) = std::fs::read_to_string(&pid_file_cleanup) {
             let pid = pid_str.trim();
             if !pid.is_empty() {
-                let _ = Command::new("kill").arg(pid).output();
+                let _ = Command::new("kill").arg(pid).reliable_output();
             }
         }
     });
@@ -678,7 +679,7 @@ fn test_image_boots_and_ah_works() {
             ])
             .arg(&key_path)
             .args(["ah@127.0.0.1", "echo", "ssh-ok"])
-            .output();
+            .reliable_output();
 
         match ssh_result {
             Ok(result) if result.status.success() => {
@@ -731,7 +732,7 @@ fn test_image_boots_and_ah_works() {
             let result = Command::new("ssh")
                 .args(&ssh_args)
                 .args(cmd)
-                .output()
+                .reliable_output()
                 .map_err(|e| format!("SSH exec failed: {e}"))?;
 
             let stdout = String::from_utf8_lossy(&result.stdout).to_string();

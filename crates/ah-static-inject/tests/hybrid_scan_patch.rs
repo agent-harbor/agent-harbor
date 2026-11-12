@@ -33,6 +33,7 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 use std::ffi::CString;
 use std::fs;
 use std::io::Read;
@@ -54,14 +55,14 @@ fn ptrace_scope() -> i32 {
 /// A musl-gcc that can produce a `-static-pie` ET_DYN, or `None`.
 fn find_musl_gcc() -> Option<String> {
     if let Ok(cc) = std::env::var("MUSL_CC") {
-        if Command::new(&cc).arg("--version").output().is_ok() {
+        if Command::new(&cc).arg("--version").reliable_output().is_ok() {
             return Some(cc);
         }
     }
     for cand in ["x86_64-unknown-linux-musl-gcc", "musl-gcc"] {
         if Command::new(cand)
             .arg("--version")
-            .output()
+            .reliable_output()
             .map(|o| o.status.success())
             .unwrap_or(false)
         {
@@ -81,14 +82,14 @@ fn glob_nix_musl_wrapper() -> Result<String, ()> {
     let out = Command::new("sh")
         .arg("-c")
         .arg("ls /nix/store/*x86_64-unknown-linux-musl-gcc-wrapper*/bin/x86_64-unknown-linux-musl-gcc 2>/dev/null")
-        .output()
+        .reliable_output()
         .map_err(|_| ())?;
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let p = line.trim();
         if !p.is_empty()
             && Command::new(p)
                 .arg("--version")
-                .output()
+                .reliable_output()
                 .map(|o| o.status.success())
                 .unwrap_or(false)
         {
@@ -110,7 +111,7 @@ fn echo_path() -> String {
         }
     }
     // `which echo` via PATH (coreutils).
-    if let Ok(o) = Command::new("sh").arg("-c").arg("command -v echo").output() {
+    if let Ok(o) = Command::new("sh").arg("-c").arg("command -v echo").reliable_output() {
         let p = String::from_utf8_lossy(&o.stdout).trim().to_string();
         if !p.is_empty() && Path::new(&p).exists() {
             return p;
@@ -179,7 +180,7 @@ int main(void){{
         .args(["-static-pie", "-fPIE", "-O0", "-fno-stack-protector", "-o"])
         .arg(&bin)
         .arg(&src)
-        .output();
+        .reliable_output();
     match out {
         Ok(o) if o.status.success() => Some(bin),
         Ok(o) => {
@@ -198,7 +199,7 @@ int main(void){{
 
 /// Confirm the fixture is static-pie with no PT_INTERP.
 fn assert_static_pie(bin: &Path) {
-    if let Ok(out) = Command::new("file").arg(bin).output() {
+    if let Ok(out) = Command::new("file").arg(bin).reliable_output() {
         let t = String::from_utf8_lossy(&out.stdout);
         eprintln!("fixture file: {}", t.trim());
         assert!(
@@ -206,7 +207,7 @@ fn assert_static_pie(bin: &Path) {
             "not static: {t}"
         );
     }
-    if let Ok(out) = Command::new("readelf").arg("-l").arg(bin).output() {
+    if let Ok(out) = Command::new("readelf").arg("-l").arg(bin).reliable_output() {
         let t = String::from_utf8_lossy(&out.stdout);
         assert!(
             !t.contains("INTERP"),
@@ -238,7 +239,7 @@ fn build_h1_shim(dir: &Path) -> Option<PathBuf> {
         .arg(csrc.join("agentharborfs_fs_client.c"))
         .arg(csrc.join("stackable_linux_bodypatch.c"))
         .arg(csrc.join("h1_freestanding.c"))
-        .output();
+        .reliable_output();
     match out {
         Ok(o) if o.status.success() => Some(so),
         Ok(o) => {
@@ -258,11 +259,11 @@ fn build_h1_shim(dir: &Path) -> Option<PathBuf> {
 /// Assert the H1 shim is a zero-DT_NEEDED / zero-undefined-dynsym ET_DYN
 /// (same injection invariant as the SBI-M1 shim).
 fn assert_h1_shim_self_contained(so: &Path) {
-    if let Ok(out) = Command::new("readelf").arg("-d").arg(so).output() {
+    if let Ok(out) = Command::new("readelf").arg("-d").arg(so).reliable_output() {
         let t = String::from_utf8_lossy(&out.stdout);
         assert!(!t.contains("(NEEDED)"), "H1 shim has DT_NEEDED:\n{t}");
     }
-    if let Ok(out) = Command::new("readelf").arg("--dyn-syms").arg(so).output() {
+    if let Ok(out) = Command::new("readelf").arg("--dyn-syms").arg(so).reliable_output() {
         let t = String::from_utf8_lossy(&out.stdout);
         let undef: Vec<&str> = t
             .lines()
@@ -498,10 +499,15 @@ fn grok_real_binary_scan_coverage_readonly() {
         .map(PathBuf::from)
         .filter(|p| p.exists())
         .or_else(|| {
-            Command::new("sh").arg("-c").arg("command -v grok").output().ok().and_then(|o| {
-                let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                (!s.is_empty() && Path::new(&s).exists()).then(|| PathBuf::from(s))
-            })
+            Command::new("sh")
+                .arg("-c")
+                .arg("command -v grok")
+                .reliable_output()
+                .ok()
+                .and_then(|o| {
+                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    (!s.is_empty() && Path::new(&s).exists()).then(|| PathBuf::from(s))
+                })
         });
     let launcher = match launcher {
         Some(p) => p,
@@ -618,7 +624,7 @@ int main(void){
         .args(["-static-pie", "-fPIE", "-O0", "-fno-stack-protector", "-o"])
         .arg(&bin)
         .arg(&src)
-        .output();
+        .reliable_output();
     match out {
         Ok(o) if o.status.success() => {}
         Ok(o) => {
@@ -745,10 +751,15 @@ fn grok_real_binary_exec_site_patches_via_h4c_reloc() {
         .map(PathBuf::from)
         .filter(|p| p.exists())
         .or_else(|| {
-            Command::new("sh").arg("-c").arg("command -v grok").output().ok().and_then(|o| {
-                let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                (!s.is_empty() && Path::new(&s).exists()).then(|| PathBuf::from(s))
-            })
+            Command::new("sh")
+                .arg("-c")
+                .arg("command -v grok")
+                .reliable_output()
+                .ok()
+                .and_then(|o| {
+                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    (!s.is_empty() && Path::new(&s).exists()).then(|| PathBuf::from(s))
+                })
         });
     let launcher = match launcher {
         Some(p) => p,

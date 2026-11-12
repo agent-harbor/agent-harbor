@@ -4,6 +4,7 @@
 //! For a test that measures or changes its whole process (its descriptor
 //! count, its descriptor limit): run it in a process of its own.
 
+use ah_process_output::ReliableOutput;
 /// Set in the child [`isolated`] starts.
 const ALONE_ENV: &str = "_AH_TEST_IN_A_PROCESS_OF_ITS_OWN";
 
@@ -25,7 +26,7 @@ pub(crate) fn isolated(module: &str, name: &str) -> bool {
     let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
         .args([path.as_str(), "--exact", "--test-threads=1"])
         .env(ALONE_ENV, "1")
-        .output()
+        .reliable_output()
         .expect("run the test alone");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(

@@ -2379,6 +2379,7 @@ mod tests {
     // Real Git and filesystem boundaries; no agent or Git adapter is mocked.
     use super::*;
     use ah_local_db::session_git_state::Store;
+    use ah_process_output::ReliableOutput;
     use std::io::Write;
 
     struct Fixture {
@@ -2423,7 +2424,7 @@ mod tests {
             let initialized = command(&path)
                 .env_remove("GIT_WORK_TREE")
                 .args(["init", "-q"])
-                .output()
+                .reliable_output()
                 .unwrap();
             fs::write(&self.log, format!("git init: {initialized:?}\n")).unwrap();
             assert!(initialized.status.success(), "{}", self.log.display());
@@ -3608,7 +3609,7 @@ mod tests {
         assert!(
             !command(&repo)
                 .args(["cat-file", "-e", full_oid.trim()])
-                .output()
+                .reliable_output()
                 .unwrap()
                 .status
                 .success(),
@@ -3699,7 +3700,7 @@ mod tests {
                 .env("AH_SESSION_GIT_TEST_ACTION", action)
                 .env("AH_SESSION_GIT_TEST_WORKSPACE", f.directory.path())
                 .env("AH_SESSION_GIT_TEST_SESSION", &f.session)
-                .output()
+                .reliable_output()
                 .unwrap();
             fs::OpenOptions::new()
                 .append(true)

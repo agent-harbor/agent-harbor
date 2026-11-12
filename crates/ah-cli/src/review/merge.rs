@@ -21,6 +21,7 @@ use super::{ReviewMergeArgs, ReviewMergePolicy, ReviewPushPolicy};
 use crate::session_report::harvest_narrative;
 use ah_lib_loader::AhLib;
 use ah_notification_routing::TerminalOutcome;
+use ah_process_output::ReliableOutput;
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -40,7 +41,7 @@ pub(crate) fn read_workspace_head(workspace: &Path) -> Option<String> {
         .arg("-C")
         .arg(workspace)
         .args(["rev-parse", "HEAD"])
-        .output()
+        .reliable_output()
         .ok()?;
     if !output.status.success() {
         return None;
@@ -349,7 +350,7 @@ pub(crate) fn remove_coordinator_worktree(repo_root: &Path, worktree: &Path) -> 
         .arg(repo_root)
         .args(["worktree", "remove", "--force"])
         .arg(worktree)
-        .output()
+        .reliable_output()
         .with_context(|| {
             format!(
                 "failed to remove stale coordinator worktree {}",
@@ -435,7 +436,7 @@ pub async fn merge_review_branches(
         .args(["worktree", "add", "--force", "-B", branch])
         .arg(&coordinator_worktree)
         .arg(base)
-        .output()
+        .reliable_output()
         .with_context(|| {
             format!(
                 "failed to create coordinator worktree {} at {base}",
@@ -474,7 +475,7 @@ pub async fn merge_review_branches(
                 &format!("review: merge {} into coordinator", target.reviewer),
                 &target.task_branch,
             ])
-            .output()
+            .reliable_output()
             .with_context(|| {
                 format!(
                     "failed to run git merge --no-ff {} into {branch}",
@@ -495,7 +496,7 @@ pub async fn merge_review_branches(
             .arg("-C")
             .arg(&coordinator_worktree)
             .args(["diff", "--name-only", "--diff-filter=U"])
-            .output()
+            .reliable_output()
             .with_context(|| {
                 format!(
                     "failed to detect conflicts after git merge {} failed",
@@ -518,7 +519,7 @@ pub async fn merge_review_branches(
                 .arg("-C")
                 .arg(&coordinator_worktree)
                 .args(["merge", "--abort"])
-                .output();
+                .reliable_output();
             let _ = remove_coordinator_worktree(repo_root, &coordinator_worktree);
             anyhow::bail!(
                 "git merge --no-ff {} into {branch} failed (not a conflict): {}",
@@ -593,7 +594,7 @@ pub async fn merge_review_branches(
             .arg("-C")
             .arg(&coordinator_worktree)
             .args(["status"])
-            .output();
+            .reliable_output();
         if let Ok(status) = status {
             println!(
                 "\n--- git -C {} status ---\n{}",
@@ -621,7 +622,7 @@ pub async fn merge_review_branches(
         .arg("-C")
         .arg(&coordinator_worktree)
         .args(["rev-parse", "HEAD"])
-        .output()
+        .reliable_output()
         .ok()
         .and_then(|out| {
             if out.status.success() {
@@ -749,7 +750,7 @@ pub(crate) fn coordinator_head(worktree: &Path) -> Option<String> {
         .arg("-C")
         .arg(worktree)
         .args(["rev-parse", "HEAD"])
-        .output()
+        .reliable_output()
         .ok()?;
     if !output.status.success() {
         return None;
@@ -788,7 +789,7 @@ pub(crate) fn restore_conflicted_merge(
         .arg("-C")
         .arg(worktree)
         .args(["reset", "--hard", pre_merge_head])
-        .output();
+        .reliable_output();
     match reset {
         Ok(output) if output.status.success() => {}
         Ok(output) => {
@@ -817,7 +818,7 @@ pub(crate) fn restore_conflicted_merge(
             &format!("review: merge {} into coordinator", target.reviewer),
             &target.task_branch,
         ])
-        .output();
+        .reliable_output();
     match remerge {
         // The whole point is that this *fails* with the same conflict. A
         // success means the tree changed under us; say so rather than let the
@@ -851,7 +852,7 @@ pub(crate) fn capture_original_head(repo_root: &Path) -> Option<OriginalHead> {
         .arg("-C")
         .arg(repo_root)
         .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .output()
+        .reliable_output()
         .ok()?;
     if sym.status.success() {
         let name = String::from_utf8_lossy(&sym.stdout).trim().to_string();
@@ -864,7 +865,7 @@ pub(crate) fn capture_original_head(repo_root: &Path) -> Option<OriginalHead> {
         .arg("-C")
         .arg(repo_root)
         .args(["rev-parse", "HEAD"])
-        .output()
+        .reliable_output()
         .ok()?;
     if !rev.status.success() {
         return None;
@@ -904,7 +905,12 @@ pub(crate) fn restore_original_head(
             format!("detached @ {sha}"),
         ),
     };
-    match std::process::Command::new("git").arg("-C").arg(repo_root).args(&args).output() {
+    match std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(&args)
+        .reliable_output()
+    {
         Ok(out) if out.status.success() => RestoreOutcome::Restored(label),
         Ok(out) => RestoreOutcome::Failed(String::from_utf8_lossy(&out.stderr).trim().to_string()),
         Err(err) => RestoreOutcome::Failed(err.to_string()),
@@ -1039,7 +1045,7 @@ pub(crate) fn land_coordinator_branch(
             &format!("review: land {coordinator_branch}"),
             coordinator_branch,
         ])
-        .output()
+        .reliable_output()
         .with_context(|| {
             format!(
                 "failed to run git merge --no-ff {coordinator_branch} in {}",
@@ -1086,7 +1092,7 @@ pub(crate) async fn push_current_branch(repo_root: &Path) -> anyhow::Result<()> 
         .arg("-C")
         .arg(repo_root)
         .args(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
-        .output()
+        .reliable_output()
         .with_context(|| format!("failed to inspect upstream for branch {branch}"))?;
     if !upstream.status.success() {
         anyhow::bail!(
@@ -1122,7 +1128,7 @@ pub(crate) fn current_branch_name(repo_root: &Path) -> Option<String> {
         .arg("-C")
         .arg(repo_root)
         .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .output()
+        .reliable_output()
         .ok()?;
     if !output.status.success() {
         return None;
@@ -1140,7 +1146,7 @@ pub(crate) fn unmerged_paths(repo_root: &Path) -> anyhow::Result<Vec<String>> {
         .arg("-C")
         .arg(repo_root)
         .args(["diff", "--name-only", "--diff-filter=U"])
-        .output()
+        .reliable_output()
         .with_context(|| format!("failed to detect conflicts in {}", repo_root.display()))?;
     if !output.status.success() {
         anyhow::bail!(
@@ -1227,7 +1233,7 @@ pub(crate) fn run_git_read(repo: &Path, args: &[&str], what: &str) -> anyhow::Re
         .arg(repo)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
+        .reliable_output()
         .with_context(|| format!("failed to run `git {what}` in {}", repo.display()))?;
     if !output.status.success() {
         anyhow::bail!(
@@ -1300,7 +1306,7 @@ pub(crate) fn git_merge_base(repo: &Path, first: &str, second: &str) -> Option<S
         .arg("-C")
         .arg(repo)
         .args(["merge-base", first, second])
-        .output()
+        .reliable_output()
         .ok()?;
     if !output.status.success() {
         return None;
@@ -1409,7 +1415,7 @@ pub(crate) fn verify_gitlink_publication(
         .arg(&submodule_dir)
         .args(["rev-parse", "--show-toplevel"])
         .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
+        .reliable_output()
     {
         Ok(output) if output.status.success() => {
             let toplevel = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
@@ -1452,7 +1458,7 @@ pub(crate) fn verify_gitlink_publication(
         .arg(&submodule_dir)
         .args(["cat-file", "-e", &commitish])
         .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
+        .reliable_output()
     {
         Ok(output) if output.status.success() => {}
         Ok(_) => return GitlinkPublication::MissingObject,
@@ -1475,7 +1481,7 @@ pub(crate) fn verify_gitlink_publication(
             "--",
         ])
         .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
+        .reliable_output()
     {
         Ok(output) if output.status.success() => {
             String::from_utf8_lossy(&output.stdout).trim().to_string()
@@ -1623,6 +1629,7 @@ pub(crate) fn ensure_pushed_gitlinks_published(repo_root: &Path) -> anyhow::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
 
     /// The submodule commit `treeish` records for `sub_dir`, or `None`.
     fn read_submodule_sha(
@@ -1634,7 +1641,7 @@ mod tests {
             .arg("-C")
             .arg(workspace)
             .args(["ls-tree", treeish, "--", sub_dir])
-            .output()?;
+            .reliable_output()?;
         Ok(String::from_utf8_lossy(&output.stdout)
             .lines()
             .filter_map(|line| {
@@ -1654,7 +1661,7 @@ mod tests {
         let output = std::process::Command::new("git")
             .args(args)
             .current_dir(dir)
-            .output()
+            .reliable_output()
             .expect("run git");
         assert!(
             output.status.success(),
@@ -1682,7 +1689,7 @@ mod tests {
         let head = std::process::Command::new("git")
             .args(["rev-parse", "HEAD"])
             .current_dir(repo)
-            .output()
+            .reliable_output()
             .expect("rev-parse");
         assert!(head.status.success());
         String::from_utf8_lossy(&head.stdout).trim().to_string()
@@ -1692,7 +1699,7 @@ mod tests {
         let output = std::process::Command::new("git")
             .args(["init", "--bare", "-q"])
             .arg(remote)
-            .output()
+            .reliable_output()
             .expect("init bare remote");
         assert!(
             output.status.success(),
@@ -1706,7 +1713,7 @@ mod tests {
             .arg("-C")
             .arg(repo)
             .args(["rev-parse", rev])
-            .output()
+            .reliable_output()
             .expect("rev-parse");
         assert!(
             output.status.success(),
@@ -1853,7 +1860,7 @@ mod tests {
                     .arg("-C")
                     .arg(&worktree)
                     .args(["rev-parse", "--git-path", "MERGE_HEAD"])
-                    .output()
+                    .reliable_output()
                     .expect("rev-parse MERGE_HEAD path");
                 assert!(merge_head_output.status.success());
                 let merge_head = PathBuf::from(
@@ -1874,7 +1881,7 @@ mod tests {
             .arg("-C")
             .arg(&repo)
             .args(["rev-parse", "--abbrev-ref", "HEAD"])
-            .output()
+            .reliable_output()
             .expect("rev-parse abbrev-ref");
         assert!(branch.status.success());
         let current = String::from_utf8_lossy(&branch.stdout).trim().to_string();
@@ -2005,7 +2012,7 @@ mod tests {
             .arg("-C")
             .arg(&repo)
             .args(["rev-parse", "--abbrev-ref", "HEAD"])
-            .output()
+            .reliable_output()
             .expect("rev-parse --abbrev-ref HEAD");
         assert!(head_branch.status.success());
         let current = String::from_utf8_lossy(&head_branch.stdout).trim().to_string();
@@ -2111,7 +2118,7 @@ mod tests {
             .arg("-C")
             .arg(&repo)
             .args(["rev-parse", "--abbrev-ref", "HEAD"])
-            .output()
+            .reliable_output()
             .expect("rev-parse --abbrev-ref HEAD");
         let current = String::from_utf8_lossy(&head_branch.stdout).trim().to_string();
         assert_eq!(
@@ -2330,7 +2337,7 @@ mod tests {
         let init_remote = std::process::Command::new("git")
             .args(["init", "--bare", "-q"])
             .arg(&remote)
-            .output()
+            .reliable_output()
             .expect("init bare remote");
         assert!(
             init_remote.status.success(),
@@ -2386,14 +2393,14 @@ mod tests {
             .arg("-C")
             .arg(&repo)
             .args(["rev-parse", "feature/auto-push"])
-            .output()
+            .reliable_output()
             .expect("local rev-parse");
         assert!(local_head.status.success());
         let remote_head = std::process::Command::new("git")
             .arg("-C")
             .arg(&remote)
             .args(["rev-parse", "refs/heads/feature/auto-push"])
-            .output()
+            .reliable_output()
             .expect("remote rev-parse");
         assert!(remote_head.status.success());
         assert_eq!(
@@ -2556,7 +2563,7 @@ mod tests {
                 "--quiet",
                 &format!("refs/heads/{branch}"),
             ])
-            .output()
+            .reliable_output()
             .expect("rev-parse --verify")
             .status
             .success()
@@ -2661,7 +2668,7 @@ mod tests {
             .args(["clone", "-q"])
             .arg(&fixture.submodule_remote)
             .arg(&vm_clone)
-            .output()
+            .reliable_output()
             .expect("clone submodule remote");
         assert!(
             clone.status.success(),

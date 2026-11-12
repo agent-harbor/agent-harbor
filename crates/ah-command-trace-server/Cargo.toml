@@ -10,6 +10,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+ah-process-output = { workspace = true }
 
 # Anti-halting diagnostic crates
 ah-background-proc = { path = "../ah-background-proc" }

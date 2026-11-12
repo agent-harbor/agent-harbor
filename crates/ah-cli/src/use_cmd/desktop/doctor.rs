@@ -13,6 +13,7 @@ use crate::health::grants::GrantRead;
 #[cfg(target_os = "linux")]
 use ah_automation_sessions::{EntityKind, Registry};
 use ah_core::desktop_input::{Grant, GrantState};
+use ah_process_output::ReliableOutput;
 use anyhow::Result;
 use clap::Args;
 use serde::Serialize;
@@ -104,7 +105,7 @@ fn has_binary(name: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 fn ffmpeg_supports_input_format(format: &str) -> bool {
-    let output = match Command::new("ffmpeg").args(["-hide_banner", "-formats"]).output() {
+    let output = match Command::new("ffmpeg").args(["-hide_banner", "-formats"]).reliable_output() {
         Ok(output) => output,
         Err(_) => return false,
     };
@@ -128,7 +129,7 @@ fn ffmpeg_formats_contain_input(formats: &str, format: &str) -> bool {
 fn appium_has_linux_driver() -> bool {
     let output = match Command::new("appium")
         .args(["driver", "list", "--installed", "--json"])
-        .output()
+        .reliable_output()
     {
         Ok(output) => output,
         Err(_) => return false,
@@ -854,7 +855,7 @@ pub(crate) fn grant_capability_report(read: &GrantRead) -> CapabilityReport {
     // Application enumeration goes through lsappinfo, which needs no grant.
     let lsappinfo = std::process::Command::new("lsappinfo")
         .arg("list")
-        .output()
+        .reliable_output()
         .map(|out| out.status.success())
         .unwrap_or(false);
     capabilities.push(CapabilityEntry {

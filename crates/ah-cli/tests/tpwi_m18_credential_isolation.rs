@@ -28,6 +28,7 @@
 //! 3. **the refused key has no effective value** in the report — a refused resolution
 //!    must never fall back to the permissive one (M16 census row `LP04`).
 
+use ah_process_output::ReliableOutput;
 use std::path::Path;
 use std::process::Command;
 
@@ -119,7 +120,7 @@ impl Workspace {
             None => cmd.env_remove(THIRD_PARTY_GRANT_ENV),
         };
         cmd.env_remove("AH_API_BASE_URL");
-        cmd.output().expect("the ah binary runs")
+        cmd.reliable_output().expect("the ah binary runs")
     }
 }
 

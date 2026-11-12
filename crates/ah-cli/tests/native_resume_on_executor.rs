@@ -81,6 +81,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 #[path = "common/archived_session_fixture.rs"]
 mod archived_session_fixture;
 #[path = "common/executor_resume_harness.rs"]
@@ -640,7 +641,7 @@ fn ah_with_codex_store(
         .env("RUST_LOG", "warn")
         .env("NO_COLOR", "1")
         .stdin(std::process::Stdio::null())
-        .output()
+        .reliable_output()
         .with_context(|| format!("run ah {args:?}"))?;
     log.record(format!(
         "ah {args:?}: {}\nstdout: {}\nstderr: {}",

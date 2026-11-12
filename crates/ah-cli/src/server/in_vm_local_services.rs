@@ -8235,6 +8235,7 @@ fn parse_unified_diff_files(diff: &str) -> Vec<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     use ah_rest_api_contract::SessionToolStatus;
 
     fn harness_credentials(entries: &[(&str, &str)]) -> Vec<AgentCredentialEnv> {
@@ -11566,11 +11567,12 @@ mod tests {
         std::os::unix::fs::symlink(&daemon, &link).expect("link");
         #[cfg(windows)]
         {
+            use ah_process_output::ReliableOutput;
             let made = std::process::Command::new("cmd")
                 .args(["/C", "mklink", "/J"])
                 .arg(&link)
                 .arg(&daemon)
-                .output()
+                .reliable_output()
                 .expect("run mklink");
             assert!(made.status.success(), "mklink /J failed");
         }
@@ -12858,7 +12860,7 @@ diff --git a/y b/y
         // git, but dev sandboxes may not.
         if std::process::Command::new("git")
             .arg("--version")
-            .output()
+            .reliable_output()
             .map(|out| !out.status.success())
             .unwrap_or(true)
         {
@@ -12877,7 +12879,7 @@ diff --git a/y b/y
                 .arg("-C")
                 .arg(&cwd)
                 .args(args)
-                .output()
+                .reliable_output()
                 .expect("run git");
             assert!(
                 out.status.success(),
@@ -12959,7 +12961,7 @@ diff --git a/y b/y
             .arg("-C")
             .arg(&cwd)
             .args(["status", "--porcelain", "--", new_rel])
-            .output()
+            .reliable_output()
             .expect("git status");
         assert!(
             status.status.success(),
@@ -13233,7 +13235,7 @@ diff --git a/y b/y
                 .arg("-C")
                 .arg(&cwd)
                 .args(args)
-                .output()
+                .reliable_output()
                 .expect("run git");
             assert!(
                 out.status.success(),
@@ -13468,7 +13470,7 @@ diff --git a/y b/y
     fn make_repo() -> Option<(tempfile::TempDir, std::path::PathBuf)> {
         if std::process::Command::new("git")
             .arg("--version")
-            .output()
+            .reliable_output()
             .map(|out| !out.status.success())
             .unwrap_or(true)
         {
@@ -13481,7 +13483,7 @@ diff --git a/y b/y
                 .arg("-C")
                 .arg(&cwd)
                 .args(args)
-                .output()
+                .reliable_output()
                 .expect("run git");
             assert!(
                 out.status.success(),
@@ -13529,7 +13531,7 @@ diff --git a/y b/y
             .arg("-C")
             .arg(&cwd)
             .args(["branch", "feature-a"])
-            .output()
+            .reliable_output()
             .expect("branch");
         let payload = services.list_branches(None).await.expect("list ok");
         let names: Vec<&str> = payload.branches.iter().map(|b| b.id.as_str()).collect();
@@ -13688,7 +13690,7 @@ diff --git a/y b/y
             .arg("-C")
             .arg(&cwd)
             .args(["add", "other.txt"])
-            .output()
+            .reliable_output()
             .expect("git add");
         let payload = services.get_session_diff_path(session_id, "README.md").await.expect("diff");
         assert!(
@@ -13737,7 +13739,7 @@ diff --git a/y b/y
             .arg("-C")
             .arg(&cwd)
             .args(["status", "--porcelain", "--", new_rel])
-            .output()
+            .reliable_output()
             .expect("git status");
         assert!(
             status.status.success(),

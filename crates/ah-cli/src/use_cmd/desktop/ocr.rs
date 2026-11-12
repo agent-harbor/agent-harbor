@@ -9,6 +9,8 @@
 
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr
 
+#[cfg(target_os = "linux")]
+use ah_process_output::ReliableOutput;
 use anyhow::Result;
 use clap::Args;
 use serde::{Deserialize, Serialize};
@@ -222,7 +224,7 @@ fn run_tesseract(image_path: &std::path::Path) -> Result<Vec<OcrWord>> {
         .arg(image_path)
         .arg("stdout")
         .args(["--oem", "3", "--psm", "3", "tsv"])
-        .output()
+        .reliable_output()
         .map_err(|e| anyhow::anyhow!("failed to run tesseract: {e}"))?;
 
     if !output.status.success() {

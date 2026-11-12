@@ -18,6 +18,7 @@
 //! every agent name was a copy of one shim, the per-agent matrix had one
 //! agent's worth of coverage. It is gone.
 
+use ah_process_output::ReliableOutput;
 pub mod proxy;
 
 use ah_server::pidfile::{DaemonPidFile, read_pid_file};
@@ -627,7 +628,7 @@ fn init_git_repo(workspace: &Path) -> Result<()> {
         let output = std::process::Command::new("git")
             .args(args)
             .current_dir(workspace)
-            .output()
+            .reliable_output()
             .with_context(|| format!("running `git {}`", args.join(" ")))?;
         anyhow::ensure!(
             output.status.success(),
@@ -1330,7 +1331,7 @@ impl LoopModeTest {
         for (key, value) in extra {
             command.env(key, value);
         }
-        let output = command.output().expect("spawn ah");
+        let output = command.reliable_output().expect("spawn ah");
         (
             String::from_utf8_lossy(&output.stdout).into_owned(),
             String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -1386,7 +1387,7 @@ impl LoopModeTest {
             let output = std::process::Command::new("git")
                 .args(args)
                 .current_dir(&self.workspace)
-                .output()
+                .reliable_output()
                 .with_context(|| format!("running `git {}`", args.join(" ")))?;
             anyhow::ensure!(
                 output.status.success(),

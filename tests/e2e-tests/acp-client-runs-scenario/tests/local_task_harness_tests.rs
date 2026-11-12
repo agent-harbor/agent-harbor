@@ -30,6 +30,7 @@
 use acp_client_runs_scenario::local_task_harness::LocalTaskHarnessBuilder;
 use acp_client_runs_scenario::test_event_matcher::TestEventMatcher;
 use acp_client_runs_scenario::test_harness::TestHarness;
+use ah_process_output::ReliableOutput;
 use ah_scenario_format::Scenario;
 use anyhow::Result;
 use ci_skip_tracker::skip_if_path_missing;
@@ -335,7 +336,7 @@ fn registered_worktrees(repo: &std::path::Path) -> Vec<String> {
     let output = std::process::Command::new("git")
         .args(["worktree", "list", "--porcelain"])
         .current_dir(repo)
-        .output()
+        .reliable_output()
         .expect("run git worktree list");
     assert!(output.status.success(), "git worktree list failed");
     String::from_utf8_lossy(&output.stdout)
