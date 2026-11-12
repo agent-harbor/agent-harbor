@@ -122,6 +122,28 @@ describe('ApiClient', () => {
     expect(withoutInit?.body).toBeUndefined();
   });
 
+  // specs/REST-Service/API.md § Viewing heartbeat: a PUT to the session's
+  // `viewing` path with no body, answered `204 No Content`.
+  it('sends the viewing heartbeat as a bodiless PUT', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 204,
+      headers: new Headers(),
+      text: async () => '',
+    });
+    const client = new ApiClient({
+      baseUrl: 'http://example.test/api/v1',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    await expect(client.putSessionViewing('sess/1')).resolves.toBeUndefined();
+
+    const [url, init] = fetchMock.mock.calls[0] ?? [];
+    expect(url).toBe('http://example.test/api/v1/sessions/sess%2F1/viewing');
+    expect(init?.method).toBe('PUT');
+    expect(init?.body).toBeUndefined();
+  });
+
   it('serializes listTasks filters with REST query names', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
