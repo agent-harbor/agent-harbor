@@ -9296,9 +9296,13 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     let hook_events = event_forwarder.as_ref().map(|sink| sink.sender());
     let hook_stop = session_watcher_stop.clone();
     // NI-M3: Claude Code's state, from its hooks and its transcript ledger.
-    let state_feed =
-        SessionStateFeed::for_launch(args.agent_software.as_deref(), watcher_plan.is_some())
-            .map(|feed| std::sync::Arc::new(std::sync::Mutex::new(feed)));
+    let state_feed = SessionStateFeed::for_launch(
+        args.agent_software.as_deref(),
+        watcher_plan
+            .as_ref()
+            .map(ah_agents::NativeSessionWatchPlan::main_transcript_followed),
+    )
+    .map(|feed| std::sync::Arc::new(std::sync::Mutex::new(feed)));
     // The passthrough recorder runs no command-tree supervisor, so no process
     // tree feeds the record here (LU-M5).
     let (hook_observability, _) = crate::activity_tree::activity_observability(
@@ -9526,6 +9530,21 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                         let ev = tokio::select! {
                             event = session_file_event_rx.recv() => match event { Some(event) => event, None => break },
                             _ = tick.tick() => {
+                                // T0: the ledger's classes, once the watcher
+                                // follows the transcript and every line it
+                                // sent has been applied here.
+                                let drained = session_file_event_rx.is_empty();
+                                let state_events = apply_to_state_feed(
+                                    watcher_state_feed.as_deref(),
+                                    &codex_activity,
+                                    |feed, _| feed.observe_followed(drained),
+                                );
+                                forward_state_feed_events(
+                                    &feed_tx,
+                                    structured_event_tx.as_ref(),
+                                    state_events,
+                                )
+                                .await;
                                 if let Some(events) = settle.as_mut().and_then(|s| s.settled(std::time::Instant::now())) {
                                     for event in events {
                                         if let Err(error) = forward_passthrough_activity(&feed_tx, structured_event_tx.as_ref(), event).await {
@@ -12376,7 +12395,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // NI-M3: Claude Code's state, from its hooks and its transcript ledger.
     let mut state_feed = SessionStateFeed::for_launch(
         args.agent_software.as_deref(),
-        session_watcher_plan.is_some(),
+        session_watcher_plan
+            .as_ref()
+            .map(ah_agents::NativeSessionWatchPlan::main_transcript_followed),
     );
     // LU-M5: the supervisor's process tree feeds the record's tool executions
     // (the agent's command relays, where the shim runs them under the takeover
@@ -14243,7 +14264,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     }
                     _ = fusion_flush_tick.tick(), if session_watcher_active => {
                         if let Some(feed) = state_feed.as_mut() {
-                            let emitted = feed.step(&mut activity, |feed, now_ms| feed.tick(now_ms).into_iter().collect());
+                            let drained = session_file_event_rx.as_ref().is_none_or(|rx| rx.is_empty());
+                            let emitted = feed.step(&mut activity, |feed, now_ms| {
+                                let mut signals = feed.observe_followed(drained);
+                                signals.extend(feed.tick(now_ms));
+                                signals
+                            });
                             emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
                         }
                         if use_settle_heuristic {
@@ -20688,6 +20714,11 @@ struct SessionStateFeed {
     publisher: ah_agent_activity::StatePublisher,
     /// When the clock last reached the tracker ([`Self::tick`]).
     last_tick_ms: u64,
+    /// The watcher's [`ah_agents::NativeSessionWatchPlan::main_transcript_followed`].
+    followed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the ledger's classes have been made known: once the watcher
+    /// follows the agent's main transcript (Session-Activity-States.md T0).
+    classes_observed: bool,
 }
 
 /// Names a file holding how many milliseconds the session-state clock runs
@@ -20717,17 +20748,24 @@ fn session_state_clock_ms() -> u64 {
 const SESSION_STATE_TICK_MS: u64 = 1_000;
 
 impl SessionStateFeed {
-    /// The feed of a launch whose watcher runs (OD-19 (c) otherwise).
-    fn for_launch(agent_software: Option<&str>, watcher_runs: bool) -> Option<Self> {
+    /// The feed of a launch whose watcher runs (OD-19 (c) otherwise), given
+    /// the watcher's flag that says it follows the agent's main transcript.
+    fn for_launch(
+        agent_software: Option<&str>,
+        followed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Option<Self> {
         let claude = agent_software
             .and_then(ah_agent_activity::declaration_for_software)
             .is_some_and(|declaration| declaration.agent == "claude-code");
-        (claude && watcher_runs).then(|| Self {
+        let followed = followed.filter(|_| claude)?;
+        Some(Self {
             ledger: ah_agent_activity::ClaudeTaskLedger::default(),
             publisher: ah_agent_activity::StatePublisher::new(
                 ah_agent_activity::StateSource::ClaudeTaskLedger,
             ),
             last_tick_ms: 0,
+            followed,
+            classes_observed: false,
         })
     }
 
@@ -20758,6 +20796,26 @@ impl SessionStateFeed {
         }
         self.last_tick_ms = now_ms;
         Some(ah_agent_activity::Signal::Tick { now_ms })
+    }
+
+    /// Once, the ledger's classes as known, when the watcher has come to
+    /// follow the agent's main transcript (Session-Activity-States.md T0)
+    /// and `drained`: the caller, the one that applies the watcher's events,
+    /// has applied every event it was sent (its receiver is empty), so no
+    /// line read before the watcher caught up is applied after. Until then
+    /// (no transcript taken, or the resumed one left in the pre-spawn
+    /// baseline) they stay unobservable, never empty.
+    fn observe_followed(&mut self, drained: bool) -> Vec<ah_agent_activity::Signal> {
+        if self.classes_observed
+            || !drained
+            || !self.followed.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Vec::new();
+        }
+        self.classes_observed = true;
+        vec![ah_agent_activity::Signal::ClassesObserved(
+            ah_agent_activity::ClaudeTaskLedger::observability(),
+        )]
     }
 
     /// What to emit for the record as it now stands.
@@ -21073,8 +21131,53 @@ mod activity_wiring_tests {
         assert_eq!(checkpoint_events(&mut publisher, &activity, 3_000).len(), 1);
     }
 
+    /// Session-Activity-States.md T0: the feed makes the ledger's classes
+    /// known only once the watcher's flag says it follows the agent's main
+    /// transcript and the caller has applied every event it was sent, and
+    /// only once; until then they stay unobservable. A launch without a
+    /// watcher plan has no feed.
+    #[test]
+    fn the_state_feed_observes_the_ledger_classes_once_the_transcript_is_followed() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        assert!(SessionStateFeed::for_launch(Some("claude"), None).is_none());
+        let followed = std::sync::Arc::new(AtomicBool::new(false));
+        let mut feed = SessionStateFeed::for_launch(Some("claude"), Some(followed.clone()))
+            .expect("Claude Code with a watcher has a feed");
+        let mut tracker =
+            ah_agent_activity::ActivityTracker::new(ah_agent_activity::Observability::none());
+        let observed = |signals: &[ah_agent_activity::Signal]| {
+            signals
+                .iter()
+                .filter(|signal| matches!(signal, ah_agent_activity::Signal::ClassesObserved(_)))
+                .count()
+        };
+        let signals = feed.observe_followed(true);
+        assert_eq!(observed(&signals), 0, "the watcher follows nothing yet");
+        signals.into_iter().for_each(|signal| tracker.apply(signal));
+        assert_eq!(
+            tracker.record().watchers,
+            ah_agent_activity::Observed::Unobservable
+        );
+
+        followed.store(true, Ordering::Relaxed);
+        assert_eq!(
+            observed(&feed.observe_followed(false)),
+            0,
+            "lines are still waiting to be applied"
+        );
+        let signals = feed.observe_followed(true);
+        assert_eq!(observed(&signals), 1, "followed: the classes become known");
+        signals.into_iter().for_each(|signal| tracker.apply(signal));
+        assert_eq!(
+            tracker.record().watchers,
+            ah_agent_activity::Observed::Known(Vec::new())
+        );
+        assert_eq!(observed(&feed.observe_followed(true)), 0, "only once");
+    }
+
     /// A hook boundary reaches the record of an agent without the state feed
     /// (codex, grok, ...): its turn ends and starts with the hooks.
+
     #[test]
     fn hook_boundary_moves_the_turn_without_a_state_feed() {
         let mut activity =

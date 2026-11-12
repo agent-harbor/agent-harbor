@@ -273,9 +273,27 @@ pub struct NativeSessionWatchPlan {
     continued_session_id: Option<String>,
     /// The recorded agent's process ([`Self::with_agent_pid`]).
     agent_pid: Option<u32>,
+    /// Set once the watcher follows the agent's main transcript and has read
+    /// it to its end ([`Self::main_transcript_followed`]).
+    main_followed: Arc<AtomicBool>,
 }
 
 impl NativeSessionWatchPlan {
+    /// Whether the watcher this plan starts follows the agent's main
+    /// transcript, the one the agent writes now: set once a main (not a
+    /// sub-agent's) transcript has been taken, the resumed one handed over
+    /// ([`prepare_recorder_session_watcher_resuming`],
+    /// [`prepare_recorder_session_watcher_resuming_id`]) or a new one found,
+    /// and its watcher has read it to its end and the recorder has received
+    /// every event it forwarded. It stays unset while the watcher follows no
+    /// transcript: none taken, or the resumed one left in the pre-spawn
+    /// baseline. The recorder's session state reads the task ledger's
+    /// classes as known only once it is set (Session-Activity-States.md T0).
+    #[must_use]
+    pub fn main_transcript_followed(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.main_followed)
+    }
+
     /// The process the recorder started the agent as (the PTY child). The
     /// watcher follows the session a Claude Code agent goes on in after
     /// `/clear` only for a registration of this process or one it started
@@ -1798,6 +1816,7 @@ pub fn prepare_recorder_session_watcher_resuming(
         resumed_in_place: false,
         continued_session_id: None,
         agent_pid: None,
+        main_followed: Arc::new(AtomicBool::new(false)),
     })
 }
 
@@ -4533,6 +4552,7 @@ async fn run_watch_loop(
                 source_proof,
                 ownership_locks: Arc::clone(&plan.ownership_locks),
                 fail_closed: Arc::clone(&fail_closed),
+                main_followed: Some(plan.main_transcript_followed()),
             },
         )));
     }
@@ -4678,6 +4698,9 @@ async fn run_watch_loop(
                                     source_proof,
                                     ownership_locks: Arc::clone(&plan.ownership_locks),
                                     fail_closed: Arc::clone(&fail_closed),
+                                    // The session the launch continues is
+                                    // the agent's main one (T0).
+                                    main_followed: Some(plan.main_transcript_followed()),
                                 },
                             )));
                         }
@@ -4942,6 +4965,10 @@ async fn run_watch_loop(
             let agent_for_forwarder = agent.clone();
             let expected_cwd = plan.expected_cwd.clone();
             let launch_started_at = plan.launch_started_at;
+            let main_followed = source_proof
+                .parent_session_id
+                .is_none()
+                .then(|| plan.main_transcript_followed());
             forwarders.push(tokio::spawn(async move {
                 forward_events(
                     watcher,
@@ -4956,6 +4983,7 @@ async fn run_watch_loop(
                         source_proof,
                         ownership_locks,
                         fail_closed,
+                        main_followed,
                     },
                 )
                 .await;
@@ -5107,6 +5135,10 @@ struct NativeSessionForwardContext {
     source_proof: NativeSessionSourceProof,
     ownership_locks: Arc<Vec<NativeSessionOwnershipLease>>,
     fail_closed: Arc<AtomicBool>,
+    /// For a main transcript (not a sub-agent's): the plan's
+    /// [`NativeSessionWatchPlan::main_transcript_followed`], set once this
+    /// source has been read to its end and every event forwarded received.
+    main_followed: Option<Arc<AtomicBool>>,
 }
 
 /// How a forwarder's read loop ended.
@@ -5140,6 +5172,19 @@ async fn forward_events(
                 }
             }
             _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                // Followed once read to its end with every event the watcher
+                // released forwarded (its own channel empty) and received
+                // (the recorder's empty): no line read so far reaches the
+                // recorder after it marks the ledger's classes known.
+                if let Some(followed) = &context.main_followed {
+                    if !followed.load(Ordering::Relaxed)
+                        && watcher.is_caught_up()
+                        && rx.is_empty()
+                        && tx.capacity() == tx.max_capacity()
+                    {
+                        followed.store(true, Ordering::Relaxed);
+                    }
+                }
                 if context.fail_closed.load(Ordering::Relaxed) || tx.is_closed() {
                     break ForwardEnd::Abandon;
                 }
@@ -9017,6 +9062,7 @@ mod tests {
             },
             ownership_locks: Arc::clone(&plan.ownership_locks),
             fail_closed: Arc::new(AtomicBool::new(false)),
+            main_followed: None,
         };
         let event = |offset: u64| {
             SessionFileEvent::new(
@@ -9797,6 +9843,141 @@ mod tests {
                 "a session that {what} must not be followed; {}",
                 log.failure_hint()
             );
+        }
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Session-Activity-States.md T0: the plan's
+    /// [`NativeSessionWatchPlan::main_transcript_followed`] is set once the
+    /// watcher has taken the agent's main transcript and read it to its end,
+    /// and only then:
+    /// - a resumed transcript handed over by its id is followed at once, with
+    ///   nothing written to it (an idle resumed agent);
+    /// - a new transcript is followed once it has been found and read;
+    /// - a resumed transcript the launch does not take (it declares another
+    ///   session) stays in the pre-spawn baseline and is never followed,
+    ///   however much the agent appends to it.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_main_transcript_is_followed_once_taken_and_read_to_its_end() -> Result<()> {
+        let log = RecorderIngestTestLog::new("main-transcript-followed")?;
+        let temp = tempfile::TempDir::new().context("create Claude fixture")?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).context("create workspace")?;
+        // One home per case: each plan holds the lease on its home and workspace.
+        let home = |name: &str| -> Result<(PathBuf, Vec<(String, String)>)> {
+            let config = temp.path().join(name);
+            let project = config.join("projects/project");
+            std::fs::create_dir_all(&project).context("create Claude project")?;
+            let watcher_env = env(&[(
+                "CLAUDE_CONFIG_DIR",
+                config.to_str().context("UTF-8 Claude config path")?,
+            )]);
+            Ok((project, watcher_env))
+        };
+        let write = |path: &Path, declared: &str, content: &str| -> Result<()> {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .with_context(|| format!("open {}", path.display()))?;
+            file.write_all(
+                claude_user_message_with_lineage(&workspace, declared, false, None, content)
+                    .as_bytes(),
+            )
+            .with_context(|| format!("write {}", path.display()))
+        };
+        // Starts the plan's watcher with a reader that receives everything it
+        // forwards, as the recorder does, and returns its follow flag.
+        let start = |plan: NativeSessionWatchPlan,
+                     stop: Arc<AtomicBool>|
+         -> Result<Arc<AtomicBool>> {
+            let followed = plan.main_transcript_followed();
+            let mut receiver = spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, stop)
+                .context("Claude Code has a recorder watcher")?;
+            tokio::spawn(async move { while receiver.recv().await.is_some() {} });
+            Ok(followed)
+        };
+        let becomes_set = |flag: Arc<AtomicBool>| async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !flag.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .is_ok()
+        };
+
+        let resumed = "11111111-2222-4333-8444-555555555555";
+        let (project, watcher_env) = home("claude-resumed")?;
+        write(
+            &project.join(format!("{resumed}.jsonl")),
+            resumed,
+            "EARLIER",
+        )?;
+        let plan = prepare_recorder_session_watcher_resuming_id(
+            &AgentType::ClaudeCode,
+            &watcher_env,
+            &workspace,
+            resumed,
+        )?;
+        anyhow::ensure!(plan.resumed.is_some(), "the resumed transcript is taken");
+        let stop_resumed = Arc::new(AtomicBool::new(false));
+        let followed = becomes_set(start(plan, Arc::clone(&stop_resumed))?).await;
+        log.append(format!("resumed followed={followed}"))?;
+        anyhow::ensure!(
+            followed,
+            "a resumed transcript handed over is followed with nothing written to it; {}",
+            log.failure_hint()
+        );
+
+        let (project, watcher_env) = home("claude-fresh")?;
+        let plan =
+            prepare_recorder_session_watcher(&AgentType::ClaudeCode, &watcher_env, &workspace)?;
+        let stop_fresh = Arc::new(AtomicBool::new(false));
+        let flag = start(plan, Arc::clone(&stop_fresh))?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let before = flag.load(Ordering::Relaxed);
+        let fresh = "22222222-3333-4444-8555-666666666666";
+        write(&project.join(format!("{fresh}.jsonl")), fresh, "NEW")?;
+        let followed = becomes_set(flag).await;
+        log.append(format!("fresh before={before} followed={followed}"))?;
+        anyhow::ensure!(
+            !before && followed,
+            "a new transcript is followed once found and read, not before; {}",
+            log.failure_hint()
+        );
+
+        let refused = "33333333-4444-4555-8666-777777777777";
+        let (project, watcher_env) = home("claude-refused")?;
+        let path = project.join(format!("{refused}.jsonl"));
+        write(&path, "44444444-5555-4666-8777-888888888888", "EARLIER")?;
+        let plan = prepare_recorder_session_watcher_resuming_id(
+            &AgentType::ClaudeCode,
+            &watcher_env,
+            &workspace,
+            refused,
+        )?;
+        anyhow::ensure!(
+            plan.resumed.is_none(),
+            "a mislabeled transcript is not taken"
+        );
+        let stop_refused = Arc::new(AtomicBool::new(false));
+        let flag = start(plan, Arc::clone(&stop_refused))?;
+        write(&path, refused, "APPENDED")?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let followed = flag.load(Ordering::Relaxed);
+        log.append(format!("refused followed={followed}"))?;
+        anyhow::ensure!(
+            !followed,
+            "a transcript left in the pre-spawn baseline is never followed; {}",
+            log.failure_hint()
+        );
+
+        for stop in [stop_resumed, stop_fresh, stop_refused] {
+            stop.store(true, Ordering::Relaxed);
         }
         log.append("result=ok")?;
         Ok(())
