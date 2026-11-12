@@ -1531,16 +1531,19 @@ was given, and so it does not schedule evaluations.
     When no canonical session is running, the scheduler starts it first.
     The canonical session is bounded by the zero-compaction rolling restart
     (FM-AREQ24), not by the scheduler.
-    - ☐ Proposed, for the operator: **how the canonical session is found
-      after a restart**. The spec does not say. The smallest rule consistent
-      with it: the canonical session is the one that holds the Manager's
+    - **After a restart, a new canonical session** (operator decision,
+      2026-11-12; replaces the rule proposed in commit `9564de69c`, which
+      looked the Manager's handle up and resumed the session it named).
+      When the server or daemon restarts, the scheduler starts a **new**
+      canonical Manager session, seeded from the three file groups on disk
+      exactly as the rolling restart seeds its replacement (§ Zero-Compaction
+      Rolling Session Restart, step 1), and that session takes the Manager's
       handle (`@fleet-manager`, in the workspace's scope;
-      [CLI/session.md → Session aliases](CLI/session.md#planned-changes-session-names-descriptions-and-questions)),
-      the handle the rolling restart already re-points. After the server
-      restarts, the scheduler looks the handle up. When it names a session
-      that is live or can be resumed, that session is the canonical one;
-      otherwise the scheduler starts a new canonical session and gives it the
-      handle.
+      [CLI/session.md → Session aliases](CLI/session.md#planned-changes-session-names-descriptions-and-questions)).
+      A previous session is never resumed by looking its handle up. The
+      operator's reasoning: the Manager session is designed to be easy to
+      restart. The alternative to compaction is a new session initialized
+      from the journal, and a restart does the same thing.
   - **One Manager per workspace** (operator decision, 2026-11-11). Each
     workspace has its own Manager session, and an organization with several
     workspaces has one per workspace. A server evaluates each waiting item
