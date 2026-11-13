@@ -4977,6 +4977,7 @@ dependencies = [
  "ah-org-context",
  "ah-vault",
  "anyhow",
+ "cap-std",
  "config-core",
  "serde",
  "serde_json",
