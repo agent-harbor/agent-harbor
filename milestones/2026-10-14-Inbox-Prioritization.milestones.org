@@ -1404,8 +1404,9 @@
 *** Deliverables
     - [x] specs/Manager-Agent.md § How a Manager Session Is Made, linked from Persistent-Agents.md § How a fork is made and Prompt-Caching.md § Measured Fork Matrix.
     - [x] Prefix PoCs against the scenario mock (tests/manager_fork.rs): the agy row (the session-ID claim verified: a fork's system prompt names its own conversation) and option E's fork after proxy feeding for goose, claude-code-acp, opencode and the Codex app-server; rows in Prompt-Caching.md § Manager fork rows.
-    - [ ] Live runs through the proxy: per option and agent, a handful of Manager-sized events, recording latency to first token, input tokens, and cache-read and cache-write tokens from the proxy's usage feed.
-    - [ ] The matrix rows in Prompt-Caching.md and the report: per option and agent, works or not, prefix match, cache-read share, latency, failure reasons; a recommended mechanism per agent.
+    - [x] Live runs (scripts/measure_manager_fork_live.py), 2026-11-13: Claude Code 2.1.322 A and B through the fleet proxy, A, B, E and E-warm on a locally run proxy (E through the TEST-ONLY manager-feed-poc build of llm-api-proxy, crates/llm-api-proxy/src/manager_feed_poc.rs); Codex 0.167.1 A and B through the fleet. Token figures are the agents' own per-request usage and latency is wall time per call, because the hub's usage feed lost 39 of 44 records (issue recorded); agy D waits for an agy login; the ACP agents and option C were not run live.
+    - [x] The report and a recommended mechanism per agent: specs/Manager-Agent.md § Results (2026-11-13). The operator decides.
+    - [ ] Live rows still open: agy D (rewind and fork), goose, opencode and claude-code-acp over ACP, option C.
 
 *** Verification
     - test_name: e2e_manager_baseline_fork_after_proxy_feeding
@@ -1415,6 +1416,10 @@
     - test_name: e2e_agy_fork_conversation_prefix
       file: tests/e2e-tests/acp-client-runs-scenario/tests/manager_fork.rs
       description: Option D, the agy row. agy 1.5.5 forked through its language server's ForkConversation diverges only in the system prompt, at its own Conversation ID. Needs AH_TEST_AGY (the dev shell's agy 1.2.3 has no acp).
+      status: passing 2026-11-13
+    - test_name: manager_feed_poc (unit tests)
+      file: crates/llm-api-proxy/src/manager_feed_poc.rs
+      description: The test-only E stage reads the feed marker from the last user message only (a fork's history never matches; Claude Code's trailing system-role message is skipped), and its streamed reply assembles to the fixed text. Run with --features manager-feed-poc.
       status: passing 2026-11-13
 
 * References
