@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open -- parts 1 and 2 and the chroot approach's MACSB-AREQ1 are resolved; remaining: the =ah <agent>= profile does not hide Agent Harbor's state, and live checks
+  :status: open -- parts 1 and 2, the chroot approach's MACSB-AREQ1 and the hiding of Agent Harbor's state in the =ah <agent>= profile are resolved; remaining: two checks m3 cannot run (the chroot approach end to end, a live subscription launch)
   :recorded: 2026-10-22
   :observed_in: agent-harbor @ 07c2485f07, live on the operator's macOS workstation (Apple silicon), installed app build
   :area: crates/ah-cli direct launchers (default --sandbox-type local on macOS); the agent event monitor's session lookup against the daemon
@@ -155,35 +155,60 @@
   =.ah-tmp-<pid>= in the working directory was never removed, and under a
   chroot without the interpose the workload could not see it.
 
+** Resolved: the =ah <agent>= profile hides Agent Harbor's state (2026-11-13)
+
+  =specs/Sandboxing/Local-Sandboxing-on-macOS.md= §5.2 is implemented for
+  =ah <agent>=:
+
+  - The profile hides the §5.2 set, resolved from the launching process's
+    environment before =scrub_internal_env_vars= removes =AH_HOME= and
+    =AH_DAEMON_DB_PATH= and before the agent's managed =HOME= replaces the
+    user's (=agent_harbor_hidden_state_paths= in =crates/ah-cli/src/sandbox.rs=:
+    the =ah_domain_types::agent_harbor_state= host set, the state root and
+    daemon database this build resolves with its development-channel suffix,
+    and the session's database). Each path is named as given and as resolved
+    (Seatbelt matches =/private/var/…=, not =/var/…=).
+  - Each hidden path gets a read *and* a write deny, and every ancestor a
+    =literal= write deny (=ah_sandbox_macos::rename_pins_for_hidden_subpaths=).
+    Measured on m3 (macOS 26): Seatbelt checks a rename only against the
+    paths it names, so with a read deny alone an agent that may write an
+    ancestor (an =AH_HOME= under =--mount-rw=, =/tmp= or =/var/folders=) renamed
+    it and read the database at the new path. Last-match-wins was measured
+    too: the denies follow the allowances, and a write grant nested in a hidden
+    directory is re-allowed after them.
+  - =configure_macos_launcher= no longer grants writes to
+    =~/Library/Application Support/agent-harbor=; the agent's managed =HOME=
+    under =$AH_HOME/agents= and the private temporary directory stay granted
+    by their exact paths.
+  - The macOS arm binds the hook's drain endpoint, the Active Proxy note's
+    =proxy-inject= endpoint and the session's own monitor endpoint outside the
+    profile, as the Linux arm does, admits a connect to exactly each socket,
+    and closes them when the agent ends.
+
+  Tests: =crates/ah-cli/tests/macos_sandbox_agent_harbor_state.rs= (the hidden
+  set under =AH_HOME= and the isolated user's roots, the rename, the hook and
+  monitor through their endpoints with the database denied, the note's
+  endpoint from inside the profile) and the kernel-enforced
+  =a_hidden_path_under_a_write_allowance_is_neither_readable_nor_writable_nor_movable=
+  in =crates/ah-sandbox-macos=.
+
 * Suggested direction
 
-  What remains, and how to close it.
+  What remains. Neither check can be run on m3, the only macOS host available
+  to the agents.
 
-  - *The =ah <agent>= Seatbelt profile does not hide Agent Harbor's state.*
-    =specs/Sandboxing/Local-Sandboxing-on-macOS.md= §5.2 says the daemon
-    database, keys, recordings and vault are hidden "in every profile". Only
-    =ah sandbox= approach 2 adds those denies
-    (=host_agent_harbor_sensitive_paths=). The =ah <agent>= arm denies only
-    the data sources not granted, and =configure_macos_launcher= even grants writes
-    to =~/Library/Application Support/agent-harbor=. Measured above: the
-    sandboxed monitor read =daemon.sqlite= directly. Hiding it, as the spec
-    says, also takes away the monitor's database route. The macOS arm must
-    then bind the monitor drain endpoint (and the hook and proxy-note
-    endpoints) outside the profile, as the Linux arm does
-    (=bind_monitor_drain_endpoint= and its siblings are
-    =#[cfg(target_os = "linux")]=). Left open because it is a separate and
-    larger change: the endpoints, their socket allowances and the presence
-    route on macOS. It needs no product decision, because the spec already
-    settles it.
   - *The chroot approach is not exercised end to end.* That needs the root
-    LaunchDaemon, which m3 does not have. The placement, the two paths and
-    the removal are pinned by
+    LaunchDaemon, which m3 does not have, and installing one changes the
+    machine's configuration. The placement, the two paths and the removal are
+    pinned by
     =the_chroot_approach_gets_a_private_temporary_directory_inside_its_chroot=.
     A launcher that itself runs as root =exec=s the command in its own
     chroot, and leaves the directory in the staging root.
   - Not verified live: a real Claude subscription launch under the default
-    sandbox (the operator's original command). The tests use stand-in agents
-    and make no request to a provider.
+    sandbox (the operator's original command). It needs the operator's stored
+    subscription account and a real provider request, and the agents make no
+    real API calls. The tests use stand-in agents and make no request to a
+    provider.
 
 * Related
 
