@@ -24,17 +24,14 @@ monitor cannot see has no stall detected at all. Observed:
 `test_an_acp_agent_s_commands_are_monitored_in_the_rest_shape`
 (`crates/ah-cli/tests/live_anti_halting_record.rs`) pass on macOS 26.5.1 with SIP enabled.
 
-<!-- cspell:ignore termintes -->
-<!-- (verbatim operator quote below) -->
-
 #### AAH-AREQ2: A stalled command is reported through `ah agent monitor`, and interrupted only as a last resort `[status:approved]`
 
 Operator requirement (2026-11-13), verbatim: "If the agent has installed a native timeout, but
 can't process monitor events during foreground command execution, we deliver the monitor event
 and wait for the native timeout to kick in. If it doesn't kick in (a bug in the third-party agent
-that I think I've seen every now and then, we can have a late timer that termintes the command
+that I think I've seen every now and then, we can have a late timer that terminates the command
 like we do in the fallback). if the third party agent delivers monitor events while waiting for
-foreground commands, there is not need to interrupt. If there is no monitor support, we use our
+foreground commands, there is no need to interrupt. If there is no monitor support, we use our
 fallback method".
 
 Stated as an outcome: a stall is delivered through `ah agent monitor` whenever the session has
@@ -1798,7 +1795,7 @@ show_alternatives = true
 
 Agent Harbor bootstraps `ah agent monitor` at session start via the proxy's first-response synthetic tool call (see [Agent-Notification-Channel.md § Proxy first-response monitor bootstrap](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)) whenever the session's traffic passes the LLM API proxy and the third-party agent's capability record verifies a background stream-watching tool (Claude Code's `Monitor`, claude-code 2.1.140–2.1.300). Because `ah agent monitor` is the general-purpose session notification bus, it is started in every such session whose agent actually offers that tool — declared, or announced as deferred behind tool search — on its first main-loop request (the provider can withhold Claude Code's `Monitor`); elsewhere the agent starts it itself.
 
-The same capability record (`NotificationCapability::acts_during_foreground_command`, `crates/ah-agents/src/notification_capability/capability.rs`) states whether the agent can receive and act on `ah agent monitor` output **while a foreground command is in flight**. For Claude Code it cannot: monitor events wait until the running tool batch returns. Until 2026-11-13, `mode = "auto"` therefore resolved a hung foreground command in a Claude Code session, and in any session whose agent has no verified stream tool, to `auto_background`; the next section replaces that rule.
+The same capability record (`NotificationCapability::acts_during_foreground_command`, `crates/ah-agents/src/notification_capability/capability.rs`) states whether the agent can receive and act on `ah agent monitor` output **while a foreground command is in flight**. For Claude Code it cannot: monitor events wait until the running tool batch returns. How `mode = "auto"` uses that fact is the next section.
 
 #### Interrupt only as a last resort (operator decision, 2026-11-13)
 
@@ -1923,13 +1920,11 @@ runs with (`crates/ah-command-trace-server/src/anti_halting/process_timeouts.rs`
   command launched in the background → `monitor`, whatever the mode — no tool call waits on it,
   so there is no tool result to carry `[AH-ANTI-HALT]` and the agent's turn is free to read the
   queue; (2) `mode = "monitor"` → `monitor`; (3) `mode = "auto_background"` → in-band; (4)
-  `mode = "auto"` → `monitor` when the capability record says the agent acts on
-  `ah agent monitor` output during a foreground command, in-band otherwise — Claude Code, and
-  every agent with no verified stream tool, an unverified version, or that is not known.
-  ☐ Replaced by the operator decision of 2026-11-13 (§ "Interrupt only as a last resort"):
-  `monitor` whenever the session has `ah agent monitor` and the agent either acts on it during
-  a foreground command or bounds its foreground commands itself, with the late timer as the
-  only in-band takeover for the latter; in-band only for the rest.
+  `mode = "auto"` → as § "Interrupt only as a last resort" (`AAH-AREQ2`) says: `monitor`
+  whenever the session has `ah agent monitor` and the agent either acts on it during a
+  foreground command or bounds its foreground commands itself (`native_foreground_timeout`),
+  with the late timer as the only in-band takeover for the latter; in-band for every other
+  agent, one with no verified stream tool, an unverified version, or that is not known.
 - **Which agent, which version.** The record is looked up for the agent and version the
   **command itself** reports — Claude Code tags every shell of its Bash tool
   `AI_AGENT=claude-code_<version>_agent` (the version's dots as dashes), the exact version of

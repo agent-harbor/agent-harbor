@@ -300,7 +300,7 @@ context rather than letting the worker continue on a dead branch.
 \1 Refined the same day: "all the proxy has to do is launch a
 monitor following the journal changes and to react. This will result in the
 third-party agent processing the added journal entries and asking the proxy to
-act/think on them. The proxy then just have to stay put producing no action, so
+act/think on them. The proxy then just has to stay put producing no action, so
 the resulting session contains only the journal and other notification events,
 ready to be forked at any time.\"
 
@@ -2141,12 +2141,13 @@ baseline**, and its LLM requests go through Agent Harbor's
      byte, including the scripted assistant turns? An agent may rewrite a
      reply it did not get from a real model, for example by dropping or
      adding thinking blocks, message IDs or usage.
-  2. How does the proxy tell a feed turn, which it answers, from a fork's
-     real turn, which it forwards? One way is a marker that only a feed
-     prompt carries, read from the request's **last** user message, since
-     earlier feed messages are in every fork's request too. Another is
-     per-session routing on what the agent sends to identify the session,
-     because an in-process fork shares its parent's proxy credentials.
+  2. Does every agent identify its sessions to the proxy well enough to tell
+     the baseline from its forks? The proxy answers only the baseline's
+     requests and tells them apart by session identity
+     ([Active Proxy → Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-option-e)),
+     since an in-process fork shares its parent's proxy credentials and
+     carries its notifications. Claude Code sends a session ID header; for
+     the other agents it is to be measured.
   3. Does the instance stay stable across many fed turns and forks: memory,
      the agent's own compaction, and its limit on concurrent sessions?
 - **Agents.** Those with an in-process fork: claude-code-acp, goose,
