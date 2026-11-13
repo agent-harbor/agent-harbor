@@ -3,19 +3,28 @@
 
 * Issue
   :PROPERTIES:
-  :status: SOLVED. The macOS leg is GREEN (the /bin/sh fix). The Linux leg's
-           four failures are NOT capacity, and the "different set every run"
-           claim below is WITHDRAWN: the junit shows the same four cells with
-           the same durations on two consecutive heads. Both causes are the
-           fixtures depending on the developer's own machine state, proved
-           red->green on the runner account itself: =recorder_daemon_channel=
-           set HOME without =_AH_TEST_HOME=, so a --home-isolation host launch
-           resolved the passwd home (/var/empty on a runner) and died
-           creating the native session root; =unsandboxed_process_tree.py=
-           launches --non-interactive with no credential at all, which
-           Claude Code's auth preflight refuses. Both FIXED here. The
-           ungrouped-PTY detector is still red and still never runs in the
-           gate -- unchanged by this, and recorded below
+  :status: THREE fixture causes found and FIXED; the gate's own run is what
+           measures what is left. The macOS leg is GREEN (the /bin/sh fix).
+           The Linux leg's four failures are NOT capacity, and the "different
+           set every run" claim below is WITHDRAWN: the junit shows the same
+           four cells with the same durations on two consecutive heads. The
+           first two causes are the fixtures depending on the developer's own
+           machine state, proved red->green on the runner account itself:
+           =recorder_daemon_channel= set HOME without =_AH_TEST_HOME=, so a
+           --home-isolation host launch resolved the passwd home (/var/empty
+           on a runner) and died creating the native session root;
+           =unsandboxed_process_tree.py= launches --non-interactive with no
+           credential at all, which Claude Code's auth preflight refuses. The
+           third was found only by verifying the first two on a Linux host,
+           because in CI the cells die before reaching it: the suite turns the
+           interpose shims verbose and their traces land in the very pane
+           =tmux_areq3= asserts on. All three FIXED here. The two private-tmux
+           cells failed on past that point on the verification host, but that
+           host was at load average 51.5 on 24 CPUs with 11 runner workers and
+           22 live sessions, so NO claim is made here about a Linux defect --
+           see the third-cause section. The ungrouped-PTY detector is still
+           red and still never runs in the gate -- unchanged by this, and
+           recorded below
   :gate: Rust tests (required on dev)
   :END:
 
@@ -409,3 +418,113 @@
   to catch the launch-driving cases and leave the table-driven ones alone, and
   the question of why the gate does not run the detector has to be answered
   first -- a fix verified only locally would be a fix nothing watches.
+
+* A third cause, invisible from CI: the suite's own shim tracing
+
+  Verifying the two fixes above on x86_64-linux exposed a third cause that CI
+  could not have shown, because in CI all three host-home cells die earlier, at
+  the launch (=recorder_daemon_channel.rs:270=, each at 120.0s, the
+  =wait_for_session_id= budget). With the passwd-home override in place the
+  launch succeeds, the cells run on, and =tmux_areq3= then failed its own
+  *precondition* -- "the agent's pane shows what it drew" -- with the pane
+  holding this:
+
+  : AREQ3-TOP-LEFT scrolled off the top, and in its place
+  : [stackable-hooks] resolved write -> 0x7ffff7b6c8f0
+  : [stackable-hooks] dispatch  write -> 0x7ffff7f81f00
+  : ... twenty such lines
+
+  =scripts/run-test-suite.sh= (lines 848-849) exports
+  =AGENTHARBORFS_INTERPOSE_LOG=1= and =STACKABLE_HOOKS_LOG=1= for the whole
+  suite, deliberately: "Enable verbose logging in interpose shims so test
+  failures capture full traces. These are only read at runtime by loaded shims
+  -- inert otherwise." They are not inert for a cell that reads a pane: a
+  shim's diagnostics go to the standard error of the process it is loaded in,
+  and for these cells that process is the agent, whose standard error *is* the
+  pane under assertion.
+
+  Fifteen sibling =ah-cli= tests set the pair back to =0=, and
+  =live_anti_halting_record.rs= (around line 2499) records exactly this
+  reasoning for its byte-for-byte command comparison. This fixture never did.
+  Fixed in =Fixture::environment()=, which =environment_script()= renders into
+  the tmux pane's own launch as well. With the shims quiet the precondition
+  passes.
+
+** What the two tmux cells then did, and what it does and does not prove
+
+   Past the precondition, the two private-tmux cells still failed on the
+   verification host:
+
+   | cell                              | result there                          |
+   |-----------------------------------+---------------------------------------|
+   | =tmux_areq2_view_first_content...= | first content after 3.096s, bound 1s |
+   | =tmux_areq3_view_matches_pane...=  | same frame, 10 rows lower            |
+
+   =tmux_areq3='s view held the agent's frame *exactly*, text for text, padded
+   with ten blank rows above it -- which is the fourth symptom 88223972a8
+   describes ("the viewer's never-drawn initial grid became a screenful of
+   blank history above the agent's screen"). =tmux_areq2= measured 3.096s
+   against the 1s requirement, where that commit records 232ms in a debug
+   build.
+
+   Those two numbers do NOT establish a Linux defect, and this entry does not
+   claim one. They were measured on =gpu-server-001= at load average 51.5
+   across 24 CPUs, with 11 =Runner.Worker= processes and 22 live =ah claude=
+   sessions on the host, and with the test itself at =nice -n 19=. A 1-second
+   latency requirement cannot be measured there at all -- the point
+   dc80af2c7e's own message makes: "a host that is not starved is the only way
+   the requirement can be measured at all." Whether the ten-row offset is a
+   product defect or the view still settling when =wait_until(drawn)= returned
+   (that predicate requires the text to be present, not the screen to be
+   stable) is likewise not decided by a run under that load.
+
+   So the measurement that settles both is CI's own, on the runner, with the
+   three fixture fixes in. What is settled already is the content fact: the
+   shim trace was in the pane, and with it quiet the precondition passes.
+
+** Why =agents= does not show these two cells failing
+
+   =agents= is red on =Rust tests | x86_64-linux= too (run 43364372612), and
+   its uploaded =nextest/single/junit.xml= holds 12 cases from one recipe,
+   =ah-local-db='s =sqlcipher_compat=, with
+   =test_sqlcipher_fts5_bm25_title_weight_orders_results= failing. Each
+   =just test-rust-*= recipe writes that same path, so the artifact is
+   whichever recipe ran last: on =agents= the leg stops at sqlcipher, several
+   recipes before =Justfile:1279=, the one that carries
+   =recorder_daemon_channel= and =unsandboxed_stop_reaps_agent_tree=. The
+   cells are not absent from =agents=; that leg never reaches them. This branch
+   is simply the first to get there.
+
+   On aarch64-darwin they pass: that leg was green on this head, and the
+   darwin =skipped-tests= artifact (114 entries) does not name them, so they
+   ran. A runner account with a writable passwd home is why the host-home
+   cells passed there all along.
+
+* The Windows shard is red and does not gate this check
+
+  =Rust tests | windows-x64 (1/1)= failed on this head too, and it is worth
+  writing down that it does not matter to the gate, so a later reader does not
+  spend a round on it. The required context =Rust tests= is the =rust-tests=
+  aggregator, and it reads exactly three results:
+
+  : needs: [test, commercial-platform-pg, sandbox-isolation]
+
+  The Windows suite is a separate job, =test-rust-windows=, carrying
+  =continue-on-error: true=, and it is in none of those three. On this head
+  the other two were green (=Sandbox isolation | x86_64-linux= success,
+  =Commercial platform Postgres tests= success) and the =test= matrix is
+  Linux and darwin only, so the Linux leg's four cells were the whole of what
+  =Rust tests= was waiting on.
+
+  What the Windows job failed on, for the record: =Verify Reprobuild
+  development-environment execution= hung and the action timed out after 43
+  minutes. Its witness capture shows =repro dev-env: ready in 939.0s (provider
+  compiled, environment re-derived)=, so the environment did come up and
+  something after it never returned; the =.out= capture is 0 bytes. Two other
+  things in the same diagnostic are worth an infra look rather than a tree
+  change: the extractor artifact =.repro/dev-env/default/project-interface.rbsz=
+  read 0 bytes ("repro debug artifact: error: truncated string"), and the
+  sibling catalog is pinned at a 2026-09-23 revision. The step also warns that
+  Strawberry Perl is absent and that a Windows build reaching =ah-local-db=
+  will fail on openssl-src -- moot for this job, whose own comment records
+  that the Justfile already excludes =ah-cli= and =ah-tui= from Windows tests.
