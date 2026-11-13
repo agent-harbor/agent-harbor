@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 pub mod access_point;
+pub(crate) mod access_point_session_ids;
 pub mod account_resolution;
 pub mod agentharborfs_helpers;
 pub mod audit;

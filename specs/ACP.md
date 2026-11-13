@@ -30,6 +30,34 @@ This document captures how Agent Harbor implements the Agent Client Protocol (AC
    - Session state stores: snapshot provider, working copy mode, exec path, cleanup token, sandbox policy.
 2. **No workspace?** If snapshotting is disabled (`fs-snapshots=disable`) and working copy is in-place, the server still records that choice but does not copy the FS.
 
+### Session ids
+
+ACP lets the agent choose a session's id: the `sessionId` of the
+`session/new` response is the agent's
+([Session Setup](https://agentclientprotocol.com/protocol/session-setup#creating-a-session),
+`NewSessionResponse` in the [schema](https://agentclientprotocol.com/protocol/schema#newsessionresponse)).
+An ACP server pools adapter processes and serves several clients' sessions
+from one adapter, so it gives each client a session id of its own, unique
+across the server, and keeps the adapter's id behind it:
+
+- The server answers the client's `session/new` with its own id, and offers
+  that id to the adapter in `params._meta.sessionId`. An adapter may adopt it
+  (Agent Harbor's `mock-agent` does) or choose its own (`claude-agent-acp`
+  ignores `_meta.sessionId`); both are served.
+- The server keeps, per adapter process, a two-way map from each client-facing
+  id to the id the adapter's `session/new` response returned. It learns the
+  adapter's id while reading that response, before any later message of the
+  adapter, so an update the adapter sends right after it is delivered.
+- Every message forwarded to the adapter carries the adapter's id in
+  `params.sessionId` (`session/prompt`, `session/cancel`, `session/set_mode`,
+  `session/set_model`, `session/set_config_option`, and any other
+  session-scoped method), and every message forwarded to the client carries
+  the client-facing id in `params.sessionId` or `result.sessionId`
+  (`session/update`, `session/request_permission`, `fs/*`, `terminal/*` and
+  responses). When the adapter adopted the offered id the two are equal.
+- A message the adapter sends for an id no session of that adapter maps to is
+  dropped and logged ("message for unknown session").
+
 ### Credentials
 
 Approved 2026-11-12 by Zahary Karadjov (the operator's answer to VMP-M5 Q11:
