@@ -21,10 +21,12 @@ The Manager Agent is the evolution of the Start-Up Agent defined in [Long-Horizo
 **fleet manager**, the operator's single point of contact, which turns requests into
 initiatives, keeps the fleet supplied and healthy, and watches every campaign for
 duplicated or conflicting work; and a **campaign manager**, which drives one
-milestones campaign to completion across the fleet's executors. Both run as
-long-lived, aliased sessions that the operator can see on the dashboard and talk to
-directly. Their durable state stays external, so either session can be compacted or
-rebuilt at any time.
+milestones campaign to completion across the fleet's executors. Their durable state
+stays external. Under the operator decision of 2026-11-13 neither runs as a long-lived
+session: each event spawns a Manager session seeded from the journal (FM-AREQ25),
+which the operator can see on the dashboard and talk to directly. _Superseded: "Both
+run as long-lived, aliased sessions … either session can be compacted or rebuilt at
+any time"; a Manager session is never compacted (FM-AREQ24)._
 
 ## Goals
 
@@ -291,7 +293,9 @@ Agent Harbor commands retrieve the previous conversation's history, so the resum
 thread acts on up-to-date workspace state and a warm prompt cache (operator decision,
 2026-11-13, replacing "fork the latest canonical Manager state with a reference").
 
-### FM-AREQ28: Evaluating every operator message for AREQs, Manager behavior, or host memory (`Fork-to-Distill`)
+<a id="fm-areq28-evaluating-every-operator-message-for-areqs-manager-behavior-or-host-memory-fork-to-distill"></a>
+
+### FM-AREQ28: Evaluating every operator message for AREQs, Manager behavior, or host memory (`Spawn-to-Distill`)
 
 Every developer/operator message is evaluated — via both guidance in the Manager's
 system prompt and a distillation step after the message, which spawns a Manager
@@ -492,7 +496,9 @@ through the boundary gate. It:
 
 ### Visible, attachable sessions
 
-A manager is never a hidden sub-agent. Both roles run as long-lived sessions with an
+A manager is never a hidden sub-agent. _(The bullets below describe the long-lived
+sessions the operator decision of 2026-11-13 retired; the proposal after them says
+what applies to spawned sessions.)_ Both roles run as long-lived sessions with an
 alias and a description (`@fleet-manager`; a campaign manager is aliased after its
 plan, `@<plan-slug>`):
 
@@ -699,7 +705,8 @@ Two methods, split by what each can prove:
    ([LLM-Request-Capture.md](LLM-Request-Capture.md); Status Row and Cost Meter
    plan, M2) reports the provider's real cache-read tokens per request on the
    production fleet. From it the server derives a **Manager cache-hit ratio per
-   spawn**: the cache-read share of the input tokens of the spawn's first request.
+   spawn**; ☐ Proposed: the cache-read share of the input tokens of the spawn's
+   first request, the one that carries the seed.
    It dips at a rolling restart and recovers on the next spawn; a dip anywhere else
    is a broken prefix. ☐ Proposed: each spawned session carries its seed's
    generation (counted up at each reset) and the hash of its seed prefix as task
@@ -721,7 +728,9 @@ prefix; at a restart the next spawn pays one uncached read of the new seed.
    would exceed `manager-journal-window-tokens` (default `40000`) restarts. Tokens are
    estimated as the part's bytes divided by four, so every host computes the same
    point. A change to parts 1 or 2 (an agent or Agent Harbor upgrade) breaks the
-   prefix anyway, and the server takes it as a restart too.
+   prefix too, a cache reset that moves no baseline: the next spawn pays one
+   uncached read of the same seed, and the restart point stays where the journal
+   puts it.
 2. **The new baseline.** The server re-reads the Workspace Index and the Behavior
    Files from disk, folding their deltas in, and moves the baseline to the oldest
    entry such that the entries from it on fit in `manager-journal-retain-tokens`
@@ -1160,7 +1169,9 @@ this campaign do next.
 The needs of launched sessions arrive on the [fleet stream](Fleet-Monitoring.md) (draft, awaiting operator approval); the fallback timer is only a fallback to it, not the way to find out.
 
 Wakes are batched the way the [workspace feed](Workspace-Feed.md#delivery-to-a-long-lived-manager)
-batches them: unread routine events are delivered together, once per cache lifetime,
+batches them (☐ Open since the operator decision of 2026-11-13: a batch is delivered
+to a spawned Manager session, one spawn per batch, as there is no long-lived manager to
+deliver it to): unread routine events are delivered together, once per cache lifetime,
 and an event of a kind listed as immediate above is delivered at once together with
 every other unread event. A fallback wake with nothing unread and no outstanding
 decision is skipped rather than delivered.
@@ -1742,8 +1753,9 @@ was given, and so it does not schedule evaluations.
     session, so their questions and their ended turns become inbox items
     too. The rule that "the scheduler skips no session" (above) does not
     reach their questions. The ruling spoke of a canonical session and its
-    forks; under the spawn model every Manager session is a spawned one, and
-    what it said of forks applies to each.
+    forks. ☐ Proposed, for the operator: under the spawn model every Manager
+    session is a spawned one, and what the ruling said of forks applies to
+    each.
     - **Every item is evaluated from the baseline.** The baseline is the
       latest journal (it was the canonical session). An evaluation always
       runs in a session freshly spawned from it, never in the Manager
@@ -1760,22 +1772,28 @@ was given, and so it does not schedule evaluations.
         it as reaching only the Manager's other sessions, such as a
         conversation with the operator). An evaluation session's turn ends
         with its reply, which the evaluation reads before it ends the
-        session. For that while, the item is listed like any other, and the
-        evaluation that reads it holds it claimed as the evaluation session,
-        so the scheduler passes it over as it passes over any item another
-        Manager holds ("No double decisions", below). Ending the session
+        session. For that while, the item is listed like any other. From the
+        spawn on, the evaluation holds every item of the session claimed as
+        the session, the turn end included before it exists, so the
+        scheduler passes it over as it passes over any item another Manager
+        holds ("No double decisions", below), however soon it would plan it. Ending the session
         (`cancelled`: a stopped session can be resumed, so a stop would
         leave the turn end waiting) ends the item and its claim. Unclaimed,
         the item would be evaluated at once under a curve that acts at once,
         in a new session whose turn end would again be an item, and so on
         while each session outlives its reply.
-      - ☐ Proposed, for the operator: **an evaluation session that defers
-        with questions is kept until they are answered.** An evaluation that
-        asks the operator (below) ends as a deferral, but its questions are
-        its session's waits, and ending the session would withdraw them. So
-        such a session is not ended until the last of its questions is
-        answered: it stays parked on them, holds no claim, and is ended when
-        the original item is planned again.
+      - **An evaluation session that asks the operator is kept.** The
+        approved deferral (below) sends its questions to the operator's
+        inbox, and ending the session (`cancelled`) would withdraw them, so
+        the session is not ended: it stays parked on its wait (a question, a
+        permission prompt or a login), holding no claim, and the evaluation
+        ends as a deferral, which keeps the item's schedule rather than
+        being retried a minute later.
+      - ☐ Proposed, for the operator: **when a kept session ends.** Once
+        the last of its questions is answered it takes its turn and ends
+        it; its turn end is then an item like any other's. It is ended when
+        the original item is planned again (§ An evaluation that asks the
+        operator). Not built yet.
       - _Settled by the 2026-11-13 decision: whether the canonical
         session's ended turns are items was open. There is no canonical
         session._
@@ -1784,9 +1802,12 @@ was given, and so it does not schedule evaluations.
       [Configuration.md → `[manager]` Section](Configuration.md#manager-section))
       lets a session spawned from the latest journal auto-answer a question
       raised by another spawned Manager session, as it evaluates any other
-      session's item. (The 2026-11-12 ruling excluded the canonical
-      session's own questions, which had no baseline to answer them; under
-      the spawn model every Manager session has one.) It is gated by the
+      session's item. ☐ Proposed, for the operator: the 2026-11-12 ruling
+      excluded the canonical session's own questions, which had no baseline
+      to answer them; under the spawn model every Manager session has one,
+      so this reading lets the experiment answer any Manager session's
+      question. The alternative keeps it to the sessions the ruling called
+      forks, which the spawn model no longer tells apart. It is gated by the
       number of journal entries written since the asking session was spawned
       (the operator first described the gate as "how far the fork has
       diverged from the baseline"); a question the gate does not admit goes
@@ -1893,22 +1914,27 @@ These points the decisions above leave to the implementation:
 - **Evaluating in a spawned session** (`crates/ah-rest-server/src/manager_session.rs`).
   The scheduler's Manager spawns a Manager session through the
   `ManagerSessionHost`, whose mechanism (§ The seed) gives it the seed, with
-  the evaluation's prompt after it, waits until its turn ends,
-  and takes its reply from the session's own timeline: the text of its agent
-  messages. A session that parks on a question, a permission prompt or a
-  login instead, or that ends without parking, has not decided. Until the
-  operator rules on keeping a session that defers with questions (§ The
-  Manager's own waits), such a session is ended like any other. The session
-  is ended (`cancelled`) whatever the outcome, also when the evaluation is
-  cancelled at the claim lifetime, including while the session is still
-  being spawned. It carries the task label `ah.manager.role = evaluation`.
-  Its ended turn is listed in the inbox like any other's; the evaluation
-  reading it claims it with the session's id as claimant until the session
-  is ended (§ The Manager's own waits). The scheduler evaluates a Manager
+  the evaluation's prompt after it, waits until its turn ends, and takes its
+  reply from the session's own timeline: the text of its agent messages.
+  From the spawn until the session is ended, the evaluation holds every
+  item of the session with the session's id as claimant
+  (`InboxClaims::hold_session`), so its turn end, listed in the inbox like
+  any other's, is not evaluated in a new spawn (§ The Manager's own waits).
+  A session that parks on a question, a permission prompt or a login is
+  kept with its wait, its hold is released, and the evaluation ends as a
+  deferral (`ManagerLlmError::Deferred`); one that ends without parking has
+  not decided. Otherwise the session is ended (`cancelled`) and its hold
+  released, also when the evaluation is cancelled at the claim lifetime,
+  including while the session is still being spawned. It carries the task
+  label `ah.manager.role = evaluation`. The scheduler evaluates a Manager
   session's ended turn, but no question, permission prompt or login of a
   session with a Manager role, which go to the operator. No host that
   spawns with the seed is built yet; until one is, no server installs this
-  Manager.
+  Manager. The host to be built must also end, at the server's start, every
+  running session labelled `evaluation` that a previous run left (an
+  evaluation does not survive a restart), and retry an end that failed:
+  such a session would otherwise outlive its hold, and its turn end would
+  be continued like any other's.
 - **Which boundary.** A task's Manager settings (`CreateTaskRequest.manager`:
   its `--auto-answer` set and `--auto-answer-timing`) are stored with its
   session, so they apply after a restart too. A session with no stored set

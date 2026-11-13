@@ -1632,7 +1632,8 @@ self-answer = false   # true: a Manager spawned from the latest journal may answ
 
 The Manager's own questions, from any spawned Manager session, go to the operator's inbox
 and are not auto-answered. With `self-answer = true` a Manager session spawned from the
-latest journal (the baseline) may answer a question raised by another Manager session when
+latest journal (the baseline) may answer a question raised by another Manager session
+(☐ Proposed: any Manager session, as rebased on the spawn model of 2026-11-13) when
 the count of journal entries written since the asking session was spawned meets the
 threshold below (☐ Open: as a minimum or a maximum). Every such answer is recorded with
 that count. (Until the operator decision of 2026-11-13 the baseline was the long-lived
