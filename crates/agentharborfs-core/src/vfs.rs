@@ -13639,10 +13639,30 @@ impl FsCore {
     // Extended attributes operations
     pub fn xattr_get(&self, pid: &PID, path: &Path, name: &str) -> FsResult<Vec<u8>> {
         let nscope = self.branch_for_process(pid);
-        let (node_id, _) = self.resolve_path(pid, path)?;
-        let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
-        node.xattrs.get(name).cloned().ok_or(FsError::NotFound)
+        match self.resolve_path(pid, path) {
+            Ok((node_id, _)) => {
+                let nodes = self.nodes.lock().unwrap();
+                let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
+                node.xattrs.get(name).cloned().ok_or(FsError::NotFound)
+            }
+            // A file that exists only on the lower layer has the extended
+            // attributes the lower reports for it. See `xattr_list` for why a
+            // lower-only file must not surface as NotFound here.
+            Err(FsError::NotFound) if self.lower_visible(pid, path) => {
+                let Some(lower_fs) = &self.lower_fs else {
+                    return Err(FsError::NotFound);
+                };
+                match lower_fs.getxattr(path, name) {
+                    Ok(value) => Ok(value),
+                    // The lower provider models no xattrs: the file exists and
+                    // simply has no such attribute (→ ENODATA, not ENOTSUP),
+                    // the same answer an in-branch file with no xattr gives.
+                    Err(FsError::Unsupported) => Err(FsError::NotFound),
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub fn xattr_set(&self, pid: &PID, path: &Path, name: &str, value: &[u8]) -> FsResult<()> {
@@ -13667,10 +13687,35 @@ impl FsCore {
 
     pub fn xattr_list(&self, pid: &PID, path: &Path) -> FsResult<Vec<String>> {
         let nscope = self.branch_for_process(pid);
-        let (node_id, _) = self.resolve_path(pid, path)?;
-        let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
-        Ok(node.xattrs.keys().cloned().collect())
+        match self.resolve_path(pid, path) {
+            Ok((node_id, _)) => {
+                let nodes = self.nodes.lock().unwrap();
+                let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
+                Ok(node.xattrs.keys().cloned().collect())
+            }
+            // A file that exists only on the lower layer has no overlay node,
+            // so `resolve_path` reports NotFound — but the file plainly exists,
+            // and `listxattr(2)` on a file with no extended attributes must
+            // return an empty list, never ENOENT. Returning NotFound here made
+            // the FUSE host answer ENOENT for every lower-only entry, which GNU
+            // `ls` cannot classify and renders as a `?` in the mode column of
+            // every unmodified file in the workspace. Mirror getattr's lower
+            // fallback and report the lower's attributes (none, for most
+            // files).
+            Err(FsError::NotFound) if self.lower_visible(pid, path) => {
+                let Some(lower_fs) = &self.lower_fs else {
+                    return Err(FsError::NotFound);
+                };
+                match lower_fs.listxattr(path) {
+                    Ok(names) => Ok(names),
+                    // The lower provider models no xattrs: the file still
+                    // exists and simply has none.
+                    Err(FsError::Unsupported) => Ok(Vec::new()),
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub fn xattr_remove(&self, pid: &PID, path: &Path, name: &str) -> FsResult<()> {
@@ -17976,13 +18021,36 @@ impl FsCore {
     /// Read a symlink in a specific branch
     pub fn readlink_in_branch(&self, branch: BranchId, pid: &PID, path: &Path) -> FsResult<String> {
         let user_opt = self.user_for_process(pid);
-        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
-        let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(branch, &node_id).ok_or(FsError::NotFound)?;
-
-        match &node.kind {
-            NodeKind::Symlink { target, .. } => Ok(target.clone()),
-            _ => Err(FsError::InvalidArgument),
+        match self.resolve_path_impl(branch, path, user_opt) {
+            Ok((node_id, _)) => {
+                let nodes = self.nodes.lock().unwrap();
+                let node = nodes.get(branch, &node_id).ok_or(FsError::NotFound)?;
+                match &node.kind {
+                    NodeKind::Symlink { target, .. } => Ok(target.clone()),
+                    _ => Err(FsError::InvalidArgument),
+                }
+            }
+            // A symlink that was in the workspace before the session has no
+            // node in the branch, so `resolve_path_impl` reports NotFound. It
+            // is still a symlink on the lower layer, and `readlink(2)` must
+            // return its target — `getattr_in_branch` already falls through to
+            // the lower here, so a branch-relative `.git` (the `repro`/`.repo`
+            // gitlink every repo in the workspace carries) reports as a symlink
+            // under `lstat` yet failed `readlink` with ENOENT, which breaks git
+            // and every `realpath()` walk of a lower-only link. Mirror
+            // `getattr_in_branch`'s fallback (gated on lower visibility, which
+            // honours whiteouts, rather than on the Windows-only
+            // `lower_links_followed`).
+            Err(FsError::NotFound) if self.lower_visible_in_branch(branch, path) => {
+                let lower = self.lower_fs.as_ref().ok_or(FsError::NotFound)?;
+                match lower.lookup(path)? {
+                    crate::LowerObject::Link { target, .. } => Ok(target),
+                    // Exists on the lower but is not a link: readlink(2) says
+                    // EINVAL, not ENOENT.
+                    _ => Err(FsError::InvalidArgument),
+                }
+            }
+            Err(e) => Err(e),
         }
     }
 

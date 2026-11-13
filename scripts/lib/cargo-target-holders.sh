@@ -22,6 +22,7 @@
 #   ah_holder_comm PID              the process's name, for messages
 #   ah_process_start_identity PID   the process's start time, to tell it
 #                                   from a later process with the same pid
+#   ah_process_cwds                 list every live process's cwd
 #   ah_mount_points_under PREFIX... list mount points under PREFIX
 #   ah_flock_is_held FILE           true when someone holds an flock on FILE
 #
@@ -636,6 +637,35 @@ ah_live_cargo_for_target() {
       cwd="${cwd%/*}"
     done
   done <<<"$candidates"
+  return 0
+}
+
+# Print `<pid> TAB <cwd>` for every live process whose cwd can be read: from
+# /proc/PID/cwd, or lsof's `cwd` entries. The caller's own tree is included;
+# the caller excludes it (ah_holder_is_ours) for the cwds it acts on. The LRU
+# sweep maps each cwd's checkout to its target dirs (a session that is alive
+# but has nothing open in its target, #692's m1 run). A process whose cwd
+# this user cannot read is missing here, and is judged by the holder scan as
+# before. An lsof listing that fails, times out or does not list the caller
+# prints `ALL TAB <why>` instead, as ah_holder_scan does: a checkout hold
+# that silently vanished would be #692's outcome again.
+ah_process_cwds() {
+  local listing bound=()
+  if [[ "$_AH_HOLDER_BACKEND" == lsof ]]; then
+    command -v timeout >/dev/null 2>&1 && bound=(timeout 300)
+    listing="$({
+      "${bound[@]}" lsof -n -P -w -d cwd -F pn 2>/dev/null
+      echo "LSOF_EXIT $?"
+    } | awk -v self="$$" '
+      /^LSOF_EXIT / { exit_status = $2; next }
+      /^p/ { pid = substr($0, 2); if (pid == self) seen = 1; next }
+      /^n/ { print pid "\t" substr($0, 2) }
+      END { if (!(seen && exit_status == "0")) print "ALL\tlsof -d cwd failed (" exit_status ") or did not list this process, so checkouts in use are unknown" }')" || true
+    printf '%s\n' "$listing"
+  else
+    find /proc/[0-9]*/cwd -maxdepth 0 -printf '%p\t%l\n' 2>/dev/null |
+      sed -n 's|^/proc/\([0-9]*\)/cwd\t\(/.*\)$|\1\t\2|p'
+  fi
   return 0
 }
 

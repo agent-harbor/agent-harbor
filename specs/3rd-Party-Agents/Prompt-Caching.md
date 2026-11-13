@@ -277,10 +277,46 @@ What the rows show:
   the mock that is the mock's reply model, which changes the request. A pinned model
   is part of what a persistent agent pins anyway (item 6 below).
 
-☐ The Manager's per-event session options are being measured against this
-matrix. That work adds an agy row and rows for a fork taken after the proxy has
-fed the parent scripted turns
-([Manager Agent → How a Manager Session Is Made](../Manager-Agent.md#how-a-manager-session-is-made-candidates-under-evaluation)).
+### Manager fork rows (2026-11-13)
+
+Measured for the Manager's per-event sessions
+([Manager Agent → How a Manager Session Is Made](../Manager-Agent.md#how-a-manager-session-is-made-candidates-under-evaluation),
+milestone M12) by `e2e_manager_baseline_fork_after_proxy_feeding` and
+`e2e_agy_fork_conversation_prefix`
+(`tests/e2e-tests/acp-client-runs-scenario/tests/manager_fork.rs`), real agent
+binaries against the scenario mock, compared as above. The mock checks the
+prefix the requests carry; it gives no cache figure.
+
+| Agent           | Version | Mechanism                                                              | Prefix   | First divergence                             | `prompt_cache_key` |
+| --------------- | ------- | ---------------------------------------------------------------------- | -------- | -------------------------------------------- | ------------------ |
+| goose           | 1.50.1  | ACP `session/fork` after proxy feeding (option E)                      | match    | —                                            | none sent          |
+| claude-code-acp | 0.52.0  | ACP `session/fork` after proxy feeding (option E)                      | match    | —                                            | none sent          |
+| opencode        | 1.14.31 | ACP `session/fork` after proxy feeding (option E)                      | match    | —                                            | none sent          |
+| Codex           | 0.154.0 | app-server `thread/fork` after proxy feeding (option E)                | match    | —                                            | fork's own         |
+| agy             | 1.5.5   | language-server `ForkConversation`, opened with ACP `session/load` (D) | diverges | system prompt (`Conversation ID: <fork id>`) | none sent          |
+
+- **Fed turns survive a fork.** The option E baselines were fed five Manager
+  Journal entries, each answered by the proxy with one fixed reply, then forked,
+  fed three more and forked again. Every fork's first request reproduces the fed
+  baseline, its fixed replies and then the question. The second fork also starts
+  with the prefix the first fork inherited, eight conversation items further
+  on, which is within Anthropic's 20-block lookback, so the cache entry the
+  first fork's request writes is reachable. The entries were fed as prompts; the
+  monitor-notification feed of
+  [Active Proxy → Journal-feed turns](../Active-Proxy.md#journal-feed-turns-manager-option-e)
+  is not measured yet.
+- **An agy fork reads no cache.** agy 1.5.5's ACP server serves no
+  `session/fork`; its in-process language server forks with
+  `ForkConversation`. The fork's system prompt ends with its own conversation
+  ID and artifact directory, and Gemini's prefix starts with the system
+  instruction, so nothing past it is shared. The tools and the parent's history
+  are carried unchanged. Rewinding the parent itself
+  (`RevertToCascadeStep`) keeps its ID, which is why an earlier prototype that
+  rewound measured about 98% cache reads.
+- **Versions.** The dev shell pins agy 1.2.3, which has no `acp` subcommand,
+  so the agy row runs an agy named by `AH_TEST_AGY`. The Claude Code and
+  opencode in the dev shell (2.1.300 and 1.14.31) are newer or older than the
+  rows of the table above, which therefore need re-measuring.
 
 ## What Breaks Prefix Identity
 

@@ -10,6 +10,11 @@
 #   ah_workspace_id PATH              the <workspace-id> the dev shell gives PATH
 #   target_dir_is_idle DIR DAYS       nothing Cargo writes in DIR is < DAYS old
 #   ah_target_dir_last_write DIR      epoch of the newest write Cargo left in DIR
+#   ah_cargo_target_default_floor_gb VOLUME_KIB [SYSTEM]
+#                                     the LRU sweep's default free-space floor
+#   ah_target_dir_checkout DIR        the checkout DIR's `.ah-checkout` names,
+#                                     when it is the one DIR is named after
+#   ah_checkout_git_changed CHECKOUT  epoch of its git's last index/HEAD change
 #
 # WHY THIS IS SHARED
 # ------------------
@@ -188,4 +193,82 @@ target_dir_is_idle() {
 ah_target_dir_last_write() {
   _ah_target_dir_recency_find "$1" -printf '%T@\n' |
     awk 'BEGIN { newest = 0 } { t = int($1); if (t > newest) newest = t } END { printf "%d\n", newest }'
+}
+
+# The LRU sweep's default free-space floor, in whole GiB, for a volume of
+# VOLUME_KIB KiB: 5% of the volume, at most 100 GiB, but never less than the
+# disk guard's floor plus 10 GiB.
+#
+# A fixed 100 GiB floor (CTL-AREQ1 until #692's m1 dry run) put every host
+# with less free than that permanently below it: m1 had 39.4 GiB free and the
+# sweep would have evicted every target dir it could, an active session's
+# among them. What the floor protects is the next build and push, and the
+# level at which those fail is the disk guard's (scripts/hooks/cargo_disk_guard.py:
+# Nix's min-free 32 GiB + 10 GiB of build headroom on macOS, 15 GiB on Linux,
+# or AH_HOOK_MIN_FREE_DISK_GB); 10 GiB above it leaves room for one build. On
+# a large volume 5% (100 GiB at 2 TB) is kept as before. The guard's rules are
+# restated here because this runs without Python (the cargo-target-prune
+# package); tests/sweep-cargo-target-lru-test checks the two agree. SYSTEM
+# defaults to `uname -s`. An AH_HOOK_MIN_FREE_DISK_GB the guard would refuse,
+# or one switching it off (`none`, 0), leaves the system's default here: the
+# sweep is not the place to report it.
+ah_cargo_target_default_floor_gb() {
+  local volume_kib="$1" system="${2:-}" guard pct
+  [[ -n "$system" ]] || system="$(uname -s 2>/dev/null)"
+  guard=""
+  # The guard's own parse: surrounding blanks, then digits only.
+  [[ "${AH_HOOK_MIN_FREE_DISK_GB:-}" =~ ^[[:space:]]*0*([0-9]{1,9})[[:space:]]*$ ]] && guard="${BASH_REMATCH[1]}"
+  if [[ -z "$guard" ]] || ((guard == 0)); then
+    if [[ "$system" == Darwin ]]; then guard=42; else guard=15; fi
+  fi
+  # 5% of the volume in GiB, rounded up.
+  pct=$(((volume_kib * 5 + 100 * 1048576 - 1) / (100 * 1048576)))
+  ((pct <= 100)) || pct=100
+  if ((guard + 10 > pct)); then echo $((guard + 10)); else echo "$pct"; fi
+}
+
+# The checkout target dir DIR belongs to, from the `.ah-checkout` file the dev
+# shell writes into it (nix/devshell.nix), or nothing (status 1). A dir with a
+# suffix (`<id>-push`) is a sibling an agent made by hand, and gets the marker
+# of the plain `<id>` dir beside it. The marker is trusted only when the path
+# it names exists and hashes to the id the dir is named after: a stale or
+# copied marker must not keep a dir alive, and the sweep never needs to trust
+# a marker it could not have derived itself.
+ah_target_dir_checkout() {
+  local dir="${1%/}" name wid marker path=""
+  name="${dir##*/}"
+  [[ "$name" =~ ^([0-9a-f]{16})(-.*)?$ ]] || return 1
+  wid="${BASH_REMATCH[1]}"
+  for marker in "$dir/.ah-checkout" "${dir%/*}/$wid/.ah-checkout"; do
+    [[ -f "$marker" && ! -L "$marker" ]] || continue
+    IFS= read -r path <"$marker" || [[ -n "$path" ]] || continue
+    [[ "$path" == /?* && -d "$path" ]] || continue
+    [[ "$(ah_workspace_id "$path")" == "$wid" ]] || continue
+    printf '%s\n' "$path"
+    return 0
+  done
+  return 1
+}
+
+# The epoch second git last changed CHECKOUT's index, HEAD or reflog (any
+# commit, checkout, rebase, reset, fetch into HEAD, or index refresh), or 0.
+# Read from the files, without git: the scheduled prune runs without one. A
+# worktree's `.git` is a file naming its gitdir (`gitdir: PATH`, relative to
+# the checkout when not absolute).
+ah_checkout_git_changed() {
+  local checkout="${1%/}" gitdir="" line newest=0 t f
+  if [[ -d "$checkout/.git" ]]; then
+    gitdir="$checkout/.git"
+  elif [[ -f "$checkout/.git" ]]; then
+    IFS= read -r line <"$checkout/.git" || [[ -n "$line" ]] || true
+    [[ "$line" == "gitdir: "* ]] && gitdir="${line#gitdir: }"
+    [[ -z "$gitdir" || "$gitdir" == /* ]] || gitdir="$checkout/$gitdir"
+  fi
+  if [[ -n "$gitdir" && -d "$gitdir" ]]; then
+    for f in "$gitdir/index" "$gitdir/HEAD" "$gitdir/logs/HEAD"; do
+      t="$(stat -c %Y "$f" 2>/dev/null)" || continue
+      ((t > newest)) && newest="$t"
+    done
+  fi
+  printf '%s\n' "$newest"
 }

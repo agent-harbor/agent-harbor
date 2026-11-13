@@ -674,6 +674,13 @@ name = "agent_fork"
 path = "tests/agent_fork.rs"
 harness = true
 
+# M12 (Inbox Prioritization): Manager fork mechanisms, option E -- a baseline
+# fed scripted journal turns by the proxy, forked in process.
+[[test]]
+name = "manager_fork"
+path = "tests/manager_fork.rs"
+harness = true
+
 # EP16 (Enabled Practices): triggering and observing compaction in real agents
 # (Claude Code, Codex, Gemini CLI) against the scenario LLM mock, and the
 # per-agent, per-provider compaction capability matrix.

@@ -1403,15 +1403,19 @@
 
 *** Deliverables
     - [x] specs/Manager-Agent.md § How a Manager Session Is Made, linked from Persistent-Agents.md § How a fork is made and Prompt-Caching.md § Measured Fork Matrix.
-    - [ ] Prefix PoCs against the scenario mock: an agy row in e2e_agent_fork_reproduces_parent_prefix (and the session-ID claim verified or refuted); rows for E's fork after proxy feeding, per agent with an in-process fork.
+    - [x] Prefix PoCs against the scenario mock (tests/manager_fork.rs): the agy row (the session-ID claim verified: a fork's system prompt names its own conversation) and option E's fork after proxy feeding for goose, claude-code-acp, opencode and the Codex app-server; rows in Prompt-Caching.md § Manager fork rows.
     - [ ] Live runs through the proxy: per option and agent, a handful of Manager-sized events, recording latency to first token, input tokens, and cache-read and cache-write tokens from the proxy's usage feed.
     - [ ] The matrix rows in Prompt-Caching.md and the report: per option and agent, works or not, prefix match, cache-read share, latency, failure reasons; a recommended mechanism per agent.
 
 *** Verification
-    - test_name: e2e_agent_fork_reproduces_parent_prefix
-      file: tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs
-      description: Real agent binaries against the scenario mock; the new rows assert the measured prefix result. No cache-token assertion against the mock.
-      status: pending
+    - test_name: e2e_manager_baseline_fork_after_proxy_feeding
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/manager_fork.rs
+      description: Option E. goose, claude-code-acp, opencode and the Codex app-server, fed journal entries answered with one fixed reply by the scenario, forked twice in process; each fork reproduces the fed prefix, and the second reaches the first's. No cache-token assertion against the mock.
+      status: passing 2026-11-13
+    - test_name: e2e_agy_fork_conversation_prefix
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/manager_fork.rs
+      description: Option D, the agy row. agy 1.5.5 forked through its language server's ForkConversation diverges only in the system prompt, at its own Conversation ID. Needs AH_TEST_AGY (the dev shell's agy 1.2.3 has no acp).
+      status: passing 2026-11-13
 
 * References
   - docs/research/Prompt-Cache-Lifetimes/README.md - evidence index

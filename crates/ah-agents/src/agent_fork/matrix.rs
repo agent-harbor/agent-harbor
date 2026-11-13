@@ -29,6 +29,12 @@
 //! - OpenAI Chat Completions: `tools`, `messages[*]`.
 //! - OpenAI Responses: `tools`, `instructions`, `input[*]`
 //!   (<https://developers.openai.com/api/docs/guides/prompt-caching>).
+//! - Gemini, including the Cloud Code envelope Antigravity (`agy`) sends to
+//!   `v1internal:streamGenerateContent`, whose `request` field holds the
+//!   Gemini body: `systemInstruction`, `tools`, `contents[*]`
+//!   (<https://ai.google.dev/gemini-api/docs/caching>). The envelope's own
+//!   fields (`requestId`, `labels`, `sessionId`) are outside the prompt and
+//!   are not compared.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -43,6 +49,9 @@ pub enum WireFormat {
     OpenAiChat,
     /// OpenAI Responses (`/v1/responses`).
     OpenAiResponses,
+    /// Gemini `generateContent`, bare or in the Cloud Code envelope
+    /// (`v1internal:streamGenerateContent`).
+    Gemini,
 }
 
 impl WireFormat {
@@ -52,6 +61,9 @@ impl WireFormat {
             Some(path) if path.contains("/responses") => Self::OpenAiResponses,
             Some(path) if path.contains("/chat/completions") => Self::OpenAiChat,
             Some(path) if path.contains("/messages") => Self::AnthropicMessages,
+            // `generateContent` and `streamGenerateContent`, bare or Cloud Code.
+            Some(path) if path.to_ascii_lowercase().contains("generatecontent") => Self::Gemini,
+            _ if gemini_body(body).get("contents").is_some() => Self::Gemini,
             _ if body.get("input").is_some() => Self::OpenAiResponses,
             _ if body.get("system").is_some() => Self::AnthropicMessages,
             _ => Self::OpenAiChat,
@@ -74,6 +86,22 @@ pub fn cache_prefix_parts(format: WireFormat, body: &Value) -> Vec<PrefixPart> {
         label,
         bytes: canonical(&strip_cache_control(value.unwrap_or(&Value::Null))),
     };
+    if format == WireFormat::Gemini {
+        let body = gemini_body(body);
+        let mut parts = vec![
+            part(
+                "systemInstruction".to_string(),
+                body.get("systemInstruction"),
+            ),
+            part("tools".to_string(), body.get("tools")),
+        ];
+        if let Some(contents) = body.get("contents").and_then(Value::as_array) {
+            for (index, item) in contents.iter().enumerate() {
+                parts.push(part(format!("contents[{index}]"), Some(item)));
+            }
+        }
+        return parts;
+    }
     let mut parts = vec![part("tools".to_string(), body.get("tools"))];
     let items = match format {
         WireFormat::AnthropicMessages => {
@@ -85,6 +113,7 @@ pub fn cache_prefix_parts(format: WireFormat, body: &Value) -> Vec<PrefixPart> {
             parts.push(part("instructions".to_string(), body.get("instructions")));
             ("input", body.get("input"))
         }
+        WireFormat::Gemini => unreachable!("handled above"),
     };
     if let Some(array) = items.1.and_then(Value::as_array) {
         for (index, item) in array.iter().enumerate() {
@@ -257,6 +286,15 @@ impl CapabilityMatrix {
     }
 }
 
+/// The Gemini body of a request: the Cloud Code envelope's `request`, or the
+/// body itself when it is not enveloped.
+fn gemini_body(body: &Value) -> &Value {
+    match body.get("request") {
+        Some(inner) if inner.get("contents").is_some() => inner,
+        _ => body,
+    }
+}
+
 fn prompt_cache_key(body: &Value) -> Option<String> {
     body.get("prompt_cache_key").and_then(Value::as_str).map(str::to_string)
 }
@@ -382,6 +420,69 @@ mod tests {
         assert_eq!(
             WireFormat::detect(None, &json!({"input": []})),
             WireFormat::OpenAiResponses
+        );
+        assert_eq!(
+            WireFormat::detect(
+                Some("/v1internal:streamGenerateContent?alt=sse"),
+                &json!({})
+            ),
+            WireFormat::Gemini
+        );
+        assert_eq!(
+            WireFormat::detect(None, &json!({"request": {"contents": []}})),
+            WireFormat::Gemini
+        );
+    }
+
+    /// An Antigravity request in its Cloud Code envelope: the envelope's ids
+    /// are ignored, and a conversation id written into the system instruction
+    /// (as agy 1.5.5 does) is a divergence there, before tools and contents.
+    fn agy_request(conversation: &str, contents: Value) -> Value {
+        json!({
+            "requestId": format!("agent/{conversation}/1"),
+            "request": {
+                "sessionId": "same-for-every-conversation",
+                "systemInstruction": {"parts": [{"text": format!("Be helpful.\nConversation ID: {conversation}")}]},
+                "tools": [{"functionDeclarations": [{"name": "view_file"}]}],
+                "contents": contents,
+            }
+        })
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_gemini_fork_with_its_own_conversation_id_diverges_at_the_system_instruction() {
+        let history = json!([
+            {"role": "user", "parts": [{"text": "PARENT-TURN-1"}]},
+        ]);
+        let parent = agy_request("parent-id", history.clone());
+        let mut fork_contents = history.as_array().cloned().unwrap_or_default();
+        fork_contents.push(json!({"role": "model", "parts": [{"text": "PARENT-ANSWER-1"}]}));
+        fork_contents.push(json!({"role": "user", "parts": [{"text": "FORK-QUESTION"}]}));
+
+        let same = compare_fork_prefix(
+            WireFormat::Gemini,
+            &parent,
+            "PARENT-ANSWER-1",
+            "FORK-QUESTION",
+            &agy_request("parent-id", json!(fork_contents.clone())),
+        );
+        assert!(
+            same.parent_prefix_reproduced && same.carries_parent_response,
+            "{same:#?}"
+        );
+
+        let forked = compare_fork_prefix(
+            WireFormat::Gemini,
+            &parent,
+            "PARENT-ANSWER-1",
+            "FORK-QUESTION",
+            &agy_request("fork-id", json!(fork_contents)),
+        );
+        assert!(!forked.parent_prefix_reproduced);
+        assert_eq!(
+            forked.divergence.map(|d| d.part).as_deref(),
+            Some("systemInstruction")
         );
     }
 }

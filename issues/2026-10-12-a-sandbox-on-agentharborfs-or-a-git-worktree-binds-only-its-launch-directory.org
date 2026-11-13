@@ -57,3 +57,36 @@
   here, so this issue remains open for that verification. Its closure criteria
   should follow =Sandbox-Spec.md=, Workspace write boundary, rather than
   restore the retired per-repository bind policy.
+
+* Update 2026-11-13 (measured — AgentHarborFS, dogfooding)
+
+  The AgentHarborFS half is now *measured*, closing the "inferred, not
+  measured" gap this issue has carried. Two managed sessions launched with
+  =ah claude --working-copy cow-overlay --fs-snapshots agentharborfs --cwd
+  <repo>= against =~/m/dev/nim-shm-queue= and =~/m/dev/nim-pty= (gpu-server-002,
+  isolated pool, =ah= built from =agents= tip =6c1eb77a1c5=). Both overlays were
+  mounted over the *single launch directory*: the mount root held the repo's
+  own entries and a =branches/<id>/= subdir, and no sibling of the repo was
+  present. The repo's =.git= is the =repro= gitlink
+  =.git -> ../.repo/projects/<repo>.git=; its target resolves one level *above*
+  the mount root, so it names nothing inside the overlay. Both sessions reported
+  the same symptom independently: =git status= → =fatal: not a git repository
+  (or any parent up to mount point /run/user/1003)=. git is unusable in a
+  cow-overlay session for every repo in a =repro= workspace (all of them carry
+  this gitlink).
+
+  Confirms the W6f requirement above: =ah sandbox= / =ah branch create= must
+  prepare AgentHarborFS from the detected *workspace root* (so =.repo/projects/=
+  and the repo's siblings are inside the bound subtree), not from =--cwd=. Until
+  then this is the top UX blocker for managed cow-overlay sessions.
+
+  Two things this measurement separates out that are *not* this issue:
+  - A distinct, narrower FUSE bug — =readlink_in_branch= answered ENOENT for a
+    lower-only symlink, so =readlink(2)= / =ls= / =realpath()= failed on =.git=
+    even *before* the bind-boundary question — was fixed separately on =agents=
+    (=readlink_in_branch= gained the lower fallback =getattr_in_branch= already
+    had). That fix makes the gitlink *readable*; it does not make its target
+    *reachable*, which is this issue.
+  - The =?= =ls= rendered after the mode bits of every entry was a second FUSE
+    bug (=listxattr= answered ENOENT for lower-only files), also fixed on
+    =agents=. Unrelated to the bind boundary.
