@@ -48,9 +48,18 @@
   fleet's history does not fit the hub (macbook-2012), and a single session
   can take up to 327,680 rows, 111 MB.
 
-* Next
+* Decision (2026-11-12, Zahary Karadjov)
 
-  A human decision; the options, none implemented:
+  None of the options below is implemented. The blind index is being
+  replaced by SDS3's page-encrypted =history.sqlite= with FTS5
+  (Encrypted-Chat-History-Database.md "Planned Changes"), so shrinking it
+  would be wasted work. FSA8's remaining backfill waits for SDS3 on the hub.
+  The capacity is estimated again under FTS5 then. This issue closes when
+  SDS3 retires the blind index.
+
+* Options considered
+
+  The options, as recorded before the decision:
   - a compact layout: =WITHOUT ROWID=, an integer session key instead of the
     text id, one covering index instead of two. About 40-60 B a row, about
     50 GB for the fleet. It is a migration in both dialects that rewrites a

@@ -13,7 +13,7 @@ manager =fsa-mgr= = =m1-mini:claude:37dcc191=):
 
 | Host              | Queue                                   | Notes                                                                                     |
 |-------------------+-----------------------------------------+-------------------------------------------------------------------------------------------|
-| gpu-server-002    | FSA0 FSA3 FSA4 FSA5 FSA6 FSA8 FSA10 FSA11 FSA13 FSA12 FSA9 | platform-neutral Rust; the OSS hub it targets runs on macbook-2012 (on high-mem-server until 2026-11-01) |
+| gpu-server-002    | FSA0 FSA3 FSA4 FSA5 FSA6 FSA10 FSA11 FSA13 FSA10b FSA12 FSA8 FSA9 | platform-neutral Rust; the OSS hub it targets runs on macbook-2012 (on high-mem-server until 2026-11-01) |
 | nixos-ci-bare-002 | FSA1 FSA2 FSA7 FSA7b                    | import audit and converter fixes against the Linux stores; then resume                    |
 | m4                | FSA2m                                   | macOS-only stores: AntiGravity =.db= conversations, Cursor; launched when FSA1 is completed |
 | eli-pc            | FSA2w                                   | Windows paths and stores; launched by hand (psmux) when FSA1 is completed                  |
@@ -5642,7 +5642,7 @@ the archived resume).
 ** FSA8: Fleet backfill and periodic import
 :PROPERTIES:
 :status: in_progress
-:depends_on: FSA2 FSA2m FSA2w FSA5 FSA6 FSA13
+:depends_on: FSA2 FSA2m FSA2w FSA5 FSA6 FSA13 SDS3
 :complexity: medium
 :END:
 
@@ -5797,6 +5797,19 @@ decisions:
 The backfill continues meanwhile; the hub is upgraded once more after
 FSA10–FSA12, before FSA9.
 
+
+*Operator decisions (2026-11-12, Zahary Karadjov): FSA8 waits for SDS3.*
+FSA13 measured the blind index at 339 bytes a row, about 340-360 GB for the
+fleet's history, more than the hub holds
+(=issues/2026-11-07-the-session-index-blind-index-costs-339-bytes-a-row.org=).
+The blind index is being replaced: SDS3's page-encrypted =history.sqlite=
+with FTS5 (=2026-10-16-Sensitive-Data-Sources= SDS3, in progress;
+Encrypted-Chat-History-Database.md "Planned Changes"). So the compact
+blind-index layout first chosen that day is dropped as wasted work. The rest
+of the fleet backfill, and FSA9, which needs the search, wait until SDS3's
+FTS5 store runs on the hub, with the capacity re-estimated under FTS5 then.
+gpu-server-002's sessions already on the hub (about 1,900) stay. Until then
+this host does the index-independent work: FSA10b, then FSA12.
 
 ** FSA10: Session properties instead of the imported marker
 :PROPERTIES:
@@ -6577,6 +6590,41 @@ the ah-rest-server selection of the review, PostgreSQL included, 319 of 319;
 ah-cli =session_search_server=, =session_import_upload= and
 =session_import_load= 23 of 23 (the load test passes its bound); clippy
 =-D warnings= on the three crates with tests; =cargo fmt --check=.
+
+** FSA10b: FSA10's hosted backfill moves into ah-migrate
+:PROPERTIES:
+:status: planned
+:depends_on: FSA10
+:complexity: small
+:END:
+
+Operator decision (2026-11-12, Zahary Karadjov). FSA10's PostgreSQL
+migration =20261107000100_sessions_recording_generation= copies imported
+sessions' generations into =sessions.recording_generation= inside a =DO=
+block that lifts FORCE row-level security. The =dev= migration range check
+refuses that, as FSA10's review found (Fleet-Session-Archive.md §8). The
+copy moves out of the migration chain into =ah-migrate=, which runs with the
+rights to lift FORCE RLS; the schema migration only adds the column. No check
+is weakened.
+
+*** Deliverables
+- [ ] Spec first (Fleet-Session-Archive.md §3 "Session properties" and §8,
+  docs/Database-Migrations.md if it lists data steps): the hosted backfill
+  is an =ah-migrate= data step, idempotent, run once after the schema
+  migration; the §8 open question is closed.
+- [ ] The PostgreSQL migration only adds the column and its constraint, and
+  passes the =dev= range check run locally. The SQLite migration keeps its
+  backfill (covered by the approved exception); if the range check refuses
+  it, the same move applies to it.
+- [ ] The =ah-migrate= step converts every marked row exactly once, under the
+  real migration login rather than the superuser, so FORCE RLS is
+  exercised. A test proves it on PostgreSQL, together with the step's
+  idempotence and the restore of FORCE.
+
+*** Verification
+- test_name: the FSA10b ah-migrate step and the dev range check
+  description: The PostgreSQL migration passes the range check; ah-migrate converts marked rows under the migration login, idempotently
+  status: pending
 
 ** FSA12: Tenant-scoped personal chat history
 :PROPERTIES:
