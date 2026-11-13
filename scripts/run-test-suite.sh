@@ -325,8 +325,11 @@ echo "AH_TEST_SUITE_RUN_ID=$AH_TEST_SUITE_RUN_ID"
 # Actions (runners sweep from their workflows). A wrapper nested inside
 # another suite does neither: its tests are time-bound, recording costs a walk
 # of every fingerprint, and the outer suite's stamp already covers every unit
-# written while it runs, which its record then names. Nor does a host without
-# Linux's /proc, where nothing ever prunes.
+# written while it runs, which its record then names. Nor does a host that is
+# neither Linux nor macOS, where the pruner cannot see holders and refuses. On
+# macOS (lsof backend) the stamp matters as much as on Linux: the scheduled
+# prune (scripts/prune-cargo-target-root.sh) runs there too, and without it a
+# running suite's units that are fresh but days old would look unused.
 #
 # It never blocks or fails the suite: it is time-bounded
 # (AH_CARGO_TARGET_PRUNE_TIMEOUT_SECONDS, default 120), rate-limited per target
@@ -339,7 +342,8 @@ echo "AH_TEST_SUITE_RUN_ID=$AH_TEST_SUITE_RUN_ID"
 cargo_target_prune() {
   local phase="$1" out args=()
   ((_is_windows)) && return 0
-  [[ "$(uname -s)" == Linux && -z "$_inherited_suite_run_id" ]] || return 0
+  case "$(uname -s)" in Linux | Darwin) ;; *) return 0 ;; esac
+  [[ -z "$_inherited_suite_run_id" ]] || return 0
   [[ "$(basename "$(dirname "$TARGET_ROOT")")" == cargo-target ]] || return 0
   args=("--target=$TARGET_ROOT" "--run-id=$AH_TEST_SUITE_RUN_ID" "--checkout=${_wt_root:-$PWD}")
   if [[ "$phase" == start ]]; then

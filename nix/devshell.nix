@@ -365,6 +365,11 @@
         ]
         ++ pkgs.lib.optionals isLinux [
           pkgs.vault # HashiCorp Vault for PKI secrets engine tests
+          # lsof(8), so the cargo-target tests can run the lsof holder backend
+          # of scripts/lib/cargo-target-holders.sh -- the one macOS uses --
+          # on Linux too (AH_CARGO_TARGET_HOLDERS=lsof). macOS has its own
+          # /usr/sbin/lsof, which is the one the backend is written against.
+          pkgs.lsof
         ];
 
       # IRC-Channel M1: ergo is a modern Go-based IRC server used by the
@@ -845,9 +850,12 @@
         # units down to a per-profile cap, never one used within the hour, by
         # a running suite, or held (§ 7; detached, at most hourly, logs to
         # <target>/.unit-prune/prune.log). scripts/run-test-suite.sh runs it
-        # around every suite as well.
+        # around every suite as well. The sweep also evicts every dir nobody
+        # has built in 3 days (--max-idle-days, CTL-AREQ6), the same rule the
+        # scheduled scripts/prune-cargo-target-root.sh applies, so a host
+        # without the timer still loses its dead dirs whenever a shell opens.
         if [[ -z "''${GITHUB_ACTIONS:-}" && "''${AH_CARGO_TARGET_LRU:-1}" != 0 ]]; then
-          "$_ah_repo_root/scripts/sweep-cargo-target-lru.sh" --background --keep="$CARGO_TARGET_DIR" >/dev/null 2>&1 || true
+          "$_ah_repo_root/scripts/sweep-cargo-target-lru.sh" --background --max-idle-days=3 --keep="$CARGO_TARGET_DIR" >/dev/null 2>&1 || true
           "$_ah_repo_root/scripts/prune-cargo-target-units.sh" --background --target="$CARGO_TARGET_DIR" >/dev/null 2>&1 || true
         fi
 

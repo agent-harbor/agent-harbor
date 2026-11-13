@@ -4,7 +4,8 @@
 #
 # Keep the shared cargo-target root within a size cap and its volume above a
 # free-space floor, by evicting whole per-workspace target dirs, least recently
-# built first, never one a live process is using.
+# built first, never one a live process is using; and, with --max-idle-days,
+# evict every dir nobody has built in that many days, whatever the cap.
 #
 # WHY THIS EXISTS
 # ---------------
@@ -37,7 +38,15 @@
 #   4. Evict oldest-first until the root is within --cap AND the volume has
 #      --free-floor-gb free, then stop. Above the floor, a dir written within
 #      --min-idle-hours is also kept; below it, only "held" protects.
-#   5. A dir is re-checked for holders immediately before it is deleted, then
+#   5. Age (--max-idle-days=N, CTL-AREQ6): independently of the cap and the
+#      floor, also evict every dir whose last write is N or more days old. The
+#      cap and the floor are relative to the volume, so on a large one a dead
+#      checkout's dir stayed for good (#692: 125 GB, days after its last
+#      build, on a volume under its cap). Rules 2 and 6 apply unchanged: a
+#      held or current dir stays at any age. Off by default here; the
+#      scheduled entry point (scripts/prune-cargo-target-root.sh) and the dev
+#      shell pass 3.
+#   6. A dir is re-checked for holders immediately before it is deleted, then
 #      renamed out of the namespace (`.evicting-<id>-<pid>`) and removed. A
 #      build that starts afterwards creates a fresh dir instead of writing into
 #      one being deleted, and a killed sweep's leftovers are removed by the next.
@@ -54,21 +63,27 @@
 # how it treats a process whose /proc it cannot read, is shared with the
 # in-target pruning: scripts/lib/cargo-target-holders.sh.
 #
-# Without /proc (macOS) nothing can be proved unheld, so nothing is evicted,
-# and the sweep says so rather than report a quiet success: on any host but
-# Linux it refuses before it locates or launches anything, prints why and the
-# sweeps that do work there, and exits 78 (EX_CONFIG, this repo's "the host
-# cannot supply what this run needs"; ah_refuse_off_linux in
+# On Linux the detector reads /proc; on macOS, which has none, it reads lsof(8)
+# and ps(1) (the lsof backend). A host with neither cannot prove anything
+# unheld, so nothing is evicted there, and the sweep says so rather than report
+# a quiet success: it refuses before it locates or launches anything, prints
+# why and the sweeps that do work there, and exits 78 (EX_CONFIG, this repo's
+# "the host cannot supply what this run needs"; ah_refuse_unsupported_host in
 # scripts/lib/cargo-target-holders.sh). The dev shell launches it with its
 # output discarded and its status ignored, so shell entry is unaffected. A
-# Linux host whose /proc is unreadable or namespaced still exits 0 with
-# "nothing evicted": the sweep can run there, it just cannot see every holder.
+# host whose /proc is unreadable or namespaced still exits 0 with "nothing
+# evicted": the sweep can run there, it just cannot see every holder. On macOS
+# it needs GNU coreutils, findutils, grep, sed and awk and util-linux's
+# flock(1) ahead of the system's tools (`stat -c`, `find -printf`, `mv -T`,
+# `rm --one-file-system`); the dev shell and the `cargo-target-prune` flake
+# package both put them on PATH.
 #
 # COST
 # ----
 # Free space comes from `df`. When the volume's whole used space is already
 # under the cap and free space is above the floor, the root cannot exceed the
-# cap and the run stops before measuring anything. Otherwise per-dir sizes come
+# cap and the run stops before measuring anything (unless --max-idle-days asks
+# for the dirs' ages, which it reads from their last write). Otherwise per-dir sizes come
 # from `du`, cached in `.lru-sweep/sizes` and re-measured only when the dir's
 # last write changed or the entry is a day old (measured: 1.6 s for a 20 GB dir,
 # 2.5 s for a 65k-file one). The dev-shell launch runs detached under
@@ -89,8 +104,8 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 self="$script_dir/$(basename "${BASH_SOURCE[0]}")"
-# The holder detector, and the off-Linux refusal and alternatives that --help
-# prints, so sourced before the arguments are read.
+# The holder detector, and the unsupported-host refusal and alternatives that
+# --help prints, so sourced before the arguments are read.
 # shellcheck source=scripts/lib/cargo-target-holders.sh
 . "$script_dir/lib/cargo-target-holders.sh"
 
@@ -98,6 +113,8 @@ cap_spec=""
 cap_percent=40
 free_floor_gb=100
 min_idle_hours=6
+max_idle_days=""
+report_file=""
 min_interval_minutes=""
 assume_free_gb=""
 dry_run=0
@@ -141,6 +158,10 @@ Usage: scripts/sweep-cargo-target-lru.sh [options]
                         Below it, --min-idle-hours stops applying.
   --min-idle-hours=N    Above the floor, keep dirs written within N hours
                         (default 6).
+  --max-idle-days=N     Also evict every dir last written N or more days ago,
+                        whatever the cap and the floor (default: off; the
+                        dev shell and scripts/prune-cargo-target-root.sh
+                        pass 3). Held and current dirs still stay.
   --min-interval-minutes=N
                         Skip the run if the last one started under N minutes
                         ago (default 0; 60 with --background). Below the floor
@@ -152,12 +173,16 @@ Usage: scripts/sweep-cargo-target-lru.sh [options]
                         the dev shell runs on entry.
   --dry-run             Report what would be evicted and evict nothing.
   --root=PATH           Override the cargo-target root. Intended for tests.
+  --report=FILE         Append a line "evict TAB <id> TAB <KiB> TAB <last
+                        write>" per dir evicted (or, with --dry-run, that
+                        would be). For scripts/prune-cargo-target-root.sh.
   --assume-free-gb=N    Use N GiB as the volume's free space. For tests.
   -h, --help            Show this help.
 
-Linux only. Without /proc (macOS) nothing can be proved unheld, so there the
-sweep evicts nothing and exits 78 (specs/Cargo-Target-Lifetime.md,
-"Out of scope").
+Holders are read from /proc on Linux and from lsof and ps on macOS
+(AH_CARGO_TARGET_HOLDERS=proc|lsof overrides the choice). On a host with
+neither, nothing can be proved unheld, so the sweep evicts nothing and exits 78
+(specs/Cargo-Target-Lifetime.md, "Out of scope").
 
 See the comment block at the top of this script and
 docs/contributors/Cargo-Target-Disk-Policy.md § 6.
@@ -172,6 +197,8 @@ for arg in "$@"; do
   --cap-percent=*) cap_percent="${arg#*=}" ;;
   --free-floor-gb=*) free_floor_gb="${arg#*=}" ;;
   --min-idle-hours=*) min_idle_hours="${arg#*=}" ;;
+  --max-idle-days=*) max_idle_days="${arg#*=}" ;;
+  --report=*) report_file="${arg#*=}" ;;
   --min-interval-minutes=*) min_interval_minutes="${arg#*=}" ;;
   --assume-free-gb=*) assume_free_gb="${arg#*=}" ;;
   --keep=*) keep_args+=("${arg#*=}") ;;
@@ -204,6 +231,14 @@ require_whole --cap-percent "$cap_percent"
 require_whole --free-floor-gb "$free_floor_gb"
 require_whole --min-idle-hours "$min_idle_hours"
 [[ -z "$min_interval_minutes" ]] || require_whole --min-interval-minutes "$min_interval_minutes"
+if [[ -n "$max_idle_days" ]]; then
+  require_whole --max-idle-days "$max_idle_days"
+  # 0 would evict every dir not held the moment its build ends.
+  if ((max_idle_days < 1)); then
+    echo "ERROR: --max-idle-days must be at least 1; got $max_idle_days" >&2
+    exit 2
+  fi
+fi
 [[ -z "$assume_free_gb" ]] || require_whole --assume-free-gb "$assume_free_gb"
 if ((cap_percent > 100)); then
   echo "ERROR: --cap-percent must be at most 100; got $cap_percent" >&2
@@ -229,17 +264,22 @@ if [[ -n "$cap_spec" ]]; then
   }
 fi
 
-# ── Linux only ────────────────────────────────────────────────────────────
-# Before the root is located or a worker launched: without /proc no dir can be
-# proved unheld, and a run that could never evict anything must not look like
-# one that found nothing to evict.
-ah_refuse_off_linux sweep-cargo-target-lru "target dir" \
+# ── A host where holders can be seen ──────────────────────────────────────
+# Before the root is located or a worker launched: without /proc or lsof no
+# dir can be proved unheld, and a run that could never evict anything must not
+# look like one that found nothing to evict.
+ah_refuse_unsupported_host sweep-cargo-target-lru "target dir" \
   "Nothing was evicted." || exit $?
 
 # ── Locate the root ───────────────────────────────────────────────────────
 # shellcheck source=scripts/lib/cargo-target-root.sh
 . "$script_dir/lib/cargo-target-root.sh"
 target_root="$(ah_cargo_target_root "$root_override")"
+# A test hook runs shell code mid-sweep: only ever against a throwaway root.
+if ! refusal="$(ah_cargo_target_root_allowed_under_test_hooks "$target_root")"; then
+  echo "ERROR: sweep-cargo-target-lru: $refusal" >&2
+  exit 2
+fi
 
 if [[ ! -d "$target_root" ]]; then
   ((background)) || echo "sweep-cargo-target-lru: nothing to do; $target_root does not exist"
@@ -257,7 +297,7 @@ fi
 canonical_root="$(cd "$target_root" && pwd -P)"
 
 if unavailable="$(ah_holders_unavailable)"; then
-  # Only a Linux host gets here (macOS was refused above): /proc is
+  # A host with no backend was refused above, so this is one whose /proc is
   # unreadable or namespaced. Quiet from the dev shell.
   ((background)) || echo "sweep-cargo-target-lru: $unavailable; nothing evicted"
   exit 0
@@ -413,7 +453,7 @@ for d in "$target_root"/.evicting-*; do
   [[ -d "$d" && ! -L "$d" ]] && leftovers+=("${d##*/}")
 done
 
-echo "root=$target_root free=$(gib "$vol_free_kib") floor=$(gib "$floor_kib") cap=$(gib "$cap_kib")$( ((floor_mode)) && echo ' BELOW FLOOR: idle gate off')"
+echo "root=$target_root free=$(gib "$vol_free_kib") floor=$(gib "$floor_kib") cap=$(gib "$cap_kib")${max_idle_days:+ max idle ${max_idle_days}d}, holders via $(ah_holder_backend)$( ((floor_mode)) && echo ' BELOW FLOOR: idle gate off')"
 if [[ -n "$floor_futile" ]]; then
   echo "BELOW FLOOR, but evicting is not freeing space: $floor_futile."
   echo "  (ZFS snapshots holding the deleted data?) Enforcing the cap and the idle gate only; the floor is retried after $((FLOOR_RETRY_SECONDS / 60)) min."
@@ -421,8 +461,9 @@ fi
 ((dry_run || below_floor)) || rm -f "$floor_state"
 
 # Every byte the root holds is also counted in the volume's used space, so when
-# that is under the cap the root is too, and nothing needs measuring.
-if ((!below_floor)) && ((vol_used_kib <= cap_kib)) && ((${#leftovers[@]} == 0)); then
+# that is under the cap the root is too, and nothing needs measuring -- unless
+# the age rule must look at every dir anyway.
+if ((!below_floor)) && ((vol_used_kib <= cap_kib)) && ((${#leftovers[@]} == 0)) && [[ -z "$max_idle_days" ]]; then
   echo "volume used $(gib "$vol_used_kib") <= cap and free space above the floor; nothing to do"
   exit 0
 fi
@@ -491,7 +532,7 @@ note_path() {
     id="${id% (deleted)}"
     [[ -n "$id" && -n "${is_dir[$id]:-}" ]] || continue
     [[ -n "${held_by[$id]:-}" ]] ||
-      held_by[$id]="pid $pid ($(cat "/proc/$pid/comm" 2>/dev/null || echo '?')) $how"
+      held_by[$id]="pid $pid ($(ah_holder_comm "$pid")) $how"
     return 0
   done
   return 0
@@ -561,8 +602,11 @@ remove_tree() {
 scan_holders
 if [[ -n "$hold_all" ]]; then
   echo "keeping everything: $hold_all"
-  exit 0
+  exit "$AH_EXIT_HOLDERS_UNKNOWN"
 fi
+# Set when a later scan could not see the holders: the run stops there and
+# exits AH_EXIT_HOLDERS_UNKNOWN.
+blind=0
 
 for id in "${leftovers[@]:-}"; do
   [[ -n "$id" ]] || continue
@@ -580,6 +624,7 @@ done
 need_cap_kib=$((total_kib > cap_kib ? total_kib - cap_kib : 0))
 need_floor_kib=$((floor_mode ? floor_kib - vol_free_kib : 0))
 min_idle_seconds=$((min_idle_hours * 3600))
+max_idle_seconds=$((${max_idle_days:-0} * 86400))
 
 planned=()
 planned_kib=0
@@ -587,6 +632,7 @@ kept_held=0
 kept_current=0
 kept_recent=0
 kept_unneeded=0
+planned_stale=0
 report=()
 while read -r lw id; do
   [[ -n "$id" ]] || continue
@@ -599,6 +645,11 @@ while read -r lw id; do
   elif [[ -n "${held_by[$id]:-}" ]]; then
     report+=("keep   $line  -- held: ${held_by[$id]}")
     kept_held=$((kept_held + 1))
+  elif ((max_idle_seconds > 0 && now - lw >= max_idle_seconds)); then
+    # The age rule: idle past --max-idle-days, whatever the cap and floor.
+    planned+=("$id")
+    planned_kib=$((planned_kib + kib))
+    planned_stale=$((planned_stale + 1))
   elif ((planned_kib >= need_cap_kib && planned_kib >= need_floor_kib)); then
     report+=("keep   $line  -- cap and floor already met")
     kept_unneeded=$((kept_unneeded + 1))
@@ -618,6 +669,11 @@ if [[ -n "${AH_CARGO_TARGET_LRU_TEST_AFTER_PLAN:-}" ]]; then
 fi
 
 # ── Evict, re-checking each dir at deletion time ──────────────────────────
+# One --report line per dir evicted (or that would be).
+note_report() {
+  [[ -n "$report_file" ]] || return 0
+  printf 'evict\t%s\t%s\t%s\n' "$1" "${size_kib[$1]}" "${last_write[$1]}" >>"$report_file"
+}
 evicted=0
 evicted_kib=0
 late_held=0
@@ -628,11 +684,13 @@ for id in "${planned[@]:-}"; do
     echo "would evict  $line"
     evicted=$((evicted + 1))
     evicted_kib=$((evicted_kib + size_kib[$id]))
+    note_report "$id"
     continue
   fi
   scan_holders
   if [[ -n "$hold_all" ]]; then
-    echo "stopping: $hold_all"
+    echo "stopping, keeping everything: $hold_all"
+    blind=1
     break
   fi
   if [[ -n "${held_by[$id]:-}" ]]; then
@@ -652,23 +710,31 @@ for id in "${planned[@]:-}"; do
   # The scan above took a moment; a build that started during it now shows
   # the renamed path in its cwd, fds and maps. Look once more, and put the dir
   # back if anything took hold of it. (A process that opens the old name from
-  # here on gets a fresh dir, which is the point of renaming first.)
+  # here on gets a fresh dir, which is the point of renaming first.) A holder
+  # seen through its argv or environment still names the dir by its old name,
+  # so it is filed under $id, not the renamed one: either counts.
   is_dir[$doomed_id]=1
   scan_holders
-  if [[ -n "$hold_all" || -n "${held_by[$doomed_id]:-}" ]]; then
+  late_holder="${held_by[$doomed_id]:-${held_by[$id]:-$hold_all}}"
+  if [[ -n "$late_holder" ]]; then
     if mv -T "$doomed" "$target_root/$id" 2>/dev/null; then
-      echo "keep   $line  -- became held while being renamed: ${held_by[$doomed_id]:-$hold_all}"
+      echo "keep   $line  -- became held while being renamed: $late_holder"
     else
-      echo "keep   $line  -- became held while being renamed (${held_by[$doomed_id]:-$hold_all}); left as $doomed_id, removed by a later run once unheld"
+      echo "keep   $line  -- became held while being renamed ($late_holder); left as $doomed_id, removed by a later run once unheld"
     fi
     late_held=$((late_held + 1))
-    [[ -n "$hold_all" ]] && break
+    if [[ -n "$hold_all" ]]; then
+      echo "stopping, keeping everything: $hold_all"
+      blind=1
+      break
+    fi
     continue
   fi
   remove_tree "$doomed"
   echo "evicted  $line"
   evicted=$((evicted + 1))
   evicted_kib=$((evicted_kib + size_kib[$id]))
+  note_report "$id"
 done
 
 # Remember what this run evicted to reach the floor, so the next run can tell
@@ -679,4 +745,5 @@ fi
 
 verb="evicted"
 ((dry_run)) && verb="would evict"
-echo "sweep-cargo-target-lru: $verb $evicted dir(s), $(gib "$evicted_kib"); kept $((${#ids[@]} - evicted)) (held $((kept_held + late_held)), current $kept_current, written within ${min_idle_hours}h $kept_recent, not needed $kept_unneeded)"
+echo "sweep-cargo-target-lru: $verb $evicted dir(s), $(gib "$evicted_kib")${max_idle_days:+ ($planned_stale idle ${max_idle_days}d or more)}; kept $((${#ids[@]} - evicted)) (held $((kept_held + late_held)), current $kept_current, written within ${min_idle_hours}h $kept_recent, not needed $kept_unneeded)"
+((blind == 0)) || exit "$AH_EXIT_HOLDERS_UNKNOWN"

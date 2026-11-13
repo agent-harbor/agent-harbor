@@ -1,0 +1,386 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Scenario tests for scripts/prune-cargo-target-root.sh, the scheduled entry
+# point that keeps the whole shared cargo-target root bounded without a build
+# happening first (specs/Cargo-Target-Lifetime.md CTL-AREQ6..9, issue #692).
+#
+# The fixture is the cache #692 describes: a dir nobody has built in days, a
+# dir that is still built, and a dir just as stale that a live process holds
+# open. The volume is far under its cap and above its free-space floor (both
+# injected), so nothing but the age rules can remove anything:
+#
+#   * the stale dir goes, whole (--max-idle-days, default 3);
+#   * the held dir stays, and nothing in it changes;
+#   * the live dir stays, but its unit nobody has used in days is pruned
+#     (--max-unused-days, default 3), while its recent unit stays.
+#
+# The same scenario runs through both holder backends: /proc (Linux) and
+# lsof/ps (macOS; AH_CARGO_TARGET_HOLDERS=lsof selects it here). A dry run must
+# list what would go and how much it would free, and change nothing. Last, the
+# flake package `cargo-target-prune` must run with no dev shell and no
+# checkout: that binary is what a systemd user timer or launchd agent calls.
+#
+# No Cargo: the target dirs are shaped like Cargo's (a profile with
+# `.fingerprint/`, `deps/`, units named `<name>-<16 hex>`), which is all the
+# two sweeps read. Linux only: the held fixture is checked through /proc.
+
+set -uo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+entry="$repo_root/scripts/prune-cargo-target-root.sh"
+
+log_dir="${AH_TEST_LOG_DIR:-$repo_root/.result/test-logs}"
+mkdir -p "$log_dir"
+log_file="$log_dir/prune-cargo-target-root-$$-$(date +%Y%m%d%H%M%S).log"
+: >"$log_file"
+
+failures=0
+case_count=0
+skipped=""
+log() { printf '%s\n' "$*" >>"$log_file"; }
+
+check() {
+  local name="$1" ok="$2" detail="$3"
+  case_count=$((case_count + 1))
+  if [[ "$ok" == "yes" ]]; then
+    log "PASS $name"
+  else
+    log "FAIL $name: $detail"
+    failures=$((failures + 1))
+  fi
+}
+
+if [[ "$(uname -s)" != Linux ]]; then
+  echo "prune-cargo-target-root-test: skipped (Linux only: the fixtures read /proc)"
+  exit 0
+fi
+
+workdir="$(mktemp -d "${TMPDIR:-/tmp}/prune-cargo-target-root-test.XXXXXX")" || {
+  echo "prune-cargo-target-root-test: could not create a work directory" >&2
+  exit 1
+}
+workdir="$(cd "$workdir" && pwd -P)"
+# The fixture root must be named `cargo-target`: both sweeps refuse any other.
+root="$workdir/cargo-target"
+
+holders=()
+kill_holders() {
+  local pid
+  for pid in "${holders[@]:-}"; do
+    [[ -n "$pid" ]] || continue
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+  done
+  holders=()
+}
+trap 'kill_holders; rm -rf "$workdir"' EXIT
+
+# ── Fixture ───────────────────────────────────────────────────────────────
+OLD_UNIT=blob-0123456789abcdef
+NEW_UNIT=fresh-fedcba9876543210
+
+# Add unit $2 to target dir $1: its fingerprint dir and a 1 MiB deps file of
+# incompressible bytes (so a compressing filesystem reports the same size).
+add_unit() {
+  local d="$1/debug" unit="$2"
+  mkdir -p "$d/.fingerprint/$unit"
+  printf '0123456789abcdef\n' >"$d/.fingerprint/$unit/lib-${unit%-*}"
+  head -c $((1024 * 1024)) /dev/urandom >"$d/deps/lib${unit%-*}-${unit##*-}.rlib"
+}
+
+# A target dir shaped like Cargo's, holding one unit, every path $2 hours old.
+make_target() {
+  local hours="$2" d="$root/$1"
+  mkdir -p "$d/debug/deps" "$d/debug/.fingerprint" "$d/debug/build" "$d/debug/incremental"
+  : >"$d/debug/.cargo-lock"
+  printf 'Signature: 8a477f597d28d172789f06886806bc55\n' >"$d/CACHEDIR.TAG"
+  add_unit "$d" "$OLD_UNIT"
+  find "$d" -exec touch -h -d "@$(($(date +%s) - hours * 3600))" {} +
+}
+
+# #692's cache: `stale` and `held` last built 5 days ago, `held` with a live
+# process inside its profile; `live` built 5 days ago and again just now, so
+# its first unit is 5 days unused and its second is fresh.
+make_fixture() {
+  kill_holders
+  rm -rf "$root"
+  mkdir -p "$root"
+  make_target stale $((5 * 24))
+  make_target held $((5 * 24))
+  make_target live $((5 * 24))
+  add_unit "$root/live" "$NEW_UNIT"
+  (cd "$root/held/debug" && exec sleep 300) &
+  holders+=("$!")
+  sleep 0.3
+  # ZFS reports a new file's allocated size only after its transaction group
+  # commits (about 5 s), and the LRU sweep sizes dirs with `du`: wait for the
+  # four 1 MiB units to show, so the sizes the summary reports are real.
+  local tries=100
+  while ((tries-- > 0)); do
+    (($(du -sk "$root" | cut -f1) >= 4 * 1024)) && break
+    sleep 0.2
+  done
+}
+
+exists() { [[ -e "$root/$1" ]]; }
+
+# Every path under DIR with its mtime (and a file's size), except the pruner's
+# own state dir. (A dir's size on ZFS is its entry count, which the state dir
+# changes.)
+listing() {
+  (cd "$1" && find . -path ./.unit-prune -prune -o \( -type f -printf '%p %s %T@\n' \) -o -printf '%p %T@\n' | sort)
+}
+
+# Far under the cap, far above the floor: only the age rules can act.
+UNDER_CAP=(--cap=1T --free-floor-gb=1 --assume-free-gb=1000000 --apparent-size)
+
+run_entry() {
+  "$entry" --root="$root" "${UNDER_CAP[@]}" "$@" >"$workdir/out" 2>&1
+  printf '%s\n' "$?"
+}
+
+# ── Cases 1-2: only the stale dir goes; held stays untouched; live is trimmed
+scenario() {
+  local name="$1" backend="$2" status ok=yes detail="" held_before
+  make_fixture
+  held_before="$(listing "$root/held")"
+  status="$(AH_CARGO_TARGET_HOLDERS="$backend" run_entry)"
+  log "--- $name (backend ${backend:-default}) exit=$status"
+  log "$(cat "$workdir/out")"
+  [[ "$status" == 0 ]] || {
+    ok=no
+    detail+="; expected exit 0, got $status"
+  }
+  ! exists stale || {
+    ok=no
+    detail+="; the dir idle for 5 days survived"
+  }
+  exists held || {
+    ok=no
+    detail+="; the held dir was evicted"
+  }
+  [[ "$(listing "$root/held")" == "$held_before" ]] || {
+    ok=no
+    detail+="; something in the held dir changed: $(diff <(printf '%s\n' "$held_before") <(listing "$root/held") | head -5 | tr '\n' ' ')"
+  }
+  exists live || {
+    ok=no
+    detail+="; the live dir was evicted"
+  }
+  if exists "live/debug/.fingerprint/$OLD_UNIT" || exists "live/debug/deps/libblob-0123456789abcdef.rlib"; then
+    ok=no
+    detail+="; the live dir's unit unused for 5 days survived"
+  fi
+  if ! exists "live/debug/.fingerprint/$NEW_UNIT" || ! exists "live/debug/deps/libfresh-fedcba9876543210.rlib"; then
+    ok=no
+    detail+="; the live dir's fresh unit was pruned"
+  fi
+  grep -Eq '^evicted +stale +1\.[0-9]MiB' "$workdir/out" || {
+    ok=no
+    detail+="; the summary does not list the evicted dir and its size"
+  }
+  grep -Eq '^pruned +live/debug +1 unit\(s\) +1\.[0-9]MiB' "$workdir/out" || {
+    ok=no
+    detail+="; the summary does not list the pruned unit and its size"
+  }
+  grep -Eq '^prune-cargo-target-root: freed 2\.[0-9]MiB' "$workdir/out" || {
+    ok=no
+    detail+="; the summary has no total"
+  }
+  if [[ "$backend" == lsof ]]; then
+    grep -q "holders via lsof" "$workdir/out" || {
+      ok=no
+      detail+="; the run does not say it read holders through lsof"
+    }
+  fi
+  kill_holders
+  check "$name" "$ok" "${detail#; }"
+}
+scenario only_the_unheld_stale_dir_goes_and_live_dirs_are_trimmed ""
+if command -v lsof >/dev/null 2>&1; then
+  scenario through_lsof_only_the_unheld_stale_dir_goes_and_live_dirs_are_trimmed lsof
+else
+  check through_lsof_only_the_unheld_stale_dir_goes_and_live_dirs_are_trimmed no \
+    "lsof is not on PATH; run this from the dev shell (just test-sweep-cargo-target)"
+fi
+
+# ── Case 3: a dry run lists what would go and what it would free ──────────
+make_fixture
+before="$(cd "$root" && find . -printf '%p %s %T@\n' | sort)"
+status="$(run_entry --dry-run)"
+log "--- case 3 (dry run) exit=$status"
+log "$(cat "$workdir/out")"
+ok=yes
+detail=""
+[[ "$status" == 0 ]] || {
+  ok=no
+  detail+="; expected exit 0, got $status"
+}
+[[ "$(cd "$root" && find . -printf '%p %s %T@\n' | sort)" == "$before" ]] || {
+  ok=no
+  detail+="; the dry run changed the root: $(diff <(printf '%s\n' "$before") <(cd "$root" && find . -printf '%p %s %T@\n' | sort) | head -5 | tr '\n' ' ')"
+}
+grep -Eq '^would evict +stale +1\.[0-9]MiB' "$workdir/out" || {
+  ok=no
+  detail+="; the dry run does not list the stale dir and its size"
+}
+grep -Eq '^would prune +live/debug +1 unit\(s\) +1\.[0-9]MiB' "$workdir/out" || {
+  ok=no
+  detail+="; the dry run does not list the live dir's old unit and its size"
+}
+grep -Eq '^prune-cargo-target-root: would free 2\.[0-9]MiB' "$workdir/out" || {
+  ok=no
+  detail+="; the dry run does not say how much it would free"
+}
+! grep -Eq '^would (evict|prune) +held' "$workdir/out" || {
+  ok=no
+  detail+="; the dry run lists the held dir"
+}
+kill_holders
+check "dry_run_lists_what_would_go_and_removes_nothing" "$ok" "${detail#; }"
+
+# A root that does not exist yet is nothing to do, not an error: a timer may
+# fire on a host that has never built.
+"$entry" --root="$workdir/none/cargo-target" >"$workdir/out" 2>&1
+status=$?
+log "--- case 3b (no root) exit=$status"
+log "$(cat "$workdir/out")"
+if [[ "$status" == 0 ]]; then
+  check "a_missing_root_is_nothing_to_do" yes ""
+else
+  check "a_missing_root_is_nothing_to_do" no "expected exit 0, got $status"
+fi
+
+# ── Case 5: "could not look" is not "nothing to do" ───────────────────────
+# A timer must be able to tell a run that reclaimed nothing because it could
+# not see the holders, or could not lock, from one that found nothing to
+# reclaim. The first exits non-zero and keeps everything; the second exits 0.
+# Holders unseen: the lsof backend with an lsof that exits 1. No flock(1): a
+# PATH of links to every command but flock.
+path_without() {
+  local bin="$1" skip="$2" dir cmd name dirs
+  mkdir -p "$bin"
+  IFS=: read -r -a dirs <<<"$PATH"
+  for dir in "${dirs[@]}"; do
+    [[ -d "$dir" ]] || continue
+    for cmd in "$dir"/*; do
+      name="${cmd##*/}"
+      [[ "$name" == "$skip" || -e "$bin/$name" || ! -x "$cmd" ]] && continue
+      ln -s "$cmd" "$bin/$name"
+    done
+  done
+  printf '%s\n' "$bin"
+}
+ok=yes
+detail=""
+if command -v lsof >/dev/null 2>&1; then
+  make_fixture
+  mkdir -p "$workdir/bad-lsof"
+  printf '#!/bin/sh\n"%s" "$@"\nexit 1\n' "$(command -v lsof)" >"$workdir/bad-lsof/lsof"
+  chmod +x "$workdir/bad-lsof/lsof"
+  status="$(PATH="$workdir/bad-lsof:$PATH" AH_CARGO_TARGET_HOLDERS=lsof run_entry)"
+  log "--- case 5a (lsof incomplete) exit=$status"
+  log "$(cat "$workdir/out")"
+  [[ "$status" != 0 ]] || {
+    ok=no
+    detail+="; holders unseen (lsof exit 1): exit 0"
+  }
+  exists stale || {
+    ok=no
+    detail+="; holders unseen (lsof exit 1): the stale dir was removed"
+  }
+  kill_holders
+else
+  ok=no
+  detail+="; lsof is not on PATH; run this from the dev shell"
+fi
+make_fixture
+noflock="$(path_without "$workdir/no-flock" flock)"
+status="$(PATH="$noflock" run_entry)"
+log "--- case 5b (no flock) exit=$status"
+log "$(cat "$workdir/out")"
+[[ "$status" != 0 ]] || {
+  ok=no
+  detail+="; no flock(1): exit 0"
+}
+exists stale || {
+  ok=no
+  detail+="; no flock(1): the stale dir was removed"
+}
+kill_holders
+rm -rf "$root"
+mkdir -p "$root/fresh/debug"
+status="$(run_entry)"
+log "--- case 5c (nothing to do) exit=$status"
+log "$(cat "$workdir/out")"
+[[ "$status" == 0 ]] || {
+  ok=no
+  detail+="; a root with nothing to reclaim: exit $status, not 0"
+}
+check "a_run_that_could_not_look_exits_non_zero" "$ok" "${detail#; }"
+
+# ── Case 4: the flake package runs with no dev shell and no checkout ──────
+# `nix build .#cargo-target-prune` (or $AH_CARGO_TARGET_PRUNE_BIN, a built
+# `ah-cargo-target-prune`), run with an empty environment from outside the
+# repo: it must carry every tool it needs.
+bin="${AH_CARGO_TARGET_PRUNE_BIN:-}"
+if [[ -z "$bin" ]] && command -v nix >/dev/null 2>&1; then
+  out_path="$(nix build "$repo_root#cargo-target-prune" --no-link --print-out-paths 2>>"$log_file")"
+  if [[ -n "$out_path" ]]; then
+    bin="$out_path/bin/ah-cargo-target-prune"
+  else
+    check "the_flake_package_runs_without_the_dev_shell" no "nix build .#cargo-target-prune failed (see $log_file)"
+    bin=""
+    skipped+=" (package build failed)"
+  fi
+elif [[ -z "$bin" ]]; then
+  skipped+=" case 4 (no nix to build the package)"
+fi
+if [[ -n "$bin" ]]; then
+  make_fixture
+  ok=yes
+  detail=""
+  out="$(cd "$workdir" && env -i HOME="$HOME" PATH=/var/empty "$bin" --help 2>&1)"
+  status=$?
+  log "--- case 4a (package --help) exit=$status"
+  log "$out"
+  [[ "$status" == 0 && "$out" == *"Usage:"* ]] || {
+    ok=no
+    detail+="; --help: exit $status: $(head -3 <<<"$out")"
+  }
+  out="$(cd "$workdir" && env -i HOME="$HOME" PATH=/var/empty "$bin" --dry-run --root="$root" "${UNDER_CAP[@]}" 2>&1)"
+  status=$?
+  log "--- case 4b (package --dry-run) exit=$status"
+  log "$out"
+  [[ "$status" == 0 ]] || {
+    ok=no
+    detail+="; --dry-run: exit $status"
+  }
+  grep -Eq '^would evict +stale ' <<<"$out" || {
+    ok=no
+    detail+="; --dry-run does not list the stale dir"
+  }
+  grep -Eq '^prune-cargo-target-root: would free ' <<<"$out" || {
+    ok=no
+    detail+="; --dry-run has no total"
+  }
+  exists stale || {
+    ok=no
+    detail+="; --dry-run removed the stale dir"
+  }
+  kill_holders
+  check "the_flake_package_runs_without_the_dev_shell" "$ok" "${detail#; }"
+fi
+
+# ── Result ────────────────────────────────────────────────────────────────
+if ((failures == 0)); then
+  echo "prune-cargo-target-root-test: ${case_count} case(s) passed${skipped:+; skipped:$skipped}"
+  exit 0
+fi
+
+echo "prune-cargo-target-root-test: ${failures} of ${case_count} case(s) FAILED" >&2
+echo "  full output: $log_file ($(wc -c <"$log_file" | tr -d ' ') bytes)" >&2
+grep '^FAIL ' "$log_file" >&2
+exit 1

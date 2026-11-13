@@ -4850,11 +4850,15 @@ test-reap-orphan-test-binaries:
 # pruning inside one target dir, on a real two-crate fixture that two
 # revisions build into: within its cap, the current revision rebuilds
 # nothing, and held artifacts, a live session's units and everything outside
-# the root survive.
+# the root survive. Both deleting sweeps also run through the lsof holder
+# backend macOS uses (AH_CARGO_TARGET_HOLDERS=lsof) and with their age rules.
+# Last, the scheduled entry point over a whole root, and its flake package
+# outside the dev shell (`nix build .#cargo-target-prune`).
 test-sweep-cargo-target:
     @bash "{{root-dir}}/tests/sweep-cargo-target-test"
     @bash "{{root-dir}}/tests/sweep-cargo-target-lru-test"
     @bash "{{root-dir}}/tests/prune-cargo-target-units-test"
+    @bash "{{root-dir}}/tests/prune-cargo-target-root-test"
 
 # Validate current executable flake outputs and fail-closed installer evaluation.
 test-nix-flake-output-contract:
@@ -9332,6 +9336,20 @@ sweep-cargo-target-lru *args:
 [doc('Prune least-recently-used Cargo units inside one target dir to keep each profile under its cap (see --help)')]
 prune-cargo-target-units *args:
     "{{root-dir}}/scripts/prune-cargo-target-units.sh" {{args}}
+
+# The scheduled entry point for the whole cargo-target root (#692): evict every
+# target dir nobody has built in 3 days (--max-idle-days), then prune every
+# Cargo unit nobody has used in 3 days (--max-unused-days) inside the dirs that
+# remain, and print what went and how much it freed. Held dirs and units, a
+# running suite's units and anything used within the hour stay. Linux reads
+# holders from /proc, macOS from lsof and ps. A timer runs the same script
+# through the flake package: `nix build .#cargo-target-prune` and
+# `ah-cargo-target-prune`. Start with `--dry-run`, which writes nothing. See
+# scripts/prune-cargo-target-root.sh --help and
+# docs/contributors/Cargo-Target-Disk-Policy.md § 8.
+[doc('Scheduled cleanup of the cargo-target root: evict dirs idle 3 days, prune units unused 3 days (see --help)')]
+prune-cargo-target-root *args:
+    "{{root-dir}}/scripts/prune-cargo-target-root.sh" {{args}}
 
 # Evict stale `deps/` artifacts from the shared Cargo target root.
 #

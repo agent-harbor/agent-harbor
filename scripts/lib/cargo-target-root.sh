@@ -16,13 +16,15 @@
 # `nix/devshell.nix` moves Cargo's build output out of the worktree to
 # `${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-target/<workspace-id>`, where
 # <workspace-id> is the first 16 hex of the sha256 of the canonical checkout
-# path. Three tools resolve that ROOT — the directory holding every workspace's
-# target dir — and they must agree EXACTLY, because two delete recursively
-# inside it and the third decides from it whether a process is a stray test
+# path. Four tools resolve that ROOT — the directory holding every workspace's
+# target dir — and they must agree EXACTLY, because three delete recursively
+# inside it and the fourth decides from it whether a process is a stray test
 # binary:
 #
 #   * scripts/sweep-cargo-target.sh      (prunes incremental sessions)
 #   * scripts/sweep-cargo-target-lru.sh  (evicts whole target dirs, LRU)
+#   * scripts/prune-cargo-target-root.sh (the scheduled entry point: the LRU
+#                                         sweep, then unit pruning in each dir)
 #   * scripts/reap-orphan-test-binaries.sh (reports/kills stray test binaries)
 #
 # A copy of this resolution that drifts between them is not a cosmetic bug:
@@ -75,6 +77,41 @@ ah_cargo_target_root_is_sane() {
   [[ "$(basename "${1:-}")" == "cargo-target" ]]
 }
 
+# The test hooks a deleting sweep runs (shell code it executes mid-sweep, or
+# a pause it takes), and the knobs that blind it (AH_CARGO_TARGET_LRU_PROBES,
+# which can switch the process-holder scan off; AH_PROCESS_START_IDENTITY,
+# which changes how a running suite is recognised), as `NAME=value` lines;
+# nothing when none is set.
+ah_cargo_target_test_hooks() {
+  env | grep -E '^(AH_CARGO_TARGET_[A-Z_]*TEST_[A-Z_]*|AH_CARGO_TARGET_LRU_PROBES|AH_PROCESS_START_IDENTITY)=' || true
+}
+
+# With a test hook set, refuse (print why, return 1) a ROOT that is not a
+# throwaway: it must lie under $TMPDIR (default /tmp) and outside the
+# account's own ~/.cache, where the real root lives. The home is the passwd
+# entry's, not $HOME, which a test may point elsewhere. A hook means an
+# experiment, and an experiment pointed at the real root deletes the live
+# target dirs of every session on the host (#692). Paths are compared
+# resolved, so neither a symlink nor `..` gets around it, and nothing is
+# created.
+ah_cargo_target_root_allowed_under_test_hooks() {
+  local root="$1" hooks tmp home resolved
+  hooks="$(ah_cargo_target_test_hooks)"
+  [[ -n "$hooks" ]] || return 0
+  tmp="$(realpath -m -- "${TMPDIR:-/tmp}")"
+  home="$(realpath -m -- "$(eval "printf '%s' ~$(id -un)")")"
+  resolved="$(realpath -m -- "$root")"
+  if [[ "$resolved/" != "$tmp"/?* ]]; then
+    echo "refusing $root under test hooks (${hooks%%=*}): not under \$TMPDIR ($tmp)"
+    return 1
+  fi
+  if [[ "$resolved/" == "$home/.cache/"* ]]; then
+    echo "refusing $root under test hooks (${hooks%%=*}): it is in $home/.cache, where the real root lives"
+    return 1
+  fi
+  return 0
+}
+
 # First 16 hex of the sha256 of a string, matching the workspace-id scheme in
 # nix/devshell.nix. macOS ships `shasum`; the Nix dev shell and Linux hosts
 # ship `sha256sum`. Accept either so the scripts also work outside the shell.
@@ -100,24 +137,55 @@ ah_workspace_id() {
 # hundreds of GB of live artifacts.
 #
 # Depth 2 reaches the paths Cargo rewrites on every build (`.rustc_info.json`,
-# `<profile>/deps`, `<profile>/.fingerprint`, `<profile>/incremental`, and
-# their `<target-triple>/<profile>/...` equivalents) while stopping before
-# their contents, so it costs a few hundred stat calls rather than a walk of
-# millions of files (measured: 301 entries, 6 ms, on a 20 GB target dir).
+# `<profile>/deps`, `<profile>/.fingerprint`, `<profile>/incremental`) while
+# stopping before their contents, so it costs a few hundred stat calls rather
+# than a walk of millions of files (measured: 301 entries, 6 ms, on a 20 GB
+# target dir). A `--target <triple>` build writes one level deeper, under
+# `<triple>/<profile>/`, so the children of every such profile dir (one with a
+# `.fingerprint/`) are read too; without them a dir built only that way looks
+# idle (#692 review).
+#
+# `.unit-prune/` is left out but for the suite records in it:
+# scripts/prune-cargo-target-units.sh keeps its lock, run stamp and log there,
+# and a scheduled prune of a dir nobody builds must not make it look built (it
+# puts back the mtimes of the dirs it removes entries from for the same
+# reason). What scripts/run-test-suite.sh writes there -- a running suite's
+# stamp in `suites/`, a finished suite's use record in `used/` -- is use: a
+# checkout whose suites run every day without rebuilding is not idle.
 #
 # Both functions below read the same set; they differ only in the question.
 AH_TARGET_DIR_RECENCY_DEPTH=2
 
+# Run find over the recency set of target dir $1 with the trailing test or
+# action $2...: depth 2, without `.unit-prune/` but with its suite records,
+# plus the children of every `<triple>/<profile>/` (symlinks not followed).
+_ah_target_dir_recency_find() {
+  local dir="$1" fp records
+  shift
+  find "$dir" -maxdepth "$AH_TARGET_DIR_RECENCY_DEPTH" -path "$dir/.unit-prune" -prune -o "$@" 2>/dev/null
+  for records in "$dir/.unit-prune/used" "$dir/.unit-prune/suites"; do
+    [[ -d "$records" && ! -L "$records" && ! -L "$dir/.unit-prune" ]] || continue
+    find "$records" -mindepth 1 -maxdepth 1 "$@" 2>/dev/null
+  done
+  for fp in "$dir"/*/*/.fingerprint; do
+    [[ -d "$fp" && ! -L "$fp" && ! -L "${fp%/.fingerprint}" && ! -L "${fp%/*/.fingerprint}" ]] || continue
+    [[ "$fp" != "$dir/.unit-prune/"* ]] || continue
+    find "${fp%/.fingerprint}" -mindepth 1 -maxdepth 1 "$@" 2>/dev/null
+  done
+  return 0
+}
+
 # True when nothing at or just below $1 has been written within the last $2 days.
 target_dir_is_idle() {
   local dir="$1" days="$2"
-  [[ -z "$(find "$dir" -maxdepth "$AH_TARGET_DIR_RECENCY_DEPTH" -mtime "-$days" -print 2>/dev/null)" ]]
+  [[ -z "$(_ah_target_dir_recency_find "$dir" -mtime "-$days" -print)" ]]
 }
 
 # Print the epoch second of the newest write in that same set, or 0 when
-# nothing could be read. The LRU sweep ranks target dirs by this. GNU find's
-# -printf; the only caller is Linux-only.
+# nothing could be read. The LRU sweep ranks and ages target dirs by this.
+# GNU find's -printf (the dev shell and the cargo-target-prune package put GNU
+# findutils on PATH on macOS too).
 ah_target_dir_last_write() {
-  find "$1" -maxdepth "$AH_TARGET_DIR_RECENCY_DEPTH" -printf '%T@\n' 2>/dev/null |
+  _ah_target_dir_recency_find "$1" -printf '%T@\n' |
     awk 'BEGIN { newest = 0 } { t = int($1); if (t > newest) newest = t } END { printf "%d\n", newest }'
 }

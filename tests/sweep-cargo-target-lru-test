@@ -22,8 +22,10 @@
 #
 # Everything runs against a fixture root via --root, with the free space
 # injected through --assume-free-gb. No Cargo, no real target directory.
-# Linux only, but for case 0, which checks that the sweep refuses every other
-# host: the held test reads /proc, and the sweep refuses to evict without it.
+# Linux only, but for cases 0 and 0b, which check that the sweep refuses a host
+# where no holder can be seen and sweeps a macOS one through lsof: the
+# fixtures read /proc. The lsof backend itself is exercised on Linux too
+# (AH_CARGO_TARGET_HOLDERS=lsof), against the same holders as the /proc one.
 
 set -uo pipefail
 
@@ -50,25 +52,44 @@ check() {
   fi
 }
 
-# ── Case 0 (every host): off Linux the sweep refuses, and says so ─────────
-# The sweep is Linux only by design (specs/Cargo-Target-Lifetime.md, "Out of
-# scope": without /proc nothing can be proved unheld). What this pins is that
-# it refuses LOUDLY and touches nothing: exit 78 with the reason and the macOS
-# alternatives on stderr, no state dir and no detached worker, and every
-# target dir still there, in each of its modes. A `uname` on PATH that answers
-# Darwin runs the same case on Linux; on macOS the real one already does.
-off_linux_case() {
-  local scratch bin fixture_root mode out status ok=yes detail=""
-  scratch="$(mktemp -d "${TMPDIR:-/tmp}/sweep-cargo-target-lru-test-host.XXXXXX")" || {
-    check "off_linux_the_sweep_refuses_and_writes_nothing" no "could not create a work directory"
-    return
-  }
-  bin="$scratch/bin"
-  # Named `cargo-target`, so a sweep that got past the refusal would accept it.
-  fixture_root="$scratch/cargo-target"
-  mkdir -p "$bin" "$fixture_root/0000000000000000/debug"
+# A directory of links to every command on PATH but lsof, plus a `uname` that
+# answers Darwin: on Linux, a stand-in for a macOS host that has no lsof.
+# Prints the new PATH.
+darwin_path_without_lsof() {
+  local bin="$1" dir cmd name
+  mkdir -p "$bin"
   printf '#!/bin/sh\necho Darwin\n' >"$bin/uname"
   chmod +x "$bin/uname"
+  IFS=: read -r -a dirs <<<"$PATH"
+  for dir in "${dirs[@]}"; do
+    [[ -d "$dir" ]] || continue
+    for cmd in "$dir"/*; do
+      name="${cmd##*/}"
+      [[ "$name" == lsof || -e "$bin/$name" || ! -x "$cmd" ]] && continue
+      ln -s "$cmd" "$bin/$name"
+    done
+  done
+  printf '%s\n' "$bin"
+}
+
+# ── Case 0 (every host): where no holder can be seen, the sweep refuses ───
+# "Held" is read from /proc on Linux and from lsof(8) and ps(1) on macOS
+# (scripts/lib/cargo-target-holders.sh). A host with neither cannot prove any
+# dir unheld (specs/Cargo-Target-Lifetime.md, "Out of scope"). What this pins
+# is that the sweep then refuses LOUDLY and touches nothing: exit 78 with the
+# reason and the alternatives on stderr, no state dir and no detached worker,
+# and every target dir still there, in each of its modes. A `uname` that
+# answers Darwin and a PATH without lsof stand in for such a host.
+no_holder_host_case() {
+  local scratch bin fixture_root mode out status ok=yes detail=""
+  scratch="$(mktemp -d "${TMPDIR:-/tmp}/sweep-cargo-target-lru-test-host.XXXXXX")" || {
+    check "a_host_without_proc_or_lsof_refuses_and_writes_nothing" no "could not create a work directory"
+    return
+  }
+  bin="$(darwin_path_without_lsof "$scratch/bin")"
+  # Named `cargo-target`, so a sweep that got past the refusal would accept it.
+  fixture_root="$scratch/cargo-target"
+  mkdir -p "$fixture_root/0000000000000000/debug"
   for mode in sweep dry-run background; do
     # --cap=1K and no free space: on a host that could sweep, this evicts.
     local args=("--root=$fixture_root" --cap=1K --assume-free-gb=0 --min-idle-hours=0)
@@ -76,13 +97,13 @@ off_linux_case() {
     dry-run) args+=(--dry-run) ;;
     background) args+=(--background) ;;
     esac
-    out="$(PATH="$bin:$PATH" "$sweeper" "${args[@]}" 2>&1 >/dev/null)"
+    out="$(PATH="$bin" "$BASH" "$sweeper" "${args[@]}" 2>&1 >/dev/null)"
     status=$?
     if ((status != 78)); then
       ok=no
       detail+="; $mode: exit $status, not 78"
     fi
-    if [[ "$out" != *"Linux only"* || "$out" != *"just sweep-cargo-target"* ]]; then
+    if [[ "$out" != *"neither /proc nor lsof"* || "$out" != *"just sweep-cargo-target"* ]]; then
       ok=no
       detail+="; $mode: stderr does not give the reason and the alternatives: $out"
     fi
@@ -92,13 +113,53 @@ off_linux_case() {
     fi
   done
   rm -rf "$scratch"
-  check "off_linux_the_sweep_refuses_and_writes_nothing" "$ok" "${detail#; }"
+  check "a_host_without_proc_or_lsof_refuses_and_writes_nothing" "$ok" "${detail#; }"
 }
-off_linux_case
+no_holder_host_case
+
+# ── Case 0b (every host): on macOS the sweep evicts, through lsof ─────────
+# The other half of #692: m1 kept a 35 GB dir of a checkout last built three
+# days earlier because the sweep refused every host without /proc. With lsof
+# on PATH a Darwin host sweeps; on Linux a `uname` that answers Darwin selects
+# the same backend.
+darwin_case() {
+  local scratch bin fixture_root out status ok=yes detail=""
+  if ! command -v lsof >/dev/null 2>&1; then
+    check "on_macos_the_sweep_evicts_through_lsof" no "lsof is not on PATH; run this from the dev shell (just test-sweep-cargo-target)"
+    return
+  fi
+  scratch="$(mktemp -d "${TMPDIR:-/tmp}/sweep-cargo-target-lru-test-darwin.XXXXXX")" || {
+    check "on_macos_the_sweep_evicts_through_lsof" no "could not create a work directory"
+    return
+  }
+  bin="$scratch/bin"
+  mkdir -p "$bin"
+  printf '#!/bin/sh\necho Darwin\n' >"$bin/uname"
+  chmod +x "$bin/uname"
+  fixture_root="$scratch/cargo-target"
+  mkdir -p "$fixture_root/0000000000000000/debug"
+  out="$(PATH="$bin:$PATH" "$sweeper" "--root=$fixture_root" --cap=1K --assume-free-gb=0 --min-idle-hours=0 2>&1)"
+  status=$?
+  if ((status != 0)); then
+    ok=no
+    detail+="; exit $status, not 0: $out"
+  fi
+  if [[ "$out" != *"holders via lsof"* ]]; then
+    ok=no
+    detail+="; the run does not say it read holders through lsof: $out"
+  fi
+  if [[ -d "$fixture_root/0000000000000000" ]]; then
+    ok=no
+    detail+="; the unheld dir was not evicted"
+  fi
+  rm -rf "$scratch"
+  check "on_macos_the_sweep_evicts_through_lsof" "$ok" "${detail#; }"
+}
+darwin_case
 
 if [[ "$(uname -s)" != Linux ]]; then
   if ((failures == 0)); then
-    echo "sweep-cargo-target-lru-test: ${case_count} case(s) passed; the rest skipped (Linux only: the held test reads /proc)"
+    echo "sweep-cargo-target-lru-test: ${case_count} case(s) passed; the rest skipped (Linux only: the fixtures read /proc)"
     exit 0
   fi
   echo "sweep-cargo-target-lru-test: ${failures} of ${case_count} case(s) FAILED" >&2
@@ -846,11 +907,449 @@ if unshare -rm true 2>/dev/null; then
       check "sweep_refuses_inside_a_pid_namespace" "no" "a dir held by a process outside the sweep's PID namespace was $(exists held-outside && echo kept without the refusal || echo evicted)"
     fi
     kill_holders
+
+    # Case 18b: the same through the lsof backend. lsof inside the namespace
+    # lists only its processes, exactly as /proc does.
+    if command -v lsof >/dev/null 2>&1; then
+      new_root
+      make_dir held-outside
+      age_dir held-outside 300
+      (cd "$root/held-outside/debug" && exec sleep 300) &
+      holders+=("$!")
+      sleep 0.3
+      AH_CARGO_TARGET_HOLDERS=lsof unshare -rpf --mount-proc "$sweeper" --root="$root" --cap=0 "${BELOW_FLOOR[@]}" >"$workdir/out" 2>&1
+      status=$?
+      log "--- case 18b (pid namespace, lsof backend) exit=$status"
+      log "$(cat "$workdir/out")"
+      if exists held-outside && grep -q "PID namespace" "$workdir/out"; then
+        check "lsof_sweep_refuses_inside_a_pid_namespace" "yes" ""
+      else
+        check "lsof_sweep_refuses_inside_a_pid_namespace" "no" "a dir held by a process outside the sweep's PID namespace was $(exists held-outside && echo kept without the refusal || echo evicted)"
+      fi
+      kill_holders
+    fi
   else
     log "case 18 skipped: unshare -p unavailable"
   fi
 else
   log "cases 17-18 skipped: unprivileged user namespaces unavailable"
+fi
+
+# ── Case 19: the lsof backend sees every holder the /proc one does ───────
+# macOS has no /proc, so there "held" is read from lsof(8) and ps(1)
+# (scripts/lib/cargo-target-holders.sh). AH_CARGO_TARGET_HOLDERS=lsof selects
+# that backend here, with the real lsof and ps, against case 2's holders and
+# case 3's non-dumpable one: each must keep its dir, through the probe meant
+# for it, and the unheld control must still go.
+if command -v lsof >/dev/null 2>&1; then
+  new_root
+  for id in held-cwd held-fd held-mmap held-exe held-env held-argv held-flock held-nondumpable unheld; do
+    make_dir "$id"
+  done
+  (cd "$root/held-cwd/debug" && exec sleep 300) &
+  holders+=("$!")
+  (cd / && exec 7<"$root/held-fd/debug/deps/libblob.rlib" && exec sleep 300) &
+  holders+=("$!")
+  python3 -c '
+import ctypes, os, sys, time
+libc = ctypes.CDLL(None)
+libc.mmap.restype = ctypes.c_void_p
+libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+os.chdir("/")
+fd = os.open(sys.argv[1], os.O_RDONLY)
+addr = libc.mmap(None, 4096, 1, 2, fd, 0)   # PROT_READ, MAP_PRIVATE
+os.close(fd)
+assert addr not in (None, ctypes.c_void_p(-1).value)
+open(sys.argv[2], "w").close()
+time.sleep(300)
+' "$root/held-mmap/debug/deps/libblob.rlib" "$workdir/lsof-mmap-ready" &
+  holders+=("$!")
+  cp "$(readlink -f "$(command -v sleep)")" "$root/held-exe/debug/sleep"
+  (cd / && exec -a sleep "$root/held-exe/debug/sleep" 300) &
+  holders+=("$!")
+  (cd / && CARGO_TARGET_DIR="$root/held-env" exec sleep 300) &
+  holders+=("$!")
+  (cd / && exec python3 -c 'import time; time.sleep(300)' "$root/held-argv/debug/deps") &
+  holders+=("$!")
+  (cd / && exec python3 -c 'import fcntl, sys, time
+f = open(sys.argv[1]); fcntl.flock(f, fcntl.LOCK_EX); time.sleep(300)' "$root/held-flock/debug/.cargo-lock") &
+  holders+=("$!")
+  python3 -c '
+import ctypes, os, sys, time
+ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)   # PR_SET_DUMPABLE = 0
+os.chdir("/")
+open(sys.argv[2], "w").close()
+time.sleep(300)
+' "$root/held-nondumpable/debug/deps" "$workdir/lsof-nd-ready" &
+  holders+=("$!")
+  # shellcheck disable=SC2016 # evaluated later by wait_for
+  wait_for 5 '[[ -e "$workdir/lsof-mmap-ready" && -e "$workdir/lsof-nd-ready" ]]' || log "lsof-case holders never became ready"
+  sleep 0.3
+  for id in held-cwd held-fd held-mmap held-exe held-env held-argv held-flock held-nondumpable unheld; do age_dir "$id" 200; done
+
+  status="$(AH_CARGO_TARGET_HOLDERS=lsof run_sweep --cap=0 --min-idle-hours=6 "${BELOW_FLOOR[@]}")"
+  log "--- case 19 (lsof backend) exit=$status"
+  log "$(cat "$workdir/out")"
+  ok="yes"
+  detail=""
+  [[ "$status" == "0" ]] || {
+    ok="no"
+    detail="expected exit 0, got $status"
+  }
+  grep -q "holders via lsof" "$workdir/out" || {
+    ok="no"
+    detail="$detail; the run does not say it read holders through lsof"
+  }
+  for id in held-cwd held-fd held-mmap held-exe held-env held-argv held-flock held-nondumpable; do
+    exists "$id" || {
+      ok="no"
+      detail="$detail; evicted $id"
+    }
+  done
+  for pair in held-cwd:cwd held-fd:fd held-mmap:mmap held-exe:exe held-env:env held-argv:argv held-nondumpable:argv; do
+    grep -Eq "^keep +${pair%%:*} .*held: pid [0-9]+ \(.*\) ${pair#*:}\$" "$workdir/out" || {
+      ok="no"
+      detail="$detail; ${pair%%:*} was not attributed to its ${pair#*:} probe"
+    }
+  done
+  ! exists unheld || {
+    ok="no"
+    detail="$detail; the unheld control dir survived, so nothing was being evicted"
+  }
+  check "lsof_backend_keeps_every_held_dir" "$ok" "$detail"
+  kill_holders
+else
+  check "lsof_backend_keeps_every_held_dir" no "lsof is not on PATH; run this from the dev shell (just test-sweep-cargo-target)"
+fi
+
+# ── Case 20: a dir nobody has built in N days goes, cap or no cap ────────
+# #692: on gpu-server-001 a dead dir of 125 GB stayed for days, because the
+# root was under its cap (40 % of a large volume) and the volume above its
+# floor, and the cap and the floor were the only things that evicted. With
+# --max-idle-days a dir whose last write is older than that goes regardless,
+# unless it is held or current. Here the root is far under its cap and far
+# above its floor, so only the age rule can evict anything.
+new_root
+make_dir stale
+make_dir stale-held
+make_dir recent
+make_dir stale-current
+age_dir stale $((5 * 24))
+age_dir stale-held $((5 * 24))
+age_dir stale-current $((5 * 24))
+age_dir recent 30
+(cd "$root/stale-held/debug" && exec sleep 300) &
+holders+=("$!")
+sleep 0.3
+status="$(run_sweep --dry-run --cap=1T --min-idle-hours=6 --max-idle-days=3 --keep=stale-current "${ABOVE_FLOOR[@]}")"
+log "--- case 20a (age rule, dry run) exit=$status"
+log "$(cat "$workdir/out")"
+ok="yes"
+detail=""
+[[ "$status" == "0" ]] || {
+  ok="no"
+  detail="expected exit 0, got $status"
+}
+grep -Eq "^would evict +stale " "$workdir/out" || {
+  ok="no"
+  detail="$detail; the dry run does not list the stale dir"
+}
+if ! exists stale || [[ -e "$root/.lru-sweep" ]]; then
+  ok="no"
+  detail="$detail; the dry run removed or wrote something"
+fi
+status="$(run_sweep --cap=1T --min-idle-hours=6 --max-idle-days=3 --keep=stale-current "${ABOVE_FLOOR[@]}")"
+log "--- case 20b (age rule) exit=$status"
+log "$(cat "$workdir/out")"
+[[ "$status" == "0" ]] || {
+  ok="no"
+  detail="$detail; expected exit 0, got $status"
+}
+! exists stale || {
+  ok="no"
+  detail="$detail; a dir idle for 5 days survived --max-idle-days=3 under the cap"
+}
+exists stale-held || {
+  ok="no"
+  detail="$detail; evicted a held dir for its age"
+}
+exists stale-current || {
+  ok="no"
+  detail="$detail; evicted the current (--keep) dir for its age"
+}
+exists recent || {
+  ok="no"
+  detail="$detail; evicted a dir written 30 hours ago"
+}
+check "a_dir_idle_past_max_idle_days_goes_under_the_cap" "$ok" "$detail"
+kill_holders
+
+# ── Case 21: macOS's mount(8) output is read as mount points ──────────────
+# Without /proc the lsof backend finds mount points below a dir from
+# mount(8), whose format differs between macOS and Linux and whose device
+# field may contain spaces. Real lines from both systems.
+mount_points="$(
+  # shellcheck source=scripts/lib/cargo-target-holders.sh
+  . "$repo_root/scripts/lib/cargo-target-holders.sh"
+  _ah_mount_points_from_mount_output <<'MOUNTS'
+/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+devfs on /dev (devfs, local, nobrowse)
+map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)
+/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse, protect, root data)
+fuse-t:/ah on /Users/me/.cache/ah/cargo-target/dir with space/mnt (nfs, nodev, nosuid, mounted by me)
+/dev/nvme0n1p2 on /home type ext4 (rw,relatime)
+MOUNTS
+)"
+expected='/
+/dev
+/System/Volumes/Data/home
+/System/Volumes/Data
+/Users/me/.cache/ah/cargo-target/dir with space/mnt
+/home'
+if [[ "$mount_points" == "$expected" ]]; then
+  check "mount_output_is_parsed_on_both_systems" "yes" ""
+else
+  check "mount_output_is_parsed_on_both_systems" "no" "got: $(tr '\n' '|' <<<"$mount_points")"
+fi
+
+# ── Case 22: under a test hook, only a throwaway root is accepted ────────
+# A hook (AH_CARGO_TARGET_*TEST_*) runs shell code or pauses mid-sweep; it
+# means an experiment, and an experiment pointed at the real root deletes the
+# live target dirs of every session on the host. With a hook set, a root
+# outside $TMPDIR is refused and left as it was, and so is one under the
+# passwd home's ~/.cache even when $TMPDIR is the home itself. The ~/.cache
+# path used does not exist and must not come to exist.
+new_root
+make_dir guard1
+age_dir guard1 300
+guard_tmp="$workdir/tmp-subdir"
+mkdir -p "$guard_tmp"
+ok="yes"
+detail=""
+TMPDIR="$guard_tmp" AH_CARGO_TARGET_LRU_TEST_HOLD_SECONDS=0 \
+  "$sweeper" --root="$root" --cap=0 "${BELOW_FLOOR[@]}" >"$workdir/out" 2>&1
+status=$?
+log "--- case 22a (hook, root outside TMPDIR) exit=$status"
+log "$(cat "$workdir/out")"
+[[ "$status" == 2 ]] || {
+  ok="no"
+  detail="a root outside \$TMPDIR under a test hook: exit $status, not 2"
+}
+exists guard1 && [[ ! -e "$root/.lru-sweep" ]] || {
+  ok="no"
+  detail="$detail; the refused root was changed"
+}
+passwd_home="$(getent passwd "$(id -un)" | cut -d: -f6)"
+cache_root="$passwd_home/.cache/ah-lru-test-guard-$$-does-not-exist/cargo-target"
+if [[ -n "$passwd_home" && ! -e "${cache_root%/cargo-target}" ]]; then
+  TMPDIR="$passwd_home" AH_CARGO_TARGET_LRU_TEST_HOLD_SECONDS=0 \
+    "$sweeper" --root="$cache_root" --cap=0 "${BELOW_FLOOR[@]}" >"$workdir/out" 2>&1
+  status=$?
+  log "--- case 22b (hook, root under ~/.cache) exit=$status"
+  log "$(cat "$workdir/out")"
+  [[ "$status" == 2 ]] || {
+    ok="no"
+    detail="$detail; a root under ~/.cache under a test hook: exit $status, not 2"
+  }
+  [[ ! -e "${cache_root%/cargo-target}" ]] || {
+    ok="no"
+    detail="$detail; something was created under ~/.cache: ${cache_root%/cargo-target}"
+  }
+else
+  ok="no"
+  detail="$detail; no passwd home, or the probe path already exists: $cache_root"
+fi
+check "test_hooks_refuse_a_root_that_is_not_a_throwaway" "$ok" "$detail"
+
+# ── Case 23: a holder that names the old path during the rename ──────────
+# After the rename to `.evicting-<id>-<pid>`, a process that took hold of the
+# dir through its argv or its CARGO_TARGET_DIR still names `<root>/<id>`, not
+# the new name. The re-scan must count that as held and put the dir back, as
+# it does for a cwd (case 13).
+new_root
+make_dir race-argv
+make_dir race-env
+make_dir unheld
+age_dir race-argv 300
+age_dir race-env 300
+age_dir unheld 300
+# shellcheck disable=SC2016 # expanded by the hook's shell
+hook='case $AH_CARGO_TARGET_LRU_TEST_ID in
+race-argv) cd / && { setsid python3 -c "import time; time.sleep(300)" "'"$root"'/race-argv/debug/deps" </dev/null >/dev/null 2>&1 & echo $! >"'"$workdir"'/race-argv.pid"; } ;;
+race-env) cd / && { CARGO_TARGET_DIR="'"$root"'/race-env" setsid sleep 300 </dev/null >/dev/null 2>&1 & echo $! >"'"$workdir"'/race-env.pid"; } ;;
+esac'
+status="$(AH_CARGO_TARGET_LRU_TEST_BEFORE_RENAME="$hook" run_sweep --cap=0 "${BELOW_FLOOR[@]}")"
+for f in race-argv race-env; do
+  [[ -s "$workdir/$f.pid" ]] && holders+=("$(cat "$workdir/$f.pid")")
+done
+log "--- case 23 (argv/env holder during the rename) exit=$status"
+log "$(cat "$workdir/out")"
+ok="yes"
+detail=""
+for f in race-argv race-env; do
+  [[ -s "$workdir/$f.pid" ]] || {
+    ok="no"
+    detail="$detail; the rename hook never started the $f holder"
+  }
+  exists "$f" || {
+    ok="no"
+    detail="$detail; $f, held through ${f#race-} during the rename, was deleted"
+  }
+done
+! exists unheld || {
+  ok="no"
+  detail="$detail; the unheld control dir survived"
+}
+check "argv_and_env_holders_during_the_rename_restore_the_dir" "$ok" "${detail#; }"
+kill_holders
+
+# ── Case 23b: a suite's use record counts as use; the pruner's own files do not
+# scripts/run-test-suite.sh records the units a suite used in
+# `.unit-prune/used/<checkout>` (and stamps a running suite in
+# `.unit-prune/suites/`): a checkout whose suites run every day without
+# rebuilding is in use. The pruner's lock, run stamp and log say nothing.
+new_root
+make_dir suite-used
+make_dir pruner-only
+for id in suite-used pruner-only; do
+  mkdir -p "$root/$id/.unit-prune/used" "$root/$id/.unit-prune/suites"
+  : >"$root/$id/.unit-prune/used/somecheckout"
+  : >"$root/$id/.unit-prune/last-run"
+  : >"$root/$id/.unit-prune/prune.log"
+  : >"$root/$id/.unit-prune/lock"
+  find "$root/$id" -exec touch -h -d "@$(($(date +%s) - 5 * 24 * 3600))" {} +
+done
+touch "$root/suite-used/.unit-prune/used/somecheckout"
+touch "$root/pruner-only/.unit-prune/last-run" "$root/pruner-only/.unit-prune/prune.log" \
+  "$root/pruner-only/.unit-prune/lock" "$root/pruner-only/.unit-prune"
+status="$(run_sweep --cap=1T --max-idle-days=3 "${ABOVE_FLOOR[@]}")"
+log "--- case 23b (suite record) exit=$status"
+log "$(cat "$workdir/out")"
+ok="yes"
+detail=""
+exists suite-used || {
+  ok="no"
+  detail="a dir whose suite record was written now was evicted as idle"
+}
+! exists pruner-only || {
+  ok="no"
+  detail="$detail; a dir only the pruner wrote to was kept as if built"
+}
+check "a_suite_record_counts_as_use_and_the_pruners_files_do_not" "$ok" "$detail"
+
+# ── Case 23c: the guard covers the knobs that blind the sweep ─────────────
+# AH_CARGO_TARGET_LRU_PROBES=flock turns the process-holder scan off, and
+# AH_PROCESS_START_IDENTITY changes how a running suite is recognised: left
+# exported against the real root, either deletes what live processes use.
+new_root
+make_dir guard2
+age_dir guard2 300
+guard_tmp="$workdir/tmp-subdir2"
+mkdir -p "$guard_tmp"
+ok="yes"
+detail=""
+for knob in AH_CARGO_TARGET_LRU_PROBES=flock AH_PROCESS_START_IDENTITY=lstart; do
+  env TMPDIR="$guard_tmp" "$knob" "$sweeper" --root="$root" --cap=0 "${BELOW_FLOOR[@]}" >"$workdir/out" 2>&1
+  status=$?
+  log "--- case 23c ($knob) exit=$status"
+  log "$(cat "$workdir/out")"
+  [[ "$status" == 2 ]] || {
+    ok="no"
+    detail="$detail; $knob with a root outside \$TMPDIR: exit $status, not 2"
+  }
+  exists guard2 || {
+    ok="no"
+    detail="$detail; $knob: the refused root was changed"
+  }
+done
+check "the_guard_covers_the_knobs_that_blind_the_sweep" "$ok" "${detail#; }"
+
+# ── Case 24: a --target <triple> build counts as a build ──────────────────
+# Cargo writes a cross build under `<id>/<triple>/<profile>/`, one level deeper
+# than `<id>/<profile>/`. A dir built that way an hour ago, whose top two
+# levels are days old, is not idle.
+new_root
+make_dir triple
+mkdir -p "$root/triple/x86_64-unknown-linux-gnu/debug/.fingerprint" "$root/triple/x86_64-unknown-linux-gnu/debug/deps"
+# Everything 5 days old, then one build output written now: only
+# `<triple>/<profile>/deps`, at depth 3, moves.
+find "$root/triple" -exec touch -h -d "@$(($(date +%s) - 5 * 24 * 3600))" {} +
+: >"$root/triple/x86_64-unknown-linux-gnu/debug/deps/libnew-0123456789abcdef.rlib"
+make_dir stale
+age_dir stale $((5 * 24))
+status="$(run_sweep --cap=1T --max-idle-days=3 "${ABOVE_FLOOR[@]}")"
+log "--- case 24 (triple build) exit=$status"
+log "$(cat "$workdir/out")"
+ok="yes"
+detail=""
+exists triple || {
+  ok="no"
+  detail="a dir whose <triple>/<profile>/deps was written now was evicted as idle"
+}
+! exists stale || {
+  ok="no"
+  detail="$detail; the stale control dir survived"
+}
+check "a_triple_build_counts_as_a_build" "$ok" "$detail"
+
+# ── Case 25: the lsof backend keeps everything when it cannot see ─────────
+# lsof's exit status other than 0, a failing ps, and a ps that shows no
+# environment at all each leave holders unknown: the sweep must keep every
+# dir, say why, and exit non-zero. A ps that cannot name a parent must not make
+# a process "ours" (and so invisible).
+if command -v lsof >/dev/null 2>&1; then
+  real_lsof="$(command -v lsof)"
+  real_ps="$(command -v ps)"
+  fake="$workdir/fake-bin"
+  ok="yes"
+  detail=""
+  for variant in lsof-exit-1 ps-fails ps-no-env; do
+    rm -rf "$fake"
+    mkdir -p "$fake"
+    case "$variant" in
+    lsof-exit-1) printf '#!/bin/sh\n"%s" "$@"\nexit 1\n' "$real_lsof" >"$fake/lsof" ;;
+    ps-fails) printf '#!/bin/sh\nexit 1\n' >"$fake/ps" ;;
+    ps-no-env) printf '#!/bin/sh\nif [ "$1" = axeww ]; then shift; exec "%s" axww "$@"; fi\nexec "%s" "$@"\n' "$real_ps" "$real_ps" >"$fake/ps" ;;
+    esac
+    chmod +x "$fake"/*
+    new_root
+    make_dir blind
+    age_dir blind 300
+    status="$(PATH="$fake:$PATH" AH_CARGO_TARGET_HOLDERS=lsof run_sweep --cap=0 "${BELOW_FLOOR[@]}")"
+    log "--- case 25 ($variant) exit=$status"
+    log "$(cat "$workdir/out")"
+    exists blind || {
+      ok="no"
+      detail="$detail; $variant: evicted a dir although holders could not be read"
+    }
+    [[ "$status" != 0 ]] || {
+      ok="no"
+      detail="$detail; $variant: exit 0, as if there had been nothing to do"
+    }
+    grep -q "keeping everything" "$workdir/out" || {
+      ok="no"
+      detail="$detail; $variant: the run does not say it kept everything"
+    }
+  done
+  check "lsof_backend_keeps_everything_when_it_cannot_see" "$ok" "${detail#; }"
+
+  rm -rf "$fake"
+  mkdir -p "$fake"
+  printf '#!/bin/sh\necho "  not-a-pid"\n' >"$fake/ps"
+  chmod +x "$fake/ps"
+  if (
+    PATH="$fake:$PATH"
+    AH_CARGO_TARGET_HOLDERS=lsof
+    # shellcheck source=scripts/lib/cargo-target-holders.sh
+    . "$repo_root/scripts/lib/cargo-target-holders.sh"
+    ah_holder_is_ours 999999
+  ); then
+    check "a_process_without_a_readable_parent_is_not_ours" "no" "ah_holder_is_ours treats an unreadable ppid as the caller's own"
+  else
+    check "a_process_without_a_readable_parent_is_not_ours" "yes" ""
+  fi
+else
+  check "lsof_backend_keeps_everything_when_it_cannot_see" no "lsof is not on PATH; run this from the dev shell"
 fi
 
 # ── Result ────────────────────────────────────────────────────────────────
