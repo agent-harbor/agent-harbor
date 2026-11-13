@@ -3,12 +3,20 @@
 
 * Issue
   :PROPERTIES:
-  :status: lint, webui, both devshells and two deploys GREEN on e184414df9;
-           five tree defects FIXED here (stale hash + guard, the suite's
-           database bound, the inherited SKIP, BOTH contract readers of the
-           renamed hash map, and macOS's /bin/sh in the OTel passthrough test),
-           plus three macOS defects and one hook-wrapper defect; Build package
-           on macOS is m3's disk, Rust tests on Linux is the contended runner
+  :status: On e58116457f five of ten are GREEN (lint, webui, both devshells,
+           Deploy Docs) and the two fixes aimed at this head both LANDED
+           GREEN: the ah-migrate contract passed AND the nix rebuild behind it
+           passed for the first time, and the macOS Rust-tests leg passed. All
+           five remaining reds have causes, and four of them are ONE cause:
+           both binary caches were unreachable from both runner pools for
+           hours (20s timeouts, zero bytes, then "substituter is disabled"),
+           so macOS could not realise its vendor dir, Linux rebuilt the whole
+           workspace from source and was OOM-killed compiling ah-server after
+           3h37m, and the three deploy jobs spent 48 of their 60-minute
+           budget building the devShell and were cancelled on the timeout.
+           Both caches answer in under a second again. "Rust tests on Linux
+           is the contended runner" is WITHDRAWN -- it is two fixtures
+           depending on developer machine state; see the Rust-tests ledger
   :gate: lint, Build package (both), Rust tests, Deploy WebUI (required on dev)
   :END:
 
@@ -590,3 +598,121 @@
   passes *both* questions -- one injection would not kill and one dyld would
   not ignore -- and if the host has none, the failure says that instead of "the
   command-trace bridge runs".
+
+* The third head, e58116457f: five green, and four of five reds are one outage
+
+  The two fixes this head carried for the gate both did what they were for.
+  =Build package | x86_64-linux= reached and passed *both* halves of the
+  reproducibility step -- the second of which had never been reached before:
+
+  : 07:46:25  PASS: ah-migrate reproducibility contract
+  : 08:18:32  PASS: ah-migrate rebuilt with identical NAR identity
+
+  and =Rust tests | aarch64-darwin= passed outright, which is the =/bin/sh=
+  routing fix measured in CI.
+
+  | required check                    | verdict                                      |
+  |-----------------------------------+----------------------------------------------|
+  | =lint=                            | GREEN                                        |
+  | =webui=                           | GREEN                                        |
+  | =Build devshell | x86_64-linux=     | GREEN                                        |
+  | =Build devshell | aarch64-darwin=   | GREEN                                        |
+  | =Deploy Docs site=                | GREEN                                        |
+  | =Build package | aarch64-darwin=    | cache unreachable: vendor dir unrealisable   |
+  | =Build package | x86_64-linux=      | cache unreachable: world rebuild, then OOM   |
+  | =Deploy WebUI=                    | cache unreachable: 60-minute job timeout     |
+  | =Deploy Website=                  | same                                         |
+  | =Rust tests=                      | two Linux fixtures (own ledger); macOS GREEN |
+
+  A note on reading the gate: the watch script reported =lint= as =failure=
+  in its final block while =gh pr view --json statusCheckRollup= reported
+  SUCCESS. The rollup is authoritative. =/commits/<sha>/check-runs= defaults
+  to =filter=latest= but a watcher that samples it can still capture a
+  superseded attempt; this is the second time in this campaign that trap has
+  produced a false red in my own notes.
+
+** One outage, four red checks
+
+  Both substituters stopped answering, from *both* runner pools, over the same
+  window. On the macOS leg:
+
+  : warning: unable to download 'https://cache.nixos.org/<...>.narinfo':
+  :   Timeout was reached (28) Operation timed out after 20002 milliseconds
+  :   with 0 bytes received; retrying in 644 ms (attempt 4/5)
+  : error: substituter 'https://cache.metacraft-labs.com/...' is disabled
+  : error: substituter 'https://cache.nixos.org' is disabled
+  : error: path '<...>-crate-uuid-1.23.3.tar.gz' is required, but there is no
+  :   substituter that can build it
+  : error: Cannot build '<...>-cargo-vendor-dir.drv'
+
+  Nix retries five times and then *disables* a substituter for the rest of the
+  evaluation, so a transient stall becomes a hard "no substituter can build
+  it" for every path after it. That is the whole macOS failure: not disk this
+  time (the earlier two were), and nothing in the tree.
+
+  With no cache, the Linux leg built the entire Rust workspace inside the nix
+  sandbox and was killed:
+
+  : 10:01:57  agent-harbor-cli>    Compiling ah-server v0.6.17
+  : 10:02:14  [ERROR] Nix build failed for .#packages.x86_64-linux.agent-harbor
+  : 10:02:14  ##[error]Process completed with exit code 137
+
+  137 is SIGKILL. The job had run 3h37m by then, on an ephemeral =garm=
+  runner, and =ah-server= is the heaviest crate in the workspace.
+
+  The three =deploy-site= jobs each ran exactly 60 minutes and were cancelled
+  on the job timeout. 48 of those minutes were the devShell, and almost all of
+  that was fetching the pinned agent-version matrix as uncached fixed-output
+  derivations -- =claude-code-2.1.140= through =2.1.312=, =codex-*-musl.tar.gz=
+  and the rest, dozens of them, one download each. =Deploy Docs site= shares
+  the workflow and finished in 3m33s because it never activates that devShell.
+  So the deploy jobs carry a ~48-minute tax against a 60-minute budget
+  whenever the cache misses: they are not slow, they are one stall away from
+  the wall. That is the durable fix this campaign keeps naming and still owes
+  the operator, together with =attic watch-store= on the macOS runners.
+
+  Both caches answer in under a second from a workstation again
+  (=cache.nixos.org= 200 in 0.04s; the Attic cache 401/404 in under 1s, which
+  is auth and absence, not a stall), so these four are re-runnable rather than
+  tree defects.
+
+** Why =lean= did not make the deploy jobs cheap: the shellHook forces the matrix
+
+  =reusable-deploy-site.yml= already asks for the lean devShell, and the log
+  confirms it resolves (=Resolved devShell flake ref: '.#lean'=,
+  =nix print-dev-env ".#lean"=). It still took 48 minutes, and the reason is
+  not the package list.
+
+  =devShells.lean= takes =buildInputs = corePackages= -- correctly dropping the
+  editors, terminal emulators, video and GUI test tools -- but its
+  =shellHook = mkDevShellHook "lean development environment"= is the *same*
+  hook the default shell gets, and that hook interpolates =agentVersionsEnv=
+  (nix/devshell.nix:940):
+
+  : export AH_INSTALLED_CLAUDE_CODE_VERSIONS="${mkAgentVersionsPathList claude-code-versions agentVersions.claude-code}"
+  : export AH_INSTALLED_CODEX_VERSIONS="${mkAgentVersionsPathList codex-versions agentVersions.codex}"
+
+  Those are store paths in a string, so every pinned version is *realised* to
+  evaluate the hook, whether or not it is in =buildInputs=. The authors knew
+  the mechanism -- the comment above it (nix/devshell.nix:103) explains that
+  the rolling-window agents are deliberately left out because "emitting them
+  here would download gigabytes of agent binaries on every =nix develop=" --
+  but claude-code and codex each still pin dozens of versions, and the deploy
+  log is exactly that list going by:
+
+  : claude-code-2.1.140 ... claude-code-2.1.312, windsurf-2.1.32,
+  : codex-x86_64-unknown-linux-musl.tar.gz,
+  : codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz
+
+  So the shell introduced to make these three required checks cheap pays the
+  full agent-matrix cost at entry, and a job that only runs =yarn install=, a
+  site build and a Cloudflare upload needs neither variable.
+
+  The fix is to parameterise =mkDevShellHook= so =lean= omits
+  =agentVersionsEnv=, which is a devShell-composition change wanting a CI run
+  of its own. It is NOT made on this promotion cut: with both caches answering
+  again the deploy jobs substitute rather than build (the comment in the
+  workflow measures warm persistent runners at 4-9 minutes), so this is a
+  standing cost and a resilience bug rather than this gate's blocker, and the
+  cut takes stabilization fixes only. Filed here for =agents=, with the
+  measurement that justifies it.

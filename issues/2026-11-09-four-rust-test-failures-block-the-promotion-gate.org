@@ -3,13 +3,19 @@
 
 * Issue
   :PROPERTIES:
-  :status: TWO test defects FIXED here; the Linux shard draws a different
-           failing set every run and has not been green since 2026-11-04, so
-           the cause is capacity -- and the four cells of the current head were
-           in no nextest resource group at all, which IS fixed here; the
-           config's own detector of ungrouped PTY suites is itself red about
-           four MORE of them and the gate has not been running it; one
-           host-induced; the rest already filed elsewhere
+  :status: SOLVED. The macOS leg is GREEN (the /bin/sh fix). The Linux leg's
+           four failures are NOT capacity, and the "different set every run"
+           claim below is WITHDRAWN: the junit shows the same four cells with
+           the same durations on two consecutive heads. Both causes are the
+           fixtures depending on the developer's own machine state, proved
+           red->green on the runner account itself: =recorder_daemon_channel=
+           set HOME without =_AH_TEST_HOME=, so a --home-isolation host launch
+           resolved the passwd home (/var/empty on a runner) and died
+           creating the native session root; =unsandboxed_process_tree.py=
+           launches --non-interactive with no credential at all, which
+           Claude Code's auth preflight refuses. Both FIXED here. The
+           ungrouped-PTY detector is still red and still never runs in the
+           gate -- unchanged by this, and recorded below
   :gate: Rust tests (required on dev)
   :END:
 
@@ -160,7 +166,7 @@
   defects are fixed and the remaining Rust-test failures are either host-induced
   or already owned elsewhere* -- not that the gate is one push away.
 
-* The evidence that settles it: the Linux shard draws a different set every run
+* WITHDRAWN: "the Linux shard draws a different set every run"
 
   On e184414df9 the Linux shard failed with the *same four* tests as a9e5c3362f
   -- which looked, for a moment, like a deterministic tree failure worth
@@ -190,6 +196,105 @@
   assertion rewrites. Converting more of these to orderings is still worth
   doing where the assertion really is measuring the host (this campaign has
   converted four of eight), but it cannot be the plan for the gate.
+
+* What the Linux four actually were, and how each was proved
+
+  The section above is wrong, and it is wrong in the direction that costs the
+  most: it read a varying failure set off runs that were *cancelled* at
+  different points, concluded capacity, and spent a nextest resource group on
+  it (=dc80af2c7e=). The grouping is harmless -- both binaries do launch whole
+  =ah= sessions and fit the pool's description -- but it fixed nothing, and the
+  junit says so plainly. Comparing the uploaded =nextest/single/junit.xml= of
+  the two consecutive heads:
+
+  | head        | single cases | failures                                  |
+  |-------------+--------------+-------------------------------------------|
+  | e184414df9  |           77 | the same four, 120.066/120.050/120.076/65.180 |
+  | e58116457f  |           77 | the same four, 120.053/120.077/120.101/65.445 |
+
+  The same four cells, to within a few tens of milliseconds, before and after
+  the grouping. A contended host does not draw the same four twice; a
+  deterministic precondition does.
+
+  Absence of a test from a nextest log means "passed or did not run", so the
+  junit is the only honest source. =nextest= prints failures and slow tests
+  and nothing else.
+
+** Both causes are the fixture depending on the developer's own machine
+
+  Neither is a product defect. Both are fixtures that silently require
+  something a developer's workstation has and a service account does not, and
+  both discard the message that says so.
+
+*** =recorder_daemon_channel=: HOME set, =_AH_TEST_HOME= forgotten
+
+  The three failing cells are exactly the launches that pass
+  =--home-isolation host=; every launch in the binary without it passes. That
+  mode resolves its home through =ah_core::resolve_real_user_home()=, which
+  reads the *password-database* entry and deliberately not =HOME= -- the
+  resolver's own comment explains why (a Windows registry read that env
+  cannot reach, and Claude Code's own sandbox rewriting =HOME=) and names
+  =_AH_TEST_HOME= as the override a test is meant to use.
+  =crates/ah-cli/tests/common/scratch_home.rs= states the same contract, and
+  its sibling e2e tests always set the pair together.
+
+  This fixture set =HOME= to its tempdir and left =_AH_TEST_HOME= unset. So
+  the launch created the agent's native session root under whatever the
+  account's passwd home was: on a developer's machine =~/.claude/projects=,
+  which is both why it passed there and an instance of the very pollution
+  that resolver warns about; on =gpu-server-001-agent-harbor-002=, whose
+  passwd home is =/var/empty=, it could not, and the launch failed before the
+  agent was spawned.
+
+  Proved on the runner account itself, with that run's own =ah= binary:
+
+  : $ sudo -u github-runner-agent-harbor-002 ... ah claude \
+  :     --fs-snapshots disable --home-isolation host --no-sandbox ...
+  : Error: prepare isolated native session-file watcher
+  : Caused by:
+  :     create native session root /var/empty/.claude/projects:
+  :     Operation not permitted (os error 1)
+
+  and with =_AH_TEST_HOME= pointing at the fixture root, the same command on
+  the same account started the agent and wrote its session id. That one line
+  is the fix.
+
+*** =unsandboxed_process_tree.py=: a --non-interactive launch with no credential
+
+  The =native= cell fails and the =acp= cell passes, from one fixture. The
+  native launch is =--non-interactive=, and Claude Code's authentication
+  preflight refuses such a launch when it can find no credential anywhere --
+  no API key, no auth in the environment, no login in the home it is about to
+  use, no stored setup token (=ah_agents::claude=). That refusal is correct
+  product behaviour and is not weakened here.
+
+  The vendor the fixture would start is its own Python stand-in, which never
+  reaches Anthropic, but the preflight runs before the vendor is spawned. So
+  the fixture passed on any host carrying a developer's Claude login and
+  failed on a runner carrying none. Proved on the runner account both ways:
+  without a key, =Credential copy failed: No Claude authentication found for
+  non-interactive run= -- the gate's failure verbatim; with a stand-in
+  =ANTHROPIC_API_KEY=, the agent launched. A stand-in key in the fixture's
+  environment is the fix.
+
+** Why this took a host visit, and what it says about the fixtures
+
+  Neither cause was visible from CI. =recorder_daemon_channel= launches with
+  =stdout(Stdio::null()).stderr(Stdio::null())=, and the log its panic names
+  is =AH_LOG_FILE= -- what =ah= writes once already running, which is empty
+  on a launch that dies before that. The process-tree fixture does print its
+  child's output, but the refusal landed in the detached run's own log under
+  =CARGO_TARGET_TMPDIR=, which CI does not upload. Both failures therefore
+  reported only that the agent had not started.
+
+  The diagnosis came from reading the runner's retained logs directly on
+  =gpu-server-001= and then re-running that build's own =ah= binary as the
+  runner account. Upstream =agents= has since routed these fixtures' child
+  output through =ah-process-output= (=b191507c89=, "integration tests collect
+  child output through ah-process-output"), which is the right direction and
+  would have shortened this; it is not on the promotion cut and is not
+  cherry-picked here, because the two one-line fixes above are what the gate
+  needs and the cut takes stabilization fixes only.
 
 * A smaller finding: this fixture cannot report why a launch failed
 
