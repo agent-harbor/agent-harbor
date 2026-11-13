@@ -297,6 +297,37 @@ the premise of an in-flight worker session, the Manager can halt the task or rew
 the session to a clean checkpoint (`ah session rewind`) and inject the updated
 context rather than letting the worker continue on a dead branch.
 
+### FM-AREQ32: The proxy holds a Manager session's journal feed and forwards only its forks' real turns
+
+Operator requirement (2026-11-13), verbatim: "the novelty of this task is about the
+selective forwarding to the upstream provider while the proxy takes control of the
+journal processing session", and "there should be no difference between using a local
+instance of the LLM proxy and a remote one. The difference is only about where the
+connection goes to."
+
+Stated as an outcome: a running Manager baseline session is fed Manager Journal entries
+as turns that the LLM API proxy answers itself with fixed replies, so the baseline's
+conversation holds only the journal and those replies. Its forks' own turns are
+forwarded to the provider carrying that prefix. Local and remote proxy behave alike,
+and a fork's usage, cache reads and writes included, is recorded either way.
+Rationale: feeding then costs no tokens and no model reasoning moves the baseline, and
+every fork can read one provider cache. Observed (☐ not yet): the live runs of
+§ How a Manager Session Is Made report, per fork, the cache-read share of its first
+request, through a local and through the remote proxy.
+
+### FM-AREQ33: Manager forks can run in an agent's terminal UI
+
+Operator requirement (2026-11-13), verbatim: "I hope that we'll be able to drive the
+fork creation even in TUI mode (non-ACP) as I hope our multiplexer-like interface will
+visualize the TUI behind each fork."
+
+Stated as an outcome: where the Manager's baseline runs in its agent's TUI, a fork is a
+TUI of its own that the multiplexer shows, not only an ACP session. Observed (☐ not
+yet): per agent, a fork started from a TUI baseline appears as a multiplexer pane and
+its first request's prefix is recorded in the fork matrix
+([Persistent Agents → How a fork is made](Persistent-Agents.md#how-a-fork-is-made),
+item 3).
+
 ## Manager Roles
 
 ☐ Proposed (2026-10-21). In field use, one manager spread over about forty sessions
@@ -2138,8 +2169,13 @@ The proxy checks or normalizes the prefix of A's or B's requests. Examples:
 
 ### Operator rulings for the evaluation (2026-11-13)
 
+The binding statements are `FM-AREQ32` and `FM-AREQ33`; this list says what they mean
+for the evaluation.
+
 - **The proxy's place does not matter.** A local proxy instance and the
-  remote one behave the same; they differ only in where the connection goes.
+  remote one behave the same; they differ only in where the connection goes
+  ([Unified-Capture-Path.md, UCP-AREQ1](Unified-Capture-Path.md#ucp-areq1-local-and-remote-mode-capture-an-agents-provider-traffic-the-same-way),
+  planned, not yet implemented).
   Option E's feed stage (answer a marked feed turn, forward every other
   request) is therefore part of the proxy itself, available in every proxy
   mode, and the live runs read each request's usage from the `llm_usage`
@@ -2151,7 +2187,9 @@ The proxy checks or normalizes the prefix of A's or B's requests. Examples:
   baseline and its forks stay on one account, since the cache is per account.
 - **Forks are wanted in TUI mode too.** The Manager's forks should be
   drivable when the agent runs in its terminal UI, not only over ACP, so that
-  the multiplexer can show the TUI behind each fork. For each agent, the
+  the multiplexer can show the TUI behind each fork
+  ([Persistent Agents → How a fork is made](Persistent-Agents.md#how-a-fork-is-made),
+  item 3). For each agent, the
   evaluation records whether its TUI can make an in-process fork (a slash
   command or the agent's own control surface) and whether the TUI's fork
   reproduces the prefix as its ACP or process fork does.

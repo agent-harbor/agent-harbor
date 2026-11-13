@@ -24,6 +24,39 @@ monitor cannot see has no stall detected at all. Observed:
 `test_an_acp_agent_s_commands_are_monitored_in_the_rest_shape`
 (`crates/ah-cli/tests/live_anti_halting_record.rs`) pass on macOS 26.5.1 with SIP enabled.
 
+<!-- cspell:ignore termintes -->
+<!-- (verbatim operator quote below) -->
+
+#### AAH-AREQ2: A stalled command is reported through `ah agent monitor`, and interrupted only as a last resort `[status:approved]`
+
+Operator requirement (2026-11-13), verbatim: "If the agent has installed a native timeout, but
+can't process monitor events during foreground command execution, we deliver the monitor event
+and wait for the native timeout to kick in. If it doesn't kick in (a bug in the third-party agent
+that I think I've seen every now and then, we can have a late timer that termintes the command
+like we do in the fallback). if the third party agent delivers monitor events while waiting for
+foreground commands, there is not need to interrupt. If there is no monitor support, we use our
+fallback method".
+
+Stated as an outcome: a stall is delivered through `ah agent monitor` whenever the session has
+one. A foreground command is taken over only when the session has no monitor, or when the agent's
+own foreground timeout should have fired and did not. Rationale: a takeover replaces the tool
+result the agent waits for, and cuts off a misclassified healthy command. Observed (☐ not yet):
+a Claude Code session whose foreground command stalls gets the stall on its monitor, and the
+command is backgrounded by Claude Code's own timeout, not by Agent Harbor. Design:
+§ "Interrupt only as a last resort".
+
+#### AAH-AREQ3: A process tree that is working is never concluded hung `[status:approved]`
+
+Operator requirement (2026-11-13), choosing to specify the fix of the misclassification of a
+`cargo` build with eight compilers running as `deadlock`.
+
+Stated as an outcome: while any process of a command's tree gains CPU time or writes file bytes,
+the command is not concluded stalled, and in particular not `deadlock`, whatever its own threads
+wait on and however large the tree. Observed (☐ not yet): a `nix develop -c just …` build with
+output redirected to files runs to completion without an `[AH-ANTI-HALT]` takeover. Design:
+§ "A parent waiting on working descendants is never the hang"; the defect is recorded in
+`issues/2026-11-03-anti-halt-treats-long-silent-builds-and-recordings-as-hung-and-kills-them.org`.
+
 ### Safety Invariants
 
 The anti-halting system is critical infrastructure. A bug in hang detection or recovery must never cause the system itself to hang or crash. All implementations MUST adhere to these invariants:
@@ -653,8 +686,8 @@ stacks, `sock_diag`), and on other platforms one that answers `UnsupportedPlatfo
     for the reason a progress-aware diagnosis never stops at L0 it does not stop at L1 on
     confidence either: it goes on to L2, whose sample spans more, unless the incident's hard cap
     is spent.
-- ☐ **A parent waiting on working descendants is never the hang** (operator decision,
-  2026-11-13; the defect is
+- ☐ **A parent waiting on working descendants is never the hang** (`AAH-AREQ3`,
+  operator decision, 2026-11-13; the defect is
   [`issues/2026-11-03-anti-halt-treats-long-silent-builds-and-recordings-as-hung-and-kills-them.org`](../issues/2026-11-03-anti-halt-treats-long-silent-builds-and-recordings-as-hung-and-kills-them.org)).
   A process whose threads are blocked while its own descendants work, such as a shell in
   `wait4`, `make`, `just`, or `cargo` with its worker threads parked in `futex` waits for
@@ -1768,6 +1801,8 @@ Agent Harbor bootstraps `ah agent monitor` at session start via the proxy's firs
 The same capability record (`NotificationCapability::acts_during_foreground_command`, `crates/ah-agents/src/notification_capability/capability.rs`) states whether the agent can receive and act on `ah agent monitor` output **while a foreground command is in flight**. For Claude Code it cannot: monitor events wait until the running tool batch returns. Until 2026-11-13, `mode = "auto"` therefore resolved a hung foreground command in a Claude Code session, and in any session whose agent has no verified stream tool, to `auto_background`; the next section replaces that rule.
 
 #### Interrupt only as a last resort (operator decision, 2026-11-13)
+
+_Serves: `AAH-AREQ2`._
 
 ☐ Not yet implemented. Taking a foreground command over (`auto_background`) replaces the
 agent's tool result and interrupts work the agent is waiting for. A misclassified, healthy

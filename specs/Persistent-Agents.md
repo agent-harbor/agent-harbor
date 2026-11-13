@@ -121,7 +121,17 @@ prompt cache is read rather than rewritten. Per agent, in order of preference:
    native session file ending at the fork point and launches the agent over it,
    without restoring a filesystem snapshot. It covers agents that keep one
    native session file per session ID — Claude Code, Gemini CLI and Qwen Code.
-3. Driving a fork through an agent's terminal UI is not used.
+3. ~~Driving a fork through an agent's terminal UI is not used.~~ ☐ Replaced by
+   the operator's decision of 2026-11-13: forks are wanted **in TUI mode too**,
+   so that the multiplexer shows the terminal UI behind each fork. Where the
+   parent runs in its TUI, the fork is a new TUI process started on the forked
+   session, through the agent's own fork entry point where it has one: Claude
+   Code `claude --resume <id> --fork-session`, Codex `codex fork <id>`, agy
+   `ForkConversation` on its language server then `agy --conversation <new id>`.
+   Typing a fork command into the parent's own TUI is still not used, since it
+   would change what the parent shows. Which of these reproduce the parent's
+   prefix is measured as for the other mechanisms
+   ([Manager Agent → How a Manager Session Is Made](Manager-Agent.md#how-a-manager-session-is-made-candidates-under-evaluation)).
 
 When the parent's running agent cannot fork in place — an ACP agent that
 neither advertises nor serves `session/fork` — the fallback depends on the agent

@@ -1172,6 +1172,40 @@ synthesized turn is reported as provider output, as an LLM API call, or as model
 tool use. The ledger holds only what Agent Harbor wrote, never request content,
 so it is kept under every session trust class.
 
+### Journal-feed turns (Manager option E)
+
+_Serves: [`FM-AREQ32`](Manager-Agent.md#fm-areq32-the-proxy-holds-a-manager-sessions-journal-feed-and-forwards-only-its-forks-real-turns)._
+
+☐ Proposed (operator design, 2026-11-13; under evaluation in
+[Manager Agent → How a Manager Session Is Made](Manager-Agent.md#how-a-manager-session-is-made-candidates-under-evaluation),
+option E). A Manager **baseline** session is fed each Manager Journal entry as a
+turn, and the proxy answers that turn itself with one fixed reply, without
+calling the provider. The baseline's conversation is thereby the journal and
+fixed replies only, and its in-process forks, whose requests the proxy
+forwards, all carry that prefix. The stage is part of the proxy in every mode,
+local or remote, which differ only in where a forwarded request goes
+([Unified-Capture-Path.md, UCP-AREQ1](Unified-Capture-Path.md#ucp-areq1-local-and-remote-mode-capture-an-agents-provider-traffic-the-same-way)).
+
+- **What is answered.** A request whose **last** user message begins with the
+  feed marker of a session the server has made a Manager baseline. Earlier feed
+  messages are in every later request, including every fork's, so the marker is
+  read from the last user message only, and a request whose last item is a tool
+  result or a fork's question is forwarded.
+- **The reply** is fixed bytes per wire format: plain assistant text, no tool
+  use, no thinking. It is recorded in the synthesized-turn ledger like the
+  monitor bootstrap, with `origin: agent_harbor_synthesized`.
+- **Unlike the bootstrap, a feed turn is not folded out of later requests.**
+  The fork's requests must reach the provider carrying the fed entries and
+  their fixed replies, so the provider sees an assistant turn the model did not
+  write. This is the point of the design. It is the one place where Agent Harbor
+  bytes stand as an assistant turn in an upstream request, and the ledger is how
+  the request audit tells them from the model's own.
+- **Cache warming, optional.** Feed turns write no provider cache. A variant
+  forwards a feed request with `max_tokens: 1` so that the provider writes the
+  cache at that point, discards the provider's output and returns the fixed
+  reply. It costs one cache write of the entry and keeps Anthropic's 20-block
+  lookback within reach of the next fork.
+
 ### Injected notes
 
 The Active Proxy also **adds** to provider output: the `proxy-inject` delivery
