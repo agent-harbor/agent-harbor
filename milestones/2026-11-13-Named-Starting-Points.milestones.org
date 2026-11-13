@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: WA3 (in the workspace campaign file) is the first prerequisite and is driven by this campaign on nixos-ci-bare-003; NSP1 follows it. NSP9 starts at once on nixos-ci-bare-001. The Reprobuild-side milestones RBC1 to RBC6 (reprobuild-specs, =Cache-Sharing-And-Bundles.milestones.org=) run on nixos-ci-bare-001 (RBC6 on m3) and unblock NSP7 and NSP8.
   :last_updated: 2026-11-13
-  :current_milestone: NSP1
+  :current_milestone: WA3 (in progress on nixos-ci-bare-003, started 2026-11-13), then NSP1
   :executive_summary: Named starting points built from a workspace or a subset of one, prepared and kept current by Agent Harbor from a definition and a declared cache algebra (composable per-repository caches, or whole-workspace only); sessions contract a starting point, caches included, for focus or to admit agents that could not otherwise work in it; image-less targets receive bundles. Local work (real local filesystems, local VMs, containers and cloud-API mocks) comes before real AWS launches.
   :END:
 
