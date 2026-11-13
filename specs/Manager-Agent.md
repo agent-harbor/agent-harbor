@@ -694,10 +694,26 @@ they define the prefix each must produce.
    appended to the journal part as unified diff hunks in the order they were made
    (`[WORKSPACE-INDEX-DELTA]`, `[MANAGER-BEHAVIOR-DELTA]`), rather than rewriting
    parts 3 and 4 in place. The rolling restart folds them into parts 3 and 4.
+   Edits made before the journal's first entry are folded from the start: until
+   there is an entry no journal part's cache depends on them, and folding them puts
+   the files in parts 3 and 4 rather than as creation diffs in part 6.
 7. What changes on every spawn, after the seed and outside the shared prefix:
    `standing-state.org`, which is rewritten in place, and the event's own prompt
    (the evaluation prompt, the operator's message, the wake or the distillation
    step).
+
+☐ Proposed, for the operator: **how the journal is read** (implemented in
+`crates/ah-manager-agent/src/seed_source.rs`; the seed itself in `seed.rs`). The
+commits that touch the Manager context are walked oldest first
+(`git rev-list --reverse --topo-order`, the same on every host sharing the
+history). Each yields the entries it added, by path, then its edit to the Workspace
+Index, then its edits to the Behavior Files in part 3's order. Uncommitted work
+follows: new entries by file name, then the working tree's edits to the index and
+the Behavior Files. An entry is copied as the commit that added it holds it, so an
+edit the append-only rule forbids cannot rewrite a cached prefix. An entry is a file
+at `<manager-journal-dir>/<YYYY>/<MM>/*.org`; `standing-state.org` is not one. The
+Manager context is what git sees: tracked files and the uncommitted work
+`git status` lists, ignored files excepted.
 
 **Append-only.** An entry, once written, is never edited: a correction is a new
 entry that names the one it corrects. ☐ Proposed: `ah lint` refuses an edit to a
@@ -761,11 +777,17 @@ prefix; at a restart the next spawn pays one uncached read of the new seed.
    prefix too, a cache reset that moves no baseline: the next spawn pays one
    uncached read of the same seed, and the restart point stays where the journal
    puts it.
-2. **The new baseline.** The server re-reads the Workspace Index and the Behavior
-   Files from disk, folding their deltas in, and moves the baseline to the oldest
-   entry such that the entries from it on fit in `manager-journal-retain-tokens`
-   (default `20000`, half the window). The new seed is parts 1 to 4 as they are now,
-   then the journal from the new baseline, with no deltas yet.
+2. **The new baseline.** The journal is replayed item by item (an entry or a
+   delta), and the restart happens at the item that takes the journal part past
+   the window. Every delta up to and including that item is folded into parts 3
+   and 4, which become each file as it was after its last folded delta. The
+   baseline moves to the oldest entry such that the entries from it on fit in
+   `manager-journal-retain-tokens` (default `20000`, half the window); when even
+   the newest entry does not fit, no entry is kept, and it is reachable as in
+   item 5. The new seed is parts 1 and 2, parts 3 and 4 as folded, then the kept
+   entries, then every item after the restart's. The baseline never moves back:
+   an entry that left did not fit the retain budget with the entries after it,
+   and they are all still there.
 3. **How often.** Retaining half the window leaves the other half for new entries,
    so a restart comes once per about 20000 tokens of new journal: with entries of
    2 to 6 lines (FM-AREQ26), every 100 to 200 entries. Edits to the index or the
