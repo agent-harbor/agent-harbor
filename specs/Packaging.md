@@ -99,6 +99,32 @@ Not in the table, and outside [PKG-AREQ1](#pkg-areq1-every-public-channel-serves
 until this spec adds them: the Docker image (`ghcr.io/agent-harbor/agent-harbor`) and
 the Nix flake of the product repository.
 
+### Channel probe
+
+`scripts/check-public-channels.sh [<version>]` implements the "Version read from"
+column and prints one line per channel in the order above:
+`<channel> | <version found> | <source URL> | <status>`. It reads every channel
+anonymously, exits non-zero when any channel is not current, and its default
+`<version>` is the highest `vX.Y.Z` tag of the product repository (read with the
+caller's git access, never from a channel, so a lagging channel cannot redefine
+"latest"). Status is `OK`, `LAGS` (another version, or the expected one is
+missing), `UNREADABLE` (not readable anonymously: a 404 counts) or `MACOS`
+([PKG-AREQ4](#pkg-areq4-macos-releases-are-apple-silicon-only-and-every-channel-says-so-statusproposed)
+is violated). Where the table is silent the probe decides as follows:
+
+- A package repository (channels 4 to 7) counts each package at its highest
+  version, because that is what a package manager installs, and reports `LAGS`
+  when any package, not only `agent-harbor-cli`, is not at the expected version.
+- A `latest` alias on `downloads.agent-harbor.com` is current when its `etag`
+  (else its `content-length`) equals that of the versioned file.
+- The Homebrew tap is reported as three lines: the latest release, the formula
+  and the cask. The install script is current when its default macOS DMG alias
+  is current and its baked-in `aarch64-darwin` Nix store path names the expected
+  version.
+- The website is read through the `releasesUrl` link target. It is `UNREADABLE`
+  while that target answers 404 anonymously, and `MACOS` while its page does not
+  say Apple Silicon.
+
 ### Observed state (2026-11-12)
 
 What was true when this section was written, from the repository and by anonymous
