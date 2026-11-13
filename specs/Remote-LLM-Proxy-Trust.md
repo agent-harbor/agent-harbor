@@ -131,6 +131,40 @@ receives a certificate `ah` already verified against the report and pins by
 fingerprint, re-checks the same structure with the certificate's own extra
 names as the declared ones.
 
+## Two proxies: tokens, CAs and secrets
+
+_Serves: [RLP-AREQ12](Remote-LLM-Proxy.md#rlp-areq12-failure-is-detected-quickly-the-return-is-calm-and-no-secret-moves-by-hand)._
+☐ Proposed 2026-11-13; waits for the operator's approval.
+
+- **One CA per proxy.** Each proxy generates its own CA and its key stays on
+  its host (RLP-AREQ3). The fallback never receives the primary's key, and a
+  device trusts each proxy's CA separately; a device's configuration pins one
+  fingerprint per proxy, and the hub's report carries one per proxy.
+- **One token per device, vouched for by the hub.** The device token is
+  introspected by whichever proxy it reaches, at the hub that issued it, so
+  the same token works on both. With the hub down each proxy answers from the
+  last good introspection (Q117), as it does today. Not possible with the hub
+  down: issuing a token to a new device, enrolling a device, and revoking a
+  token (a token already accepted stays accepted until the hub answers).
+  A fleet therefore issues every device's token while the hub is up, which
+  `ah servers proxy register` already does at provisioning.
+- **One service secret per proxy.** Each proxy registers itself with its own
+  `ahps_` service token (the hub's `PUT /api/v1/llm-proxy/registration`), so
+  revoking one proxy's does not silence the other. The registration is keyed
+  by proxy name and `GET /api/v1/llm-proxy/registration` answers every
+  proxy's report, the single-proxy answer staying the first entry. How the
+  hub keys its rows today (`ProxyRegistrationRow`,
+  `crates/ah-rest-server/src/handlers/llm_proxy.rs`) is the first thing HA-M1
+  reads; a change to a single-row key is a migration, and says so.
+- **Proxies do not talk to each other.** There is no replication, gossip or
+  shared lock between them, so a second proxy adds no trust edge between two
+  hosts that hold logins.
+- **Secrets are deployed declaratively.** The service tokens and the vault
+  passphrase of each proxy are agenix secrets in infra (or dotfiles, until the
+  proxy moves into infra), the CA is generated on its host, and each proxy's
+  vault device is enrolled by an approval on an enrolled device. No token,
+  key or login is copied between hosts by hand and none is read by an agent.
+
 ## ☐ CA trust and key custody
 
 _Serves: [RLP-AREQ2](Remote-LLM-Proxy.md#rlp-areq2-on-macos-installing-agent-harbor-makes-the-proxy-ca-trusted),

@@ -99,6 +99,54 @@ session moved.
 - _Observed:_ `ah sessions show` names the hub and the rule; after a move,
   the new hub holds every record and the old one lists the session as moved.
 
+### SR-AREQ5: A secondary hub also receives a session's recording
+
+☐ Proposed 2026-11-13; waits for the operator's approval (HA-Q3 in
+[Remote-LLM-Proxy.md](Remote-LLM-Proxy.md#open-questions)). Operator request,
+2026-11-13: "Since our federated hub design allows for sessions to be
+synchronized with eventual consistency (right?), we can potentially also
+introduce a fallback hub logic for the session recording aspects as well."
+
+A machine can name a hub as the **secondary** of another. The daemon uploads
+each session routed to the primary hub to the secondary as well, and the two
+uploads are independent (AD-AREQ5): the secondary being down delays nothing,
+and with the primary down the recording still reaches the secondary while the
+daemon owes the primary. This is the one stated exception to SR-AREQ1's "not
+sent to the other connected hubs".
+
+- _The premise, checked._ The federated design does **not** replicate
+  sessions between hubs: federation is search and fan-out query
+  ([Federated-Session-Search.md](Federated-Session-Search.md)), and
+  cross-region active-active operation is a non-goal
+  ([Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md)
+  § Non-goals). No hub-to-hub sync is specified or built. What gives two hubs
+  the same recording is that the machine's daemon uploads to both, each hub
+  being the sole recipient from a single writer, which is eventual
+  consistency without a replication protocol, and exactly as strong as the
+  daemon's own buffering (AD-AREQ2 to AD-AREQ4).
+- _Rationale:_ a hub outage must not lose or hide recordings, and nothing new
+  has to be kept consistent between the hubs.
+- _Observed:_ two real hubs, the primary killed while a session runs: the
+  secondary holds the recording as it grows; the primary restarted later
+  receives what it owed; both recordings equal the local one.
+
+**Limits, stated so they are not mistaken for gaps.** The secondary holds the
+recording and the trimmed metadata the daemon sends
+([Auto-Daemonization.md](Auto-Daemonization.md) AD-AREQ6); live attach, diffs,
+files and logs go through the origin machine's channel and answer
+`503 origin_unreachable` when it is down, on either hub. The local copy is
+kept until _both_ hubs acknowledge it. A session that began before the
+secondary was named is copied by `ah sessions copy <ID> --hub <NAME>`, the
+move of SR-AREQ4 without the "moved" mark on the source hub.
+
+**Implementation note.** The daemon today registers each session with every
+connected hub (`crates/ah-server/src/direct_upstream.rs`), tested by
+`sessions_reach_every_hub_across_outages_and_restarts`
+(`crates/ah-cli/tests/direct_sessions_reach_hub_m20.rs`), while AD-AREQ1 to
+AD-AREQ5 are still marked not met. SR-M2 narrows that to the routed hub. The
+secondary must land with SR-M2, so the narrowing keeps the one copy this
+requirement wants and the test above becomes the secondary's scenario.
+
 ## Design
 
 ### Choosing the hub
