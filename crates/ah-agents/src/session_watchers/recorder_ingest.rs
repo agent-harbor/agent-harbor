@@ -10945,7 +10945,11 @@ mod tests {
 
     /// A launch before the agent creates its native root and a launch after
     /// contend on one lease: the lease is keyed by the root's canonical path,
-    /// which the root has before it exists.
+    /// which the root has before it exists. So the second launch is the
+    /// first's companion on that one tuple, and the first knows it has been
+    /// joined: neither follows a session no session map names, so no session
+    /// is attributed to both (rule 3; before NI-M8 the second launch was
+    /// refused instead).
     #[test]
     #[serial_test::parallel(env)]
     fn a_root_created_after_one_launch_still_excludes_the_next() -> Result<()> {
@@ -10960,7 +10964,7 @@ mod tests {
             home.to_str().context("UTF-8 Claude home")?,
         )]);
 
-        let first =
+        let mut first =
             prepare_recorder_session_watcher(&AgentType::ClaudeCode, &claude_env, &workspace)?;
         anyhow::ensure!(
             !home.exists(),
@@ -10968,16 +10972,29 @@ mod tests {
             log.failure_hint()
         );
         std::fs::create_dir_all(home.join("projects")).context("create Claude projects root")?;
-        let conflict =
+        let second =
             prepare_recorder_session_watcher(&AgentType::ClaudeCode, &claude_env, &workspace)
-                .expect_err("the created root must not escape the first launch's lease");
-        log.append(format!("roots={:?} conflict={conflict}", first.roots))?;
+                .context("a second launch of the same home and workspace joins the first")?;
+        let same_tuple = first.tuples.len() == 1
+            && second.tuples.len() == 1
+            && first.tuples[0].lease == second.tuples[0].lease;
+        let second_is_companion = second.tuples.iter().all(|tuple| tuple.first.is_none());
+        let first_joined = first
+            .tuples
+            .iter_mut()
+            .all(|tuple| tuple.first.as_mut().is_some_and(CompanionLeases::joined));
+        log.append(format!(
+            "roots={:?} same_tuple={same_tuple} second_is_companion={second_is_companion} \
+             first_joined={first_joined}",
+            first.roots
+        ))?;
         anyhow::ensure!(
-            conflict.kind() == io::ErrorKind::WouldBlock,
-            "a launch after the root appeared did not contend: {conflict}; {}",
+            same_tuple && second_is_companion && first_joined,
+            "the created root must not escape the first launch's lease: the second launch \
+             must be the first's companion on one tuple, and the first must see it; {}",
             log.failure_hint()
         );
-        drop(first);
+        drop((first, second));
         log.append("result=ok")?;
         Ok(())
     }

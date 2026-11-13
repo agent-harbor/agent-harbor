@@ -5506,6 +5506,7 @@ impl DefaultServerDependencies {
             // wake-up step when this is `None` so the Runner picks up
             // the change on its next poll instead.
             scheduled_tasks_wakeup_tx: None,
+            practice_resources: Default::default(),
             scheduled_tasks_clock: std::sync::Arc::new(
                 ah_scheduled_tasks_runtime::SystemClock::new(),
             ),

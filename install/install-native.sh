@@ -362,10 +362,10 @@ install_macos() {
   fi
 
   local arch
-  arch=$(uname -m)
+  arch=$(detect_macos_arch)
   case "$arch" in
-  arm64 | aarch64) arch="arm64" ;;
-  x86_64 | amd64) arch="x86_64" ;;
+  arm64) ;;
+  x86_64) die "$INTEL_MACOS_MESSAGE" ;;
   *) die "Unsupported macOS architecture: ${arch}" ;;
   esac
 

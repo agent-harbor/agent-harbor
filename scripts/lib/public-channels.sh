@@ -1,6 +1,6 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
-# cspell:words tolower inprimary RSTART RLENGTH keyver vurl aurl vpath apath descs
+# cspell:words vstatus vdetail tolower inprimary RSTART RLENGTH keyver vurl aurl vpath apath descs
 # shellcheck shell=bash
 #
 # Library behind scripts/check-public-channels.sh: one probe per public release
@@ -28,8 +28,13 @@
 #   MACOS       the version is right but PKG-AREQ4 is violated: the channel's
 #               macOS entry names or offers an Intel build, or the website
 #               does not say Apple Silicon
+#   INFO        informational only: the row is reported but is not a public
+#               channel today, so it never fails the run. Only the GitHub
+#               release repository (channel 2) uses it, while that repository
+#               is internal (specs/Packaging.md, "Not a public channel")
 # and a probe reports the worst status among its checks, in the order
-# UNREADABLE, LAGS, MACOS, OK.
+# UNREADABLE, LAGS, MACOS, OK. INFO is not part of that order: it replaces the
+# whole result of a row that cannot be a failure.
 #
 # Parsing is separate from fetching. The fetchers are `channel_head` and
 # `channel_get`; every parser (`pc_parse_*`) takes text or a file and does no
@@ -286,9 +291,30 @@ pc_parse_release_redirect() {
 }
 
 # Print the distinct "releases/latest" link targets of an HTML file, one per
-# line: the website's download entry points (`releasesUrl`).
+# line: a GitHub releases page the website may link to as a download entry
+# point.
 pc_parse_release_links() {
   grep -o 'href="[^"]*/releases/latest"' "$1" | sed -e 's/^href="//' -e 's/"$//' | sort -u
+}
+
+# Print the distinct links of an HTML file to a `latest` alias on
+# downloads.agent-harbor.com, one per line: the website's download entry points
+# (`macosDmgUrl` and `linuxPortableUrl` in apps/agent-harbor.com).
+pc_parse_download_links() {
+  grep -oE 'href="https://downloads\.agent-harbor\.com/[^"/]+/latest/[^"]+"' "$1" |
+    sed -e 's/^href="//' -e 's/"$//' | sort -u
+}
+
+# pc_versioned_download_url ALIAS_URL VERSION: the versioned counterpart of a
+# `latest` alias on downloads.agent-harbor.com: `/latest/` becomes `/v<ver>/`
+# and `-latest-` in the file name becomes `-<ver>-`.
+#   .../macos/latest/AgentHarbor-latest-arm64.dmg -> .../macos/v0.6.17/AgentHarbor-0.6.17-arm64.dmg
+pc_versioned_download_url() {
+  local url="$1" ver="$2" dir file
+  dir="${url%/*}"
+  file="${url##*/}"
+  dir="${dir%/latest}/v${ver}"
+  printf '%s/%s' "$dir" "${file//-latest-/-${ver}-}"
 }
 
 # `name<TAB>upstream-version` per package in a Debian Packages index file.
@@ -471,23 +497,45 @@ pc_intel_offered() {
 # ---------------------------------------------------------------------------
 
 # Channel 1: the website. Its page renders no version; the download entry
-# points are links to `releasesUrl`, so the version is what following that
-# link anonymously redirects to. Also PKG-AREQ4: the page must say Apple
-# Silicon and must not name Intel.
+# points are links, and the version is what each link serves anonymously:
+#   - a link to a `latest` alias on downloads.agent-harbor.com (the site's
+#     macOS and Linux downloads) is current when the alias is the same object
+#     as the versioned file (pc_download_pair);
+#   - a link to a GitHub `releases/latest` page (the site once linked the
+#     internal repository's) is current when it redirects to the tag.
+# Also PKG-AREQ4: the page must say Apple Silicon and must not name Intel.
 probe_website() {
-  local scratch="$1" expected="$2" page links link ver reason found="" detail="" status mac=""
-  local versions="" link_status="OK" first_link=""
+  local scratch="$1" expected="$2" page rel_links dl_links link ver reason found="" detail="" status mac=""
+  local versions="" link_status="OK" first_link="" verdict vstatus vdetail vurl
   page="$(mktemp "${scratch}/website.XXXXXX")"
   if ! reason="$(channel_get "$PC_WEBSITE_URL" "$page")"; then
     pc_result website - "$PC_WEBSITE_URL" UNREADABLE "page: $reason"
     return 0
   fi
-  links="$(pc_parse_release_links "$page")"
-  if [ -z "$links" ]; then
-    pc_result website - "$PC_WEBSITE_URL" UNREADABLE "the page links to no releases/latest download entry point"
+  dl_links="$(pc_parse_download_links "$page")"
+  rel_links="$(pc_parse_release_links "$page")"
+  if [ -z "$dl_links$rel_links" ]; then
+    pc_result website - "$PC_WEBSITE_URL" UNREADABLE "the page links to no download entry point (a downloads.agent-harbor.com latest alias or a releases/latest page)"
     return 0
   fi
-  for link in $links; do
+  for link in $dl_links; do
+    first_link="${first_link:-$link}"
+    # An Intel macOS link is PKG-AREQ4's finding (below), not a version to read.
+    case "$link" in
+    */macos/*x86_64*) continue ;;
+    esac
+    vurl="$(pc_versioned_download_url "$link" "$expected")"
+    verdict="$(pc_download_pair "$expected" "$vurl" "$link")"
+    IFS=$'\t' read -r ver vstatus vdetail <<<"$verdict"
+    if [ "$vstatus" = OK ]; then
+      versions="${versions:+$versions,}$ver"
+    else
+      # A bad alias has no version to report ("-" or "unknown").
+      link_status="$(pc_worst "$link_status" "$vstatus")"
+      detail="$(pc_join "$detail" "$link: ${vdetail#-}")"
+    fi
+  done
+  for link in $rel_links; do
     first_link="${first_link:-$link}"
     if ver="$(probe_release_redirect "$link")"; then
       versions="${versions:+$versions,}$ver"
@@ -496,15 +544,19 @@ probe_website() {
         detail="$(pc_join "$detail" "$link serves $ver")"
       fi
     else
-      link_status="UNREADABLE"
+      link_status="$(pc_worst "$link_status" UNREADABLE)"
       detail="$(pc_join "$detail" "$link: $ver")"
     fi
   done
   found="$(printf '%s' "$versions" | tr ',' '\n' | sort -u | paste -sd, -)"
-  # PKG-AREQ4 wording check, on the rendered page text.
+  # PKG-AREQ4 wording check. The page must not name Intel or link an Intel
+  # macOS download. It must say Apple Silicon in its text: link targets are
+  # stripped first, because every DMG link names `arm64` whatever the page says.
   if grep -qiE 'intel' "$page"; then
     mac="the page names Intel"
-  elif ! grep -qiE 'apple silicon|arm64|m-series' "$page"; then
+  elif grep -qE 'downloads\.agent-harbor\.com/macos/[^"]*x86_64' "$page"; then
+    mac="the page links an Intel macOS download"
+  elif ! sed -e 's/href="[^"]*"//g' "$page" | grep -qiE 'apple silicon|arm64|m-series'; then
     mac="the page does not say Apple Silicon"
   fi
   status="$link_status"
@@ -526,7 +578,13 @@ probe_release_redirect() {
   pc_parse_release_redirect "$headers"
 }
 
-# Channel 2: the GitHub release repository.
+# Channel 2: the GitHub release repository. NOT a public channel while the
+# repository is internal (specs/Packaging.md, "Not a public channel": an
+# anonymous `releases/latest` answers 404), so an anonymous reader cannot see
+# it and the row is informational: INFO, which never fails the run. The check is
+# not dropped: when the repository is made public (a human decision), the page
+# becomes readable, and this probe then holds it to the same standard as every
+# public channel (OK, or LAGS when it serves another version).
 probe_release_repo() {
   local expected="$2" ver status=OK detail=""
   if ver="$(probe_release_redirect "$PC_RELEASE_REPO_LATEST_URL")"; then
@@ -535,9 +593,9 @@ probe_release_repo() {
       detail="latest release is $ver"
     fi
   else
-    detail="$ver"
+    detail="not a public channel while agent-harbor-public is internal (specs/Packaging.md, \"Not a public channel\"); not readable anonymously: $ver"
     ver=-
-    status=UNREADABLE
+    status=INFO
   fi
   pc_result github-release-repo "$ver" "$PC_RELEASE_REPO_LATEST_URL" "$status" "$detail"
 }

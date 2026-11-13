@@ -34,7 +34,10 @@
 
   The NixOS =ah-enrollment-daemon= module runs
   =ah login --server … --enrollment <name> --unless-enrolled= with a
-  =bootstrapTokenFile= or an =apiKeyFile= before every start of the unit.
+  =bootstrapTokenFile= before every start of the unit. (An =apiKeyFile=
+  alternative, which minted a fresh token and so recovered, was removed:
+  headless enrollment with an API key belongs to the per-user daemon,
+  Self-Hosted-Fleet.md §3.2.)
   The per-user daemon names the automatic enrollment it makes for a hub after
   the hub's host, and the unattended form defaults =--enrollment= to the same
   name.
@@ -63,12 +66,10 @@
      which is the
      enrollment the declarative configuration asked for.
   4. On the next boot the declarative =ah login … --unless-enrolled= finds no
-     row and stages the token again:
-     - with =bootstrapTokenFile=, the token was already redeemed (or has
-       expired: bootstrap tokens are single-use and live at most 15 minutes),
-       so redemption fails and the host stays unenrolled until an operator
-       supplies a fresh token;
-     - with =apiKeyFile=, a fresh token is minted, so the host recovers.
+     row and stages the token again. The token was already redeemed (or has
+     expired: bootstrap tokens are single-use and live at most 15 minutes),
+     so redemption fails and the host stays unenrolled until an operator
+     supplies a fresh token.
 
   The other order does not fail: if the declarative row is written first, it
   is an =operator= row and signing in does not demote it. The failure needs the automatic row to exist before the declarative command
