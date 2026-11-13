@@ -20,6 +20,10 @@
 //! - The runtime backend is the harness's `TestTaskController`, which records
 //!   what a live session receives instead of running an agent: the test is
 //!   about when the scheduler delivers, not about an agent consuming it.
+//! - Where the Manager evaluates in a fork of its session, the fork is made
+//!   by a `ScriptedForkHost` behind the server's `ManagerSessionHost` seam:
+//!   it makes the fork's session in the real store and plays its reply, in
+//!   place of launching an agent with the agent's own fork mechanism.
 //! - Time is the server's injectable clock, a `ManualWarmthClock`, so the
 //!   two-hour elapsed schedule passes without waiting. A negative check waits
 //!   [`QUIET`] of real time for a delivery that must not come; its positive
@@ -42,6 +46,7 @@ use ah_rest_server::cache_warmth::ManualWarmthClock;
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::evaluation_scheduler::{EvaluationHolds, ManagerEvaluationSetup};
 use ah_rest_server::inbox_claims::InboxClaims;
+use ah_rest_server::manager_session::{self, ManagerSessionHost};
 use ah_rest_server::models::SessionStore as _;
 use ah_rest_server::test_harness::test_controller::{InjectedFrame, TestTaskController};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -1384,4 +1389,240 @@ async fn e2e_manager_status_reports_a_running_scheduler() {
     let status = manager_status(config).await;
     assert_eq!(status["evaluation"]["running"], true, "{status}");
     assert!(status["evaluation"].get("reason").is_none(), "{status}");
+}
+
+/// A stand-in for the agent's own fork mechanism, behind the server's
+/// [`ManagerSessionHost`] seam: `fork` makes a session in the server's store,
+/// labelled as an evaluation fork, and the "agent" in it replies with the
+/// scripted text and parks for input, as a real fork's turn ends. With no
+/// reply scripted the fork stays silent. Forks and discards are recorded.
+///
+/// It stands in for launching an agent process: what is under test is that
+/// the scheduler evaluates in a fork, reads the reply from the fork's own
+/// timeline, and discards the fork, not an agent's fork mechanism.
+struct ScriptedForkHost {
+    store: std::sync::OnceLock<Arc<dyn ah_rest_server::models::SessionStore>>,
+    reply: Option<String>,
+    forks: std::sync::Mutex<Vec<(String, String)>>,
+    discarded: std::sync::Mutex<Vec<String>>,
+    forked: tokio::sync::Semaphore,
+}
+
+impl ScriptedForkHost {
+    /// A host whose forks reply `reply`, or stay silent when it is `None`.
+    fn new(reply: Option<String>) -> Self {
+        Self {
+            store: std::sync::OnceLock::new(),
+            reply,
+            forks: std::sync::Mutex::default(),
+            discarded: std::sync::Mutex::default(),
+            forked: tokio::sync::Semaphore::new(0),
+        }
+    }
+
+    fn replying(reply: impl Into<String>) -> Self {
+        Self::new(Some(reply.into()))
+    }
+
+    fn store(&self) -> anyhow::Result<&Arc<dyn ah_rest_server::models::SessionStore>> {
+        self.store.get().ok_or_else(|| anyhow::anyhow!("the server has not started"))
+    }
+
+    fn forks(&self) -> Vec<(String, String)> {
+        self.forks.lock().unwrap().clone()
+    }
+
+    fn discarded(&self) -> Vec<String> {
+        self.discarded.lock().unwrap().clone()
+    }
+
+    /// The forks discarded, waiting up to `within` for `count` of them.
+    async fn discarded_within(&self, count: usize, within: Duration) -> Vec<String> {
+        let until = tokio::time::Instant::now() + within;
+        while self.discarded().len() < count && tokio::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.discarded()
+    }
+}
+
+#[async_trait::async_trait]
+impl ManagerSessionHost for ScriptedForkHost {
+    async fn fork(&self, prompt: &str) -> anyhow::Result<String> {
+        let store = self.store()?;
+        let mut request = RestHarness::sample_task_request();
+        request.labels.insert(
+            manager_session::MANAGER_ROLE_LABEL.to_string(),
+            manager_session::EVALUATION_FORK_ROLE.to_string(),
+        );
+        let fork = store
+            .create_session(&request)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("no session"))?;
+        let mut session = store.get_session(&fork).await?.expect("the fork exists");
+        session.session.status = SessionStatus::Running;
+        store.update_session(&fork, &session).await?;
+        self.forks.lock().unwrap().push((fork.clone(), prompt.to_string()));
+        if let Some(reply) = &self.reply {
+            let at = millis(Utc::now());
+            store
+                .add_session_event(
+                    &fork,
+                    SessionEvent::log(
+                        ah_rest_api_contract::SessionLogLevel::Info,
+                        reply.clone(),
+                        None,
+                        at,
+                    ),
+                )
+                .await?;
+            store
+                .add_session_event(&fork, SessionEvent::session_awaiting_input("fork-turn", at))
+                .await?;
+        }
+        self.forked.add_permits(1);
+        Ok(fork)
+    }
+
+    async fn discard(&self, fork: &str) {
+        self.discarded.lock().unwrap().push(fork.to_string());
+    }
+
+    async fn events(&self, session: &str) -> anyhow::Result<Vec<SessionEvent>> {
+        self.store()?.get_session_events(session).await
+    }
+
+    async fn subscribe(
+        &self,
+        session: &str,
+    ) -> Option<tokio::sync::broadcast::Receiver<SessionEvent>> {
+        self.store().ok()?.subscribe_session_events(session).await
+    }
+}
+
+/// A server whose Manager evaluates in forks made by `host`, with claims
+/// lasting `claims`.
+async fn start_with_fork_host(host: Arc<ScriptedForkHost>, claims: InboxClaims) -> Fixture {
+    let manager = Arc::new(manager_session::SessionForkManagerLlm::new(host.clone()));
+    let fixture = Fixture::start_configured(
+        manager,
+        Arc::new(ScriptedManagerLlm::new()),
+        None,
+        None,
+        claims,
+    )
+    .await;
+    host.store
+        .set(fixture.harness.session_store.clone())
+        .unwrap_or_else(|_| panic!("one server"));
+    fixture
+}
+
+/// An evaluation runs in a fork of the Manager session: the fork is given the
+/// evaluation's prompt, its reply is the decision delivered to the waiting
+/// session, and it is discarded. The fork's own ended turn is its reply, so
+/// it is neither listed in the inbox nor evaluated again.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test]
+async fn e2e_an_evaluation_runs_in_a_fork_that_is_then_discarded() {
+    let mut log = TestLog::new("evaluation-fork");
+    let host = Arc::new(ScriptedForkHost::replying(format!(
+        r#"{{"action":"continue","message":"{CONTINUE}"}}"#
+    )));
+    let fixture = start_with_fork_host(host.clone(), InboxClaims::default()).await;
+    let (session_id, _item) = fixture.ended_turn().await;
+
+    fixture.at(ChronoDuration::minutes(54));
+    let delivered = fixture.delivered_within(&session_id, DUE, &mut log).await;
+    assert_eq!(
+        delivered.len(),
+        1,
+        "the fork's reply is delivered: {delivered:?}"
+    );
+    assert!(delivered[0].contains(CONTINUE), "{delivered:?}");
+
+    let forks = host.forks();
+    assert_eq!(forks.len(), 1, "one fork per evaluation: {forks:?}");
+    let (fork, prompt) = &forks[0];
+    assert!(
+        !prompt.is_empty(),
+        "the fork is given the evaluation's prompt"
+    );
+    assert_eq!(
+        host.discarded_within(1, DUE).await,
+        vec![fork.clone()],
+        "the fork is discarded"
+    );
+
+    // The fork parked when it replied; that park is not an item.
+    tokio::time::sleep(QUIET).await;
+    fixture.at(ChronoDuration::hours(3));
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(
+        host.forks().len(),
+        1,
+        "the fork's reply is not evaluated: {:?}",
+        host.forks()
+    );
+    let inbox: serde_json::Value = reqwest::Client::new()
+        .get(format!("{}/api/v1/inbox", fixture.harness.rest_url))
+        .send()
+        .await
+        .expect("GET /api/v1/inbox")
+        .json()
+        .await
+        .expect("JSON");
+    let listed = inbox["items"].as_array().expect("items");
+    assert!(
+        listed.iter().all(|item| item["session"]["id"] != fork.as_str()),
+        "the fork's ended turn is not listed: {inbox}"
+    );
+}
+
+/// A fork that does not reply within the claim lifetime is discarded when
+/// the scheduler cancels its evaluation, and nothing is delivered. The twin
+/// of [`e2e_an_evaluation_runs_in_a_fork_that_is_then_discarded`] with a
+/// silent fork.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test]
+async fn e2e_a_fork_cancelled_at_the_claim_lifetime_is_discarded() {
+    let mut log = TestLog::new("evaluation-fork-cancelled");
+    let host = Arc::new(ScriptedForkHost::new(None));
+    let fixture = start_with_fork_host(
+        host.clone(),
+        InboxClaims::with_lifetime(Duration::from_secs(5 * 60)),
+    )
+    .await;
+    let (session_id, _item) = fixture.ended_turn().await;
+
+    fixture.at(ChronoDuration::minutes(54));
+    tokio::time::timeout(DUE, host.forked.acquire())
+        .await
+        .expect("the Manager is forked at the acting point")
+        .expect("open")
+        .forget();
+    let fork = host.forks()[0].0.clone();
+    tokio::time::sleep(QUIET).await;
+    assert!(
+        host.discarded().is_empty(),
+        "a fork still within its claim is kept"
+    );
+
+    fixture.at(ChronoDuration::minutes(59));
+    assert_eq!(
+        host.discarded_within(1, DUE).await,
+        vec![fork],
+        "the cancelled evaluation's fork is discarded"
+    );
+    let delivered = fixture.delivered_within(&session_id, QUIET, &mut log).await;
+    assert!(
+        delivered.is_empty(),
+        "a cancelled evaluation delivers nothing: {delivered:?}"
+    );
 }

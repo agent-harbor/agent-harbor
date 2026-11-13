@@ -1712,6 +1712,18 @@ These points the decisions above leave to the implementation:
   server whose `manager.agent` resolves has no Manager either, and reports
   `manager_session_unavailable`
   ([API.md → Manager Status](REST-Service/API.md#manager-status)).
+- **Evaluating in a fork** (`crates/ah-rest-server/src/manager_session.rs`).
+  The scheduler's Manager forks the canonical session with the evaluation's
+  prompt as the fork's first prompt, waits until the fork parks for input,
+  and takes its reply from the fork's own timeline: the text of its agent
+  messages. It discards the fork whatever the outcome: after the reply, when
+  the fork ends without parking (an evaluation that did not decide), and when
+  the evaluation is cancelled at the claim lifetime. The fork's session
+  carries the task label `ah.manager.role = evaluation-fork`, and the
+  canonical session `ah.manager.role = canonical`; an evaluation fork's ended
+  turn is not listed in the inbox (§ The Manager's own waits). Starting the
+  canonical session and making a fork with the agent's own mechanism are
+  not built yet; until they are, no server installs this Manager.
 - **Which boundary.** A task's Manager settings (`CreateTaskRequest.manager`:
   its `--auto-answer` set and `--auto-answer-timing`) are stored with its
   session, so they apply after a restart too. A session with no stored set
